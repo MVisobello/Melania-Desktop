@@ -17,7 +17,7 @@ The system-wide entry is a root-owned generic launcher with no embedded user che
 
     bash scripts/melania-labwc-session --check
     bash scripts/melania-labwc-session --stage
-   bash scripts/melania-labwc-session --check-login
+    bash scripts/melania-labwc-session --check-login
 
    Test with the existing --nested-test mode first, and confirm the Start menu, taskbar, Files, wallpaper, security and logout.
 
