@@ -360,6 +360,25 @@ if __name__=="__main__":
 
 ",ci)
 
+    def test_installed_preview_uses_exact_dpkg_payload_and_real_launcher(self):
+        smoke=(ROOT/"scripts/smoke-melania-labwc.sh").read_text()
+        self.assertIn("ROOT=/usr/lib/melania-desktop-preview",smoke)
+        self.assertIn("launch=(/usr/bin/melania-desktop-preview)",smoke)
+        self.assertIn("package_commit_mismatch",smoke)
+        self.assertIn('readlink -f "/proc/$panel_pid/exe"',smoke)
+        self.assertIn("MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true",smoke)
+        package=(ROOT/"scripts/package-labwc-deb.py").read_text()
+        self.assertIn('"melania-notifyctl"',package)
+        self.assertIn("labwc, wlrctl, xwayland",package)
+        ci=(ROOT/".github/workflows/labwc-deb-preview.yml").read_text()
+        self.assertIn("bash scripts/smoke-melania-labwc.sh --installed-preview",ci)
+        self.assertIn("MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true",ci)
+        self.assertIn("MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true",ci)
+        self.assertLess(ci.index("sudo apt-get install -y \"$deb\""),
+                        ci.index("bash scripts/smoke-melania-labwc.sh --installed-preview"))
+        self.assertLess(ci.index("bash scripts/smoke-melania-labwc.sh --installed-preview"),
+                        ci.index("\n          sudo apt-get remove -y melania-desktop-preview"))
+
     def test_precompiled_labwc_artifact_covers_launcher_binaries_and_assets(self):
         ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
         prepare=ci.split("Prepare complete precompiled labwc checkout binaries",1)[1]
