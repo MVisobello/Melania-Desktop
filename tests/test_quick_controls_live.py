@@ -73,6 +73,24 @@ class QuickControls(unittest.TestCase):
         self.assertIn("Batteria · Non presente",QUICK)
         self.assertIn("Batteria · Non disponibile",QUICK)
         self.assertIn('command("upower",&["-i","/org/freedesktop/UPower/devices/DisplayDevice"])',SERVICES)
+    def test_tray_battery_is_periodic_nonblocking_and_not_fake(self):
+        tray=PANEL.split("fn taskbar(",1)[1].split("fn install_start_hotkey_listener(",1)[0]
+        self.assertIn('quick_service_async("tray-battery",services::battery_status',tray)
+        self.assertIn("if tray_battery_busy.replace(true)",tray)
+        self.assertIn("glib::timeout_add_seconds_local(15,battery_poll)",tray)
+        self.assertIn('percent.set_text(&format!("{}%",info.percentage))',tray)
+        self.assertIn("Ok(None)|Err(_)=>{row.set_visible(false)",tray)
+        self.assertNotIn('("melania-tray-battery", "melania-status-battery")',tray)
+    def test_timed_preview_is_quiet_aware_and_uses_existing_layer(self):
+        tray=PANEL.split("fn taskbar(",1)[1].split("fn install_start_hotkey_listener(",1)[0]
+        self.assertIn("let suppress=quiet || center_open || snapshot.is_none()",tray)
+        self.assertIn("attention.observe(snapshot,suppress)",tray)
+        self.assertIn("Instant::now()+Duration::from_secs(5)",tray)
+        self.assertIn("preview.set_visible(false)",tray)
+        self.assertIn("present_popup_surface(&open_center)",tray)
+        self.assertNotIn("notice.body",tray)
+        self.assertNotIn("notice.summary",tray)
+        self.assertEqual(tray.count("make_surface("),1)
     def test_unavailable_state_is_visible_and_retryable(self):
         self.assertIn("Non disponibile",QUICK)
         self.assertIn("Stato da verificare",QUICK)
