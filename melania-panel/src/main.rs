@@ -61,7 +61,11 @@ fn present_start_surface(w:&ApplicationWindow) {
     w.remove_css_class("melania-start-concealed");
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_opacity(1.0);
-    w.set_keyboard_mode(KeyboardMode::Exclusive);
+    // Labwc can transfer keyboard focus normally when another window is
+    // selected. Keep the native compositor's existing exclusive contract.
+    if std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Ok("labwc"){
+        w.set_keyboard_mode(KeyboardMode::OnDemand);
+    }else{w.set_keyboard_mode(KeyboardMode::Exclusive);}
     if !w.is_visible() {w.present();}
     if was_hidden {
         if let Some(entry)=start_search_entry(w) {
@@ -131,6 +135,7 @@ fn xdg_shortcut_directory(kind: &str) -> PathBuf {
         }
     }
     let candidates: &[&str] = match kind {
+        "DESKTOP" => &["Scrivania", "Desktop"],
         "DOCUMENTS" => &["Documenti", "Documents"],
         "PICTURES" => &["Immagini", "Pictures"],
         "DOWNLOAD" => &["Scaricati", "Download", "Downloads"],
@@ -477,6 +482,9 @@ fn start_window(app:&Application)->ApplicationWindow {
     }
     for (name, kind, icon_name) in [
         ("Home", "HOME", "user-home"),
+        ("Scrivania", "DESKTOP", "user-desktop"),
+        ("Musica", "MUSIC", "folder-music"),
+        ("Video", "VIDEOS", "folder-videos"),
         ("Documenti", "DOCUMENTS", "folder-documents"),
         ("Immagini", "PICTURES", "folder-pictures"),
         ("Download", "DOWNLOAD", "folder-download"),
@@ -736,6 +744,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     // The set of destinations mirrors classic Windows 7, but it opens real
     // Linux folders and Melania Settings sections. No Windows-only commands.
     for (name,icon_name,action,arg) in [
+        ("Scrivania","user-desktop-symbolic","folder","DESKTOP"),
         ("Documenti","folder-documents-symbolic","folder","DOCUMENTS"),
         ("Immagini","folder-pictures-symbolic","folder","PICTURES"),
         ("Musica","folder-music-symbolic","folder","MUSIC"),

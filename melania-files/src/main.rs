@@ -3477,8 +3477,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     glib::timeout_add_local_once(Duration::from_millis(55),move || {
         // Only now perform path probes and instantiate the complete browser
         // widget tree. Initial async listing and thumbnails remain separate.
-        let requested=explicitly_requested.or_else(||
-            std::env::args_os().nth(1).and_then(|s|s.into_string().ok()));
+        let requested=explicitly_requested;
         let requested_uri=requested.as_deref()
             .filter(|value|value.contains("://")).map(ToOwned::to_owned);
         let starting=requested.as_deref().filter(|value|!value.contains("://"))
@@ -3670,7 +3669,30 @@ mod window_size_tests {
 }
 
 fn main() -> gtk::glib::ExitCode {
-    let app = Application::builder().application_id("org.melaniadesktop.Files").build();
+    let app = Application::builder().application_id("org.melaniadesktop.Files")
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
     app.connect_activate(build_ui);
+    app.connect_command_line(|app, command_line| {
+        let args=command_line.arguments();
+        if args.len()==1 {
+            app.activate();
+            return glib::ExitCode::SUCCESS;
+        }
+        // Remote invocations must use their own arguments, not the primary
+        // process's startup argv. This also avoids GApplication rejecting files.
+        for arg in args.iter().skip(1) {
+            let Some(value)=arg.to_str() else {return glib::ExitCode::FAILURE;};
+            let requested=if value.contains("://"){value.to_owned()}else{
+                let path=PathBuf::from(value);
+                let path=if path.is_absolute(){path}else{
+                    command_line.cwd().unwrap_or_else(home).join(path)
+                };
+                if !path.is_dir(){eprintln!("Melania Files: cartella non disponibile: {}",path.display());return glib::ExitCode::FAILURE;}
+                path.to_string_lossy().into_owned()
+            };
+            create_files_window(app,Some(requested));
+        }
+        glib::ExitCode::SUCCESS
+    });
     app.run()
 }

@@ -379,6 +379,20 @@ if __name__=="__main__":
         self.assertLess(ci.index("bash scripts/smoke-melania-labwc.sh --installed-preview"),
                         ci.index("\n          sudo apt-get remove -y melania-desktop-preview"))
 
+    def test_classic_context_and_remote_folder_contracts(self):
+        desktop=(ROOT/"melania-desktop-surface/src/main.rs").read_text()
+        files=(ROOT/"melania-files/src/main.rs").read_text()
+        panel=(ROOT/"melania-panel/src/main.rs").read_text()
+        self.assertIn("ApplicationFlags::HANDLES_COMMAND_LINE",files)
+        self.assertIn("create_files_window(app,Some(requested))",files)
+        self.assertIn('("Scrivania","user-desktop-symbolic","folder","DESKTOP")',panel)
+        for label in ("Visualizza","Ordina per","Aggiorna","Incolla","Nuovo",
+                      "Risoluzione dello schermo","Personalizza"):
+            self.assertIn(label,desktop)
+        self.assertIn("MELANIA_DESKTOP_CONTEXT_OPEN=true",desktop)
+        self.assertIn("overlay.add_overlay(&context)",desktop)
+        self.assertIn("create_new(true)",desktop)
+
     def test_desktop_click_dismisses_all_shell_overlays_without_closing_apps(self):
         desktop=(ROOT/"melania-desktop-surface/src/main.rs").read_text()
         panel=(ROOT/"melania-panel/src/main.rs").read_text()
@@ -390,7 +404,7 @@ if __name__=="__main__":
         self.assertIn("hide_start_surface(&open)",dismiss)
         for name in ("quick","notifications","calendar"):
             self.assertIn(f"hide_popup_surface(&{name})",dismiss)
-        self.assertIn('["xdotool","mousemove","1220","55","click","1"]',smoke)
+        self.assertIn('["xdotool","mousemove","900","30","click","1"]',smoke)
         self.assertIn('find("minimized") and not find("unminimized")',smoke)
         for path in (".github/workflows/mint22-labwc-deb.yml",
                      ".github/workflows/labwc-deb-preview.yml",
