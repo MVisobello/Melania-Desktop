@@ -77,6 +77,36 @@ class LabwcStandaloneSession(unittest.TestCase):
             self.assertTrue(ipc.dispatch(b"QUIT\n").startswith(b"ERR\t"))
         self.assertEqual(len(stub.calls),2)
 
+    def test_duplicate_group_membership_change_invalidates_old_window_ids(self):
+        stub=StubRunner("firefox: Same\nfirefox: Same\nterminal: Stable\n")
+        ipc=bridge.Bridge(stub)
+        first=ipc.snapshot()
+        old_ids=[wid for wid, app, _ in first if app=="firefox"]
+        stable=first[-1][0]
+        stub.listing="firefox: Same\nterminal: Stable\n"
+        for wid in old_ids:
+            self.assertTrue(ipc.dispatch(f"CLOSE {wid}\n".encode()).startswith(b"ERR\t"))
+        self.assertFalse(any(call[2]=="close" for call in stub.calls))
+        new=ipc.snapshot(refresh=True)
+        self.assertNotIn(new[0][0],old_ids)
+        self.assertEqual(new[-1][0],stable)
+        self.assertEqual(ipc.dispatch(f"ACTIVATE {new[0][0]}\n".encode()),b"OK\nEND\n")
+        stub.listing="firefox: Same\nfirefox: Same\nterminal: Stable\n"
+        self.assertTrue(ipc.dispatch(f"CLOSE {new[0][0]}\n".encode()).startswith(b"ERR\t"))
+        self.assertFalse(any(call[2]=="close" for call in stub.calls))
+
+    def test_overflow_listing_cannot_hide_a_duplicate_action_target(self):
+        stub=StubRunner("firefox: Same\n")
+        ipc=bridge.Bridge(stub)
+        wid=ipc.snapshot()[0][0]
+        stub.listing=("firefox: Same\n"+
+                      "".join(f"app{i}: Window\n" for i in range(bridge.MAX_WINDOWS-1))+
+                      "firefox: Same\n")
+        self.assertTrue(ipc.dispatch(f"CLOSE {wid}\n".encode()).startswith(b"ERR\t"))
+        self.assertFalse(any(call[2]=="close" for call in stub.calls))
+        with self.assertRaises(RuntimeError):
+            ipc.snapshot(refresh=True)
+
     def test_unicode_escape_matches_rust_wire_protocol(self):
         self.assertEqual(bridge.escape("Caffè ☕ 100%"),
                          "Caff%C3%A8 %E2%98%95 100%25")
