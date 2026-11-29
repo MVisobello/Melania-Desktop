@@ -88,7 +88,65 @@ fn icon_name(path: &Path) -> &'static str {
 
 type IconRegistry = Rc<RefCell<Vec<(PathBuf, Button)>>>;
 type DesktopSelection = Rc<RefCell<Selection>>;
+fn order_path()->Option<PathBuf>{
+    melania_config::config_path().ok().map(|p|p.with_file_name("desktop-icon-order"))
+}
+fn persist_order(directory:&Path,registry:&IconRegistry,status:&Label){
+    if let Some(path)=order_path(){
+        let paths=registry.borrow().iter().map(|(p,_)|p.clone()).collect::<Vec<_>>();
+        if let Err(error)=melania_desktop_core::save_icon_order(&path,directory,&paths){
+            status.set_text(&format!("Disposizione: {error}"));
+        }
+    }
+}
+fn repaint_selection(selection:&DesktopSelection,registry:&IconRegistry){
+    let snapshot=selection.borrow();
+    for (path,icon) in registry.borrow().iter(){
+        if snapshot.is_selected(path){icon.add_css_class("melania-icon-selected");}
+        else{icon.remove_css_class("melania-icon-selected");}
+    }
+}
+fn picked_icon(overlay:&Overlay,registry:&IconRegistry,x:f64,y:f64)->Option<PathBuf>{
+    let mut widget=overlay.pick(x,y,gtk::PickFlags::DEFAULT)?;
+    loop{
+        if let Some((path,_))=registry.borrow().iter().find(|(_,button)|widget==button.clone().upcast::<gtk::Widget>()){
+            return Some(path.clone());
+        }
+        widget=widget.parent()?;
+    }
+}
+fn reorder_grid(grid:&FlowBox,registry:&IconRegistry){
+    while let Some(child)=grid.first_child(){
+        if let Ok(row)=child.downcast::<gtk::FlowBoxChild>(){
+            row.set_child(None::<&gtk::Widget>);grid.remove(&row);
+        }else{break;}
+    }
+    for (_,icon) in registry.borrow().iter(){grid.insert(icon,-1);}
+}
 
+/// File copies may touch slow removable or network-backed filesystems.
+/// Keep GTK responsive and use a single bounded job per desktop process.
+fn copy_desktop_async(sources:Vec<PathBuf>,destination:PathBuf,status:Label)->bool{
+    thread_local!{static COPY_BUSY:Cell<bool>=const{Cell::new(false)};}
+    if sources.is_empty() || sources.len()>256{return false;}
+    if COPY_BUSY.with(|busy|busy.replace(true)){
+        status.set_text("Un trasferimento è già in corso.");return false;
+    }
+    status.set_text("Copia in corso…");
+    let (send,recv)=std::sync::mpsc::channel();
+    std::thread::spawn(move ||{let _=send.send(melania_transfer::copy_sources(&sources,&destination));});
+    gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
+        match recv.try_recv(){
+            Ok(Ok(files))=>status.set_text(&format!("Copiati {} elementi",files.len())),
+            Ok(Err(error))=>status.set_text(&format!("Copia: {error}")),
+            Err(std::sync::mpsc::TryRecvError::Empty)=>return gtk::glib::ControlFlow::Continue,
+            Err(_)=>status.set_text("Copia interrotta"),
+        }
+        COPY_BUSY.with(|busy|busy.set(false));
+        gtk::glib::ControlFlow::Break
+    });
+    true
+}
 fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, registry: &IconRegistry) -> Button {
     let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let button = Button::new();
@@ -172,14 +230,7 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
                 };
                 sources.push(local);
             }
-            match melania_transfer::copy_sources(&sources, &folder) {
-                Ok(created) if !created.is_empty() => {
-                    feedback.set_text(&format!("Copiati {} elementi in {}", created.len(),folder.display()));
-                    true
-                }
-                Ok(_) => false,
-                Err(error) => { feedback.set_text(&format!("Copia annullata: {error}")); false }
-            }
+            copy_desktop_async(sources,folder.clone(),feedback.clone())
         });
         button.add_controller(target);
     }
@@ -194,13 +245,17 @@ fn reload_icons(grid: &FlowBox, directory: &Path, status: &Label,
     }
     registry.borrow_mut().clear();
     selection.borrow_mut().retain_existing();
-    let items = match list_desktop(directory, 73, false) {
+    let mut items = match list_desktop(directory, 73, false) {
         Ok(items) => items,
         Err(_) => {
             status.set_text("Cartella Scrivania assente: configurala nelle impostazioni XDG.");
             return;
         }
     };
+    if let Some(path)=order_path(){
+        let order=melania_desktop_core::load_icon_order(&path,directory);
+        items.sort_by_key(|item|order.iter().position(|p|p==&item.path).unwrap_or(usize::MAX));
+    }
     for item in items.iter().take(72) {
         let button = icon_button(item.path.clone(), status, selection, registry);
         if selection.borrow().is_selected(&item.path) {button.add_css_class("melania-icon-selected");}
@@ -325,11 +380,8 @@ fn build(app: &Application) {
             &initial_selection,&initial_registry);
     });
     let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
-    let grid_after_drop = grid.clone();
     let dir_after_drop = directory.clone();
     let message_after_drop = message.clone();
-    let selected_after_drop = selected.clone();
-    let icons_after_drop = icon_registry.clone();
     drop.connect_drop(move |_, value, _, _| {
         let Ok(list) = value.get::<gdk::FileList>() else { return false; };
         let mut sources = Vec::new();
@@ -340,15 +392,7 @@ fn build(app: &Application) {
             };
             sources.push(local_path);
         }
-        match melania_transfer::copy_sources(&sources, &dir_after_drop) {
-            Ok(created) if !created.is_empty() => {
-                reload_icons(&grid_after_drop, &dir_after_drop, &message_after_drop, &selected_after_drop, &icons_after_drop);
-                message_after_drop.set_text(&format!("Copiati {} elementi sulla Scrivania", created.len()));
-                true
-            }
-            Ok(_) => false,
-            Err(error) => { message_after_drop.set_text(&format!("Copia annullata: {error}")); false }
-        }
+        copy_desktop_async(sources,dir_after_drop.clone(),message_after_drop.clone())
     });
     overlay.add_controller(drop);
     // Classic desktop context menu: real file operations, never simulated.
@@ -362,6 +406,8 @@ fn build(app: &Application) {
     overlay.add_overlay(&context);
     context.add_css_class("melania-desktop-context");
     let context_stack=gtk::Stack::new();
+    let file_items=GtkBox::new(Orientation::Vertical,2);
+    context_stack.add_named(&file_items,Some("file"));
     context_stack.set_vhomogeneous(false);context_stack.set_hhomogeneous(true);
     context_stack.set_transition_type(gtk::StackTransitionType::None);
     let context_items = GtkBox::new(Orientation::Vertical, 2);
@@ -450,7 +496,7 @@ fn build(app: &Application) {
         let button=context_row(name,"view-sort-ascending-symbolic",false);
         let sort_grid=grid.clone();
         let sort_registry=icon_registry.clone();
-        let sort_context=context.clone();
+        let sort_context=context.clone();let sort_dir=directory.clone();let sort_status=message.clone();
         button.connect_clicked(move |_|{
             let mut rows=sort_registry.borrow_mut();
             rows.sort_by(|(a,_),(b,_)|{
@@ -464,13 +510,9 @@ fn build(app: &Application) {
                 };
                 order.then_with(||a.cmp(b))
             });
-            while let Some(child)=sort_grid.first_child(){
-                if let Ok(row)=child.downcast::<gtk::FlowBoxChild>(){
-                    row.set_child(None::<&gtk::Widget>);
-                    sort_grid.remove(&row);
-                }else{break;}
-            }
-            for (_,icon) in rows.iter(){sort_grid.insert(icon,-1);}
+            std::mem::drop(rows);
+            reorder_grid(&sort_grid,&sort_registry);
+            persist_order(&sort_dir,&sort_registry,&sort_status);
             sort_context.set_visible(false);
         });
         sort_items.append(&button);
@@ -525,6 +567,70 @@ fn build(app: &Application) {
         button.connect_clicked(move |_|{close.set_visible(false);let _=Command::new("melania-settings").arg(page).spawn();});
         context_items.append(&button);
     }
+    // File context is separate from the empty-desktop menu.
+    let target:Rc<RefCell<Option<PathBuf>>>=Rc::new(RefCell::new(None));
+    let file_title=Label::new(None);file_title.set_max_width_chars(28);file_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    file_title.add_css_class("melania-context-file-title");file_items.append(&file_title);
+    file_items.append(&gtk::Separator::new(Orientation::Horizontal));
+    for (title,icon,action) in [
+        ("Apri","document-open-symbolic",0),("Copia","edit-copy-symbolic",1),
+        ("Crea collegamento","emblem-symbolic-link",2),("Sposta prima","go-up-symbolic",3),
+        ("Sposta dopo","go-down-symbolic",4),("Sposta nel Cestino","user-trash-symbolic",5)]{
+        let button=context_row(title,icon,false);
+        let selected=selected.clone();let target=target.clone();let context=context.clone();
+        let directory=directory.clone();let status=message.clone();let registry=icon_registry.clone();let grid=grid.clone();
+        button.connect_clicked(move |_|{
+            context.set_visible(false);
+            let Some(path)=target.borrow().clone() else{return;};
+            match action{
+                0=>{if let Err(error)=Command::new("xdg-open").arg(&path).spawn(){status.set_text(&error.to_string());}},
+                1=>{
+                    let paths=selected.borrow().paths().take(256).map(gio::File::for_path).collect::<Vec<_>>();
+                    if let Some(display)=gdk::Display::default(){
+                        let list=gdk::FileList::from_array(&paths);
+                        if display.clipboard().set_content(Some(&gdk::ContentProvider::for_value(&list.to_value()))).is_ok(){
+                            status.set_text("Elementi copiati negli appunti");
+                        }
+                    }
+                }
+                2=>match melania_desktop_core::create_shortcut(&directory,&path){
+                    Ok(_)=>reload_icons(&grid,&directory,&status,&selected,&registry),
+                    Err(error)=>status.set_text(&format!("Collegamento: {error}")),
+                },
+                3|4=>{
+                    let mut rows=registry.borrow_mut();
+                    if let Some(index)=rows.iter().position(|(p,_)|p==&path){
+                        let other=if action==3{index.saturating_sub(1)}else{(index+1).min(rows.len()-1)};
+                        rows.swap(index,other);
+                    }
+                    std::mem::drop(rows);reorder_grid(&grid,&registry);persist_order(&directory,&registry,&status);
+                }
+                5=>{
+                    // Use the recoverable system trash; never fall back to unlink.
+                    let paths=selected.borrow().paths().take(72).cloned().collect::<Vec<_>>();
+                    let (send,recv)=std::sync::mpsc::channel();
+                    std::thread::spawn(move ||{
+                        let mut failed=0;let mut done=0;
+                        for item in paths{
+                            if gio::File::for_path(item).trash(None::<&gio::Cancellable>).is_ok(){done+=1;}else{failed+=1;}
+                        }
+                        let _=send.send((done,failed));
+                    });
+                    let status=status.clone();
+                    gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
+                        match recv.try_recv(){
+                            Ok((done,failed))=>status.set_text(&format!("Nel Cestino: {done} · Non spostati: {failed}")),
+                            Err(std::sync::mpsc::TryRecvError::Empty)=>return gtk::glib::ControlFlow::Continue,
+                            Err(_)=>status.set_text("Operazione interrotta"),
+                        }
+                        gtk::glib::ControlFlow::Break
+                    });
+                }
+                _=>{}
+            }
+        });
+        file_items.append(&button);
+    }
     context_stack.set_visible_child_name("main");
     context.append(&context_stack);
     let menu_click = gtk::GestureClick::new();
@@ -532,6 +638,7 @@ fn build(app: &Application) {
     menu_click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let menu=context.clone();
     let menu_desktop=overlay.clone();
+    let menu_registry=icon_registry.clone();let menu_selected=selected.clone();
     menu_click.connect_pressed(move |gesture, _, x, y| {
         let control=std::env::var_os("MELANIA_CONTROL_SOCKET").map(PathBuf::from);
         if let Some(path)=control.filter(|p|p.is_absolute()){
@@ -541,7 +648,15 @@ fn build(app: &Application) {
             }
         }
         show_icons.set_active(layer.is_visible());
-        context_stack.set_visible_child_name("main");
+        if let Some(path)=picked_icon(&menu_desktop,&menu_registry,x,y){
+            if !menu_selected.borrow().is_selected(&path){menu_selected.borrow_mut().select(path.clone(),false);}
+            repaint_selection(&menu_selected,&menu_registry);
+            file_title.set_text(&path.file_name().unwrap_or_default().to_string_lossy());
+            *target.borrow_mut()=Some(path);
+            context_stack.set_visible_child_name("file");
+        }else{
+            *target.borrow_mut()=None;context_stack.set_visible_child_name("main");
+        }
         let theme=melania_config::load().unwrap_or_default();
         if theme.appearance_theme()=="light"{menu.add_css_class("melania-context-light");}else{menu.remove_css_class("melania-context-light");}
         menu.set_margin_start((x as i32).clamp(0,(menu_desktop.width()-290).max(0)));
@@ -552,6 +667,42 @@ fn build(app: &Application) {
     });
     overlay.add_controller(menu_click);
 
+    // Rubber-band selection: native GTK gesture on blank desktop only.
+    let band=GtkBox::new(Orientation::Vertical,0);band.add_css_class("melania-selection-band");
+    band.set_halign(Align::Start);band.set_valign(Align::Start);band.set_can_target(false);band.set_visible(false);
+    overlay.add_overlay(&band);
+    let drag=gtk::GestureDrag::new();drag.set_button(1);drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let initial:Rc<RefCell<Option<(f64,f64,Selection)>>>=Rc::new(RefCell::new(None));
+    let moved=Rc::new(Cell::new(false));
+    let origin=initial.clone();let desk=overlay.clone();let icons=icon_registry.clone();let selection=selected.clone();let menu=context.clone();
+    drag.connect_drag_begin(move |gesture,x,y|{
+        if menu.is_visible() || picked_icon(&desk,&icons,x,y).is_some(){
+            gesture.set_state(gtk::EventSequenceState::Denied);return;
+        }
+        let baseline=if gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK){selection.borrow().clone()}else{Selection::default()};
+        *origin.borrow_mut()=Some((x,y,baseline));
+    });
+    let origin=initial.clone();let rect=band.clone();let desk=overlay.clone();let icons=icon_registry.clone();let selection=selected.clone();let motion=moved.clone();
+    drag.connect_drag_update(move |gesture,dx,dy|{
+        let state=origin.borrow();let Some((x,y,baseline))=state.as_ref() else{return;};
+        if !motion.get() && dx.abs().max(dy.abs())<5.0{return;}
+        motion.set(true);gesture.set_state(gtk::EventSequenceState::Claimed);
+        let left=x.min(x+dx).max(0.0);let top=y.min(y+dy).max(0.0);
+        let right=x.max(x+dx).min(desk.width() as f64);let bottom=y.max(y+dy).min(desk.height() as f64);
+        rect.set_margin_start(left as i32);rect.set_margin_top(top as i32);
+        rect.set_size_request((right-left).max(1.0) as i32,(bottom-top).max(1.0) as i32);rect.set_visible(true);
+        let hits=icons.borrow().iter().filter_map(|(path,button)|{
+            let bounds=button.compute_bounds(&desk)?;
+            ((bounds.x() as f64)<right && (bounds.y() as f64)<bottom &&
+                (bounds.x()+bounds.width()) as f64>left && (bounds.y()+bounds.height()) as f64>top).then(||path.clone())
+        }).collect::<Vec<_>>();
+        selection.borrow_mut().rubberband(baseline,hits);
+        repaint_selection(&selection,&icons);
+    });
+    let origin=initial.clone();let rect=band.clone();
+    drag.connect_drag_end(move |_,_,_|{origin.borrow_mut().take();rect.set_visible(false);});
+    overlay.add_controller(drag);
+
     // The background is a layer-shell surface, not labwc's root window.
     // Send an explicit close (never toggle) on an empty desktop click.
     // A click on a file icon or context-menu button keeps its normal action.
@@ -561,8 +712,10 @@ fn build(app: &Application) {
     let background=overlay.clone();
     let minimizing=Rc::new(Cell::new(false));
     let close_context=context.clone();
-    desktop_click.connect_pressed(move |_,count,x,y|{
-        if count!=1 {return;}
+    let reset=moved.clone();desktop_click.connect_pressed(move |_,_,_,_|reset.set(false));
+    let selected_background=selected.clone();let icons_background=icon_registry.clone();
+    desktop_click.connect_released(move |gesture,count,x,y|{
+        if count!=1 || moved.get() {return;}
         eprintln!("MELANIA_DESKTOP_PRIMARY_PRESS x={x:.0} y={y:.0}");
         let mut widget=background.pick(x,y,gtk::PickFlags::DEFAULT)
             .unwrap_or_else(||background.clone().upcast::<gtk::Widget>());
@@ -574,6 +727,9 @@ fn build(app: &Application) {
             widget=parent;
         }
         close_context.set_visible(false);
+        if !gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK){
+            selected_background.borrow_mut().clear();repaint_selection(&selected_background,&icons_background);
+        }
         let Some(control)=std::env::var_os("MELANIA_CONTROL_SOCKET").filter(|p|!p.is_empty()) else {return;};
         let control=PathBuf::from(control);
         if !control.is_absolute() {return;}

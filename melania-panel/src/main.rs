@@ -1679,6 +1679,60 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
     box_running
 }
 
+/// Compact live window overview, using the same session-scoped IDs as the taskbar.
+fn window_overview()->gtk::MenuButton{
+    let toggle=gtk::MenuButton::new();
+    toggle.set_child(Some(&Image::from_icon_name("view-grid-symbolic")));
+    toggle.add_css_class("melania-tray-button");toggle.set_tooltip_text(Some("Finestre aperte"));
+    let popup=gtk::Popover::new();popup.add_css_class("melania-workspace-popover");
+    let list=GtkBox::new(Orientation::Vertical,4);list.add_css_class("melania-window-overview");
+    let scroll=gtk::ScrolledWindow::new();scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
+    scroll.set_max_content_height(420);scroll.set_propagate_natural_height(true);scroll.set_min_content_width(280);
+    scroll.set_child(Some(&list));popup.set_child(Some(&scroll));toggle.set_popover(Some(&popup));
+    let busy=Rc::new(Cell::new(false));
+    let path=std::env::var_os(SOCKET_ENV).map(PathBuf::from);
+    let list_refresh=list.clone();let popup_refresh=popup.clone();
+    popup.connect_show(move |_|{
+        if busy.replace(true){return;}
+        while let Some(child)=list_refresh.first_child(){list_refresh.remove(&child);}
+        list_refresh.append(&label("Caricamento finestre…","melania-sub"));
+        let endpoint=path.clone();let worker_path=path.clone();
+        let list=list_refresh.clone();let busy=busy.clone();let popup=popup_refresh.clone();
+        let (send,recv)=std::sync::mpsc::channel();
+        thread::spawn(move ||{
+            let result=worker_path.as_ref().and_then(|p|control_request(p,WindowCommand::List).ok());
+            let _=send.send(result);
+        });
+        glib::timeout_add_local(Duration::from_millis(75),move ||{
+            let windows=match recv.try_recv(){
+                Ok(result)=>result,
+                Err(std::sync::mpsc::TryRecvError::Empty)=>return glib::ControlFlow::Continue,
+                Err(_)=>None,
+            };
+            busy.set(false);
+            while let Some(child)=list.first_child(){list.remove(&child);}
+            let Some(windows)=windows else{list.append(&label("Servizio finestre non disponibile","melania-sub"));return glib::ControlFlow::Break;};
+            if windows.is_empty(){list.append(&label("Nessuna finestra aperta","melania-sub"));}
+            for window in windows.into_iter().take(100){
+                let button=Button::new();button.add_css_class("melania-action");
+                let row=GtkBox::new(Orientation::Horizontal,8);let icon=taskbar_app_icon(&window.app_id);icon.set_pixel_size(26);row.append(&icon);
+                let texts=GtkBox::new(Orientation::Vertical,2);
+                let title=label(&window.title,"melania-row-text");title.set_max_width_chars(32);title.set_ellipsize(gtk::pango::EllipsizeMode::End);texts.append(&title);
+                texts.append(&label(if window.minimized{"Minimizzata"}else if window.active{"Attiva"}else{"Aperta"},"melania-sub"));
+                row.append(&texts);button.set_child(Some(&row));
+                let path=endpoint.clone();let popup=popup.clone();let id=window.id;
+                button.connect_clicked(move |_|{
+                    popup.popdown();
+                    if let Some(path)=path.clone(){thread::spawn(move ||{if let Err(error)=control_request(&path,WindowCommand::Activate(id)){eprintln!("Melania overview: {error}");}});}
+                });
+                list.append(&button);
+            }
+            glib::ControlFlow::Break
+        });
+    });
+    toggle
+}
+
 /// A single taskbar icon opens all configured virtual desktops.
 /// The compositor owns the active-workspace state, not button-click guesses.
 fn workspace_switcher() -> gtk::MenuButton {
@@ -2041,6 +2095,7 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     trailing.set_valign(gtk::Align::Center);
     bar.append(&trailing);
     // Keep the desktop switcher beside the tray instead of centered on the bar.
+    trailing.append(&window_overview());
     trailing.append(&workspace_switcher());
     // Exact Melania compact symbolic glyphs: no glossy 96px app icon tiles.
     let status=Button::new();status.add_css_class("melania-system");
