@@ -54,6 +54,8 @@ jobs:
           grep -q "^MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true$" reports/labwc-deb/installed-session.log
           grep -q "^MELANIA_LABWC_REAL_DESKTOP_CLICK_PASS=true$" reports/labwc-deb/installed-session.log
           grep -q "^MELANIA_LABWC_REAL_DESKTOP_RESTORE_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_DESKTOP_CONTEXT_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_START_FOLDER_PASS=true$" reports/labwc-deb/installed-session.log
           cp reports/melania-labwc-live-session.png reports/melania-labwc-session.log reports/labwc-deb/
           sudo apt-get remove -y melania-desktop-preview
           trap - EXIT
