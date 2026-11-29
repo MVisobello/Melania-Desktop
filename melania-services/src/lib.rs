@@ -257,8 +257,18 @@ pub fn parse_paired_devices(text:&str)->Result<Vec<QuickDevice>> {
     }
     bounded_devices(devices)
 }
+pub fn parse_bluetooth_inventory(paired:&str,connected:&str)->Result<Vec<QuickDevice>> {
+    let mut devices=parse_paired_devices(paired)?;
+    let connected=parse_paired_devices(connected)?;
+    for device in &mut devices {
+        device.active=connected.iter().any(|d|d.id.eq_ignore_ascii_case(&device.id));
+    }
+    Ok(devices)
+}
 pub fn paired_bluetooth_devices()->Result<Vec<QuickDevice>> {
-    parse_paired_devices(&command("bluetoothctl",&["devices","Paired"])?)
+    let paired=command("bluetoothctl",&["devices","Paired"])?;
+    let connected=command("bluetoothctl",&["devices","Connected"])?;
+    parse_bluetooth_inventory(&paired,&connected)
 }
 pub fn connect_paired_bluetooth(id:&str)->Result<()> {
     if !valid_mac(id) || !paired_bluetooth_devices()?.iter().any(|d|d.id==id) {
@@ -342,6 +352,16 @@ mod tests {
         let sinks=parse_audio_sinks("42\talsa_output.usb-Headset\tPipeWire\ts16le","alsa_output.usb-Headset").unwrap();
         assert!(sinks[0].active);
         assert!(parse_audio_sinks("42\t--help\tPipeWire","--help").is_err());
+    }
+    #[test] fn bluetooth_inventory_marks_only_connected_paired_devices() {
+        let paired="Device AA:BB:CC:DD:EE:FF Headphones\nDevice 00:11:22:33:44:55 Keyboard";
+        let connected="Device aa:bb:cc:dd:ee:ff Headphones\nDevice 12:34:56:78:90:AB Other";
+        let devices=parse_bluetooth_inventory(paired,connected).unwrap();
+        assert_eq!(devices.len(),2);
+        assert!(devices[0].active);
+        assert!(!devices[1].active);
+        assert!(parse_bluetooth_inventory(paired,"").unwrap().iter().all(|d|!d.active));
+        assert!(parse_bluetooth_inventory(paired,"invalid response").is_err());
     }
     #[test] fn brightness_parsing() {
         assert_eq!(parse_brightness("intel_backlight,backlight,200,1200,17%").unwrap(),17);

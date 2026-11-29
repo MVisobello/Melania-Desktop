@@ -17,7 +17,23 @@ class QuickControls(unittest.TestCase):
         self.assertIn("requested==actual",QUICK)
         self.assertIn("actual==requested",QUICK)
         self.assertIn("Aggiorna stato",QUICK)
-        self.assertIn("w.connect_map",QUICK)
+        self.assertIn('gio::SimpleAction::new("refresh-quick-controls",None)',QUICK)
+        self.assertIn('refresh_action.connect_activate',QUICK)
+        self.assertIn('w.add_action(&refresh_action)',QUICK)
+        self.assertIn('manual.activate(None)',QUICK)
+        self.assertNotIn('w.connect_map',QUICK)
+    def test_each_reveal_refreshes_but_conceal_and_already_open_do_not(self):
+        reveal=PANEL.split("fn present_popup_surface(",1)[1].split("fn toggle_surface(",1)[0]
+        hide=PANEL.split("fn hide_popup_surface(",1)[1].split("fn present_popup_surface(",1)[0]
+        self.assertLess(reveal.index("let was_open=popup_is_open(w)"),reveal.index("w.remove_css_class"))
+        self.assertLess(reveal.index("if !was_open"),reveal.index('w.lookup_action("refresh-quick-controls")'))
+        self.assertIn("action.activate(None)",reveal)
+        self.assertNotIn("refresh-quick-controls",hide)
+        self.assertNotIn("w.set_visible(false)",reveal)
+    def test_bluetooth_reads_real_connected_inventory(self):
+        self.assertIn('["devices","Connected"]',SERVICES)
+        self.assertIn("parse_bluetooth_inventory(&paired,&connected)",SERVICES)
+        self.assertIn("eq_ignore_ascii_case(&device.id)",SERVICES)
     def test_power_and_mute_use_live_adapters(self):
         self.assertIn('["set-mute", "@DEFAULT_AUDIO_SINK@"',SERVICES)
         self.assertIn('command("powerprofilesctl", &["list"])',SERVICES)
