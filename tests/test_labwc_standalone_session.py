@@ -189,6 +189,11 @@ class LabwcStandaloneSession(unittest.TestCase):
         source=smoke.read_text()
         self.assertIn("MELANIA_LABWC_REAL_PANEL_CRASH_RECOVERY_PASS=true",source)
         self.assertIn("MELANIA_LABWC_REAL_LOGOUT_PASS=true",source)
+        self.assertIn("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true",source)
+        self.assertIn('Path(f"/proc/{pid}/environ").read_bytes()',source)
+        self.assertIn("host and guest and host!=guest",source)
+        ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
+        self.assertIn("grep -q '^MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true$'",ci)
 
     def test_labwc_shortcuts_and_isolated_config_are_well_formed(self):
         xml=ET.parse(ROOT/"integration/labwc/rc.xml").getroot()

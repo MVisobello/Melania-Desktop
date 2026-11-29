@@ -80,8 +80,12 @@ if (( ! display_ready )); then
   exit 1
 fi
 export DISPLAY=":$(cat "$temp/display-number")"
-dbus-run-session -- \
-  bash "$ROOT/scripts/melania-labwc-session" --nested-test \
+# Emulate launching from Cinnamon: the caller has a genuine existing
+# session bus. Keep its address in the private CI directory for comparison.
+dbus-run-session -- bash -c '
+  printf "%s\n" "$DBUS_SESSION_BUS_ADDRESS" > "$1"
+  exec bash "$2" --nested-test
+' melania-host-bus "$temp/host-bus" "$ROOT/scripts/melania-labwc-session" \
   >"$temp/session.log" 2>&1 &
 pid=$!
 
@@ -238,6 +242,21 @@ panel_pid="$(sed -n 's/^MELANIA_LABWC_SERVICE_STARTED=panel pid=//p' "$temp/sess
    -r "/proc/$panel_pid/comm" &&
    "$(cat "/proc/$panel_pid/comm")" == "melania-panel" ]] ||
   { echo "MELANIA_LABWC_SMOKE_FAIL=panel_crash_target_invalid" >&2; exit 1; }
+# Check the actual running GTK panel, not just an environment mock or
+# the fact that dbus-run-session was invoked. Do not print bus addresses.
+python3 - "$panel_pid" "$temp/host-bus" <<'PYBUS'
+from pathlib import Path
+import sys
+pid=int(sys.argv[1])
+host=Path(sys.argv[2]).read_bytes().strip()
+env=dict(item.split(b"=",1) for item in
+         Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+         if b"=" in item)
+guest=env.get(b"DBUS_SESSION_BUS_ADDRESS",b"")
+assert host and guest and host!=guest, "Melania panel inherited the host D-Bus"
+assert env.get(b"MELANIA_NESTED_SESSION")==b"1", "panel not in nested session"
+print("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true")
+PYBUS
 kill -TERM "$panel_pid"
 recovery=0
 for _ in {1..95}; do
