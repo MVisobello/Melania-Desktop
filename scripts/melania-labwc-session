@@ -89,12 +89,17 @@ case "$MODE" in
     if [[ "$MODE" == --run || "$MODE" == --run-in-bus ]]; then
       check_login_tools
     fi
+    # Always isolate a nested preview, even when the caller already has
+    # a Cinnamon/XFCE D-Bus address. The supervisor updates activation
+    # environment variables; never send those updates to the host bus.
+    if [[ "$MODE" == --nested-test ]]; then
+      exec dbus-run-session -- bash "$ROOT/scripts/melania-labwc-session" --nested-in-bus
+    fi
     if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-      if [[ "$MODE" == --run || "$MODE" == --run-in-bus ]]; then
+      if [[ "$MODE" == --run ]]; then
         exec dbus-run-session -- bash "$ROOT/scripts/melania-labwc-session" --run-in-bus
-      else
-        exec dbus-run-session -- bash "$ROOT/scripts/melania-labwc-session" --nested-in-bus
       fi
+      fail "bus D-Bus della sessione non disponibile"
     fi
     check_staged_apps
     export MELANIA_ROOT="$ROOT"

@@ -48,8 +48,10 @@ def parse_list(output: str) -> list[tuple[str, str]]:
         if any(c in app + title for c in "\r\n\0"):
             continue
         windows.append((app, title))
-        if len(windows) >= MAX_WINDOWS:
-            break
+        if len(windows) > MAX_WINDOWS:
+            # A truncated list cannot prove that a selector is unique.
+            # Refuse the snapshot rather than target a hidden duplicate.
+            raise RuntimeError("Troppe finestre Wayland per una selezione sicura")
     return windows
 
 def is_private_runtime(path: Path) -> bool:
@@ -79,9 +81,17 @@ class Bridge:
                               check=False)
             if result.returncode:
                 raise RuntimeError("Impossibile leggere le finestre Wayland di labwc")
+            listed = parse_list(result.stdout)
+            previous_counts = Counter((app, title) for _, app, title in self.rows)
+            next_counts = Counter(listed)
+            # wlrctl exposes text selectors, not stable toplevel handles.
+            # When a group of identical windows gains or loses members,
+            # none of its old ordinal IDs can be trusted to target a window.
+            self.ids = {key: val for key, val in self.ids.items()
+                        if previous_counts[key[:2]] == next_counts[key[:2]]}
             counts: Counter[tuple[str, str]] = Counter()
             current = []
-            for app, title in parse_list(result.stdout):
+            for app, title in listed:
                 counts[(app, title)] += 1
                 identity = (app, title, counts[(app, title)])
                 if identity not in self.ids:
