@@ -385,6 +385,63 @@ fn build(app: &Application) {
     });
     overlay.add_controller(menu_click);
 
+    // The background is a layer-shell surface, not labwc's root window.
+    // Send an explicit close (never toggle) on an empty desktop click.
+    // A click on a file icon or context-menu button keeps its normal action.
+    let desktop_click=gtk::GestureClick::new();
+    desktop_click.set_button(1);
+    desktop_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let background=overlay.clone();
+    let minimizing=Rc::new(Cell::new(false));
+    desktop_click.connect_released(move |_,count,x,y|{
+        if count!=1 {return;}
+        let Some(mut widget)=background.pick(x,y,gtk::PickFlags::DEFAULT) else {return;};
+        loop {
+            if widget.has_css_class("melania-desktop-icon") ||
+                widget.is::<gtk::Button>() || widget.is::<gtk::Popover>() {return;}
+            if widget==background.clone().upcast::<gtk::Widget>() {break;}
+            let Some(parent)=widget.parent() else {return;};
+            widget=parent;
+        }
+        let Some(control)=std::env::var_os("MELANIA_CONTROL_SOCKET").filter(|p|!p.is_empty()) else {return;};
+        let control=PathBuf::from(control);
+        if !control.is_absolute() {return;}
+        let panel=control.with_extension("start.sock");
+        if let Ok(socket)=std::os::unix::net::UnixDatagram::unbound(){
+            let _=socket.set_nonblocking(true);
+            if let Err(error)=socket.send_to(b"CLOSE_OVERLAYS",&panel){
+                eprintln!("Melania desktop dismissal: {error}");
+            }
+        }
+        // Only labwc uses this foreign-toplevel command. It affects normal
+        // windows in this Wayland session, never Xfce or the host X display.
+        if std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()!=Ok("labwc")
+            || minimizing.replace(true) {return;}
+        let (sender,receiver)=std::sync::mpsc::channel();
+        std::thread::spawn(move ||{
+            let result=Command::new("timeout")
+                .args(["2s","wlrctl","toplevel","minimize","state:unminimized"])
+                .output();
+            let _=sender.send(result);
+        });
+        let busy=minimizing.clone();
+        gtk::glib::timeout_add_local(Duration::from_millis(50),move ||{
+            match receiver.try_recv(){
+                Ok(Ok(output))=>{
+                    if !output.status.success(){
+                        eprintln!("Melania desktop minimize: {}",String::from_utf8_lossy(&output.stderr));
+                    }
+                }
+                Ok(Err(error))=>eprintln!("Melania desktop minimize: {error}"),
+                Err(std::sync::mpsc::TryRecvError::Empty)=>return gtk::glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>{},
+            }
+            busy.set(false);
+            gtk::glib::ControlFlow::Break
+        });
+    });
+    overlay.add_controller(desktop_click);
+
     // Live desktop: changes made by other applications appear without restart.
     let file = gio::File::for_path(&directory);
     if let Ok(monitor) = file.monitor_directory(gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>) {
