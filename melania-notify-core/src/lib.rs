@@ -100,6 +100,11 @@ impl Store {
     }
 }
 
+/// Quiet mode suppresses visual attention, not delivery, history or read state.
+pub fn visible_unread_count(unread:u32,quiet:bool)->u32 {
+    if quiet {0} else {unread}
+}
+
 pub fn snapshot_path() -> io::Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR mancante"))?;
@@ -136,6 +141,16 @@ pub fn read_snapshot(path: &Path) -> io::Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn quiet_mode_hides_indicator_without_marking_notifications_read() {
+        let mut store=Store::default();
+        store.notify(0,"Mail","New","Body");
+        let before=store.snapshot();
+        assert_eq!(visible_unread_count(store.unread_count() as u32,true),0);
+        assert_eq!(store.snapshot().generation,before.generation);
+        assert_eq!(store.snapshot().notifications,before.notifications);
+        assert_eq!(visible_unread_count(store.unread_count() as u32,false),1);
+        assert_eq!(visible_unread_count(0,false),0);
+    }
     #[test] fn replace_and_close() {
         let mut store=Store::default();
         let id=store.notify(0,"Files","Copia","In corso");
