@@ -127,12 +127,18 @@ fn layout_icons(grid:&Fixed,registry:&IconRegistry,directory:&Path){
     let positions=position_path().map(|p|melania_desktop_core::load_icon_positions(&p,directory)).unwrap_or_default();
     let mut occupied=Vec::<(i32,i32)>::new();
     let overlaps=|x:i32,y:i32,used:&[(i32,i32)]|used.iter().any(|&(a,b)|(a-x).abs()<116&&(b-y).abs()<118);
-    for (index,(path,icon)) in registry.borrow().iter().enumerate(){
+    for (path,icon) in registry.borrow().iter(){
         let saved=positions.get(path).map(|&(x,y)|melania_desktop_core::clamp_icon_position(x,y,width,height));
         let pos=saved.filter(|&(x,y)|!overlaps(x,y,&occupied)).or_else(||
             (0..rows*columns).map(|i|((i/rows) as i32*116,(i%rows) as i32*118)).find(|&(x,y)|!overlaps(x,y,&occupied))
-        ).unwrap_or_else(||melania_desktop_core::clamp_icon_position((index/rows) as i32*116,(index%rows) as i32*118,width,height));
-        occupied.push(pos);
+        );
+        let Some(pos)=pos else{
+            // The desktop cannot fit every icon at small resolutions.
+            // Keep the remaining files accessible from Files, never overlap.
+            if icon.parent().is_some(){grid.remove(icon);}
+            icon.set_visible(false);continue;
+        };
+        icon.set_visible(true);occupied.push(pos);
         if icon.parent().is_some(){grid.move_(icon,f64::from(pos.0),f64::from(pos.1));}
         else{grid.put(icon,f64::from(pos.0),f64::from(pos.1));}
     }
@@ -146,9 +152,10 @@ fn place_icon(grid:&Fixed,registry:&IconRegistry,directory:&Path,path:&Path,x:f6
     let (w,h)=icon_area(grid);
     let (x,y)=melania_desktop_core::clamp_icon_position(x as i32-58,y as i32-59,w,h);
     let rows=registry.borrow();
-    let Some((_,icon))=rows.iter().find(|(p,_)|p==path) else{return false;};
+    let Some((_,icon))=rows.iter().find(|(p,b)|p==path&&b.parent().is_some()) else{return false;};
     let mut positions=melania_desktop_core::IconPositions::new();
     for (p,button) in rows.iter(){
+        if button.parent().is_none(){continue;}
         let (a,b)=grid.child_position(button);
         if p!=path&&(a as i32-x).abs()<116&&(b as i32-y).abs()<118{
             status.set_text("Scegli una posizione libera.");return false;
@@ -157,6 +164,9 @@ fn place_icon(grid:&Fixed,registry:&IconRegistry,directory:&Path,path:&Path,x:f6
     }
     positions.insert(path.to_path_buf(),(x,y));
     let Some(file)=position_path() else{return false;};
+    // Preserve positions of icons temporarily off-screen after an output resize.
+    let old=melania_desktop_core::load_icon_positions(&file,directory);
+    for (p,button) in rows.iter(){if button.parent().is_none(){if let Some(pos)=old.get(p){positions.insert(p.clone(),*pos);}}}
     if let Err(error)=melania_desktop_core::save_icon_positions(&file,directory,&positions){
         status.set_text(&format!("Posizione: {error}"));return false;
     }
@@ -200,7 +210,7 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
     let text = Label::new(Some(&name));
     text.set_max_width_chars(15);
     text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    text.set_wrap(true);
+    text.set_wrap(true);text.set_lines(2);
     text.set_justify(gtk::Justification::Center);
     text.add_css_class("melania-desktop-caption");
     content.append(&text);
@@ -735,6 +745,7 @@ fn build(app: &Application) {
         rect.set_margin_start(left as i32);rect.set_margin_top(top as i32);
         rect.set_size_request((right-left).max(1.0) as i32,(bottom-top).max(1.0) as i32);rect.set_visible(true);
         let hits=icons.borrow().iter().filter_map(|(path,button)|{
+            if !button.is_visible() || button.parent().is_none(){return None;}
             let bounds=button.compute_bounds(&desk)?;
             ((bounds.x() as f64)<right && (bounds.y() as f64)<bottom &&
                 (bounds.x()+bounds.width()) as f64>left && (bounds.y()+bounds.height()) as f64>top).then(||path.clone())
