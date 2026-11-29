@@ -6,6 +6,9 @@ on:
       - scripts/smoke-melania-labwc.sh
       - scripts/melania-labwc-*
       - melania-panel/**
+      - melania-files/**
+      - branding/window_controls.rs
+      - branding/window-chrome-win7.css
       - melania-desktop-surface/**
       - melania-notify-core/**
       - melania-services/**
