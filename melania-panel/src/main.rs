@@ -885,33 +885,35 @@ fn quick_service_async<T: Send + 'static>(
 type QuickRefresh = Rc<dyn Fn()>;
 
 fn binary(parent:&GtkBox,title:&'static str,getter:fn()->services::Result<bool>,setter:fn(bool)->services::Result<()>,status:&Label)->QuickRefresh{
-    let b=Button::new();b.add_css_class("melania-action");
-    let row=GtkBox::new(Orientation::Horizontal,8);
+    let b=Button::new();b.add_css_class("melania-action");b.add_css_class("melania-quick-tile");b.set_hexpand(true);
+    let row=GtkBox::new(Orientation::Horizontal,10);
     let icon=Image::from_icon_name(match title {
-        "Wi-Fi"=>"network-wireless", "Bluetooth"=>"bluetooth-active",
-        "Audio muto"=>"audio-volume-muted", _=>"preferences-system"
+        "Wi-Fi"=>"network-wireless-symbolic", "Bluetooth"=>"bluetooth-active-symbolic",
+        "Audio muto"=>"audio-volume-muted-symbolic", _=>"preferences-system-symbolic"
     });
     icon.set_pixel_size(23);row.append(&icon);
-    let caption=Label::new(Some(title));caption.set_xalign(0.0);row.append(&caption);
+    let text=GtkBox::new(Orientation::Vertical,2);text.set_hexpand(true);
+    let heading=label(title,"melania-quick-tile-title");text.append(&heading);
+    let caption=label("Verifica…","melania-quick-tile-state");text.append(&caption);row.append(&text);
     b.set_child(Some(&row));b.set_sensitive(false);
-    caption.set_text(&format!("{title} · Da verificare"));
     let busy=Rc::new(Cell::new(false));
     let refresh:QuickRefresh={
         let button=b.clone();let caption=caption.clone();let busy=busy.clone();
         Rc::new(move || {
             if busy.replace(true){return;}
             button.set_sensitive(false);
-            caption.set_text(&format!("{title} · Verifica…"));
+            caption.set_text("Verifica…");
             let button=button.clone();let caption=caption.clone();let busy=busy.clone();
             quick_service_async(title,getter,move |result|{
                 busy.set(false);
                 match result{
                     Ok(active)=>{
-                        caption.set_text(&format!("{title} · {}",if active{"Attivo"}else{"Spento"}));
+                        caption.set_text(if active{"Attivo"}else{"Spento"});
+                        if active{button.add_css_class("melania-quick-active");}else{button.remove_css_class("melania-quick-active");}
                         button.set_tooltip_text(None);button.set_sensitive(true);
                     }
                     Err(error)=>{
-                        caption.set_text(&format!("{title} · Non disponibile"));
+                        caption.set_text("Non disponibile");button.remove_css_class("melania-quick-active");
                         button.set_tooltip_text(Some(&error.to_string()));
                     }
                 }
@@ -932,12 +934,13 @@ fn binary(parent:&GtkBox,title:&'static str,getter:fn()->services::Result<bool>,
             busy.set(false);
             match result{
                 Ok((requested,actual))=>{
-                    caption.set_text(&format!("{title} · {}",if actual{"Attivo"}else{"Spento"}));
+                    caption.set_text(if actual{"Attivo"}else{"Spento"});
+                    if actual{button.add_css_class("melania-quick-active");}else{button.remove_css_class("melania-quick-active");}
                     feedback.set_text(if requested==actual{"Impostazione verificata"}else{"Il sistema non ha applicato la richiesta"});
                     button.set_tooltip_text(None);button.set_sensitive(true);
                 }
                 Err(error)=>{
-                    caption.set_text(&format!("{title} · Stato da verificare"));
+                    caption.set_text("Da verificare");button.remove_css_class("melania-quick-active");
                     feedback.set_text(&format!("{title}: {error}"));
                     button.set_tooltip_text(Some(&error.to_string()));
                 }
@@ -947,11 +950,12 @@ fn binary(parent:&GtkBox,title:&'static str,getter:fn()->services::Result<bool>,
     parent.append(&b);refresh
 }
 fn slider(parent:&GtkBox,title:&'static str,get:fn()->services::Result<u8>,set:fn(u8)->services::Result<()>,status:&Label)->QuickRefresh{
-    let heading=label(title,"melania-sub");parent.append(&heading);
+    let heading=label(title,"melania-quick-slider-label");parent.append(&heading);
     let row=GtkBox::new(Orientation::Horizontal,8);
+    let icon=Image::from_icon_name(if title=="Volume"{"audio-volume-high-symbolic"}else{"display-brightness-symbolic"});icon.set_pixel_size(20);row.append(&icon);
     let scale=gtk::Scale::with_range(Orientation::Horizontal,0.0,100.0,1.0);
     scale.set_hexpand(true);scale.set_sensitive(false);scale.set_draw_value(true);
-    let apply=Button::with_label("Applica");apply.set_sensitive(false);
+    let apply=Button::from_icon_name("object-select-symbolic");apply.set_tooltip_text(Some("Applica valore"));apply.set_sensitive(false);
     let busy=Rc::new(Cell::new(false));
     let refresh:QuickRefresh={
         let scale=scale.clone();let apply=apply.clone();let heading=heading.clone();let busy=busy.clone();
@@ -1114,22 +1118,19 @@ fn quick_devices(parent:&GtkBox,title:&'static str,action:&'static str,
     row.append(&choices);row.append(&apply);parent.append(&row);refresh
 }
 fn quick_window(app:&Application, notifications:&ApplicationWindow)->ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],350,430,12,"melania-quick",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],390,420,12,"melania-quick",0);
     w.set_margin(Edge::Bottom,65);
     w.set_keyboard_mode(KeyboardMode::OnDemand);
-    let root=GtkBox::new(Orientation::Vertical,12);root.add_css_class("melania-panel");
+    let root=GtkBox::new(Orientation::Vertical,10);root.add_css_class("melania-panel");root.add_css_class("melania-quick-modern");
     if melania_config::load().unwrap_or_default().high_contrast {root.add_css_class("high-contrast");}
     let tabs=GtkBox::new(Orientation::Horizontal,6);
-    tabs.add_css_class("melania-tabs");
-    let notifications_button=Button::with_label("Notifiche");
+    tabs.add_css_class("melania-quick-header");
+    let notifications_button=Button::from_icon_name("preferences-system-notifications-symbolic");notifications_button.set_tooltip_text(Some("Apri notifiche"));
     notifications_button.add_css_class("melania-tab");
-    let current=Button::with_label("Area rapida");
-    current.add_css_class("melania-tab-selected");
-    current.set_sensitive(false);
+    let current=label("Impostazioni rapide","melania-quick-heading");current.set_hexpand(true);
     let other=notifications.clone();let myself=w.clone();
     notifications_button.connect_clicked(move |_| {hide_popup_surface(&myself);present_popup_surface(&other);});
-    tabs.append(&notifications_button);tabs.append(&current);root.append(&tabs);
-    root.append(&label("Rete e dispositivi", "melania-sub"));
+    tabs.append(&current);tabs.append(&notifications_button);root.append(&tabs);
     let row=GtkBox::new(Orientation::Horizontal,8);
     let feedback=label("Servizi Linux del dispositivo", "melania-status");
     let mut refreshers=vec![
@@ -1137,14 +1138,18 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
         binary(&row,"Bluetooth",services::bluetooth_enabled,services::set_bluetooth,&feedback),
     ];
     row.add_css_class("melania-toggle-row");root.append(&row);
-    refreshers.push(quick_devices(&root,"Reti Wi-Fi salvate","Connetti",services::wifi_profiles,services::activate_wifi_profile,&feedback));
-    refreshers.push(quick_devices(&root,"Bluetooth associati","Connetti",services::paired_bluetooth_devices,services::connect_paired_bluetooth,&feedback));
-    root.append(&label("Audio e schermo", "melania-sub"));
-    refreshers.push(quick_devices(&root,"Uscita audio","Seleziona",services::audio_sinks,services::select_audio_sink,&feedback));
-    refreshers.push(slider(&root,"Volume",services::volume,services::set_volume,&feedback));
-    refreshers.push(binary(&root,"Audio muto",services::audio_muted,services::set_audio_muted,&feedback));
-    refreshers.push(slider(&root,"Luminosità",services::brightness,services::set_brightness,&feedback));
-    refreshers.push(quick_power(&root,&feedback));
+    let second=GtkBox::new(Orientation::Horizontal,8);second.add_css_class("melania-quick-tiles");root.append(&second);
+    refreshers.push(binary(&second,"Audio muto",services::audio_muted,services::set_audio_muted,&feedback));
+    row.add_css_class("melania-quick-tiles");row.set_homogeneous(true);second.set_homogeneous(true);
+    let sliders=GtkBox::new(Orientation::Vertical,5);sliders.add_css_class("melania-quick-sliders");root.append(&sliders);
+    refreshers.push(slider(&sliders,"Volume",services::volume,services::set_volume,&feedback));
+    refreshers.push(slider(&sliders,"Luminosità",services::brightness,services::set_brightness,&feedback));
+    let details=gtk::Expander::new(Some("Reti, dispositivi e alimentazione"));details.add_css_class("melania-quick-details");
+    let details_body=GtkBox::new(Orientation::Vertical,8);details_body.add_css_class("melania-quick-details-body");details.set_child(Some(&details_body));root.append(&details);
+    refreshers.push(quick_devices(&details_body,"Reti Wi-Fi salvate","Connetti",services::wifi_profiles,services::activate_wifi_profile,&feedback));
+    refreshers.push(quick_devices(&details_body,"Bluetooth associati","Connetti",services::paired_bluetooth_devices,services::connect_paired_bluetooth,&feedback));
+    refreshers.push(quick_devices(&details_body,"Uscita audio","Seleziona",services::audio_sinks,services::select_audio_sink,&feedback));
+    refreshers.push(quick_power(&details_body,&feedback));
     let battery=label("Batteria · Da verificare","melania-sub");
     root.append(&battery);
     let battery_busy=Rc::new(Cell::new(false));
@@ -1171,13 +1176,13 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
         });
     });
     refreshers.push(battery_refresh);
-    let dnd=Button::with_label("Non disturbare: verifica…");
+    let dnd=Button::with_label("Non disturbare");dnd.add_css_class("melania-quick-tile");dnd.set_hexpand(true);
     dnd.set_sensitive(false);
     let dnd_refresh:QuickRefresh={
         let button=dnd.clone();
         Rc::new(move ||{
             match melania_config::load(){
-                Ok(p)=>{button.set_label(if p.do_not_disturb {"Non disturbare: attivo"}else{"Non disturbare: spento"});button.set_sensitive(true);button.set_tooltip_text(None);}
+                Ok(p)=>{button.set_label("Non disturbare");if p.do_not_disturb{button.add_css_class("melania-quick-active");}else{button.remove_css_class("melania-quick-active");}button.set_sensitive(true);button.set_tooltip_text(Some(if p.do_not_disturb{"Attivo"}else{"Spento"}));}
                 Err(error)=>{button.set_label("Non disturbare: non disponibile");button.set_sensitive(false);button.set_tooltip_text(Some(&error.to_string()));}
             }
         })
@@ -1197,7 +1202,7 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
         update_dnd();
     });
     refreshers.push(dnd_refresh);
-    let refresh_button=Button::with_label("Aggiorna stato");
+    let refresh_button=Button::from_icon_name("view-refresh-symbolic");refresh_button.set_tooltip_text(Some("Aggiorna stato"));
     let refreshers=Rc::new(refreshers);
     // Register an explicit window action rather than relying on GTK map,
     // which only runs on first presentation of a retained layer surface.
@@ -1206,10 +1211,12 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
     w.add_action(&refresh_action);
     let manual=refresh_action.clone();
     refresh_button.connect_clicked(move |_|{manual.activate(None);});
-    root.append(&refresh_button);
-    root.append(&dnd);
+    second.append(&dnd);
     feedback.set_wrap(true);feedback.set_max_width_chars(38);root.append(&feedback);
-    let setting=Button::with_label("Apri Impostazioni");setting.connect_clicked(|_|run("melania-settings"));root.append(&setting);
+    let footer=GtkBox::new(Orientation::Horizontal,8);footer.add_css_class("melania-quick-footer");
+    let filler=GtkBox::new(Orientation::Horizontal,0);filler.set_hexpand(true);footer.append(&filler);
+    footer.append(&refresh_button);
+    let setting=Button::from_icon_name("emblem-system-symbolic");setting.set_tooltip_text(Some("Apri Impostazioni"));setting.connect_clicked(|_|run("melania-settings"));footer.append(&setting);root.append(&footer);
     let scroll=gtk::ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
     scroll.set_child(Some(&root));w.set_child(Some(&scroll));w
@@ -1780,18 +1787,21 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
     let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],380,440,12,"melania-notifications",0);
     w.set_margin(Edge::Bottom,65);
     w.set_keyboard_mode(KeyboardMode::OnDemand);
-    let root=GtkBox::new(Orientation::Vertical,10);root.add_css_class("melania-panel");
+    let root=GtkBox::new(Orientation::Vertical,10);root.add_css_class("melania-panel");root.add_css_class("melania-notifications-modern");
     if melania_config::load().unwrap_or_default().high_contrast {root.add_css_class("high-contrast");}
     let tabs=GtkBox::new(Orientation::Horizontal,6);
-    tabs.add_css_class("melania-tabs");
-    let current=Button::with_label("Notifiche");
-    current.add_css_class("melania-tab-selected");current.set_sensitive(false);
+    tabs.add_css_class("melania-quick-header");
+    let current=label("Notifiche","melania-quick-heading");current.set_hexpand(true);
     tabs.append(&current);
-    let quick_hint=label("Area rapida  ·  dalla barra", "melania-tab-hint");
-    tabs.append(&quick_hint);
     root.append(&tabs);
     let toolbar=GtkBox::new(Orientation::Horizontal,8);
-    toolbar.append(&label("Centro notifiche · Melania Desktop", "melania-sub"));
+    let quiet=gtk::CheckButton::with_label("Non disturbare");quiet.set_sensitive(false);
+    let quiet_sync=Rc::new(Cell::new(false));let guard=quiet_sync.clone();
+    quiet.connect_toggled(move |check|{
+        if guard.get(){return;}
+        if let Err(error)=melania_config::load().and_then(|mut p|{p.do_not_disturb=check.is_active();melania_config::save(&p)}){eprintln!("Melania quiet mode: {error}");}
+    });
+    toolbar.append(&quiet);
     let spacer=GtkBox::new(Orientation::Horizontal,1);spacer.set_hexpand(true);toolbar.append(&spacer);
     let mark_read=Button::with_label("Segna lette");
     mark_read.add_css_class("melania-action");
@@ -1802,12 +1812,34 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
         }
     });
     toolbar.append(&mark_read);
-    root.append(&toolbar);
+    let clear=Button::with_label("Cancella tutto");clear.add_css_class("melania-action");clear.set_sensitive(false);
+    clear.set_tooltip_text(Some("Chiudi tutte le notifiche presenti"));
+    let clear_busy=Rc::new(Cell::new(false));let busy=clear_busy.clone();
+    clear.connect_clicked(move |button|{
+        if busy.replace(true){return;}
+        let ids=melania_notify_core::snapshot_path().ok().and_then(|p|melania_notify_core::read_snapshot(&p).ok())
+            .map(|s|s.notifications.into_iter().take(melania_notify_core::MAX_HISTORY).map(|n|n.id.to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        if ids.is_empty(){busy.set(false);return;}
+        button.set_sensitive(false);
+        let busy=busy.clone();let button=button.clone();
+        quick_service_async("notifications-clear",move ||{
+            let output=Command::new("timeout").args(["8s","melania-notifyctl","close-all"]).args(ids).output()
+                .map_err(|e|services::ServiceError::Failed(e.to_string()))?;
+            if !output.status.success(){return Err(services::ServiceError::Failed(String::from_utf8_lossy(&output.stderr).into_owned()));}
+            Ok(())
+        },move |result|{
+            busy.set(false);
+            if let Err(error)=result{button.set_tooltip_text(Some(&error.to_string()));}
+            else{button.set_tooltip_text(Some("Chiudi tutte le notifiche presenti"));}
+        });
+    });
+    let tools=GtkBox::new(Orientation::Horizontal,6);tools.append(&clear);
+    root.append(&toolbar);root.append(&tools);
     let scroll=gtk::ScrolledWindow::new();scroll.set_vexpand(true);
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
     let entries=GtkBox::new(Orientation::Vertical,8);
     scroll.set_child(Some(&entries));root.append(&scroll);
-    let hint=label("Le notifiche arrivano dalle applicazioni Linux tramite D-Bus.","melania-status");
+    let hint=label("","melania-status");
     hint.set_wrap(true);root.append(&hint);
     w.set_child(Some(&root));
     let path=melania_notify_core::snapshot_path().ok();
@@ -1816,29 +1848,37 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
         let entries=entries.clone();let previous=previous.clone();let hint=hint.clone();
         move || {
             let result=path.as_ref().and_then(|p|melania_notify_core::read_snapshot(p).ok());
-            let quiet=melania_config::load().map(|p|p.do_not_disturb).unwrap_or(true);
-            hint.set_text(if quiet {"Non disturbare attivo · storico disponibile"} else {"Le notifiche arrivano dalle applicazioni Linux tramite D-Bus."});
+            let preference=melania_config::load();
+            quiet.set_sensitive(preference.is_ok());
+            let quiet_mode=preference.map(|p|p.do_not_disturb).unwrap_or(true);
+            quiet_sync.set(true);quiet.set_active(quiet_mode);quiet_sync.set(false);
+            hint.set_text(if quiet_mode {"Avvisi silenziati"} else {""});hint.set_visible(quiet_mode);
             let Some(snapshot)=result else {
+                clear.set_sensitive(false);
                 if previous.take().is_some() || entries.first_child().is_none(){
                     while let Some(child)=entries.first_child(){entries.remove(&child);}
                     entries.append(&label("Servizio notifiche non disponibile", "melania-sub"));
                 }
                 return;
             };
+            clear.set_sensitive(!clear_busy.get() && !snapshot.notifications.is_empty());
             if previous.get()==Some(snapshot.generation) {return;}
             previous.set(Some(snapshot.generation));
             while let Some(child)=entries.first_child(){entries.remove(&child);}
             if snapshot.notifications.is_empty(){
-                entries.append(&label("Nessuna notifica", "melania-sub"));
+                let empty=GtkBox::new(Orientation::Vertical,10);empty.add_css_class("melania-notice-empty");empty.set_vexpand(true);empty.set_valign(gtk::Align::Center);
+                let icon=Image::from_icon_name("preferences-system-notifications-symbolic");icon.set_pixel_size(42);empty.append(&icon);
+                let message=label("Nessuna notifica","melania-quick-heading");message.set_xalign(0.5);empty.append(&message);entries.append(&empty);
             }else{
                 for notice in snapshot.notifications.into_iter().take(30) {
                     let tile=GtkBox::new(Orientation::Vertical,4);
                     tile.add_css_class("melania-notice");
                     let head=GtkBox::new(Orientation::Horizontal,6);
-                    head.append(&label(&notice.app,"melania-sub"));
+                    let icon=Image::from_icon_name("application-x-executable-symbolic");icon.set_pixel_size(16);head.append(&icon);
+                    let app_name=label(&notice.app,"melania-notice-app");app_name.set_ellipsize(gtk::pango::EllipsizeMode::End);app_name.set_hexpand(true);head.append(&app_name);
                     let stretch=GtkBox::new(Orientation::Horizontal,1);
                     stretch.set_hexpand(true);head.append(&stretch);
-                    let close=Button::with_label("×");
+                    let close=Button::from_icon_name("window-close-symbolic");
                     close.add_css_class("melania-close-notice");
                     close.set_tooltip_text(Some("Chiudi la notifica"));
                     let id=notice.id;
@@ -1848,6 +1888,9 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
                             eprintln!("Melania notifications close: {error}");
                         }
                     });
+                    if let Ok(date)=glib::DateTime::from_unix_local((notice.created_ms/1000).min(i64::MAX as u64) as i64){
+                        if let Ok(time)=date.format("%H:%M"){head.append(&label(time.as_str(),"melania-notice-app"));}
+                    }
                     head.append(&close);tile.append(&head);
                     if notice.unread {tile.add_css_class("melania-notice-unread");}
                     let title=label(&notice.summary,"melania-notice-title");

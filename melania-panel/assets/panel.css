@@ -1331,3 +1331,57 @@ window.melania-theme-aero.melania-high-contrast .melania-start-panel {
   background: #112d4c;
   box-shadow: none;
 }
+
+/* Modern control center: independent of classic Start and taskbar chrome. */
+.melania-panel.melania-quick-modern,
+.melania-panel.melania-notifications-modern {
+  background: #292b30; border: 1px solid #44474c; border-radius: 22px;
+  padding: 16px; color: #f5f5f6; box-shadow: none;
+}
+.melania-quick-heading { font-size: 17px; font-weight: 700; color: #f5f5f6; }
+.melania-quick-header { padding: 0 1px 5px; }
+.melania-quick-header button, .melania-quick-footer button {
+  min-width: 32px; min-height: 32px; padding: 2px; border-radius: 16px;
+  background: #414349; color: #f5f5f6; border: 0; box-shadow: none;
+}
+.melania-quick-modern button.melania-quick-tile {
+  min-height: 48px; padding: 8px 11px; border-radius: 18px;
+  border: 1px solid transparent; background: #414349; color: #f5f5f6; box-shadow: none;
+}
+.melania-quick-modern button.melania-quick-tile:hover { background: #4e5158; }
+.melania-quick-modern button.melania-quick-active { background: #8eb6f5; color: #172e52; }
+.melania-quick-modern button.melania-quick-active:hover { background: #a4c5f8; }
+.melania-quick-modern .melania-quick-active label,
+.melania-quick-modern .melania-quick-active image { color: #172e52; }
+.melania-quick-tile-title { font-weight: 650; font-size: 13px; }
+.melania-quick-tile-state { font-size: 11px; }
+.melania-quick-slider-label { font-size: 12px; font-weight: 600; }
+.melania-quick-sliders { padding: 4px 2px; }
+.melania-quick-sliders scale trough { min-height: 9px; background: #484b52; }
+.melania-quick-sliders scale highlight { background: #8eb6f5; }
+.melania-quick-details { padding: 9px; border-radius: 12px; background: #35373d; }
+.melania-quick-details-body { padding: 8px 0 2px; }
+.melania-quick-modern .melania-status, .melania-quick-modern .melania-sub,
+.melania-notifications-modern .melania-status { color: #c1c4cb; font-size: 11px; }
+.melania-notifications-modern .melania-notice { background: #383a40; border: 1px solid transparent; border-radius: 16px; padding: 12px; }
+.melania-notifications-modern .melania-notice-unread { border-left: 3px solid #8eb6f5; }
+.melania-notice-app { font-size: 11px; color: #c4c7ce; }
+.melania-notice-empty { padding: 30px 6px; color: #a9afb9; }
+.melania-notifications-modern .melania-close-notice { border-radius: 15px; min-width: 26px; min-height: 26px; padding: 2px; }
+window.melania-theme-light .melania-panel.melania-quick-modern,
+window.melania-theme-light .melania-panel.melania-notifications-modern { background: #fafafa; color: #26282c; border-color: #dedfe3; }
+window.melania-theme-light .melania-quick-modern button.melania-quick-tile,
+window.melania-theme-light .melania-quick-header button,
+window.melania-theme-light .melania-quick-footer button { background: #e6e8ed; color: #292d34; }
+window.melania-theme-light .melania-quick-modern button.melania-quick-tile:hover { background: #dce1e9; }
+window.melania-theme-light .melania-quick-modern button.melania-quick-active { background: #c5dcff; color: #193d70; }
+window.melania-theme-light .melania-quick-modern .melania-quick-active label,
+window.melania-theme-light .melania-quick-modern .melania-quick-active image { color: #193d70; }
+window.melania-theme-light .melania-quick-details,
+window.melania-theme-light .melania-notifications-modern .melania-notice { background: #eceef2; }
+window.melania-theme-light .melania-quick-sliders scale trough { background: #daddE4; }
+window.melania-theme-light .melania-quick-sliders scale highlight { background: #3775c9; }
+window.melania-theme-light .melania-notifications-modern .melania-notice-unread { border-left-color: #3775c9; }
+.melania-panel.melania-quick-modern.high-contrast,
+.melania-panel.melania-notifications-modern.high-contrast { background: #101010; border: 2px solid white; color: white; }
+.melania-panel.high-contrast button.melania-quick-active { outline: 2px solid #fff; outline-offset: -3px; }

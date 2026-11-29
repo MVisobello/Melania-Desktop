@@ -387,7 +387,7 @@ if __name__=="__main__":
         self.assertIn("create_files_window(app,Some(requested))",files)
         self.assertIn('("Scrivania","user-desktop-symbolic","folder","DESKTOP")',panel)
         for label in ("Visualizza","Ordina per","Aggiorna","Incolla","Nuovo",
-                      "Risoluzione dello schermo","Personalizza"):
+                      "Impostazioni schermo","Personalizza"):
             self.assertIn(label,desktop)
         self.assertIn("MELANIA_DESKTOP_CONTEXT_OPEN=true",desktop)
         self.assertIn("overlay.add_overlay(&context)",desktop)
