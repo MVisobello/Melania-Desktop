@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("melania_login_manager",
@@ -88,6 +89,22 @@ class ReversibleLabwcLogin(unittest.TestCase):
         self.assertTrue(login.unregister_user(self.config))
         self.assertFalse(login.unregister_user(self.config))
         self.assertFalse(path.exists())
+
+    def test_registration_requires_standalone_security_preflight_before_writing(self):
+        staged=self.checkout/"target/melania-labwc-session/share/applications/org.melaniadesktop.Files.desktop"
+        staged.parent.mkdir(parents=True)
+        staged.write_text("[Desktop Entry]\n")
+        with patch.object(login.os,"geteuid",return_value=1000), patch.object(
+            login.subprocess,"run",return_value=subprocess.CompletedProcess(
+                [],78,"","swaylock missing"
+            )
+        ) as run:
+            with self.assertRaisesRegex(ValueError,"swaylock missing"):
+                login.register_user(self.config,self.checkout)
+            self.assertEqual(run.call_args.args[0],[
+                "bash",str(self.checkout/"scripts/melania-labwc-session"),"--check-login"
+            ])
+        self.assertFalse((self.config/"melania"/login.USER_FILE).exists())
 
     @unittest.skipIf(os.geteuid()==0,"real LightDM login scripts are user processes")
     def test_real_generic_wrapper_runs_only_the_opted_in_checkout(self):
