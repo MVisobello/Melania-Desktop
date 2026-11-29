@@ -950,11 +950,12 @@ fn binary(parent:&GtkBox,title:&'static str,getter:fn()->services::Result<bool>,
     parent.append(&b);refresh
 }
 fn slider(parent:&GtkBox,title:&'static str,get:fn()->services::Result<u8>,set:fn(u8)->services::Result<()>,status:&Label)->QuickRefresh{
-    let heading=label(title,"melania-sub");parent.append(&heading);
+    let heading=label(title,"melania-quick-slider-label");parent.append(&heading);
     let row=GtkBox::new(Orientation::Horizontal,8);
+    let icon=Image::from_icon_name(if title=="Volume"{"audio-volume-high-symbolic"}else{"display-brightness-symbolic"});icon.set_pixel_size(20);row.append(&icon);
     let scale=gtk::Scale::with_range(Orientation::Horizontal,0.0,100.0,1.0);
     scale.set_hexpand(true);scale.set_sensitive(false);scale.set_draw_value(true);
-    let apply=Button::with_label("Applica");apply.set_sensitive(false);
+    let apply=Button::from_icon_name("object-select-symbolic");apply.set_tooltip_text(Some("Applica valore"));apply.set_sensitive(false);
     let busy=Rc::new(Cell::new(false));
     let refresh:QuickRefresh={
         let scale=scale.clone();let apply=apply.clone();let heading=heading.clone();let busy=busy.clone();
@@ -1786,18 +1787,21 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
     let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],380,440,12,"melania-notifications",0);
     w.set_margin(Edge::Bottom,65);
     w.set_keyboard_mode(KeyboardMode::OnDemand);
-    let root=GtkBox::new(Orientation::Vertical,10);root.add_css_class("melania-panel");
+    let root=GtkBox::new(Orientation::Vertical,10);root.add_css_class("melania-panel");root.add_css_class("melania-notifications-modern");
     if melania_config::load().unwrap_or_default().high_contrast {root.add_css_class("high-contrast");}
     let tabs=GtkBox::new(Orientation::Horizontal,6);
-    tabs.add_css_class("melania-tabs");
-    let current=Button::with_label("Notifiche");
-    current.add_css_class("melania-tab-selected");current.set_sensitive(false);
+    tabs.add_css_class("melania-quick-header");
+    let current=label("Notifiche","melania-quick-heading");current.set_hexpand(true);
     tabs.append(&current);
-    let quick_hint=label("Area rapida  ·  dalla barra", "melania-tab-hint");
-    tabs.append(&quick_hint);
     root.append(&tabs);
     let toolbar=GtkBox::new(Orientation::Horizontal,8);
-    toolbar.append(&label("Centro notifiche · Melania Desktop", "melania-sub"));
+    let quiet=gtk::CheckButton::with_label("Non disturbare");quiet.set_sensitive(false);
+    let quiet_sync=Rc::new(Cell::new(false));let guard=quiet_sync.clone();
+    quiet.connect_toggled(move |check|{
+        if guard.get(){return;}
+        if let Err(error)=melania_config::load().and_then(|mut p|{p.do_not_disturb=check.is_active();melania_config::save(&p)}){eprintln!("Melania quiet mode: {error}");}
+    });
+    toolbar.append(&quiet);
     let spacer=GtkBox::new(Orientation::Horizontal,1);spacer.set_hexpand(true);toolbar.append(&spacer);
     let mark_read=Button::with_label("Segna lette");
     mark_read.add_css_class("melania-action");
@@ -1813,7 +1817,7 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
     let entries=GtkBox::new(Orientation::Vertical,8);
     scroll.set_child(Some(&entries));root.append(&scroll);
-    let hint=label("Le notifiche arrivano dalle applicazioni Linux tramite D-Bus.","melania-status");
+    let hint=label("","melania-status");
     hint.set_wrap(true);root.append(&hint);
     w.set_child(Some(&root));
     let path=melania_notify_core::snapshot_path().ok();
@@ -1822,8 +1826,11 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
         let entries=entries.clone();let previous=previous.clone();let hint=hint.clone();
         move || {
             let result=path.as_ref().and_then(|p|melania_notify_core::read_snapshot(p).ok());
-            let quiet=melania_config::load().map(|p|p.do_not_disturb).unwrap_or(true);
-            hint.set_text(if quiet {"Non disturbare attivo · storico disponibile"} else {"Le notifiche arrivano dalle applicazioni Linux tramite D-Bus."});
+            let preference=melania_config::load();
+            quiet.set_sensitive(preference.is_ok());
+            let quiet_mode=preference.map(|p|p.do_not_disturb).unwrap_or(true);
+            quiet_sync.set(true);quiet.set_active(quiet_mode);quiet_sync.set(false);
+            hint.set_text(if quiet_mode {"Avvisi silenziati"} else {""});hint.set_visible(quiet_mode);
             let Some(snapshot)=result else {
                 if previous.take().is_some() || entries.first_child().is_none(){
                     while let Some(child)=entries.first_child(){entries.remove(&child);}
@@ -1835,16 +1842,19 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
             previous.set(Some(snapshot.generation));
             while let Some(child)=entries.first_child(){entries.remove(&child);}
             if snapshot.notifications.is_empty(){
-                entries.append(&label("Nessuna notifica", "melania-sub"));
+                let empty=GtkBox::new(Orientation::Vertical,10);empty.add_css_class("melania-notice-empty");empty.set_vexpand(true);empty.set_valign(gtk::Align::Center);
+                let icon=Image::from_icon_name("preferences-system-notifications-symbolic");icon.set_pixel_size(42);empty.append(&icon);
+                let message=label("Nessuna notifica","melania-quick-heading");message.set_xalign(0.5);empty.append(&message);entries.append(&empty);
             }else{
                 for notice in snapshot.notifications.into_iter().take(30) {
                     let tile=GtkBox::new(Orientation::Vertical,4);
                     tile.add_css_class("melania-notice");
                     let head=GtkBox::new(Orientation::Horizontal,6);
-                    head.append(&label(&notice.app,"melania-sub"));
+                    let icon=Image::from_icon_name("application-x-executable-symbolic");icon.set_pixel_size(16);head.append(&icon);
+                    let app_name=label(&notice.app,"melania-notice-app");app_name.set_ellipsize(gtk::pango::EllipsizeMode::End);app_name.set_hexpand(true);head.append(&app_name);
                     let stretch=GtkBox::new(Orientation::Horizontal,1);
                     stretch.set_hexpand(true);head.append(&stretch);
-                    let close=Button::with_label("×");
+                    let close=Button::from_icon_name("window-close-symbolic");
                     close.add_css_class("melania-close-notice");
                     close.set_tooltip_text(Some("Chiudi la notifica"));
                     let id=notice.id;
