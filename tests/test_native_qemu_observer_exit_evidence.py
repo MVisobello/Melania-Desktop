@@ -39,5 +39,26 @@ class ObserverExitEvidenceTests(unittest.TestCase):
         self.assertIn("MELANIA_QEMU_NATIVE_RESULT=FAIL", source[stop:])
 
 
+    def test_failed_observer_plain_error_lines_are_included(self):
+        source = (ROOT / "scripts/run-qemu-melania-native.sh").read_text()
+        start = source.index('for observer_log in "$report"/qmp-*.log; do')
+        end = source.index("\n  done", start) + len("\n  done")
+        with tempfile.TemporaryDirectory() as report:
+            folder = pathlib.Path(report)
+            (folder/"qmp-popup.log").write_text(
+                "MELANIA_QEMU_XDG_POPUP_REAL_CRTC_PIXELS=false: missing real pixels\n")
+            (folder/"qmp-two-windows.log").write_text(
+                "MELANIA_QEMU_CONTINUOUS_TWO_WINDOWS_PIXELS_VERIFIED=false: wrong color\n")
+            (folder/"qmp-success.log").write_text("MELANIA_QEMU_TEST=true\n")
+            run = subprocess.run(
+                ["bash", "-eu", "-c", "report=$1\n" + source[start:end],
+                 "observer-test", report], check=True, text=True, capture_output=True)
+        self.assertIn("MELANIA_QEMU_OBSERVER_ERROR_LOG=qmp-popup.log", run.stdout)
+        self.assertIn("missing real pixels", run.stdout)
+        self.assertIn("MELANIA_QEMU_OBSERVER_ERROR_LOG=qmp-two-windows.log", run.stdout)
+        self.assertIn("wrong color", run.stdout)
+        self.assertNotIn("qmp-success.log", run.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
