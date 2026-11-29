@@ -11,7 +11,9 @@ for bin in melania-panel melania-desktop-surface melania-files melania-settings 
   [[ -x "$ROOT/target/debug/$bin" ]] ||
     { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$bin" >&2; exit 3; }
 done
+export MELANIA_BIN_DIR="$ROOT/target/debug"
 bash "$ROOT/scripts/melania-labwc-session" --stage >/dev/null
+python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$MELANIA_BIN_DIR" --verify
 portal="$ROOT/target/melania-labwc-session/share/xdg-desktop-portal/melania-portals.conf"
 [[ -f "$portal" ]] || { echo "MELANIA_LABWC_SMOKE_FAIL=portal_config_not_staged" >&2; exit 1; }
 grep -q "^org.freedesktop.impl.portal.ScreenCast=wlr$" "$portal"
@@ -23,7 +25,6 @@ mkdir -m 700 "$temp/runtime" "$temp/config" "$temp/data"
 export XDG_RUNTIME_DIR="$temp/runtime"
 export XDG_CONFIG_HOME="$temp/config"
 export XDG_DATA_HOME="$temp/data"
-export MELANIA_BIN_DIR="$ROOT/target/debug"
 export MELANIA_LABWC_SMOKE_OPEN_FILES=1
 export MELANIA_SMOKE_OPEN_START=1
 export WLR_BACKENDS=x11
