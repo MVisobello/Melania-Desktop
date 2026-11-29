@@ -674,3 +674,66 @@ window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-action
 window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-preview {
   background: rgba(245,251,255,0.93);
 }
+
+/* Explorer-inspired upper chrome. Keep shared window controls and body panes.
+ * Compact buttons retain their native GTK actions, keyboard focus and tooltips. */
+.files-win11-navigation {
+  padding: 6px 12px; border-bottom: 1px solid #dfe2e7;
+  background: #f7f8fa; box-shadow: none;
+}
+.files-win11-navigation .files-nav-button {
+  min-width: 32px; min-height: 32px; padding: 3px;
+  border: 1px solid transparent; border-radius: 6px;
+  background: transparent; box-shadow: none;
+}
+.files-win11-navigation .files-nav-button:hover { background: #e6e9ef; }
+.files-win11-navigation entry.files-win11-address,
+.files-win11-navigation entry.files-win11-search {
+  min-height: 32px; padding: 3px 9px; border-radius: 6px;
+  border: 1px solid #d9dde3; background: #fff; box-shadow: none;
+}
+.files-win11-navigation entry.files-win11-address:focus-within,
+.files-win11-navigation entry.files-win11-search:focus-within {
+  border-color: #3478c8;
+}
+.files-win11-navigation entry.files-win11-search { min-width: 158px; }
+.files-win11-commandbar {
+  padding: 5px 12px; border-spacing: 3px; background: #f7f8fa;
+  border-bottom: 1px solid #dfe2e7; box-shadow: none;
+}
+.files-win11-commandbar button.files-command,
+.files-win11-commandbar menubutton.files-command > button {
+  min-height: 32px; padding: 3px 8px; border: 1px solid transparent;
+  border-radius: 6px; background: transparent; box-shadow: none;
+}
+.files-win11-commandbar button.files-command-icon,
+.files-win11-commandbar menubutton.files-command-icon > button {
+  min-width: 32px; padding: 3px 5px;
+}
+.files-win11-commandbar button.files-command:hover,
+.files-win11-commandbar menubutton.files-command > button:hover,
+.files-win11-commandbar menubutton.files-command > button:checked { background: #e5e9f0; }
+.files-win11-commandbar button:disabled,
+.files-win11-commandbar menubutton:disabled { opacity: .43; }
+.files-command-divider { min-width: 1px; background: #d7dbe0; margin: 5px 6px; }
+headerbar.files-win11-header .files-top-tab { min-width: 152px; min-height: 36px; border-radius: 8px 8px 0 0; }
+headerbar.files-win11-header .files-top-tab-select { min-width: 108px; font-size: 13px; font-weight: 500; }
+headerbar.files-win11-header .files-top-tab .files-tab-close { min-width: 24px; min-height: 24px; font-size: 17px; }
+headerbar.files-win11-header .files-new-tab { min-width: 32px; min-height: 32px; }
+headerbar.files-win11-header .files-network-tab { min-width: 32px; padding: 3px; }
+window.melania-theme-dark .files-win11-navigation,
+window.melania-theme-dark .files-win11-commandbar { background: #292b30; border-color: #41444a; }
+window.melania-theme-dark .files-win11-navigation entry.files-win11-address,
+window.melania-theme-dark .files-win11-navigation entry.files-win11-search {
+  background: #35383e; border-color: #50535a; color: #edf0f4;
+}
+window.melania-theme-dark .files-win11-navigation .files-nav-button:hover,
+window.melania-theme-dark .files-win11-commandbar button.files-command:hover,
+window.melania-theme-dark .files-win11-commandbar menubutton.files-command > button:hover { background: #41454d; }
+window.melania-theme-dark .files-command-divider { background: #50535a; }
+window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-win11-navigation,
+window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-win11-commandbar {
+  background: #edf5fc; border-color: #cbdceb; box-shadow: none;
+}
+window.melania-files-window.high-contrast .files-win11-commandbar,
+window.melania-files-window.high-contrast .files-win11-navigation { border-bottom: 2px solid currentColor; }
