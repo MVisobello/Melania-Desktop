@@ -4,7 +4,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
-for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot; do
+for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot xterm; do
   command -v "$tool" >/dev/null || { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$tool" >&2; exit 3; }
 done
 for bin in melania-panel melania-desktop-surface melania-files melania-settings melania-notifyd melania-sessionctl melania-autostart melania-inputctl melania-session-supervisor; do
@@ -257,6 +257,70 @@ assert host and guest and host!=guest, "Melania panel inherited the host D-Bus"
 assert env.get(b"MELANIA_NESTED_SESSION")==b"1", "panel not in nested session"
 print("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true")
 PYBUS
+# Prove a real X11 client is on the guest display, listed through the same
+# taskbar IPC as Wayland clients, and actually disappears after CLOSE.
+python3 - "$panel_pid" "$socket_path" "$DISPLAY" <<'PYX11'
+from pathlib import Path
+import os, re, socket, subprocess, sys, time
+pid, control, host = sys.argv[1:]
+env = dict(item.split(b"=", 1) for item in
+           Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+           if b"=" in item)
+guest = os.fsdecode(env.get(b"DISPLAY", b""))
+assert re.fullmatch(r":[0-9]+(?:\.0)?", guest), "no local session XWayland display"
+assert guest.split(".")[0] != host.split(".")[0], "host X11 display leaked"
+assert env.get(b"GDK_BACKEND") == b"wayland,x11", "GTK fallback not enabled"
+assert b"WAYLAND_DISPLAY" in env, "missing guest Wayland display"
+client_env = {os.fsdecode(k): os.fsdecode(v) for k,v in env.items()}
+title = f"Melania-X11-Probe-{os.getpid()}"
+def request(command):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(1.5)
+        conn.connect(control)
+        conn.sendall((command+"\n").encode("ascii"))
+        conn.shutdown(socket.SHUT_WR)
+        response=bytearray()
+        while not response.endswith(b"END\n"):
+            chunk=conn.recv(4096)
+            if not chunk: break
+            response.extend(chunk)
+            assert len(response)<=128*1024,"oversized taskbar reply"
+        assert response.startswith(b"OK\n") and response.endswith(b"END\n"), response
+        return response.decode("ascii")
+def probe_ids():
+    result=[]
+    for row in request("LIST").splitlines():
+        fields=row.split("\t")
+        if len(fields)==6 and fields[0]=="WINDOW" and fields[4]==title:
+            result.append(int(fields[1]))
+    return result
+assert not probe_ids(), "unexpected pre-existing probe window"
+client=subprocess.Popen(["xterm","-title",title,"-name","melania-x11-probe","-e","sleep","60"],
+                        env=client_env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+try:
+    deadline=time.monotonic()+12
+    while True:
+        ids=probe_ids()
+        if ids: break
+        assert client.poll() is None, "X11 client exited before mapping"
+        assert time.monotonic()<deadline, "X11 window missing from Melania taskbar"
+        time.sleep(.15)
+    assert len(ids)==1, ids
+    print("MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true",flush=True)
+    request(f"CLOSE {ids[0]}")
+    deadline=time.monotonic()+8
+    while probe_ids() or client.poll() is None:
+        assert time.monotonic()<deadline, "X11 client did not close"
+        time.sleep(.15)
+    print("MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true",flush=True)
+finally:
+    if client.poll() is None:
+        client.terminate()
+        try: client.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            client.wait(timeout=2)
+PYX11
 kill -TERM "$panel_pid"
 recovery=0
 for _ in {1..95}; do
