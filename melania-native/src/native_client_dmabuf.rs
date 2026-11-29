@@ -394,10 +394,16 @@ fn compose_client_texture_to_target(
     // evidence on its own. glFinish is mandatory, not a CPU blend fallback.
     renderer.wait(&sync)
         .map_err(|error|format!("client GPU composition fence insertion failed: {error}"))?;
+    // Separate diagnostic namespace: do not change the acceptance stage
+    // sequence or treat a submitted fence as completed rendering.
+    eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_SYNC=renderer_wait_returned");
     let gl_error=renderer.with_context(|gl| unsafe {
+        eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_SYNC=gl_finish_entered");
         gl.Finish();
+        eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_SYNC=gl_finish_returned");
         gl.GetError()
     }).map_err(|error|format!("client GPU composition context finish failed: {error}"))?;
+    eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_SYNC=context_returned");
     if gl_error!=0 {
         return Err(format!("client GPU composition GL completion failed: 0x{gl_error:04x}"));
     }

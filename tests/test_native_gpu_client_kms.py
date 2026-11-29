@@ -579,6 +579,25 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertNotIn("renderer.copy_texture(texture,",readback)
         self.assertIn("MELANIA_NATIVE_CLIENT_DMABUF_GLES_COMPOSITED=360x224",GUEST)
 
+    def test_gpu_sync_diagnostics_distinguish_wait_context_and_finish(self):
+        compose=GPU.split("fn compose_client_texture_to_target(",1)[1].split(
+            "pub fn readback_qemu_client_bgra(",1)[0]
+        markers=(
+            "STAGE=fence_wait_entered",
+            "renderer.wait(&sync)",
+            "GLES_SYNC=renderer_wait_returned",
+            "renderer.with_context(",
+            "GLES_SYNC=gl_finish_entered",
+            "gl.Finish();",
+            "GLES_SYNC=gl_finish_returned",
+            "gl.GetError()",
+            "GLES_SYNC=context_returned",
+            "if gl_error!=0",
+            "STAGE=fence_completed",
+        )
+        offsets=[compose.index(marker) for marker in markers]
+        self.assertEqual(offsets,sorted(set(offsets)))
+
     def test_composited_framebuffer_lifetime_is_bounded_per_frame(self):
         readback=GPU.split("pub fn readback_qemu_client_bgra(",1)[1].split(
             "const QEMU_SCENE_BGRA",1)[0]
