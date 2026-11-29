@@ -14,7 +14,7 @@ case "${1:-}" in
     ROOT=/usr/lib/melania-desktop-preview
     [[ -x /usr/bin/melania-desktop-preview && -f "$ROOT/COMMIT" ]] ||
       { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_missing" >&2; exit 3; }
-    [[ "$(dpkg-query -W -f='\${Status}' melania-desktop-preview)" == "install ok installed" ]] ||
+    [[ "$(dpkg-query -W -f='${Status}' melania-desktop-preview)" == "install ok installed" ]] ||
       { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_not_installed" >&2; exit 3; }
     [[ "$(cat "$ROOT/COMMIT")" == "$(git -C "$CHECKOUT" rev-parse HEAD)" ]] ||
       { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_commit_mismatch" >&2; exit 3; }
@@ -267,6 +267,12 @@ panel_pid="$(sed -n 's/^MELANIA_LABWC_SERVICE_STARTED=panel pid=//p' "$temp/sess
    -r "/proc/$panel_pid/comm" &&
    "$(cat "/proc/$panel_pid/comm")" == "melania-panel" ]] ||
   { echo "MELANIA_LABWC_SMOKE_FAIL=panel_crash_target_invalid" >&2; exit 1; }
+if (( installed )); then
+  [[ "$(readlink -f "/proc/$panel_pid/exe")" == "$ROOT/target/debug/melania-panel" ]] ||
+    { echo "MELANIA_LABWC_SMOKE_FAIL=not_installed_panel" >&2; exit 1; }
+  [[ -x "$ROOT/target/debug/melania-notifyctl" ]] ||
+    { echo "MELANIA_LABWC_SMOKE_FAIL=missing_installed_notification_client" >&2; exit 1; }
+fi
 # Check the actual running GTK panel, not just an environment mock or
 # the fact that dbus-run-session was invoked. Do not print bus addresses.
 python3 - "$panel_pid" "$temp/host-bus" <<'PYBUS'
