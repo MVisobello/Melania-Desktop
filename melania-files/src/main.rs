@@ -1496,7 +1496,8 @@ fn action_icon_button(title: &str, icon_name: &str, tooltip: &str) -> Button {
     let icon = Image::from_icon_name(icon_name);
     icon.set_pixel_size(19);
     content.append(&icon);
-    content.append(&Label::new(Some(title)));
+    button.add_css_class("files-command-icon");
+    button.update_property(&[gtk::accessible::Property::Label(title)]);
     button.set_child(Some(&content));
     button
 }
@@ -1727,8 +1728,8 @@ fn open_batch_rename_dialog(browser: &Browser) {
 fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfer>>>,
             tab_title: Label, open_remote: Rc<dyn Fn(String)>) -> GtkBox {
     let root = GtkBox::new(Orientation::Vertical, 0);
-    let toolbar = GtkBox::new(Orientation::Horizontal, 9);
-    toolbar.add_css_class("files-toolbar");
+    let toolbar = GtkBox::new(Orientation::Horizontal, 6);
+    toolbar.add_css_class("files-toolbar");toolbar.add_css_class("files-win11-navigation");
     // The application icon belongs to the top-level shell, not the location bar.
     let back = navigation_icon_button("go-previous-symbolic", "Indietro (Alt+←)");
     let forward = navigation_icon_button("go-next-symbolic", "Avanti (Alt+→)");
@@ -1738,16 +1739,20 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     toolbar.append(&back);
     toolbar.append(&forward);
     toolbar.append(&up);
-    toolbar.append(&home_button);
     toolbar.append(&refresh_button);
+    toolbar.append(&home_button);
     // Nautilus' Ctrl+L location entry: real, local filesystem paths only.
     // GIO URI navigation needs a separate backend migration.
     let location = Entry::builder().placeholder_text("Percorso della cartella (Ctrl+L)").build();
     location.set_hexpand(true);
+    location.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("folder-symbolic"));
+    location.add_css_class("files-win11-address");
     location.set_tooltip_text(Some("Digita un percorso assoluto, ~/cartella o un percorso relativo"));
     toolbar.append(&location);
     let search = Entry::builder().placeholder_text("Cerca in questa cartella...").build();
-    search.set_width_chars(19);
+    search.set_width_chars(19);search.set_max_width_chars(25);
+    search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("system-search-symbolic"));
+    search.add_css_class("files-win11-search");
     toolbar.append(&search);
     // Native counterparts of the executable UX Lab's view/inspector controls.
     // They are ordinary GTK widgets; no custom compositor support required.
@@ -1783,7 +1788,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     // Modern single-row command ribbon. Popovers retain ALL existing actions
     // while keeping the main toolbar readable, including on narrow windows.
     let actions = GtkBox::new(Orientation::Horizontal, 3);
-    actions.add_css_class("files-actions");
+    actions.add_css_class("files-actions");actions.add_css_class("files-win11-commandbar");
     let actions_scroll = ScrolledWindow::new();
     actions_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
     actions_scroll.set_child(Some(&actions));
@@ -1793,7 +1798,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     new_menu.set_tooltip_text(Some("Crea una cartella, un file vuoto o da modello"));
     let new_label = GtkBox::new(Orientation::Horizontal, 6);
     new_label.append(&Image::from_icon_name("list-add-symbolic"));
-    new_label.append(&Label::new(Some("Nuovo ▾")));
+    new_label.append(&Label::new(Some("Nuovo")));
+    new_label.append(&Image::from_icon_name("pan-down-symbolic"));
     new_menu.set_child(Some(&new_label));
     let new_choices = GtkBox::new(Orientation::Vertical, 6);
     new_choices.add_css_class("files-command-menu");
@@ -1807,7 +1813,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     sort_menu.set_tooltip_text(Some("Ordina i file"));
     let sort_label = GtkBox::new(Orientation::Horizontal, 5);
     sort_label.append(&Image::from_icon_name("view-sort-ascending-symbolic"));
-    sort_label.append(&Label::new(Some("Ordina ▾")));
+    sort_label.append(&Label::new(Some("Ordina")));
+    sort_label.append(&Image::from_icon_name("pan-down-symbolic"));
     sort_menu.set_child(Some(&sort_label));
     let sort_choices = GtkBox::new(Orientation::Vertical, 7);
     sort_choices.add_css_class("files-command-menu");
@@ -1820,7 +1827,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     view_menu.set_tooltip_text(Some("Visualizzazione e dettagli"));
     let view_label = GtkBox::new(Orientation::Horizontal, 5);
     view_label.append(&Image::from_icon_name("view-list-symbolic"));
-    view_label.append(&Label::new(Some("Visualizza ▾")));
+    view_label.append(&Label::new(Some("Visualizza")));
+    view_label.append(&Image::from_icon_name("pan-down-symbolic"));
     view_menu.set_child(Some(&view_label));
     let view_choices = GtkBox::new(Orientation::Vertical, 7);
     view_choices.add_css_class("files-command-menu");
@@ -1833,7 +1841,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     more_menu.set_tooltip_text(Some("Altre operazioni e strumenti"));
     let more_label = GtkBox::new(Orientation::Horizontal, 5);
     more_label.append(&Image::from_icon_name("view-more-symbolic"));
-    more_label.append(&Label::new(Some("Altro ▾")));
+    more_menu.add_css_class("files-command-icon");
     more_menu.set_child(Some(&more_label));
     let other_choices = GtkBox::new(Orientation::Vertical, 6);
     other_choices.add_css_class("files-command-menu");
@@ -1864,8 +1872,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     other_choices.append(&mark);
     other_choices.append(&unmark);
     other_choices.append(&import_bookmarks);
-    root.append(&actions_scroll);
+    // Explorer order: titlebar tabs, address/navigation, then command bar.
     root.append(&toolbar);
+    root.append(&actions_scroll);
     // A pair of native GTK Paned containers guarantee that the sidebar,
     // adaptive file FlowBox, and inspector never paint on top of each other.
     // Dragging separators changes the available tile grid width naturally.
@@ -1972,8 +1981,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     rename_menu.add_css_class("files-command");
     rename_menu.set_tooltip_text(Some("Rinomina i file selezionati senza sovrascrivere"));
     let rename_caption = GtkBox::new(Orientation::Horizontal, 5);
-    rename_caption.append(&Image::from_icon_name("edit-select-all-symbolic"));
-    rename_caption.append(&Label::new(Some("Rinomina")));
+    rename_caption.append(&Image::from_icon_name("document-edit-symbolic"));
+    rename_menu.add_css_class("files-command-icon");
     rename_menu.set_child(Some(&rename_caption));
     let rename_choices = GtkBox::new(Orientation::Vertical, 6);
     rename_choices.add_css_class("files-command-menu");
@@ -2002,11 +2011,13 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     trash_button.set_tooltip_text(Some("Elimina in modo recuperabile tramite il Cestino del sistema"));
     // File operations remain wired to the same handlers; surface them in the
     // adaptive actions bar rather than hiding them behind the inspector.
+    let divider=gtk::Separator::new(Orientation::Vertical);divider.add_css_class("files-command-divider");actions.append(&divider);
     for button in [&cut_button, &copy_button, &paste_button] {
         actions.append(button);
     }
     actions.append(&rename_menu);
     actions.append(&trash_button);
+    let divider=gtk::Separator::new(Orientation::Vertical);divider.add_css_class("files-command-divider");actions.append(&divider);
     actions.append(&sort_menu);
     actions.append(&view_menu);
     actions.append(&more_menu);
@@ -3236,7 +3247,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     // One integrated header: [+] [tabs...] [shared Win7 controls].
     // Same accessible, functional titlebar buttons as Melania Settings.
     let aero_header = gtk::HeaderBar::new();
-    aero_header.add_css_class("files-aero-header");
+    aero_header.add_css_class("files-aero-header");aero_header.add_css_class("files-win11-header");
     aero_header.add_css_class(&format!("melania-theme-{}", appearance.appearance_theme()));
     if appearance.high_contrast {
         window.add_css_class("high-contrast");
@@ -3252,7 +3263,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     add_button.add_css_class("files-new-tab");
     add_button.add_css_class("files-new-tab-add");
     add_button.set_tooltip_text(Some("Nuova scheda (Ctrl+T)"));
-    let tab_strip = GtkBox::new(Orientation::Horizontal, 0);
+    let tab_strip = GtkBox::new(Orientation::Horizontal, 2);
     tab_strip.add_css_class("files-top-tabs");
     let tab_scroll = ScrolledWindow::new();
     tab_scroll.add_css_class("files-tab-scroll");
@@ -3267,7 +3278,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     tab_rail.append(&tab_scroll);
     tab_rail.append(&add_button);
     // A readable label avoids a missing-icon square on incomplete icon themes.
-    let network_button=Button::with_label("Rete");
+    let network_button=Button::from_icon_name("network-workgroup-symbolic");
     network_button.add_css_class("files-new-tab");
     network_button.add_css_class("files-network-tab");
     network_button.set_tooltip_text(Some("Rete e server SMB/SFTP/WebDAV (GVfs)"));
