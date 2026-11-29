@@ -452,6 +452,37 @@ fn build(app: &Application) {
     context_items.append(&sort);
     context_items.append(&refresh);
     context_items.append(&gtk::Separator::new(Orientation::Horizontal));
+    let paste=Button::with_label("Incolla");
+    let paste_context=context.clone();
+    let paste_dir=directory.clone();
+    let paste_status=message.clone();
+    paste.connect_clicked(move |_|{
+        paste_context.set_visible(false);
+        let Some(display)=gdk::Display::default() else{return;};
+        let target=paste_dir.clone();
+        let feedback=paste_status.clone();
+        display.clipboard().read_value_async(
+            gdk::FileList::static_type(),gtk::glib::Priority::DEFAULT,None::<&gio::Cancellable>,
+            move |result|{
+                let Some(list)=result.ok().and_then(|v|v.get::<gdk::FileList>().ok()) else{
+                    feedback.set_text("Gli appunti non contengono file compatibili.");return;
+                };
+                let sources=list.files().iter().filter_map(|file|file.path()).collect::<Vec<_>>();
+                if sources.is_empty(){feedback.set_text("Nessun file locale negli appunti.");return;}
+                let (send,recv)=std::sync::mpsc::channel();
+                std::thread::spawn(move ||{let _=send.send(melania_transfer::copy_sources(&sources,&target));});
+                gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
+                    match recv.try_recv(){
+                        Ok(Ok(files))=>feedback.set_text(&format!("Copiati {} elementi sulla Scrivania",files.len())),
+                        Ok(Err(error))=>feedback.set_text(&format!("Incolla: {error}")),
+                        Err(std::sync::mpsc::TryRecvError::Empty)=>return gtk::glib::ControlFlow::Continue,
+                        Err(_)=>feedback.set_text("Copia interrotta."),
+                    }
+                    gtk::glib::ControlFlow::Break
+                });
+            });
+    });
+    context_items.append(&paste);
     context_items.append(&new_menu);
     let files = Button::with_label("Apri Melania Files");
     let files_dir=directory.clone();
