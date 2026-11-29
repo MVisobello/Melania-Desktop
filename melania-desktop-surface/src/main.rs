@@ -332,9 +332,13 @@ fn build(app: &Application) {
     overlay.add_controller(drop);
     // Classic desktop context menu: real file operations, never simulated.
     // It belongs to the background and does not replace application menus.
-    let context = gtk::Popover::new();
-    context.set_parent(&overlay);
-    context.set_has_arrow(false);
+    // An in-surface menu needs no xdg_popup grab from a background layer.
+    // Keep it above the wallpaper and icons but inside the desktop bounds.
+    let context = GtkBox::new(Orientation::Vertical, 0);
+    context.set_halign(Align::Start);
+    context.set_valign(Align::Start);
+    context.set_visible(false);
+    overlay.add_overlay(&context);
     context.add_css_class("melania-desktop-context");
     let context_items = GtkBox::new(Orientation::Vertical, 4);
     context_items.set_margin_start(8);
@@ -350,7 +354,7 @@ fn build(app: &Application) {
     let create_registry = icon_registry.clone();
     let create_context = context.clone();
     create.connect_clicked(move |_| {
-        create_context.popdown();
+        create_context.set_visible(false);
         match create_unique_folder(&create_dir) {
             Ok(path) => {
                 reload_icons(&create_grid, &create_dir, &create_message, &create_selected, &create_registry);
@@ -359,7 +363,30 @@ fn build(app: &Application) {
             Err(error) => create_message.set_text(&format!("Nuova cartella: {error}")),
         }
     });
-    context_items.append(&create);
+    let new_menu=gtk::Expander::new(Some("Nuovo"));
+    let new_items=GtkBox::new(Orientation::Vertical,2);
+    new_items.append(&create);
+    let new_file=Button::with_label("Documento di testo");
+    let new_dir=directory.clone();
+    let new_status=message.clone();
+    let new_context=context.clone();
+    let new_grid=grid.clone();
+    let new_selection=selected.clone();
+    let new_registry=icon_registry.clone();
+    new_file.connect_clicked(move |_|{
+        new_context.set_visible(false);
+        for n in 1..=1000 {
+            let name=if n==1{"Nuovo documento di testo.txt".to_owned()}else{format!("Nuovo documento di testo ({n}).txt")};
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(new_dir.join(name)){
+                Ok(_)=>{reload_icons(&new_grid,&new_dir,&new_status,&new_selection,&new_registry);return;},
+                Err(error) if error.kind()==std::io::ErrorKind::AlreadyExists=>continue,
+                Err(error)=>{new_status.set_text(&format!("Nuovo documento: {error}"));return;}
+            }
+        }
+        new_status.set_text("Troppi documenti con lo stesso nome.");
+    });
+    new_items.append(&new_file);
+    new_menu.set_child(Some(&new_items));
 
     let refresh = Button::with_label("Aggiorna desktop");
     let refresh_dir = directory.clone();
@@ -369,22 +396,96 @@ fn build(app: &Application) {
     let refresh_registry = icon_registry.clone();
     let refresh_context = context.clone();
     refresh.connect_clicked(move |_| {
-        refresh_context.popdown();
+        refresh_context.set_visible(false);
         reload_icons(&refresh_grid, &refresh_dir, &refresh_message, &refresh_selected, &refresh_registry);
     });
+    let view=gtk::Expander::new(Some("Visualizza"));
+    let view_items=GtkBox::new(Orientation::Vertical,2);
+    let show_icons=gtk::CheckButton::with_label("Mostra icone del desktop");
+    show_icons.set_active(layer.is_visible());
+    let icon_layer=layer.clone();
+    let view_status=message.clone();
+    show_icons.connect_toggled(move |check|{
+        if let Ok(mut prefs)=melania_config::load(){
+            prefs.desktop_show_icons=check.is_active();
+            match melania_config::save(&prefs){
+                Ok(_)=>icon_layer.set_visible(check.is_active()),
+                Err(error)=>view_status.set_text(&format!("Visualizza: {error}")),
+            }
+        }
+    });
+    view_items.append(&show_icons);
+    view.set_child(Some(&view_items));
+    context_items.append(&view);
+    let sort=gtk::Expander::new(Some("Ordina per"));
+    let sort_items=GtkBox::new(Orientation::Vertical,2);
+    for (name,kind) in [("Nome",0),("Dimensione",1),("Tipo",2),("Data modifica",3)]{
+        let button=Button::with_label(name);
+        let sort_grid=grid.clone();
+        let sort_registry=icon_registry.clone();
+        let sort_context=context.clone();
+        button.connect_clicked(move |_|{
+            let mut rows=sort_registry.borrow_mut();
+            rows.sort_by(|(a,_),(b,_)|{
+                let am=std::fs::symlink_metadata(a).ok();
+                let bm=std::fs::symlink_metadata(b).ok();
+                let order=match kind{
+                    1=>am.as_ref().map(|m|m.len()).cmp(&bm.as_ref().map(|m|m.len())),
+                    2=>a.extension().cmp(&b.extension()),
+                    3=>am.as_ref().and_then(|m|m.modified().ok()).cmp(&bm.as_ref().and_then(|m|m.modified().ok())),
+                    _=>a.file_name().cmp(&b.file_name()),
+                };
+                order.then_with(||a.cmp(b))
+            });
+            while let Some(child)=sort_grid.first_child(){
+                if let Ok(row)=child.downcast::<gtk::FlowBoxChild>(){
+                    row.set_child(None::<&gtk::Widget>);
+                    sort_grid.remove(&row);
+                }else{break;}
+            }
+            for (_,icon) in rows.iter(){sort_grid.insert(icon,-1);}
+            sort_context.set_visible(false);
+        });
+        sort_items.append(&button);
+    }
+    sort.set_child(Some(&sort_items));
+    context_items.append(&sort);
     context_items.append(&refresh);
+    context_items.append(&gtk::Separator::new(Orientation::Horizontal));
+    context_items.append(&new_menu);
     let files = Button::with_label("Apri Melania Files");
-    files.connect_clicked(|_| { let _=Command::new("melania-files").spawn(); });
+    let files_dir=directory.clone();
+    let files_context=context.clone();
+    files.connect_clicked(move |_| {files_context.set_visible(false);let _=Command::new("melania-files").arg(&files_dir).spawn();});
     context_items.append(&files);
-    let settings = Button::with_label("Impostazioni");
-    settings.connect_clicked(|_| { let _=Command::new("melania-settings").spawn(); });
-    context_items.append(&settings);
-    context.set_child(Some(&context_items));
+    context_items.append(&gtk::Separator::new(Orientation::Horizontal));
+    for (name,page) in [("Risoluzione dello schermo","display"),("Personalizza","appearance"),("Impostazioni desktop","desktop")]{
+        let button=Button::with_label(name);
+        let close=context.clone();
+        button.connect_clicked(move |_|{close.set_visible(false);let _=Command::new("melania-settings").arg(page).spawn();});
+        context_items.append(&button);
+    }
+    context.append(&context_items);
     let menu_click = gtk::GestureClick::new();
     menu_click.set_button(3);
-    menu_click.connect_pressed(move |_, _, x, y| {
-        context.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        context.popup();
+    menu_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let menu=context.clone();
+    let menu_desktop=overlay.clone();
+    menu_click.connect_pressed(move |gesture, _, x, y| {
+        let control=std::env::var_os("MELANIA_CONTROL_SOCKET").map(PathBuf::from);
+        if let Some(path)=control.filter(|p|p.is_absolute()){
+            if let Ok(socket)=std::os::unix::net::UnixDatagram::unbound(){
+                let _=socket.set_nonblocking(true);
+                let _=socket.send_to(b"CLOSE_OVERLAYS",path.with_extension("start.sock"));
+            }
+        }
+        show_icons.set_active(layer.is_visible());
+        view.set_expanded(false);sort.set_expanded(false);new_menu.set_expanded(false);
+        menu.set_margin_start((x as i32).clamp(0,(menu_desktop.width()-270).max(0)));
+        menu.set_margin_top((y as i32).clamp(0,(menu_desktop.height()-460).max(0)));
+        menu.set_visible(true);
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        eprintln!("MELANIA_DESKTOP_CONTEXT_OPEN=true");
     });
     overlay.add_controller(menu_click);
 
@@ -396,18 +497,20 @@ fn build(app: &Application) {
     desktop_click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let background=overlay.clone();
     let minimizing=Rc::new(Cell::new(false));
+    let close_context=context.clone();
     desktop_click.connect_pressed(move |_,count,x,y|{
         if count!=1 {return;}
         eprintln!("MELANIA_DESKTOP_PRIMARY_PRESS x={x:.0} y={y:.0}");
         let mut widget=background.pick(x,y,gtk::PickFlags::DEFAULT)
             .unwrap_or_else(||background.clone().upcast::<gtk::Widget>());
         loop {
-            if widget.has_css_class("melania-desktop-icon") ||
+            if widget==close_context.clone().upcast::<gtk::Widget>() || widget.has_css_class("melania-desktop-icon") ||
                 widget.is::<gtk::Button>() || widget.is::<gtk::Popover>() {return;}
             if widget==background.clone().upcast::<gtk::Widget>() {break;}
             let Some(parent)=widget.parent() else {return;};
             widget=parent;
         }
+        close_context.set_visible(false);
         let Some(control)=std::env::var_os("MELANIA_CONTROL_SOCKET").filter(|p|!p.is_empty()) else {return;};
         let control=PathBuf::from(control);
         if !control.is_absolute() {return;}
