@@ -2,7 +2,25 @@
 # Real Wayland shell smoke under a disposable Xvfb-hosted labwc.
 # This is a NESTED integration test, not proof of bare-metal DRM/VT login.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ROOT="$CHECKOUT"
+REPORTS="$CHECKOUT/reports"
+installed=0
+case "${1:-}" in
+  "") [[ $# -eq 0 ]] || exit 2 ;;
+  --installed-preview)
+    [[ $# -eq 1 ]] || exit 2
+    installed=1
+    ROOT=/usr/lib/melania-desktop-preview
+    [[ -x /usr/bin/melania-desktop-preview && -f "$ROOT/COMMIT" ]] ||
+      { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_missing" >&2; exit 3; }
+    [[ "$(dpkg-query -W -f='\${Status}' melania-desktop-preview)" == "install ok installed" ]] ||
+      { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_not_installed" >&2; exit 3; }
+    [[ "$(cat "$ROOT/COMMIT")" == "$(git -C "$CHECKOUT" rev-parse HEAD)" ]] ||
+      { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_commit_mismatch" >&2; exit 3; }
+    ;;
+  *) exit 2 ;;
+esac
 cd "$ROOT"
 for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot xterm; do
   command -v "$tool" >/dev/null || { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$tool" >&2; exit 3; }
@@ -12,7 +30,13 @@ for bin in melania-panel melania-desktop-surface melania-files melania-settings 
     { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$bin" >&2; exit 3; }
 done
 export MELANIA_BIN_DIR="$ROOT/target/debug"
-bash "$ROOT/scripts/melania-labwc-session" --stage >/dev/null
+if (( installed )); then
+  # The installed tree belongs to dpkg; no staging or checkout binary fallback.
+  launch=(/usr/bin/melania-desktop-preview)
+else
+  bash "$ROOT/scripts/melania-labwc-session" --stage >/dev/null
+  launch=(bash "$ROOT/scripts/melania-labwc-session" --nested-test)
+fi
 python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$MELANIA_BIN_DIR" --verify
 portal="$ROOT/target/melania-labwc-session/share/xdg-desktop-portal/melania-portals.conf"
 [[ -f "$portal" ]] || { echo "MELANIA_LABWC_SMOKE_FAIL=portal_config_not_staged" >&2; exit 1; }
@@ -54,8 +78,8 @@ PY
     kill "$xvfb_pid" 2>/dev/null || true
     wait "$xvfb_pid" 2>/dev/null || true
   fi
-  mkdir -p "$ROOT/reports"
-  cp "$temp/session.log" "$ROOT/reports/melania-labwc-session.log" 2>/dev/null || true
+  mkdir -p "$REPORTS"
+  cp "$temp/session.log" "$REPORTS/melania-labwc-session.log" 2>/dev/null || true
   rm -rf "$temp"
 }
 trap cleanup EXIT
@@ -84,8 +108,9 @@ export DISPLAY=":$(cat "$temp/display-number")"
 # session bus. Keep its address in the private CI directory for comparison.
 dbus-run-session -- bash -c '
   printf "%s\n" "$DBUS_SESSION_BUS_ADDRESS" > "$1"
-  exec bash "$2" --nested-test
-' melania-host-bus "$temp/host-bus" "$ROOT/scripts/melania-labwc-session" \
+  shift
+  exec "$@"
+' melania-host-bus "$temp/host-bus" "${launch[@]}" \
   >"$temp/session.log" 2>&1 &
 pid=$!
 
@@ -194,8 +219,8 @@ echo "MELANIA_LABWC_REAL_START_TOGGLE=true"
 
 # Real pixels captured from Xvfb hosting the actual nested labwc/Wayland
 # session, after the GTK Start overlay and Melania Files have been mapped.
-mkdir -p "$ROOT/reports"
-screenshot="$ROOT/reports/melania-labwc-live-session.png"
+mkdir -p "$REPORTS"
+screenshot="$REPORTS/melania-labwc-live-session.png"
 rm -f "$screenshot"
 sleep .35
 scrot "$screenshot"
@@ -402,4 +427,7 @@ wait "$pid" || {
 pid=''
 socket_path=''
 echo "MELANIA_LABWC_REAL_LOGOUT_PASS=true"
+if (( installed )); then
+  echo "MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true"
+fi
 echo "MELANIA_LABWC_REAL_NESTED_SESSION_PASS=true"
