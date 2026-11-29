@@ -19,6 +19,8 @@ nativa incompleta al display manager.
 6. Dentro Cinnamon, provare: bash scripts/melania-labwc-session --nested-test
 
 La prova annidata non sostituisce Cinnamon né acquisisce il DRM/VT principale.
+Crea sempre un bus D-Bus privato anche se avviata da una sessione grafica
+già attiva; non aggiorna l'ambiente di attivazione D-Bus dell'host.
 Il comando --stage genera le voci nella directory target/melania-labwc-session
 e copia la sola libreria privata indicata nell'area di staging.
 
