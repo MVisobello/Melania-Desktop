@@ -224,6 +224,10 @@ class LabwcStandaloneSession(unittest.TestCase):
         self.assertIn("host and guest and host!=guest",source)
         ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
         self.assertIn("grep -q '^MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true$'",ci)
+        self.assertIn('request(f"CLOSE {ids[0]}")',source)
+        self.assertIn("while files_ids():",source)
+        self.assertIn("MELANIA_LABWC_REAL_TASKBAR_CLOSE_PASS=true",source)
+        self.assertIn("grep -q '^MELANIA_LABWC_REAL_TASKBAR_CLOSE_PASS=true$'",ci)
 
     def test_precompiled_labwc_artifact_covers_launcher_binaries_and_assets(self):
         ci=(ROOT/".github/workflows/linux-verify.yml").read_text()

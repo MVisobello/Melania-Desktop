@@ -51,11 +51,16 @@ sha256sum -c SHA256SUMS
 cat COMMIT
 ```
 
-Check out that exact commit in a fresh Melania repository. Copy only the nine
-verified `melania-*` executables into its `target/debug/` directory and restore
-their executable permission if ZIP extraction did not preserve it. Do not mix
-these binaries with an existing release build. Run `--check`, `--stage`,
-`--nested-test` and `--check-login` as described above before any registration.
+Check out that exact commit in a fresh Melania repository. Then use the
+verified importer from that checkout (no sudo):
+
+```bash
+python3 scripts/import-melania-labwc-binaries.py /path/to/extracted/artifact
+```
+
+The importer refuses mismatched commits, invalid checksums and existing builds.
+Run `--check`, `--stage`, `--nested-test` and `--check-login` as described
+above before any registration.
 The local checkout supplies wallpaper, branding and session scripts.
 This artifact's ABI and manual standalone login must still be verified on
 the target distribution; CI does not certify a production installation.
