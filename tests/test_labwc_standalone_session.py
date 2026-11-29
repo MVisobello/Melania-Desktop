@@ -189,6 +189,69 @@ class LabwcStandaloneSession(unittest.TestCase):
         source=smoke.read_text()
         self.assertIn("MELANIA_LABWC_REAL_PANEL_CRASH_RECOVERY_PASS=true",source)
         self.assertIn("MELANIA_LABWC_REAL_LOGOUT_PASS=true",source)
+        self.assertIn("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true",source)
+        self.assertIn('Path(f"/proc/{pid}/environ").read_bytes()',source)
+        self.assertIn("host and guest and host!=guest",source)
+        ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
+        self.assertIn("grep -q '^MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true
+
+    def test_labwc_shortcuts_and_isolated_config_are_well_formed(self):
+        xml=ET.parse(ROOT/"integration/labwc/rc.xml").getroot()
+        self.assertEqual(xml.tag,"labwc_config")
+        shortcuts={k.attrib["key"]:k for k in xml.findall(".//keybind")}
+        for name in ("W-space","W-e","W-i","W-Return","A-F4","A-Tab"):
+            self.assertIn(name,shortcuts)
+        self.assertEqual(shortcuts["W-space"].find(".//command").text,
+                         "melania-labwc-hotkey")
+        self.assertIn('MELANIA_NESTED_SESSION=1',SESSION)
+        self.assertIn("MELANIA_ALLOW_HOST_POWER_ACTIONS=1",SESSION)
+        self.assertIn('MELANIA_CONTROL_SOCKET="$XDG_RUNTIME_DIR/melania-labwc-$$.sock"',SESSION)
+
+class NestedBusIsolation(unittest.TestCase):
+    @unittest.skipIf(os.geteuid()==0,"session launcher refuses root")
+    def test_nested_preview_never_inherits_host_bus(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            tools=root/"tools"
+            tools.mkdir()
+            runtime=root/"runtime"
+            runtime.mkdir(mode=0o700)
+            binaries=root/"bin"
+            binaries.mkdir()
+            def executable(path,source):
+                path.write_text("#!/bin/sh\n"+source+"\n")
+                path.chmod(0o755)
+            for name in ("melania-panel","melania-desktop-surface","melania-files",
+                         "melania-settings","melania-notifyd","melania-sessionctl",
+                         "melania-autostart","melania-inputctl","melania-session-supervisor"):
+                executable(binaries/name,"exit 0")
+            for name in ("wlrctl","ldd"):
+                executable(tools/name,"exit 0")
+            executable(tools/"labwc","echo UNEXPECTED_COMPOSITOR_START; exit 99")
+            executable(tools/"dbus-run-session",
+                       'printf "NEW_PRIVATE_BUS:%s\\n" "$@"')
+            env=dict(os.environ,PATH=str(tools)+":"+os.environ["PATH"],
+                     XDG_RUNTIME_DIR=str(runtime),DISPLAY=":99",WAYLAND_DISPLAY="",
+                     MELANIA_BIN_DIR=str(binaries),MELANIA_LAYER_LIB_DIR="",
+                     DBUS_SESSION_BUS_ADDRESS="unix:path=/host-session-bus")
+            launch=["bash",str(ROOT/"scripts/melania-labwc-session")]
+            started=subprocess.run(launch+["--nested-test"],env=env,
+                                   capture_output=True,text=True,timeout=10)
+            self.assertEqual(started.returncode,0,started.stderr)
+            self.assertIn("NEW_PRIVATE_BUS:--nested-in-bus",started.stdout)
+            self.assertNotIn("UNEXPECTED_COMPOSITOR_START",started.stdout)
+            env.pop("DBUS_SESSION_BUS_ADDRESS")
+            blocked=subprocess.run(launch+["--nested-in-bus"],env=env,
+                                   capture_output=True,text=True,timeout=10)
+            self.assertEqual(blocked.returncode,78,blocked.stderr)
+            self.assertIn("bus D-Bus della sessione non disponibile",blocked.stderr)
+            self.assertNotIn("NEW_PRIVATE_BUS",blocked.stdout)
+
+
+if __name__=="__main__":
+    unittest.main()
+
+",ci)
 
     def test_labwc_shortcuts_and_isolated_config_are_well_formed(self):
         xml=ET.parse(ROOT/"integration/labwc/rc.xml").getroot()
