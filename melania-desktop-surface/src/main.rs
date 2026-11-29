@@ -238,6 +238,9 @@ fn build(app: &Application) {
     let wallpaper=Picture::for_filename(&image_path);
     wallpaper.set_content_fit(wallpaper_fit(&initial_prefs.desktop_wallpaper_fit));
     wallpaper.set_can_shrink(true);
+    // GtkPicture is presentation-only; the full desktop overlay must receive input.
+    wallpaper.set_can_target(false);
+    overlay.set_can_target(true);
     overlay.set_child(Some(&wallpaper));
     let layer = GtkBox::new(Orientation::Vertical, 12);
     layer.set_halign(Align::Start);
@@ -393,9 +396,11 @@ fn build(app: &Application) {
     desktop_click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let background=overlay.clone();
     let minimizing=Rc::new(Cell::new(false));
-    desktop_click.connect_released(move |_,count,x,y|{
+    desktop_click.connect_pressed(move |_,count,x,y|{
         if count!=1 {return;}
-        let Some(mut widget)=background.pick(x,y,gtk::PickFlags::DEFAULT) else {return;};
+        eprintln!("MELANIA_DESKTOP_PRIMARY_PRESS x={x:.0} y={y:.0}");
+        let mut widget=background.pick(x,y,gtk::PickFlags::DEFAULT)
+            .unwrap_or_else(||background.clone().upcast::<gtk::Widget>());
         loop {
             if widget.has_css_class("melania-desktop-icon") ||
                 widget.is::<gtk::Button>() || widget.is::<gtk::Popover>() {return;}
