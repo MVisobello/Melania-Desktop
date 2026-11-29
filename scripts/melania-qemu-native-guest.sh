@@ -3704,6 +3704,11 @@ if [[ "$(grep -Fxc 'MELANIA_NATIVE_CLIENT_DMABUF_GLES_STAGE=complete' "$gpu_clie
   cat "$gpu_client_server_log"
   fatal 'gpu_client_missing_two_completed_GLES_compositions'
 fi
+if [[ "$(grep -Fxc 'MELANIA_NATIVE_CLIENT_DMABUF_GLES_ALPHA_DRAW=complete' "$gpu_client_server_log" || true)" != 1 ]] ||
+   [[ "$(grep -Fxc 'MELANIA_NATIVE_CLIENT_DMABUF_GLES_OPAQUE_BLIT=complete' "$gpu_client_server_log" || true)" != 1 ]]; then
+  cat "$gpu_client_server_log"
+  fatal 'gpu_client_missing_real_alpha_draw_and_opaque_GPU_blit'
+fi
 if [[ "$(grep -Fxc 'MELANIA_NATIVE_CLIENT_DMABUF_SAMPLING_FENCE_READY=true' "$gpu_client_server_log" || true)" != 2 ]]; then
   cat "$gpu_client_server_log"
   fatal 'gpu_client_missing_two_sampling_fence_rechecks'

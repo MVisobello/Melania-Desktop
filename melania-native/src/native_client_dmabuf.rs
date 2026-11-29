@@ -359,7 +359,9 @@ fn compose_client_texture_to_target(
         return Err("QEMU GPU client composition must match verified 360x224 scene".into());
     }
     validate_gpu_composition_format(source_format)?;
-    let opaque=matches!(source_format,Fourcc::Xrgb8888 | Fourcc::Xbgr8888);
+    if !matches!(source_format,Fourcc::Argb8888 | Fourcc::Abgr8888) {
+        return Err("alpha composition requires an alpha-bearing client format".into());
+    }
     let dest=Rectangle::from_size((width,height).into());
     let src=Rectangle::from_size((f64::from(width),f64::from(height)).into());
     let mut frame=renderer.render(target,(width,height).into(),Transform::Normal)
@@ -369,11 +371,9 @@ fn compose_client_texture_to_target(
         f32::from(QEMU_SCENE_BGRA[1])/255.0,
         f32::from(QEMU_SCENE_BGRA[0])/255.0,1.0,
     ),&[dest]).map_err(|error|format!("client GPU background clear failed: {error}"))?;
-    // XRGB/XBGR have no alpha; the actual format, not arbitrary bytes
-    // returned by a readback, selects the fully opaque render region.
-    let opaque_regions=if opaque {std::slice::from_ref(&dest)} else {&[]};
+    // Real premultiplied-alpha source-over remains on the GPU.
     frame.render_texture_from_to(
-        texture,src,dest,&[dest],opaque_regions,Transform::Normal,1.0,None,&[],
+        texture,src,dest,&[dest],&[],Transform::Normal,1.0,None,&[],
     ).map_err(|error|format!("client GPU texture composition failed: {error}"))?;
     println!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_STAGE=finish");
     let sync=frame.finish()
@@ -408,6 +408,46 @@ fn compose_client_texture_to_target(
     }
     drop(sync);
     println!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_STAGE=fence_completed");
+    Ok(())
+}
+
+/// The bounded opaque client occupies the ENTIRE 360x224 target with no
+/// scaling or transform. Full-cover opaque source-over is exactly a copy.
+/// Smithay 0.7 exposes GLES3 framebuffer blit, avoiding its textured
+/// shader draw for XRGB/XBGR. Retain the imported texture/FBO until GL
+/// completion. No CPU fallback or direct client readback is permitted.
+fn compose_opaque_client_texture_to_target(
+    renderer:&mut GlesRenderer,
+    target:&mut smithay::backend::renderer::gles::GlesTarget<'_>,
+    texture:&GlesTexture,source_format:Fourcc,
+)->Result<(),String> {
+    use smithay::{
+        backend::renderer::{Bind,Blit,Texture,TextureFilter},
+        utils::Rectangle,
+    };
+    if !matches!(source_format,Fourcc::Xrgb8888 | Fourcc::Xbgr8888) ||
+        texture.width()!=360 || texture.height()!=224 {
+        return Err("opaque GPU blit requires exact full-cover packed XRGB/XBGR".into());
+    }
+    // Binding creates a separate read FBO attached to the same imported
+    // texture. No source pixels are modified. The destination renderbuffer
+    // belongs to the compositor and remains the only readback source.
+    let mut source_texture=(*texture).clone();
+    let source=renderer.bind(&mut source_texture)
+        .map_err(|error|format!("opaque GPU source framebuffer failed: {error}"))?;
+    let region=Rectangle::from_size((360,224).into());
+    eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_OPAQUE_BLIT=entered");
+    renderer.blit(&source,target,region,region,TextureFilter::Nearest)
+        .map_err(|error|format!("opaque GPU framebuffer blit failed: {error}"))?;
+    let gl_error=renderer.with_context(|gl| unsafe {
+        gl.Finish();
+        gl.GetError()
+    }).map_err(|error|format!("opaque GPU blit completion failed: {error}"))?;
+    if gl_error!=0 {
+        return Err(format!("opaque GPU blit GL completion failed: 0x{gl_error:04x}"));
+    }
+    drop(source);
+    eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_OPAQUE_BLIT=complete");
     Ok(())
 }
 
@@ -458,7 +498,12 @@ pub fn readback_qemu_client_bgra(
         let mut target=renderer.bind(&mut composed)
             .map_err(|error|format!("client GPU composition target failed: {error}"))?;
         println!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_STAGE=compose");
-        compose_client_texture_to_target(renderer,&mut target,texture,source_format)?;
+        if matches!(source_format,Fourcc::Xrgb8888 | Fourcc::Xbgr8888) {
+            compose_opaque_client_texture_to_target(renderer,&mut target,texture,source_format)?;
+        } else {
+            compose_client_texture_to_target(renderer,&mut target,texture,source_format)?;
+            println!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_ALPHA_DRAW=complete");
+        }
         println!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_COMPOSITED=360x224");
         let region=Rectangle::from_size((width as i32,height as i32).into());
         println!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_STAGE=download");

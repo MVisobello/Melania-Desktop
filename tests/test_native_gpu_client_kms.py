@@ -557,7 +557,8 @@ class RealClientDmabufToKms(unittest.TestCase):
             "const QEMU_SCENE_BGRA",1)[0]
         self.assertIn("frame.clear(Color32F::new(",compose)
         self.assertIn("frame.render_texture_from_to(",compose)
-        self.assertIn("let opaque_regions=if opaque",compose)
+        self.assertIn("alpha composition requires an alpha-bearing client format",compose)
+        self.assertIn("texture,src,dest,&[dest],&[],Transform::Normal",compose)
         self.assertLess(compose.index("frame.clear("),compose.index("frame.render_texture_from_to("))
         self.assertLess(compose.index("frame.render_texture_from_to("),compose.index("frame.finish()"))
         # The fence originates from this same renderer; require actual
@@ -599,6 +600,32 @@ class RealClientDmabufToKms(unittest.TestCase):
         )
         offsets=[compose.index(marker) for marker in markers]
         self.assertEqual(offsets,sorted(set(offsets)))
+
+    def test_full_cover_opaque_uses_checked_gpu_blit_not_shader_or_cpu_readback(self):
+        opaque=GPU.split("fn compose_opaque_client_texture_to_target(",1)[1].split(
+            "fn validate_gpu_composition_format(",1)[0]
+        readback=GPU.split("pub fn readback_qemu_client_bgra(",1)[1].split(
+            "const QEMU_SCENE_BGRA",1)[0]
+        for marker in ("Fourcc::Xrgb8888 | Fourcc::Xbgr8888",
+                       "texture.width()!=360 || texture.height()!=224",
+                       "renderer.bind(&mut source_texture)",
+                       "renderer.blit(&source,target,region,region,TextureFilter::Nearest)",
+                       "gl.Finish();","gl.GetError()","if gl_error!=0","drop(source)",
+                       "GLES_OPAQUE_BLIT=complete"):
+            self.assertIn(marker,opaque)
+        offsets=[opaque.index(m) for m in (
+            "renderer.bind(&mut source_texture)","renderer.blit(",
+            "gl.Finish();","gl.GetError()","if gl_error!=0","drop(source)",
+            "GLES_OPAQUE_BLIT=complete")]
+        self.assertEqual(offsets,sorted(set(offsets)))
+        self.assertNotIn("frame.render_texture_from_to(",opaque)
+        self.assertNotIn("copy_texture(",opaque)
+        self.assertIn("if matches!(source_format,Fourcc::Xrgb8888 | Fourcc::Xbgr8888)",readback)
+        self.assertLess(readback.index("compose_opaque_client_texture_to_target("),
+                        readback.index("renderer.copy_framebuffer(&target,"))
+        self.assertIn("GLES_ALPHA_DRAW=complete",GUEST)
+        self.assertIn("GLES_OPAQUE_BLIT=complete",GUEST)
+        self.assertIn("gpu_client_missing_real_alpha_draw_and_opaque_GPU_blit",GUEST)
 
     def test_composited_framebuffer_lifetime_is_bounded_per_frame(self):
         readback=GPU.split("pub fn readback_qemu_client_bgra(",1)[1].split(
