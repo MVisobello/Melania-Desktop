@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="client-menu" label="Finestra">
+    <menu id="melania-halves" label="Disponi · metà schermo">
+      <item label="Sinistra"><action name="SnapToRegion" region="left"/></item>
+      <item label="Destra"><action name="SnapToRegion" region="right"/></item>
+    </menu>
+    <menu id="melania-quarters" label="Disponi · quattro riquadri">
+      <item label="Alto sinistra"><action name="SnapToRegion" region="top-left"/></item>
+      <item label="Alto destra"><action name="SnapToRegion" region="top-right"/></item>
+      <item label="Basso sinistra"><action name="SnapToRegion" region="bottom-left"/></item>
+      <item label="Basso destra"><action name="SnapToRegion" region="bottom-right"/></item>
+    </menu>
+    <menu id="melania-thirds" label="Disponi · tre colonne">
+      <item label="Sinistra"><action name="SnapToRegion" region="third-left"/></item>
+      <item label="Centro"><action name="SnapToRegion" region="third-middle"/></item>
+      <item label="Destra"><action name="SnapToRegion" region="third-right"/></item>
+    </menu>
+    <menu id="melania-wide" label="Disponi · due terzi">
+      <item label="Ampia a sinistra"><action name="SnapToRegion" region="wide-left"/></item>
+      <item label="Ampia a destra"><action name="SnapToRegion" region="wide-right"/></item>
+    </menu>
+    <separator/>
+    <item label="Massimizza / Ripristina"><action name="ToggleMaximize"/></item>
+    <item label="Minimizza"><action name="Iconify"/></item>
+    <item label="Schermo intero"><action name="ToggleFullscreen"/></item>
+    <item label="Sempre in primo piano"><action name="ToggleAlwaysOnTop"/></item>
+    <separator/>
+    <item label="Chiudi"><action name="Close"/></item>
+  </menu>
+</openbox_menu>

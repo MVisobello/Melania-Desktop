@@ -36,7 +36,36 @@ class DesktopDailyUsability(unittest.TestCase):
             self.assertEqual(keys[key].attrib,{"name":"SnapToEdge","direction":direction})
         self.assertEqual(keys["W-Up"].attrib["name"],"ToggleMaximize")
         self.assertEqual(keys["W-Down"].attrib["name"],"Iconify")
-        self.assertEqual(keys["W-d"].attrib["name"],"ToggleShowDesktop")
+        self.assertEqual(keys["W-d"].attrib["name"],"Execute")
+        self.assertEqual(keys["W-d"].find("command").text,"wlrctl toplevel minimize state:unminimized")
+        self.assertEqual(keys["W-z"].attrib,{"name":"ShowMenu","menu":"client-menu"})
+    def test_free_placement_is_local_persistent_and_bounded(self):
+        for marker in ("Fixed::new()","LOCAL_ICON_DRAG","place_icon(","grid.move_",
+                       "clamp_icon_position","save_icon_positions","load_icon_positions"):
+            self.assertIn(marker,DESKTOP)
+        self.assertIn("name.contains(&b'/')",CORE)
+        self.assertIn("free_positions_roundtrip_and_clamp",CORE)
+        self.assertIn("Scegli una posizione libera",DESKTOP)
+    def test_snap_menu_uses_defined_regions(self):
+        rc=ET.parse(ROOT/"integration/labwc/rc.xml")
+        menu=ET.parse(ROOT/"integration/labwc/menu.xml")
+        regions={r.get("name") for r in rc.findall(".//regions/region")}
+        self.assertEqual(len(regions),11)
+        self.assertEqual(regions,{a.get("region") for a in menu.findall(".//action") if a.get("name")=="SnapToRegion"})
+        for r in rc.findall(".//regions/region"):
+            x,y,w,h=[int(r.get(k).removesuffix("%")) for k in ("x","y","width","height")]
+            self.assertTrue(0<=x<100 and 0<=y<100 and x+w<=100 and y+h<=100)
+    def test_single_hover_uses_real_native_preview_and_honest_fallback(self):
+        preview=PANEL.split("fn install_single_preview(",1)[1].split("/// The running-window strip",1)[0]
+        self.assertIn("melania_control::request_preview(&endpoint,id)",preview)
+        self.assertIn("Anteprima informativa",preview)
+        self.assertIn('if std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Ok("labwc"){return;}',preview)
+        self.assertIn("thread::spawn",preview)
+        self.assertIn("previous_options==Some(options)",PANEL)
+        self.assertIn('.arg("xfce-panel")',PANEL)
+        settings=(ROOT/"melania-settings/src/xfce_panel.rs").read_text()
+        self.assertIn("latest.group_windows=group_apply.is_active()",settings)
+        self.assertIn("latest.preview_windows=preview_apply.is_active()",settings)
 
 if __name__=="__main__":
     unittest.main()

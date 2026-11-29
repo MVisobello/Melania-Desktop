@@ -142,6 +142,47 @@ pub fn load_icon_order(path:&Path,directory:&Path)->Vec<PathBuf>{
     }).collect()
 }
 
+/// Logical pixel positions, relative to the desktop's icon area.
+pub type IconPositions=std::collections::BTreeMap<PathBuf,(i32,i32)>;
+pub fn clamp_icon_position(x:i32,y:i32,width:i32,height:i32)->(i32,i32){
+    (x.clamp(0,width.saturating_sub(116).max(0)),y.clamp(0,height.saturating_sub(118).max(0)))
+}
+#[cfg(unix)]
+pub fn load_icon_positions(path:&Path,directory:&Path)->IconPositions{
+    use std::{io::Read,os::unix::ffi::OsStringExt};
+    let Ok(file)=fs::File::open(path) else{return IconPositions::new()};
+    let mut text=String::new();
+    if file.take(48_001).read_to_string(&mut text).is_err()||text.len()>48_000{return IconPositions::new();}
+    text.lines().take(72).filter_map(|line|{
+        let mut fields=line.split_whitespace();
+        let name=fields.next()?;let x=fields.next()?.parse::<i32>().ok()?;let y=fields.next()?.parse::<i32>().ok()?;
+        if fields.next().is_some()||name.is_empty()||name.len()>510||name.len()%2!=0||!name.is_ascii()||
+           !(0..=32768).contains(&x)||!(0..=32768).contains(&y){return None;}
+        let name=(0..name.len()).step_by(2).map(|i|u8::from_str_radix(&name[i..i+2],16)).collect::<Result<Vec<_>,_>>().ok()?;
+        if name.contains(&0)||name.contains(&b'/')||name==b"."||name==b".."{return None;}
+        Some((directory.join(std::ffi::OsString::from_vec(name)),(x,y)))
+    }).collect()
+}
+#[cfg(unix)]
+pub fn save_icon_positions(path:&Path,directory:&Path,positions:&IconPositions)->io::Result<()>{
+    use std::{io::Write,os::unix::{ffi::OsStrExt,fs::OpenOptionsExt}};
+    if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
+    let temp=path.with_extension(format!("tmp-{}",std::process::id()));
+    let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp)?;
+    let result=(||{
+        for (item,(x,y)) in positions.iter().take(72){
+            if item.parent()!=Some(directory)||!(0..=32768).contains(x)||!(0..=32768).contains(y){continue;}
+            if let Some(name)=item.file_name(){
+                for byte in name.as_bytes(){write!(file,"{byte:02x}")?;}
+                writeln!(file," {x} {y}")?;
+            }
+        }
+        file.sync_all()?;drop(file);fs::rename(&temp,path)
+    })();
+    if result.is_err(){let _=fs::remove_file(&temp);}
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +195,16 @@ mod tests {
     }}
     impl Drop for TestDir { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
 
+    #[test] fn free_positions_roundtrip_and_clamp(){
+        let t=TestDir::new();let path=t.0.join("positions");let item=t.0.join("a b");
+        let positions=IconPositions::from([(item.clone(),(400,200))]);
+        save_icon_positions(&path,&t.0,&positions).unwrap();
+        assert_eq!(load_icon_positions(&path,&t.0),positions);
+        assert_eq!(clamp_icon_position(400,200,300,150),(184,32));
+        assert_eq!(clamp_icon_position(-9,-1,50,50),(0,0));
+        fs::write(&path,"2e2e 1 1\n2f 1 1\n61 -1 1\n").unwrap();
+        assert!(load_icon_positions(&path,&t.0).is_empty());
+    }
     #[test] fn rubberband_recomputes_from_baseline(){
         let mut selected=Selection::default();selected.select("/a".into(),false);
         let baseline=selected.clone();

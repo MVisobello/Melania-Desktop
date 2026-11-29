@@ -3,6 +3,21 @@
      Never writes ~/.config/labwc or Cinnamon configuration.
      W-space toggles Melania Start; a bare Super key is not promised yet. -->
 <labwc_config>
+  <focus><followMouse>no</followMouse><raiseOnFocus>yes</raiseOnFocus></focus>
+  <snapping><range>12</range><topMaximize>yes</topMaximize><notifyClient>always</notifyClient></snapping>
+  <regions>
+    <region name="left" x="0%" y="0%" width="50%" height="100%"/>
+    <region name="right" x="50%" y="0%" width="50%" height="100%"/>
+    <region name="top-left" x="0%" y="0%" width="50%" height="50%"/>
+    <region name="top-right" x="50%" y="0%" width="50%" height="50%"/>
+    <region name="bottom-left" x="0%" y="50%" width="50%" height="50%"/>
+    <region name="bottom-right" x="50%" y="50%" width="50%" height="50%"/>
+    <region name="third-left" x="0%" y="0%" width="33%" height="100%"/>
+    <region name="third-middle" x="33%" y="0%" width="34%" height="100%"/>
+    <region name="third-right" x="67%" y="0%" width="33%" height="100%"/>
+    <region name="wide-left" x="0%" y="0%" width="67%" height="100%"/>
+    <region name="wide-right" x="33%" y="0%" width="67%" height="100%"/>
+  </regions>
   <keyboard>
     <default />
     <keybind key="W-space">
@@ -25,7 +40,12 @@
     <keybind key="W-Right"><action name="SnapToEdge" direction="right"/></keybind>
     <keybind key="W-Up"><action name="ToggleMaximize"/></keybind>
     <keybind key="W-Down"><action name="Iconify"/></keybind>
-    <keybind key="W-d"><action name="ToggleShowDesktop"/></keybind>
+    <keybind key="W-d"><action name="Execute"><command>wlrctl toplevel minimize state:unminimized</command></action></keybind>
+    <keybind key="W-z"><action name="ShowMenu" menu="client-menu"/></keybind>
+    <keybind key="W-KP_7"><action name="SnapToRegion" region="top-left"/></keybind>
+    <keybind key="W-KP_9"><action name="SnapToRegion" region="top-right"/></keybind>
+    <keybind key="W-KP_1"><action name="SnapToRegion" region="bottom-left"/></keybind>
+    <keybind key="W-KP_3"><action name="SnapToRegion" region="bottom-right"/></keybind>
     <keybind key="A-S-Tab"><action name="PreviousWindow"/></keybind>
     <keybind key="A-F4">
       <action name="Close"/>
