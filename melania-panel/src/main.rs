@@ -1401,18 +1401,65 @@ fn populate_pins(area:&GtkBox,buttons:&Rc<RefCell<Vec<(String,Button)>>>,
     }
 }
 
+/// Single-window hover preview. Labwc 0.7.x cannot capture an individual
+/// foreign Wayland window; show its real title/icon, never a fake thumbnail.
+fn install_single_preview(button:&Button,window:&WindowInfo,path:Option<PathBuf>,enabled:bool){
+    let title=format!("{} — {}",window.title,window.app_id);
+    if !enabled{button.set_tooltip_text(Some(&title));return;}
+    let content=GtkBox::new(Orientation::Vertical,5);
+    let caption=label(&window.title,"melania-row-text");caption.set_max_width_chars(40);
+    caption.set_ellipsize(gtk::pango::EllipsizeMode::End);content.append(&caption);
+    let icon=taskbar_app_icon(&window.app_id);icon.set_pixel_size(38);content.append(&icon);
+    let picture=Picture::new();picture.set_size_request(224,140);picture.set_content_fit(gtk::ContentFit::Contain);
+    picture.set_visible(false);content.append(&picture);
+    if std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Ok("labwc"){
+        content.append(&label("Anteprima informativa","melania-sub"));
+    }
+    button.set_has_tooltip(true);
+    let custom=content.clone();button.connect_query_tooltip(move |_,_,_,_,tooltip|{
+        tooltip.set_custom(Some(&custom));true
+    });
+    if std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Ok("labwc"){return;}
+    let id=window.id;let hover=gtk::EventControllerMotion::new();
+    let inside=Rc::new(Cell::new(false));let busy=Rc::new(Cell::new(false));
+    let entered=inside.clone();let weak=button.downgrade();
+    let pic=picture.clone();let glyph=icon.clone();
+    hover.connect_enter(move |_,_,_|{
+        entered.set(true);
+        if busy.replace(true){return;}
+        let Some(endpoint)=path.clone() else{busy.set(false);return;};
+        let (send,recv)=std::sync::mpsc::channel();
+        thread::spawn(move ||{let _=send.send(melania_control::request_preview(&endpoint,id).ok());});
+        let busy=busy.clone();let inside=entered.clone();let weak=weak.clone();let picture=pic.clone();let icon=glyph.clone();
+        glib::timeout_add_local(Duration::from_millis(40),move ||{
+            match recv.try_recv(){
+                Ok(result)=>{
+                    busy.set(false);
+                    if inside.get() && let Some(path)=result{
+                        picture.set_filename(Some(&path));picture.set_visible(true);icon.set_visible(false);
+                        if let Some(button)=weak.upgrade(){button.trigger_tooltip_query();}
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty)=>return glib::ControlFlow::Continue,
+                Err(_)=>busy.set(false),
+            }
+            glib::ControlFlow::Break
+        });
+    });
+    hover.connect_leave(move |_|{inside.set(false);picture.set_visible(false);picture.set_filename(None::<&std::path::Path>);icon.set_visible(true);});
+    button.add_controller(hover);
+}
+
 /// The running-window strip is driven exclusively by compositor state.
 /// It never guesses windows from processes or .desktop launcher entries.
 fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> GtkBox {
     let box_running = GtkBox::new(Orientation::Horizontal, 4);
     box_running.add_css_class("melania-running");
     let last: Rc<RefCell<Option<Vec<WindowInfo>>>> = Rc::new(RefCell::new(None));
-    let settings = melania_config::load().unwrap_or_default();
-    let group_enabled = settings.group_windows;
-    let use_thumbnails = settings.preview_windows;
+    let mut previous_options= None;
     let path = std::env::var_os(SOCKET_ENV).map(PathBuf::from);
     let poll_path=path.clone();
-    let refresh = {
+    let mut refresh = {
         let target = box_running.clone();
         move |snapshot: Option<Vec<WindowInfo>>| {
             let Some(windows) = snapshot else {
@@ -1436,7 +1483,12 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
                     w.app_id.trim_end_matches(".desktop").eq_ignore_ascii_case(app_id));
                 button.set_visible(!running);
             }
-            if last.borrow().as_ref() == Some(&windows) {return;}
+            let settings=melania_config::load().unwrap_or_default();
+            let group_enabled=settings.group_windows;
+            let use_thumbnails=settings.preview_windows;
+            let options=(group_enabled,use_thumbnails);
+            if last.borrow().as_ref()==Some(&windows) && previous_options==Some(options){return;}
+            previous_options=Some(options);
             while let Some(child) = target.first_child() {target.remove(&child);}
             for group in window_groups::group_windows(&windows, group_enabled) {
                 // Grouped applications use a native, keyboard-accessible GTK
@@ -1537,7 +1589,7 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
                         menu_for_hover.popup();
                         // Never block GTK's event loop on synchronous compositor
                         // readback; a hover can request up to six previews.
-                        if !use_thumbnails || preview_inflight.replace(true) {return;}
+                        if !use_thumbnails || std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Ok("labwc") || preview_inflight.replace(true) {return;}
                         let Some(socket)=screenshot_endpoint.as_ref() else {
                             preview_inflight.set(false);
                             return;
@@ -1616,7 +1668,7 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
                 window_icon.set_valign(gtk::Align::Center);
                 window_icon.add_css_class("melania-taskbar-app-icon");
                 focus.set_child(Some(&window_icon));
-                focus.set_tooltip_text(Some(&format!("{} — {}",window.title,window.app_id)));
+                install_single_preview(&focus,window,path.clone(),use_thumbnails);
                 if window.active {focus.add_css_class("melania-window-active");}
                 if window.minimized {focus.add_css_class("melania-window-minimized");}
                 let action = if window.active && !window.minimized {
@@ -2096,6 +2148,10 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     bar.append(&trailing);
     // Keep the desktop switcher beside the tray instead of centered on the bar.
     trailing.append(&window_overview());
+    let customize=Button::from_icon_name("preferences-desktop-toolbar-symbolic");customize.add_css_class("melania-tray-button");
+    customize.set_tooltip_text(Some("Personalizza barra delle applicazioni"));
+    customize.connect_clicked(|_|{let _=Command::new("melania-settings").arg("xfce-panel").spawn();});
+    trailing.append(&customize);
     trailing.append(&workspace_switcher());
     // Exact Melania compact symbolic glyphs: no glossy 96px app icon tiles.
     let status=Button::new();status.add_css_class("melania-system");
