@@ -54,6 +54,10 @@ pub fn page()->GtkBox {
         "Dal 40% al 100%. Il valore Aero iniziale è 94%; non modifica le finestre.",
         &opacity));
 
+    let group=Switch::builder().active(prefs.group_windows).build();group.set_valign(gtk::Align::Center);
+    body.append(&row("Raggruppa finestre","Un pulsante per applicazione; si aggiorna senza riavvio.",&group));
+    let previews=Switch::builder().active(prefs.preview_windows).build();previews.set_valign(gtk::Align::Center);
+    body.append(&row("Anteprime al passaggio del mouse","Cattura della finestra con Smithay; titolo e icona con Labwc.",&previews));
     let feedback=label("",
         "settings-row-description");
     let action_row=GtkBox::new(Orientation::Horizontal,10);
@@ -70,7 +74,7 @@ pub fn page()->GtkBox {
     let h=height.clone();
     let p=position.clone();
     let hide=auto_hide.clone();
-    let alpha=opacity.clone();
+    let alpha=opacity.clone();let group_apply=group.clone();let preview_apply=previews.clone();
     save.connect_clicked(move |_|{
         // Reload before updating to avoid overwriting other Settings values
         // that were changed in another Melania window meanwhile.
@@ -82,6 +86,7 @@ pub fn page()->GtkBox {
         latest.panel_position=if p.selected()==1 {"top"} else {"bottom"}.to_string();
         latest.panel_auto_hide=hide.is_active();
         latest.panel_opacity=alpha.value().round().clamp(40.0,100.0) as u8;
+        latest.group_windows=group_apply.is_active();latest.preview_windows=preview_apply.is_active();
         match melania_config::save(&latest) {
             Ok(())=>info.set_text(
                 "Preferenze salvate. Il pannello Melania applica automaticamente la nuova configurazione."),
@@ -91,8 +96,7 @@ pub fn page()->GtkBox {
 
     let info=feedback.clone();
     reset.connect_clicked(move |_|{
-        // Reset ONLY the panel fields; leave the rest of the user theme,
-        // window grouping, workspaces and accessibility preferences intact.
+        // Reset geometry and panel options; leave unrelated user settings intact.
         let mut latest=match melania_config::load() {
             Ok(saved)=>saved,
             Err(error)=>{info.set_text(&format!("Impossibile leggere le preferenze: {error}"));return;}
@@ -102,12 +106,14 @@ pub fn page()->GtkBox {
         latest.panel_position=defaults.panel_position;
         latest.panel_auto_hide=defaults.panel_auto_hide;
         latest.panel_opacity=defaults.panel_opacity;
+        latest.group_windows=defaults.group_windows;latest.preview_windows=defaults.preview_windows;
         match melania_config::save(&latest) {
             Ok(())=>{
                 height.set_value(f64::from(defaults.panel_height));
                 position.set_selected(0);
                 auto_hide.set_active(false);
                 opacity.set_value(f64::from(defaults.panel_opacity));
+                group.set_active(defaults.group_windows);previews.set_active(defaults.preview_windows);
                 info.set_text("Pannello ripristinato alla disposizione originale di Melania.");
             }
             Err(error)=>info.set_text(&format!("Impossibile ripristinare: {error}")),
