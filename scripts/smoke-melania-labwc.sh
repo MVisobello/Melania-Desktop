@@ -22,7 +22,7 @@ case "${1:-}" in
   *) exit 2 ;;
 esac
 cd "$ROOT"
-for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot xterm xdotool; do
+for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot xterm xdotool xdg-user-dir; do
   command -v "$tool" >/dev/null || { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$tool" >&2; exit 3; }
 done
 for bin in melania-panel melania-desktop-surface melania-files melania-settings melania-notifyd melania-sessionctl melania-autostart melania-inputctl melania-session-supervisor; do
@@ -49,6 +49,11 @@ mkdir -m 700 "$temp/runtime" "$temp/config" "$temp/data"
 export XDG_RUNTIME_DIR="$temp/runtime"
 export XDG_CONFIG_HOME="$temp/config"
 export XDG_DATA_HOME="$temp/data"
+# One actual desktop icon in an isolated XDG directory, never the runner home.
+mkdir -m 700 "$temp/desktop"
+printf 'XDG_DESKTOP_DIR="%s"\n' "$temp/desktop" >"$XDG_CONFIG_HOME/user-dirs.dirs"
+printf 'melania desktop placement fixture\n' >"$temp/desktop/placement-probe.txt"
+[[ "$(xdg-user-dir DESKTOP)" == "$temp/desktop" ]]
 export MELANIA_LABWC_SMOKE_OPEN_FILES=1
 export MELANIA_SMOKE_OPEN_START=1
 export MELANIA_SMOKE_OUTSIDE_CLICK=1
@@ -291,10 +296,10 @@ print("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true")
 PYBUS
 # A genuine pointer click on empty wallpaper must dismiss Start and
 # minimize, not destroy, the real Files window. Do not send a fake close IPC.
-python3 - "$panel_pid" "$temp/session.log" <<'PYDESKTOP'
+python3 - "$panel_pid" "$temp/session.log" "$temp" <<'PYDESKTOP'
 from pathlib import Path
 import os, subprocess, sys, time
-pid, log = sys.argv[1:]
+pid, log, temporary = sys.argv[1:]
 env = dict(item.split(b"=", 1) for item in
            Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
            if b"=" in item)
@@ -323,6 +328,26 @@ while "MELANIA_DESKTOP_CONTEXT_OPEN=true" not in Path(log).read_text(errors="rep
 print("MELANIA_LABWC_REAL_DESKTOP_CONTEXT_PASS=true",flush=True)
 # Dismiss the desktop menu on a different exposed background position.
 subprocess.run(["xdotool","mousemove","600","30","click","1"],check=True,timeout=3)
+# Real pointer drag from the first isolated icon to exposed desktop.
+# The resulting persisted coordinates must change; no filesystem copy allowed.
+fixture=Path(temporary)/"desktop"
+subprocess.run(["xdotool","mousemove","65","65","mousedown","1","sleep","0.2",
+                "mousemove","100","90","sleep","0.2","mousemove","740","200",
+                "sleep","0.4","mouseup","1"],check=True,timeout=4)
+deadline=time.monotonic()+6
+while True:
+    paths=list((Path(temporary)/"config").rglob("desktop-icon-positions"))
+    if paths:
+        entries=paths[0].read_text().splitlines()
+        expected="placement-probe.txt".encode().hex()
+        row=next((line.split() for line in entries if line.startswith(expected+" ")),None)
+        if row and 560<int(row[1])<760 and 60<int(row[2])<240:
+            break
+    assert time.monotonic()<deadline, "desktop icon drag did not persist its new coordinates"
+    time.sleep(.15)
+assert sorted(p.name for p in fixture.iterdir())==["placement-probe.txt"],"desktop rearrangement copied or removed files"
+assert (fixture/"placement-probe.txt").read_text()=="melania desktop placement fixture\n"
+print("MELANIA_LABWC_REAL_ICON_PLACEMENT_PASS=true",flush=True)
 # Restore the same surviving Wayland window for the remaining close tests.
 subprocess.run(["wlrctl","toplevel","focus","state:minimized"],env=guest,check=True,timeout=3)
 deadline=time.monotonic()+5
