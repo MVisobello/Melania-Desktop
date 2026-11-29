@@ -77,6 +77,36 @@ class LabwcStandaloneSession(unittest.TestCase):
             self.assertTrue(ipc.dispatch(b"QUIT\n").startswith(b"ERR\t"))
         self.assertEqual(len(stub.calls),2)
 
+    def test_duplicate_group_membership_change_invalidates_old_window_ids(self):
+        stub=StubRunner("firefox: Same\nfirefox: Same\nterminal: Stable\n")
+        ipc=bridge.Bridge(stub)
+        first=ipc.snapshot()
+        old_ids=[wid for wid, app, _ in first if app=="firefox"]
+        stable=first[-1][0]
+        stub.listing="firefox: Same\nterminal: Stable\n"
+        for wid in old_ids:
+            self.assertTrue(ipc.dispatch(f"CLOSE {wid}\n".encode()).startswith(b"ERR\t"))
+        self.assertFalse(any(call[2]=="close" for call in stub.calls))
+        new=ipc.snapshot(refresh=True)
+        self.assertNotIn(new[0][0],old_ids)
+        self.assertEqual(new[-1][0],stable)
+        self.assertEqual(ipc.dispatch(f"ACTIVATE {new[0][0]}\n".encode()),b"OK\nEND\n")
+        stub.listing="firefox: Same\nfirefox: Same\nterminal: Stable\n"
+        self.assertTrue(ipc.dispatch(f"CLOSE {new[0][0]}\n".encode()).startswith(b"ERR\t"))
+        self.assertFalse(any(call[2]=="close" for call in stub.calls))
+
+    def test_overflow_listing_cannot_hide_a_duplicate_action_target(self):
+        stub=StubRunner("firefox: Same\n")
+        ipc=bridge.Bridge(stub)
+        wid=ipc.snapshot()[0][0]
+        stub.listing=("firefox: Same\n"+
+                      "".join(f"app{i}: Window\n" for i in range(bridge.MAX_WINDOWS-1))+
+                      "firefox: Same\n")
+        self.assertTrue(ipc.dispatch(f"CLOSE {wid}\n".encode()).startswith(b"ERR\t"))
+        self.assertFalse(any(call[2]=="close" for call in stub.calls))
+        with self.assertRaises(RuntimeError):
+            ipc.snapshot(refresh=True)
+
     def test_unicode_escape_matches_rust_wire_protocol(self):
         self.assertEqual(bridge.escape("Caffè ☕ 100%"),
                          "Caff%C3%A8 %E2%98%95 100%25")
@@ -134,6 +164,36 @@ class LabwcStandaloneSession(unittest.TestCase):
             finally:
                 stage.STAGE=origin
 
+    def test_read_only_stage_verification_rejects_stale_build_and_portals(self):
+        with tempfile.TemporaryDirectory() as temp:
+            origin=stage.STAGE
+            stage.STAGE=Path(temp)/"staging"
+            try:
+                first=Path(temp)/"release"
+                second=Path(temp)/"debug"
+                created=stage.stage(first)
+                snapshot={path:path.read_bytes() for path in created}
+                self.assertEqual(stage.verify_stage(first),created)
+                with self.assertRaisesRegex(ValueError,"non aggiornato"):
+                    stage.verify_stage(second)
+                self.assertEqual({path:path.read_bytes() for path in created},snapshot)
+                created[3].write_text("[preferred]\ndefault=unexpected\n")
+                with self.assertRaisesRegex(ValueError,"non aggiornato"):
+                    stage.verify_stage(first)
+                self.assertIn("unexpected",created[3].read_text())
+                stage.stage(second)
+                self.assertEqual(stage.verify_stage(second),created)
+                original=created[1].read_bytes()
+                outside=Path(temp)/"outside"
+                outside.write_bytes(original)
+                created[1].unlink()
+                created[1].symlink_to(outside)
+                with self.assertRaisesRegex(ValueError,"Collegamento"):
+                    stage.verify_stage(second)
+                self.assertEqual(outside.read_bytes(),original)
+            finally:
+                stage.STAGE=origin
+
     def test_no_automatic_host_install_or_cinnamon_replacement(self):
         self.assertIn("--nested-test",SESSION)
         self.assertIn("--run",SESSION)
@@ -159,6 +219,15 @@ class LabwcStandaloneSession(unittest.TestCase):
         source=smoke.read_text()
         self.assertIn("MELANIA_LABWC_REAL_PANEL_CRASH_RECOVERY_PASS=true",source)
         self.assertIn("MELANIA_LABWC_REAL_LOGOUT_PASS=true",source)
+        self.assertIn("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true",source)
+        self.assertIn('Path(f"/proc/{pid}/environ").read_bytes()',source)
+        self.assertIn("host and guest and host!=guest",source)
+        ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
+        self.assertIn("grep -q '^MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true$'",ci)
+        self.assertIn('request(f"CLOSE {ids[0]}")',source)
+        self.assertIn("while files_ids():",source)
+        self.assertIn("MELANIA_LABWC_REAL_TASKBAR_CLOSE_PASS=true",source)
+        self.assertIn("grep -q '^MELANIA_LABWC_REAL_TASKBAR_CLOSE_PASS=true$'",ci)
 
     def test_labwc_shortcuts_and_isolated_config_are_well_formed(self):
         xml=ET.parse(ROOT/"integration/labwc/rc.xml").getroot()
@@ -172,5 +241,47 @@ class LabwcStandaloneSession(unittest.TestCase):
         self.assertIn("MELANIA_ALLOW_HOST_POWER_ACTIONS=1",SESSION)
         self.assertIn('MELANIA_CONTROL_SOCKET="$XDG_RUNTIME_DIR/melania-labwc-$$.sock"',SESSION)
 
+class NestedBusIsolation(unittest.TestCase):
+    @unittest.skipIf(os.geteuid()==0,"session launcher refuses root")
+    def test_nested_preview_never_inherits_host_bus(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            tools=root/"tools"
+            tools.mkdir()
+            runtime=root/"runtime"
+            runtime.mkdir(mode=0o700)
+            binaries=root/"bin"
+            binaries.mkdir()
+            def executable(path,source):
+                path.write_text("#!/bin/sh\n"+source+"\n")
+                path.chmod(0o755)
+            for name in ("melania-panel","melania-desktop-surface","melania-files",
+                         "melania-settings","melania-notifyd","melania-sessionctl",
+                         "melania-autostart","melania-inputctl","melania-session-supervisor"):
+                executable(binaries/name,"exit 0")
+            for name in ("wlrctl","ldd"):
+                executable(tools/name,"exit 0")
+            executable(tools/"labwc","echo UNEXPECTED_COMPOSITOR_START; exit 99")
+            executable(tools/"dbus-run-session",
+                       'printf "NEW_PRIVATE_BUS:%s\\n" "$@"')
+            env=dict(os.environ,PATH=str(tools)+":"+os.environ["PATH"],
+                     XDG_RUNTIME_DIR=str(runtime),DISPLAY=":99",WAYLAND_DISPLAY="",
+                     MELANIA_BIN_DIR=str(binaries),MELANIA_LAYER_LIB_DIR="",
+                     DBUS_SESSION_BUS_ADDRESS="unix:path=/host-session-bus")
+            launch=["bash",str(ROOT/"scripts/melania-labwc-session")]
+            started=subprocess.run(launch+["--nested-test"],env=env,
+                                   capture_output=True,text=True,timeout=10)
+            self.assertEqual(started.returncode,0,started.stderr)
+            self.assertIn("NEW_PRIVATE_BUS:--nested-in-bus",started.stdout)
+            self.assertNotIn("UNEXPECTED_COMPOSITOR_START",started.stdout)
+            env.pop("DBUS_SESSION_BUS_ADDRESS")
+            blocked=subprocess.run(launch+["--nested-in-bus"],env=env,
+                                   capture_output=True,text=True,timeout=10)
+            self.assertEqual(blocked.returncode,78,blocked.stderr)
+            self.assertIn("bus D-Bus della sessione non disponibile",blocked.stderr)
+            self.assertNotIn("NEW_PRIVATE_BUS",blocked.stdout)
+
+
 if __name__=="__main__":
     unittest.main()
+

@@ -46,9 +46,8 @@ check_login_tools() {
     fail "swaylock e swayidle necessari per proteggere il login Melania"
 }
 check_staged_apps() {
-  [[ -f "$STAGE/share/applications/org.melaniadesktop.Files.desktop" &&
-     -f "$STAGE/share/applications/org.melaniadesktop.Settings.desktop" ]] ||
-    fail "launcher applicazioni non preparati: eseguire prima --stage"
+  python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$BIN" --verify ||
+    fail "staging non coerente con la build selezionata: eseguire prima --stage"
 }
 runtime_check() {
   [[ -n "${XDG_RUNTIME_DIR:-}" && "$XDG_RUNTIME_DIR" == /* && -d "$XDG_RUNTIME_DIR" ]] ||
@@ -90,12 +89,17 @@ case "$MODE" in
     if [[ "$MODE" == --run || "$MODE" == --run-in-bus ]]; then
       check_login_tools
     fi
+    # Always isolate a nested preview, even when the caller already has
+    # a Cinnamon/XFCE D-Bus address. The supervisor updates activation
+    # environment variables; never send those updates to the host bus.
+    if [[ "$MODE" == --nested-test ]]; then
+      exec dbus-run-session -- bash "$ROOT/scripts/melania-labwc-session" --nested-in-bus
+    fi
     if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-      if [[ "$MODE" == --run || "$MODE" == --run-in-bus ]]; then
+      if [[ "$MODE" == --run ]]; then
         exec dbus-run-session -- bash "$ROOT/scripts/melania-labwc-session" --run-in-bus
-      else
-        exec dbus-run-session -- bash "$ROOT/scripts/melania-labwc-session" --nested-in-bus
       fi
+      fail "bus D-Bus della sessione non disponibile"
     fi
     check_staged_apps
     export MELANIA_ROOT="$ROOT"

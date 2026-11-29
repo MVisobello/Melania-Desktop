@@ -11,7 +11,9 @@ for bin in melania-panel melania-desktop-surface melania-files melania-settings 
   [[ -x "$ROOT/target/debug/$bin" ]] ||
     { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$bin" >&2; exit 3; }
 done
+export MELANIA_BIN_DIR="$ROOT/target/debug"
 bash "$ROOT/scripts/melania-labwc-session" --stage >/dev/null
+python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$MELANIA_BIN_DIR" --verify
 portal="$ROOT/target/melania-labwc-session/share/xdg-desktop-portal/melania-portals.conf"
 [[ -f "$portal" ]] || { echo "MELANIA_LABWC_SMOKE_FAIL=portal_config_not_staged" >&2; exit 1; }
 grep -q "^org.freedesktop.impl.portal.ScreenCast=wlr$" "$portal"
@@ -23,7 +25,6 @@ mkdir -m 700 "$temp/runtime" "$temp/config" "$temp/data"
 export XDG_RUNTIME_DIR="$temp/runtime"
 export XDG_CONFIG_HOME="$temp/config"
 export XDG_DATA_HOME="$temp/data"
-export MELANIA_BIN_DIR="$ROOT/target/debug"
 export MELANIA_LABWC_SMOKE_OPEN_FILES=1
 export MELANIA_SMOKE_OPEN_START=1
 export WLR_BACKENDS=x11
@@ -79,8 +80,12 @@ if (( ! display_ready )); then
   exit 1
 fi
 export DISPLAY=":$(cat "$temp/display-number")"
-dbus-run-session -- \
-  bash "$ROOT/scripts/melania-labwc-session" --nested-test \
+# Emulate launching from Cinnamon: the caller has a genuine existing
+# session bus. Keep its address in the private CI directory for comparison.
+dbus-run-session -- bash -c '
+  printf "%s\n" "$DBUS_SESSION_BUS_ADDRESS" > "$1"
+  exec bash "$2" --nested-test
+' melania-host-bus "$temp/host-bus" "$ROOT/scripts/melania-labwc-session" \
   >"$temp/session.log" 2>&1 &
 pid=$!
 
@@ -237,6 +242,21 @@ panel_pid="$(sed -n 's/^MELANIA_LABWC_SERVICE_STARTED=panel pid=//p' "$temp/sess
    -r "/proc/$panel_pid/comm" &&
    "$(cat "/proc/$panel_pid/comm")" == "melania-panel" ]] ||
   { echo "MELANIA_LABWC_SMOKE_FAIL=panel_crash_target_invalid" >&2; exit 1; }
+# Check the actual running GTK panel, not just an environment mock or
+# the fact that dbus-run-session was invoked. Do not print bus addresses.
+python3 - "$panel_pid" "$temp/host-bus" <<'PYBUS'
+from pathlib import Path
+import sys
+pid=int(sys.argv[1])
+host=Path(sys.argv[2]).read_bytes().strip()
+env=dict(item.split(b"=",1) for item in
+         Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+         if b"=" in item)
+guest=env.get(b"DBUS_SESSION_BUS_ADDRESS",b"")
+assert host and guest and host!=guest, "Melania panel inherited the host D-Bus"
+assert env.get(b"MELANIA_NESTED_SESSION")==b"1", "panel not in nested session"
+print("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true")
+PYBUS
 kill -TERM "$panel_pid"
 recovery=0
 for _ in {1..95}; do
@@ -252,6 +272,46 @@ done
 [[ -S "$socket_path" ]] || { echo "MELANIA_LABWC_SMOKE_FAIL=control_lost_after_panel_crash" >&2; exit 1; }
 kill -0 "$pid" || { echo "MELANIA_LABWC_SMOKE_FAIL=session_exited_on_panel_crash" >&2; exit 1; }
 echo "MELANIA_LABWC_REAL_PANEL_CRASH_RECOVERY_PASS=true"
+
+# Exercise the same private taskbar protocol against an actual GTK Files
+# toplevel. An OK reply alone is not proof: require the window to disappear
+# from the live foreign-toplevel list, while the desktop stays up.
+python3 - "$socket_path" <<'PYTASKBAR'
+import socket, sys, time
+path=sys.argv[1]
+def request(command):
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+        conn.settimeout(1.5)
+        conn.connect(path)
+        conn.sendall((command+"\n").encode("ascii"))
+        conn.shutdown(socket.SHUT_WR)
+        response=bytearray()
+        while not response.endswith(b"END\n"):
+            chunk=conn.recv(4096)
+            if not chunk:
+                break
+            response.extend(chunk)
+            assert len(response)<=128*1024,"oversized taskbar reply"
+        assert response.startswith(b"OK\n") and response.endswith(b"END\n"),response
+        return response.decode("ascii")
+def files_ids():
+    result=[]
+    for row in request("LIST").splitlines():
+        fields=row.split("\t")
+        if len(fields)==6 and fields[0]=="WINDOW" and fields[5].lower() in (
+                "org.melaniadesktop.files","melania-files"):
+            result.append(int(fields[1]))
+    return result
+ids=files_ids()
+assert len(ids)==1,("expected exactly one real Files window",ids)
+request(f"CLOSE {ids[0]}")
+deadline=time.monotonic()+8
+while files_ids():
+    assert time.monotonic()<deadline,"real Files window did not close"
+    time.sleep(.15)
+print("MELANIA_LABWC_REAL_TASKBAR_CLOSE_PASS=true")
+PYTASKBAR
+kill -0 "$pid" || { echo "MELANIA_LABWC_SMOKE_FAIL=session_exited_on_window_close" >&2; exit 1; }
 
 python3 - "$socket_path" <<'PY'
 import socket,sys
