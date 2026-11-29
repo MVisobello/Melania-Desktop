@@ -2,7 +2,7 @@
 //! Runs *under* normal windows through zwlr_layer_shell_v1.
 //! Drops always COPY: do not delete a source based on a Wayland DnD success signal.
 use gtk::{self, gdk, gio, prelude::*};
-use gtk::{Align, Application, ApplicationWindow, Box as GtkBox, Button, FlowBox, Image, Label, Orientation, Overlay, Picture};
+use gtk::{Align, Application, ApplicationWindow, Box as GtkBox, Button, Fixed, Image, Label, Orientation, Overlay, Picture};
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::{cell::{Cell,RefCell}, path::{Path, PathBuf}, process::Command, rc::Rc, time::Duration};
 use melania_desktop_core::{Selection, list_desktop, create_unique_folder};
@@ -115,13 +115,53 @@ fn picked_icon(overlay:&Overlay,registry:&IconRegistry,x:f64,y:f64)->Option<Path
         widget=widget.parent()?;
     }
 }
-fn reorder_grid(grid:&FlowBox,registry:&IconRegistry){
-    while let Some(child)=grid.first_child(){
-        if let Ok(row)=child.downcast::<gtk::FlowBoxChild>(){
-            row.set_child(None::<&gtk::Widget>);grid.remove(&row);
-        }else{break;}
+fn position_path()->Option<PathBuf>{order_path().map(|p|p.with_file_name("desktop-icon-positions"))}
+fn icon_area(grid:&Fixed)->(i32,i32){
+    let size=grid.parent().and_then(|p|p.parent()).map(|p|(p.width()-36,p.height()-84)).unwrap_or((960,600));
+    if size.0<=0||size.1<=0{(960,600)}else{size}
+}
+fn layout_icons(grid:&Fixed,registry:&IconRegistry,directory:&Path){
+    let (width,height)=icon_area(grid);
+    let rows=(height/118).max(1) as usize;
+    let columns=(width/116).max(1) as usize;
+    let positions=position_path().map(|p|melania_desktop_core::load_icon_positions(&p,directory)).unwrap_or_default();
+    let mut occupied=Vec::<(i32,i32)>::new();
+    let overlaps=|x:i32,y:i32,used:&[(i32,i32)]|used.iter().any(|&(a,b)|(a-x).abs()<116&&(b-y).abs()<118);
+    for (index,(path,icon)) in registry.borrow().iter().enumerate(){
+        let saved=positions.get(path).map(|&(x,y)|melania_desktop_core::clamp_icon_position(x,y,width,height));
+        let pos=saved.filter(|&(x,y)|!overlaps(x,y,&occupied)).or_else(||
+            (0..rows*columns).map(|i|((i/rows) as i32*116,(i%rows) as i32*118)).find(|&(x,y)|!overlaps(x,y,&occupied))
+        ).unwrap_or_else(||melania_desktop_core::clamp_icon_position((index/rows) as i32*116,(index%rows) as i32*118,width,height));
+        occupied.push(pos);
+        if icon.parent().is_some(){grid.move_(icon,f64::from(pos.0),f64::from(pos.1));}
+        else{grid.put(icon,f64::from(pos.0),f64::from(pos.1));}
     }
-    for (_,icon) in registry.borrow().iter(){grid.insert(icon,-1);}
+}
+fn reorder_grid(grid:&Fixed,registry:&IconRegistry,directory:&Path){
+    if let Some(path)=position_path(){let _=std::fs::remove_file(path);}
+    layout_icons(grid,registry,directory);
+}
+thread_local!{static LOCAL_ICON_DRAG:RefCell<Option<PathBuf>>=const{RefCell::new(None)};}
+fn place_icon(grid:&Fixed,registry:&IconRegistry,directory:&Path,path:&Path,x:f64,y:f64,status:&Label)->bool{
+    let (w,h)=icon_area(grid);
+    let (x,y)=melania_desktop_core::clamp_icon_position(x as i32-58,y as i32-59,w,h);
+    let rows=registry.borrow();
+    let Some((_,icon))=rows.iter().find(|(p,_)|p==path) else{return false;};
+    let mut positions=melania_desktop_core::IconPositions::new();
+    for (p,button) in rows.iter(){
+        let (a,b)=grid.child_position(button);
+        if p!=path&&(a as i32-x).abs()<116&&(b as i32-y).abs()<118{
+            status.set_text("Scegli una posizione libera.");return false;
+        }
+        positions.insert(p.clone(),(a as i32,b as i32));
+    }
+    positions.insert(path.to_path_buf(),(x,y));
+    let Some(file)=position_path() else{return false;};
+    if let Err(error)=melania_desktop_core::save_icon_positions(&file,directory,&positions){
+        status.set_text(&format!("Posizione: {error}"));return false;
+    }
+    grid.move_(icon,f64::from(x),f64::from(y));
+    true
 }
 
 /// File copies may touch slow removable or network-backed filesystems.
@@ -205,6 +245,8 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
         let list = gdk::FileList::from_array(&files);
         Some(gdk::ContentProvider::for_value(&list.to_value()))
     });
+    let local=path.clone();source.connect_drag_begin(move |_,_|LOCAL_ICON_DRAG.with(|d|*d.borrow_mut()=Some(local.clone())));
+    source.connect_drag_end(|_,_,_|LOCAL_ICON_DRAG.with(|d|{d.borrow_mut().take();}));
     button.add_controller(source);
 
     // The folder icon itself is a valid drop destination, just like in a
@@ -237,12 +279,9 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
     button
 }
 
-fn reload_icons(grid: &FlowBox, directory: &Path, status: &Label,
+fn reload_icons(grid: &Fixed, directory: &Path, status: &Label,
                 selection: &DesktopSelection, registry: &IconRegistry) {
-    while let Some(child) = grid.first_child() {
-        if let Ok(row) = child.downcast::<gtk::FlowBoxChild>() { grid.remove(&row); }
-        else { break; }
-    }
+    while let Some(child)=grid.first_child(){grid.remove(&child);}
     registry.borrow_mut().clear();
     selection.borrow_mut().retain_existing();
     let mut items = match list_desktop(directory, 73, false) {
@@ -260,8 +299,8 @@ fn reload_icons(grid: &FlowBox, directory: &Path, status: &Label,
         let button = icon_button(item.path.clone(), status, selection, registry);
         if selection.borrow().is_selected(&item.path) {button.add_css_class("melania-icon-selected");}
         registry.borrow_mut().push((item.path.clone(),button.clone()));
-        grid.insert(&button, -1);
     }
+    layout_icons(grid,registry,directory);
     if items.len() > 72 { status.set_text("Altri elementi disponibili in Melania Files."); }
 }
 
@@ -319,19 +358,15 @@ fn build(app: &Application) {
     overlay.set_can_target(true);
     overlay.set_child(Some(&wallpaper));
     let layer = GtkBox::new(Orientation::Vertical, 12);
-    layer.set_halign(Align::Start);
+    layer.set_halign(Align::Fill);
     layer.set_valign(Align::Fill);
-    layer.set_margin_start(18);
+    layer.set_margin_start(18);layer.set_margin_end(18);
     layer.set_margin_top(20);
     layer.set_margin_bottom(64);
     layer.set_visible(initial_prefs.desktop_show_icons);
-    let grid = FlowBox::new();
-    grid.set_orientation(Orientation::Vertical);
-    grid.set_max_children_per_line(9);
-    grid.set_min_children_per_line(1);
-    grid.set_selection_mode(gtk::SelectionMode::None);
-    grid.set_row_spacing(11);
-    grid.set_column_spacing(11);
+    let grid=Fixed::new();
+    grid.set_hexpand(true);grid.set_vexpand(true);
+    grid.set_overflow(gtk::Overflow::Hidden);
     grid.add_css_class("melania-icon-grid");
     layer.append(&grid);
     overlay.add_overlay(&layer);
@@ -382,7 +417,8 @@ fn build(app: &Application) {
     let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
     let dir_after_drop = directory.clone();
     let message_after_drop = message.clone();
-    drop.connect_drop(move |_, value, _, _| {
+    let drop_grid=grid.clone();let drop_registry=icon_registry.clone();let drop_overlay=overlay.clone();
+    drop.connect_drop(move |_, value, x, y| {
         let Ok(list) = value.get::<gdk::FileList>() else { return false; };
         let mut sources = Vec::new();
         for item in list.files() {
@@ -391,6 +427,13 @@ fn build(app: &Application) {
                 return false;
             };
             sources.push(local_path);
+        }
+        // Only a drag originating in this process may rearrange local icons.
+        if let Some(path)=LOCAL_ICON_DRAG.with(|d|d.borrow().clone()){
+            if sources.iter().any(|p|p==&path){
+                let Some(bounds)=drop_grid.compute_bounds(&drop_overlay) else{return false;};
+                return place_icon(&drop_grid,&drop_registry,&dir_after_drop,&path,x-f64::from(bounds.x()),y-f64::from(bounds.y()),&message_after_drop);
+            }
         }
         copy_desktop_async(sources,dir_after_drop.clone(),message_after_drop.clone())
     });
@@ -511,7 +554,7 @@ fn build(app: &Application) {
                 order.then_with(||a.cmp(b))
             });
             std::mem::drop(rows);
-            reorder_grid(&sort_grid,&sort_registry);
+            reorder_grid(&sort_grid,&sort_registry,&sort_dir);
             persist_order(&sort_dir,&sort_registry,&sort_status);
             sort_context.set_visible(false);
         });
@@ -603,7 +646,7 @@ fn build(app: &Application) {
                         let other=if action==3{index.saturating_sub(1)}else{(index+1).min(rows.len()-1)};
                         rows.swap(index,other);
                     }
-                    std::mem::drop(rows);reorder_grid(&grid,&registry);persist_order(&directory,&registry,&status);
+                    std::mem::drop(rows);reorder_grid(&grid,&registry,&directory);persist_order(&directory,&registry,&status);
                 }
                 5=>{
                     // Use the recoverable system trash; never fall back to unlink.
@@ -795,6 +838,14 @@ fn build(app: &Application) {
         // Retain the monitor for the life of the desktop window.
         window.connect_hide(move |_| { monitor.cancel(); });
     }
+    // Re-clamp positions when the host output shrinks, without overwriting the saved arrangement.
+    let resize_grid=grid.clone();let resize_registry=icon_registry.clone();let resize_dir=directory.clone();
+    let mut last_size=(0,0);
+    gtk::glib::timeout_add_local(Duration::from_millis(400),move ||{
+        let size=icon_area(&resize_grid);
+        if size!=last_size{last_size=size;layout_icons(&resize_grid,&resize_registry,&resize_dir);}
+        gtk::glib::ControlFlow::Continue
+    });
     window.set_child(Some(&overlay));
     window.present();
 }
