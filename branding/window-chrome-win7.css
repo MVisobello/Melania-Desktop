@@ -147,3 +147,20 @@ headerbar.melania-win7-header.melania-theme-aero.high-contrast {
   color: #132f48;
   box-shadow: none;
 }
+
+/* Shared live glass bands. Only the frame is translucent; controls stay crisp. */
+headerbar.melania-win7-header.melania-theme-aero.glass-low:not(.high-contrast) {
+  background: linear-gradient(to bottom,rgba(239,252,255,.97),rgba(133,194,238,.93) 49%,rgba(95,165,218,.95) 50%,rgba(186,226,250,.94));
+}
+headerbar.melania-win7-header.melania-theme-aero.glass-medium:not(.high-contrast) {
+  background: linear-gradient(to bottom,rgba(239,252,255,.90),rgba(133,194,238,.81) 49%,rgba(83,156,214,.84) 50%,rgba(186,226,250,.85));
+}
+headerbar.melania-win7-header.melania-theme-aero.glass-high:not(.high-contrast) {
+  background: linear-gradient(to bottom,rgba(239,252,255,.79),rgba(133,194,238,.62) 49%,rgba(83,156,214,.67) 50%,rgba(186,226,250,.70));
+}
+headerbar.melania-win7-header.melania-theme-aero.glass-max:not(.high-contrast) {
+  background: linear-gradient(to bottom,rgba(239,252,255,.68),rgba(133,194,238,.48) 49%,rgba(83,156,214,.53) 50%,rgba(186,226,250,.58));
+}
+headerbar.melania-win7-header.melania-theme-aero:not(.high-contrast):backdrop {
+  box-shadow: inset 0 1px rgba(255,255,255,.55);
+}

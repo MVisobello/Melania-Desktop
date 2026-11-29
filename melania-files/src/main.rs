@@ -1497,7 +1497,7 @@ fn action_icon_button(title: &str, icon_name: &str, tooltip: &str) -> Button {
     icon.set_pixel_size(19);
     content.append(&icon);
     button.add_css_class("files-command-icon");
-    button.update_property(&[gtk::accessible::Property::Label(title)]);
+    button.set_tooltip_text(Some(&format!("{title} — {tooltip}")));
     button.set_child(Some(&content));
     button
 }
@@ -3254,6 +3254,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         aero_header.add_css_class("high-contrast");
     }
     window_controls::install(&window, &aero_header);
+    if let Some(band)=appearance.aero_glass_band(){window.add_css_class(band);aero_header.add_css_class(band);}
     // Override GTK HeaderBar's automatic centered window-title widget:
     // the tabs ARE the titlebar, never add a duplicate app title.
     let no_title = GtkBox::new(Orientation::Horizontal, 0);

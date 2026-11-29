@@ -1385,3 +1385,18 @@ window.melania-theme-light .melania-notifications-modern .melania-notice-unread 
 .melania-panel.melania-quick-modern.high-contrast,
 .melania-panel.melania-notifications-modern.high-contrast { background: #101010; border: 2px solid white; color: white; }
 .melania-panel.high-contrast button.melania-quick-active { outline: 2px solid #fff; outline-offset: -3px; }
+
+/* Keep the modern GNOME layout in Aero, with a transparent reflective shell. */
+window.melania-theme-aero:not(.melania-high-contrast) .melania-panel.melania-quick-modern,
+window.melania-theme-aero:not(.melania-high-contrast) .melania-panel.melania-notifications-modern {
+  background: linear-gradient(to bottom,rgba(103,155,205,.84),rgba(21,51,84,.82) 23%,rgba(10,32,63,.86));
+  border: 1px solid rgba(220,244,255,.78);
+  box-shadow: inset 0 1px rgba(255,255,255,.83), inset 0 9px 16px rgba(219,244,255,.13);
+}
+window.melania-theme-aero.glass-low:not(.melania-high-contrast) .melania-panel { background: linear-gradient(to bottom,rgba(110,162,210,.96),rgba(20,54,93,.96)); }
+window.melania-theme-aero.glass-medium:not(.melania-high-contrast) .melania-panel { background: linear-gradient(to bottom,rgba(110,162,210,.91),rgba(20,54,93,.91)); }
+window.melania-theme-aero.glass-high:not(.melania-high-contrast) .melania-panel { background: linear-gradient(to bottom,rgba(110,162,210,.84),rgba(20,54,93,.84)); }
+window.melania-theme-aero.glass-max:not(.melania-high-contrast) .melania-panel { background: linear-gradient(to bottom,rgba(110,162,210,.76),rgba(20,54,93,.76)); }
+window.melania-theme-aero:not(.melania-high-contrast) .melania-quick-modern button.melania-quick-tile { background: #345675; color: #f5f8ff; }
+window.melania-theme-aero:not(.melania-high-contrast) .melania-quick-modern button.melania-quick-active { background: #a4d5fb; color: #173a59; }
+window.melania-theme-aero:not(.melania-high-contrast) .melania-notifications-modern .melania-notice { background: #284868; }

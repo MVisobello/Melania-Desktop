@@ -92,6 +92,8 @@ fn apply_preferences(
             surface.remove_css_class(class);
         }
         surface.add_css_class(&format!("melania-theme-{}",prefs.appearance_theme()));
+        for band in ["glass-low","glass-medium","glass-high","glass-max"] {surface.remove_css_class(band);}
+        if let Some(band)=prefs.aero_glass_band(){surface.add_css_class(band);}
         if prefs.high_contrast {surface.add_css_class("melania-high-contrast");}
         else {surface.remove_css_class("melania-high-contrast");}
     }
