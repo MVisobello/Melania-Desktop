@@ -46,9 +46,8 @@ check_login_tools() {
     fail "swaylock e swayidle necessari per proteggere il login Melania"
 }
 check_staged_apps() {
-  [[ -f "$STAGE/share/applications/org.melaniadesktop.Files.desktop" &&
-     -f "$STAGE/share/applications/org.melaniadesktop.Settings.desktop" ]] ||
-    fail "launcher applicazioni non preparati: eseguire prima --stage"
+  python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$BIN" --verify ||
+    fail "staging non coerente con la build selezionata: eseguire prima --stage"
 }
 runtime_check() {
   [[ -n "${XDG_RUNTIME_DIR:-}" && "$XDG_RUNTIME_DIR" == /* && -d "$XDG_RUNTIME_DIR" ]] ||
