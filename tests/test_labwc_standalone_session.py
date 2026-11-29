@@ -134,6 +134,36 @@ class LabwcStandaloneSession(unittest.TestCase):
             finally:
                 stage.STAGE=origin
 
+    def test_read_only_stage_verification_rejects_stale_build_and_portals(self):
+        with tempfile.TemporaryDirectory() as temp:
+            origin=stage.STAGE
+            stage.STAGE=Path(temp)/"staging"
+            try:
+                first=Path(temp)/"release"
+                second=Path(temp)/"debug"
+                created=stage.stage(first)
+                snapshot={path:path.read_bytes() for path in created}
+                self.assertEqual(stage.verify_stage(first),created)
+                with self.assertRaisesRegex(ValueError,"non aggiornato"):
+                    stage.verify_stage(second)
+                self.assertEqual({path:path.read_bytes() for path in created},snapshot)
+                created[3].write_text("[preferred]\ndefault=unexpected\n")
+                with self.assertRaisesRegex(ValueError,"non aggiornato"):
+                    stage.verify_stage(first)
+                self.assertIn("unexpected",created[3].read_text())
+                stage.stage(second)
+                self.assertEqual(stage.verify_stage(second),created)
+                original=created[1].read_bytes()
+                outside=Path(temp)/"outside"
+                outside.write_bytes(original)
+                created[1].unlink()
+                created[1].symlink_to(outside)
+                with self.assertRaisesRegex(ValueError,"Collegamento"):
+                    stage.verify_stage(second)
+                self.assertEqual(outside.read_bytes(),original)
+            finally:
+                stage.STAGE=origin
+
     def test_no_automatic_host_install_or_cinnamon_replacement(self):
         self.assertIn("--nested-test",SESSION)
         self.assertIn("--run",SESSION)
@@ -215,3 +245,4 @@ class NestedBusIsolation(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

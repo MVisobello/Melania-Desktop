@@ -28,14 +28,26 @@ e copia la sola libreria privata indicata nell'area di staging.
 
 SOLO dopo aver superato la prova annidata, eseguire:
 
-sudo install -Dm644 target/melania-labwc-session/wayland-sessions/org.melaniadesktop.Labwc.desktop /usr/share/wayland-sessions/org.melaniadesktop.Labwc.desktop
+```bash
+bash scripts/melania-labwc-session --check-login
+python3 scripts/manage-melania-labwc-login.py --register-user
+sudo python3 scripts/manage-melania-labwc-login.py --install-system
+```
+
+Il controllo verifica anche che i launcher e la configurazione dei portali
+corrispondano alla build selezionata. Dopo un cambio di build ripetere
+`--stage` prima di `--check-login`. Usare l'installatore reversibile,
+non copiare direttamente la voce di staging nel display manager.
 
 Uscire da Cinnamon e scegliere Melania Desktop (Labwc) se il display manager
 supporta le sessioni Wayland. La sessione Cinnamon preesistente resta intatta.
 Per tornare alla condizione originale, selezionare Cinnamon dal login;
 per rimuovere la nuova voce usare:
 
-sudo rm /usr/share/wayland-sessions/org.melaniadesktop.Labwc.desktop
+```bash
+python3 scripts/manage-melania-labwc-login.py --unregister-user
+sudo python3 scripts/manage-melania-labwc-login.py --uninstall-system
+```
 
 ## Tasti e funzionamento
 
