@@ -1435,9 +1435,11 @@ fn install_single_preview(button:&Button,window:&WindowInfo,path:Option<PathBuf>
             match recv.try_recv(){
                 Ok(result)=>{
                     busy.set(false);
-                    if inside.get() && let Some(path)=result{
-                        picture.set_filename(Some(&path));picture.set_visible(true);icon.set_visible(false);
-                        if let Some(button)=weak.upgrade(){button.trigger_tooltip_query();}
+                    if inside.get(){
+                        if let Some(path)=result{
+                            picture.set_filename(Some(&path));picture.set_visible(true);icon.set_visible(false);
+                            if let Some(button)=weak.upgrade(){button.trigger_tooltip_query();}
+                        }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty)=>return glib::ControlFlow::Continue,
