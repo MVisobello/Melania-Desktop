@@ -710,7 +710,7 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
   tail -n 30 "$report/qmp-real-gtk-super-input.log" || true
   # Include failures from observers not covered by the historical fixed tail list.
   for observer_log in "$report"/qmp-*.log; do
-    if [[ -f "$observer_log" ]] && grep -Eq 'Traceback|RuntimeError|TimeoutError|AssertionError' "$observer_log"; then
+    if [[ -f "$observer_log" ]] && grep -Eq 'Traceback|RuntimeError|TimeoutError|AssertionError|^MELANIA_[A-Z0-9_]+=false:' "$observer_log"; then
       printf 'MELANIA_QEMU_OBSERVER_ERROR_LOG=%s\n' "${observer_log##*/}"
       tail -n 30 "$observer_log" || true
     fi
