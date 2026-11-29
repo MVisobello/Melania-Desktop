@@ -35,6 +35,7 @@ fn command(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new("timeout")
         .args(["--signal=TERM", "--kill-after=1s", SERVICE_COMMAND_TIMEOUT, program])
         .args(args)
+        .env("LC_ALL", "C")
         .output()
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -71,8 +72,12 @@ pub fn set_wifi(on: bool) -> Result<()> {
 pub fn parse_bluetooth_enabled(text: &str) -> Result<bool> {
     text.lines()
         .find_map(|line| line.trim().strip_prefix("Powered:"))
-        .map(|v| v.trim() == "yes")
         .ok_or_else(|| ServiceError::Unexpected("BlueZ: stato Powered assente".into()))
+        .and_then(|v| match v.trim() {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            other => Err(ServiceError::Unexpected(other.into())),
+        })
 }
 pub fn bluetooth_enabled() -> Result<bool> { parse_bluetooth_enabled(&command("bluetoothctl", &["show"])?) }
 pub fn set_bluetooth(on: bool) -> Result<()> {
@@ -93,6 +98,22 @@ pub fn parse_wpctl_volume(text: &str) -> Result<u8> {
 pub fn volume() -> Result<u8> {
     parse_wpctl_volume(&command("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])?)
 }
+pub fn parse_wpctl_muted(text: &str) -> Result<bool> {
+    parse_wpctl_volume(text)?;
+    let fields: Vec<_> = text.split_whitespace().collect();
+    match fields.as_slice() {
+        ["Volume:", _] => Ok(false),
+        ["Volume:", _, "[MUTED]"] => Ok(true),
+        _ => Err(ServiceError::Unexpected(text.into())),
+    }
+}
+pub fn audio_muted() -> Result<bool> {
+    parse_wpctl_muted(&command("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])?)
+}
+pub fn set_audio_muted(muted: bool) -> Result<()> {
+    command("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", if muted {"1"} else {"0"}])?;
+    Ok(())
+}
 pub fn set_volume(pct: u8) -> Result<()> {
     if pct > 100 { return Err(ServiceError::InvalidValue("volume deve essere 0-100".into())); }
     let value = format!("{:.2}", pct as f32 / 100.0);
@@ -107,11 +128,11 @@ pub fn parse_brightness(text: &str) -> Result<u8> {
     if pct > 100 { return Err(ServiceError::Unexpected(text.into())); }
     Ok(pct)
 }
-pub fn brightness() -> Result<u8> { parse_brightness(&command("brightnessctl", &["-m"])?) }
+pub fn brightness() -> Result<u8> { parse_brightness(&command("brightnessctl", &["-c", "backlight", "-m"])?) }
 pub fn set_brightness(pct: u8) -> Result<()> {
     if pct > 100 { return Err(ServiceError::InvalidValue("luminosità deve essere 0-100".into())); }
     let value = format!("{pct}%");
-    command("brightnessctl", &["set", &value])?;
+    command("brightnessctl", &["-c", "backlight", "set", &value])?;
     Ok(())
 }
 
@@ -129,6 +150,26 @@ pub fn power_profile() -> Result<PowerProfile> {
         "performance" => Ok(PowerProfile::Performance),
         x => Err(ServiceError::Unexpected(x.into())),
     }
+}
+pub fn parse_power_profiles(text: &str) -> Result<Vec<PowerProfile>> {
+    let mut profiles = Vec::new();
+    for line in text.lines() {
+        let name = line.trim().trim_start_matches('*').trim().trim_end_matches(':');
+        let profile = match name {
+            "power-saver" => PowerProfile::PowerSaver,
+            "balanced" => PowerProfile::Balanced,
+            "performance" => PowerProfile::Performance,
+            _ => continue,
+        };
+        if !profiles.contains(&profile) { profiles.push(profile); }
+    }
+    if profiles.is_empty() {
+        return Err(ServiceError::Unexpected("Nessun profilo energetico rilevato".into()));
+    }
+    Ok(profiles)
+}
+pub fn available_power_profiles() -> Result<Vec<PowerProfile>> {
+    parse_power_profiles(&command("powerprofilesctl", &["list"])?)
 }
 pub fn set_power_profile(profile: PowerProfile) -> Result<()> {
     command("powerprofilesctl", &["set", profile.as_str()])?;
@@ -152,6 +193,16 @@ mod tests {
         assert_eq!(parse_wpctl_volume("Volume: 0.34 [MUTED]").unwrap(),34);
         assert_eq!(parse_wpctl_volume("Volume: 1.40").unwrap(),100);
         assert!(parse_wpctl_volume("Volume: NaN").is_err());
+    }
+    #[test] fn strict_mute_and_power_profile_parsing() {
+        assert!(parse_wpctl_muted("Volume: 0.34 [MUTED]").unwrap());
+        assert!(!parse_wpctl_muted("Volume: 0.34").unwrap());
+        assert!(parse_wpctl_muted("Volume: 0.34 [UNKNOWN]").is_err());
+        assert!(parse_wpctl_muted("Volume: NaN [MUTED]").is_err());
+        assert!(parse_bluetooth_enabled("Powered: unknown").is_err());
+        assert_eq!(parse_power_profiles("* balanced:\n    Driver: test\n  power-saver:\n  balanced:\n").unwrap(),
+            vec![PowerProfile::Balanced, PowerProfile::PowerSaver]);
+        assert!(parse_power_profiles("Driver: unknown").is_err());
     }
     #[test] fn brightness_parsing() {
         assert_eq!(parse_brightness("intel_backlight,backlight,200,1200,17%").unwrap(),17);
