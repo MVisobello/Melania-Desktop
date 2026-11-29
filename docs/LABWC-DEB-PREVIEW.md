@@ -3,8 +3,15 @@
 The Debian package is a **nested labwc development preview**, not a
 certified login session. It targets Ubuntu 26.04 amd64 and compatible
 systems only. The build obtains versioned shared-library dependencies
-from dpkg-shlibdeps. Linux Mint 27 compatibility still requires a real
-VM test; Mint 22 is not covered.
+from dpkg-shlibdeps. Linux Mint 27 compatibility still requires a real VM test.
+
+A separate **Mint 22.x / 22.3 Zena amd64** package is built on Ubuntu
+24.04 with the pinned GTK4 layer-shell 1.0.4 bridge in Melania's own
+private directory. It does not depend on Ubuntu 26.04's
+libgtk4-layer-shell0 package or replace any system libraries. Obtain the
+artifact named melania-labwc-deb-mint22-zena-amd64 from the dedicated
+successful workflow. Actual Mint hardware/VM acceptance is still separate
+from CI on Ubuntu 24.04.
 
 Build with the ten labwc binaries (including melania-notifyctl) compiled in target/debug:
 
