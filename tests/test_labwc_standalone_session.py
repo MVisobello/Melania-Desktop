@@ -194,6 +194,51 @@ class LabwcStandaloneSession(unittest.TestCase):
             finally:
                 stage.STAGE=origin
 
+    def test_stage_rejects_redirected_destinations_before_any_write(self):
+        with tempfile.TemporaryDirectory() as temp:
+            origin=stage.STAGE
+            stage.STAGE=Path(temp)/"staging"
+            try:
+                binaries=Path(temp)/"bin"
+                outside=Path(temp)/"outside"
+                outside.mkdir()
+                victim=outside/"victim"
+                victim.write_text("unchanged")
+                paths=list(stage.entries(binaries))
+                paths[1].parent.mkdir(parents=True)
+                paths[1].symlink_to(victim)
+                with self.assertRaises(ValueError):
+                    stage.stage(binaries)
+                self.assertFalse(paths[0].exists())
+                self.assertEqual(victim.read_text(),"unchanged")
+                paths[1].unlink()
+                paths[1].parent.rmdir()
+                paths[1].parent.symlink_to(outside,target_is_directory=True)
+                with self.assertRaises(ValueError):
+                    stage.stage(binaries)
+                self.assertFalse(paths[0].exists())
+                self.assertEqual(list(outside.iterdir()),[victim])
+            finally:
+                stage.STAGE=origin
+
+    def test_stage_replaces_hardlink_without_modifying_external_inode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            origin=stage.STAGE
+            stage.STAGE=Path(temp)/"staging"
+            try:
+                binaries=Path(temp)/"bin"
+                victim=Path(temp)/"victim"
+                victim.write_text("unchanged")
+                paths=list(stage.entries(binaries))
+                paths[1].parent.mkdir(parents=True)
+                os.link(victim,paths[1])
+                stage.stage(binaries)
+                self.assertEqual(victim.read_text(),"unchanged")
+                self.assertNotEqual(victim.stat().st_ino,paths[1].stat().st_ino)
+                self.assertEqual(stage.verify_stage(binaries),paths)
+            finally:
+                stage.STAGE=origin
+
     def test_no_automatic_host_install_or_cinnamon_replacement(self):
         self.assertIn("--nested-test",SESSION)
         self.assertIn("--run",SESSION)

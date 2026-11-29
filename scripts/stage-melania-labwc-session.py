@@ -8,7 +8,8 @@ the desktop entry is a separate, explicit administrator action.
 from __future__ import annotations
 import argparse
 import os
-import shutil
+import stat
+import tempfile
 from pathlib import Path
 import re
 
@@ -52,30 +53,58 @@ def entries(bin_dir: Path) -> dict[Path, str]:
     }
     return result
 
+def check_destination(path: Path) -> None:
+    """Preflight ordinary checkout paths before any generated writes."""
+    for parent in path.parents:
+        if parent == ROOT:
+            break
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            raise ValueError("Directory non sicura nello staging: " + str(parent))
+    if path.is_symlink():
+        raise ValueError("Collegamento non sicuro nello staging: " + str(path))
+    if path.exists() and not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("File non regolare nello staging: " + str(path))
+
+
+def atomic_write(path: Path, content: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".melania-stage-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            os.fchmod(stream.fileno(), mode)
+        # Replacing a directory entry, rather than truncating an existing
+        # inode, also prevents modification of unrelated hardlinked files.
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def stage(bin_dir: Path) -> list[Path]:
     if not bin_dir.is_absolute():
         raise ValueError("--bin deve essere un percorso assoluto")
     result = entries(bin_dir)
-    for path, content in result.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        path.chmod(0o644)
-    # Linux Mint 22 / Ubuntu 24.04 does not package GTK4 layer-shell.
-    # A user-provided, privately compiled runtime can travel with Melania.
-    # Never copy to /usr/lib, replace GTK itself, or modify system loaders.
+    # Validate all destinations before writing even the first generated file.
+    for path in result:
+        check_destination(path)
     private = os.environ.get("MELANIA_LAYER_LIB_DIR")
+    library = None
     if private:
         origin = Path(private) / "libgtk4-layer-shell.so.0"
         if not origin.is_file():
             raise ValueError("Libreria GTK4 layer-shell privata mancante")
-        folder = STAGE / "lib"
-        folder.mkdir(parents=True, exist_ok=True)
-        destination = folder / "libgtk4-layer-shell.so.0"
-        if destination.is_symlink():
-            raise ValueError("Collegamento non sicuro nella directory privata")
+        destination = STAGE / "lib/libgtk4-layer-shell.so.0"
+        check_destination(destination)
         if origin.resolve() != destination.resolve():
-            shutil.copyfile(origin, destination)
-        destination.chmod(0o600)
+            library = (destination, origin.read_bytes())
+        else:
+            # Do not chmod a pre-existing inode which might have hardlinks.
+            library = (destination, destination.read_bytes())
+    for path, content in result.items():
+        atomic_write(path, content.encode("utf-8"), 0o644)
+    if library is not None:
+        atomic_write(library[0], library[1], 0o600)
     return list(result)
 
 def verify_stage(bin_dir: Path) -> list[Path]:
@@ -84,15 +113,8 @@ def verify_stage(bin_dir: Path) -> list[Path]:
         raise ValueError("--bin deve essere un percorso assoluto")
     expected = entries(bin_dir)
     for path, content in expected.items():
-        # Reject redirected generated files or parent directories. The
-        # staging tree is private to the checkout; never repair it at login.
-        for parent in (path, *path.parents):
-            if parent == ROOT:
-                break
-            if parent.is_symlink():
-                raise ValueError("Collegamento non sicuro nello staging: " + str(parent))
-            if parent == STAGE:
-                break
+        # Use the same path checks as the writer, including target/ itself.
+        check_destination(path)
         if not path.is_file() or path.read_bytes() != content.encode("utf-8"):
             raise ValueError("Staging mancante o non aggiornato: " + str(path))
     return list(expected)
