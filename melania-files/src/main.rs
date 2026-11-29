@@ -3254,6 +3254,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         aero_header.add_css_class("high-contrast");
     }
     window_controls::install(&window, &aero_header);
+    if let Some(band)=appearance.aero_glass_band(){window.add_css_class(band);aero_header.add_css_class(band);}
     // Override GTK HeaderBar's automatic centered window-title widget:
     // the tabs ARE the titlebar, never add a duplicate app title.
     let no_title = GtkBox::new(Orientation::Horizontal, 0);
