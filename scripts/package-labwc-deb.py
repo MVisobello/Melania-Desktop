@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PREFIX = Path("/usr/lib/melania-desktop-preview")
 PACKAGE = "melania-desktop-preview"
 BINARIES = ("melania-panel", "melania-desktop-surface", "melania-files",
-            "melania-settings", "melania-notifyd", "melania-sessionctl",
+            "melania-settings", "melania-notifyd", "melania-notifyctl", "melania-sessionctl",
             "melania-autostart", "melania-inputctl", "melania-session-supervisor")
 SCRIPTS = ("melania-labwc-session", "melania-labwc-control.py",
            "melania-labwc-hotkey", "melania-labwc-supervisor",
