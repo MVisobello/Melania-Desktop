@@ -61,7 +61,11 @@ fn present_start_surface(w:&ApplicationWindow) {
     w.remove_css_class("melania-start-concealed");
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_opacity(1.0);
-    w.set_keyboard_mode(KeyboardMode::Exclusive);
+    // Labwc can transfer keyboard focus normally when another window is
+    // selected. Keep the native compositor's existing exclusive contract.
+    if std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Ok("labwc"){
+        w.set_keyboard_mode(KeyboardMode::OnDemand);
+    }else{w.set_keyboard_mode(KeyboardMode::Exclusive);}
     if !w.is_visible() {w.present();}
     if was_hidden {
         if let Some(entry)=start_search_entry(w) {
