@@ -418,6 +418,21 @@ class RealClientDmabufToKms(unittest.TestCase):
                        "MELANIA_QEMU_PERSISTENT_DIRECT_GPU_REMOVAL_VERIFIED"):
             self.assertIn(marker,stage)
 
+    def test_focused_mixed_budget_covers_entire_guest_and_keeps_receipts(self):
+        focused=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
+        workflow=(ROOT/".github/workflows/qemu-direct-gpu-focused.yml").read_text()
+        self.assertIn("vm_timeout=850",focused)
+        self.assertIn("vm_timeout=1200",focused)
+        self.assertIn('--timeout "$vm_timeout"',focused)
+        self.assertIn('timeout --signal=TERM --kill-after=10s "${vm_timeout}s"',focused)
+        self.assertIn("qemu-img resize -q overlay.qcow2 +4G",focused)
+        self.assertIn("resize_rootfs: true",focused)
+        self.assertIn("timeout-minutes: 40",workflow)
+        self.assertIn("MELANIA_QEMU_NATIVE_GUEST_EXIT=0",focused)
+        self.assertIn("MELANIA_QEMU_MIXED_GPU_36_DMA_12_SHM_PASS=true",focused)
+        self.assertIn("seq 1 52",focused)
+        self.assertIn("seq 1 48",focused)
+
     def test_mixed_runtime_proof_separate_from_dma_only(self):
         self.assertIn("mixed_shm && gpu_index%4==3",CLIENT)
         self.assertIn("MELANIA_QEMU_MIXED_SHM_CLIENT_ACK={gpu_index}",CLIENT)
@@ -572,15 +587,17 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("let opaque_regions=if opaque",compose)
         self.assertLess(compose.index("frame.clear("),compose.index("frame.render_texture_from_to("))
         self.assertLess(compose.index("frame.render_texture_from_to("),compose.index("frame.finish()"))
-        # A queued GPU fence alone is not completion; require the real
-        # context finish and checked GL status before the success marker.
-        self.assertIn("renderer.wait(&sync)",compose)
+        # The fence originates from this same renderer; require actual
+        # synchronous GL completion before dropping it or reading pixels.
+        self.assertNotIn("renderer.wait(&sync)",compose)
         self.assertIn("renderer.with_context(",compose)
         self.assertIn("gl.Finish();",compose)
         self.assertIn("gl.GetError()",compose)
         self.assertIn("if gl_error!=0",compose)
-        self.assertLess(compose.index("frame.finish()"),compose.index("renderer.wait(&sync)"))
-        self.assertLess(compose.index("renderer.wait(&sync)"),compose.index("gl.Finish();"))
+        self.assertLess(compose.index("frame.finish()"),compose.index("renderer.with_context("))
+        self.assertLess(compose.index("renderer.with_context("),compose.index("gl.Finish();"))
+        self.assertLess(compose.index("if gl_error!=0"),compose.index("drop(sync)"))
+        self.assertLess(compose.index("drop(sync)"),compose.index('STAGE=fence_completed'))
         self.assertLess(compose.index("gl.Finish();"),compose.index("gl.GetError()"))
         self.assertLess(compose.index("if gl_error!=0"),compose.index('STAGE=fence_completed'))
         self.assertNotIn("sync.wait()",compose)
@@ -590,6 +607,25 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("flipped,Fourcc::Xrgb8888)",readback)
         self.assertNotIn("renderer.copy_texture(texture,",readback)
         self.assertIn("MELANIA_NATIVE_CLIENT_DMABUF_GLES_COMPOSITED=360x224",GUEST)
+
+    def test_gpu_sync_diagnostics_distinguish_wait_context_and_finish(self):
+        compose=GPU.split("fn compose_client_texture_to_target(",1)[1].split(
+            "pub fn readback_qemu_client_bgra(",1)[0]
+        markers=(
+            "STAGE=fence_wait_entered",
+            "GLES_SYNC=same_context_finish",
+            "renderer.with_context(",
+            "GLES_SYNC=gl_finish_entered",
+            "gl.Finish();",
+            "GLES_SYNC=gl_finish_returned",
+            "gl.GetError()",
+            "GLES_SYNC=context_returned",
+            "if gl_error!=0",
+            "drop(sync)",
+            "STAGE=fence_completed",
+        )
+        offsets=[compose.index(marker) for marker in markers]
+        self.assertEqual(offsets,sorted(set(offsets)))
 
     def test_composited_framebuffer_lifetime_is_bounded_per_frame(self):
         readback=GPU.split("pub fn readback_qemu_client_bgra(",1)[1].split(

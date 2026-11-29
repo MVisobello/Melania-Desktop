@@ -51,7 +51,7 @@ use ::winit::platform::pump_events::PumpStatus;
 use wayland_protocols::xdg::shell::server::xdg_toplevel;
 use melania_core::{Rect as CoreRect, interaction::{Edges, Interaction, Operation}};
 use melania_shell_model::{detect_snap, snap_geometry, Geometry as ShellRect, SnapZone};
-use melania_shell_model::keyboard_navigation::{adjacent_workspace, cycle_window_id};
+use melania_shell_model::keyboard_navigation::{adjacent_window_destination, adjacent_workspace, cycle_window_id};
 use melania_shell_model::workarea::fit_initial_window;
 use melania_control::{start_toggle_socket_path, Command as ControlCommand, WindowInfo, ACK, respond_error, respond_list, read_command, respond_workspace, SOCKET_ENV};
 use melania_workspaces::Workspaces;
@@ -285,6 +285,13 @@ impl SeatHandler for Melania {
         // Necessary for clipboard and wl_data_device DnD focus negotiation.
         let client = focus.and_then(|surface| self.seat_client(surface));
         set_data_device_focus(&self.display, seat, client);
+        // Remember the real keyboard-focused toplevel, not a taskbar
+        // selection or a temporary shell/popup focus.
+        if let Some(id) = focus.and_then(|surface| self.managed.iter()
+            .find(|w| w.surface == *surface && !w.minimized
+                && self.workspaces.is_visible(w.id)).map(|w| w.id)) {
+            self.workspaces.remember_focus(id);
+        }
     }
     fn cursor_image(&mut self, _: &Seat<Self>, _: CursorImageStatus) {}
 }
@@ -294,6 +301,7 @@ impl Melania {
     /// never a minimized window or one on another workspace.
     /// Do not steal focus from Start, a popup, or another surface.
     fn refocus_after_departure(&mut self, id: u64, departed: &WlSurface) {
+        self.workspaces.forget_focus(id);
         if self.last_press.as_ref().is_some_and(|press| press.surface == *departed) {
             self.last_press = None;
         }
@@ -581,7 +589,9 @@ impl Melania {
     /// desktop surface across workspaces. Never treat a workspace switch as
     /// a client-side drag/copy/move operation.
     fn switch_workspace(&mut self, target:u8) -> Result<(), &'static str> {
-        self.workspaces.switch(target).map_err(|_|"Spazio di lavoro non valido")?;
+        let changed = self.workspaces.switch(target).map_err(|_|"Spazio di lavoro non valido")?;
+        if !changed { return Ok(()); }
+        self.visual_dirty=true;
         self.interaction=None;
         self.last_press=None;
         for w in &mut self.managed {
@@ -594,13 +604,40 @@ impl Melania {
                 self.space.unmap_elem(&w.window);
             }
         }
-        self.active_window=None;
-        self.seat.get_keyboard().expect("keyboard").set_focus(self,None,SERIAL_COUNTER.next_serial());
+        let remembered = self.workspaces.remembered_focus().and_then(|id|
+            self.managed.iter().find(|w| w.id == id && !w.minimized
+                && self.workspaces.is_visible(id))
+                .map(|w| (id, w.surface.clone(), w.window.clone())));
+        // If the previous focus is gone, select a surviving mapped window.
+        // Never select a hidden/minimized client or the desktop layer.
+        let next = remembered.or_else(|| self.space.elements().rev().find_map(|element| {
+            let surface = element.toplevel()?.wl_surface();
+            self.managed.iter().find(|w| w.surface == *surface && !w.minimized
+                && self.workspaces.is_visible(w.id))
+                .map(|w| (w.id, w.surface.clone(), w.window.clone()))
+        }));
+        let keyboard = self.seat.get_keyboard().expect("keyboard");
+        let keep_start = self.start_has_focus && self.start_layer.is_some()
+            && keyboard.current_focus().as_ref() == self.start_layer.as_ref();
+        self.active_window = next.as_ref().map(|(id, _, _)| *id);
+        if let Some((_, _, window)) = next.as_ref() {
+            self.space.raise_element(window, true);
+        }
+        let focus = next.map(|(_, surface, _)| surface);
+        if keep_start {
+            // Start owns the keyboard until it closes; then restore focus
+            // on the new workspace, not a client hidden by the switch.
+            self.start_previous_focus = focus;
+        } else {
+            keyboard.set_focus(self, focus, SERIAL_COUNTER.next_serial());
+        }
         Ok(())
     }
     fn send_to_workspace(&mut self,id:u64,destination:u8)->Result<(), &'static str> {
         let index=self.managed.iter().position(|w|w.id==id).ok_or("Finestra non trovata")?;
-        self.workspaces.send(id,destination).map_err(|_|"Spazio di lavoro non valido")?;
+        let changed = self.workspaces.send(id,destination).map_err(|_|"Spazio di lavoro non valido")?;
+        if !changed { return Ok(()); }
+        self.visual_dirty=true;
         let w=&mut self.managed[index];
         if self.workspaces.is_visible(id) && !w.minimized {
             self.space.map_element(w.window.clone(),w.saved_position,true);
@@ -615,6 +652,28 @@ impl Melania {
             }
         }
         Ok(())
+    }
+
+    /// Ctrl+Alt+Shift+Left/Right moves the genuinely focused visible
+    /// toplevel, switches to its destination, and restores its keyboard
+    /// focus. Never move a stale taskbar selection, Start, or a hidden
+    /// client; never interrupt an authenticated move/resize grab.
+    fn move_focused_to_adjacent_workspace(&mut self, backwards: bool) {
+        if self.interaction.is_some() { return; }
+        let Some(id) = self.active_window else { return; };
+        let keyboard = self.seat.get_keyboard().expect("keyboard");
+        let focus = keyboard.current_focus();
+        let focused_visible = self.managed.iter().any(|w| w.id == id
+            && !w.minimized && self.workspaces.is_visible(id)
+            && focus.as_ref() == Some(&w.surface));
+        let Some(dest) = adjacent_window_destination(self.workspaces.current(),
+            self.workspaces.count(), backwards, focused_visible) else { return; };
+        if self.send_to_workspace(id, dest).is_err() { return; }
+        // send and switch use the same validated workspace count, so the
+        // destination remains valid for this synchronous compositor event.
+        if self.switch_workspace(dest).is_ok() {
+            let _ = self.control(ControlCommand::Activate(id));
+        }
     }
 
     /// Live xdg_toplevel title and application ID, safely encoded by melania-control.
@@ -961,9 +1020,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                             if modifiers.ctrl && modifiers.alt && !modifiers.logo &&
                                 (symbol == keysyms::KEY_Left.into() || symbol == keysyms::KEY_Right.into()) {
                                 if pressed {
-                                    if let Some(next) = adjacent_workspace(
-                                        data.workspaces.current(), data.workspaces.count(),
-                                        symbol == keysyms::KEY_Left.into()) {
+                                    let backwards = symbol == keysyms::KEY_Left.into();
+                                    if modifiers.shift {
+                                        data.move_focused_to_adjacent_workspace(backwards);
+                                    } else if let Some(next) = adjacent_workspace(
+                                        data.workspaces.current(), data.workspaces.count(), backwards) {
                                         let _ = data.switch_workspace(next);
                                     }
                                 }
@@ -1172,10 +1233,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             let shell_drawn_this_frame = stage_shell && !shell_frame_painted &&
                 top_render_elements > 0 && background_render_elements > 0;
             if debug_render && last_render_report.elapsed() >= Duration::from_secs(1) {
-                eprintln!("MELANIA_RENDER windows={} layers={} elements={} xdg={} top={} size={}x{}",
+                // Child processes share the diagnostic destination. Keep
+                // each short profiling record in a single write.
+                let line=format!("MELANIA_RENDER windows={} layers={} elements={} xdg={} top={} size={}x{}\n",
                           state.space.elements().count(),
                           layer_map_for_output(&output).layers().count(),
                           elements.len(), xdg_render_elements, top_render_elements, size.w, size.h);
+                let _=io::stderr().lock().write_all(line.as_bytes());
                 last_render_report = Instant::now();
             }
             let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;

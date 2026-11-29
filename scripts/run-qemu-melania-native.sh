@@ -130,8 +130,6 @@ grep -E "[[:space:]\\*]${image//./\\.}$" SHA256SUMS > verify.sha256 ||
 sha256sum -c verify.sha256
 
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$image" overlay.qcow2
-# Expand only the disposable copy-on-write disk, never the downloaded image.
-# The Noble image can run out of root space while unpacking Mesa and GDB.
 qemu-img resize -q overlay.qcow2 +4G
 # The binary is built on Ubuntu 24.04; transfer it through an ISO that is
 # read-only inside QEMU. Not a host device mount; no binaries downloaded
@@ -287,8 +285,6 @@ python3 "$root/scripts/capture-qemu-dynamic-pointer.py" \
   --output "$report/dynamic-pointer-frame13.ppm" --timeout 1680 \
   > "$report/qmp-dynamic-pointer-frame13.log" 2>&1 &
 dynamic_pointer_capture_pid=$!
-# The popup follows the combined tab stage, which can run past 1350s.
-# Match the VM hard deadline; the client still requires its real click in 24s.
 python3 "$root/scripts/capture-qemu-real-xdg-popup.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
   --popup "$report/real-popup-frame2.ppm" \

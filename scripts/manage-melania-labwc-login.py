@@ -171,7 +171,7 @@ def register_user(config_root: Path, checkout: Path, *, verify: bool = True) -> 
         staged = checkout / "target/melania-labwc-session/share/applications/org.melaniadesktop.Files.desktop"
         if not staged.is_file():
             refuse("first build Melania and run scripts/melania-labwc-session --stage")
-        check = subprocess.run(["bash", str(launcher), "--check"],
+        check = subprocess.run(["bash", str(launcher), "--check-login"],
                                capture_output=True, text=True, timeout=30, check=False)
         if check.returncode != 0:
             refuse("Melania standalone preflight failed: " + check.stderr.strip()[:500])
