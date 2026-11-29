@@ -46,7 +46,7 @@ def copy_tree(source: Path, dest: Path) -> None:
             copy_file(path, target)
 
 
-def dependencies(binaries: Path, work: Path) -> str:
+def dependencies(binaries: Path, work: Path, private_lib: Path | None = None) -> str:
     # Let Debian's symbols/shlibs machinery derive actual versioned ELF
     # dependencies against the build distribution, instead of guessing ABI.
     debian = work / "debian"
@@ -56,21 +56,34 @@ def dependencies(binaries: Path, work: Path) -> str:
         "Maintainer: Melania Desktop contributors <maintainers@example.invalid>\n\n"
         "Package: melania-desktop-preview\nArchitecture: amd64\n"
         "Description: Melania desktop nested preview\n")
+    flags = []
+    inputs = [binaries / n for n in BINARIES]
+    if private_lib is not None:
+        # A local shlibs mapping identifies the bundled SONAME as our own
+        # package, excluded from Depends; inspect the library itself as well.
+        (debian / "shlibs.local").write_text("libgtk4-layer-shell 0 melania-desktop-preview\n")
+        flags = ["-l" + str(private_lib.parent), "-x" + PACKAGE]
+        inputs.append(private_lib)
     output = subprocess.check_output(
-        ["dpkg-shlibdeps", "-O", *["-e" + str(binaries / n) for n in BINARIES]],
+        ["dpkg-shlibdeps", "-O", *flags, *["-e" + str(p) for p in inputs]],
         cwd=work, text=True, timeout=120)
     line = next((x for x in output.splitlines() if x.startswith("shlibs:Depends=")), "")
     if not line:
         raise ValueError("dpkg-shlibdeps did not produce runtime dependencies")
-    return line.split("=", 1)[1] + ", labwc, wlrctl, xwayland, python3, dbus, dbus-x11"
+    result = line.split("=", 1)[1]
+    if private_lib is not None and ("libgtk4-layer-shell0" in result or PACKAGE in result):
+        raise ValueError("Private library leaked into external package dependencies")
+    return result + ", labwc, wlrctl, xwayland, python3, dbus, dbus-x11"
 
 
-def build(bin_dir: Path, output: Path, commit: str) -> Path:
+def build(bin_dir: Path, output: Path, commit: str, *, gtk_layer_shell_lib: Path | None = None, gtk_layer_shell_license: Path | None = None) -> Path:
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("Exact source commit is required")
     if subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip() != "amd64":
         raise ValueError("Only amd64 preview is supported")
-    version = "1.0~alpha0+git" + commit[:12]
+    if (gtk_layer_shell_lib is None) != (gtk_layer_shell_license is None):
+        raise ValueError("Private layer-shell requires its upstream license")
+    version = "1.0~alpha0+git" + commit[:12] + ("~mint22" if gtk_layer_shell_lib else "")
     output = output.absolute()
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"{PACKAGE}_{version}_amd64.deb"
@@ -118,6 +131,14 @@ def build(bin_dir: Path, output: Path, commit: str) -> Path:
                 destination = pkg / path.relative_to("/")
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_text(content, encoding="utf-8")
+        private_lib = None
+        if gtk_layer_shell_lib is not None:
+            with gtk_layer_shell_lib.open("rb") as stream:
+                if stream.read(4) != b"\x7fELF":
+                    raise ValueError("Private layer-shell must be ELF")
+            private_lib = prefix / "target/melania-labwc-session/lib/libgtk4-layer-shell.so.0"
+            copy_file(gtk_layer_shell_lib, private_lib)
+            copy_file(gtk_layer_shell_license, pkg / "usr/share/doc/melania-desktop-preview/gtk4-layer-shell.LICENSE")
         launcher = pkg / "usr/bin/melania-desktop-preview"
         launcher.parent.mkdir(parents=True)
         launcher.write_text(
@@ -141,7 +162,7 @@ def build(bin_dir: Path, output: Path, commit: str) -> Path:
             f"Package: {PACKAGE}\nVersion: {version}\nArchitecture: amd64\n"
             "Section: x11\nPriority: optional\n"
             "Maintainer: Melania Desktop contributors <maintainers@example.invalid>\n"
-            f"Depends: {dependencies(target, work)}\n"
+            f"Depends: {dependencies(target, work, private_lib)}\n"
             "Description: Nested Melania desktop development preview\n"
             " Runs on an existing graphical session using labwc.\n"
             " Does not register a login session or replace an existing desktop.\n")
@@ -159,5 +180,8 @@ if __name__ == "__main__":
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--commit", required=True)
+    parser.add_argument("--gtk-layer-shell-lib", type=Path)
+    parser.add_argument("--gtk-layer-shell-license", type=Path)
     args = parser.parse_args()
-    build(args.bin_dir.resolve(), args.output, args.commit)
+    build(args.bin_dir.resolve(), args.output, args.commit,
+          gtk_layer_shell_lib=args.gtk_layer_shell_lib, gtk_layer_shell_license=args.gtk_layer_shell_license)
