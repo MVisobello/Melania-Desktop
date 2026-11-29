@@ -1497,7 +1497,7 @@ fn action_icon_button(title: &str, icon_name: &str, tooltip: &str) -> Button {
     icon.set_pixel_size(19);
     content.append(&icon);
     button.add_css_class("files-command-icon");
-    button.update_property(&[gtk::accessible::Property::Label(title)]);
+    button.set_tooltip_text(Some(&format!("{title} — {tooltip}")));
     button.set_child(Some(&content));
     button
 }
