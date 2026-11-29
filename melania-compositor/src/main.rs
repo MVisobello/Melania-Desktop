@@ -862,6 +862,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     seat.add_keyboard(Default::default(), 250, 40)?;
     seat.add_pointer();
     let (mut backend, mut host) = winit::init::<GlesRenderer>()?;
+    // Explicit isolated diagnostic exits before registering Wayland clients
+    // or launching the shell. CI can exercise the GLES path using Mesa.
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--aero-blur-self-test")){
+        let (renderer,_target)=backend.bind()?;
+        return aero_blur::self_test(renderer);
+    }
     let output = Output::new("Melania Nested Output".into(), PhysicalProperties {
         size: (0, 0).into(), subpixel: Subpixel::Unknown,
         make: "Melania".into(), model: "Nested Display".into(),

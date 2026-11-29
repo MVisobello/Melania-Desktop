@@ -102,3 +102,72 @@ impl Backdrop {
         Ok(())
     }
 }
+
+
+/// Disposable diagnostic only: a tiny synthetic scene is rendered by the
+/// actual GLES shader, then compared with an unblurred reference. Runtime
+/// compositing never reads pixels back. No live desktop or user data involved.
+pub fn self_test(renderer:&mut GlesRenderer)->Result<(),Box<dyn std::error::Error>>{
+    use smithay::backend::renderer::{ExportMem,gles::GlesRenderbuffer};
+    const W:i32=128;const H:i32=96;
+    let size:Size<i32,Physical>=(W,H).into();
+    let region=Rectangle::new((28,16).into(),(72,64).into());
+    let foreground=Rectangle::new((58,44).into(),(12,8).into());
+    fn fill(frame:&mut GlesFrame<'_, '_>,rect:Rectangle<i32,Physical>,color:Color32F)->Result<(),GlesError>{
+        frame.draw_solid(rect,&[Rectangle::from_size(rect.size)],color)
+    }
+    fn pattern(frame:&mut GlesFrame<'_, '_>)->Result<(),GlesError>{
+        frame.clear(Color32F::new(0.9,0.12,0.10,1.0),&[Rectangle::from_size((W,H).into())])?;
+        fill(frame,Rectangle::new((64,0).into(),(64,H).into()),Color32F::new(0.10,0.20,0.90,1.0))?;
+        // Asymmetric horizontal stripe exposes accidental vertical inversion.
+        fill(frame,Rectangle::new((0,0).into(),(W,32).into()),Color32F::new(0.12,0.80,0.25,1.0))?;
+        Ok(())
+    }
+    let started=std::time::Instant::now();
+    let mut backdrop=Backdrop::new(renderer,size)?;
+    {
+        let mut target=<GlesRenderer as Bind<GlesTexture>>::bind(renderer,&mut backdrop.texture)?;
+        let mut frame=renderer.render(&mut target,size,Transform::Normal)?;
+        pattern(&mut frame)?;
+        frame.finish()?;
+    }
+    let mut output=<GlesRenderer as Offscreen<GlesRenderbuffer>>::create_buffer(renderer,Fourcc::Argb8888,(W,H).into())?;
+    let mut pixels=Vec::new();
+    for blurred in [false,true]{
+        let mut target=<GlesRenderer as Bind<GlesRenderbuffer>>::bind(renderer,&mut output)?;
+        {
+            // Match the nested compositor's real output transform.
+            let mut frame=renderer.render(&mut target,size,Transform::Flipped180)?;
+            pattern(&mut frame)?;
+            if blurred{backdrop.paint(&mut frame,&[region],100)?;}
+            fill(&mut frame,foreground,Color32F::new(1.0,1.0,1.0,1.0))?;
+            frame.finish()?;
+        }
+        let mapping=renderer.copy_framebuffer(&target,Rectangle::from_size((W,H).into()),Fourcc::Argb8888)?;
+        pixels.push(renderer.map_texture(&mapping)?.to_vec());
+    }
+    let [reference,blurred]=pixels.as_slice() else{return Err("missing GLES samples".into())};
+    if reference.len()!=(W*H*4) as usize || blurred.len()!=reference.len(){return Err("unexpected GLES pixel layout".into());}
+    let delta=|x:i32,y:i32|{
+        let i=((y*W+x)*4) as usize;
+        (0..3).map(|c|reference[i+c].abs_diff(blurred[i+c])).max().unwrap_or(0)
+    };
+    let mut outside_changed=0;let mut foreground_changed=0;let mut edge_changed=0;
+    for y in 0..H{for x in 0..W{
+        let d=delta(x,y);
+        // Regions are vertically symmetric, so GL readback orientation does
+        // not affect these containment assertions.
+        if !(28..100).contains(&x)||!(16..80).contains(&y){if d>2{outside_changed+=1;}}
+        if (58..70).contains(&x)&&(44..52).contains(&y)&&d>2{foreground_changed+=1;}
+        if (60..68).contains(&x)&&(40..44).contains(&y)&&d>12{edge_changed+=1;}
+    }}
+    let flat_changed=[(40,20),(88,20),(40,75),(88,75),(40,55),(88,55)].iter().any(|&(x,y)|delta(x,y)>2);
+    // Flat samples near the asymmetric stripe detect orientation errors;
+    // a separate nonzero edge proves this isn't a no-op translucent pass.
+    eprintln!("MELANIA_AERO_PIXEL_PROOF outside_changed={outside_changed} foreground_changed={foreground_changed} edge_changed={edge_changed} flat_changed={flat_changed} elapsed_ms={}",started.elapsed().as_millis());
+    if outside_changed!=0 || foreground_changed!=0 || edge_changed<8 || flat_changed{
+        return Err("Aero backdrop pixel comparison failed".into());
+    }
+    println!("MELANIA_AERO_GPU_PIXEL_PROOF_PASS=true");
+    Ok(())
+}
