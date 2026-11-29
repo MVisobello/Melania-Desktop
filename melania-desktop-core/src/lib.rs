@@ -70,11 +70,76 @@ impl Selection {
         if !additive { self.selected.clear(); self.selected.insert(path); }
         else if !self.selected.remove(&path) { self.selected.insert(path); }
     }
+    /// Replace the selection with the drag rectangle's hits plus the initial
+    /// Ctrl-drag selection. Recomputing from baseline avoids sticky icons.
+    pub fn rubberband(&mut self, baseline:&Selection, hits:impl IntoIterator<Item=PathBuf>) {
+        self.selected=baseline.selected.clone();
+        self.selected.extend(hits);
+    }
     pub fn clear(&mut self) { self.selected.clear(); }
     pub fn is_selected(&self, path: &Path) -> bool { self.selected.contains(path) }
     pub fn len(&self) -> usize { self.selected.len() }
     pub fn paths(&self) -> impl Iterator<Item = &PathBuf> { self.selected.iter() }
     pub fn retain_existing(&mut self) { self.selected.retain(|p| p.exists()); }
+}
+
+/// Make a local filesystem link without overwriting another desktop item.
+/// No shell or desktop-entry command is generated.
+#[cfg(unix)]
+pub fn create_shortcut(directory:&Path,target:&Path)->io::Result<PathBuf>{
+    if !target.is_absolute() || !target.exists(){
+        return Err(io::Error::new(io::ErrorKind::NotFound,"Destinazione non disponibile"));
+    }
+    let name=target.file_name().unwrap_or_else(||std::ffi::OsStr::new("Computer"));
+    for n in 1..=1000 {
+        let mut filename=name.to_os_string();
+        filename.push(if n==1{" - Collegamento".to_owned()}else{format!(" - Collegamento ({n})")});
+        let path=directory.join(filename);
+        match std::os::unix::fs::symlink(target,&path){
+            Ok(())=>return Ok(path),
+            Err(error) if error.kind()==io::ErrorKind::AlreadyExists=>continue,
+            Err(error)=>return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists,"Troppi collegamenti"))
+}
+
+/// Store only the ordering of filenames, never executable commands or
+/// absolute paths. Hex encoding preserves arbitrary Unix filenames.
+#[cfg(unix)]
+pub fn save_icon_order(path:&Path, directory:&Path, order:&[PathBuf])->io::Result<()>{
+    use std::{io::Write,os::unix::{ffi::OsStrExt,fs::OpenOptionsExt}};
+    if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}
+    let temp=path.with_extension(format!("tmp-{}",std::process::id()));
+    let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp)?;
+    let result=(||{
+        for item in order.iter().take(72){
+            if item.parent()!=Some(directory){continue;}
+            if let Some(name)=item.file_name(){
+                for byte in name.as_bytes(){write!(file,"{byte:02x}")?;}
+                writeln!(file)?;
+            }
+        }
+        file.sync_all()?;drop(file);fs::rename(&temp,path)
+    })();
+    if result.is_err(){let _=fs::remove_file(&temp);}
+    result
+}
+#[cfg(unix)]
+pub fn load_icon_order(path:&Path,directory:&Path)->Vec<PathBuf>{
+    use std::{io::Read,os::unix::ffi::OsStringExt};
+    let Ok(file)=fs::File::open(path) else{return Vec::new()};
+    let mut bytes=Vec::new();
+    if file.take(40_001).read_to_end(&mut bytes).is_err()||bytes.len()>40_000{return Vec::new();}
+    let Ok(text)=String::from_utf8(bytes) else{return Vec::new()};
+    let mut seen=BTreeSet::new();
+    text.lines().take(72).filter_map(|line|{
+        if line.is_empty()||line.len()>510||line.len()%2!=0||!line.is_ascii(){return None;}
+        let name=(0..line.len()).step_by(2).map(|i|u8::from_str_radix(&line[i..i+2],16)).collect::<Result<Vec<_>,_>>().ok()?;
+        if name.contains(&0)||name.contains(&b'/')||name==b"."||name==b".."{return None;}
+        let item=directory.join(std::ffi::OsString::from_vec(name));
+        seen.insert(item.clone()).then_some(item)
+    }).collect()
 }
 
 #[cfg(test)]
@@ -89,6 +154,25 @@ mod tests {
     }}
     impl Drop for TestDir { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
 
+    #[test] fn rubberband_recomputes_from_baseline(){
+        let mut selected=Selection::default();selected.select("/a".into(),false);
+        let baseline=selected.clone();
+        selected.rubberband(&baseline,["/b".into(),"/c".into()]);
+        assert_eq!(selected.len(),3);
+        selected.rubberband(&baseline,["/b".into()]);
+        assert_eq!(selected.len(),2);assert!(!selected.is_selected(Path::new("/c")));
+    }
+    #[test] fn shortcut_is_unique_and_keeps_target(){
+        let t=TestDir::new();let target=t.0.join("original");fs::write(&target,b"keep").unwrap();
+        let a=create_shortcut(&t.0,&target).unwrap();let b=create_shortcut(&t.0,&target).unwrap();
+        assert_ne!(a,b);assert_eq!(fs::read_link(a).unwrap(),target);assert_eq!(fs::read(target).unwrap(),b"keep");
+    }
+    #[test] fn order_roundtrips_and_rejects_traversal(){
+        let t=TestDir::new();let path=t.0.join("order");let order=vec![t.0.join("second"),t.0.join("first")];
+        save_icon_order(&path,&t.0,&order).unwrap();assert_eq!(load_icon_order(&path,&t.0),order);
+        fs::write(&path,"2e2e\n2f657463\n6669727374\n6669727374\n").unwrap();
+        assert_eq!(load_icon_order(&path,&t.0),vec![t.0.join("first")]);
+    }
     #[test] fn makes_folders_without_overwriting_files() {
         let t=TestDir::new(); fs::write(t.0.join("Nuova cartella"), b"important").unwrap();
         let folder=create_unique_folder(&t.0).unwrap();
