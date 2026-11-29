@@ -1812,7 +1812,29 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
         }
     });
     toolbar.append(&mark_read);
-    root.append(&toolbar);
+    let clear=Button::with_label("Cancella tutto");clear.add_css_class("melania-action");clear.set_sensitive(false);
+    clear.set_tooltip_text(Some("Chiudi tutte le notifiche presenti"));
+    let clear_busy=Rc::new(Cell::new(false));let busy=clear_busy.clone();
+    clear.connect_clicked(move |button|{
+        if busy.replace(true){return;}
+        let ids=melania_notify_core::snapshot_path().ok().and_then(|p|melania_notify_core::read_snapshot(&p).ok())
+            .map(|s|s.notifications.into_iter().take(melania_notify_core::MAX_HISTORY).map(|n|n.id.to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        if ids.is_empty(){busy.set(false);return;}
+        button.set_sensitive(false);
+        let busy=busy.clone();let button=button.clone();
+        quick_service_async("notifications-clear",move ||{
+            let output=Command::new("timeout").args(["8s","melania-notifyctl","close-all"]).args(ids).output()
+                .map_err(|e|services::ServiceError::Failed(e.to_string()))?;
+            if !output.status.success(){return Err(services::ServiceError::Failed(String::from_utf8_lossy(&output.stderr).into_owned()));}
+            Ok(())
+        },move |result|{
+            busy.set(false);
+            if let Err(error)=result{button.set_tooltip_text(Some(&error.to_string()));}
+            else{button.set_tooltip_text(Some("Chiudi tutte le notifiche presenti"));}
+        });
+    });
+    let tools=GtkBox::new(Orientation::Horizontal,6);tools.append(&clear);
+    root.append(&toolbar);root.append(&tools);
     let scroll=gtk::ScrolledWindow::new();scroll.set_vexpand(true);
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
     let entries=GtkBox::new(Orientation::Vertical,8);
@@ -1832,12 +1854,14 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
             quiet_sync.set(true);quiet.set_active(quiet_mode);quiet_sync.set(false);
             hint.set_text(if quiet_mode {"Avvisi silenziati"} else {""});hint.set_visible(quiet_mode);
             let Some(snapshot)=result else {
+                clear.set_sensitive(false);
                 if previous.take().is_some() || entries.first_child().is_none(){
                     while let Some(child)=entries.first_child(){entries.remove(&child);}
                     entries.append(&label("Servizio notifiche non disponibile", "melania-sub"));
                 }
                 return;
             };
+            clear.set_sensitive(!clear_busy.get() && !snapshot.notifications.is_empty());
             if previous.get()==Some(snapshot.generation) {return;}
             previous.set(Some(snapshot.generation));
             while let Some(child)=entries.first_child(){entries.remove(&child);}
@@ -1864,6 +1888,9 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
                             eprintln!("Melania notifications close: {error}");
                         }
                     });
+                    if let Ok(date)=glib::DateTime::from_unix_local((notice.created_ms/1000).min(i64::MAX as u64) as i64){
+                        if let Ok(time)=date.format("%H:%M"){head.append(&label(time.as_str(),"melania-notice-app"));}
+                    }
                     head.append(&close);tile.append(&head);
                     if notice.unread {tile.add_css_class("melania-notice-unread");}
                     let title=label(&notice.summary,"melania-notice-title");
