@@ -158,6 +158,13 @@ case "${MELANIA_QEMU_CLIENT_GLES_GDB:-}" in
     ;;
   *) deny 'invalid GLES guest debugger opt-in' ;;
 esac
+# A separate opt-in isolates llvmpipe worker threading for the failing
+# compositor invocation only. Keep normal native acceptance unchanged.
+case "${MELANIA_QEMU_CLIENT_GLES_LP_SERIAL:-}" in
+  '') ;;
+  YES_QEMU_VM) gdb_env+='MELANIA_QEMU_CLIENT_GLES_LP_SERIAL=YES_QEMU_VM ' ;;
+  *) deny 'invalid GLES llvmpipe serial diagnostic opt-in' ;;
+esac
 cat > user-data <<EOF
 #cloud-config
 # Grow the guest root partition/filesystem into the expanded overlay.
