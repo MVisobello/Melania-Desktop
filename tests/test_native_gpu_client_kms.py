@@ -560,15 +560,17 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("let opaque_regions=if opaque",compose)
         self.assertLess(compose.index("frame.clear("),compose.index("frame.render_texture_from_to("))
         self.assertLess(compose.index("frame.render_texture_from_to("),compose.index("frame.finish()"))
-        # A queued GPU fence alone is not completion; require the real
-        # context finish and checked GL status before the success marker.
-        self.assertIn("renderer.wait(&sync)",compose)
+        # The fence originates from this same renderer; require actual
+        # synchronous GL completion before dropping it or reading pixels.
+        self.assertNotIn("renderer.wait(&sync)",compose)
         self.assertIn("renderer.with_context(",compose)
         self.assertIn("gl.Finish();",compose)
         self.assertIn("gl.GetError()",compose)
         self.assertIn("if gl_error!=0",compose)
-        self.assertLess(compose.index("frame.finish()"),compose.index("renderer.wait(&sync)"))
-        self.assertLess(compose.index("renderer.wait(&sync)"),compose.index("gl.Finish();"))
+        self.assertLess(compose.index("frame.finish()"),compose.index("renderer.with_context("))
+        self.assertLess(compose.index("renderer.with_context("),compose.index("gl.Finish();"))
+        self.assertLess(compose.index("if gl_error!=0"),compose.index("drop(sync)"))
+        self.assertLess(compose.index("drop(sync)"),compose.index('STAGE=fence_completed'))
         self.assertLess(compose.index("gl.Finish();"),compose.index("gl.GetError()"))
         self.assertLess(compose.index("if gl_error!=0"),compose.index('STAGE=fence_completed'))
         self.assertNotIn("sync.wait()",compose)
@@ -584,8 +586,7 @@ class RealClientDmabufToKms(unittest.TestCase):
             "pub fn readback_qemu_client_bgra(",1)[0]
         markers=(
             "STAGE=fence_wait_entered",
-            "renderer.wait(&sync)",
-            "GLES_SYNC=renderer_wait_returned",
+            "GLES_SYNC=same_context_finish",
             "renderer.with_context(",
             "GLES_SYNC=gl_finish_entered",
             "gl.Finish();",
@@ -593,6 +594,7 @@ class RealClientDmabufToKms(unittest.TestCase):
             "gl.GetError()",
             "GLES_SYNC=context_returned",
             "if gl_error!=0",
+            "drop(sync)",
             "STAGE=fence_completed",
         )
         offsets=[compose.index(marker) for marker in markers]

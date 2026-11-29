@@ -387,16 +387,15 @@ fn compose_client_texture_to_target(
     // confused with a buffered stdout line during QEMU crash triage.
     std::io::Write::flush(&mut std::io::stdout())
         .map_err(|error|format!("client GPU fence diagnostic flush failed: {error}"))?;
-    // The second QEMU frame repeatedly crashes in the EGL CPU-side
-    // client wait. Queue the fence in the renderer's own current context
-    // instead, then synchronously complete that context before readback.
-    // Renderer::wait may only enqueue a GPU wait: it is NOT completion
-    // evidence on its own. glFinish is mandatory, not a CPU blend fallback.
-    renderer.wait(&sync)
-        .map_err(|error|format!("client GPU composition fence insertion failed: {error}"))?;
-    // Separate diagnostic namespace: do not change the acceptance stage
-    // sequence or treat a submitted fence as completed rendering.
-    eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_SYNC=renderer_wait_returned");
+    // This fence was created by frame.finish() on this very renderer.
+    // No foreign producer fence is being substituted here. Smithay 0.7
+    // finishes the frame on the same EGL context; glFinish on that context
+    // synchronously completes its prior GL commands, including composition.
+    // The QEMU driver crashed on its second redundant self-fence wait.
+    // Keep the fence alive through checked completion, then destroy it.
+    // Client DMA-BUF producer synchronization is handled separately.
+    // No unsynchronized readback or CPU fallback is permitted.
+    eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_SYNC=same_context_finish");
     let gl_error=renderer.with_context(|gl| unsafe {
         eprintln!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_SYNC=gl_finish_entered");
         gl.Finish();
@@ -407,6 +406,7 @@ fn compose_client_texture_to_target(
     if gl_error!=0 {
         return Err(format!("client GPU composition GL completion failed: 0x{gl_error:04x}"));
     }
+    drop(sync);
     println!("MELANIA_NATIVE_CLIENT_DMABUF_GLES_STAGE=fence_completed");
     Ok(())
 }
