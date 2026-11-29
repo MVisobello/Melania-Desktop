@@ -1040,6 +1040,62 @@ fn quick_power(parent:&GtkBox,status:&Label)->QuickRefresh{
     });
     row.append(&choices);row.append(&apply);parent.append(&row);refresh
 }
+/// Enumerate only existing choices. Bluetooth association and Wi-Fi
+/// credentials remain in Settings; no discovery/pairing on popup opening.
+fn quick_devices(parent:&GtkBox,title:&'static str,action:&'static str,
+    list:fn()->services::Result<Vec<services::QuickDevice>>,
+    select:fn(&str)->services::Result<()>,status:&Label)->QuickRefresh{
+    let heading=label(title,"melania-sub");parent.append(&heading);
+    let row=GtkBox::new(Orientation::Horizontal,8);
+    let choices=gtk::ComboBoxText::new();choices.set_hexpand(true);choices.set_sensitive(false);
+    let apply=Button::with_label(action);apply.set_sensitive(false);
+    let busy=Rc::new(Cell::new(false));
+    let refresh:QuickRefresh={
+        let heading=heading.clone();let choices=choices.clone();let apply=apply.clone();let busy=busy.clone();
+        Rc::new(move ||{
+            if busy.replace(true){return;}
+            choices.remove_all();choices.set_sensitive(false);apply.set_sensitive(false);
+            heading.set_text(&format!("{title} · Verifica…"));
+            let heading=heading.clone();let choices=choices.clone();let apply=apply.clone();let busy=busy.clone();
+            quick_service_async(title,list,move |result|{
+                busy.set(false);
+                match result{
+                    Ok(devices) if !devices.is_empty()=>{
+                        let mut active=None;
+                        for device in devices{
+                            let text:String=device.label.chars().filter(|c|!c.is_control()).take(72).collect();
+                            choices.append(Some(&device.id),&text);
+                            if device.active && active.is_none(){active=Some(device.id);}
+                        }
+                        if let Some(id)=active {choices.set_active_id(Some(&id));}
+                        else {choices.set_active(Some(0));}
+                        heading.set_text(title);heading.set_tooltip_text(None);
+                        choices.set_sensitive(true);apply.set_sensitive(true);
+                    }
+                    Ok(_)=>heading.set_text(&format!("{title} · Nessun dispositivo")),
+                    Err(error)=>{heading.set_text(&format!("{title} · Non disponibile"));heading.set_tooltip_text(Some(&error.to_string()));}
+                }
+            });
+        })
+    };
+    let selection=choices.clone();let feedback=status.clone();let action_busy=busy.clone();let refresh_after=refresh.clone();
+    apply.connect_clicked(move |button|{
+        let Some(id)=selection.active_id().map(|id|id.to_string()) else{return;};
+        if action_busy.replace(true){return;}
+        button.set_sensitive(false);selection.set_sensitive(false);
+        feedback.set_text(&format!("{title}: applicazione…"));
+        let feedback=feedback.clone();let busy=action_busy.clone();let refresh=refresh_after.clone();
+        quick_service_async(title,move ||select(&id),move |result|{
+            busy.set(false);
+            match result{
+                Ok(())=>feedback.set_text(&format!("{title}: modifica confermata")),
+                Err(error)=>feedback.set_text(&format!("{title}: {error}")),
+            }
+            refresh();
+        });
+    });
+    row.append(&choices);row.append(&apply);parent.append(&row);refresh
+}
 fn quick_window(app:&Application, notifications:&ApplicationWindow)->ApplicationWindow {
     let w=make_surface(app,Layer::Overlay,&[Edge::Right,Edge::Bottom],350,430,12,"melania-quick",0);
     w.set_margin(Edge::Bottom,65);
@@ -1064,7 +1120,10 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
         binary(&row,"Bluetooth",services::bluetooth_enabled,services::set_bluetooth,&feedback),
     ];
     row.add_css_class("melania-toggle-row");root.append(&row);
+    refreshers.push(quick_devices(&root,"Reti Wi-Fi salvate","Connetti",services::wifi_profiles,services::activate_wifi_profile,&feedback));
+    refreshers.push(quick_devices(&root,"Bluetooth associati","Connetti",services::paired_bluetooth_devices,services::connect_paired_bluetooth,&feedback));
     root.append(&label("Audio e schermo", "melania-sub"));
+    refreshers.push(quick_devices(&root,"Uscita audio","Seleziona",services::audio_sinks,services::select_audio_sink,&feedback));
     refreshers.push(slider(&root,"Volume",services::volume,services::set_volume,&feedback));
     refreshers.push(binary(&root,"Audio muto",services::audio_muted,services::set_audio_muted,&feedback));
     refreshers.push(slider(&root,"Luminosità",services::brightness,services::set_brightness,&feedback));
