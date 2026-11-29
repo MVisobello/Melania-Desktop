@@ -505,7 +505,7 @@ fn build(app: &Application) {
                 };
                 order.then_with(||a.cmp(b))
             });
-            drop(rows);
+            std::mem::drop(rows);
             reorder_grid(&sort_grid,&sort_registry);
             persist_order(&sort_dir,&sort_registry,&sort_status);
             sort_context.set_visible(false);
@@ -598,7 +598,7 @@ fn build(app: &Application) {
                         let other=if action==3{index.saturating_sub(1)}else{(index+1).min(rows.len()-1)};
                         rows.swap(index,other);
                     }
-                    drop(rows);reorder_grid(&grid,&registry);persist_order(&directory,&registry,&status);
+                    std::mem::drop(rows);reorder_grid(&grid,&registry);persist_order(&directory,&registry,&status);
                 }
                 5=>{
                     // Use the recoverable system trash; never fall back to unlink.
