@@ -76,6 +76,17 @@ def dependencies(binaries: Path, work: Path, private_lib: Path | None = None) ->
     return result + ", labwc, wlrctl, xwayland, python3, dbus, dbus-x11"
 
 
+def preview_version(commit: str, mint: bool) -> str:
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise ValueError("Exact source commit is required")
+    timestamp = subprocess.check_output(
+        ["git", "-C", str(ROOT), "show", "-s", "--format=%ct", commit],
+        text=True, timeout=10).strip()
+    if not re.fullmatch(r"[0-9]{1,12}", timestamp):
+        raise ValueError("Invalid source commit timestamp")
+    return "1.0~alpha0+rev" + timestamp.zfill(12) + ".git" + commit[:12] + ("~mint22" if mint else "")
+
+
 def build(bin_dir: Path, output: Path, commit: str, *, gtk_layer_shell_lib: Path | None = None, gtk_layer_shell_license: Path | None = None) -> Path:
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("Exact source commit is required")
@@ -83,7 +94,9 @@ def build(bin_dir: Path, output: Path, commit: str, *, gtk_layer_shell_lib: Path
         raise ValueError("Only amd64 preview is supported")
     if (gtk_layer_shell_lib is None) != (gtk_layer_shell_license is None):
         raise ValueError("Private layer-shell requires its upstream license")
-    version = "1.0~alpha0+git" + commit[:12] + ("~mint22" if gtk_layer_shell_lib else "")
+    # A hash is not an ordered Debian version. Use the UTC commit timestamp
+    # before the hash, and a new revision prefix that sorts after legacy git.
+    version = preview_version(commit, gtk_layer_shell_lib is not None)
     output = output.absolute()
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f"{PACKAGE}_{version}_amd64.deb"
