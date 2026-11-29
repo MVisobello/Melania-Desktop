@@ -131,6 +131,7 @@ fn xdg_shortcut_directory(kind: &str) -> PathBuf {
         }
     }
     let candidates: &[&str] = match kind {
+        "DESKTOP" => &["Scrivania", "Desktop"],
         "DOCUMENTS" => &["Documenti", "Documents"],
         "PICTURES" => &["Immagini", "Pictures"],
         "DOWNLOAD" => &["Scaricati", "Download", "Downloads"],
@@ -477,6 +478,9 @@ fn start_window(app:&Application)->ApplicationWindow {
     }
     for (name, kind, icon_name) in [
         ("Home", "HOME", "user-home"),
+        ("Scrivania", "DESKTOP", "user-desktop"),
+        ("Musica", "MUSIC", "folder-music"),
+        ("Video", "VIDEOS", "folder-videos"),
         ("Documenti", "DOCUMENTS", "folder-documents"),
         ("Immagini", "PICTURES", "folder-pictures"),
         ("Download", "DOWNLOAD", "folder-download"),
@@ -736,6 +740,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     // The set of destinations mirrors classic Windows 7, but it opens real
     // Linux folders and Melania Settings sections. No Windows-only commands.
     for (name,icon_name,action,arg) in [
+        ("Scrivania","user-desktop-symbolic","folder","DESKTOP"),
         ("Documenti","folder-documents-symbolic","folder","DOCUMENTS"),
         ("Immagini","folder-pictures-symbolic","folder","PICTURES"),
         ("Musica","folder-music-symbolic","folder","MUSIC"),
