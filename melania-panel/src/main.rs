@@ -86,11 +86,19 @@ fn hide_popup_surface(w:&ApplicationWindow) {
     w.set_opacity(0.0);
 }
 fn present_popup_surface(w:&ApplicationWindow) {
+    let was_open=popup_is_open(w);
     w.remove_css_class("melania-popup-concealed");
     w.set_margin(Edge::Right, POPUP_RIGHT_MARGIN);
     w.set_opacity(1.0);
     w.set_keyboard_mode(KeyboardMode::OnDemand);
     if !w.is_visible() { w.present(); }
+    // Concealed popups keep their layer role and do not emit map again.
+    // Only Quick has this window action; refresh on every actual reveal.
+    if !was_open {
+        if let Some(action)=w.lookup_action("refresh-quick-controls") {
+            action.activate(None);
+        }
+    }
 }
 fn toggle_surface(w:&ApplicationWindow,other:&ApplicationWindow) {
     if other.has_css_class("melania-start-surface") {
@@ -1130,12 +1138,14 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
     refreshers.push(quick_power(&root,&feedback));
     let refresh_button=Button::with_label("Aggiorna stato");
     let refreshers=Rc::new(refreshers);
-    let manual=refreshers.clone();
-    refresh_button.connect_clicked(move |_|{for refresh in manual.iter(){refresh();}});
+    // Register an explicit window action rather than relying on GTK map,
+    // which only runs on first presentation of a retained layer surface.
+    let refresh_action=gio::SimpleAction::new("refresh-quick-controls",None);
+    refresh_action.connect_activate(move |_,_|{for refresh in refreshers.iter(){refresh();}});
+    w.add_action(&refresh_action);
+    let manual=refresh_action.clone();
+    refresh_button.connect_clicked(move |_|{manual.activate(None);});
     root.append(&refresh_button);
-    // Initial reads only; the popup's layer remains mapped when concealed.
-    // Explicit refresh also allows retrying after hotplug or unavailable services.
-    w.connect_map(move |_|{for refresh in refreshers.iter(){refresh();}});
     let prefs=Rc::new(RefCell::new(melania_config::load().unwrap_or_default()));
     let dnd=Button::with_label(if prefs.borrow().do_not_disturb {"Non disturbare: attivo"} else {"Non disturbare: spento"});
     let prefs_ref=prefs.clone();let status=feedback.clone();
