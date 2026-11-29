@@ -1724,7 +1724,12 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         .unwrap_or(false) {
         Image::from_icon_name("melania")
     } else {
-        Image::from_file(ICON)
+        let icon=std::env::var_os("MELANIA_ROOT").map(PathBuf::from)
+            .filter(|root|root.is_absolute())
+            .map(|root|root.join("melania-panel/assets/icon.png"))
+            .filter(|path|path.is_file())
+            .unwrap_or_else(||PathBuf::from(ICON));
+        Image::from_file(icon)
     };
     logo.set_pixel_size(30);menu.set_child(Some(&logo));menu.set_tooltip_text(Some("Menu Melania"));
     menu.set_size_request(43,43); // only Start is circular; other task buttons stay rectangular.

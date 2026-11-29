@@ -35,6 +35,31 @@ The system-wide entry is a root-owned generic launcher with no embedded user che
 
 6. Log out and select Melania Desktop (Labwc) in your login screen. Keep Cinnamon/XFCE as a selectable fallback and use a spare account for the first independent login test.
 
+## Optional precompiled checkout (Ubuntu 26.04 ABI, x86_64)
+
+The Linux build workflow publishes `melania-labwc-binaries-ubuntu26.04-x86_64`
+after the real nested desktop test. This archive is not an installer and
+requires a checkout of the exact source revision and compatible host libraries.
+It includes all nine executables needed by the labwc launcher; no Rust build
+is needed for that candidate. Mint 22 is not covered by this ABI.
+
+On a spare compatible Linux VM, extract the GitHub Actions ZIP into a new
+directory. From that directory verify:
+
+```bash
+sha256sum -c SHA256SUMS
+cat COMMIT
+```
+
+Check out that exact commit in a fresh Melania repository. Copy only the nine
+verified `melania-*` executables into its `target/debug/` directory and restore
+their executable permission if ZIP extraction did not preserve it. Do not mix
+these binaries with an existing release build. Run `--check`, `--stage`,
+`--nested-test` and `--check-login` as described above before any registration.
+The local checkout supplies wallpaper, branding and session scripts.
+This artifact's ABI and manual standalone login must still be verified on
+the target distribution; CI does not certify a production installation.
+
 ## Rollback
 
 As each user:

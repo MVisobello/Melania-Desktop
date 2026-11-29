@@ -225,6 +225,20 @@ class LabwcStandaloneSession(unittest.TestCase):
         ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
         self.assertIn("grep -q '^MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true$'",ci)
 
+    def test_precompiled_labwc_artifact_covers_launcher_binaries_and_assets(self):
+        ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
+        prepare=ci.split("Prepare complete precompiled labwc checkout binaries",1)[1]
+        prepare=prepare.split("name: melania-labwc-binaries-ubuntu26.04-x86_64",1)[0]
+        names=SESSION.split("for name in melania-panel ",1)[1].split("; do",1)[0]
+        for name in ("melania-panel "+names).split():
+            self.assertIn(name,prepare)
+        self.assertIn("sha256sum melania-* COMMIT > SHA256SUMS",prepare)
+        self.assertIn("git rev-parse HEAD",prepare)
+        for relative in ("melania-config/src/lib.rs",
+                         "melania-desktop-surface/src/main.rs",
+                         "melania-panel/src/main.rs"):
+            self.assertIn('var_os("MELANIA_ROOT")',(ROOT/relative).read_text())
+    
     def test_labwc_shortcuts_and_isolated_config_are_well_formed(self):
         xml=ET.parse(ROOT/"integration/labwc/rc.xml").getroot()
         self.assertEqual(xml.tag,"labwc_config")
