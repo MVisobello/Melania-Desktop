@@ -124,6 +124,29 @@ fn reorder_grid(grid:&FlowBox,registry:&IconRegistry){
     for (_,icon) in registry.borrow().iter(){grid.insert(icon,-1);}
 }
 
+/// File copies may touch slow removable or network-backed filesystems.
+/// Keep GTK responsive and use a single bounded job per desktop process.
+fn copy_desktop_async(sources:Vec<PathBuf>,destination:PathBuf,status:Label)->bool{
+    thread_local!{static COPY_BUSY:Cell<bool>=const{Cell::new(false)};}
+    if sources.is_empty() || sources.len()>256{return false;}
+    if COPY_BUSY.with(|busy|busy.replace(true)){
+        status.set_text("Un trasferimento è già in corso.");return false;
+    }
+    status.set_text("Copia in corso…");
+    let (send,recv)=std::sync::mpsc::channel();
+    std::thread::spawn(move ||{let _=send.send(melania_transfer::copy_sources(&sources,&destination));});
+    gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
+        match recv.try_recv(){
+            Ok(Ok(files))=>status.set_text(&format!("Copiati {} elementi",files.len())),
+            Ok(Err(error))=>status.set_text(&format!("Copia: {error}")),
+            Err(std::sync::mpsc::TryRecvError::Empty)=>return gtk::glib::ControlFlow::Continue,
+            Err(_)=>status.set_text("Copia interrotta"),
+        }
+        COPY_BUSY.with(|busy|busy.set(false));
+        gtk::glib::ControlFlow::Break
+    });
+    true
+}
 fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, registry: &IconRegistry) -> Button {
     let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let button = Button::new();
@@ -207,14 +230,7 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
                 };
                 sources.push(local);
             }
-            match melania_transfer::copy_sources(&sources, &folder) {
-                Ok(created) if !created.is_empty() => {
-                    feedback.set_text(&format!("Copiati {} elementi in {}", created.len(),folder.display()));
-                    true
-                }
-                Ok(_) => false,
-                Err(error) => { feedback.set_text(&format!("Copia annullata: {error}")); false }
-            }
+            copy_desktop_async(sources,folder.clone(),feedback.clone())
         });
         button.add_controller(target);
     }
@@ -364,11 +380,8 @@ fn build(app: &Application) {
             &initial_selection,&initial_registry);
     });
     let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
-    let grid_after_drop = grid.clone();
     let dir_after_drop = directory.clone();
     let message_after_drop = message.clone();
-    let selected_after_drop = selected.clone();
-    let icons_after_drop = icon_registry.clone();
     drop.connect_drop(move |_, value, _, _| {
         let Ok(list) = value.get::<gdk::FileList>() else { return false; };
         let mut sources = Vec::new();
@@ -379,15 +392,7 @@ fn build(app: &Application) {
             };
             sources.push(local_path);
         }
-        match melania_transfer::copy_sources(&sources, &dir_after_drop) {
-            Ok(created) if !created.is_empty() => {
-                reload_icons(&grid_after_drop, &dir_after_drop, &message_after_drop, &selected_after_drop, &icons_after_drop);
-                message_after_drop.set_text(&format!("Copiati {} elementi sulla Scrivania", created.len()));
-                true
-            }
-            Ok(_) => false,
-            Err(error) => { message_after_drop.set_text(&format!("Copia annullata: {error}")); false }
-        }
+        copy_desktop_async(sources,dir_after_drop.clone(),message_after_drop.clone())
     });
     overlay.add_controller(drop);
     // Classic desktop context menu: real file operations, never simulated.
