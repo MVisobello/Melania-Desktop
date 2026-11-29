@@ -307,6 +307,8 @@ jobs:
           grep -q '^MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true
           grep -q '^MELANIA_LABWC_REAL_DESKTOP_CLICK_PASS=true
           grep -q '^MELANIA_LABWC_REAL_DESKTOP_RESTORE_PASS=true
+          grep -q '^MELANIA_LABWC_REAL_DESKTOP_CONTEXT_PASS=true
+          grep -q '^MELANIA_LABWC_REAL_START_FOLDER_PASS=true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
