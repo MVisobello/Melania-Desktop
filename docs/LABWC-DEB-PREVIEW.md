@@ -6,7 +6,7 @@ systems only. The build obtains versioned shared-library dependencies
 from dpkg-shlibdeps. Linux Mint 27 compatibility still requires a real
 VM test; Mint 22 is not covered.
 
-Build with the nine labwc binaries compiled in target/debug:
+Build with the ten labwc binaries (including melania-notifyctl) compiled in target/debug:
 
     python3 scripts/package-labwc-deb.py --commit "$(git rev-parse HEAD)" --output reports/labwc-deb
 
