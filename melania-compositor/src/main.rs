@@ -1198,6 +1198,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             if profile_frames {sampled_redraws+=1;}
             let (renderer, mut framebuffer) = backend.bind()?;
             let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+            let mut aero_regions=Vec::new();
+            let aero_enabled=!aero_failed && aero_blur::enabled(&preferences,size);
             // Smithay draw_render_elements consumes FRONT-TO-BACK elements:
             // top/overlay first, then toplevels, then bottom/background.
             // The previous reversed stack allowed the full-screen wallpaper
@@ -1207,18 +1209,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 for kind in [WlrLayer::Overlay,WlrLayer::Top] {
                     for layer in map.layers_on(kind) {
                         if let Some(geo)=map.layer_geometry(layer) {
+                            let start=elements.len();
                             elements.extend(render_elements_from_surface_tree(renderer,layer.wl_surface(),
                                 (geo.loc.x,geo.loc.y),1.0,1.0,Kind::Unspecified));
+                            if aero_enabled && matches!(layer.namespace(),"melania-panel"|"melania-start"|"melania-quick"|"melania-notifications"|"melania-calendar"){
+                                aero_regions.extend(elements[start..].iter().filter_map(|element|
+                                    element.geometry(1.0.into()).intersection(damage)));
+                            }
                         }
                     }
                 }
             }
             let top_render_elements = elements.len();
-            // Clip the backdrop to actual visible top/overlay surfaces. Retained
-            // concealed GTK roles sit outside the output and contribute nothing.
-            let aero_regions=if !aero_failed && aero_blur::enabled(&preferences,size){
-                elements.iter().filter_map(|element|element.geometry(1.0.into()).intersection(damage)).collect::<Vec<_>>()
-            }else{Vec::new()};
+            // Only own visible layer geometry is included; retained concealed
+            // surfaces are clipped out by the output intersection.
             elements.extend(state.space.elements().rev().filter_map(|window| {
                 let origin=state.space.element_location(window)?;
                 Some((window.toplevel()?.wl_surface().clone(),origin))
