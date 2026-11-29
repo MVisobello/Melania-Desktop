@@ -57,6 +57,22 @@ class QuickControls(unittest.TestCase):
         self.assertIn('d.id==id && d.active',SERVICES)
         self.assertIn('command("pactl",&["get-default-sink"])?!=id',SERVICES)
 
+    def test_quiet_mode_reads_latest_preferences_and_preserves_delivery(self):
+        self.assertIn("melania_config::load().and_then(|mut p|",QUICK)
+        self.assertIn("p.do_not_disturb=!p.do_not_disturb",QUICK)
+        self.assertIn("melania_config::save(&p)?",QUICK)
+        self.assertIn("refreshers.push(dnd_refresh)",QUICK)
+        self.assertIn("melania_notify_core::visible_unread_count(unread.unwrap_or(0),quiet)",PANEL)
+        self.assertIn("badge.set_visible(visible>0)",PANEL)
+        self.assertIn("Non disturbare attivo · storico disponibile",PANEL)
+        self.assertNotIn("notifiche non ancora integrate",QUICK)
+    def test_battery_is_read_only_and_refreshed_in_worker(self):
+        self.assertIn('quick_service_async("battery",services::battery_status',QUICK)
+        self.assertIn("refreshers.push(battery_refresh)",QUICK)
+        self.assertIn("if battery_busy.replace(true){return;}",QUICK)
+        self.assertIn("Batteria · Non presente",QUICK)
+        self.assertIn("Batteria · Non disponibile",QUICK)
+        self.assertIn('command("upower",&["-i","/org/freedesktop/UPower/devices/DisplayDevice"])',SERVICES)
     def test_unavailable_state_is_visible_and_retryable(self):
         self.assertIn("Non disponibile",QUICK)
         self.assertIn("Stato da verificare",QUICK)
