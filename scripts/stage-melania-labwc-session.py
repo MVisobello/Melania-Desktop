@@ -78,17 +78,47 @@ def stage(bin_dir: Path) -> list[Path]:
         destination.chmod(0o600)
     return list(result)
 
+def verify_stage(bin_dir: Path) -> list[Path]:
+    """Read-only check: generated launchers must reference the selected build."""
+    if not bin_dir.is_absolute():
+        raise ValueError("--bin deve essere un percorso assoluto")
+    expected = entries(bin_dir)
+    for path, content in expected.items():
+        # Reject redirected generated files or parent directories. The
+        # staging tree is private to the checkout; never repair it at login.
+        for parent in (path, *path.parents):
+            if parent == ROOT:
+                break
+            if parent.is_symlink():
+                raise ValueError("Collegamento non sicuro nello staging: " + str(parent))
+            if parent == STAGE:
+                break
+        if not path.is_file() or path.read_bytes() != content.encode("utf-8"):
+            raise ValueError("Staging mancante o non aggiornato: " + str(path))
+    return list(expected)
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bin", required=True, type=Path)
+    p.add_argument("--verify", action="store_true",
+                   help="controlla lo staging senza modificarlo")
     args = p.parse_args()
-    files = stage(args.bin)
+    try:
+        if args.verify:
+            verify_stage(args.bin)
+            print("MELANIA_LABWC_STAGING_VERIFIED=true")
+            return 0
+        files = stage(args.bin)
+    except (ValueError, OSError) as error:
+        print("MELANIA_LABWC_STAGING_BLOCKED=" + str(error))
+        return 78
     for item in files:
         print("MELANIA_LABWC_STAGED=" + str(item))
     print("MELANIA_LABWC_HOST_CHANGED=false")
-    print("Per aggiungere la sessione a LightDM SOLO dopo la prova annidata:")
-    print("sudo install -Dm644 " + str(files[0]) +
-          " /usr/share/wayland-sessions/org.melaniadesktop.Labwc.desktop")
+    print("Per il login, dopo --nested-test e --check-login:")
+    print("python3 scripts/manage-melania-labwc-login.py --register-user")
+    print("sudo python3 scripts/manage-melania-labwc-login.py --install-system")
     return 0
 
 if __name__ == "__main__":
