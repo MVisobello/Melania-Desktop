@@ -2039,7 +2039,10 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
                 Ok(Some(info))=>{
                     let charging=matches!(info.state,services::BatteryState::Charging);
                     let level=match info.percentage{0..=4=>0,5..=14=>10,15..=24=>20,25..=34=>30,35..=44=>40,45..=54=>50,55..=64=>60,65..=74=>70,75..=84=>80,85..=94=>90,_=>100};
-                    let name=format!("battery-level-{level}{}-symbolic",if charging{"-charging"}else{""});
+                    // Retain original Melania artwork only when actually full.
+                    let name=if info.percentage==100 && !charging{
+                        if light_tray{"melania-tray-battery-light".to_owned()}else{"melania-tray-battery".to_owned()}
+                    }else{format!("battery-level-{level}{}-symbolic",if charging{"-charging"}else{""})};
                     let has_icon=gdk::Display::default().map(|display|gtk::IconTheme::for_display(&display).has_icon(&name)).unwrap_or(false);
                     icon.set_icon_name(Some(if has_icon{&name}else if charging{"battery-good-charging-symbolic"}else{"battery-good-symbolic"}));
                     percent.set_text(&format!("{}%",info.percentage));

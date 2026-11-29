@@ -117,6 +117,9 @@ case "$MODE" in
     export XDG_SESSION_DESKTOP="melania"
     export DESKTOP_SESSION="melania-labwc"
     export XDG_SESSION_TYPE=wayland
+    # Remember the host X display only to reject accidental reuse after labwc
+    # starts. labwc still needs the original DISPLAY for its nested X11 backend.
+    export MELANIA_HOST_X11_DISPLAY="${DISPLAY:-}"
     export GDK_BACKEND=wayland
     export XDG_DATA_DIRS="$STAGE/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
     export PATH="$ROOT/scripts:$BIN:$PATH"
