@@ -1136,6 +1136,32 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
     refreshers.push(binary(&root,"Audio muto",services::audio_muted,services::set_audio_muted,&feedback));
     refreshers.push(slider(&root,"Luminosità",services::brightness,services::set_brightness,&feedback));
     refreshers.push(quick_power(&root,&feedback));
+    let battery=label("Batteria · Da verificare","melania-sub");
+    root.append(&battery);
+    let battery_busy=Rc::new(Cell::new(false));
+    let battery_refresh:QuickRefresh=Rc::new(move ||{
+        if battery_busy.replace(true){return;}
+        battery.set_text("Batteria · Verifica…");
+        let battery=battery.clone();let busy=battery_busy.clone();
+        quick_service_async("battery",services::battery_status,move |result|{
+            busy.set(false);
+            match result{
+                Ok(Some(info))=>{
+                    use services::BatteryState::*;
+                    let state=match info.state{
+                        Charging=>"in carica",Discharging=>"in uso",FullyCharged=>"carica completa",
+                        PendingCharge=>"in attesa di carica",PendingDischarge=>"in attesa di scarica",
+                        Empty=>"scarica",Unknown=>"stato sconosciuto",
+                    };
+                    battery.set_text(&format!("Batteria · {}% · {state}",info.percentage));
+                    battery.set_tooltip_text(None);
+                }
+                Ok(None)=>{battery.set_text("Batteria · Non presente");battery.set_tooltip_text(None);}
+                Err(error)=>{battery.set_text("Batteria · Non disponibile");battery.set_tooltip_text(Some(&error.to_string()));}
+            }
+        });
+    });
+    refreshers.push(battery_refresh);
     let dnd=Button::with_label("Non disturbare: verifica…");
     dnd.set_sensitive(false);
     let dnd_refresh:QuickRefresh={
