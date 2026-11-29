@@ -2001,7 +2001,6 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         ("melania-tray-wifi", "melania-status-wifi"),
         ("melania-tray-bluetooth", "melania-status-bluetooth"),
         ("melania-tray-volume", "melania-status-volume"),
-        ("melania-tray-battery", "melania-status-battery"),
     ] {
         // These are real SVG images, not GTK -symbolic masks; the latter
         // flattened the Bluetooth rune into an opaque circle.
@@ -2010,7 +2009,6 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
             "melania-tray-wifi" => "network-wireless",
             "melania-tray-bluetooth" => "bluetooth-active",
             "melania-tray-volume" => "audio-volume-high",
-            "melania-tray-battery" => "battery-full",
             _ => "dialog-information",
         };
         let icon=icon_with_fallback(&asset,fallback);
@@ -2019,6 +2017,42 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         icon.add_css_class(icon_class);
         status_row.append(&icon);
     }
+    // Do not display a fictitious full battery on desktops or before UPower replies.
+    let battery_row=GtkBox::new(Orientation::Horizontal,2);
+    battery_row.set_visible(false);
+    let battery_icon=Image::from_icon_name("battery-missing-symbolic");
+    battery_icon.set_pixel_size(22);
+    battery_icon.add_css_class("melania-tray-symbol");
+    battery_icon.add_css_class("melania-status-battery");
+    let battery_pct=label("","melania-battery-percent");
+    battery_row.append(&battery_icon);battery_row.append(&battery_pct);
+    status_row.append(&battery_row);
+    let tray_battery_busy=Rc::new(Cell::new(false));
+    let battery_weak=battery_row.downgrade();
+    let battery_poll=move ||{
+        let Some(row)=battery_weak.upgrade() else{return glib::ControlFlow::Break;};
+        if tray_battery_busy.replace(true){return glib::ControlFlow::Continue;}
+        let icon=battery_icon.clone();let percent=battery_pct.clone();let busy=tray_battery_busy.clone();
+        quick_service_async("tray-battery",services::battery_status,move |result|{
+            busy.set(false);
+            match result{
+                Ok(Some(info))=>{
+                    let charging=matches!(info.state,services::BatteryState::Charging);
+                    let level=match info.percentage{0..=4=>0,5..=14=>10,15..=24=>20,25..=34=>30,35..=44=>40,45..=54=>50,55..=64=>60,65..=74=>70,75..=84=>80,85..=94=>90,_=>100};
+                    let name=format!("battery-level-{level}{}-symbolic",if charging{"-charging"}else{""});
+                    let has_icon=gdk::Display::default().map(|display|gtk::IconTheme::for_display(&display).has_icon(&name)).unwrap_or(false);
+                    icon.set_icon_name(Some(if has_icon{&name}else if charging{"battery-good-charging-symbolic"}else{"battery-good-symbolic"}));
+                    percent.set_text(&format!("{}%",info.percentage));
+                    row.set_tooltip_text(Some(&format!("Batteria: {}% · {:?}",info.percentage,info.state)));
+                    row.set_visible(true);
+                }
+                Ok(None)|Err(_)=>{row.set_visible(false);percent.set_text("");row.set_tooltip_text(None);}
+            }
+        });
+        glib::ControlFlow::Continue
+    };
+    // Delay the first read until after taskbar startup; each refresh is bounded.
+    glib::timeout_add_seconds_local(15,battery_poll);
     status.set_child(Some(&status_row));
     let qs=quick.clone();let sm=start.clone();let nt=notifications.clone();
     status.connect_clicked(move |_|{hide_popup_surface(&nt);toggle_surface(&qs,&sm);});trailing.append(&status);
@@ -2036,6 +2070,26 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     badge.set_visible(false);
     notification_row.append(&badge);
     notification_button.set_child(Some(&notification_row));
+    // A compact timed preview stays on the existing taskbar layer. A floating
+    // toast will need its own compositor acceptance tests, not another untested surface.
+    let preview=Button::new();
+    preview.add_css_class("melania-tray-button");
+    preview.add_css_class("melania-notice-preview");
+    let preview_label=label("","melania-sub");
+    preview_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    preview_label.set_max_width_chars(24);
+    preview.set_child(Some(&preview_label));
+    preview.set_visible(false);
+    let open_center=notifications.clone();let open_quick=quick.clone();let open_start=start.clone();let open_calendar=calendar.clone();
+    preview.connect_clicked(move |button|{
+        button.set_visible(false);
+        hide_start_surface(&open_start);hide_popup_surface(&open_quick);hide_popup_surface(&open_calendar);
+        present_popup_surface(&open_center);
+    });
+    trailing.append(&preview);
+    let mut attention=melania_notify_core::NotificationAttention::default();
+    let mut preview_until:Option<Instant>=None;
+    let weak_center=notifications.downgrade();
     let mut previous_indicator=None;
     let weak_notification=notification_button.downgrade();
     glib::timeout_add_local(Duration::from_millis(800),move || {
@@ -2043,6 +2097,18 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         let quiet=melania_config::load().map(|p|p.do_not_disturb).unwrap_or(true);
         let snapshot=melania_notify_core::snapshot_path().ok().and_then(|path|melania_notify_core::read_snapshot(&path).ok());
         let unread=snapshot.as_ref().map(|s|s.notifications.iter().filter(|n|n.unread).count() as u32);
+        let center_open=weak_center.upgrade().map(|window|popup_is_open(&window)).unwrap_or(false);
+        let suppress=quiet || center_open || snapshot.is_none();
+        if suppress || preview_until.is_some_and(|until|Instant::now()>=until){
+            preview.set_visible(false);preview_label.set_text("");preview_until=None;
+        }
+        if let Some(notice)=attention.observe(snapshot,suppress){
+            // Show the originating app only, not potentially private message text.
+            let source:String=notice.app.chars().filter(|ch|!ch.is_control()).take(24).collect();
+            preview_label.set_text(&if source.is_empty(){"Nuova notifica".to_owned()}else{format!("Notifica · {source}")});
+            preview.set_visible(true);
+            preview_until=Some(Instant::now()+Duration::from_secs(5));
+        }
         let indicator=(quiet,unread);
         if previous_indicator!=Some(indicator){
             let visible=melania_notify_core::visible_unread_count(unread.unwrap_or(0),quiet);
