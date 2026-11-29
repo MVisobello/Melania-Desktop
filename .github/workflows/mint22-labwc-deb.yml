@@ -46,7 +46,9 @@ jobs:
           test "$(dpkg-deb -f "$deb" Package)" = melania-desktop-preview
           unset LD_LIBRARY_PATH PKG_CONFIG_PATH MELANIA_LAYER_LIB_DIR
           ! dpkg-deb -f "$deb" Depends | grep -q 'libgtk4-layer-shell0'
-          grep -q '/target/melania-labwc-session/lib/libgtk4-layer-shell.so.0
+          grep -q '/target/melania-labwc-session/lib/libgtk4-layer-shell.so.0$' reports/labwc-deb/contents.txt
+          grep -q '/gtk4-layer-shell.LICENSE$' reports/labwc-deb/contents.txt
+          before=$(mktemp)
           after=$(mktemp)
           find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$before" || true
           sudo apt-get install -y "$deb"
@@ -85,81 +87,5 @@ jobs:
         if: success()
         with:
           name: melania-labwc-deb-mint22-zena-amd64
-          path: reports/labwc-deb/
-          if-no-files-found: error
- reports/labwc-deb/contents.txt
-          grep -q '/gtk4-layer-shell.LICENSE
-          after=$(mktemp)
-          find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$before" || true
-          sudo apt-get install -y "$deb"
-          trap 'sudo apt-get remove -y melania-desktop-preview' EXIT
-          bash /usr/lib/melania-desktop-preview/scripts/melania-labwc-session --check
-          python3 /usr/lib/melania-desktop-preview/scripts/stage-melania-labwc-session.py --bin /usr/lib/melania-desktop-preview/target/debug --verify
-          test -x /usr/bin/melania-desktop-preview
-          bash scripts/smoke-melania-labwc.sh --installed-preview 2>&1 | tee reports/labwc-deb/installed-session.log
-          grep -q "^MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true$" reports/labwc-deb/installed-session.log
-          grep -q "^MELANIA_LABWC_REAL_NESTED_SESSION_PASS=true$" reports/labwc-deb/installed-session.log
-          grep -q "^MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true$" reports/labwc-deb/installed-session.log
-          grep -q "^MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true$" reports/labwc-deb/installed-session.log
-          cp reports/melania-labwc-live-session.png reports/melania-labwc-session.log reports/labwc-deb/
-          sudo apt-get remove -y melania-desktop-preview
-          trap - EXIT
-          test ! -e /usr/bin/melania-desktop-preview
-          test ! -e /usr/lib/melania-desktop-preview
-          find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$after" || true
-          cmp "$before" "$after"
-          (cd reports/labwc-deb && sha256sum *.deb > SHA256SUMS)
-          echo MELANIA_DEB_INSTALL_REMOVE_PASS=true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: melania-installed-session-diagnostics
-          path: |
-            reports/labwc-deb/installed-session.log
-            reports/melania-labwc-session.log
-            reports/melania-labwc-live-session.png
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: melania-labwc-deb-ubuntu26.04-amd64
-          path: reports/labwc-deb/
-          if-no-files-found: error
- reports/labwc-deb/contents.txt
-          before=$(mktemp)
-          after=$(mktemp)
-          find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$before" || true
-          sudo apt-get install -y "$deb"
-          trap 'sudo apt-get remove -y melania-desktop-preview' EXIT
-          bash /usr/lib/melania-desktop-preview/scripts/melania-labwc-session --check
-          python3 /usr/lib/melania-desktop-preview/scripts/stage-melania-labwc-session.py --bin /usr/lib/melania-desktop-preview/target/debug --verify
-          test -x /usr/bin/melania-desktop-preview
-          bash scripts/smoke-melania-labwc.sh --installed-preview 2>&1 | tee reports/labwc-deb/installed-session.log
-          grep -q "^MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true$" reports/labwc-deb/installed-session.log
-          grep -q "^MELANIA_LABWC_REAL_NESTED_SESSION_PASS=true$" reports/labwc-deb/installed-session.log
-          grep -q "^MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true$" reports/labwc-deb/installed-session.log
-          grep -q "^MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true$" reports/labwc-deb/installed-session.log
-          cp reports/melania-labwc-live-session.png reports/melania-labwc-session.log reports/labwc-deb/
-          sudo apt-get remove -y melania-desktop-preview
-          trap - EXIT
-          test ! -e /usr/bin/melania-desktop-preview
-          test ! -e /usr/lib/melania-desktop-preview
-          find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$after" || true
-          cmp "$before" "$after"
-          (cd reports/labwc-deb && sha256sum *.deb > SHA256SUMS)
-          echo MELANIA_DEB_INSTALL_REMOVE_PASS=true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: melania-installed-session-diagnostics
-          path: |
-            reports/labwc-deb/installed-session.log
-            reports/melania-labwc-session.log
-            reports/melania-labwc-live-session.png
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: melania-labwc-deb-ubuntu26.04-amd64
           path: reports/labwc-deb/
           if-no-files-found: error
