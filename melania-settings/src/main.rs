@@ -354,8 +354,8 @@ fn build_ui(
     stack.add_titled(&appearance, Some("appearance"), "Aspetto");
     let desktop = page("Desktop e finestre");
     desktop.append(&saved_option("Snap finestre", "Aggancio ai bordi gestito dal compositore dal prossimo avvio della sessione.", prefs.borrow().snap_windows, prefs.clone(), |p,v| p.snap_windows = v, None));
-    desktop.append(&saved_option("Anteprime sulla barra", "Catture GPU delle sole finestre della sessione Melania nel selettore al passaggio del mouse. Riavvia il pannello.", prefs.borrow().preview_windows, prefs.clone(), |p,v| p.preview_windows = v, None));
-    desktop.append(&saved_option("Raggruppa finestre nella barra", "Un pulsante per applicazione con menu delle sue finestre. Richiede il riavvio del pannello Melania.", prefs.borrow().group_windows, prefs.clone(), |p,v| p.group_windows = v, None));
+    desktop.append(&saved_option("Anteprime sulla barra", "Anteprima delle singole finestre con Smithay; icona e titolo con Labwc. Applicazione live.", prefs.borrow().preview_windows, prefs.clone(), |p,v| p.preview_windows = v, None));
+    desktop.append(&saved_option("Raggruppa finestre nella barra", "Un pulsante per applicazione con menu delle sue finestre. Applicazione live.", prefs.borrow().group_windows, prefs.clone(), |p,v| p.group_windows = v, None));
     stack.add_titled(&desktop, Some("desktop"), "Desktop");
     // Saved workspace count is applied on compositor/panel startup.
     // Changing mappings while windows are open would risk losing them.
