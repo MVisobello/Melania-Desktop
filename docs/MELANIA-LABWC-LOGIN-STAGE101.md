@@ -17,6 +17,7 @@ The system-wide entry is a root-owned generic launcher with no embedded user che
 
     bash scripts/melania-labwc-session --check
     bash scripts/melania-labwc-session --stage
+   bash scripts/melania-labwc-session --check-login
 
    Test with the existing --nested-test mode first, and confirm the Start menu, taskbar, Files, wallpaper, security and logout.
 
@@ -24,7 +25,7 @@ The system-wide entry is a root-owned generic launcher with no embedded user che
 
     python3 scripts/manage-melania-labwc-login.py --register-user
 
-   This validates the build and writes a private XDG user registration file; it is NOT a system installation.
+   This checks the build, staged applications and executable lock/idle tools before writing a private XDG user registration file. It is NOT a system installation or a real login test.
 
 5. Only after testing, explicitly add a new login-manager choice as administrator:
 

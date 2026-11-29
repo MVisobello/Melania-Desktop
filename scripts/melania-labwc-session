@@ -8,7 +8,7 @@ STAGE="$ROOT/target/melania-labwc-session"
 if [[ -z "${MELANIA_LAYER_LIB_DIR:-}" && -f "$STAGE/lib/libgtk4-layer-shell.so.0" ]]; then
   export MELANIA_LAYER_LIB_DIR="$STAGE/lib"
 fi
-[[ $# -eq 1 ]] || { echo "Uso: $0 --check|--stage|--run|--nested-test" >&2; exit 2; }
+[[ $# -eq 1 ]] || { echo "Uso: $0 --check|--check-login|--stage|--run|--nested-test" >&2; exit 2; }
 BIN=""
 for candidate in "${MELANIA_BIN_DIR:-}" "$ROOT/target/release" "$ROOT/target/debug"; do
   [[ -n "$candidate" && -d "$candidate" ]] || continue
@@ -24,7 +24,7 @@ preflight() {
   for name in labwc wlrctl python3 dbus-run-session; do
     command -v "$name" >/dev/null || fail "manca $name (su Mint: sudo apt install labwc wlrctl)"
   done
-  [[ -n "$BIN" ]] || fail "eseguibili mancanti: cargo build --release -p melania-panel -p melania-desktop-surface -p melania-files -p melania-settings -p melania-notifyd"
+  [[ -n "$BIN" ]] || fail "eseguibili mancanti: cargo build --release -p melania-panel -p melania-desktop-surface -p melania-files -p melania-settings -p melania-notifyd -p melania-services"
   if [[ -n "${MELANIA_LAYER_LIB_DIR:-}" ]]; then
     [[ "${MELANIA_LAYER_LIB_DIR:0:1}" == "/" &&
        -f "$MELANIA_LAYER_LIB_DIR/libgtk4-layer-shell.so.0" ]] ||
@@ -40,6 +40,15 @@ preflight() {
       fi
     done
   fi
+}
+check_login_tools() {
+  "$BIN/melania-sessionctl" check-tools ||
+    fail "swaylock e swayidle necessari per proteggere il login Melania"
+}
+check_staged_apps() {
+  [[ -f "$STAGE/share/applications/org.melaniadesktop.Files.desktop" &&
+     -f "$STAGE/share/applications/org.melaniadesktop.Settings.desktop" ]] ||
+    fail "launcher applicazioni non preparati: eseguire prima --stage"
 }
 runtime_check() {
   [[ -n "${XDG_RUNTIME_DIR:-}" && "$XDG_RUNTIME_DIR" == /* && -d "$XDG_RUNTIME_DIR" ]] ||
@@ -57,6 +66,13 @@ case "$MODE" in
     echo "MELANIA_LABWC_BIN_DIR=$BIN"
     echo "MELANIA_LABWC_LOGIN_TESTED=false"
     exit 0 ;;
+  --check-login)
+    preflight
+    check_login_tools
+    check_staged_apps
+    echo "MELANIA_LABWC_LOGIN_PREFLIGHT=PASS"
+    echo "MELANIA_LABWC_LOGIN_TESTED=false"
+    exit 0 ;;
   --stage)
     preflight
     exec python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$BIN" ;;
@@ -72,8 +88,7 @@ case "$MODE" in
     fi
     # Refuse an unprotected real login, but leave nested test displays alone.
     if [[ "$MODE" == --run || "$MODE" == --run-in-bus ]]; then
-      "$BIN/melania-sessionctl" check-tools ||
-        fail "swaylock e swayidle necessari per proteggere il login Melania"
+      check_login_tools
     fi
     if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
       if [[ "$MODE" == --run || "$MODE" == --run-in-bus ]]; then
@@ -82,8 +97,7 @@ case "$MODE" in
         exec dbus-run-session -- bash "$ROOT/scripts/melania-labwc-session" --nested-in-bus
       fi
     fi
-    [[ -f "$STAGE/share/applications/org.melaniadesktop.Files.desktop" ]] ||
-      fail "launcher applicazioni non preparati: eseguire prima --stage"
+    check_staged_apps
     export MELANIA_ROOT="$ROOT"
     export MELANIA_BIN_DIR="$BIN"
     export MELANIA_CONTROL_SOCKET="$XDG_RUNTIME_DIR/melania-labwc-$$.sock"
@@ -118,5 +132,5 @@ case "$MODE" in
       fail "configurazione privata labwc non valida"
     exec labwc -C "$MELANIA_LABWC_CONFIG_DIR" -s "melania-labwc-supervisor"
     ;;
-  *) echo "Uso: $0 --check|--stage|--run|--nested-test" >&2; exit 2 ;;
+  *) echo "Uso: $0 --check|--check-login|--stage|--run|--nested-test" >&2; exit 2 ;;
 esac
