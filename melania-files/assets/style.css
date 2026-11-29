@@ -737,3 +737,18 @@ window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-win11-
 }
 window.melania-files-window.high-contrast .files-win11-commandbar,
 window.melania-files-window.high-contrast .files-win11-navigation { border-bottom: 2px solid currentColor; }
+
+/* Preserve Explorer ordering but restore actual glass in Aero chrome.
+ * Do not set window opacity: file contents and text must remain opaque. */
+window.melania-files-window.melania-theme-aero.glass-low:not(.high-contrast) .files-win11-navigation,
+window.melania-files-window.melania-theme-aero.glass-low:not(.high-contrast) .files-win11-commandbar { background: rgba(235,247,255,.96); }
+window.melania-files-window.melania-theme-aero.glass-medium:not(.high-contrast) .files-win11-navigation,
+window.melania-files-window.melania-theme-aero.glass-medium:not(.high-contrast) .files-win11-commandbar { background: rgba(223,241,255,.89); }
+window.melania-files-window.melania-theme-aero.glass-high:not(.high-contrast) .files-win11-navigation,
+window.melania-files-window.melania-theme-aero.glass-high:not(.high-contrast) .files-win11-commandbar { background: rgba(215,237,253,.81); }
+window.melania-files-window.melania-theme-aero.glass-max:not(.high-contrast) .files-win11-navigation,
+window.melania-files-window.melania-theme-aero.glass-max:not(.high-contrast) .files-win11-commandbar { background: rgba(207,233,251,.73); }
+window.melania-files-window.melania-theme-aero:not(.high-contrast) notebook.files-notebook,
+window.melania-files-window.melania-theme-aero:not(.high-contrast) notebook.files-notebook > stack,
+window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-notebook scrolledwindow > viewport { background: transparent; }
+window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-grid { background: #ffffff; }
