@@ -479,6 +479,8 @@ pub struct NativeMultiOutputFlips<'card,C:ControlDevice> {
     card: &'card C,
     outputs: Vec<BoundOutput>,
     router: crate::native_drm_flip::DrmFlipEventRouter,
+    damage: crate::damage_regions::MultiOutputDamage,
+    pending_damage: std::collections::BTreeMap<u32,crate::damage_regions::OutputDamageFrame>,
     revoked: bool,
 }
 
@@ -496,6 +498,7 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         if swapchains.len()!=topology.active.len() {
             return Err("multi-output swapchain inventory does not cover every active CRTC".into());
         }
+        let damage=crate::native_output_probe_plan::plan_extended_output_damage(&topology)?;
         let mut outputs:Vec<BoundOutput>=Vec::new();
         for route in topology.active {
             let timing=*timings.iter().find(|t|t.crtc==route.crtc)
@@ -524,10 +527,56 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         let crtcs=outputs.iter().map(|o|o.route.crtc).collect::<Vec<_>>();
         let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
         router.bind_active_crtcs(&crtcs)?;
-        Ok(Self{card,outputs,router,revoked:false})
+        Ok(Self{card,outputs,router,damage,pending_damage:Default::default(),revoked:false})
     }
 
     pub fn revoked(&self)->bool { self.revoked }
+
+    pub fn layout(&self)->&crate::output_layout::OutputLayout { self.damage.layout() }
+
+    /// Invalidation is desktop-global; each output receives its clipped
+    /// local damage, including windows crossing a monitor boundary.
+    pub fn invalidate(&mut self,x:i32,y:i32,width:usize,height:usize) {
+        self.damage.invalidate(x,y,width,height);
+    }
+
+    pub fn invalidate_output(&mut self,connector:connector::Handle)->bool {
+        self.damage.invalidate_output(u32::from(connector))
+    }
+
+    /// Render eligible dirty outputs independently. The renderer must
+    /// repaint the WHOLE chosen back buffer and finish its GPU fence before
+    /// returning Ok. Partial damage is scheduling information, not a proof
+    /// that an alternating BO contains the previous frame. No busy or clean
+    /// output is rendered. A render failure invalidates the device epoch.
+    /// The callback owns actual GPU rendering; this function only selects
+    /// the safe FB and submits real DRM EVENT flips.
+    pub fn render_dirty_outputs(
+        &mut self,generation:u64,timeout:std::time::Duration,
+        mut render:impl FnMut(crate::output_layout::DisplayRect,framebuffer::Handle,
+            &crate::damage_regions::OutputDamageFrame)->Result<(),String>,
+    )->Result<usize,String> {
+        self.check_deadlines(std::time::Instant::now())?;
+        let ready=self.outputs.iter().filter_map(|output|{
+            if output.pending.is_some() {return None;}
+            let id=u32::from(output.route.connector);
+            let damage=self.damage.pending(id)?;
+            let rect=self.damage.layout().get(id)?;
+            let fb=output.buffers.iter().copied().find(|fb|*fb!=output.front)?;
+            Some((output.route.connector,fb,rect,damage))
+        }).collect::<Vec<_>>();
+        let mut count=0;
+        for (connector,fb,rect,damage) in ready {
+            if let Err(error)=render(rect,fb,&damage) {
+                self.revoke();
+                return Err(error);
+            }
+            self.queue(connector,fb,generation,timeout)?;
+            self.pending_damage.insert(u32::from(connector),damage);
+            count+=1;
+        }
+        Ok(count)
+    }
 
     /// The caller must retain all front and pending buffers until rollback
     /// has finished. Revoking event authority is not a framebuffer release.
@@ -594,8 +643,22 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     /// output, and events from a different CRTC cannot retire its buffer.
     pub fn receive_ready(&mut self)->Result<Vec<MultiOutputFlipReceipt>,String> {
         let result=self.receive_inner();
-        if result.is_err() {self.revoke();}
-        result
+        match result {
+            Ok(receipts)=>{
+                // Commit only after the ENTIRE received batch was checked.
+                // New damage while a flip was pending survives the ACK.
+                for receipt in &receipts {
+                    if let Some(frame)=self.pending_damage.remove(&u32::from(receipt.connector)) {
+                        self.damage.confirm_presented(&frame);
+                    }
+                }
+                Ok(receipts)
+            },
+            Err(error)=>{
+                self.revoke();
+                Err(error)
+            },
+        }
     }
 
     fn receive_inner(&mut self)->Result<Vec<MultiOutputFlipReceipt>,String> {
