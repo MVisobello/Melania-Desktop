@@ -4,6 +4,10 @@ on:
     paths:
       - 'melania-compositor/**'
       - 'scripts/test-nested-xwayland.py'
+      - 'scripts/fractional-scale-client.c'
+      - 'scripts/test-nested-fractional-scale.sh'
+      - 'melania-config/**'
+      - 'melania-settings/**'
       - '.github/workflows/nested-xwayland.yml'
       - 'Cargo.toml'
   workflow_dispatch:
@@ -19,8 +23,11 @@ jobs:
       - name: Install nested compositor and X11 dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libegl1-mesa-dev libgbm-dev libgl1-mesa-dev libudev-dev libinput-dev libseat-dev libpixman-1-dev libxcb1-dev libx11-dev libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-composite0-dev libxcb-icccm4-dev libxcb-ewmh-dev xvfb xauth xwayland xterm
+          sudo apt-get install -y pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev libxkbcommon-x11-dev libegl1-mesa-dev libgbm-dev libgl1-mesa-dev libudev-dev libinput-dev libseat-dev libpixman-1-dev libxcb1-dev libx11-dev libx11-xcb-dev libxcb-dri3-dev libxcb-present-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-composite0-dev libxcb-icccm4-dev libxcb-ewmh-dev xvfb xauth xwayland xterm
       - name: Build XWayland compositor
         run: cargo build -p melania-compositor --features xwayland
       - name: Real isolated X11 window lifecycle
         run: xvfb-run -a -s '-screen 0 1280x800x24' python3 scripts/test-nested-xwayland.py
+
+      - name: Real Wayland fractional scale and viewport
+        run: xvfb-run -a -s '-screen 0 1280x800x24' bash scripts/test-nested-fractional-scale.sh
