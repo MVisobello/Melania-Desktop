@@ -7,11 +7,17 @@ use smithay::{
     desktop::Window,
     reexports::wayland_server::{DisplayHandle,protocol::wl_surface::WlSurface},
     utils::{Logical,Rectangle},
-    wayland::xwayland_shell::{XWaylandShellHandler,XWaylandShellState},
+    wayland::{
+        xwayland_shell::{XWaylandShellHandler,XWaylandShellState},
+        selection::{SelectionTarget,SelectionSource,data_device::{
+            set_data_device_selection,clear_data_device_selection,
+            current_data_device_selection_userdata,request_data_device_client_selection,
+        }},
+    },
     xwayland::{X11Surface,X11Wm,XWayland,XWaylandEvent,XwmHandler,
         xwm::{XwmId,Reorder,ResizeEdge,X11Window}},
 };
-use std::{error::Error,process::Stdio};
+use std::{error::Error,process::Stdio,os::fd::OwnedFd};
 
 pub(super) fn start(display:&DisplayHandle)
     ->Result<Option<EventLoop<'static,Melania>>,Box<dyn Error>>
@@ -31,6 +37,7 @@ pub(super) fn start(display:&DisplayHandle)
                 match X11Wm::start_wm(wm_handle.clone(),x11_socket,client.clone()) {
                     Ok(wm)=>{
                         state.xwm=Some(wm);
+                        state.x11_loop=Some(wm_handle.clone());
                         state.x11_display=Some(display_number);
                         println!("MELANIA_XWAYLAND_READY DISPLAY=:{display_number}");
                     },
@@ -43,7 +50,60 @@ pub(super) fn start(display:&DisplayHandle)
     Ok(Some(events))
 }
 
+/// Initially expose only text clipboard formats. No arbitrary file or
+/// image selections are proxied until their resource limits are tested.
+fn text_mimes(types:Vec<String>)->Vec<String> {
+    let mut allowed=Vec::new();
+    for mime in types {
+        if matches!(mime.as_str(),"text/plain"|"text/plain;charset=utf-8") &&
+            !allowed.contains(&mime) {allowed.push(mime);}
+    }
+    allowed
+}
+
 impl Melania {
+    fn x11_clipboard_focused(&self,xwm:XwmId)->bool {
+        if self.x11_display.is_none() ||
+            !self.xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {return false;}
+        let focus=self.seat.get_keyboard().and_then(|keyboard|keyboard.current_focus());
+        self.managed.iter().any(|w|w.window.x11_surface().is_some() &&
+            !w.minimized && self.workspaces.is_visible(w.id) &&
+            focus.as_ref()==Some(&w.surface))
+    }
+
+    pub(super) fn publish_wayland_clipboard(&mut self,ty:SelectionTarget,
+        source:Option<SelectionSource>) {
+        if ty!=SelectionTarget::Clipboard {return;}
+        self.x11_clipboard_mimes.clear();
+        let mimes=source.map(|source|text_mimes(source.mime_types()))
+            .filter(|mimes|!mimes.is_empty());
+        if let Some(wm)=self.xwm.as_mut() {
+            if let Err(error)=wm.new_selection(ty,mimes) {
+                eprintln!("Melania X11 clipboard announcement: {error}");
+            }
+        }
+    }
+
+    pub(super) fn read_x11_clipboard(&mut self,ty:SelectionTarget,mime:String,fd:OwnedFd) {
+        if ty!=SelectionTarget::Clipboard || !self.x11_clipboard_mimes.contains(&mime) ||
+            self.x11_display.is_none() {return;}
+        if let (Some(wm),Some(handle))=(self.xwm.as_mut(),self.x11_loop.clone()) {
+            if let Err(error)=wm.send_selection(ty,mime,fd,handle) {
+                eprintln!("Melania X11 clipboard transfer: {error}");
+            }
+        }
+    }
+
+    fn clear_x11_clipboard(&mut self) {
+        // Only clear our own compositor proxy. A later Wayland client
+        // selection must survive an old X11 owner disappearing.
+        if !self.x11_clipboard_mimes.is_empty() &&
+            current_data_device_selection_userdata(&self.seat).is_some() {
+            clear_data_device_selection(&self.display,&self.seat);
+        }
+        self.x11_clipboard_mimes.clear();
+    }
+
     fn map_x11(&mut self,x11:X11Surface,surface:Option<WlSurface>) {
         if !x11.alive() || !x11.is_mapped() {return;}
         let Some(surface)=surface.or_else(||x11.wl_surface()) else{return;};
@@ -155,12 +215,47 @@ impl XwmHandler for Melania {
     // authenticated grab/selection policy. Do not grant either implicitly.
     fn resize_request(&mut self,_:XwmId,_:X11Surface,_:u32,_:ResizeEdge) {}
     fn move_request(&mut self,_:XwmId,_:X11Surface,_:u32) {}
+    fn allow_selection_access(&mut self,xwm:XwmId,selection:SelectionTarget)->bool {
+        selection==SelectionTarget::Clipboard && self.x11_clipboard_focused(xwm)
+    }
+    fn send_selection(&mut self,xwm:XwmId,selection:SelectionTarget,mime_type:String,fd:OwnedFd) {
+        if !self.allow_selection_access(xwm,selection) ||
+            text_mimes(vec![mime_type.clone()]).is_empty() {return;}
+        if let Err(error)=request_data_device_client_selection(&self.seat,mime_type,fd) {
+            eprintln!("Melania Wayland clipboard transfer: {error}");
+        }
+    }
+    fn new_selection(&mut self,xwm:XwmId,selection:SelectionTarget,mime_types:Vec<String>) {
+        if selection!=SelectionTarget::Clipboard || !self.x11_clipboard_focused(xwm) {return;}
+        let mimes=text_mimes(mime_types);
+        if mimes.is_empty() {self.clear_x11_clipboard();return;}
+        self.x11_clipboard_mimes=mimes.clone();
+        set_data_device_selection(&self.display,&self.seat,mimes,());
+    }
+    fn cleared_selection(&mut self,xwm:XwmId,selection:SelectionTarget) {
+        if selection==SelectionTarget::Clipboard &&
+            self.xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {self.clear_x11_clipboard();}
+    }
     fn disconnected(&mut self,_:XwmId) {
+        self.clear_x11_clipboard();
+        self.x11_loop=None;
         let mut windows:Vec<_>=self.managed.iter().filter_map(|w|w.window.x11_surface().cloned()).collect();
         windows.extend(self.space.elements().filter_map(|w|w.x11_surface().cloned()));
         for window in windows {self.remove_x11(&window);}
         self.x11_display=None;
         // Keep XWM ownership until the event source finishes disconnecting.
         eprintln!("MELANIA_XWAYLAND_DISCONNECTED");
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    #[test]
+    fn only_deduplicated_plain_text_formats_are_exposed() {
+        let types=["text/plain","image/png","text/uri-list","text/plain",
+                   "text/plain;charset=utf-8","application/octet-stream"];
+        assert_eq!(text_mimes(types.into_iter().map(str::to_owned).collect()),
+                   vec!["text/plain".to_owned(),"text/plain;charset=utf-8".to_owned()]);
     }
 }
