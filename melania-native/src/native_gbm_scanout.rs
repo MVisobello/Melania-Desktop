@@ -160,6 +160,61 @@ mod aero_glass_tests {
     }
 }
 
+/// Coarse GPU-only backdrop blur: downsample the already composed scene,
+/// linearly upscale it, and copy only the decoration region back before
+/// blending the current glass tint. Separate textures avoid GL feedback.
+/// This is an experimental low-pass filter, not an exact Gaussian shader.
+fn render_aero_blurred_scene(
+    renderer:&mut GlesRenderer,
+    bound:&mut smithay::backend::renderer::gles::GlesTarget<'_>,
+    small:&mut smithay::backend::renderer::gles::GlesTexture,
+    full:&mut smithay::backend::renderer::gles::GlesTexture,
+    layout:&crate::retained_gpu_layout::RetainedGpuLayout,
+    retained:&std::collections::BTreeMap<u64,smithay::backend::renderer::gles::GlesTexture>,
+    size:(i32,i32),
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::renderer::{Blit,Texture,TextureFilter};
+    let output=Rectangle::from_size(size.into());
+    let low=Rectangle::from_size(((size.0/4),(size.1/4)).into());
+    {
+        let mut frame=renderer.render(bound,size.into(),Transform::Normal)?;
+        frame.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),&[output])?;
+        frame.finish()?.wait()?;
+    }
+    for (slot,rect) in layout.bottom_to_top() {
+        if layout.is_visible(slot)!=Some(true) {continue;}
+        let image=retained.get(&slot).ok_or("missing Aero GPU window texture")?;
+        if (image.width() as i32,image.height() as i32)!=(rect.width,rect.height) {
+            return Err("Aero window texture geometry mismatch".into());
+        }
+        let strips=aero_glass_strips(rect);
+        {
+            let mut low_target=renderer.bind(small)?;
+            let mut full_target=renderer.bind(full)?;
+            renderer.blit(bound,&mut low_target,output,low,TextureFilter::Linear)?;
+            renderer.blit(&low_target,&mut full_target,low,output,TextureFilter::Linear)?;
+            for (strip,_) in strips {
+                let region=Rectangle::from_loc_and_size((strip.x,strip.y),(strip.width,strip.height));
+                renderer.blit(&full_target,bound,region,region,TextureFilter::Nearest)?;
+            }
+        }
+        let mut frame=renderer.render(bound,size.into(),Transform::Normal)?;
+        for (strip,color) in strips {
+            let dest=Rectangle::from_loc_and_size((strip.x,strip.y),(strip.width,strip.height));
+            let local=Rectangle::from_size((strip.width,strip.height).into());
+            Frame::draw_solid(&mut frame,dest,&[local],
+                Color32F::new(color[0],color[1],color[2],color[3]))?;
+        }
+        let dest=Rectangle::from_loc_and_size((rect.x,rect.y),(rect.width,rect.height));
+        let src=Rectangle::from_size((f64::from(rect.width),f64::from(rect.height)).into());
+        let local=Rectangle::from_size((rect.width,rect.height).into());
+        frame.render_texture_from_to(image,src,dest,&[local],&[],
+            Transform::Normal,1.0,None,&[])?;
+        frame.finish()?.wait()?;
+    }
+    Ok(())
+}
+
 fn invalidate_gpu_window_change(
     buffers: &mut [crate::damage_regions::DamageRegions;2],
     old: Option<crate::retained_gpu_layout::GpuRect>,
@@ -1092,6 +1147,19 @@ fn qemu_gpu_scene_stream(
         // tint is real premultiplied GPU blending, not backdrop blur.
         let aero_gpu=persistent_direct && multi_gpu &&
             std::env::var("MELANIA_QEMU_GPU_AERO").as_deref()==Ok("1");
+        // Blur depends on neighbouring background pixels. Conservatively
+        // rebuild the entire back buffer until blur-aware damage exists.
+        let aero_blur=aero_gpu &&
+            std::env::var("MELANIA_QEMU_GPU_AERO_BLUR").as_deref()==Ok("1");
+        let mut blur_targets=if aero_blur {
+            use smithay::backend::renderer::Offscreen;
+            use smithay::backend::renderer::gles::GlesTexture;
+            let small:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,
+                ((W/4) as i32,(H/4) as i32).into())?;
+            let full:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,
+                (W as i32,H as i32).into())?;
+            Some((small,full))
+        } else {None};
         let mut gpu_damage=[
             crate::damage_regions::DamageRegions::new(W as u32,H as u32)
                 .map_err(|_|"invalid GPU damage dimensions")?,
@@ -1343,11 +1411,19 @@ fn qemu_gpu_scene_stream(
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} bind",index+1);}
             let target=if index%2==0 {&mut a} else {&mut b};
             let mut bound=renderer.bind(target)?;
+            if let Some((small,full))=blur_targets.as_mut() {
+                render_aero_blurred_scene(&mut renderer,&mut bound,small,full,
+                    &retained_layout,&retained,(W as i32,H as i32))?;
+                println!("MELANIA_NATIVE_AERO_BACKDROP_BLUR_GPU={}",index+1);
+            }
             let mut frame=renderer.render(&mut bound,
                 (W as i32,H as i32).into(),Transform::Normal)?;
             let output_rect=Rectangle::from_size((W as i32,H as i32).into());
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} draw",index+1);}
-            if multi_gpu {
+            if aero_blur {
+                // The separate multi-pass renderer has already drawn the
+                // entire scene and finished each pass. Do not clear it again.
+            } else if multi_gpu {
                 let bg=Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0);
                 let damage=&gpu_damage[buffer_index];
                 let dirty:Vec<_>=if !partial_gpu || damage.is_full() {
