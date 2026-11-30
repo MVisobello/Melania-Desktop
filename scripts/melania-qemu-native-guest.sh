@@ -1022,6 +1022,7 @@ client_probe=/mnt/melania-native/melania-wayland-client
 [[ -f "$client_probe" && -x "$client_probe" ]] ||
   fatal 'real_libwayland_client_probe_missing'
 bridge_log="$(mktemp -t melania-wayland-bridge-XXXXXX)"
+MELANIA_NATIVE_LOCK_INPUT_PROBE=YES_QEMU_VM \
 MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   timeout --signal=TERM --kill-after=3s 32s \
   "$binary" --experimental-wayland-seat < /dev/tty1 > "$bridge_log" 2>&1 &
@@ -1040,7 +1041,7 @@ if [[ -z "$bridge_socket" ]]; then
   fatal 'native_Wayland_bridge_socket_unavailable'
 fi
 report 'MELANIA_QEMU_NATIVE_WAYLAND_BRIDGE_STARTED=true'
-if ! WAYLAND_DISPLAY="$bridge_socket" \
+if ! MELANIA_NATIVE_LOCK_INPUT_PROBE=YES_QEMU_VM WAYLAND_DISPLAY="$bridge_socket" \
   timeout --signal=TERM --kill-after=3s 19s "$client_probe"; then
   cat "$bridge_log"
   kill "$bridge_pid" 2>/dev/null || true
@@ -1054,7 +1055,14 @@ fi
 cat "$bridge_log"
 grep -q '^MELANIA_NATIVE_WAYLAND_INPUT_FORWARDED=true' "$bridge_log" ||
   fatal 'libinput_events_not_forwarded_to_Smithay'
+grep -q '^MELANIA_NATIVE_LOCK_INPUT_GATE_PASS=true$' "$bridge_log" ||
+  fatal 'native_lock_input_gate_not_confirmed'
+grep -q '^MELANIA_NATIVE_LOCK_INPUT_BLOCKED_KEYS=2$' "$bridge_log" ||
+  fatal 'native_lock_input_key_pair_not_observed'
+grep -q '^MELANIA_NATIVE_LOCK_INPUT_BLOCKED_BUTTONS=2$' "$bridge_log" ||
+  fatal 'native_lock_input_button_pair_not_observed'
 rm -f "$bridge_log"
+report 'MELANIA_QEMU_NATIVE_LOCK_INPUT_ISOLATION_PASS=true'
 report 'MELANIA_QEMU_NATIVE_WAYLAND_INPUT_PASS=true'
 report 'MELANIA_QEMU_NATIVE_WAYLAND_RENDER_READY=false'
 
