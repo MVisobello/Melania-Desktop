@@ -1028,6 +1028,15 @@ fn qemu_gpu_scene_stream(
        (!mixed_shm || !persistent_direct || !direct_mode || !multi_gpu) {
         return Err("retained SHM GPU upload requires persistent retained direct scene".into());
     }
+    // Deliberate context recreation, not a VT takeover or device reset.
+    // Only the all-SHM retained scene can be restored without client commits.
+    let rebuild_shm_context=std::env::var("MELANIA_NATIVE_VM_REBUILD_SHM_CONTEXT")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if std::env::var_os("MELANIA_NATIVE_VM_REBUILD_SHM_CONTEXT").is_some() &&
+        (!rebuild_shm_context || !mixed_shm || !persistent_direct ||
+         std::env::var("MELANIA_QEMU_GPU_AERO_BLUR").as_deref()==Ok("1")) {
+        return Err("SHM context rebuild requires persistent mixed GPU mode without blur".into());
+    }
     if persistent &&
        std::env::var("MELANIA_NATIVE_PERSISTENT_KMS").as_deref()
            !=Ok("YES_DISPOSABLE_QEMU") {
@@ -1189,6 +1198,7 @@ fn qemu_gpu_scene_stream(
                 .map_err(|_|"invalid GPU damage dimensions")?,
         ];
         for damage in &mut gpu_damage { damage.invalidate_all(); }
+        let mut shm_context_rebuilt=false;
         loop {
             if !persistent && frames_seen>=total {break;}
             let index=frames_seen;
@@ -1749,6 +1759,48 @@ fn qemu_gpu_scene_stream(
                     println!("MELANIA_NATIVE_GPU_ROLLING_IMPORTS_RETIRED={} frame={}",retired,index+1);
                 }
             }
+            // A controlled EGL-only rebuild at a fully verified frame
+            // boundary. Keep the existing GBM scanout buffers and DRM event
+            // router; neither their ownership nor the Wayland transport is
+            // restarted. Do not retain or migrate any DMA-BUF imports.
+            if rebuild_shm_context && !shm_context_rebuilt && had_shm &&
+                rolling_imports.len()==0 && rolling_deferred.is_none() &&
+                direct_import_lifetime.is_empty() && normalized_gpu_sources.is_empty() {
+                let snapshot={
+                    let cache=confirmed_shm.as_ref().ok_or("missing session recovery store")?
+                        .lock().map_err(|_|"SHM recovery backing poisoned")?;
+                    if cache.unbacked().is_empty() {
+                        Some(cache.replay_snapshot(&retained_layout)?)
+                    } else {None}
+                };
+                if let Some(snapshot)=snapshot {
+                    use smithay::backend::renderer::gles::Capability;
+                    // Independent EGL context, no sharing of old textures.
+                    let context=EGLContext::new(&display)?;
+                    let mut caps=unsafe {GlesRenderer::supported_capabilities(&context)}?;
+                    caps.retain(|cap|*cap!=Capability::ExportFence);
+                    let mut replacement=unsafe {GlesRenderer::with_capabilities(context,caps)}?;
+                    let rebuilt=rebuild_logical_scene_textures(&mut replacement,&snapshot)?;
+                    if rebuilt.len()!=retained.len() {
+                        return Err("SHM context rebuild changed window inventory".into());
+                    }
+                    // Old texture objects must be dropped before the old
+                    // renderer; no live framebuffer or client import is freed.
+                    retained.clear();
+                    renderer=replacement;
+                    retained=rebuilt;
+                    for damage in &mut gpu_damage {damage.invalidate_all();}
+                    if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                        &card,crtc,connector,original_encoder,framebuffer,
+                        (W as u16,H as u16),mode,original.position())? {
+                        event_router.revoke();
+                        rollback.ownership_lost=true;
+                        return Err("DRM ownership lost during SHM context rebuild".into());
+                    }
+                    shm_context_rebuilt=true;
+                    println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_REBUILT windows={}",retained.len());
+                }
+            }
             if !persistent && index+1==total {
                 // Finite mode must restore before its last client ACK.
                 rollback.restore()?;
@@ -1762,6 +1814,9 @@ fn qemu_gpu_scene_stream(
             stream.write_all(&ack)?;
             stream.flush()?;
             println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
+            if shm_context_rebuilt && index>0 {
+                println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_ACTIVE_FRAME={}",index+1);
+            }
             if had_shm {
                 println!("MELANIA_NATIVE_RETAINED_SHM_KERNEL_ACK={}",index+1);
             }
