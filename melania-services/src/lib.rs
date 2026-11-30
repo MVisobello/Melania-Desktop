@@ -577,6 +577,53 @@ pub fn test_display_mode(name:&str,mode:&str,scale:f64)->Result<()>{
     Ok(())
 }
 
+/// Apply only to the independently authorized Labwc session, and only
+/// an advertised mode of an already-enabled output. Never turn screens off.
+pub fn apply_display_mode(name:&str,mode:&str,scale:f64,position:(i32,i32))->Result<DisplayOutput>{
+    if !sleep_session_allowed(|key|std::env::var(key).ok()){
+        return Err(ServiceError::Failed("Configurazione schermi consentita solo nella sessione autonoma autorizzata".into()));
+    }
+    if !scale.is_finite()||!(1.0..=3.0).contains(&scale)||!(-32768..=32768).contains(&position.0)||!(-32768..=32768).contains(&position.1){
+        return Err(ServiceError::InvalidValue("Scala o posizione non valida".into()));
+    }
+    let previous=display_outputs()?.into_iter().find(|o|o.name==name&&o.enabled&&o.current.is_some())
+        .ok_or_else(||ServiceError::InvalidValue("Schermo o modalità corrente non disponibili".into()))?;
+    if !previous.modes.iter().any(|m|m==mode){
+        return Err(ServiceError::InvalidValue("Modalità non pubblicizzata".into()));
+    }
+    let scale=format!("{scale:.2}");let pos=format!("{},{}",position.0,position.1);
+    let args=["--output",name,"--mode",mode,"--scale",&scale,"--pos",&pos];
+    let mut test=vec!["--dryrun"];test.extend(args);
+    command("wlr-randr",&test)?;
+    if let Err(error)=command("wlr-randr",&args){
+        let _=restore_display_mode(&previous);
+        return Err(error);
+    }
+    let verified=display_outputs().is_ok_and(|outputs|outputs.iter().any(|o|
+        o.name==name&&o.enabled&&o.current.as_deref()==Some(mode)
+        &&(o.scale-scale.parse::<f64>().unwrap_or(0.0)).abs()<0.02&&o.position==position));
+    if !verified{
+        restore_display_mode(&previous)?;
+        return Err(ServiceError::Failed("Nuova configurazione non confermata; ripristinata".into()));
+    }
+    Ok(previous)
+}
+pub fn restore_display_mode(previous:&DisplayOutput)->Result<()>{
+    if !sleep_session_allowed(|key|std::env::var(key).ok()){
+        return Err(ServiceError::Failed("Sessione non autorizzata".into()));
+    }
+    let mode=previous.current.as_deref().ok_or_else(||ServiceError::InvalidValue("Modalità originale assente".into()))?;
+    let actual=display_outputs()?.into_iter().find(|o|o.name==previous.name&&o.enabled&&o.modes.iter().any(|m|m==mode))
+        .ok_or_else(||ServiceError::Failed("Schermo originale non più disponibile".into()))?;
+    let scale=format!("{:.6}",previous.scale);let pos=format!("{},{}",previous.position.0,previous.position.1);
+    command("wlr-randr",&["--output",&actual.name,"--mode",mode,"--scale",&scale,"--pos",&pos])?;
+    if !display_outputs()?.iter().any(|o|o.name==previous.name&&o.current.as_deref()==Some(mode)
+        &&(o.scale-previous.scale).abs()<0.02&&o.position==previous.position){
+        return Err(ServiceError::Failed("Ripristino non confermato".into()));
+    }
+    Ok(())
+}
+
 pub fn parse_audio_sinks(text:&str,default:&str)->Result<Vec<QuickDevice>> {
     if !valid_sink(default.trim()) {return Err(ServiceError::Unexpected("Uscita audio predefinita non valida".into()));}
     let mut devices=Vec::new();
