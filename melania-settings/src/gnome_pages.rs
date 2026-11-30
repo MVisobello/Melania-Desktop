@@ -632,6 +632,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         let devices = page("Dispositivi", "input-keyboard");
         group(&devices, "Hardware");
         crate::input_controls::append(&devices);
+        crate::printing_controls::append(&devices);
         crate::system_integrations::append_tool(&devices,crate::system_integrations::Tool::Printers);
         devices.append(&info_row("input-keyboard", "Input e periferiche",
             "Tastiera, mouse e dispositivi USB vengono gestiti dal sottosistema Linux."));
@@ -665,6 +666,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         });
         privacy.append(&erase_recent);
         privacy.append(&erase_feedback);
+        crate::keyring_controls::append(&privacy);
         Some(privacy)
         },
         "region" => {
