@@ -1,7 +1,8 @@
 //! Opt-in rootless XWayland bridge for the nested compositor only.
 //! X11 applications share the nested Space and surface renderer. This does
 //! not enable XWayland on DRM/KMS or grant access to the host X11 display.
-use super::{Melania,ManagedWindow};
+use super::{Melania,ManagedWindow,ActiveInteraction};
+use melania_core::{Rect as CoreRect,interaction::{Edges,Interaction,Operation}};
 use calloop::EventLoop;
 use smithay::{
     desktop::Window,
@@ -128,11 +129,35 @@ impl Melania {
         println!("MELANIA_X11_WINDOW_MAPPED={}",x11.window_id());
     }
 
+    fn begin_x11_interaction(&mut self,xwm:XwmId,x11:&X11Surface,button:u32,op:Operation) {
+        // X11 _NET_WM_MOVERESIZE carries a button but no Wayland serial.
+        // Consume an actual held compositor press on this exact surface.
+        // Reject synthetic, stale, background or other-window requests.
+        if button!=1 || !self.x11_left_button_held || self.interaction.is_some() ||
+            !self.x11_clipboard_focused(xwm) || x11.is_override_redirect() {return;}
+        let Some(surface)=x11.wl_surface() else{return;};
+        if !self.last_press.as_ref().is_some_and(|press|press.surface==surface) {return;}
+        let Some(managed)=self.managed.iter().find(|w|w.surface==surface &&
+            !w.minimized && self.workspaces.is_visible(w.id) &&
+            w.restore_geometry.is_none()) else{return;};
+        let Some(position)=self.space.element_location(&managed.window) else{return;};
+        let size=managed.window.geometry().size;
+        if size.w<=0 || size.h<=0 {return;}
+        let rect=CoreRect{x:position.x,y:position.y,width:size.w as u32,height:size.h as u32};
+        let location=self.seat.get_pointer().expect("pointer").current_location();
+        self.last_press=None;
+        self.interaction=Some(ActiveInteraction{surface,
+            model:Interaction::new(rect,(location.x,location.y),op)});
+    }
+
     fn remove_x11(&mut self,x11:&X11Surface) {
         let element=self.space.elements().find(|w|w.x11_surface()==Some(x11)).cloned();
         if let Some(window)=element {self.space.unmap_elem(&window);}
         if let Some(index)=self.managed.iter().position(|w|w.window.x11_surface()==Some(x11)) {
             let removed=self.managed.remove(index);
+            if self.interaction.as_ref().is_some_and(|grab|grab.surface==removed.surface) {
+                self.interaction=None;
+            }
             self.workspaces.forget(removed.id);
             self.refocus_after_departure(removed.id,&removed.surface);
         }
@@ -211,10 +236,22 @@ impl XwmHandler for Melania {
             self.visual_dirty=true;
         }
     }
-    // Interactive X11 move/resize and clipboard access need their own
-    // authenticated grab/selection policy. Do not grant either implicitly.
-    fn resize_request(&mut self,_:XwmId,_:X11Surface,_:u32,_:ResizeEdge) {}
-    fn move_request(&mut self,_:XwmId,_:X11Surface,_:u32) {}
+    fn resize_request(&mut self,xwm:XwmId,window:X11Surface,button:u32,edge:ResizeEdge) {
+        // Translate X11 direction to the existing XDG edge bit mask.
+        let mask=match edge {
+            ResizeEdge::Top=>1,ResizeEdge::Bottom=>2,
+            ResizeEdge::Left=>4,ResizeEdge::Right=>8,
+            ResizeEdge::TopLeft=>5,ResizeEdge::BottomLeft=>6,
+            ResizeEdge::TopRight=>9,ResizeEdge::BottomRight=>10,
+            _=>return,
+        };
+        if let Some(edges)=Edges::from_xdg(mask) {
+            self.begin_x11_interaction(xwm,&window,button,Operation::Resize(edges));
+        }
+    }
+    fn move_request(&mut self,xwm:XwmId,window:X11Surface,button:u32) {
+        self.begin_x11_interaction(xwm,&window,button,Operation::Move);
+    }
     fn allow_selection_access(&mut self,xwm:XwmId,selection:SelectionTarget)->bool {
         selection==SelectionTarget::Clipboard && self.x11_clipboard_focused(xwm)
     }
@@ -239,6 +276,7 @@ impl XwmHandler for Melania {
     fn disconnected(&mut self,_:XwmId) {
         self.clear_x11_clipboard();
         self.x11_loop=None;
+        self.x11_left_button_held=false;
         let mut windows:Vec<_>=self.managed.iter().filter_map(|w|w.window.x11_surface().cloned()).collect();
         windows.extend(self.space.elements().filter_map(|w|w.x11_surface().cloned()));
         for window in windows {self.remove_x11(&window);}
