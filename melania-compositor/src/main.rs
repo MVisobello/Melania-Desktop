@@ -25,7 +25,7 @@ use smithay::{
     },
     delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, Space, Window, WindowSurfaceType},
-    output::{Mode, Output, PhysicalProperties, Subpixel},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     input::{
         keyboard::{keysyms, FilterResult},
         pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent},
@@ -39,6 +39,8 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Serial, Transform, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
+        fractional_scale::{FractionalScaleManagerState,FractionalScaleHandler,with_fractional_scale},
+        viewporter::ViewporterState,
         compositor::{with_surface_tree_downward, CompositorClientState, CompositorHandler,
                      CompositorState, SurfaceAttributes, TraversalAction, with_states},
         selection::{data_device::{set_data_device_focus, ClientDndGrabHandler,
@@ -108,6 +110,9 @@ struct Melania {
     shell: XdgShellState,
     layer_shell: WlrLayerShellState,
     output: Output,
+    output_scale:f64,
+    _fractional_scale:FractionalScaleManagerState,
+    _viewporter:ViewporterState,
     shm: ShmState,
     input: SeatState<Self>,
     devices: DataDeviceState,
@@ -156,6 +161,27 @@ fn window_root_surface(window:&Window)->Option<WlSurface> {
     None
 }
 
+/// Startup-only override in Wayland's 120ths. Do not silently clamp a
+/// malformed preference or advertise a scale the renderer won't use.
+fn parse_nested_scale(value:Option<&str>)->Result<f64,&'static str> {
+    let Some(value)=value else{return Ok(1.0);};
+    let units=value.parse::<u32>().map_err(|_|"invalid MELANIA_NESTED_SCALE_120")?;
+    if !(120..=480).contains(&units) {return Err("nested scale must be 120..=480");}
+    Ok(f64::from(units)/120.0)
+}
+fn physical_origin(x:i32,y:i32,scale:f64)->(i32,i32) {
+    ((f64::from(x)*scale).round() as i32,(f64::from(y)*scale).round() as i32)
+}
+
+impl FractionalScaleHandler for Melania {
+    fn new_fractional_scale(&mut self,surface:WlSurface) {
+        with_states(&surface,|states|with_fractional_scale(states,|data|
+            data.set_preferred_scale(self.output_scale)));
+    }
+}
+smithay::delegate_fractional_scale!(Melania);
+smithay::delegate_viewporter!(Melania);
+
 impl BufferHandler for Melania {
     fn buffer_destroyed(&mut self, _: &wl_buffer::WlBuffer) {}
 }
@@ -167,6 +193,10 @@ impl CompositorHandler for Melania {
             return &data.compositor_state;
         }
         &client.get_data::<ClientState>().expect("known client").compositor
+    }
+    fn new_surface(&mut self,surface:&WlSurface) {
+        with_states(surface,|states|with_fractional_scale(states,|data|
+            data.set_preferred_scale(self.output_scale)));
     }
     fn commit(&mut self, surface: &WlSurface) {
         self.visual_dirty=true;
@@ -554,7 +584,8 @@ impl Melania {
                         let area = ShellRect::new(usable.loc.x, usable.loc.y,
                             usable.size.w.max(1) as u32,usable.size.h.max(1) as u32);
                         let full = ShellRect::new(0, 0,
-                            mode.size.w.max(1) as u32,mode.size.h.max(1) as u32);
+                            (f64::from(mode.size.w)/self.output_scale).round().max(1.0) as u32,
+                            (f64::from(mode.size.h)/self.output_scale).round().max(1.0) as u32);
                         let position = self.seat.get_pointer().expect("pointer").current_location();
                         if let Some(zone) = detect_snap(position.x as i32,position.y as i32,full,18) {
                             let target = snap_geometry(zone,area);
@@ -926,7 +957,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let _output_global = output.create_global::<Melania>(&handle);
     let initial_mode = Mode { size: backend.window_size(), refresh: 60_000 };
-    output.change_current_state(Some(initial_mode), Some(Transform::Flipped180), None,
+    let output_scale=parse_nested_scale(std::env::var("MELANIA_NESTED_SCALE_120").ok().as_deref())?;
+    output.change_current_state(Some(initial_mode), Some(Transform::Flipped180), Some(Scale::Fractional(output_scale)),
                                 Some((0, 0).into()));
     output.set_preferred(initial_mode);
     // Preference changes take effect after restarting the nested session.
@@ -937,6 +969,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         shell: XdgShellState::new::<Melania>(&handle),
         layer_shell: WlrLayerShellState::new::<Melania>(&handle),
         output: output.clone(),
+        output_scale,
+        _fractional_scale:FractionalScaleManagerState::new::<Melania>(&handle),
+        _viewporter:ViewporterState::new::<Melania>(&handle),
         shm: ShmState::new::<Melania>(&handle, vec![]),
         input: seats,
         devices: DataDeviceState::new::<Melania>(&handle),
@@ -1138,7 +1173,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 InputEvent::PointerMotionAbsolute { event, .. } => {
-                    let point = event.position_transformed((backend.window_size().w, backend.window_size().h).into());
+                    let physical = event.position_transformed((backend.window_size().w, backend.window_size().h).into());
+                    let point=Point::from((physical.x/state.output_scale,physical.y/state.output_scale));
                     state.update_interaction(point);
                     let under = if state.interaction.is_some() { None } else { state.surface_at(point) };
                     let pointer = state.seat.get_pointer().expect("pointer");
@@ -1285,7 +1321,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     for layer in map.layers_on(kind) {
                         if let Some(geo)=map.layer_geometry(layer) {
                             elements.extend(render_elements_from_surface_tree(renderer,layer.wl_surface(),
-                                (geo.loc.x,geo.loc.y),1.0,1.0,Kind::Unspecified));
+                                physical_origin(geo.loc.x,geo.loc.y,output_scale),output_scale,1.0,Kind::Unspecified));
                         }
                     }
                 }
@@ -1295,7 +1331,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let origin=state.space.element_location(window)?;
                 Some((window_root_surface(window)?,origin))
             }).flat_map(|(surface,origin)| {
-                render_elements_from_surface_tree(renderer,&surface,(origin.x,origin.y),1.0,1.0,Kind::Unspecified)
+                render_elements_from_surface_tree(renderer,&surface,physical_origin(origin.x,origin.y,output_scale),output_scale,1.0,Kind::Unspecified)
             }));
             let xdg_render_elements = elements.len() - top_render_elements;
             {
@@ -1304,7 +1340,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     for layer in map.layers_on(kind) {
                         if let Some(geo)=map.layer_geometry(layer) {
                             elements.extend(render_elements_from_surface_tree(renderer,layer.wl_surface(),
-                                (geo.loc.x,geo.loc.y),1.0,1.0,Kind::Unspecified));
+                                physical_origin(geo.loc.x,geo.loc.y,output_scale),output_scale,1.0,Kind::Unspecified));
                         }
                     }
                 }
@@ -1327,7 +1363,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
             frame.clear(Color32F::new(0.035, 0.08, 0.18, 1.0), &[damage])?;
-            draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
+            draw_render_elements(&mut frame, output_scale, &elements, &[damage])?;
             frame.finish()?;
             if shell_drawn_this_frame {
                 shell_frame_painted = true;
@@ -1534,5 +1570,20 @@ mod frame_pacing_tests {
     fn commits_and_private_preview_requests_force_immediate_render() {
         assert!(should_render_scene(true,false,Duration::ZERO));
         assert!(should_render_scene(false,true,Duration::ZERO));
+    }
+}
+
+#[cfg(test)]
+mod nested_scale_tests {
+    use super::*;
+    #[test]
+    fn scale_validation_and_pixel_origins() {
+        assert_eq!(parse_nested_scale(None),Ok(1.0));
+        assert_eq!(parse_nested_scale(Some("150")),Ok(1.25));
+        assert_eq!(parse_nested_scale(Some("180")),Ok(1.5));
+        assert_eq!(physical_origin(20,-12,1.5),(30,-18));
+        assert!(parse_nested_scale(Some("119")).is_err());
+        assert!(parse_nested_scale(Some("481")).is_err());
+        assert!(parse_nested_scale(Some("invalid")).is_err());
     }
 }
