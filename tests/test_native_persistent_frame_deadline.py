@@ -24,7 +24,7 @@ class PersistentPartialFrameDeadline(unittest.TestCase):
             self.assertIn("read.read_payload_guarded(&mut stream,&mut pixels,&mut verify_read_drm)?;",stream)
             self.assertLess(stream.index("read.read_payload_guarded(&mut stream,&mut pixels,&mut verify_read_drm)?;"),
                             stream.index("stream.write_all(&ack)?;"))
-            # Finite 24-frame KMS proof keeps its previous real read path.
+            # Both finite paths enforce one absolute deadline and DRM guard.
             if presenter is CPU:
                 self.assertIn("read_finite_exact_guarded(",presenter)
                 self.assertIn("finite_deadline.ok_or(",presenter)
@@ -32,8 +32,12 @@ class PersistentPartialFrameDeadline(unittest.TestCase):
                 self.assertIn("header/DRM receive failed",presenter)
                 self.assertIn("pixel/DRM receive failed",presenter)
             else:
-                self.assertIn("stream.read_exact(&mut header)?;",presenter)
-                self.assertIn("stream.read_exact(&mut pixels)?;",presenter)
+                self.assertIn("read_finite_exact_guarded(",presenter)
+                self.assertIn("finite_deadline.ok_or(\"finite GPU header deadline missing\")?",presenter)
+                self.assertIn("finite_deadline.ok_or(\"finite GPU pixel deadline missing\")?",presenter)
+                self.assertIn("receive_gpu_update_guarded(",presenter)
+                self.assertIn("&mut verify_read_drm,",presenter)
+                self.assertIn("verify_read_drm()?;",presenter)
         self.assertIn("let restored=rollback.restore();",CPU)
         self.assertIn("pub fn read_finite_exact_guarded(",READER)
         self.assertIn("original_timeout=stream.read_timeout()?",READER)
