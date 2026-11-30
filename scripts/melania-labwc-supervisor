@@ -24,6 +24,8 @@ else
   export GDK_BACKEND=wayland
 fi
 activation_vars+=(GDK_BACKEND)
+# The private staged desktop-specific portal configuration is selected via XDG_DATA_DIRS.
+if [[ -n "${XDG_DATA_DIRS:-}" ]]; then activation_vars+=(XDG_DATA_DIRS); fi
 
 # The portal environment belongs only to this private Melania login.
 # Nested previews must not modify the host systemd user manager.

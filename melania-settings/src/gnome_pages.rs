@@ -616,6 +616,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
             &env::var("USER").unwrap_or_else(|_| "Utente non disponibile".into())));
         account.append(&info_row("dialog-information", "Sicurezza account",
             "Password e autorizzazioni sono gestite dal sistema Linux; Melania non modifica le credenziali."));
+        crate::account_portal_controls::account(&account);
         Some(account)
         },
         "datetime" => {
@@ -667,6 +668,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         privacy.append(&erase_recent);
         privacy.append(&erase_feedback);
         crate::keyring_controls::append(&privacy);
+        crate::account_portal_controls::portal(&privacy);
         Some(privacy)
         },
         "region" => {
