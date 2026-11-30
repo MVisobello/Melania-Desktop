@@ -141,6 +141,10 @@ struct Melania {
     xwm: Option<smithay::xwayland::X11Wm>,
     #[cfg(feature="xwayland")]
     x11_display: Option<u32>,
+    #[cfg(feature="xwayland")]
+    x11_loop: Option<calloop::LoopHandle<'static,Melania>>,
+    #[cfg(feature="xwayland")]
+    x11_clipboard_mimes: Vec<String>,
 }
 
 fn window_root_surface(window:&Window)->Option<WlSurface> {
@@ -805,6 +809,16 @@ delegate_output!(Melania);
 
 impl SelectionHandler for Melania {
     type SelectionUserData = ();
+    #[cfg(feature="xwayland")]
+    fn new_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,
+        source:Option<smithay::wayland::selection::SelectionSource>,_:Seat<Self>) {
+        self.publish_wayland_clipboard(ty,source);
+    }
+    #[cfg(feature="xwayland")]
+    fn send_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,
+        mime_type:String,fd:OwnedFd,_:Seat<Self>,_:&()) {
+        self.read_x11_clipboard(ty,mime_type,fd);
+    }
 }
 impl DataDeviceHandler for Melania {
     fn data_device_state(&self) -> &DataDeviceState { &self.devices }
@@ -930,6 +944,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         xwm: None,
         #[cfg(feature="xwayland")]
         x11_display: None,
+        #[cfg(feature="xwayland")]
+        x11_loop: None,
+        #[cfg(feature="xwayland")]
+        x11_clipboard_mimes: Vec::new(),
     };
     #[cfg(feature="xwayland")]
     let mut x11_events=xwayland_bridge::start(&handle)?;
