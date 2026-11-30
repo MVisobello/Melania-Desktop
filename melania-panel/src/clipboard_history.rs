@@ -22,13 +22,13 @@ fn render(list:&GtkBox,history:&Rc<RefCell<History>>,clipboard:&gdk::Clipboard,s
         let caption:String=text.chars().map(|ch|if ch.is_control(){' '}else{ch}).take(80).collect();
         let select=Button::with_label(&caption);select.set_hexpand(true);
         select.set_tooltip_text(Some("Copia nuovamente questo testo"));
-        let value=text.clone();let clipboard=clipboard.clone();let reply=status.clone();
-        select.connect_clicked(move |_|{clipboard.set_text(&value);reply.set_text("Testo copiato.");});
+        let value=text.clone();let copy_clipboard=clipboard.clone();let reply=status.clone();
+        select.connect_clicked(move |_|{copy_clipboard.set_text(&value);reply.set_text("Testo copiato.");});
         let remove=Button::from_icon_name("edit-delete-symbolic");remove.set_tooltip_text(Some("Rimuovi dalla cronologia"));
-        let history=history.clone();let list=list.clone();let clipboard=clipboard.clone();let reply=status.clone();
+        let history=history.clone();let target=list.clone();let clipboard=clipboard.clone();let reply=status.clone();
         remove.connect_clicked(move |_|{
             if index<history.borrow().items.len(){history.borrow_mut().items.remove(index);}
-            render(&list,&history,&clipboard,&reply);
+            render(&target,&history,&clipboard,&reply);
         });
         row.append(&select);row.append(&remove);list.append(&row);
     }
