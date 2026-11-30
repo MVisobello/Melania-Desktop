@@ -1913,15 +1913,38 @@ pub fn qemu_multi_output_gpu_frames(
         }
     }
     let texture=renderer.import_memory(&pattern,Fourcc::Abgr8888,(320,200).into(),false)?;
-    let windows=[LogicalGpuWindow{texture:&texture,x:seam-80,y:40,width:160,height:100}];
+    // Retain the same GPU texture across all three scene generations.
+    // First it crosses the seam, then moves wholly onto the second output,
+    // and finally moves locally. No client texture re-upload is needed.
+    let first=flips.scaled_layout().outputs().iter().find(|o|o.logical_x==0)
+        .ok_or("missing first logical output")?.id;
+    let second=flips.scaled_layout().outputs().iter().find(|o|o.logical_x==seam)
+        .ok_or("missing second logical output")?.id;
+    let second_rect=flips.scaled_layout().logical().get(second).ok_or("missing second logical rect")?;
+    if seam<160 || second_rect.width<260 || second_rect.height<180 {
+        return Err("multi-output smoke requires room for a cross-monitor move".into());
+    }
+    let positions=[seam-80,seam+10,seam+80];
     let mut rollback=originals.into_iter().map(|(route,original,ids)|Restore{
         card:&card,original,connector:route.connector,original_encoder:route.original_encoder,
         owned_fbs:ids,submitted:false,restored:false,ownership_lost:false,
     }).collect::<Vec<_>>();
     let work=(||->Result<(),Box<dyn Error>> {
-        // Submit one real GPU frame to EVERY output without waiting for
-        // an earlier output's completion. No pre-emptive modeset.
-        let count=flips.render_dirty_outputs(1,Duration::from_secs(3),|rect,fb,_damage|{
+        let mut previous:Option<i32>=None;
+        let mut presented_buffers=std::collections::BTreeMap::new();
+        for (index,x) in positions.into_iter().enumerate() {
+        let generation=index as u64+1;
+        if let Some(old)=previous {
+            flips.invalidate_logical(old,40,160,100);
+            flips.invalidate_logical(x,40,160,100);
+        }
+        let expected=match generation {
+            1=>flips.scaled_layout().outputs().iter().map(|o|o.id).collect::<std::collections::BTreeSet<_>>(),
+            2=>[first,second].into_iter().collect(),
+            _=>[second].into_iter().collect(),
+        };
+        let windows=[LogicalGpuWindow{texture:&texture,x,y:40,width:160,height:100}];
+        let count=flips.render_dirty_outputs(generation,Duration::from_secs(3),|rect,fb,_damage|{
             guard()?;
             let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
                 .ok_or("unknown multi-output GBM back buffer")?;
@@ -1945,7 +1968,7 @@ pub fn qemu_multi_output_gpu_frames(
             entry.submitted=true;
             Ok(())
         })?;
-        if count!=topology.active.len() {return Err("not every active output submitted".into());}
+        if count!=expected.len() {return Err("unexpected number of damaged outputs submitted".into());}
         let mut completed=std::collections::BTreeSet::new();
         while completed.len()<count {
             guard()?;
@@ -1962,13 +1985,26 @@ pub fn qemu_multi_output_gpu_frames(
             guard()?;
             if !readable {continue;}
             for receipt in flips.receive_ready()? {
-                if receipt.generation!=1 || !completed.insert(u32::from(receipt.connector)) {
+                let id=u32::from(receipt.connector);
+                if receipt.generation!=generation || !expected.contains(&id) || !completed.insert(id) {
                     return Err("duplicate or foreign multi-output receipt".into());
                 }
-                println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_ACK connector={} crtc={:?} fb={:?}",
-                    u32::from(receipt.connector),receipt.crtc,receipt.framebuffer);
+                if presented_buffers.insert(id,receipt.framebuffer)==Some(receipt.framebuffer) {
+                    return Err("multi-output renderer reused its visible front buffer".into());
+                }
+                println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_ACK connector={} crtc={:?} fb={:?} generation={}",
+                    id,receipt.crtc,receipt.framebuffer,generation);
             }
         }
+        if completed!=expected {return Err("multi-output generation not fully confirmed".into());}
+        // No changes after the last ACK: no renderer callback or page flip.
+        let idle=flips.render_dirty_outputs(generation,Duration::from_secs(3),|_,_,_|
+            Err("clean output unexpectedly rendered".into()))?;
+        if idle!=0 {return Err("clean multi-output scene submitted redundant flips".into());}
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_GENERATION_ACK={} outputs={}",generation,count);
+        previous=Some(x);
+        }
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_TEXTURE_REUSED=true");
         guard()?;
         Ok(())
     })();
