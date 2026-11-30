@@ -125,6 +125,8 @@ if [[ "$guest_arg" == --retained-gpu-only ]]; then
   grep -qxF 'MELANIA_QEMU_PERSISTENT_DIRECT_GPU_48_CLIENT_4_REMOVAL_PASS=true' "$normalized"
   grep -qxF 'MELANIA_QEMU_MIXED_GPU_36_DMA_12_SHM_PASS=true' "$normalized"
   grep -qxF 'MELANIA_QEMU_REAL_SHM_EGL_REBUILD_12_CLIENT_ACKS_PASS=true' "$normalized"
+  grep -qxF 'MELANIA_QEMU_REAL_DMA_RECOVERY_BACKINGS_36_COMMITS_PASS=true' "$normalized"
+  grep -qxF 'MELANIA_QEMU_REAL_MIXED_EGL_REBUILD_12_CLIENT_ACKS_PASS=true' "$normalized"
   for index in $(seq 1 48); do
     if ((index%4==3)); then
       [[ "$(grep -Fxc "MELANIA_QEMU_MIXED_SHM_VERIFIED=$index" "$normalized")" == 1 ]]
