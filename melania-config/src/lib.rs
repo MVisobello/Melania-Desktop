@@ -222,14 +222,14 @@ pub fn load() -> io::Result<Preferences> { Preferences::read_from(&config_path()
 pub fn save(p: &Preferences) -> io::Result<()> { p.write_to(&config_path()?) }
 
 /// Built-in tray components; keep the essential controls accessible.
-pub const PANEL_ITEMS:[&str;6]=["overview","settings","workspaces","quick","notifications","clock"];
+pub const PANEL_ITEMS:[&str;7]=["overview","settings","workspaces","clipboard","quick","notifications","clock"];
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct PanelLayout {pub order:Vec<String>,pub hidden:Vec<String>}
 impl Default for PanelLayout{
     fn default()->Self{Self{order:PANEL_ITEMS.iter().map(|s|s.to_string()).collect(),hidden:Vec::new()}}
 }
 impl PanelLayout{
-    pub fn optional(id:&str)->bool{matches!(id,"overview"|"settings"|"workspaces")}
+    pub fn optional(id:&str)->bool{matches!(id,"overview"|"settings"|"workspaces"|"clipboard")}
     pub fn parse(text:&str)->Self{
         let mut layout=Self{order:Vec::new(),hidden:Vec::new()};
         for line in text.lines(){
@@ -276,7 +276,7 @@ mod tests {
     use super::*;
     #[test] fn panel_layout_rejects_unknown_duplicates_and_hidden_essential_items(){
         let layout=PanelLayout::parse("order=clock,clock,bogus,overview\nhidden=quick,clock,overview,overview");
-        assert_eq!(layout.order.len(),6);assert_eq!(layout.order[0],"clock");
+        assert_eq!(layout.order.len(),7);assert_eq!(layout.order[0],"clock");
         assert!(!layout.visible("overview"));assert!(layout.visible("quick"));assert!(layout.visible("clock"));
         assert_eq!(PanelLayout::parse(&layout.encode()),layout);
     }
