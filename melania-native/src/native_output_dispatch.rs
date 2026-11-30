@@ -439,3 +439,189 @@ mod tests {
         assert_eq!(s.phase(), RecoveryPhase::Failed);
     }
 }
+
+
+/// A submitted framebuffer remains borrowed until its own CRTC's event and
+/// kernel readback complete. The outer renderer owns all FBs/BOs and performs
+/// rollback on failure; this coordinator must be revoked before VT pause,
+/// hotplug, or relinquishing DRM master. It is not a session/login permit.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct MultiOutputFlipReceipt {
+    pub connector: connector::Handle,
+    pub crtc: crtc::Handle,
+    pub framebuffer: framebuffer::Handle,
+    pub generation: u64,
+    pub vblank: u32,
+}
+
+#[derive(Clone,Copy,Debug)]
+struct PendingOutputFlip {
+    fb: framebuffer::Handle,
+    generation: u64,
+    deadline: std::time::Instant,
+}
+#[derive(Debug)]
+struct BoundOutput {
+    route: crate::native_output_topology::ActiveOutputRoute,
+    timing: crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>,
+    buffers: [framebuffer::Handle;2],
+    front: framebuffer::Handle,
+    pending: Option<PendingOutputFlip>,
+    ledger: crate::native_flip_ledger::NativeFlipLedger,
+}
+
+/// Independent real DRM page flips, one per output, on one borrowed card.
+/// No modesets, allocation or Wayland releases occur here. Construct ONLY
+/// after the outer libseat owner has acquired the device and allocated
+/// output-sized, distinct scanout FBs. The same FD must be the exclusive
+/// event reader for this acquisition epoch.
+pub struct NativeMultiOutputFlips<'card,C:ControlDevice> {
+    card: &'card C,
+    outputs: Vec<BoundOutput>,
+    router: crate::native_drm_flip::DrmFlipEventRouter,
+    revoked: bool,
+}
+
+impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
+    /// Capture the live mode, encoder and original framebuffer once,
+    /// not a new baseline each time a frame is acknowledged.
+    pub fn capture(
+        card:&'card C,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    )->Result<Self,String> {
+        use crate::native_output_topology::{
+            inspect_stable_active_outputs_with_timings,validate_crtc_framebuffer_viewport,
+        };
+        let (topology,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        if swapchains.len()!=topology.active.len() {
+            return Err("multi-output swapchain inventory does not cover every active CRTC".into());
+        }
+        let mut outputs:Vec<BoundOutput>=Vec::new();
+        for route in topology.active {
+            let timing=*timings.iter().find(|t|t.crtc==route.crtc)
+                .ok_or("missing bound CRTC timing")?;
+            let mut matching=swapchains.iter().filter(|(id,_)|*id==route.connector);
+            let (_,buffers)=matching.next().ok_or("missing connector swapchain")?;
+            if matching.next().is_some() || buffers[0]==buffers[1] ||
+                buffers.iter().any(|fb|*fb==route.original_fb ||
+                    outputs.iter().any(|output|output.buffers.contains(fb) || output.front==*fb)) {
+                return Err("duplicate or borrowed scanout framebuffer in swapchains".into());
+            }
+            // Validate actual kernel FB dimensions and the saved viewport,
+            // not the desktop-global location or a client-supplied size.
+            for fb in buffers {
+                let info=card.get_framebuffer(*fb).map_err(|e|format!("scanout FB query: {e}"))?;
+                validate_crtc_framebuffer_viewport(timing.mode.size(),timing.position,info.size())?;
+            }
+            outputs.push(BoundOutput{route,timing,buffers:*buffers,front:route.original_fb,
+                pending:None,ledger:Default::default()});
+        }
+        // Also reject an owned swapchain that aliases another connector's
+        // original framebuffer, independent of connector enumeration order.
+        if outputs.iter().any(|a|outputs.iter().any(|b|a.buffers.contains(&b.route.original_fb))) {
+            return Err("swapchain aliases an original scanout framebuffer".into());
+        }
+        let crtcs=outputs.iter().map(|o|o.route.crtc).collect::<Vec<_>>();
+        let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
+        router.bind_active_crtcs(&crtcs)?;
+        Ok(Self{card,outputs,router,revoked:false})
+    }
+
+    pub fn revoked(&self)->bool { self.revoked }
+
+    /// The caller must retain all front and pending buffers until rollback
+    /// has finished. Revoking event authority is not a framebuffer release.
+    pub fn revoke(&mut self) {
+        self.revoked=true;
+        self.router.revoke();
+        for output in &mut self.outputs {output.ledger.revoke();}
+    }
+
+    pub fn check_deadlines(&mut self, now:std::time::Instant)->Result<(),String> {
+        if self.revoked {return Err("multi-output DRM epoch revoked".into());}
+        if self.outputs.iter().any(|o|o.pending.is_some_and(|p|now>=p.deadline)) {
+            self.revoke();
+            return Err("multi-output DRM flip deadline expired".into());
+        }
+        Ok(())
+    }
+
+    /// Submit a real EVENT flip for one output. Other independent outputs
+    /// can be submitted before this output completes. No fake ACK on ioctl.
+    /// Only call while the acquired libseat generation is still active.
+    pub fn queue(
+        &mut self,connector:connector::Handle,fb:framebuffer::Handle,
+        generation:u64,timeout:std::time::Duration,
+    )->Result<(),String> {
+        let result=self.queue_inner(connector,fb,generation,timeout);
+        if result.is_err() {self.revoke();}
+        result
+    }
+
+    fn queue_inner(
+        &mut self,connector:connector::Handle,fb:framebuffer::Handle,
+        generation:u64,timeout:std::time::Duration,
+    )->Result<(),String> {
+        use drm::control::PageFlipFlags;
+        let now=std::time::Instant::now();
+        self.check_deadlines(now)?;
+        if timeout.is_zero() {return Err("zero multi-output flip timeout".into());}
+        let deadline=now.checked_add(timeout).ok_or("multi-output flip deadline overflow")?;
+        let output=self.outputs.iter_mut().find(|o|o.route.connector==connector)
+            .ok_or("unknown multi-output connector")?;
+        if output.pending.is_some() || !output.buffers.contains(&fb) || output.front==fb {
+            return Err("invalid or busy multi-output back buffer".into());
+        }
+        let route=output.route;
+        let timing=output.timing;
+        if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+            self.card,route.crtc,route.connector,route.original_encoder,output.front,
+            (route.width,route.height),timing.mode,timing.position,
+        )? {
+            return Err("multi-output DRM route changed before page flip".into());
+        }
+        output.ledger.begin_flip().map_err(|e|format!("output flip ledger: {e:?}"))?;
+        self.card.page_flip(route.crtc,fb,PageFlipFlags::EVENT,None)
+            .map_err(|e|format!("multi-output page flip: {e}"))?;
+        self.router.arm_flip(route.crtc)?;
+        output.pending=Some(PendingOutputFlip{fb,generation,deadline});
+        Ok(())
+    }
+
+    /// Call exclusively on readability of the same captured DRM FD.
+    /// A failed receipt revokes the whole acquisition epoch and returns
+    /// no partial success batch. Unchanged outputs do not block a completed
+    /// output, and events from a different CRTC cannot retire its buffer.
+    pub fn receive_ready(&mut self)->Result<Vec<MultiOutputFlipReceipt>,String> {
+        let result=self.receive_inner();
+        if result.is_err() {self.revoke();}
+        result
+    }
+
+    fn receive_inner(&mut self)->Result<Vec<MultiOutputFlipReceipt>,String> {
+        self.check_deadlines(std::time::Instant::now())?;
+        self.router.receive_ready(self.card)?;
+        self.check_deadlines(std::time::Instant::now())?;
+        let mut receipts=Vec::new();
+        for output in &mut self.outputs {
+            let Some(pending)=output.pending else {continue;};
+            let route=output.route;
+            let timing=output.timing;
+            let Some(vblank)=self.router.take(route.crtc)? else {continue;};
+            output.ledger.complete_flip(vblank).map_err(|e|format!("output vblank: {e:?}"))?;
+            if std::time::Instant::now()>=pending.deadline ||
+                !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                    self.card,route.crtc,route.connector,route.original_encoder,pending.fb,
+                    (route.width,route.height),timing.mode,timing.position,
+                )? || std::time::Instant::now()>=pending.deadline {
+                return Err("multi-output KMS completion did not match owned framebuffer or deadline".into());
+            }
+            output.front=pending.fb;
+            output.pending=None;
+            receipts.push(MultiOutputFlipReceipt{connector:route.connector,crtc:route.crtc,
+                framebuffer:pending.fb,generation:pending.generation,vblank});
+        }
+        self.check_deadlines(std::time::Instant::now())?;
+        Ok(receipts)
+    }
+}
