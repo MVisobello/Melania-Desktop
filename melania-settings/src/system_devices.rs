@@ -206,6 +206,19 @@ fn render_volumes(list:&GtkBox,status:&Label){
 }
 pub fn append_storage(parent:&GtkBox){
     let b=section(parent,"Unità rimovibili");
+    let auto=gtk::CheckButton::with_label("Monta automaticamente le nuove unità rimovibili");
+    auto.set_active(melania_config::load().is_ok_and(|prefs|prefs.automount_removable));
+    let auto_status=label("Disponibile nella sessione autonoma autorizzata; mai nelle anteprime. I volumi protetti richiedono il montaggio manuale.");
+    let reply=auto_status.clone();
+    auto.connect_toggled(move |check|{
+        match melania_config::load().and_then(|mut prefs|{
+            prefs.automount_removable=check.is_active();melania_config::save(&prefs)
+        }){
+            Ok(())=>reply.set_text(if check.is_active(){"Montaggio automatico abilitato per la sessione autonoma."}else{"Montaggio automatico disabilitato."}),
+            Err(error)=>reply.set_text(&format!("Impossibile salvare la preferenza: {error}")),
+        }
+    });
+    b.append(&auto);b.append(&auto_status);
     let status=label("Monta, smonta o espelli senza forzare. Le unità sono quelle esposte da GIO nel sistema Linux.");
     let list=GtkBox::new(Orientation::Vertical,6);let refresh=Button::with_label("Aggiorna dispositivi");
     let (target,reply)=(list.clone(),status.clone());
