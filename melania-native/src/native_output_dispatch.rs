@@ -539,6 +539,43 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
 
     pub fn revoked(&self)->bool { self.revoked }
 
+    /// Re-read the complete kernel topology only when no owned flip is
+    /// outstanding. A double snapshot during an asynchronous flip could
+    /// legitimately observe two different FB_IDs. The caller still pumps
+    /// libseat/udev while frames are pending; this is an additional guard
+    /// against a missed connector change or an external modeset on an idle
+    /// output which is not the next output being rendered.
+    pub fn verify_quiescent_topology(&mut self)->Result<bool,String> {
+        if self.revoked {return Err("multi-output DRM epoch revoked".into());}
+        if self.outputs.iter().any(|o|o.pending.is_some()) {return Ok(false);}
+        let result=(||->Result<(),String>{
+            use crate::native_output_topology::{
+                inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch,
+                NativeOutputTopology,
+            };
+            let mut active=self.outputs.iter().map(|output|{
+                let mut route=output.route;
+                route.original_fb=output.front;
+                route
+            }).collect::<Vec<_>>();
+            let mut timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+            let (mut current,mut current_timings)=inspect_stable_active_outputs_with_timings(self.card)?;
+            active.sort_unstable_by_key(|r|u32::from(r.connector));
+            current.active.sort_unstable_by_key(|r|u32::from(r.connector));
+            timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+            current_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+            verify_unchanged_scanout_epoch(
+                &NativeOutputTopology{active},&timings,&current,&current_timings)
+        })();
+        match result {
+            Ok(())=>Ok(true),
+            Err(error)=>{
+                self.revoke();
+                Err(format!("multi-output topology changed: {error}"))
+            },
+        }
+    }
+
     /// The output IDs requiring a new render, including newer damage on
     /// an output still busy scanning a previous scene generation.
     pub fn dirty_outputs(&self)->Vec<u32> {
@@ -564,6 +601,14 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     pub fn reconfigure_scaled_layout(&mut self,outputs:Vec<crate::output_scale::ScaledOutput>)
         ->Result<bool,String> {
         if self.revoked {return Err("multi-output DRM epoch revoked".into());}
+        // A logical layout change must never let a receipt from an old
+        // placement satisfy a scene barrier created for the new placement.
+        // Apply only at a quiescent boundary; callers may queue the desired
+        // settings and retry after all old flips and callbacks are retired.
+        if self.outputs.iter().any(|o|o.pending.is_some()) {
+            return Err("logical layout change requires a quiescent output set".into());
+        }
+        self.verify_quiescent_topology()?;
         if outputs.len()!=self.outputs.len() ||
             outputs.iter().any(|output|!self.damage.layout().get(output.id)
                 .is_some_and(|rect|(rect.width,rect.height)==
@@ -615,6 +660,9 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             &crate::damage_regions::OutputDamageFrame)->Result<(),String>,
     )->Result<usize,String> {
         self.check_deadlines(std::time::Instant::now())?;
+        // Check ALL outputs before starting a fresh render batch, even
+        // those which have no pending damage and would otherwise be skipped.
+        self.verify_quiescent_topology()?;
         let ready=self.outputs.iter().filter_map(|output|{
             if output.pending.is_some() {return None;}
             let id=u32::from(output.route.connector);
@@ -743,6 +791,9 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
                 framebuffer:pending.fb,generation:pending.generation,vblank});
         }
         self.check_deadlines(std::time::Instant::now())?;
+        // Before exposing the final receipts, verify every now-idle CRTC,
+        // including monitors untouched by this scene generation.
+        self.verify_quiescent_topology()?;
         Ok(receipts)
     }
 }
