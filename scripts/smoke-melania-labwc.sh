@@ -53,6 +53,7 @@ export XDG_DATA_HOME="$temp/data"
 mkdir -m 700 "$temp/desktop"
 printf 'XDG_DESKTOP_DIR="%s"\n' "$temp/desktop" >"$XDG_CONFIG_HOME/user-dirs.dirs"
 printf 'melania desktop placement fixture\n' >"$temp/desktop/placement-probe.txt"
+printf 'second placement fixture\n' >"$temp/desktop/second-probe.txt"
 [[ "$(xdg-user-dir DESKTOP)" == "$temp/desktop" ]]
 export MELANIA_LABWC_SMOKE_OPEN_FILES=1
 export MELANIA_SMOKE_OPEN_START=1
@@ -345,9 +346,48 @@ while True:
             break
     assert time.monotonic()<deadline, "desktop icon drag did not persist its new coordinates"
     time.sleep(.15)
-assert sorted(p.name for p in fixture.iterdir())==["placement-probe.txt"],"desktop rearrangement copied or removed files"
+assert sorted(p.name for p in fixture.iterdir())==["placement-probe.txt","second-probe.txt"],"desktop rearrangement copied or removed files"
 assert (fixture/"placement-probe.txt").read_text()=="melania desktop placement fixture\n"
 print("MELANIA_LABWC_REAL_ICON_PLACEMENT_PASS=true",flush=True)
+def positions():
+    return {bytes.fromhex(n).decode():(int(x),int(y)) for n,x,y in
+            (line.split() for line in paths[0].read_text().splitlines())}
+before=positions()
+# Select both actual icons, then drag the second one. The two icons must
+# move by exactly the same nonzero vector, preserving their relative offset.
+first=before["placement-probe.txt"]
+second=before["second-probe.txt"]
+# Read the actual allocated GTK centers, not a guessed Fixed position:
+# child_position includes the layout transform and does not equal a hitbox.
+deadline=time.monotonic()+5
+while True:
+    centers={}
+    for line in Path(log).read_text().splitlines():
+        if line.startswith("MELANIA_ICON_CENTER "):
+            _,name,x,y=line.split()
+            centers[name]=(int(x),int(y))
+    if len(centers)==2: break
+    assert time.monotonic()<deadline, "missing actual icon hitboxes"
+    time.sleep(.1)
+fx,fy=centers["placement-probe.txt"]
+sx,sy=centers["second-probe.txt"]
+subprocess.run(["xdotool","mousemove",str(fx),str(fy),"click","1",
+                "keydown","Control_L","mousemove",str(sx),str(sy),"click","1",
+                "keyup","Control_L","sleep","0.85",
+                "mousedown","1","sleep","0.2","mousemove",str(sx+25),str(sy+25),
+                "sleep","0.2","mousemove",str(sx+100),str(sy+150),
+                "sleep","0.4","mouseup","1"],check=True,timeout=5)
+deadline=time.monotonic()+6
+while True:
+    after=positions()
+    vectors=[tuple(a-b for a,b in zip(after[name],before[name])) for name in before]
+    if len(vectors)==2 and vectors[0]==vectors[1] and vectors[0]!=(0,0):
+        break
+    assert time.monotonic()<deadline, f"multi-icon drag did not preserve relative arrangement: before={before!r}, after={after!r}, vectors={vectors!r}"
+    time.sleep(.15)
+assert sorted(p.name for p in fixture.iterdir())==["placement-probe.txt","second-probe.txt"]
+assert (fixture/"second-probe.txt").read_text()=="second placement fixture\n"
+print("MELANIA_LABWC_REAL_GROUP_PLACEMENT_PASS=true",flush=True)
 # Restore the same surviving Wayland window for the remaining close tests.
 subprocess.run(["wlrctl","toplevel","focus","state:minimized"],env=guest,check=True,timeout=3)
 deadline=time.monotonic()+5

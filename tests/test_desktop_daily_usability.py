@@ -46,6 +46,23 @@ class DesktopDailyUsability(unittest.TestCase):
         self.assertIn("name.contains(&b'/')",CORE)
         self.assertIn("free_positions_roundtrip_and_clamp",CORE)
         self.assertIn("Scegli una posizione libera",DESKTOP)
+    def test_group_placement_and_panel_item_editor(self):
+        for marker in ("translate_icon_group(&positions,group,path", "pressed_preserve",
+                       "group.iter().all(|p|sources.contains(p))", "group.contains(p)"):
+            self.assertIn(marker,DESKTOP)
+        self.assertIn("group_move_keeps_offsets_and_rejects_collisions",CORE)
+        config=(ROOT/"melania-config/src/lib.rs").read_text()
+        settings=(ROOT/"melania-settings/src/xfce_panel.rs").read_text()
+        for marker in ("PanelLayout","save_panel_layout","load_panel_layout"):
+            self.assertIn(marker,config)
+        self.assertIn("panel_item_editor()",settings)
+        self.assertIn("next.order.swap",settings)
+        self.assertIn("PanelLayout::optional",settings)
+        self.assertIn("trailing.reorder_child_after",PANEL)
+        self.assertIn("layout!=previous_layout",PANEL)
+        smoke=(ROOT/"scripts/smoke-melania-labwc.sh").read_text()
+        self.assertIn("MELANIA_LABWC_REAL_GROUP_PLACEMENT_PASS=true",smoke)
+        self.assertIn("vectors[0]==vectors[1]",smoke)
     def test_snap_menu_uses_defined_regions(self):
         rc=ET.parse(ROOT/"integration/labwc/rc.xml")
         menu=ET.parse(ROOT/"integration/labwc/menu.xml")

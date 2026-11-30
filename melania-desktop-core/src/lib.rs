@@ -147,6 +147,30 @@ pub type IconPositions=std::collections::BTreeMap<PathBuf,(i32,i32)>;
 pub fn clamp_icon_position(x:i32,y:i32,width:i32,height:i32)->(i32,i32){
     (x.clamp(0,width.saturating_sub(116).max(0)),y.clamp(0,height.saturating_sub(118).max(0)))
 }
+/// Translate a selection as a rigid group, clamping the whole bounding
+/// rectangle rather than individual icons. Reject collisions atomically.
+pub fn translate_icon_group(visible:&IconPositions,group:&BTreeSet<PathBuf>,anchor:&Path,
+    target:(i32,i32),width:i32,height:i32)->Option<IconPositions>{
+    if group.is_empty()||group.len()>72||!group.contains(anchor){return None;}
+    let &(ax,ay)=visible.get(anchor)?;
+    let points=group.iter().map(|p|visible.get(p).copied()).collect::<Option<Vec<_>>>()?;
+    let min_x=points.iter().map(|p|p.0).min()?;let max_x=points.iter().map(|p|p.0).max()?;
+    let min_y=points.iter().map(|p|p.1).min()?;let max_y=points.iter().map(|p|p.1).max()?;
+    let max_dx=width.saturating_sub(116).max(0)-max_x;
+    let max_dy=height.saturating_sub(118).max(0)-max_y;
+    if -min_x>max_dx||-min_y>max_dy{return None;}
+    let dx=target.0.saturating_sub(ax).clamp(-min_x,max_dx);
+    let dy=target.1.saturating_sub(ay).clamp(-min_y,max_dy);
+    let mut result=visible.clone();
+    for p in group{
+        let &(x,y)=visible.get(p)?;
+        let dest=(x+dx,y+dy);
+        if visible.iter().any(|(other,&(a,b))|!group.contains(other)&&(a-dest.0).abs()<116&&(b-dest.1).abs()<118){return None;}
+        result.insert(p.clone(),dest);
+    }
+    Some(result)
+}
+
 #[cfg(unix)]
 pub fn load_icon_positions(path:&Path,directory:&Path)->IconPositions{
     use std::{io::Read,os::unix::ffi::OsStringExt};
@@ -195,6 +219,17 @@ mod tests {
     }}
     impl Drop for TestDir { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
 
+    #[test] fn group_move_keeps_offsets_and_rejects_collisions(){
+        let a=PathBuf::from("/a");let b=PathBuf::from("/b");let c=PathBuf::from("/c");
+        let positions=IconPositions::from([(a.clone(),(0,0)),(b.clone(),(0,118)),(c.clone(),(348,0))]);
+        let group=BTreeSet::from([a.clone(),b.clone()]);
+        let moved=translate_icon_group(&positions,&group,&a,(116,50),600,400).unwrap();
+        assert_eq!(moved[&a],(116,50));assert_eq!(moved[&b],(116,168));assert_eq!(moved[&c],(348,0));
+        assert!(translate_icon_group(&positions,&group,&a,(348,0),600,400).is_none());
+        let clamped=translate_icon_group(&positions,&group,&a,(-100,900),600,400).unwrap();
+        assert_eq!(clamped[&b],(0,282));assert_eq!(clamped[&a],(0,164));
+        assert!(translate_icon_group(&positions,&group,&a,(0,0),600,200).is_none());
+    }
     #[test] fn free_positions_roundtrip_and_clamp(){
         let t=TestDir::new();let path=t.0.join("positions");let item=t.0.join("a b");
         let positions=IconPositions::from([(item.clone(),(400,200))]);

@@ -147,22 +147,21 @@ fn reorder_grid(grid:&Fixed,registry:&IconRegistry,directory:&Path){
     if let Some(path)=position_path(){let _=std::fs::remove_file(path);}
     layout_icons(grid,registry,directory);
 }
-thread_local!{static LOCAL_ICON_DRAG:RefCell<Option<PathBuf>>=const{RefCell::new(None)};}
-fn place_icon(grid:&Fixed,registry:&IconRegistry,directory:&Path,path:&Path,x:f64,y:f64,status:&Label)->bool{
+type LocalDrag=(PathBuf,std::collections::BTreeSet<PathBuf>);
+thread_local!{static LOCAL_ICON_DRAG:RefCell<Option<LocalDrag>>=const{RefCell::new(None)};}
+fn place_icon(grid:&Fixed,registry:&IconRegistry,directory:&Path,path:&Path,group:&std::collections::BTreeSet<PathBuf>,x:f64,y:f64,status:&Label)->bool{
     let (w,h)=icon_area(grid);
-    let (x,y)=melania_desktop_core::clamp_icon_position(x as i32-58,y as i32-59,w,h);
+    let target=(x as i32-58,y as i32-59);
     let rows=registry.borrow();
-    let Some((_,icon))=rows.iter().find(|(p,b)|p==path&&b.parent().is_some()) else{return false;};
     let mut positions=melania_desktop_core::IconPositions::new();
     for (p,button) in rows.iter(){
         if button.parent().is_none(){continue;}
         let (a,b)=grid.child_position(button);
-        if p!=path&&(a as i32-x).abs()<116&&(b as i32-y).abs()<118{
-            status.set_text("Scegli una posizione libera.");return false;
-        }
         positions.insert(p.clone(),(a as i32,b as i32));
     }
-    positions.insert(path.to_path_buf(),(x,y));
+    let Some(mut positions)=melania_desktop_core::translate_icon_group(&positions,group,path,target,w,h) else{
+        status.set_text("Scegli una posizione libera per la selezione.");return false;
+    };
     let Some(file)=position_path() else{return false;};
     // Preserve positions of icons temporarily off-screen after an output resize.
     let old=melania_desktop_core::load_icon_positions(&file,directory);
@@ -170,7 +169,7 @@ fn place_icon(grid:&Fixed,registry:&IconRegistry,directory:&Path,path:&Path,x:f6
     if let Err(error)=melania_desktop_core::save_icon_positions(&file,directory,&positions){
         status.set_text(&format!("Posizione: {error}"));return false;
     }
-    grid.move_(icon,f64::from(x),f64::from(y));
+    for (p,icon) in rows.iter(){if group.contains(p){if let Some(&(x,y))=positions.get(p){grid.move_(icon,f64::from(x),f64::from(y));}}}
     true
 }
 
@@ -224,18 +223,29 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
     let selected = selection.clone();
     let icons = registry.clone();
     let feedback = status.clone();
+    let drag_started=Rc::new(Cell::new(false));let preserve_click=Rc::new(Cell::new(false));
+    let pressed_drag=drag_started.clone();let pressed_preserve=preserve_click.clone();
     click.connect_pressed(move |gesture, count, _, _| {
         let additive = gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
-        selected.borrow_mut().select(open_path.clone(), additive);
+        pressed_drag.set(false);
+        let preserve=!additive && count==1 && selected.borrow().is_selected(&open_path) && selected.borrow().len()>1;
+        pressed_preserve.set(preserve);
+        if !preserve{selected.borrow_mut().select(open_path.clone(), additive);}
         let snapshot = selected.borrow();
         for (path, icon) in icons.borrow().iter() {
             if snapshot.is_selected(path) { icon.add_css_class("melania-icon-selected"); }
             else { icon.remove_css_class("melania-icon-selected"); }
         }
-        if count == 2 {
+        if count == 2 && !additive {
             if let Err(error) = Command::new("xdg-open").arg(&open_path).spawn() {
                 feedback.set_text(&format!("Impossibile aprire: {error}"));
             }
+        }
+    });
+    let release_selection=selection.clone();let release_registry=registry.clone();let release_path=path.clone();let release_drag=drag_started.clone();
+    click.connect_released(move |_,count,_,_|{
+        if count==1&&preserve_click.replace(false)&&!release_drag.get(){
+            release_selection.borrow_mut().select(release_path.clone(),false);repaint_selection(&release_selection,&release_registry);
         }
     });
     button.add_controller(click);
@@ -255,7 +265,17 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
         let list = gdk::FileList::from_array(&files);
         Some(gdk::ContentProvider::for_value(&list.to_value()))
     });
-    let local=path.clone();source.connect_drag_begin(move |_,_|LOCAL_ICON_DRAG.with(|d|*d.borrow_mut()=Some(local.clone())));
+    let local=path.clone();let drag_selection=selection.clone();let drag_registry=registry.clone();
+    source.connect_drag_begin(move |_,_|{
+        drag_started.set(true);
+        let selection=drag_selection.borrow();
+        let group=drag_registry.borrow().iter().filter(|(p,b)|b.parent().is_some() && (p==&local||selection.is_selected(p))).map(|(p,_)|p.clone()).collect();
+        if std::env::var_os("MELANIA_SMOKE_OUTSIDE_CLICK").as_deref()==Some(std::ffi::OsStr::new("1")){
+            let count=drag_registry.borrow().iter().filter(|(p,b)|b.parent().is_some() && (p==&local||selection.is_selected(p))).count();
+            eprintln!("MELANIA_DESKTOP_DRAG_SELECTION_COUNT={count}");
+        }
+        LOCAL_ICON_DRAG.with(|d|*d.borrow_mut()=Some((local.clone(),group)));
+    });
     source.connect_drag_end(|_,_,_|LOCAL_ICON_DRAG.with(|d|{d.borrow_mut().take();}));
     button.add_controller(source);
 
@@ -439,10 +459,23 @@ fn build(app: &Application) {
             sources.push(local_path);
         }
         // Only a drag originating in this process may rearrange local icons.
-        if let Some(path)=LOCAL_ICON_DRAG.with(|d|d.borrow().clone()){
-            if sources.iter().any(|p|p==&path){
+        if let Some((path,group))=LOCAL_ICON_DRAG.with(|d|d.borrow().clone()){
+            if group.iter().all(|p|sources.contains(p)){
                 let Some(bounds)=drop_grid.compute_bounds(&drop_overlay) else{return false;};
-                return place_icon(&drop_grid,&drop_registry,&dir_after_drop,&path,x-f64::from(bounds.x()),y-f64::from(bounds.y()),&message_after_drop);
+                let placed=place_icon(&drop_grid,&drop_registry,&dir_after_drop,&path,&group,x-f64::from(bounds.x()),y-f64::from(bounds.y()),&message_after_drop);
+                if placed && std::env::var_os("MELANIA_SMOKE_OUTSIDE_CLICK").as_deref()==Some(std::ffi::OsStr::new("1")){
+                    let registry=drop_registry.clone();let overlay=drop_overlay.clone();
+                    gtk::glib::timeout_add_local_once(Duration::from_millis(200),move ||{
+                        for (path,button) in registry.borrow().iter(){
+                            let Some(name)=path.file_name().and_then(|n|n.to_str()) else{continue;};
+                            if !matches!(name,"placement-probe.txt"|"second-probe.txt"){continue;}
+                            if let Some(bounds)=button.compute_bounds(&overlay){
+                                eprintln!("MELANIA_ICON_CENTER {name} {} {}",(bounds.x()+bounds.width()/2.0) as i32,(bounds.y()+bounds.height()/2.0) as i32);
+                            }
+                        }
+                    });
+                }
+                return placed;
             }
         }
         copy_desktop_async(sources,dir_after_drop.clone(),message_after_drop.clone())

@@ -2150,11 +2150,13 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     bar.append(&trailing);
     // Keep the desktop switcher beside the tray instead of centered on the bar.
     trailing.append(&window_overview());
+    let overview_item=trailing.last_child().expect("overview appended");
     let customize=Button::from_icon_name("preferences-desktop-toolbar-symbolic");customize.add_css_class("melania-tray-button");
     customize.set_tooltip_text(Some("Personalizza barra delle applicazioni"));
     customize.connect_clicked(|_|{let _=Command::new("melania-settings").arg("xfce-panel").spawn();});
     trailing.append(&customize);
     trailing.append(&workspace_switcher());
+    let workspace_item=trailing.last_child().expect("workspace switcher appended");
     // Exact Melania compact symbolic glyphs: no glossy 96px app icon tiles.
     let status=Button::new();status.add_css_class("melania-system");
     status.add_css_class("melania-tray-button");
@@ -2260,6 +2262,7 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     let weak_center=notifications.downgrade();
     let mut previous_indicator=None;
     let weak_notification=notification_button.downgrade();
+    let preview_item=preview.clone();
     glib::timeout_add_local(Duration::from_millis(800),move || {
         let Some(button)=weak_notification.upgrade() else{return glib::ControlFlow::Break;};
         let quiet=melania_config::load().map(|p|p.do_not_disturb).unwrap_or(true);
@@ -2360,6 +2363,35 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         if popup_is_open(&cal){hide_popup_surface(&cal);}else{present_popup_surface(&cal);}
     });
     trailing.append(&clock);
+    // Reorder only the existing built-in controls. Preserve the notification
+    // preview and clock separator as members of their respective groups.
+    let items:Vec<(&str,Vec<gtk::Widget>)>=vec![
+        ("overview",vec![overview_item]),
+        ("settings",vec![customize.upcast()]),
+        ("workspaces",vec![workspace_item]),
+        ("quick",vec![status.upcast()]),
+        ("notifications",vec![preview_item.upcast(),notification_button.upcast()]),
+        ("clock",vec![clock_separator.upcast(),clock.upcast()]),
+    ];
+    let apply_layout=move |layout:&melania_config::PanelLayout|{
+        let mut previous:Option<gtk::Widget>=None;
+        for id in &layout.order{
+            if let Some((_,widgets))=items.iter().find(|(name,_)|*name==id.as_str()){
+                for widget in widgets{
+                    trailing.reorder_child_after(widget,previous.as_ref());
+                    if melania_config::PanelLayout::optional(id){widget.set_visible(layout.visible(id));}
+                    previous=Some(widget.clone());
+                }
+            }
+        }
+    };
+    let mut previous_layout=melania_config::load_panel_layout();
+    apply_layout(&previous_layout);
+    glib::timeout_add_local(Duration::from_millis(800),move ||{
+        let layout=melania_config::load_panel_layout();
+        if layout!=previous_layout{apply_layout(&layout);previous_layout=layout;}
+        glib::ControlFlow::Continue
+    });
     w.set_child(Some(&bar));w
 }
 /// Local private datagram channel: the compositor alone owns the Super key,

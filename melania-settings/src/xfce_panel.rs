@@ -18,6 +18,71 @@ fn row(title:&str,description:&str,control:&impl IsA<gtk::Widget>)->GtkBox {
     wrapper.append(control);
     wrapper
 }
+fn item_name(id:&str)->&str{
+    match id{"overview"=>"Finestre aperte","settings"=>"Impostazioni pannello",
+        "workspaces"=>"Spazi di lavoro","quick"=>"Controlli rapidi",
+        "notifications"=>"Notifiche","clock"=>"Orologio e calendario",_=>id}
+}
+fn render_items(list:&GtkBox,layout:&std::rc::Rc<std::cell::RefCell<melania_config::PanelLayout>>,status:&Label){
+    while let Some(child)=list.first_child(){list.remove(&child);}
+    let snapshot=layout.borrow().clone();
+    for (index,id) in snapshot.order.iter().enumerate(){
+        let wrapper=GtkBox::new(Orientation::Horizontal,8);wrapper.add_css_class("settings-card");
+        let title=label(item_name(id),"settings-row-title");title.set_hexpand(true);wrapper.append(&title);
+        let visible=gtk::CheckButton::new();visible.set_active(snapshot.visible(id));
+        visible.set_sensitive(melania_config::PanelLayout::optional(id));
+        visible.set_tooltip_text(Some(if visible.is_sensitive(){"Mostra elemento"}else{"Controllo essenziale"}));
+        let state=layout.clone();let key=id.clone();let feedback=status.clone();
+        visible.connect_toggled(move |check|{
+            let mut next=state.borrow().clone();
+            next.hidden.retain(|v|v!=&key);
+            if !check.is_active()&&melania_config::PanelLayout::optional(&key){next.hidden.push(key.clone());}
+            match melania_config::save_panel_layout(&next){
+                Ok(())=>{*state.borrow_mut()=next;feedback.set_text("Disposizione aggiornata.");},
+                Err(error)=>feedback.set_text(&format!("Salvataggio: {error}")),
+            }
+        });
+        wrapper.append(&visible);
+        for (glyph,delta,hint) in [("go-up-symbolic",-1,"Sposta prima"),("go-down-symbolic",1,"Sposta dopo")]{
+            let button=Button::from_icon_name(glyph);button.set_tooltip_text(Some(hint));
+            let other=index as i32+delta;
+            button.set_sensitive(other>=0&&(other as usize)<snapshot.order.len());
+            let state=layout.clone();let target=list.clone();let feedback=status.clone();let key=id.clone();
+            button.connect_clicked(move |_|{
+                let mut next=state.borrow().clone();
+                let Some(current)=next.order.iter().position(|v|v==&key) else{return;};
+                let other=current as i32+delta;
+                if other<0||other as usize>=next.order.len(){return;}
+                next.order.swap(current,other as usize);
+                match melania_config::save_panel_layout(&next){
+                    Ok(())=>{*state.borrow_mut()=next;render_items(&target,&state,&feedback);feedback.set_text("Disposizione aggiornata.");},
+                    Err(error)=>feedback.set_text(&format!("Salvataggio: {error}")),
+                }
+            });
+            wrapper.append(&button);
+        }
+        list.append(&wrapper);
+    }
+}
+fn panel_item_editor()->GtkBox{
+    let editor=GtkBox::new(Orientation::Vertical,8);
+    editor.append(&label("Elementi della barra","settings-heading"));
+    editor.append(&label("Cambia l'ordine o nascondi gli elementi facoltativi. Le modifiche sono immediate.","settings-row-description"));
+    let list=GtkBox::new(Orientation::Vertical,6);editor.append(&list);
+    let status=label("","settings-row-description");
+    let state=std::rc::Rc::new(std::cell::RefCell::new(melania_config::load_panel_layout()));
+    render_items(&list,&state,&status);
+    let reset=Button::with_label("Ripristina ordine elementi");reset.add_css_class("settings-save");
+    let target=list.clone();let feedback=status.clone();
+    reset.connect_clicked(move |_|{
+        let defaults=melania_config::PanelLayout::default();
+        match melania_config::save_panel_layout(&defaults){
+            Ok(())=>{*state.borrow_mut()=defaults;render_items(&target,&state,&feedback);feedback.set_text("Ordine originale ripristinato.");},
+            Err(error)=>feedback.set_text(&format!("Ripristino: {error}")),
+        }
+    });
+    editor.append(&reset);editor.append(&status);editor
+}
 pub fn page()->GtkBox {
     let prefs=melania_config::load().unwrap_or_default();
     let body=GtkBox::new(Orientation::Vertical,12);
@@ -70,6 +135,7 @@ pub fn page()->GtkBox {
     action_row.append(&reset);
     body.append(&action_row);
     body.append(&feedback);
+    body.append(&panel_item_editor());
     let info=feedback.clone();
     let h=height.clone();
     let p=position.clone();
