@@ -653,6 +653,7 @@ MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
 MELANIA_NATIVE_PERSISTENT_DIRECT_GPU=YES_DISPOSABLE_QEMU \
 MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM \
 MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
+MELANIA_NATIVE_VM_RETAIN_DMA_RECOVERY=YES_DISPOSABLE_QEMU \
 MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   "$continuous_server" --experimental-wayland-seat < /dev/tty1 \
   > "$direct_persist_server_log" 2>&1 &
@@ -752,6 +753,19 @@ for index in $(seq 1 48); do
     report "MELANIA_QEMU_MIXED_DMA_VERIFIED=$index"
   fi
 done
+# A DMA recovery image is an independent GPU allocation, not a client BO.
+# Require one verified receipt for each actual DMA commit and none for SHM.
+for index in $(seq 1 48); do
+  count="$(grep -c "^MELANIA_NATIVE_DMA_RECOVERY_BACKING_ACK=$index " "$direct_persist_server_log" || true)"
+  if ((index%4==3)); then
+    [[ "$count" == 0 ]] || fatal "SHM_frame_has_DMA_recovery_receipt_$index"
+  else
+    [[ "$count" == 1 ]] || fatal "missing_confirmed_DMA_recovery_backing_$index"
+  fi
+done
+grep -Fqx 'MELANIA_NATIVE_CONFIRMED_DMA_RECOVERY frame=52 windows=0 bytes=0' "$direct_persist_server_log" ||
+  fatal 'DMA_recovery_backings_not_retired_after_window_removal'
+report 'MELANIA_QEMU_REAL_DMA_RECOVERY_BACKINGS_36_COMMITS_PASS=true'
 # Preserve unambiguous per-run evidence for host and artifact auditing.
 for index in $(seq 1 52); do
   grep -Fqx "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=$index" "$direct_persist_server_log"
