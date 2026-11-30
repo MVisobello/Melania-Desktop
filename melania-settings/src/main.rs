@@ -143,6 +143,7 @@ fn refresh_theme(window: &ApplicationWindow, root: &GtkBox, header: &HeaderBar, 
 fn network_page()->GtkBox {
     let network=page("Rete");
     connectivity_controls::append_wifi(&network);
+    connectivity_controls::append_wifi_networks(&network);
     system_integrations::append_tool(&network,system_integrations::Tool::NetworkProfiles);
     let live_network=text("Rilevamento connessioni in corso…","settings-row-description");
     live_network.add_css_class("settings-card");
