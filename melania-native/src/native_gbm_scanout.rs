@@ -1842,7 +1842,7 @@ pub fn qemu_multi_output_gpu_frames(
     card_fd:OwnedFd, mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use rustix::event::{poll,PollFd,PollFlags};
-    use crate::native_output_dispatch::NativeMultiOutputFlips;
+    use crate::native_output_dispatch::{NativeMultiOutputFlips,MultiOutputSceneBarrier};
     let card=DrmDeviceFd::new(DeviceFd::from(card_fd));
     guard()?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
@@ -1943,6 +1943,9 @@ pub fn qemu_multi_output_gpu_frames(
             2=>[first,second].into_iter().collect(),
             _=>[second].into_iter().collect(),
         };
+        let dirty=flips.dirty_outputs().into_iter().collect::<std::collections::BTreeSet<_>>();
+        if dirty!=expected {return Err("unexpected multi-output damage inventory".into());}
+        let mut barrier=MultiOutputSceneBarrier::new(generation,expected.iter().copied())?;
         let windows=[LogicalGpuWindow{texture:&texture,x,y:40,width:160,height:100}];
         let count=flips.render_dirty_outputs(generation,Duration::from_secs(3),|rect,fb,_damage|{
             guard()?;
@@ -1969,8 +1972,12 @@ pub fn qemu_multi_output_gpu_frames(
             Ok(())
         })?;
         if count!=expected.len() {return Err("unexpected number of damaged outputs submitted".into());}
+        let pending=flips.pending_generations().into_iter().collect::<std::collections::BTreeMap<_,_>>();
+        if pending.len()!=expected.len() || expected.iter().any(|id|pending.get(id)!=Some(&generation)) {
+            return Err("multi-output pending generation inventory mismatch".into());
+        }
         let mut completed=std::collections::BTreeSet::new();
-        while completed.len()<count {
+        while !barrier.ready() {
             guard()?;
             flips.check_deadlines(Instant::now())?;
             let readable={
@@ -1989,6 +1996,9 @@ pub fn qemu_multi_output_gpu_frames(
                 if receipt.generation!=generation || !expected.contains(&id) || !completed.insert(id) {
                     return Err("duplicate or foreign multi-output receipt".into());
                 }
+                if !barrier.observe(&receipt) {
+                    return Err("multi-output scene receipt rejected".into());
+                }
                 if presented_buffers.insert(id,receipt.framebuffer)==Some(receipt.framebuffer) {
                     return Err("multi-output renderer reused its visible front buffer".into());
                 }
@@ -1996,7 +2006,9 @@ pub fn qemu_multi_output_gpu_frames(
                     id,receipt.crtc,receipt.framebuffer,generation);
             }
         }
-        if completed!=expected {return Err("multi-output generation not fully confirmed".into());}
+        if completed!=expected || !barrier.ready() || !flips.pending_generations().is_empty() {
+            return Err("multi-output generation not fully confirmed".into());
+        }
         // No changes after the last ACK: no renderer callback or page flip.
         let idle=flips.render_dirty_outputs(generation,Duration::from_secs(3),|_,_,_|
             Err("clean output unexpectedly rendered".into()))?;
