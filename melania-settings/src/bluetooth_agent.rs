@@ -65,6 +65,7 @@ async fn pair(address:String,parent:glib::WeakRef<gtk::Window>,status:gtk::Label
     let objects=call(&bus,&owner,"/","org.freedesktop.DBus.ObjectManager","GetManagedObjects",None,5000).await?
         .get::<(Managed,)>().ok_or("Inventario BlueZ non valido.")?.0;
     let device=device_path(&objects,&address)?;
+    if parent.upgrade().is_none(){return Err("Finestra delle impostazioni chiusa.".into());}
     let node=gio::DBusNodeInfo::for_xml(XML).map_err(|_|"Interfaccia agente non valida.")?;
     let interface=node.lookup_interface("org.bluez.Agent1").ok_or("Interfaccia agente assente.")?;
     let pending=Rc::new(RefCell::new(None::<(gtk::Dialog,gio::DBusMethodInvocation)>));
@@ -178,6 +179,23 @@ mod tests{
         assert!(valid_address("AA:BB:CC:DD:EE:FF"));assert!(!valid_address("--help"));
         assert!(valid_pin("1234"));assert!(!valid_pin(""));assert!(!valid_pin("123\n"));
         assert_eq!(passkey("000123"),Some(123));assert_eq!(passkey("123"),None);assert_eq!(passkey("ABCDEF"),None);
+    }
+    #[test]fn inventory_roundtrip_rejects_ambiguous_or_already_paired(){
+        let path=ObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF").unwrap();
+        let other=ObjectPath::try_from("/org/bluez/hci1/dev_AA_BB_CC_DD_EE_FF").unwrap();
+        let device=|paired:bool|HashMap::from([("org.bluez.Device1".to_string(),HashMap::from([
+            ("Address".to_string(),"AA:BB:CC:DD:EE:FF".to_variant()),
+            ("Paired".to_string(),paired.to_variant()),
+        ]))]);
+        let mut objects=Managed::from([(path.clone(),device(false))]);
+        let wire=(objects.clone(),).to_variant();
+        let decoded=wire.get::<(Managed,)>().unwrap().0;
+        assert_eq!(device_path(&decoded,"aa:bb:cc:dd:ee:ff").unwrap(),path.as_str());
+        assert!(device_path(&decoded,"11:22:33:44:55:66").is_err());
+        objects.insert(other.clone(),device(false));
+        assert!(device_path(&objects,"AA:BB:CC:DD:EE:FF").is_err());
+        objects.remove(&other);objects.insert(path,device(true));
+        assert!(device_path(&objects,"AA:BB:CC:DD:EE:FF").is_err());
     }
     #[test]fn interface_is_parseable(){
         assert!(gio::DBusNodeInfo::for_xml(XML).unwrap().lookup_interface("org.bluez.Agent1").is_some());
