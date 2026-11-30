@@ -320,6 +320,15 @@ impl MultiOutputDamage {
         })
     }
 
+    /// Force a full repaint after an output-local renderer reset or buffer loss.
+    /// Outstanding receipts must not acknowledge this new repaint.
+    pub fn invalidate_output(&mut self, output_id: u32) -> bool {
+        let Some(entry) = self.outputs.get_mut(&output_id) else { return false; };
+        entry.serial = entry.serial.wrapping_add(1);
+        entry.regions.invalidate_all();
+        true
+    }
+
     /// Call ONLY after the real backend has verified this output's flip.
     /// Conservatively retain all regions if newer content arrived meanwhile.
     /// No kernel calls or hardware-readiness claims are made here.
@@ -328,6 +337,8 @@ impl MultiOutputDamage {
         let Some(entry) = self.outputs.get_mut(&frame.output_id) else { return false; };
         if entry.serial != frame.damage_revision || entry.regions.is_clean() { return false; }
         entry.regions.clear_after_presented();
+        // Retire the token even before the next invalidation.
+        entry.serial = entry.serial.wrapping_add(1);
         true
     }
 }
@@ -410,5 +421,32 @@ mod multi_output_tests {
                    vec![DamageRect{x:0,y:0,width:640,height:480}]);
         assert_eq!(d.pending(2).unwrap().rects,
                    vec![DamageRect{x:0,y:0,width:1280,height:800}]);
+    }
+}
+
+#[cfg(test)]
+mod output_reset_tests {
+    use super::*;
+    use crate::output_layout::DisplayRect;
+
+    #[test]
+    fn renderer_reset_retires_in_flight_receipt_even_on_full_damage() {
+        let mut d = MultiOutputDamage::default();
+        d.reconfigure([
+            DisplayRect { id: 1, x: 0, y: 0, width: 800, height: 600 },
+            DisplayRect { id: 2, x: 800, y: 0, width: 800, height: 600 },
+        ]).unwrap();
+        let old = d.pending(1).unwrap();
+        let other = d.pending(2).unwrap();
+        assert!(!d.invalidate_output(999));
+        assert!(d.invalidate_output(1));
+        assert!(!d.confirm_presented(&old));
+        assert_eq!(d.pending(2), Some(other));
+        let fresh = d.pending(1).unwrap();
+        assert!(fresh.full);
+        assert!(d.confirm_presented(&fresh));
+        assert!(d.pending(1).is_none());
+        assert!(d.invalidate_output(1));
+        assert!(!d.confirm_presented(&fresh));
     }
 }
