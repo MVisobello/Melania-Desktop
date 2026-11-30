@@ -530,6 +530,104 @@ cat "$direct_persist_server_log" "$direct_persist_client_log"
 rm -f "$direct_persist_server_log" "$direct_persist_client_log"
 }
 
+run_shm_context_recovery_probe() {
+# Twelve real SHM frames across four XDG roles on the same connection.
+# Require an actual later KMS receipt after EGL context recreation.
+local continuous_server=/mnt/melania-native/melania-native
+local continuous_client=/mnt/melania-native/melania-continuous-client
+[[ -x "$continuous_server" && -x "$continuous_client" ]] || fatal 'persistent_direct_GPU_real_binaries_missing'
+direct_persist_server_log="$(mktemp -t melania-direct-persist-server-XXXXXX)"
+direct_persist_client_log="$(mktemp -t melania-direct-persist-client-XXXXXX)"
+MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
+MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
+MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM \
+MELANIA_NATIVE_CLIENT_DMABUF_KMS=YES_QEMU_VM \
+MELANIA_NATIVE_CLIENT_DMABUF_DOUBLE_GPU=YES_QEMU_VM \
+MELANIA_NATIVE_DIRECT_CLIENT_GBM=YES_QEMU_VM \
+MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
+MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
+MELANIA_NATIVE_PERSISTENT_DIRECT_GPU=YES_DISPOSABLE_QEMU \
+MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM \
+MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
+MELANIA_NATIVE_VM_REBUILD_SHM_CONTEXT=YES_DISPOSABLE_QEMU \
+MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+  "$continuous_server" --experimental-wayland-seat < /dev/tty1 \
+  > "$direct_persist_server_log" 2>&1 &
+direct_persist_server_pid=$!
+direct_persist_socket=''
+for attempt in $(seq 1 300); do
+  direct_persist_socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$direct_persist_server_log" | head -n 1)"
+  [[ -n "$direct_persist_socket" ]] && break
+  kill -0 "$direct_persist_server_pid" 2>/dev/null || break
+  sleep .1
+done
+if [[ -z "$direct_persist_socket" ]] ||
+   ! grep -Fqx 'MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_STARTED=true' "$direct_persist_server_log"; then
+  cat "$direct_persist_server_log"
+  kill -TERM "$direct_persist_server_pid" 2>/dev/null || true
+  fatal 'persistent_direct_GPU_server_not_ready'
+fi
+if ! MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
+  MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF=YES_QEMU_VM \
+  MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF_KMS=YES_QEMU_VM \
+  MELANIA_QEMU_CONTINUOUS_CLIENT_DOUBLE_GPU=YES_QEMU_VM \
+  MELANIA_QEMU_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+  MELANIA_QEMU_PERSISTENT_DIRECT_GPU_CLIENT=YES_QEMU_VM \
+  MELANIA_QEMU_MIXED_SHM_GPU_CLIENT=YES_QEMU_VM \
+  MELANIA_QEMU_SHM_RECOVERY_CLIENT=YES_QEMU_VM \
+  WAYLAND_DISPLAY="$direct_persist_socket" \
+  timeout --signal=TERM --kill-after=3s 240s \
+  "$continuous_client" > "$direct_persist_client_log" 2>&1; then
+  cat "$direct_persist_server_log" "$direct_persist_client_log"
+  kill -TERM "$direct_persist_server_pid" 2>/dev/null || true
+  fatal 'persistent_direct_GPU_client_failed'
+fi
+for attempt in $(seq 1 300); do
+  [[ "$(grep -c '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=' "$direct_persist_server_log" || true)" == 4 ]] && break
+  kill -0 "$direct_persist_server_pid" 2>/dev/null || break
+  sleep .1
+done
+if ! kill -0 "$direct_persist_server_pid" 2>/dev/null; then
+  cat "$direct_persist_server_log" "$direct_persist_client_log"
+  fatal 'SHM_recovery_server_died_before_shutdown'
+fi
+kill -TERM "$direct_persist_server_pid"
+if ! wait "$direct_persist_server_pid"; then
+  cat "$direct_persist_server_log" "$direct_persist_client_log"
+  fatal 'SHM_recovery_rollback_failed'
+fi
+cat "$direct_persist_server_log" "$direct_persist_client_log"
+grep -Fqx 'MELANIA_NATIVE_SHM_EGL_CONTEXT_REBUILT frame=1 windows=1' "$direct_persist_server_log" ||
+  fatal 'SHM_recovery_missing_context_rebuild'
+for index in $(seq 1 12); do
+  grep -Fqx "MELANIA_NATIVE_RETAINED_SHM_KERNEL_ACK=$index" "$direct_persist_server_log" ||
+    fatal "SHM_recovery_missing_kernel_ack_$index"
+  grep -Fqx "MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=$index" "$direct_persist_client_log" ||
+    fatal "SHM_recovery_missing_client_ack_$index"
+  if ((index>1)); then
+    grep -Fqx "MELANIA_NATIVE_SHM_EGL_CONTEXT_ACTIVE_FRAME=$index" "$direct_persist_server_log" ||
+      fatal "SHM_recovery_missing_new_context_frame_$index"
+  fi
+done
+for slot in 1 2 3 4; do
+  grep -Fqx "MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=$slot" "$direct_persist_server_log" ||
+    fatal "SHM_recovery_missing_removal_$slot"
+done
+for marker in   'MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_STOPPED_FRAMES=16'   'MELANIA_NATIVE_RETAINED_GPU_SCENE_ACK=16 windows=0'   'MELANIA_NATIVE_GPU_ROLLING_IMPORTS_STAGED=0'   'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true'   'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true'; do
+  grep -Fqx "$marker" "$direct_persist_server_log" || fatal "SHM_recovery_missing_$marker"
+done
+grep -Fqx 'MELANIA_QEMU_SHM_RECOVERY_CLIENT_12_ACKS=true' "$direct_persist_client_log" ||
+  fatal 'SHM_recovery_missing_client_completion'
+report 'MELANIA_QEMU_REAL_SHM_EGL_REBUILD_12_CLIENT_ACKS_PASS=true'
+rm -f "$direct_persist_server_log" "$direct_persist_client_log"
+}
+
 run_mixed_retained_gpu_probe() {
 # Separate mixed retained GPU proof: 36 actual DMA-BUF and 12 wl_shm commits.
 # This acceptance is separate from the finite fixture and the SHM GPU path.
@@ -703,6 +801,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ]]; then
     run_retained_gpu_probe
     run_persistent_direct_gpu_probe
     run_mixed_retained_gpu_probe
+    run_shm_context_recovery_probe
     report 'MELANIA_QEMU_FOCUSED_RETAINED_GPU_PASS=true'
   else
     run_direct_gpu_probe
