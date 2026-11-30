@@ -208,6 +208,20 @@ fn terminate_owned_labwc(){
     }
 }
 
+/// Select only known installed authentication agents. No shell, sudo,
+/// pkexec or credential collection; Polkit/PAM remains the authority.
+/// Never register an agent for the host while running nested.
+fn polkit_agent(nested:bool,authorized:bool,exists:impl Fn(&Path)->bool)->Option<PathBuf>{
+    if nested||!authorized{return None;}
+    [
+        "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1",
+        "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1",
+        "/usr/lib/mate-polkit/polkit-mate-authentication-agent-1",
+        "/usr/libexec/polkit-mate-authentication-agent-1",
+        "/usr/bin/lxqt-policykit-agent",
+        "/usr/bin/mate-polkit",
+    ].iter().map(PathBuf::from).find(|path|exists(path))
+}
 fn run()->Result<(),String>{
     if unsafe{libc::geteuid()}==0 {return Err("refusing to supervise a root session".into());}
     let labwc=labwc_owned_pid()?;
@@ -230,6 +244,13 @@ fn run()->Result<(),String>{
         Service::new("panel",bin.join("melania-panel"),vec![],Policy::RecoverCritical),
         Service::new("notify",bin.join("melania-notifyd"),vec![],Policy::RecoverOptional),
     ];
+    if let Some(agent)=polkit_agent(nested,
+        env::var("MELANIA_ALLOW_HOST_POWER_ACTIONS").as_deref()==Ok("1"),
+        |p|fs::metadata(p).is_ok_and(|m|m.is_file()&&m.uid()==0&&m.permissions().mode()&0o111!=0&&m.permissions().mode()&0o022==0)){
+        services.push(Service::new("polkit-agent",agent,vec![],Policy::RecoverOptional));
+    }else if !nested{
+        eprintln!("MELANIA_POLKIT_AGENT_UNAVAILABLE=true");
+    }
     if !nested{
         services.push(Service::new("idle",bin.join("melania-sessionctl"),
             vec!["idle".into()],Policy::FailClosed));
