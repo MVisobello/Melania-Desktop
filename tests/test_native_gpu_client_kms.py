@@ -311,9 +311,9 @@ class RealClientDmabufToKms(unittest.TestCase):
 
     def test_gpu_role_close_removes_texture_and_requires_real_13th_frame(self):
         gbm=(ROOT/"melania-native/src/native_gbm_scanout.rs").read_text()
-        close=BRIDGE.split("fn toplevel_destroyed(",1)[1]
+        close=BRIDGE.split("fn retire_native_window(",1)[1]
         self.assertIn("self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Remove))",close)
-        close=close.split("fn grab(&mut self",1)[0]
+        close=close.split("impl CompositorHandler for BridgeState",1)[0]
         self.assertLess(close.index("self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Remove))"),
                         close.index("if removed || popup_damage || gpu_removed {"))
         self.assertLess(close.index("if removed || popup_damage || gpu_removed {"),
@@ -330,7 +330,7 @@ class RealClientDmabufToKms(unittest.TestCase):
                         poll.index('publish_verified_crtc_receipt(Path::new("/run/melania-native-qemu/retained-gpu-close-acked"))'))
 
     def test_gpu_slot_retirement_is_bound_to_real_removal_ticket(self):
-        close=BRIDGE.split("fn toplevel_destroyed(",1)[1].split("fn grab(&mut self",1)[0]
+        close=BRIDGE.split("fn retire_native_window(",1)[1].split("impl CompositorHandler for BridgeState",1)[0]
         submit=BRIDGE.split("fn try_submit_continuous_frame(",1)[1].split("fn poll_continuous_kms(",1)[0]
         poll=BRIDGE.split("fn poll_continuous_kms(",1)[1].split("fn begin_generation_proof(",1)[0]
         self.assertLess(close.index("begin_retirement(&surface)"),
@@ -346,7 +346,7 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=2",GUEST)
 
     def test_persistent_gpu_removals_are_dequeued_as_separate_generations(self):
-        close=BRIDGE.split("fn toplevel_destroyed(",1)[1].split("fn grab(&mut self",1)[0]
+        close=BRIDGE.split("fn retire_native_window(",1)[1].split("impl CompositorHandler for BridgeState",1)[0]
         submit=BRIDGE.split("fn try_submit_continuous_frame(",1)[1].split("fn poll_continuous_kms(",1)[0]
         self.assertLess(close.index("begin_retirement(&surface)"),
                         close.index("direct_gpu_removal_queue.enqueue(slot)"))
