@@ -647,12 +647,15 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
    ! grep -q '^MELANIA_QEMU_NATIVE_CLIENT_WINDOW_SCANOUT_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_LIVE_KMS_RENDERING=false' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_USB_INPUT_INJECTED=true' "$report/qmp-input.log" ||
+   ! grep -q '^MELANIA_QEMU_NATIVE_LOCK_INPUT_INJECTED=true' "$report/qmp-input.log" ||
    ! grep -q '^MELANIA_NATIVE_WAYLAND_CLIENT_READY=true' "$serial" ||
    ! grep -Eq '^MELANIA_NATIVE_WAYLAND_CLIENT_KEY_PRESSES=[1-9]' "$serial" ||
    ! grep -Eq '^MELANIA_NATIVE_WAYLAND_CLIENT_POINTER_PRESSES=[1-9]' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_WAYLAND_CLIENT_INPUT_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_WAYLAND_INPUT_FORWARDED=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_WAYLAND_INPUT_PASS=true' "$serial" ||
+   ! grep -q '^MELANIA_QEMU_NATIVE_LOCK_INPUT_ISOLATION_PASS=true' "$serial" ||
+   ! grep -q '^MELANIA_NATIVE_LOCK_INPUT_CLIENT_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_XDG_CONFIGURE_ACK=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_LAYER_CONFIGURE_ACK=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_SHELL_PROTOCOL_CLIENT_PASS=true' "$serial" ||
