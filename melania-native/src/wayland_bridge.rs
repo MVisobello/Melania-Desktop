@@ -513,7 +513,8 @@ impl BridgeState {
             // resized buffer. Other windows may still change visibility.
             let eligible=self.gpu_visibility_queue.iter().find(|(slot,_)|
                 self.known_window_surfaces.get(**slot).is_some_and(|surface|
-                    !self.gpu_resize_pending.as_ref().is_some_and(|(role,_,_,_)|role==surface)))
+                    !self.gpu_resize_pending.as_ref().is_some_and(|(role,_,_,_)|role==surface) &&
+                    !self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|role==surface)))
                 .map(|(slot,visible)|(*slot,*visible));
             if let Some((slot,visible))=eligible {
                 self.gpu_visibility_queue.remove(&slot);
