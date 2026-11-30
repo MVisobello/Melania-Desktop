@@ -112,6 +112,13 @@ fn launch_all()->Result<(),String>{
             eprintln!("MELANIA_AUTOSTART_INVALID={id}");
             failed+=1;continue;
         };
+        // The supervisor owns known system authentication agents; avoid
+        // a second registration via XDG autostart. Never stop another agent.
+        if env::var("MELANIA_SUPERVISED_POLKIT").as_deref()==Ok("1") &&
+            info.executable().file_name().and_then(|n|n.to_str()).is_some_and(|name|matches!(name,
+                "polkit-gnome-authentication-agent-1"|"polkit-mate-authentication-agent-1"|"lxqt-policykit-agent"|"mate-polkit")){
+            continue;
+        }
         if let Err(error)=info.launch(&[],None::<&gio::AppLaunchContext>){
             eprintln!("MELANIA_AUTOSTART_LAUNCH_ERROR={id}: {error}");
             failed+=1;
