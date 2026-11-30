@@ -194,6 +194,11 @@ struct BridgeState {
     gpu_forwarded_left:Option<WlSurface>,
     gpu_resize_pending:Option<(WlSurface,Serial,GpuRect,bool)>,
     gpu_resize_latest:Option<(u64,GpuRect,bool)>,
+    gpu_restore_rects:std::collections::BTreeMap<u64,GpuRect>,
+    // Mode to publish in the next XDG configure; geometry still waits for
+    // the actual acknowledged, correctly-sized buffer and KMS presentation.
+    gpu_managed_configure:Option<(u64,bool)>,
+    gpu_visibility_queue:std::collections::BTreeMap<u64,bool>,
     gpu_forwarded_keys:BTreeSet<u32>,
     direct_gpu_slots:std::collections::BTreeSet<u64>,
     direct_gpu_removal_inflight:Option<u64>,
@@ -494,6 +499,41 @@ impl BridgeState {
                 self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Remove));
                 self.multi_scene.note_external_gpu_frame();
                 self.note_scene_change();
+            }
+        }
+        if self.persistent_gpu_resize() && self.direct_gpu_pending.is_none() {
+            // Do not hide a surface while its configure is awaiting a
+            // resized buffer. Other windows may still change visibility.
+            let eligible=self.gpu_visibility_queue.iter().find(|(slot,_)|
+                self.known_window_surfaces.get(**slot).is_some_and(|surface|
+                    !self.gpu_resize_pending.as_ref().is_some_and(|(role,_,_,_)|role==surface)))
+                .map(|(slot,visible)|(*slot,*visible));
+            if let Some((slot,visible))=eligible {
+                self.gpu_visibility_queue.remove(&slot);
+                if self.direct_gpu_layout.set_visible(slot,visible)==Ok(true) {
+                    if !visible {
+                        if self.window_interaction.active_key()==Some(slot) {self.window_interaction.cancel();}
+                        if let Some(surface)=self.known_window_surfaces.get(slot).cloned() {
+                            if self.last_xdg_press.as_ref().is_some_and(|(role,_)|role==&surface) {
+                                self.last_xdg_press=None;
+                            }
+                            if self.focused.as_ref()==Some(&surface) {
+                                let keyboard=self.seat.get_keyboard().expect("keyboard");
+                                keyboard.set_focus(self,None,SERIAL_COUNTER.next_serial());
+                                self.focused=None;
+                            }
+                            let pointer=self.seat.get_pointer().expect("pointer");
+                            let point=self.pointer_position;
+                            let target=self.pointer_target(point);
+                            pointer.motion(self,target,&MotionEvent{location:point,
+                                serial:SERIAL_COUNTER.next_serial(),time:0});
+                            pointer.frame(self);
+                        }
+                    }
+                    self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Visibility{visible}));
+                    self.multi_scene.note_external_gpu_frame();
+                    self.note_scene_change();
+                }
             }
         }
         if self.persistent_kms_mode && self.direct_gpu_sender.is_some() &&
@@ -938,6 +978,13 @@ impl BridgeState {
             }
         }
         if let Some((slot,visible))=self.direct_gpu_visibility_inflight.take() {
+            if self.persistent_gpu_resize() {
+                if self.known_window_surfaces.get(slot).is_none() &&
+                    !self.known_window_surfaces.is_retiring(slot) {
+                    return Err("persistent GPU visibility ACK lost its role reservation".into());
+                }
+                println!("MELANIA_NATIVE_PERSISTENT_GPU_VISIBILITY_ACK={} slot={slot} visible={visible}",self.continuous_frame_count);
+            } else {
             if !self.gpu_visibility_probe() || slot!=1 ||
                 self.continuous_frame_count!=(if visible {17} else {16}) ||
                 self.frame_callback_count!=12 ||
@@ -948,6 +995,7 @@ impl BridgeState {
             println!("MELANIA_NATIVE_RETAINED_GPU_VISIBILITY_ACK={} slot={} visible={}",self.continuous_frame_count,slot,visible);
             if visible {
                 publish_verified_crtc_receipt(Path::new("/run/melania-native-qemu/retained-gpu-visibility-acked"))?;
+            }
             }
         }
         if let Some(slot)=self.direct_gpu_raise_inflight.take() {
@@ -1071,8 +1119,14 @@ impl BridgeState {
         }
         let Some(top)=self.xdg_shell.toplevel_surfaces().iter()
             .find(|top|top.wl_surface()==&surface).cloned() else{return;};
+        let managed=self.gpu_managed_configure.filter(|(id,_)|*id==slot);
+        if managed.is_some() {self.gpu_managed_configure=None;}
         let unchanged=self.direct_gpu_layout.geometry(slot)==Some(target);
         top.with_pending_state(|pending|{
+            if let Some((_,maximized))=managed {
+                if maximized {pending.states.set(xdg_toplevel::State::Maximized);}
+                else {pending.states.unset(xdg_toplevel::State::Maximized);}
+            }
             pending.size=Some((target.width,target.height).into());
             if finished {pending.states.unset(xdg_toplevel::State::Resizing);}
             else {pending.states.set(xdg_toplevel::State::Resizing);}
@@ -1085,6 +1139,66 @@ impl BridgeState {
         self.gpu_resize_pending=Some((surface,serial,target,false));
         println!("MELANIA_NATIVE_GPU_XDG_RESIZE_CONFIGURE={slot} {}x{}",target.width,target.height);
     }
+    fn request_gpu_managed_geometry(&mut self,slot:u64,mode:Option<EdgeDrop>) {
+        if !self.persistent_gpu_resize() || !self.lifecycle.seat_active() ||
+            self.native_presentation_guard.permanently_revoked() ||
+            self.gpu_resize_pending.is_some() || self.gpu_resize_latest.is_some() ||
+            self.window_interaction.active_key().is_some() ||
+            self.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+            self.known_window_surfaces.get(slot).is_none() {return;}
+        let Some(current)=self.direct_gpu_layout.geometry(slot) else{return;};
+        let (target,maximized)=match mode {
+            Some(mode)=>{
+                let zone=match mode {EdgeDrop::Maximize=>None,EdgeDrop::Snap(zone)=>Some(zone)};
+                let Some(target)=melania_native::retained_gpu_layout::gpu_managed_target(zone) else{return;};
+                if current==target {return;}
+                self.gpu_restore_rects.entry(slot).or_insert(current);
+                (target,matches!(mode,EdgeDrop::Maximize))
+            },
+            None=>{
+                let Some(target)=self.gpu_restore_rects.remove(&slot) else{return;};
+                (target,false)
+            }
+        };
+        self.gpu_managed_configure=Some((slot,maximized));
+        self.gpu_resize_latest=Some((slot,target,true));
+        self.gpu_resize_flush();
+    }
+
+    fn request_gpu_visibility(&mut self,slot:u64,visible:bool) {
+        if !self.persistent_gpu_resize() || !self.lifecycle.seat_active() ||
+            self.native_presentation_guard.permanently_revoked() ||
+            self.known_window_surfaces.get(slot).is_none() {return;}
+        self.gpu_visibility_queue.insert(slot,visible);
+        if let Err(error)=self.submit_continuous_frame() {
+            eprintln!("persistent GPU visibility submission failed: {error}");
+        }
+    }
+
+    fn persistent_gpu_shortcut(&mut self,code:Option<u32>,pressed:bool)->bool {
+        let action=self.snap_keys.event(code,pressed);
+        if matches!(action,SnapKeyAction::Forward) {return true;}
+        let slot=self.focused.as_ref().and_then(|surface|self.known_window_surfaces.id_of(surface))
+            .or(self.direct_gpu_selected);
+        let Some(slot)=slot else{return false;};
+        match action {
+            SnapKeyAction::Snap(zone)=>self.request_gpu_managed_geometry(slot,Some(EdgeDrop::Snap(zone))),
+            SnapKeyAction::Maximize=>{
+                if self.direct_gpu_layout.is_visible(slot)==Some(false) {
+                    self.request_gpu_visibility(slot,true);
+                } else {self.request_gpu_managed_geometry(slot,Some(EdgeDrop::Maximize));}
+            },
+            SnapKeyAction::Restore=>self.request_gpu_managed_geometry(slot,None),
+            SnapKeyAction::RestoreOrMinimize=>{
+                if self.gpu_restore_rects.contains_key(&slot) {
+                    self.request_gpu_managed_geometry(slot,None);
+                } else {self.request_gpu_visibility(slot,false);}
+            },
+            _=>{},
+        }
+        false
+    }
+
     fn gpu_stack_probe(&self)->bool {
         self.gpu_resize_probe() || (self.direct_gpu_sender.is_some() && self.continuous_frame_target==19 &&
         std::env::var("MELANIA_NATIVE_DIRECT_GPU_MOVE").as_deref()==Ok("STACK_QEMU_VM"))
@@ -1253,6 +1367,12 @@ impl BridgeState {
             }
             return;
         }
+        let snap=if self.persistent_gpu_resize() &&
+            matches!(self.window_interaction.active_kind(),Some(InteractionKind::Move)) {
+            self.window_interaction.active_key().and_then(|slot|
+                edge_drop_target(point.x,point.y,WindowRect{x:0,y:0,width:1280,height:800},
+                    1280,800,24).map(|mode|(slot,mode)))
+        } else {None};
         // Preserve the final position even when release follows a burst of
         // motion. An unchanged release cannot create another KMS frame.
         if self.gpu_resize_can_submit() &&
@@ -1264,6 +1384,7 @@ impl BridgeState {
         }
         self.window_interaction.end();
         self.last_xdg_press=None;
+        if let Some((slot,mode))=snap {self.request_gpu_managed_geometry(slot,Some(mode));}
         if self.gpu_forwarded_left.take().is_some() {
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.button(self,&ButtonEvent{
@@ -2807,6 +2928,7 @@ impl BridgeState {
 fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
     state.gpu_resize_pending.take();
     state.gpu_resize_latest=None;
+            state.gpu_restore_rects.clear();state.gpu_managed_configure=None;state.gpu_visibility_queue.clear();
     state.direct_gpu_pending.take();
     state.direct_gpu_clients.revoke();
     state.direct_gpu_shm_waiting.clear();
@@ -3922,7 +4044,8 @@ impl XdgShellHandler for BridgeState {
                 !take_xdg_pointer_press(&mut self.last_xdg_press,surface,serial) ||
                 self.window_interaction.active_key().is_some() {return;}
             let Some(key)=self.known_window_surfaces.id_of(surface) else{return;};
-            if self.direct_gpu_layout.is_visible(key)!=Some(true) {return;}
+            if self.direct_gpu_layout.is_visible(key)!=Some(true) ||
+                (self.persistent_gpu_resize() && self.gpu_restore_rects.contains_key(&key)) {return;}
             let Some(rect)=self.direct_gpu_layout.geometry(key) else{return;};
             if self.window_interaction.begin(key,WindowRect{x:rect.x,y:rect.y,width:rect.width,height:rect.height},
                 self.pointer_position.x,self.pointer_position.y,InteractionKind::Move) {
@@ -3981,7 +4104,8 @@ impl XdgShellHandler for BridgeState {
                 self.gpu_resize_pending.is_some() || self.continuous_inflight.is_some() ||
                 self.direct_gpu_pending.is_some() || self.window_interaction.active_key().is_some() {return;}
             let Some(key)=self.known_window_surfaces.id_of(surface) else{return;};
-            if self.direct_gpu_layout.is_visible(key)!=Some(true) {return;}
+            if self.direct_gpu_layout.is_visible(key)!=Some(true) ||
+                (self.persistent_gpu_resize() && self.gpu_restore_rects.contains_key(&key)) {return;}
             let Some(rect)=self.direct_gpu_layout.geometry(key) else{return;};
             if self.window_interaction.begin(key,WindowRect{x:rect.x,y:rect.y,width:rect.width,height:rect.height},
                 self.pointer_position.x,self.pointer_position.y,InteractionKind::Resize(direction)) {
@@ -4018,9 +4142,21 @@ impl XdgShellHandler for BridgeState {
         }
     }
     fn maximize_request(&mut self,top:ToplevelSurface) {
+        if self.persistent_gpu_resize() {
+            if let Some(slot)=self.known_window_surfaces.id_of(top.wl_surface()) {
+                self.request_gpu_managed_geometry(slot,Some(EdgeDrop::Maximize));
+            }
+            return;
+        }
         self.request_managed_maximize(top,true);
     }
     fn unmaximize_request(&mut self,top:ToplevelSurface) {
+        if self.persistent_gpu_resize() {
+            if let Some(slot)=self.known_window_surfaces.id_of(top.wl_surface()) {
+                self.request_gpu_managed_geometry(slot,None);
+            }
+            return;
+        }
         self.request_managed_maximize(top,false);
     }
     fn fullscreen_request(&mut self,top:ToplevelSurface,_:Option<WlOutput>) {
@@ -4030,6 +4166,13 @@ impl XdgShellHandler for BridgeState {
         self.request_managed_fullscreen(top,false);
     }
     fn minimize_request(&mut self,top:ToplevelSurface){
+        if self.persistent_gpu_resize() {
+            if let Some(slot)=self.known_window_surfaces.id_of(top.wl_surface()) {
+                self.direct_gpu_selected=Some(slot);
+                self.request_gpu_visibility(slot,false);
+            }
+            return;
+        }
         if !self.managed_xdg_mode {return;}
         let surface=top.wl_surface().clone();
         let Some((_,model))=self.managed_windows.iter_mut()
@@ -4164,6 +4307,11 @@ impl XdgShellHandler for BridgeState {
         // destroyed XDG role must explicitly retire its independent texture.
         let mut gpu_removed=false;
         if let Some(slot)=parent_key {
+            self.gpu_restore_rects.remove(&slot);
+            self.gpu_visibility_queue.remove(&slot);
+            if self.gpu_managed_configure.is_some_and(|(id,_)|id==slot) {
+                self.gpu_managed_configure=None;
+            }
             if self.direct_gpu_slots.remove(&slot) && reserve_gpu_slot {
                 println!("MELANIA_NATIVE_GPU_ROLE_SLOT_RESERVED={slot}");
                 if !self.persistent_kms_mode && self.direct_gpu_pending.is_some() {
@@ -4476,6 +4624,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.pointer_buttons_held.clear();
             state.gpu_resize_pending=None;
             state.gpu_resize_latest=None;
+            state.gpu_restore_rects.clear();state.gpu_managed_configure=None;state.gpu_visibility_queue.clear();
             state.gpu_forwarded_left=None;
             state.gpu_forwarded_keys.clear();
             state.last_xdg_press=None;
@@ -4509,6 +4658,23 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 let _=std::io::stdout().flush();
             }
             if !device_registered {return;}
+            if state.persistent_gpu_resize() {
+                let pressed=event.state()==KeyState::Pressed;
+                let code=u32::from(event.key_code());
+                let forward=state.persistent_gpu_shortcut(code.checked_sub(8),pressed);
+                let visible=state.focused.as_ref().and_then(|surface|
+                    state.known_window_surfaces.id_of(surface)).is_some_and(|slot|
+                    state.direct_gpu_layout.is_visible(slot)==Some(true));
+                let deliver=if pressed {forward && visible && state.gpu_forwarded_keys.insert(code)}
+                    else {state.gpu_forwarded_keys.remove(&code)};
+                if deliver {
+                    let keyboard=state.seat.get_keyboard().expect("keyboard");
+                    keyboard.input::<(),_>(state,event.key_code(),event.state(),
+                        SERIAL_COUNTER.next_serial(),event.time_msec(),|_,_,_|FilterResult::Forward);
+                    state.delivered_keys+=1;
+                }
+                return;
+            }
             if state.gpu_visibility_probe() {
                 let pressed=event.state()==KeyState::Pressed;
                 let code=u32::from(event.key_code());
@@ -5203,6 +5369,7 @@ fn revoke_wayland_input_for_lost_seat(state:&mut BridgeState) {
     state.pointer_buttons_held.clear();
     state.gpu_resize_pending=None;
             state.gpu_resize_latest=None;
+            state.gpu_restore_rects.clear();state.gpu_managed_configure=None;state.gpu_visibility_queue.clear();
             state.gpu_forwarded_left=None;
     state.gpu_forwarded_keys.clear();
     state.last_xdg_press=None;
@@ -5322,6 +5489,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         direct_gpu_layout:Default::default(),direct_gpu_move_inflight:None,
         direct_gpu_visibility_inflight:None,direct_gpu_selected:None,direct_gpu_raise_inflight:None,
         gpu_forwarded_left:None,gpu_forwarded_keys:BTreeSet::new(),gpu_resize_pending:None,gpu_resize_latest:None,
+        gpu_restore_rects:Default::default(),gpu_managed_configure:None,gpu_visibility_queue:Default::default(),
         data_device:DataDeviceState::new::<BridgeState>(&handle),
         primary_selection:PrimarySelectionState::new::<BridgeState>(&handle),
         display_handle:handle.clone(),
