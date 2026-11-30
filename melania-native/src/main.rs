@@ -944,6 +944,15 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
     }
     let (mut session,notifier)=LibSeatSession::new()?;
     let udev=UdevBackend::new(session.seat())?;
+    let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
+        udev.device_list().map(|(id,path)|(id as u64,path.to_path_buf())));
+    let path=watch.single_primary_card().map_err(|error|
+        format!("multi-output primary DRM discovery: {error:?}"))?.to_path_buf();
+    let cycles=match env::var("MELANIA_NATIVE_VM_MULTI_OUTPUT_REACQUIRE").as_deref() {
+        Err(env::VarError::NotPresent)=>1,
+        Ok("YES_DISPOSABLE_QEMU")=>2,
+        _=>return Err("invalid multi-output reacquire opt-in".into()),
+    };
     let mut valid=session.is_active();
     let mut events=calloop::EventLoop::<bool>::try_new()?;
     events.handle().insert_source(notifier,|event,_,valid|{
@@ -954,29 +963,70 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
     if !valid || !session.is_active() {
         return Err("multi-output probe requires active stable libseat epoch".into());
     }
-    let path=Path::new("/dev/dri/card0");
-    let fd=session.open(path,OFlags::RDWR|OFlags::CLOEXEC|OFlags::NOCTTY|OFlags::NONBLOCK)?;
-    let work=(||->Result<(),Box<dyn Error>> {
-        let node=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(path,&fd,None)?;
-        let cloned=fd.try_clone()?;
-        melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(cloned,||{
-            events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
+    let mut original_node=None;
+    let mut original_topology=None;
+    for cycle in 1..=cycles {
+        events.dispatch(Some(Duration::ZERO),&mut valid)?;
+        if !valid || !session.is_active() {
+            return Err("multi-output acquisition revoked before fresh DRM open".into());
+        }
+        let fd=session.open(&path,OFlags::RDWR|OFlags::CLOEXEC|OFlags::NOCTTY|OFlags::NONBLOCK)?;
+        let work=(||->Result<(),Box<dyn Error>> {
+            let node=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &path,&fd,original_node)?;
+            original_node=Some(node);
+            // Capture the kernel baseline from this freshly acquired FD;
+            // do not carry a framebuffer, event router or GBM object over
+            // from the previous acquisition.
+            let card=DrmDeviceFd::new(DeviceFd::from(fd.try_clone()?));
+            let (routes,timings)=melania_native::native_output_topology::
+                inspect_stable_active_outputs_with_timings(&card)?;
+            if let Some((before,before_timings))=&original_topology {
+                melania_native::native_output_topology::verify_unchanged_scanout_epoch(
+                    before,before_timings,&routes,&timings)?;
+            } else {
+                original_topology=Some((routes.clone(),timings.clone()));
+            }
+            drop(card);
+            melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(fd.try_clone()?,||{
+                events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
+                if !valid || !session.is_active() {
+                    valid=false;
+                    return Err("multi-output libseat/udev epoch revoked".into());
+                }
+                if let Err(error)=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                    &path,&fd,Some(node)) {
+                    valid=false;
+                    return Err(error.to_string());
+                }
+                Ok(())
+            })?;
+            events.dispatch(Some(Duration::ZERO),&mut valid)?;
             if !valid || !session.is_active() {
-                valid=false;
-                return Err("multi-output libseat/udev epoch revoked".into());
+                return Err("multi-output seat lost after GPU rollback".into());
             }
-            if let Err(error)=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-                path,&fd,Some(node)) {
-                valid=false;
-                return Err(error.to_string());
-            }
+            let card=DrmDeviceFd::new(DeviceFd::from(fd.try_clone()?));
+            let (restored,restored_timings)=melania_native::native_output_topology::
+                inspect_stable_active_outputs_with_timings(&card)?;
+            melania_native::native_output_topology::verify_unchanged_scanout_epoch(
+                &routes,&timings,&restored,&restored_timings)?;
+            melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &path,&fd,Some(node))?;
             Ok(())
-        })
-    })();
-    let released=session.close(fd);
-    println!("MELANIA_NATIVE_MULTI_OUTPUT_LIBSEAT_RELEASED={}",released.is_ok());
-    released?;
-    work?;
+        })();
+        // Always release the original libseat-owned descriptor, even
+        // after a failed allocation, scanout, or baseline verification.
+        let released=session.close(fd);
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_LIBSEAT_RELEASED={}",released.is_ok());
+        released?;
+        work?;
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_ACQUISITION_VERIFIED={cycle}");
+    }
+    if cycles==2 {
+        // This is a real FD/GBM recreation test, NOT a VT pause or resume.
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_QEMU_REACQUIRE_PASS=true");
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_ACTUAL_VT_RESUME_VERIFIED=false");
+    }
     println!("NATIVE_SESSION_READY=false");
     Ok(())
 }
