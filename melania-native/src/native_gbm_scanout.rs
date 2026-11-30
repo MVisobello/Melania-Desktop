@@ -22,7 +22,7 @@ use smithay::backend::{
 };
 use smithay::utils::{DeviceFd, Rectangle, Transform};
 use std::{
-    error::Error, io::{Read,Write}, os::{fd::OwnedFd,unix::net::UnixStream},
+    error::Error, io::Write, os::{fd::OwnedFd,unix::net::UnixStream},
     thread, time::{Duration, Instant},
 };
 
@@ -42,6 +42,75 @@ pub fn upload_retained_shm_texture(
         return Err("retained SHM upload texture dimensions differ from source".into());
     }
     Ok(texture)
+}
+
+/// A GPU client update travels on a second channel. Its wait must not
+/// suspend DRM ownership checks or extend the finite transport deadline.
+fn receive_gpu_update_guarded<T>(
+    receiver: &std::sync::mpsc::Receiver<T>,
+    deadline: Instant,
+    mut guard: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<T> {
+    use std::{io::{Error,ErrorKind},sync::mpsc::RecvTimeoutError};
+    loop {
+        guard()?;
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut,"GPU update channel deadline exceeded"));
+        }
+        match receiver.recv_timeout(remaining.min(
+            crate::native_persistent_frame_receive::IDLE_OWNERSHIP_POLL
+        )) {
+            Ok(update)=>{
+                guard()?;
+                if Instant::now()>=deadline {
+                    return Err(Error::new(ErrorKind::TimedOut,"GPU update received after deadline"));
+                }
+                return Ok(update);
+            }
+            Err(RecvTimeoutError::Timeout)=>continue,
+            Err(RecvTimeoutError::Disconnected)=>return Err(
+                Error::new(ErrorKind::UnexpectedEof,"GPU update channel closed")
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod gpu_channel_tests {
+    use super::*;
+    use std::{io::{Error,ErrorKind},sync::mpsc};
+    #[test]
+    fn received_update_requires_ownership_before_and_after_receive() {
+        let (tx,rx)=mpsc::channel();
+        tx.send(7u32).unwrap();
+        let mut checks=0;
+        let err=receive_gpu_update_guarded(&rx,Instant::now()+Duration::from_secs(1),||{
+            checks+=1;
+            if checks==2 {Err(Error::new(ErrorKind::PermissionDenied,"seat lost"))}
+            else {Ok(())}
+        }).unwrap_err();
+        assert_eq!(err.kind(),ErrorKind::PermissionDenied);
+        assert_eq!(checks,2);
+    }
+    #[test]
+    fn queued_update_does_not_bypass_expired_deadline() {
+        let (tx,rx)=mpsc::channel();
+        tx.send(9u32).unwrap();
+        let err=receive_gpu_update_guarded(&rx,Instant::now(),||Ok(())).unwrap_err();
+        assert_eq!(err.kind(),ErrorKind::TimedOut);
+        assert_eq!(rx.try_recv().unwrap(),9);
+    }
+    #[test]
+    fn active_channel_receives_and_closed_channel_fails() {
+        let (tx,rx)=mpsc::channel();
+        tx.send(11u32).unwrap();
+        assert_eq!(receive_gpu_update_guarded(&rx,Instant::now()+Duration::from_secs(1),
+            ||Ok(())).unwrap(),11);
+        drop(tx);
+        assert_eq!(receive_gpu_update_guarded(&rx,Instant::now()+Duration::from_secs(1),
+            ||Ok(())).unwrap_err().kind(),ErrorKind::UnexpectedEof);
+    }
 }
 
 fn invalidate_gpu_window_change(
@@ -984,6 +1053,12 @@ fn qemu_gpu_scene_stream(
             let index=frames_seen;
             // Never wrap the local presentation ordinal used by retirement.
             if index==u64::MAX {return Err("GPU presentation ordinal exhausted".into());}
+            // The finite transport uses the same absolute budget for header,
+            // payload and any accompanying DMA-BUF channel receipt.
+            let finite_deadline=if persistent {None} else {
+                Some(Instant::now().checked_add(Duration::from_secs(12))
+                    .ok_or("finite GPU frame deadline overflow")?)
+            };
             let mut header=[0u8;32];
             // The SAME real DRM ownership checker now protects the idle
             // socket, partial header and incomplete pixel buffer. A client
@@ -1016,7 +1091,11 @@ fn qemu_gpu_scene_stream(
                     )? else {break;};
                 Some(read)
             } else {
-                stream.read_exact(&mut header)?;
+                crate::native_persistent_frame_receive::read_finite_exact_guarded(
+                    &mut stream,&mut header,
+                    finite_deadline.ok_or("finite GPU header deadline missing")?,
+                    &mut verify_read_drm,
+                )?;
                 None
             };
             let direct_frame=direct_mode && (index<2 || multi_gpu);
@@ -1045,8 +1124,13 @@ fn qemu_gpu_scene_stream(
             let mut updated_slot=None;
             let mut old_rect=None;
             let client_dmabuf=if direct_frame {
-                let (planned,slot,buffer)=direct.as_ref().ok_or("direct GPU channel missing")?
-                    .recv_timeout(Duration::from_secs(2))?;
+                let channel_deadline=Instant::now().checked_add(Duration::from_secs(2))
+                    .ok_or("direct GPU channel deadline overflow")?;
+                let deadline=finite_deadline.map_or(channel_deadline,|d|d.min(channel_deadline));
+                let (planned,slot,buffer)=receive_gpu_update_guarded(
+                    direct.as_ref().ok_or("direct GPU channel missing")?,
+                    deadline,&mut verify_read_drm,
+                )?;
                 if planned.ticket.epoch!=epoch || planned.ticket.sequence!=sequence ||
                    planned.generation!=generation {
                     return Err("direct GPU buffer ticket mismatch".into());
@@ -1106,10 +1190,16 @@ fn qemu_gpu_scene_stream(
                 if let Some(read)=pending_read {
                     read.read_payload_guarded(&mut stream,&mut pixels,&mut verify_read_drm)?;
                 } else {
-                    stream.read_exact(&mut pixels)?;
+                    crate::native_persistent_frame_receive::read_finite_exact_guarded(
+                        &mut stream,&mut pixels,
+                        finite_deadline.ok_or("finite GPU pixel deadline missing")?,
+                        &mut verify_read_drm,
+                    )?;
                 }
                 None
             };
+            // Catch a route change between the last byte and GPU import.
+            verify_read_drm()?;
             if !direct_frame && have_prior_pixels && prior_pixels==pixels && !persistent {
                 // Preserve the finite QEMU pixel-change acceptance. In a
                 // persistent desktop, however, a real Wayland client may
