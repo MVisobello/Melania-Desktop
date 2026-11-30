@@ -36,8 +36,9 @@ class PersistentGpuWayland110(unittest.TestCase):
         self.assertIn("guard()?;",READER)
 
         self.assertIn("read.read_payload_guarded(&mut stream,&mut pixels,&mut verify_read_drm)?;",body)
-        self.assertIn("stream.read_exact(&mut header)?;",body)
-        self.assertIn("stream.read_exact(&mut pixels)?;",body)
+        self.assertIn("read_finite_exact_guarded(",body)
+        self.assertIn("&mut stream,&mut header,",body)
+        self.assertIn("&mut stream,&mut pixels,",body)
         self.assertIn("stream.set_read_timeout(None)?;",READER)
         self.assertIn("Ok(0)=> {",READER)
         self.assertIn("stream.set_read_timeout(None)?;",READER)
