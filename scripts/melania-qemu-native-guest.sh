@@ -947,6 +947,41 @@ done
 rm -f "$gpu_stress_log"
 report 'MELANIA_QEMU_NATIVE_GBM_KMS_24_GPU_FRAMES_PASS=true'
 
+# Dedicated lock-preparation probe: prove that both actual GBM buffers
+# lose all previous fixture pixels before their real KMS presentation.
+# This does NOT lock a user session, deliver input or authenticate anyone.
+lock_blackout_log="$(mktemp -t melania-lock-blackout-XXXXXX)"
+if ! MELANIA_NATIVE_VM_GBM_KMS=YES_DISPOSABLE_QEMU \
+     MELANIA_NATIVE_VM_GBM_LOCK_BLACKOUT=YES_DISPOSABLE_QEMU \
+     timeout --signal=TERM --kill-after=3s 60s \
+     "$binary" --experimental-gbm-kms-scanout < /dev/tty1 \
+     > "$lock_blackout_log" 2>&1; then
+  cat "$lock_blackout_log"
+  fatal 'native_lock_blackout_probe_failed'
+fi
+cat "$lock_blackout_log"
+for marker in \
+  'MELANIA_NATIVE_LOCK_PROOF_GPU_PIXELS=1 buffer=0 black=false' \
+  'MELANIA_NATIVE_LOCK_PROOF_GPU_PIXELS=2 buffer=1 black=false' \
+  'MELANIA_NATIVE_LOCK_PROOF_GPU_PIXELS=3 buffer=0 black=true' \
+  'MELANIA_NATIVE_LOCK_PROOF_GPU_PIXELS=4 buffer=1 black=true' \
+  'MELANIA_NATIVE_LOCK_PROOF_BLACK_SCANOUT_ACK=3 buffer=0' \
+  'MELANIA_NATIVE_LOCK_PROOF_BLACK_SCANOUT_ACK=4 buffer=1' \
+  'MELANIA_NATIVE_GBM_KMS_VBLANK_EVENT_ACK=4' \
+  'MELANIA_NATIVE_GBM_KMS_FLIP_LEDGER_CONFIRMED=3' \
+  'MELANIA_NATIVE_GBM_KMS_TOPOLOGY_STABLE_OUTPUTS=1' \
+  'MELANIA_NATIVE_GBM_KMS_CONNECTOR_RESTORE=true' \
+  'MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true' \
+  'MELANIA_NATIVE_LOCK_BLACKOUT_PROBE_PASS=true' \
+  'MELANIA_NATIVE_GBM_KMS_LIBSEAT_RELEASED=true' \
+  'MELANIA_NATIVE_GBM_KMS_DRM_FD_IDENTITY_VERIFIED=true'; do
+  grep -Fxq "$marker" "$lock_blackout_log" ||
+    fatal "native_lock_blackout_missing_${marker}"
+done
+rm -f "$lock_blackout_log"
+report 'MELANIA_QEMU_NATIVE_LOCK_BLACKOUT_PASS=true'
+
+
 # Verify live old framebuffer metadata and acquired GEM handle lifecycle.
 # This audit opens DRM only INSIDE the disposable QEMU guest and calls
 # drmModeGetFB2 then GEM_CLOSE for each distinct returned GEM handle.
