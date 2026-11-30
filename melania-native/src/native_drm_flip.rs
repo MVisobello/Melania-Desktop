@@ -91,6 +91,33 @@ impl DrmFlipEventRouter {
         Ok(())
     }
 
+    /// Return all currently armed CRTCs in submission order without consuming
+    /// any event. The event loop can dispatch each output independently.
+    pub fn armed_outputs(&self) -> &[crtc::Handle] {
+        &self.armed_crtcs
+    }
+
+    /// Drain one already-readable kernel event batch without waiting for any
+    /// particular output. The outer event loop must poll the SAME owned FD
+    /// and call this only on readability; this does not acknowledge scanout.
+    /// On a malformed batch the whole device epoch is revoked.
+    pub fn receive_ready(&mut self, card: &impl ControlDevice) -> Result<(), String> {
+        if self.poisoned || self.owned_crtcs.is_none() {
+            self.revoke();
+            return Err("DRM event router has no active device epoch".into());
+        }
+        let events=card.receive_events().map_err(|error| {
+            self.revoke();
+            format!("DRM receive_events failed: {error}")
+        })?;
+        for event in events {
+            if let control::Event::PageFlip(done)=event {
+                self.enqueue(done.crtc, done.frame)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Permanently discard this device-epoch routing state. Reuse after VT
     /// pause, device replacement, or an ambiguous batch is forbidden.
     pub fn revoke(&mut self) {
@@ -203,17 +230,12 @@ pub fn wait_for_kms_page_flip_routed(
             return Err("DRM event FD lost, hung up or became invalid".into());
         }
         if !revents.contains(PollFlags::IN) { continue; }
-        let events=card.receive_events()
-            .map_err(|error|{
-                router.revoke();
-                format!("DRM receive_events failed: {error}")
-            })?;
         // Fully drain the read before returning. Returning early would lose
         // other CRTCs' events because the drm-rs iterator owns this batch.
-        for event in events {
-            if let control::Event::PageFlip(done)=event {
-                router.enqueue(done.crtc, done.frame)?;
-            }
+        router.receive_ready(card)?;
+        if deadline_expired(Instant::now(), deadline) {
+            router.revoke();
+            return Err("DRM page flip vblank event exceeded deadline".into());
         }
         if let Some(frame)=router.take(expected_crtc)? {
             return Ok(frame);
@@ -242,6 +264,23 @@ mod tests {
 
     fn crtc(id:u32)->crtc::Handle {
         control::from_u32(id).expect("nonzero typed DRM CRTC handle")
+    }
+
+    #[test]
+    fn armed_outputs_track_independent_crtc_consumption_and_revocation() {
+        let a=crtc(1);
+        let b=crtc(2);
+        let mut router=DrmFlipEventRouter::default();
+        router.bind_active_crtcs(&[a,b]).unwrap();
+        router.arm_flip(a).unwrap();
+        router.arm_flip(b).unwrap();
+        assert_eq!(router.armed_outputs(), &[a,b]);
+        router.enqueue(b,10).unwrap();
+        assert_eq!(router.take(b),Ok(Some(10)));
+        assert_eq!(router.armed_outputs(), &[a]);
+        assert_eq!(router.take(a),Ok(None));
+        router.revoke();
+        assert!(router.armed_outputs().is_empty());
     }
 
     #[test]
