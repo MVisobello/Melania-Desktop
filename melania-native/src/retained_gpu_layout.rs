@@ -463,6 +463,38 @@ impl ConfirmedShmRecovery {
         if live.next().is_some() {return Err("recovery omitted a live window");}
         Ok(self.scene.clone())
     }
+    /// Verify the exact partition of the current scene into SHM and
+    /// independently backed GPU windows. The GPU caller must additionally
+    /// check the actual allocation formats/dimensions and DRM epoch.
+    /// No missing or duplicate source is allowed, including hidden windows.
+    pub fn replay_mixed_snapshot(&self,layout:&RetainedGpuLayout,
+        dma_slots:&BTreeSet<u64>)->Result<RecoverableLogicalScene,&'static str> {
+        if dma_slots.is_empty() || self.scene.windows().is_empty() ||
+            &self.unbacked!=dma_slots {
+            return Err("mixed replay requires complete SHM and DMA backing");
+        }
+        let mut shm=self.scene.windows().iter();
+        let mut seen_dma=BTreeSet::new();
+        for (slot,rect) in layout.bottom_to_top() {
+            if dma_slots.contains(&slot) {
+                if self.scene.get(slot).is_some() || !seen_dma.insert(slot) {
+                    return Err("duplicate mixed recovery source");
+                }
+            } else {
+                let window=shm.next().ok_or("missing SHM replay source")?;
+                if (window.id,window.rect)!=(slot,rect) ||
+                    layout.is_visible(slot)!=Some(window.visible) ||
+                    (window.pixels().width,window.pixels().height)!=
+                        (rect.width as usize,rect.height as usize) {
+                    return Err("mixed recovery backing differs from live layout");
+                }
+            }
+        }
+        if shm.next().is_some() || &seen_dma!=dma_slots {
+            return Err("mixed recovery includes stale windows");
+        }
+        Ok(self.scene.clone())
+    }
     /// A role destroyed while no renderer is running must not be replayed.
     pub fn forget(&mut self,slot:u64) {
         self.scene.remove(slot);
@@ -554,6 +586,13 @@ mod confirmed_shm_tests {
         assert!(cache.replay_snapshot(&layout).is_err());
         assert!(cache.scene().get(1).is_none());
         assert!(cache.unbacked().contains(&1));
+        assert!(cache.replay_mixed_snapshot(&layout,&[1].into_iter().collect()).is_ok());
+        assert!(cache.replay_mixed_snapshot(&layout,&[2].into_iter().collect()).is_err());
+        assert!(cache.replay_mixed_snapshot(&layout,&[1,2].into_iter().collect()).is_err());
+        layout.move_to(2,400,300).unwrap();
+        assert!(cache.replay_mixed_snapshot(&layout,&[1].into_iter().collect()).is_err());
+        cache.sync_layout(&layout).unwrap();
+        assert!(cache.replay_mixed_snapshot(&layout,&[1].into_iter().collect()).is_ok());
         layout.remove(1);
         cache.sync_layout(&layout).unwrap();
         assert!(cache.unbacked().is_empty());
