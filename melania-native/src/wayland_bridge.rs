@@ -900,6 +900,15 @@ impl BridgeState {
             }
         }
         if let Some((slot,x,y))=self.direct_gpu_move_inflight.take() {
+            if self.persistent_gpu_resize() {
+                // A close may have reserved this slot while the immutable
+                // move was in flight. Its removal follows in ticket order.
+                if self.known_window_surfaces.get(slot).is_none() &&
+                    !self.known_window_surfaces.is_retiring(slot) {
+                    return Err("persistent GPU move ACK lost its role reservation".into());
+                }
+                println!("MELANIA_NATIVE_PERSISTENT_GPU_MOVE_ACK={} slot={slot} x={x} y={y}",self.continuous_frame_count);
+            } else {
             let live=self.gpu_live_drag_probe();
             if slot!=1 || self.frame_callback_count!=12 ||
                 !(14..=self.continuous_frame_target).contains(&self.continuous_frame_count) ||
@@ -925,6 +934,7 @@ impl BridgeState {
             if self.continuous_frame_count==self.continuous_frame_target.min(15) {
                 publish_verified_crtc_receipt(Path::new("/run/melania-native-qemu/retained-gpu-move-acked"))?;
                 println!("MELANIA_NATIVE_RETAINED_GPU_MOVE_KMS_ACK={slot}");
+            }
             }
         }
         if let Some((slot,visible))=self.direct_gpu_visibility_inflight.take() {
@@ -1169,11 +1179,16 @@ impl BridgeState {
         }
         let drag_limit=if self.gpu_stack_probe() && self.continuous_frame_count>=17 {18}
             else {self.continuous_frame_target.min(15)};
-        if self.continuous_frame_count<13 ||
-            self.continuous_frame_count + u64::from(self.continuous_inflight.is_some()) >= drag_limit {
+        if !self.persistent_gpu_resize() && (self.continuous_frame_count<13 ||
+            self.continuous_frame_count + u64::from(self.continuous_inflight.is_some()) >= drag_limit) {
             return;
         }
+        if self.persistent_gpu_resize() &&
+            !matches!(self.window_interaction.active_kind(),Some(InteractionKind::Move)) {return;}
         let Some((slot,rect))=self.window_interaction.motion(point.x,point.y) else{return;};
+        if self.persistent_gpu_resize() &&
+            (self.known_window_surfaces.get(slot).is_none() ||
+             self.direct_gpu_layout.is_visible(slot)!=Some(true)) {return;}
         // Never overwrite a pending client buffer or removal transaction.
         if let Some((pending,update))=self.direct_gpu_pending.as_ref() {
             if *pending!=slot || !matches!(update,DirectGpuUpdate::Move{..}) {return;}
@@ -1243,7 +1258,10 @@ impl BridgeState {
         if self.gpu_resize_can_submit() &&
             matches!(self.window_interaction.active_kind(),Some(InteractionKind::Resize(_))) {
             self.gpu_resize_motion(point,true);
-        } else if !self.persistent_gpu_resize() {self.gpu_drag_motion(point);}
+        } else if !self.persistent_gpu_resize() ||
+            matches!(self.window_interaction.active_kind(),Some(InteractionKind::Move)) {
+            self.gpu_drag_motion(point);
+        }
         self.window_interaction.end();
         self.last_xdg_press=None;
         if self.gpu_forwarded_left.take().is_some() {
@@ -3889,13 +3907,15 @@ impl XdgShellHandler for BridgeState {
                  placement.width,placement.height);
     }
     fn move_request(&mut self,top:ToplevelSurface,seat:wl_seat::WlSeat,serial:Serial){
-        if self.gpu_stack_probe() {
+        if self.gpu_stack_probe() || self.persistent_gpu_resize() {
             // Only a real held, forwarded client press can start a GPU move.
             // The same one-shot token used by the CPU XDG path is consumed.
             let surface=top.wl_surface();
             if !self.seat.owns(&seat) || !self.lifecycle.seat_active() ||
                 self.native_presentation_guard.permanently_revoked() ||
-                self.continuous_frame_count!=17 ||
+                (!self.persistent_gpu_resize() && self.continuous_frame_count!=17) ||
+                (self.persistent_gpu_resize() && (self.gpu_resize_pending.is_some() ||
+                    self.direct_gpu_pending.is_some() || self.continuous_inflight.is_some())) ||
                 !self.pointer_buttons_held.contains(&0x110) ||
                 self.focused.as_ref()!=Some(surface) ||
                 self.gpu_forwarded_left.as_ref()!=Some(surface) ||
@@ -4809,10 +4829,18 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                     .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {799.0} else {479.0})
             ).into();
             state.pointer_position=point;
-            if state.persistent_gpu_resize() &&
-                matches!(state.window_interaction.active_kind(),Some(InteractionKind::Resize(_))) {
-                state.gpu_resize_motion(point,false);
-                return;
+            if state.persistent_gpu_resize() {
+                match state.window_interaction.active_kind() {
+                    Some(InteractionKind::Resize(_))=>{
+                        state.gpu_resize_motion(point,false);
+                        return;
+                    },
+                    Some(InteractionKind::Move)=>{
+                        state.gpu_drag_motion(point);
+                        return;
+                    },
+                    _=>{},
+                }
             }
             if state.gpu_drag_probe() {
                 if state.gpu_live_drag_probe() {state.gpu_drag_motion(point);}
@@ -4854,10 +4882,18 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 event.position_transformed((640,480).into())
             };
             state.pointer_position=point;
-            if state.persistent_gpu_resize() &&
-                matches!(state.window_interaction.active_kind(),Some(InteractionKind::Resize(_))) {
-                state.gpu_resize_motion(point,false);
-                return;
+            if state.persistent_gpu_resize() {
+                match state.window_interaction.active_kind() {
+                    Some(InteractionKind::Resize(_))=>{
+                        state.gpu_resize_motion(point,false);
+                        return;
+                    },
+                    Some(InteractionKind::Move)=>{
+                        state.gpu_drag_motion(point);
+                        return;
+                    },
+                    _=>{},
+                }
             }
             if state.gpu_drag_probe() {
                 if state.gpu_live_drag_probe() {state.gpu_drag_motion(point);}
