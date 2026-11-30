@@ -431,9 +431,20 @@ pub struct ConfirmedShmRecovery {
     scene:RecoverableLogicalScene,
     unbacked:BTreeSet<u64>,
 }
+/// Owned by the Wayland session rather than the EGL/KMS worker. The
+/// renderer locks it only after verified scanout, never during a GPU wait.
+/// A future worker must validate live surface identities before replay;
+/// possession of this cache alone is not a scanout or buffer-release permit.
+pub type SharedShmRecovery=std::sync::Arc<std::sync::Mutex<ConfirmedShmRecovery>>;
+
 impl ConfirmedShmRecovery {
     pub fn scene(&self)->&RecoverableLogicalScene {&self.scene}
     pub fn unbacked(&self)->&BTreeSet<u64> {&self.unbacked}
+    /// A role destroyed while no renderer is running must not be replayed.
+    pub fn forget(&mut self,slot:u64) {
+        self.scene.remove(slot);
+        self.unbacked.remove(&slot);
+    }
     /// Only call after a matching real renderer/KMS receipt. New pixels
     /// are transferred from the already owned SHM upload, without copying.
     pub fn confirm_shm(&mut self,slot:u64,layout:&RetainedGpuLayout,
@@ -475,6 +486,25 @@ mod confirmed_shm_tests {
     use super::*;
     use smithay::{reexports::wayland_server::protocol::wl_shm,
         wayland::shm::BufferData};
+    #[test]
+    fn session_backing_survives_worker_exit_and_can_forget_retired_roles() {
+        let session:SharedShmRecovery=Default::default();
+        let worker=session.clone();
+        std::thread::spawn(move || {
+            let mut layout=RetainedGpuLayout::default();
+            layout.update_buffer(1,2,2).unwrap();
+            let bytes=[23u8;16];
+            let source=crate::owned_shm::copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+                BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+            worker.lock().unwrap().confirm_shm(1,&layout,source).unwrap();
+        }).join().unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&session),1);
+        let mut cache=session.lock().unwrap();
+        assert_eq!(cache.scene().get(1).unwrap().pixels().data[0],23);
+        cache.forget(1);
+        assert!(cache.scene().windows().is_empty());
+        assert_eq!(cache.scene().used_bytes(),0);
+    }
     #[test]
     fn confirmed_shm_to_dmabuf_transition_never_restores_stale_pixels() {
         let mut layout=RetainedGpuLayout::default();
