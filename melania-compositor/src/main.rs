@@ -957,7 +957,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let _output_global = output.create_global::<Melania>(&handle);
     let initial_mode = Mode { size: backend.window_size(), refresh: 60_000 };
-    let output_scale=parse_nested_scale(std::env::var("MELANIA_NESTED_SCALE_120").ok().as_deref())?;
+    let output_scale=match std::env::var("MELANIA_NESTED_SCALE_120") {
+        Ok(value)=>parse_nested_scale(Some(&value))?,
+        Err(std::env::VarError::NotPresent)=>match melania_config::load_nested_scale120() {
+            Ok(units)=>f64::from(units)/120.0,
+            Err(error)=>{
+                eprintln!("Melania nested output scale preference ignored: {error}");
+                1.0
+            }
+        },
+        Err(error)=>return Err(error.into()),
+    };
+    println!("MELANIA_NESTED_OUTPUT_SCALE_120={}",(output_scale*120.0).round() as u32);
     output.change_current_state(Some(initial_mode), Some(Transform::Flipped180), Some(Scale::Fractional(output_scale)),
                                 Some((0, 0).into()));
     output.set_preferred(initial_mode);
