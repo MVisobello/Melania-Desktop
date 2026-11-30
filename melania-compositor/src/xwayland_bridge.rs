@@ -139,6 +139,12 @@ impl XwmHandler for Melania {
     fn configure_notify(&mut self,_:XwmId,window:X11Surface,
         geometry:Rectangle<i32,Logical>,_:Option<X11Window>)
     {
+        // A configure notification must never restore a minimized window
+        // or move it back onto the active workspace without user action.
+        if let Some(managed)=self.managed.iter_mut().find(|w|w.window.x11_surface()==Some(&window)) {
+            managed.saved_position=(geometry.loc.x,geometry.loc.y);
+            if managed.minimized || !self.workspaces.is_visible(managed.id) {return;}
+        }
         let mapped=self.space.elements().find(|w|w.x11_surface()==Some(&window)).cloned();
         if let Some(element)=mapped {
             self.space.map_element(element,geometry.loc,false);
