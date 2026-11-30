@@ -399,6 +399,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         "display" => {
         let display = page("Schermo", "video-display");
         crate::display_controls::append_backlight(&display);
+        crate::display_controls::append_outputs(&display);
         let monitor_count = gtk::gdk::Display::default()
             .map(|d| d.monitors().n_items()).unwrap_or(0);
         group(&display, "Monitor");
