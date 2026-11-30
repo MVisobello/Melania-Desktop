@@ -36,6 +36,7 @@ impl Tool {
             Self::NetworkProfiles=>"network-manager-gnome",
             Self::BluetoothDevices=>"blueman",
             Self::Printers=>"system-config-printer",
+            Self::Keyring=>"seahorse",
         }
     }
 }
