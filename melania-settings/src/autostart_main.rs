@@ -115,7 +115,7 @@ fn launch_all()->Result<(),String>{
         // The supervisor owns known system authentication agents; avoid
         // a second registration via XDG autostart. Never stop another agent.
         if env::var("MELANIA_SUPERVISED_POLKIT").as_deref()==Ok("1") &&
-            info.executable().file_name().and_then(|n|n.to_str()).is_some_and(|name|matches!(name,
+            info.executable().as_deref().and_then(|p|p.file_name()).and_then(|n|n.to_str()).is_some_and(|name|matches!(name,
                 "polkit-gnome-authentication-agent-1"|"polkit-mate-authentication-agent-1"|"lxqt-policykit-agent"|"mate-polkit")){
             continue;
         }
