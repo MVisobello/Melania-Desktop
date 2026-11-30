@@ -44,6 +44,44 @@ pub fn upload_retained_shm_texture(
     Ok(texture)
 }
 
+fn invalidate_gpu_window_change(
+    buffers: &mut [crate::damage_regions::DamageRegions;2],
+    old: Option<crate::retained_gpu_layout::GpuRect>,
+    new: Option<crate::retained_gpu_layout::GpuRect>,
+) {
+    for damage in buffers {
+        for rect in [old,new].into_iter().flatten() {
+            damage.invalidate(rect.x-6,rect.y-6,
+                (rect.width+12) as usize,(rect.height+12) as usize);
+        }
+    }
+}
+
+#[cfg(test)]
+mod gpu_damage_tests {
+    use super::*;
+    use crate::{damage_regions::{DamageRegions,DamageRect},retained_gpu_layout::GpuRect};
+
+    #[test]
+    fn back_buffer_keeps_damage_since_its_own_last_presentation() {
+        let mut buffers=[DamageRegions::new(1280,800).unwrap(),
+                         DamageRegions::new(1280,800).unwrap()];
+        for damage in &mut buffers { damage.invalidate_all(); }
+        buffers[0].clear_after_presented();
+        let old=GpuRect{x:10,y:10,width:100,height:100};
+        let moved=GpuRect{x:210,y:10,..old};
+        invalidate_gpu_window_change(&mut buffers,Some(old),Some(moved));
+        assert!(buffers[1].is_full());
+        assert_eq!(buffers[0].regions().len(),2);
+        buffers[1].clear_after_presented();
+        invalidate_gpu_window_change(&mut buffers,Some(moved),None);
+        assert_eq!(buffers[1].regions(), &[DamageRect{x:204,y:4,width:112,height:112}]);
+        assert_eq!(buffers[0].regions().len(),2);
+        buffers[0].clear_after_presented();
+        assert!(!buffers[1].is_clean());
+    }
+}
+
 struct Restore<'a> {
     card: &'a DrmDeviceFd,
     original: crtc::Info,
@@ -1146,12 +1184,7 @@ fn qemu_gpu_scene_stream(
                 let new_rect=updated_slot.and_then(|slot|retained_layout.geometry(slot));
                 // Redraw both prior and current decorated extents, including
                 // hide, remove, resize, raise and buffer replacement.
-                for damage in &mut gpu_damage {
-                    for rect in [old_rect,new_rect].into_iter().flatten() {
-                        damage.invalidate(rect.x-6,rect.y-6,
-                            (rect.width+12) as usize,(rect.height+12) as usize);
-                    }
-                }
+                invalidate_gpu_window_change(&mut gpu_damage,old_rect,new_rect);
             }
             let sampled_texture=opaque_snapshot.as_ref().or(texture.as_ref());
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} bind",index+1);}
@@ -1194,6 +1227,14 @@ fn qemu_gpu_scene_stream(
                     ];
                     let dest=Rectangle::from_loc_and_size((x,y),(w,h));
                     let src=Rectangle::from_size((f64::from(w),f64::from(h)).into());
+                    if !partial_gpu {
+                        // Preserve the exact established full-render path.
+                        let local=Rectangle::from_size((w,h).into());
+                        frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border)?;
+                        frame.render_texture_from_to(image,src,dest,&[local],&[],
+                            Transform::Normal,1.0,None,&[])?;
+                        continue;
+                    }
                     // Clip every draw to dirty output pixels. Smithay texture
                     // damage is destination-local, while clear uses output coords.
                     let mut border_damage=Vec::new();
