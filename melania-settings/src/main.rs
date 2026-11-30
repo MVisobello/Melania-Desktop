@@ -16,6 +16,8 @@ mod sensors;
 mod input_controls;
 mod keyboard_shortcuts;
 mod system_integrations;
+mod printing_controls;
+mod keyring_controls;
 #[path = "../../branding/window_controls.rs"]
 mod window_controls;
 use gtk::prelude::*;
