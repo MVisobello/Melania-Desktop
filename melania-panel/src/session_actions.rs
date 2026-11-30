@@ -89,6 +89,18 @@ pub fn availability(action: Action) -> Result<(), String> {
     if !host_actions_enabled() {
         return Err("Disponibile soltanto in una futura sessione Melania nativa; l'anteprima annidata non modifica il computer ospitante.".into());
     }
+    if matches!(action,Action::Suspend|Action::Hibernate){
+        // Native login remains ineligible until real ext-session-lock, input
+        // isolation and DRM presentation are proven. Use the same gate as Settings.
+        if !melania_services::sleep_session_allowed(|key|env::var(key).ok()){
+            return Err("Sospensione e ibernazione richiedono una sessione autonoma con blocco sicuro.".into());
+        }
+        let mode=if action==Action::Suspend{melania_services::SleepMode::Suspend}else{melania_services::SleepMode::Hibernate};
+        return match melania_services::sleep_available(mode){
+            Ok(true)=>Ok(()),Ok(false)=>Err("Azione non autorizzata o non supportata.".into()),
+            Err(error)=>Err(error.to_string()),
+        };
+    }
     let method = action.logind_method().ok_or("Azione sconosciuta.")?;
     let result = Command::new("busctl").args([
         "--system", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
@@ -115,6 +127,10 @@ pub fn perform(action: Action) -> Result<(), String> {
             .map_err(|e|format!("Impossibile bloccare il desktop: {e}"))?;
         return if status.success(){Ok(())}
             else{Err("Il blocco schermo sicuro ha rifiutato l'operazione.".into())};
+    }
+    if matches!(action,Action::Suspend|Action::Hibernate){
+        let mode=if action==Action::Suspend{melania_services::SleepMode::Suspend}else{melania_services::SleepMode::Hibernate};
+        return melania_services::request_sleep(mode).map_err(|error|error.to_string());
     }
     let command = action.systemctl_command().ok_or("Azione non ancora supportata.")?;
     let result = Command::new("systemctl").arg(command).output()
@@ -148,5 +164,6 @@ mod tests {
         assert!(Action::Logout.systemctl_command().is_none());
         assert_eq!(Action::PowerOff.systemctl_command(), Some("poweroff"));
         assert_eq!(Action::Hibernate.logind_method(), Some("CanHibernate"));
+        let source=include_str!("session_actions.rs");assert!(source.contains("melania_services::request_sleep(mode)"));
     }
 }

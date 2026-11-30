@@ -3,6 +3,7 @@ mod gnome_pages;
 mod lazy_pages;
 mod settings_async;
 mod connectivity_controls;
+mod bluetooth_agent;
 mod system_devices;
 mod display_controls;
 mod xfce_catalog;
