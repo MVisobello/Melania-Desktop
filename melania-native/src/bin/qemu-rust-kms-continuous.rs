@@ -26,6 +26,74 @@ const FIRST:&str="/run/melania-native-qemu/client-frame.bgra";
 const SECOND:&str="/run/melania-native-qemu/client-frame-2.bgra";
 const OPT_IN:&str="MELANIA_QEMU_CONTINUOUS_KMS";
 
+/// Copy only rows that differ from the last contents of THIS framebuffer.
+/// A double-buffered scanout cannot use the previously displayed frame as
+/// its baseline: the destination contains the frame from two flips ago.
+/// An absent baseline always initializes every row. Padding is untouched.
+fn update_scanout_rows(
+    destination: &mut [u8], pitch: usize, pixels: &[u8],
+    row_bytes: usize, height: usize, baseline: Option<&mut Vec<u8>>,
+) -> Result<usize, &'static str> {
+    let source_len = row_bytes.checked_mul(height).ok_or("scanout source overflow")?;
+    let mapped_len = pitch.checked_mul(height).ok_or("scanout pitch overflow")?;
+    if row_bytes == 0 || height == 0 || pitch < row_bytes ||
+        pixels.len() != source_len || destination.len() < mapped_len {
+        return Err("invalid scanout row geometry");
+    }
+    let mut baseline = baseline;
+    let known = baseline.as_ref().is_some_and(|b| b.len() == source_len);
+    let mut copied = 0;
+    for y in 0..height {
+        let start = y * row_bytes;
+        let end = start + row_bytes;
+        let changed = !known || baseline.as_ref()
+            .is_none_or(|b| b[start..end] != pixels[start..end]);
+        if changed {
+            let target = y * pitch;
+            destination[target..target + row_bytes].copy_from_slice(&pixels[start..end]);
+            copied += 1;
+        }
+    }
+    if let Some(b) = baseline.as_mut() {
+        b.clear();
+        b.extend_from_slice(pixels);
+    }
+    Ok(copied)
+}
+
+#[cfg(test)]
+mod scanout_row_tests {
+    use super::update_scanout_rows;
+
+    #[test]
+    fn alternating_buffers_compare_against_their_own_previous_contents() {
+        let mut a = vec![99; 12];
+        let mut b = a.clone();
+        let mut ca = Vec::new();
+        let mut cb = Vec::new();
+        let first = [1, 2, 3, 4, 5, 6, 7, 8];
+        let second = [1, 2, 3, 4, 9, 9, 9, 9];
+        assert_eq!(update_scanout_rows(&mut a, 6, &first, 4, 2, Some(&mut ca)), Ok(2));
+        assert_eq!(update_scanout_rows(&mut b, 6, &second, 4, 2, Some(&mut cb)), Ok(2));
+        assert_eq!(update_scanout_rows(&mut a, 6, &second, 4, 2, Some(&mut ca)), Ok(1));
+        assert_eq!(a, b);
+        assert_eq!(&a[4..6], &[99, 99]);
+        assert_eq!(&a[10..12], &[99, 99]);
+        assert_eq!(update_scanout_rows(&mut b, 6, &second, 4, 2, Some(&mut cb)), Ok(0));
+    }
+
+    #[test]
+    fn disabled_delta_and_invalid_geometry_are_safe() {
+        let mut dest = [0; 8];
+        let mut baseline = vec![1; 8];
+        assert!(update_scanout_rows(&mut dest, 3, &[2; 8], 4, 2, Some(&mut baseline)).is_err());
+        assert_eq!(dest, [0; 8]);
+        assert_eq!(baseline, vec![1; 8]);
+        assert_eq!(update_scanout_rows(&mut dest, 4, &[2; 8], 4, 2, None), Ok(2));
+        assert_eq!(dest, [2; 8]);
+    }
+}
+
 struct Card(File);
 impl AsFd for Card {
     fn as_fd(&self)->BorrowedFd<'_> {self.0.as_fd()}
@@ -331,6 +399,11 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
     let mut pixels=vec![0u8;W*H*4];
     let mut previous_pixels=vec![0u8;W*H*4];
     let mut have_previous_pixels=false;
+    // Explicit QEMU experiment: retain one baseline per dumb framebuffer,
+    // not per presented frame. No extra full-frame allocations by default.
+    let delta_rows=std::env::var("MELANIA_QEMU_KMS_DELTA_ROWS")
+        .as_deref()==Ok("1");
+    let mut scanout_baselines=[Vec::new(),Vec::new()];
     // Kernel FB ownership still lives in the separately retained dumb buffers.
     // The pointers prove these two heap allocations were retained, not swapped
     // out for fresh allocations by the frame transport.
@@ -563,10 +636,12 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
                 if bytes.len()<H*pitch {
                     return Err("DRM continuous map shorter than image".into());
                 }
-                for y in 0..H {
-                    bytes[y*pitch..y*pitch+W*4].copy_from_slice(
-                        &pixels[y*W*4..(y+1)*W*4]
-                    );
+                let baseline=if delta_rows {
+                    Some(&mut scanout_baselines[(index%2) as usize])
+                } else {None};
+                let copied=update_scanout_rows(bytes,pitch,&pixels,W*4,H,baseline)?;
+                if delta_rows {
+                    println!("MELANIA_RUST_KMS_ROWS_COPIED={copied}/{H} frame={}",index+1);
                 }
             }
             if index==0 {
