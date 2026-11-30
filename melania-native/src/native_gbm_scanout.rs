@@ -113,6 +113,53 @@ mod gpu_channel_tests {
     }
 }
 
+/// Premultiplied RGBA strips for the existing six-pixel decoration extent.
+/// The highlight and shadow stay inside the same damage geometry; no client
+/// texture readback or additional GPU buffer is required.
+fn aero_glass_strips(rect:crate::retained_gpu_layout::GpuRect)
+    ->[(crate::retained_gpu_layout::GpuRect,[f32;4]);8] {
+    use crate::retained_gpu_layout::GpuRect;
+    let (x,y,w,h)=(rect.x,rect.y,rect.width,rect.height);
+    let premul=|r:f32,g:f32,b:f32,a:f32|[r*a,g*a,b*a,a];
+    let highlight=premul(0.82,0.93,1.0,0.70);
+    let glass=premul(0.23,0.61,0.87,0.60);
+    let shadow=premul(0.10,0.25,0.43,0.74);
+    [
+        (GpuRect{x:x-6,y:y-6,width:w+12,height:1},highlight),
+        (GpuRect{x:x-6,y:y-5,width:w+12,height:5},glass),
+        (GpuRect{x:x-6,y:y+h,width:w+12,height:5},glass),
+        (GpuRect{x:x-6,y:y+h+5,width:w+12,height:1},shadow),
+        (GpuRect{x:x-6,y,width:1,height:h},highlight),
+        (GpuRect{x:x-5,y,width:5,height:h},glass),
+        (GpuRect{x:x+w,y,width:5,height:h},glass),
+        (GpuRect{x:x+w+5,y,width:1,height:h},shadow),
+    ]
+}
+
+#[cfg(test)]
+mod aero_glass_tests {
+    use super::*;
+    #[test]
+    fn glass_strips_cover_only_decorations_with_premultiplied_colors() {
+        let rect=crate::retained_gpu_layout::GpuRect{x:6,y:6,width:100,height:80};
+        let strips=aero_glass_strips(rect);
+        let mut pixels=std::collections::BTreeSet::new();
+        for (r,c) in strips {
+            assert!(c[3]>0.0 && c[3]<1.0);
+            assert!(c[..3].iter().all(|v|*v>=0.0 && *v<=c[3]));
+            for y in r.y..r.y+r.height {
+                for x in r.x..r.x+r.width {
+                    assert!(x>=0 && y>=0);
+                    assert!(x<rect.x || x>=rect.x+rect.width ||
+                            y<rect.y || y>=rect.y+rect.height);
+                    assert!(pixels.insert((x,y)));
+                }
+            }
+        }
+        assert_eq!(pixels.len(),112*92-100*80);
+    }
+}
+
 fn invalidate_gpu_window_change(
     buffers: &mut [crate::damage_regions::DamageRegions;2],
     old: Option<crate::retained_gpu_layout::GpuRect>,
@@ -1041,6 +1088,10 @@ fn qemu_gpu_scene_stream(
         // the next back buffer may be two scene updates behind the front.
         let partial_gpu=multi_gpu && std::env::var("MELANIA_QEMU_GPU_PARTIAL_DAMAGE")
             .as_deref()==Ok("1");
+        // Keep deterministic legacy fixture colors unchanged. This glass
+        // tint is real premultiplied GPU blending, not backdrop blur.
+        let aero_gpu=persistent_direct && multi_gpu &&
+            std::env::var("MELANIA_QEMU_GPU_AERO").as_deref()==Ok("1");
         let mut gpu_damage=[
             crate::damage_regions::DamageRegions::new(W as u32,H as u32)
                 .map_err(|_|"invalid GPU damage dimensions")?,
@@ -1329,7 +1380,7 @@ fn qemu_gpu_scene_stream(
                     ];
                     let dest=Rectangle::from_loc_and_size((x,y),(w,h));
                     let src=Rectangle::from_size((f64::from(w),f64::from(h)).into());
-                    if !partial_gpu {
+                    if !partial_gpu && !aero_gpu {
                         // Preserve the exact established full-render path.
                         let local=Rectangle::from_size((w,h).into());
                         frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border)?;
@@ -1347,7 +1398,24 @@ fn qemu_gpu_scene_stream(
                             }
                         }
                     }
-                    if !border_damage.is_empty() {
+                    if aero_gpu {
+                        // Render actual translucent glass over previously
+                        // composed windows. All strips are disjoint, so
+                        // corners cannot accidentally blend twice.
+                        for (strip,color) in aero_glass_strips(rect) {
+                            let dest=Rectangle::from_loc_and_size((strip.x,strip.y),
+                                (strip.width,strip.height));
+                            let clipped:Vec<_>=dirty.iter().filter_map(|area|
+                                area.intersection(dest).map(|r|Rectangle::from_loc_and_size(
+                                    (r.loc.x-strip.x,r.loc.y-strip.y),(r.size.w,r.size.h)
+                                ))
+                            ).collect();
+                            if !clipped.is_empty() {
+                                Frame::draw_solid(&mut frame,dest,&clipped,
+                                    Color32F::new(color[0],color[1],color[2],color[3]))?;
+                            }
+                        }
+                    } else if !border_damage.is_empty() {
                         frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border_damage)?;
                     }
                     let local_damage:Vec<_>=dirty.iter().filter_map(|area|
