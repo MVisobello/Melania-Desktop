@@ -521,6 +521,62 @@ pub fn request_sleep(mode:SleepMode)->Result<()>{
     Ok(())
 }
 
+/// Read the wlr-output-management inventory with the Noble-compatible
+/// text format. No host XRandR calls and no invented modes.
+#[derive(Clone,Debug,PartialEq)]
+pub struct DisplayOutput{
+    pub name:String,pub enabled:bool,pub modes:Vec<String>,pub current:Option<String>,
+    pub scale:f64,pub position:(i32,i32),
+}
+pub fn parse_display_outputs(text:&str)->Result<Vec<DisplayOutput>>{
+    let mut outputs:Vec<DisplayOutput>=Vec::new();
+    for line in text.lines().filter(|l|!l.trim().is_empty()){
+        if !line.starts_with(char::is_whitespace){
+            let name=line.split_whitespace().next().unwrap_or("");
+            if name.is_empty()||name.len()>80||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+                return Err(ServiceError::Unexpected("Identificativo schermo non valido".into()));
+            }
+            if outputs.len()>=32||outputs.iter().any(|o|o.name==name){return Err(ServiceError::Unexpected("Elenco schermi non valido".into()));}
+            outputs.push(DisplayOutput{name:name.to_owned(),enabled:false,modes:Vec::new(),current:None,scale:1.0,position:(0,0)});
+            continue;
+        }
+        let Some(output)=outputs.last_mut() else{continue;};
+        let line=line.trim();
+        if let Some(v)=line.strip_prefix("Enabled:"){output.enabled=v.trim()=="yes";}
+        else if let Some(v)=line.strip_prefix("Scale:"){
+            output.scale=v.trim().parse::<f64>().ok().filter(|v|v.is_finite()&&*v>0.0&&*v<=8.0)
+                .ok_or_else(||ServiceError::Unexpected("Scala non valida".into()))?;
+        }else if let Some(v)=line.strip_prefix("Position:"){
+            let (x,y)=v.trim().split_once(',').ok_or_else(||ServiceError::Unexpected("Posizione non valida".into()))?;
+            output.position=(x.trim().parse().map_err(|_|ServiceError::Unexpected("Posizione X non valida".into()))?,
+                y.trim().parse().map_err(|_|ServiceError::Unexpected("Posizione Y non valida".into()))?);
+        }else if let Some((dimensions,rest))=line.split_once(" px, "){
+            let Some((w,h))=dimensions.split_once('x')else{continue;};
+            if ![w,h].iter().all(|n|n.parse::<u32>().is_ok_and(|v|v>0&&v<=32768)){continue;}
+            let Some((hz,flags))=rest.split_once(" Hz")else{continue;};
+            if !hz.parse::<f64>().is_ok_and(|v|v.is_finite()&&v>0.0&&v<=1000.0){continue;}
+            let mode=format!("{dimensions}@{hz}Hz");
+            if output.modes.len()>=256{return Err(ServiceError::Unexpected("Troppe modalità schermo".into()));}
+            if flags.contains("current"){output.current=Some(mode.clone());}
+            if !output.modes.contains(&mode){output.modes.push(mode);}
+        }
+    }
+    Ok(outputs)
+}
+pub fn display_outputs()->Result<Vec<DisplayOutput>>{
+    parse_display_outputs(&command("wlr-randr",&[])?)
+}
+/// Read-only test of a proposed advertised mode and scale. The full
+/// apply/rollback transaction belongs to the compositor-specific UI.
+pub fn test_display_mode(name:&str,mode:&str,scale:f64)->Result<()>{
+    if !scale.is_finite()||!(1.0..=3.0).contains(&scale){return Err(ServiceError::InvalidValue("Scala fuori intervallo".into()));}
+    let current=display_outputs()?.into_iter().find(|o|o.name==name&&o.enabled)
+        .ok_or_else(||ServiceError::InvalidValue("Schermo non disponibile".into()))?;
+    if !current.modes.iter().any(|m|m==mode){return Err(ServiceError::InvalidValue("Modalità non pubblicizzata dal compositore".into()));}
+    command("wlr-randr",&["--dryrun","--output",name,"--mode",mode,"--scale",&format!("{scale:.2}")])?;
+    Ok(())
+}
+
 pub fn parse_audio_sinks(text:&str,default:&str)->Result<Vec<QuickDevice>> {
     if !valid_sink(default.trim()) {return Err(ServiceError::Unexpected("Uscita audio predefinita non valida".into()));}
     let mut devices=Vec::new();
@@ -582,6 +638,14 @@ AA\:BB\:CC\:DD\:EE\:04:Hidden::50:";
             "MELANIA_NESTED_SESSION"|"MELANIA_ALLOW_HOST_POWER_ACTIONS"=>Some("1".into()),
             "XDG_SESSION_TYPE"=>Some("wayland".into()),"WAYLAND_DISPLAY"=>Some("wayland-1".into()),_=>None
         }));
+    }
+    #[test] fn display_inventory_preserves_real_modes_and_current_state(){
+        let text="DP-1 \"Display\"\n  Enabled: yes\n  Modes:\n    1920x1080 px, 60.000000 Hz (preferred, current)\n    1280x720 px, 59.940000 Hz\n  Position: -1920,0\n  Scale: 1.500000\nHDMI-A-1\n  Enabled: no\n";
+        let outputs=parse_display_outputs(text).unwrap();
+        assert_eq!(outputs.len(),2);assert_eq!(outputs[0].position,(-1920,0));
+        assert_eq!(outputs[0].current.as_deref(),Some("1920x1080@60.000000Hz"));
+        assert_eq!(outputs[0].scale,1.5);assert!(!outputs[1].enabled);
+        assert!(parse_display_outputs("DP-1\nDP-1\n").is_err());
     }
     #[test] fn wifi_parsing() {
         assert!(parse_nmcli_enabled("enabled\n").unwrap());
