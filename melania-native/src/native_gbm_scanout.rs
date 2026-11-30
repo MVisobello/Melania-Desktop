@@ -1044,6 +1044,13 @@ fn qemu_gpu_scene_stream(
          rebuild_shm_context) {
         return Err("DMA recovery backing requires persistent mixed GPU mode with rolling imports".into());
     }
+    let rebuild_mixed_context=std::env::var("MELANIA_NATIVE_VM_REBUILD_MIXED_CONTEXT")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if std::env::var_os("MELANIA_NATIVE_VM_REBUILD_MIXED_CONTEXT").is_some() &&
+        (!rebuild_mixed_context || !retain_dma_recovery || rebuild_shm_context ||
+         std::env::var("MELANIA_QEMU_GPU_AERO_BLUR").as_deref()==Ok("1")) {
+        return Err("mixed context rebuild requires retained GPU recovery without blur".into());
+    }
     if persistent &&
        std::env::var("MELANIA_NATIVE_PERSISTENT_KMS").as_deref()
            !=Ok("YES_DISPOSABLE_QEMU") {
@@ -1214,6 +1221,7 @@ fn qemu_gpu_scene_stream(
         ];
         for damage in &mut gpu_damage { damage.invalidate_all(); }
         let mut shm_context_rebuilt_at:Option<u64>=None;
+        let mut mixed_context_rebuilt_at:Option<u64>=None;
         loop {
             if !persistent && frames_seen>=total {break;}
             let index=frames_seen;
@@ -1850,6 +1858,65 @@ fn qemu_gpu_scene_stream(
                     println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_REBUILT frame={} windows={}",index+1,retained.len());
                 }
             }
+            // A mixed scene can be reimported only after both the rolling
+            // client import queue and its one-frame deferred bundle drain.
+            // Retain the independent GBM backings, NOT the client imports.
+            if rebuild_mixed_context && mixed_context_rebuilt_at.is_none() &&
+                had_shm && !confirmed_dma.is_empty() &&
+                rolling_imports.len()==0 && rolling_deferred.is_none() &&
+                direct_import_lifetime.is_empty() && normalized_gpu_sources.is_empty() {
+                let snapshot={
+                    let cache=confirmed_shm.as_ref().ok_or("missing mixed recovery store")?
+                        .lock().map_err(|_|"SHM recovery backing poisoned")?;
+                    let slots=confirmed_dma.keys().copied().collect();
+                    cache.replay_mixed_snapshot(&retained_layout,&slots)?
+                };
+                use smithay::backend::renderer::{ImportDma,Texture,gles::Capability};
+                use smithay::backend::allocator::Buffer;
+                let context=EGLContext::new(&display)?;
+                let mut caps=unsafe {GlesRenderer::supported_capabilities(&context)}?;
+                caps.retain(|cap|*cap!=Capability::ExportFence);
+                let mut replacement=unsafe {GlesRenderer::with_capabilities(context,caps)}?;
+                let mut rebuilt=rebuild_logical_scene_textures(&mut replacement,&snapshot)?;
+                for (&slot,(backing,_)) in &confirmed_dma {
+                    let rect=retained_layout.geometry(slot).ok_or("missing mixed replay geometry")?;
+                    let size=backing.size();
+                    if (size.w,size.h)!=(rect.width,rect.height) ||
+                        backing.format().code!=Fourcc::Abgr8888 {
+                        return Err("mixed recovery backing geometry or format changed".into());
+                    }
+                    let image=replacement.import_dmabuf(backing,None)?;
+                    if (image.width() as i32,image.height() as i32)!=(rect.width,rect.height) ||
+                        rebuilt.insert(slot,image).is_some() {
+                        return Err("invalid or duplicate mixed replay texture".into());
+                    }
+                }
+                if rebuilt.len()!=retained.len() || rebuilt.keys().ne(retained.keys()) {
+                    return Err("mixed recovery changed retained window inventory".into());
+                }
+                // Validate ownership both before and after the context swap.
+                if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                    &card,crtc,connector,original_encoder,framebuffer,
+                    (W as u16,H as u16),mode,original.position())? {
+                    event_router.revoke();
+                    rollback.ownership_lost=true;
+                    return Err("DRM ownership lost before mixed EGL rebuild".into());
+                }
+                retained.clear();
+                renderer=replacement;
+                retained=rebuilt;
+                for damage in &mut gpu_damage {damage.invalidate_all();}
+                if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                    &card,crtc,connector,original_encoder,framebuffer,
+                    (W as u16,H as u16),mode,original.position())? {
+                    event_router.revoke();
+                    rollback.ownership_lost=true;
+                    return Err("DRM ownership lost during mixed EGL rebuild".into());
+                }
+                mixed_context_rebuilt_at=Some(index);
+                println!("MELANIA_NATIVE_MIXED_EGL_CONTEXT_REBUILT frame={} shm={} dma={}",
+                    index+1,snapshot.windows().len(),confirmed_dma.len());
+            }
             if !persistent && index+1==total {
                 // Finite mode must restore before its last client ACK.
                 rollback.restore()?;
@@ -1867,6 +1934,9 @@ fn qemu_gpu_scene_stream(
             // Only a later verified page flip can certify the new context.
             if shm_context_rebuilt_at.is_some_and(|rebuilt_at|index>rebuilt_at) {
                 println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_ACTIVE_FRAME={}",index+1);
+            }
+            if mixed_context_rebuilt_at.is_some_and(|rebuilt_at|index>rebuilt_at) {
+                println!("MELANIA_NATIVE_MIXED_EGL_CONTEXT_ACTIVE_FRAME={}",index+1);
             }
             if had_shm {
                 println!("MELANIA_NATIVE_RETAINED_SHM_KERNEL_ACK={}",index+1);
