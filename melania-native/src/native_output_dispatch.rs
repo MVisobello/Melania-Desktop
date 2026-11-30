@@ -539,6 +539,21 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
 
     pub fn revoked(&self)->bool { self.revoked }
 
+    /// The output IDs requiring a new render, including newer damage on
+    /// an output still busy scanning a previous scene generation.
+    pub fn dirty_outputs(&self)->Vec<u32> {
+        self.damage.layout().outputs().iter().filter_map(|rect|
+            self.damage.pending(rect.id).map(|_|rect.id)).collect()
+    }
+
+    /// Snapshot the outstanding generations. No client callback may use
+    /// the absence of an entry as proof of presentation after revocation.
+    pub fn pending_generations(&self)->Vec<(u32,u64)> {
+        self.outputs.iter().filter_map(|output|
+            output.pending.map(|pending|(u32::from(output.route.connector),pending.generation)))
+            .collect()
+    }
+
     pub fn layout(&self)->&crate::output_layout::OutputLayout { self.damage.layout() }
     pub fn scaled_layout(&self)->&crate::output_scale::ScaledDesktopLayout { &self.scaled_layout }
 
@@ -729,5 +744,81 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         }
         self.check_deadlines(std::time::Instant::now())?;
         Ok(receipts)
+    }
+}
+
+
+/// A scene receipt barrier for a retained client texture spanning multiple
+/// outputs. Only the dispatcher which has checked the actual kernel scanout
+/// may feed receipts. This model by itself does not release a Wayland buffer.
+/// A newer generation on the same output subsumes an older complete scene;
+/// an older receipt cannot satisfy a newer generation.
+#[derive(Debug)]
+pub struct MultiOutputSceneBarrier {
+    generation:u64,
+    remaining:std::collections::BTreeSet<u32>,
+    revoked:bool,
+}
+
+impl MultiOutputSceneBarrier {
+    pub fn new(generation:u64,outputs:impl IntoIterator<Item=u32>)->Result<Self,String> {
+        let mut remaining=std::collections::BTreeSet::new();
+        for output in outputs {
+            if output==0 || !remaining.insert(output) ||
+                remaining.len()>crate::output_layout::MAX_LAYOUT_OUTPUTS {
+                return Err("invalid scene presentation output inventory".into());
+            }
+        }
+        if generation==0 || remaining.is_empty() {
+            return Err("scene barrier requires a generation and visible outputs".into());
+        }
+        Ok(Self{generation,remaining,revoked:false})
+    }
+
+    pub fn pending(&self)->usize { self.remaining.len() }
+    pub fn ready(&self)->bool { !self.revoked && self.remaining.is_empty() }
+    pub fn revoke(&mut self) { self.revoked=true; }
+
+    /// The caller must pass only verified receipts from the same
+    /// acquisition/layout epoch. Duplicate receipts are harmless.
+    pub fn observe(&mut self,receipt:&MultiOutputFlipReceipt)->bool {
+        if self.revoked || receipt.generation<self.generation {return false;}
+        self.remaining.remove(&u32::from(receipt.connector))
+    }
+}
+
+#[cfg(test)]
+mod multi_output_scene_tests {
+    use super::*;
+    fn receipt(id:u32,generation:u64)->MultiOutputFlipReceipt {
+        MultiOutputFlipReceipt{
+            connector:drm::control::from_u32(id).unwrap(),
+            crtc:drm::control::from_u32(id+100).unwrap(),
+            framebuffer:drm::control::from_u32(id+200).unwrap(),
+            generation,vblank:1,
+        }
+    }
+
+    #[test]
+    fn spanning_scene_waits_for_both_real_output_receipts() {
+        let mut barrier=MultiOutputSceneBarrier::new(9,[1,2]).unwrap();
+        assert!(!barrier.observe(&receipt(2,8)));
+        assert!(!barrier.observe(&receipt(3,10)));
+        assert!(barrier.observe(&receipt(2,9)));
+        assert!(!barrier.ready());
+        assert!(!barrier.observe(&receipt(2,9)));
+        assert!(barrier.observe(&receipt(1,10)));
+        assert!(barrier.ready());
+    }
+
+    #[test]
+    fn loss_or_layout_change_prevents_late_release() {
+        let mut barrier=MultiOutputSceneBarrier::new(2,[1,2]).unwrap();
+        assert!(barrier.observe(&receipt(1,2)));
+        barrier.revoke();
+        assert!(!barrier.observe(&receipt(2,2)));
+        assert!(!barrier.ready());
+        assert!(MultiOutputSceneBarrier::new(1,[1,1]).is_err());
+        assert!(MultiOutputSceneBarrier::new(1,[]).is_err());
     }
 }
