@@ -519,7 +519,21 @@ impl BridgeState {
                 };
                 let slot=self.known_window_surfaces.register(surface.clone())
                     .map_err(|_|"persistent GPU surface registry full")?;
-                self.direct_gpu_layout.update_buffer(slot,width,height)?;
+                let target=self.gpu_resize_pending.as_ref().and_then(|(role,_,rect,acked)|
+                    (role==&surface && *acked && (width,height)==(rect.width,rect.height))
+                        .then_some(*rect));
+                let update=if let Some(rect)=target {
+                    self.direct_gpu_layout.commit_resize(slot,rect,width,height)?;
+                    self.gpu_resize_pending=None;
+                    match update {
+                        DirectGpuUpdate::Buffer(buffer)=>DirectGpuUpdate::Resize{buffer,rect},
+                        DirectGpuUpdate::Shm(source)=>DirectGpuUpdate::ShmResize{source,rect},
+                        _=>return Err("unexpected queued resize buffer".into()),
+                    }
+                } else {
+                    self.direct_gpu_layout.update_buffer(slot,width,height)?;
+                    update
+                };
                 // Only the exact selected update enters the ACK ledger.
                 // Other clients remain in the bounded sampling queue.
                 if !matches!(self.continuous_client_ledger.stage(surface,buffer),Ok(None)) {
@@ -939,6 +953,9 @@ impl BridgeState {
         println!("MELANIA_NATIVE_CONTINUOUS_KMS_ACK={} generation={}",
                  self.continuous_frame_count,planned.generation);
         let _=std::io::stdout().flush();
+        // A persistent resize may coalesce many pointer motions while KMS
+        // is in flight. Send the next configure only after the actual ACK.
+        if self.persistent_gpu_resize() {self.gpu_resize_flush();}
         // If more damage arrived while KMS was in flight, render the latest.
         self.submit_continuous_frame()?;
         Ok(())
@@ -985,9 +1002,26 @@ impl BridgeState {
         self.gpu_live_resize_probe() || (self.direct_gpu_sender.is_some() && self.continuous_frame_target==20 &&
         std::env::var("MELANIA_NATIVE_DIRECT_GPU_MOVE").as_deref()==Ok("RESIZE_QEMU_VM"))
     }
+    fn persistent_gpu_resize(&self)->bool {
+        self.persistent_kms_mode && self.direct_gpu_sender.is_some() &&
+            std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM")
+    }
+
     fn gpu_resize_can_submit(&self)->bool {
-        self.gpu_resize_probe() && self.continuous_frame_count>=19 &&
-            self.continuous_frame_count<self.continuous_frame_target
+        self.persistent_gpu_resize() || (self.gpu_resize_probe() && self.continuous_frame_count>=19 &&
+            self.continuous_frame_count<self.continuous_frame_target)
+    }
+
+    // An older-sized commit can still repaint the current window while a
+    // configure is outstanding, but cannot change geometry. Only the exact
+    // acknowledged size can complete the configure transaction.
+    fn persistent_gpu_resize_accepts(&self,surface:&WlSurface,width:i32,height:i32)->bool {
+        let Some((role,_,rect,acked))=self.gpu_resize_pending.as_ref() else{return true;};
+        if role!=surface {return true;}
+        if *acked && (width,height)==(rect.width,rect.height) {return true;}
+        self.known_window_surfaces.id_of(surface)
+            .and_then(|slot|self.direct_gpu_layout.geometry(slot))
+            .is_some_and(|old|(width,height)==(old.width,old.height))
     }
 
     // Serialize XDG configure/ACK/buffer/KMS transactions. New physical
@@ -1021,6 +1055,10 @@ impl BridgeState {
         }
         if self.direct_gpu_layout.is_visible(slot)!=Some(true) {return;}
         let Some(surface)=self.known_window_surfaces.get(slot).cloned() else{return;};
+        if self.persistent_gpu_resize() && self.direct_gpu_clients.has_waiting_for(&surface) {
+            self.gpu_resize_latest=Some((slot,target,finished));
+            return;
+        }
         let Some(top)=self.xdg_shell.toplevel_surfaces().iter()
             .find(|top|top.wl_surface()==&surface).cloned() else{return;};
         let unchanged=self.direct_gpu_layout.geometry(slot)==Some(target);
@@ -1155,7 +1193,7 @@ impl BridgeState {
         if self.gpu_forwarded_left.is_some() || self.window_interaction.active_key().is_some() ||
             self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() {return;}
         let Some((surface,origin))=self.pointer_target(point) else{return;};
-        if self.continuous_frame_count==18 {
+        if !self.persistent_gpu_resize() && self.continuous_frame_count==18 {
             self.gpu_raise_clicked(point,time);
             if self.focused.as_ref()!=Some(&surface) {return;}
         } else {
@@ -1205,7 +1243,7 @@ impl BridgeState {
         if self.gpu_resize_can_submit() &&
             matches!(self.window_interaction.active_kind(),Some(InteractionKind::Resize(_))) {
             self.gpu_resize_motion(point,true);
-        } else {self.gpu_drag_motion(point);}
+        } else if !self.persistent_gpu_resize() {self.gpu_drag_motion(point);}
         self.window_interaction.end();
         self.last_xdg_press=None;
         if self.gpu_forwarded_left.take().is_some() {
@@ -3082,6 +3120,11 @@ impl CompositorHandler for BridgeState {
                         buffer.release();
                         return;
                     };
+                    let (width,height)=source.dimensions();
+                    if !self.persistent_gpu_resize_accepts(surface,width,height) {
+                        buffer.release();
+                        return;
+                    }
                     match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {
                         GpuQueueAdmission::Queued(replaced)=>{
                             if let Some(old)=replaced {
@@ -3116,7 +3159,8 @@ impl CompositorHandler for BridgeState {
                             .any(|top|top.wl_surface()==surface);
                         let valid=smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok_and(|dma|{
                             let size=dma.size();
-                            melania_native::window_placement::retained_gpu_geometry(1,size.w,size.h).is_some()
+                            melania_native::window_placement::retained_gpu_geometry(1,size.w,size.h).is_some() &&
+                                self.persistent_gpu_resize_accepts(surface,size.w,size.h)
                         });
                         if !is_toplevel || !valid {
                             self.client_dmabuf_imports.retain(|(known,_)|known!=&buffer);
@@ -3905,9 +3949,9 @@ impl XdgShellHandler for BridgeState {
     fn resize_request(&mut self,top:ToplevelSurface,seat:wl_seat::WlSeat,
                       serial:Serial,edge:xdg_toplevel::ResizeEdge){
         let Some(direction)=xdg_resize_direction(edge) else{return;};
-        if self.gpu_resize_probe() {
+        if self.gpu_resize_probe() || self.persistent_gpu_resize() {
             let surface=top.wl_surface();
-            if self.continuous_frame_count!=19 ||
+            if (!self.persistent_gpu_resize() && self.continuous_frame_count!=19) ||
                 !self.seat.owns(&seat) || !self.lifecycle.seat_active() ||
                 self.native_presentation_guard.permanently_revoked() ||
                 !self.pointer_buttons_held.contains(&0x110) ||
@@ -3915,7 +3959,7 @@ impl XdgShellHandler for BridgeState {
                 self.gpu_forwarded_left.as_ref()!=Some(surface) ||
                 !take_xdg_pointer_press(&mut self.last_xdg_press,surface,serial) ||
                 self.gpu_resize_pending.is_some() || self.continuous_inflight.is_some() ||
-                self.direct_gpu_pending.is_some() {return;}
+                self.direct_gpu_pending.is_some() || self.window_interaction.active_key().is_some() {return;}
             let Some(key)=self.known_window_surfaces.id_of(surface) else{return;};
             if self.direct_gpu_layout.is_visible(key)!=Some(true) {return;}
             let Some(rect)=self.direct_gpu_layout.geometry(key) else{return;};
@@ -4031,7 +4075,7 @@ impl XdgShellHandler for BridgeState {
     /// pixel evidence. Until the transactional layout arming path is added,
     /// this callback is a no-op for ordinary native Wayland sessions.
     fn ack_configure(&mut self,surface:WlSurface,configure:Configure) {
-        if self.gpu_resize_probe() {
+        if self.gpu_resize_probe() || self.persistent_gpu_resize() {
             if let Configure::Toplevel(ref ack)=configure {
                 if let Some((role,serial,_,accepted))=self.gpu_resize_pending.as_mut() {
                     if role==&surface && *serial==ack.serial && !*accepted {
@@ -4754,17 +4798,22 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_keys+=1;
         }
         InputEvent::PointerMotion {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe()) ||
+            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
             let point:Point<f64,Logical>=(
                 (state.pointer_position.x+event.delta_x())
-                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() {1279.0} else {639.0}),
+                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {1279.0} else {639.0}),
                 (state.pointer_position.y+event.delta_y())
-                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() {799.0} else {479.0})
+                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {799.0} else {479.0})
             ).into();
             state.pointer_position=point;
+            if state.persistent_gpu_resize() &&
+                matches!(state.window_interaction.active_kind(),Some(InteractionKind::Resize(_))) {
+                state.gpu_resize_motion(point,false);
+                return;
+            }
             if state.gpu_drag_probe() {
                 if state.gpu_live_drag_probe() {state.gpu_drag_motion(point);}
                 if state.gpu_stack_probe() && state.continuous_frame_count>=18 &&
@@ -4795,16 +4844,21 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_motions+=1;
         }
         InputEvent::PointerMotionAbsolute {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe()) ||
+            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
-            let point=if state.multi_window_mode || state.gpu_drag_probe() {
+            let point=if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {
                 event.position_transformed((1280,800).into())
             } else {
                 event.position_transformed((640,480).into())
             };
             state.pointer_position=point;
+            if state.persistent_gpu_resize() &&
+                matches!(state.window_interaction.active_kind(),Some(InteractionKind::Resize(_))) {
+                state.gpu_resize_motion(point,false);
+                return;
+            }
             if state.gpu_drag_probe() {
                 if state.gpu_live_drag_probe() {state.gpu_drag_motion(point);}
                 if state.gpu_stack_probe() && state.continuous_frame_count>=18 &&
@@ -4875,13 +4929,21 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_scroll_frames=state.delivered_scroll_frames.saturating_add(1);
         }
         InputEvent::PointerButton {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe()) ||
+            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
             match event.state() {
                 ButtonState::Pressed => {state.pointer_buttons_held.insert(event.button_code());},
                 ButtonState::Released => {state.pointer_buttons_held.remove(&event.button_code());},
+            }
+            if state.persistent_gpu_resize() && event.button_code()==0x110 {
+                if event.state()==ButtonState::Pressed {
+                    state.gpu_client_left_press(state.pointer_position,event.time_msec());
+                } else {
+                    state.gpu_drag_button(event.button_code(),false,event.time_msec());
+                }
+                return;
             }
             if state.gpu_drag_probe() {
                 state.gpu_drag_button(event.button_code(),event.state()==ButtonState::Pressed,event.time_msec());
