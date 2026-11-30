@@ -480,6 +480,7 @@ pub struct NativeMultiOutputFlips<'card,C:ControlDevice> {
     outputs: Vec<BoundOutput>,
     router: crate::native_drm_flip::DrmFlipEventRouter,
     damage: crate::damage_regions::MultiOutputDamage,
+    scaled_layout: crate::output_scale::ScaledDesktopLayout,
     pending_damage: std::collections::BTreeMap<u32,crate::damage_regions::OutputDamageFrame>,
     revoked: bool,
 }
@@ -499,6 +500,12 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             return Err("multi-output swapchain inventory does not cover every active CRTC".into());
         }
         let damage=crate::native_output_probe_plan::plan_extended_output_damage(&topology)?;
+        let mut scaled_layout=crate::output_scale::ScaledDesktopLayout::default();
+        let scale=crate::output_scale::OutputScale120::new(120).expect("valid 1x scale");
+        scaled_layout.reconfigure(damage.layout().outputs().iter().map(|rect|
+            crate::output_scale::ScaledOutput{id:rect.id,logical_x:rect.x,logical_y:rect.y,
+                physical_width:rect.width,physical_height:rect.height,scale}).collect())
+            .map_err(|error|format!("initial logical output layout: {error:?}"))?;
         let mut outputs:Vec<BoundOutput>=Vec::new();
         for route in topology.active {
             let timing=*timings.iter().find(|t|t.crtc==route.crtc)
@@ -527,12 +534,48 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         let crtcs=outputs.iter().map(|o|o.route.crtc).collect::<Vec<_>>();
         let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
         router.bind_active_crtcs(&crtcs)?;
-        Ok(Self{card,outputs,router,damage,pending_damage:Default::default(),revoked:false})
+        Ok(Self{card,outputs,router,damage,scaled_layout,pending_damage:Default::default(),revoked:false})
     }
 
     pub fn revoked(&self)->bool { self.revoked }
 
     pub fn layout(&self)->&crate::output_layout::OutputLayout { self.damage.layout() }
+    pub fn scaled_layout(&self)->&crate::output_scale::ScaledDesktopLayout { &self.scaled_layout }
+
+    /// Apply compositor-local placement/scale only, never a DRM modeset.
+    /// A physical mode or connector change requires a new acquisition.
+    /// All changed logical mappings require full repaint; old in-flight
+    /// snapshots cannot acknowledge that damage.
+    pub fn reconfigure_scaled_layout(&mut self,outputs:Vec<crate::output_scale::ScaledOutput>)
+        ->Result<bool,String> {
+        if self.revoked {return Err("multi-output DRM epoch revoked".into());}
+        if outputs.len()!=self.outputs.len() ||
+            outputs.iter().any(|output|!self.damage.layout().get(output.id)
+                .is_some_and(|rect|(rect.width,rect.height)==
+                    (output.physical_width,output.physical_height))) {
+            return Err("logical layout does not match acquired physical connector modes".into());
+        }
+        let changed=self.scaled_layout.reconfigure(outputs)
+            .map_err(|error|format!("invalid mixed-scale layout: {error:?}"))?;
+        if changed {
+            for output in &self.outputs {
+                self.damage.invalidate_output(u32::from(output.route.connector));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Translate logical damage to output-local physical pixels. Translate
+    /// again into the internal physical damage atlas only; never confuse
+    /// logical desktop placement with GETCRTC framebuffer offsets.
+    pub fn invalidate_logical(&mut self,x:i32,y:i32,width:u32,height:u32) {
+        for (id,region) in self.scaled_layout.damage(x,y,width,height) {
+            if let Some(rect)=self.damage.layout().get(id) {
+                self.damage.invalidate(rect.x+region.x as i32,rect.y+region.y as i32,
+                    region.width as usize,region.height as usize);
+            }
+        }
+    }
 
     /// Invalidation is desktop-global; each output receives its clipped
     /// local damage, including windows crossing a monitor boundary.
@@ -553,7 +596,7 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     /// the safe FB and submits real DRM EVENT flips.
     pub fn render_dirty_outputs(
         &mut self,generation:u64,timeout:std::time::Duration,
-        mut render:impl FnMut(crate::output_layout::DisplayRect,framebuffer::Handle,
+        mut render:impl FnMut(crate::output_scale::ScaledOutput,framebuffer::Handle,
             &crate::damage_regions::OutputDamageFrame)->Result<(),String>,
     )->Result<usize,String> {
         self.check_deadlines(std::time::Instant::now())?;
@@ -561,7 +604,7 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             if output.pending.is_some() {return None;}
             let id=u32::from(output.route.connector);
             let damage=self.damage.pending(id)?;
-            let rect=self.damage.layout().get(id)?;
+            let rect=*self.scaled_layout.outputs().iter().find(|rect|rect.id==id)?;
             let fb=output.buffers.iter().copied().find(|fb|*fb!=output.front)?;
             Some((output.route.connector,fb,rect,damage))
         }).collect::<Vec<_>>();
