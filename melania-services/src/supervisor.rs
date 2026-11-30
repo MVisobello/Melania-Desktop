@@ -71,6 +71,9 @@ impl Service {
     fn start(&mut self)->io::Result<()>{
         let mut command=Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null());
+        if self.name=="autostart"{
+            command.env("MELANIA_SUPERVISED_POLKIT","1");
+        }
         // Dedicated process group permits cleanup of owned children without
         // killing unrelated processes in the user's XFCE/Cinnamon session.
         command.process_group(0);
@@ -344,6 +347,12 @@ fn main()->ExitCode {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn polkit_is_never_started_in_preview_or_without_authorization(){
+        assert!(polkit_agent(true,true,|_|true).is_none());
+        assert!(polkit_agent(false,false,|_|true).is_none());
+        assert!(polkit_agent(false,true,|_|false).is_none());
+        assert_eq!(polkit_agent(false,true,|p|p==Path::new("/usr/bin/mate-polkit")),Some(PathBuf::from("/usr/bin/mate-polkit")));
+    }
     #[test]fn restart_is_bounded_and_resets_after_stability(){
         let start=Instant::now();
         let mut budget=RestartBudget::default();
