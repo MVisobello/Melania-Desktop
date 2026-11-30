@@ -930,6 +930,17 @@ fn qemu_gpu_scene_stream(
         // texture allocations. IDs do not shift when another surface commits.
         let mut retained=std::collections::BTreeMap::<u64,smithay::backend::renderer::gles::GlesTexture>::new();
         let mut retained_layout=crate::retained_gpu_layout::RetainedGpuLayout::default();
+        // QEMU-only opt-in. Track damage separately for both retained BOs:
+        // the next back buffer may be two scene updates behind the front.
+        let partial_gpu=multi_gpu && std::env::var("MELANIA_QEMU_GPU_PARTIAL_DAMAGE")
+            .as_deref()==Ok("1");
+        let mut gpu_damage=[
+            crate::damage_regions::DamageRegions::new(W as u32,H as u32)
+                .map_err(|_|"invalid GPU damage dimensions")?,
+            crate::damage_regions::DamageRegions::new(W as u32,H as u32)
+                .map_err(|_|"invalid GPU damage dimensions")?,
+        ];
+        for damage in &mut gpu_damage { damage.invalidate_all(); }
         loop {
             if !persistent && frames_seen>=total {break;}
             let index=frames_seen;
@@ -993,6 +1004,8 @@ fn qemu_gpu_scene_stream(
             let mut raised_slot=None;
             let mut resize_target=None;
             let mut client_shm=None;
+            let mut updated_slot=None;
+            let mut old_rect=None;
             let client_dmabuf=if direct_frame {
                 let (planned,slot,buffer)=direct.as_ref().ok_or("direct GPU channel missing")?
                     .recv_timeout(Duration::from_secs(2))?;
@@ -1004,6 +1017,8 @@ fn qemu_gpu_scene_stream(
                     (!multi_gpu && slot!=1) {
                     return Err("unexpected direct GPU surface slot".into());
                 }
+                updated_slot=Some(slot);
+                old_rect=retained_layout.geometry(slot);
                 use crate::continuous_kms_stream::DirectGpuUpdate;
                 match buffer {
                     DirectGpuUpdate::Buffer(buffer)=>Some((slot,buffer)),
@@ -1126,6 +1141,18 @@ fn qemu_gpu_scene_stream(
                 }
                 retained.insert(*slot,image);
             }
+            let buffer_index=(index%2) as usize;
+            if partial_gpu {
+                let new_rect=updated_slot.and_then(|slot|retained_layout.geometry(slot));
+                // Redraw both prior and current decorated extents, including
+                // hide, remove, resize, raise and buffer replacement.
+                for damage in &mut gpu_damage {
+                    for rect in [old_rect,new_rect].into_iter().flatten() {
+                        damage.invalidate(rect.x-6,rect.y-6,
+                            (rect.width+12) as usize,(rect.height+12) as usize);
+                    }
+                }
+            }
             let sampled_texture=opaque_snapshot.as_ref().or(texture.as_ref());
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} bind",index+1);}
             let target=if index%2==0 {&mut a} else {&mut b};
@@ -1136,7 +1163,15 @@ fn qemu_gpu_scene_stream(
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} draw",index+1);}
             if multi_gpu {
                 let bg=Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0);
-                frame.clear(bg,&[output_rect])?;
+                let damage=&gpu_damage[buffer_index];
+                let dirty:Vec<_>=if !partial_gpu || damage.is_full() {
+                    vec![output_rect]
+                } else {
+                    damage.regions().iter().map(|r|Rectangle::from_loc_and_size(
+                        (r.x as i32,r.y as i32),(r.width as i32,r.height as i32)
+                    )).collect()
+                };
+                if !dirty.is_empty() { frame.clear(bg,&dirty)?; }
                 // Geometry and stacking belong to the compositor, not to
                 // the latest client buffer. Draw back-to-front from the
                 // same scene model that can later receive pointer moves.
@@ -1158,13 +1193,30 @@ fn qemu_gpu_scene_stream(
                         Rectangle::from_loc_and_size((x+w,y),(6,h)),
                     ];
                     let dest=Rectangle::from_loc_and_size((x,y),(w,h));
-                    let local=Rectangle::from_size((w,h).into());
                     let src=Rectangle::from_size((f64::from(w),f64::from(h)).into());
-                    frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border)?;
-                    // Transparent client pixels reveal the composed scene,
-                    // not a flattened copy of the original desktop color.
-                    frame.render_texture_from_to(image,src,dest,&[local],&[],
-                        Transform::Normal,1.0,None,&[])?;
+                    // Clip every draw to dirty output pixels. Smithay texture
+                    // damage is destination-local, while clear uses output coords.
+                    let mut border_damage=Vec::new();
+                    for area in &dirty {
+                        for edge in &border {
+                            if let Some(clipped)=area.intersection(*edge) {
+                                border_damage.push(clipped);
+                            }
+                        }
+                    }
+                    if !border_damage.is_empty() {
+                        frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border_damage)?;
+                    }
+                    let local_damage:Vec<_>=dirty.iter().filter_map(|area|
+                        area.intersection(dest).map(|r|Rectangle::from_loc_and_size(
+                            (r.loc.x-x,r.loc.y-y),(r.size.w,r.size.h)
+                        ))
+                    ).collect();
+                    // Transparent pixels blend over freshly redrawn layers.
+                    if !local_damage.is_empty() {
+                        frame.render_texture_from_to(image,src,dest,&local_damage,&[],
+                            Transform::Normal,1.0,None,&[])?;
+                    }
                 }
             } else if direct_frame {
                 // Entire single-window output (background, decorations and
@@ -1330,6 +1382,14 @@ fn qemu_gpu_scene_stream(
                 event_router.revoke();
                 rollback.ownership_lost=true;
                 return Err("GPU Wayland original encoder changed before client ACK".into());
+            }
+            if partial_gpu {
+                let damage=&mut gpu_damage[buffer_index];
+                println!("MELANIA_NATIVE_GPU_PARTIAL_DAMAGE frame={} full={} rects={}",
+                    index+1,damage.is_full(),damage.regions().len());
+                // Only clear the BO just verified on the live CRTC. The
+                // other BO still needs every change since its own last flip.
+                damage.clear_after_presented();
             }
             println!("MELANIA_NATIVE_GPU_WAYLAND_ORIGINAL_ENCODER_FRAME_ACK={}",index+1);
             println!("MELANIA_NATIVE_GPU_WAYLAND_FRAME_VISIBLE={}",index+1);
