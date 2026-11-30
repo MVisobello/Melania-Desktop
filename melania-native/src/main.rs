@@ -968,6 +968,7 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         melania_native::native_output_topology::NativeOutputTopology,
         Vec<melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
     )>=None;
+    let mut retained_scene=melania_native::retained_gpu_layout::RecoverableLogicalScene::default();
     for cycle in 1..=cycles {
         events.dispatch(Some(Duration::ZERO),&mut valid)?;
         if !valid || !session.is_active() {
@@ -991,7 +992,7 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
                 original_topology=Some((routes.clone(),timings.clone()));
             }
             drop(card);
-            melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(fd.try_clone()?,||{
+            melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(fd.try_clone()?,&mut retained_scene,||{
                 events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
                 if !valid || !session.is_active() {
                     valid=false;
