@@ -7,7 +7,7 @@ use gtk::{Box as GtkBox,Button,Label,Orientation,prelude::*};
 use std::{env,fs,os::unix::fs::PermissionsExt,process::Command};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Tool{Displays,AudioMixer,NetworkProfiles,BluetoothDevices,Printers}
+pub enum Tool{Displays,AudioMixer,NetworkProfiles,BluetoothDevices,Printers,Keyring}
 impl Tool {
     pub fn program(self)->&'static str {
         match self{
@@ -16,6 +16,7 @@ impl Tool {
             Self::NetworkProfiles=>"nm-connection-editor",
             Self::BluetoothDevices=>"blueman-manager",
             Self::Printers=>"system-config-printer",
+            Self::Keyring=>"seahorse",
         }
     }
     fn label(self)->&'static str{
@@ -25,6 +26,7 @@ impl Tool {
             Self::NetworkProfiles=>"Gestisci reti Wi-Fi e VPN",
             Self::BluetoothDevices=>"Associa e gestisci dispositivi Bluetooth",
             Self::Printers=>"Configura stampanti e code di stampa",
+            Self::Keyring=>"Gestisci password e chiavi",
         }
     }
     fn package(self)->&'static str{
@@ -112,7 +114,7 @@ mod tests{
     use super::*;
     #[test]fn all_settings_backends_are_explicitly_whitelisted(){
         let tools=[Tool::Displays,Tool::AudioMixer,Tool::NetworkProfiles,
-            Tool::BluetoothDevices,Tool::Printers];
+            Tool::BluetoothDevices,Tool::Printers,Tool::Keyring];
         for tool in tools{
             assert!(!tool.program().contains(' '));
             assert!(!tool.package().is_empty());
