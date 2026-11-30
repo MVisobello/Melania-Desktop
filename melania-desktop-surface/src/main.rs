@@ -236,7 +236,7 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
             if snapshot.is_selected(path) { icon.add_css_class("melania-icon-selected"); }
             else { icon.remove_css_class("melania-icon-selected"); }
         }
-        if count == 2 {
+        if count == 2 && !additive {
             if let Err(error) = Command::new("xdg-open").arg(&open_path).spawn() {
                 feedback.set_text(&format!("Impossibile aprire: {error}"));
             }
@@ -270,6 +270,10 @@ fn icon_button(path: PathBuf, status: &Label, selection: &DesktopSelection, regi
         drag_started.set(true);
         let selection=drag_selection.borrow();
         let group=drag_registry.borrow().iter().filter(|(p,b)|b.parent().is_some() && (p==&local||selection.is_selected(p))).map(|(p,_)|p.clone()).collect();
+        if std::env::var_os("MELANIA_SMOKE_OUTSIDE_CLICK").as_deref()==Some(std::ffi::OsStr::new("1")){
+            let count=drag_registry.borrow().iter().filter(|(p,b)|b.parent().is_some() && (p==&local||selection.is_selected(p))).count();
+            eprintln!("MELANIA_DESKTOP_DRAG_SELECTION_COUNT={count}");
+        }
         LOCAL_ICON_DRAG.with(|d|*d.borrow_mut()=Some((local.clone(),group)));
     });
     source.connect_drag_end(|_,_,_|LOCAL_ICON_DRAG.with(|d|{d.borrow_mut().take();}));
