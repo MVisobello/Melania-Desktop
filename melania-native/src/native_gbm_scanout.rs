@@ -1148,6 +1148,14 @@ fn qemu_gpu_scene_stream(
                         client_shm=Some((slot,source));
                         None
                     },
+                    DirectGpuUpdate::ShmResize{source,rect} if mixed_shm && persistent_direct=>{
+                        if !retained.contains_key(&slot) || retained_layout.is_visible(slot)!=Some(true) {
+                            return Err("GPU SHM resize references missing or hidden surface".into());
+                        }
+                        resize_target=Some(rect);
+                        client_shm=Some((slot,source));
+                        None
+                    },
                     DirectGpuUpdate::Resize{buffer,rect} if persistent_direct || (resize_gpu && (index==19 || (live_resize && index==20)))=>{
                         if !retained.contains_key(&slot) || retained_layout.is_visible(slot)!=Some(true) {
                             return Err("GPU resize references missing or hidden surface".into());
@@ -1250,7 +1258,11 @@ fn qemu_gpu_scene_stream(
                 // No source mmap, DMA-BUF readback or full-output CPU upload.
                 let (width,height)=source.dimensions();
                 let image=upload_retained_shm_texture(&mut renderer,source)?;
-                retained_layout.update_buffer(*slot,width,height)?;
+                if let Some(rect)=resize_target {
+                    retained_layout.commit_resize(*slot,rect,width,height)?;
+                } else {
+                    retained_layout.update_buffer(*slot,width,height)?;
+                }
                 retained.insert(*slot,image);
                 println!("MELANIA_NATIVE_RETAINED_SHM_GPU_UPLOAD={} slot={slot}",index+1);
             } else if multi_gpu && removed_slot.is_none() && moved_slot.is_none() && visibility_slot.is_none() && raised_slot.is_none() {
