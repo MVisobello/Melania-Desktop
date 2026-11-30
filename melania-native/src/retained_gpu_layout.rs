@@ -18,6 +18,18 @@ impl GpuRect {
         x<f64::from(self.x+self.width) && y<f64::from(self.y+self.height)
     }
 }
+/// The isolated GPU output reserves six pixels for window decorations.
+/// Use the same snap policy as the software compositor; never ask clients
+/// to allocate a buffer larger than the retained GPU scene permits.
+pub fn gpu_managed_target(zone:Option<crate::snap_layout::SnapZone>)->Option<GpuRect> {
+    let work=WindowRect{x:6,y:6,width:1268,height:788};
+    let rect=match zone {
+        Some(zone)=>crate::snap_layout::snap_rect(zone,work,1280,800)?,
+        None=>work,
+    };
+    GpuRect::fit(rect.x,rect.y,rect.width,rect.height)
+}
+
 #[derive(Debug,Default)]
 pub struct RetainedGpuLayout {
     rects:BTreeMap<u64,GpuRect>,
@@ -126,6 +138,26 @@ impl RetainedGpuLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_targets_fit_gpu_bounds_and_restore_original_geometry() {
+        use crate::snap_layout::SnapZone::*;
+        let mut scene=RetainedGpuLayout::default();
+        let original=scene.update_buffer(1,360,224).unwrap();
+        let max=gpu_managed_target(None).unwrap();
+        assert_eq!(max,GpuRect{x:6,y:6,width:1268,height:788});
+        for zone in [LeftHalf,RightHalf,TopLeft,TopRight,BottomLeft,BottomRight,
+                     LeftThird,MiddleThird,RightThird] {
+            let target=gpu_managed_target(Some(zone)).unwrap();
+            assert_eq!(GpuRect::fit(target.x,target.y,target.width,target.height),Some(target));
+            assert!(scene.commit_resize(1,target,target.width-1,target.height).is_err());
+            scene.commit_resize(1,target,target.width,target.height).unwrap();
+            assert_eq!(scene.geometry(1),Some(target));
+        }
+        scene.commit_resize(1,max,max.width,max.height).unwrap();
+        scene.commit_resize(1,original,original.width,original.height).unwrap();
+        assert_eq!(scene.geometry(1),Some(original));
+    }
+
     #[test]
     fn moves_survive_real_buffer_dimension_changes_and_clamp_to_output() {
         let mut scene=RetainedGpuLayout::default();
