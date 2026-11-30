@@ -357,12 +357,25 @@ before=positions()
 # move by exactly the same nonzero vector, preserving their relative offset.
 first=before["placement-probe.txt"]
 second=before["second-probe.txt"]
-# Icon area origin is (18,20), target button center approximately (58,59).
-subprocess.run(["xdotool","mousemove",str(first[0]+76),str(first[1]+79),"click","1",
-                "keydown","Control_L","mousemove",str(second[0]+76),str(second[1]+79),"click","1",
+# Read the actual allocated GTK centers, not a guessed Fixed position:
+# child_position includes the layout transform and does not equal a hitbox.
+deadline=time.monotonic()+5
+while True:
+    centers={}
+    for line in Path(log).read_text().splitlines():
+        if line.startswith("MELANIA_ICON_CENTER "):
+            _,name,x,y=line.split()
+            centers[name]=(int(x),int(y))
+    if len(centers)==2: break
+    assert time.monotonic()<deadline, "missing actual icon hitboxes"
+    time.sleep(.1)
+fx,fy=centers["placement-probe.txt"]
+sx,sy=centers["second-probe.txt"]
+subprocess.run(["xdotool","mousemove",str(fx),str(fy),"click","1",
+                "keydown","Control_L","mousemove",str(sx),str(sy),"click","1",
                 "keyup","Control_L","sleep","0.85",
-                "mousedown","1","sleep","0.2","mousemove",str(second[0]+100),str(second[1]+100),
-                "sleep","0.2","mousemove",str(second[0]+220),str(second[1]+245),
+                "mousedown","1","sleep","0.2","mousemove",str(sx+25),str(sy+25),
+                "sleep","0.2","mousemove",str(sx+100),str(sy+150),
                 "sleep","0.4","mouseup","1"],check=True,timeout=5)
 deadline=time.monotonic()+6
 while True:
