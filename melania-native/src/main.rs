@@ -664,7 +664,28 @@ fn experimental_drm(render_offscreen: bool, output_sized: bool) -> Result<(),Box
                                      route.width,route.height);
                         }
                         match melania_native::native_output_probe_plan::plan_active_output_probes(&topology) {
-                            Ok(probes)=>Some((topology,timings,probes)),
+                            Ok(probes)=>{
+                                // The layout is a compositor-owned proposal,
+                                // not the GETCRTC framebuffer offsets. Read
+                                // actual connector IDs and mode dimensions
+                                // into separate full-repaint queues.
+                                match melania_native::native_output_probe_plan::
+                                    plan_extended_output_damage(&topology) {
+                                    Ok(damage)=>{
+                                        for rect in damage.layout().outputs() {
+                                            println!("MELANIA_NATIVE_EXTENDED_LAYOUT_PROPOSAL connector={} x={} y={} {}x{} pending_full={}",
+                                                rect.id,rect.x,rect.y,rect.width,rect.height,
+                                                damage.pending(rect.id).is_some_and(|frame|frame.full));
+                                        }
+                                        println!("MELANIA_NATIVE_EXTENDED_LAYOUT_APPLIED=false");
+                                        Some((topology,timings,probes))
+                                    },
+                                    Err(error)=>{
+                                        eprintln!("MELANIA_NATIVE_EXTENDED_LAYOUT_REFUSED: {error}");
+                                        None
+                                    },
+                                }
+                            },
                             Err(error)=>{
                                 eprintln!("MELANIA_NATIVE_ACTIVE_DRM_PROBE_PLAN_REFUSED: {error}");
                                 None
