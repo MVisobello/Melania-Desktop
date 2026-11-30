@@ -1597,6 +1597,9 @@ fn qemu_gpu_scene_stream(
                 verify_direct_client_gpu_pixels(&mut renderer,&bound,index)?;
             }
             drop(bound);
+            // Capture only the slot before moving the DMA-BUF into the
+            // import lifetime ledger; do not clone or extend its lifetime.
+            let confirmed_dmabuf_slot=client_dmabuf.as_ref().map(|(slot,_)|*slot);
             if direct_frame && client_shm.is_none() && removed_slot.is_none() && moved_slot.is_none() && visibility_slot.is_none() && raised_slot.is_none() {
                 let (_,buffer)=client_dmabuf.ok_or("direct client import disappeared")?;
                 let texture=texture.ok_or("direct client texture disappeared")?;
@@ -1709,8 +1712,8 @@ fn qemu_gpu_scene_stream(
                 let mut cache=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
                 if let Some((slot,source))=client_shm.take() {
                     cache.confirm_shm(slot,&retained_layout,source)?;
-                } else if let Some((slot,_))=client_dmabuf.as_ref() {
-                    cache.confirm_dmabuf(*slot,&retained_layout)?;
+                } else if let Some(slot)=confirmed_dmabuf_slot {
+                    cache.confirm_dmabuf(slot,&retained_layout)?;
                 } else {
                     cache.sync_layout(&retained_layout)?;
                 }
