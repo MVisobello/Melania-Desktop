@@ -360,7 +360,7 @@ second=before["second-probe.txt"]
 # Icon area origin is (18,20), target button center approximately (58,59).
 subprocess.run(["xdotool","mousemove",str(first[0]+76),str(first[1]+79),"click","1",
                 "keydown","Control_L","mousemove",str(second[0]+76),str(second[1]+79),"click","1",
-                "keyup","Control_L","sleep","0.2",
+                "keyup","Control_L","sleep","0.85",
                 "mousedown","1","sleep","0.2","mousemove",str(second[0]+100),str(second[1]+100),
                 "sleep","0.2","mousemove",str(second[0]+220),str(second[1]+245),
                 "sleep","0.4","mouseup","1"],check=True,timeout=5)
@@ -370,7 +370,7 @@ while True:
     vectors=[tuple(a-b for a,b in zip(after[name],before[name])) for name in before]
     if len(vectors)==2 and vectors[0]==vectors[1] and vectors[0]!=(0,0):
         break
-    assert time.monotonic()<deadline, "multi-icon drag did not preserve relative arrangement"
+    assert time.monotonic()<deadline, f"multi-icon drag did not preserve relative arrangement: before={before!r}, after={after!r}, vectors={vectors!r}"
     time.sleep(.15)
 assert sorted(p.name for p in fixture.iterdir())==["placement-probe.txt","second-probe.txt"]
 assert (fixture/"second-probe.txt").read_text()=="second placement fixture\n"
