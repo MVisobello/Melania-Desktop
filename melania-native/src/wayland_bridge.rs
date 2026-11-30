@@ -950,6 +950,18 @@ impl BridgeState {
                     !self.known_window_surfaces.is_retiring(slot) {
                     return Err("persistent GPU move ACK lost its role reservation".into());
                 }
+                // Synchronize the X11 root position only after the actual
+                // kernel-confirmed move. Keep its current client size.
+                if let Some(surface)=self.known_window_surfaces.get(slot) {
+                    if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==surface) {
+                        let mut geo=x11.geometry();
+                        geo.loc.x=x;
+                        geo.loc.y=y;
+                        if let Err(error)=x11.configure(geo) {
+                            eprintln!("native X11 move configure failed: {error}");
+                        }
+                    }
+                }
                 println!("MELANIA_NATIVE_PERSISTENT_GPU_MOVE_ACK={} slot={slot} x={x} y={y}",self.continuous_frame_count);
             } else {
             let live=self.gpu_live_drag_probe();
@@ -1337,6 +1349,9 @@ impl BridgeState {
                 location:point,serial:SERIAL_COUNTER.next_serial(),time,
             });
             pointer.frame(self);
+        }
+        if self.persistent_gpu_resize() {
+            self.direct_gpu_selected=self.known_window_surfaces.id_of(&surface);
         }
         let serial=SERIAL_COUNTER.next_serial();
         self.last_xdg_press=Some((surface.clone(),serial));
@@ -2830,7 +2845,7 @@ impl BridgeState {
     fn control_command(&mut self,command:ControlCommand)->String {
         match command {
             ControlCommand::List=>{
-                let windows=self.managed_windows.iter().filter_map(|(surface,model)|{
+                let mut windows=self.managed_windows.iter().filter_map(|(surface,model)|{
                     let id=self.known_window_surfaces.id_of(surface)?;
                     let (title,app_id)=with_states(surface,|states|{
                         states.data_map.get::<XdgToplevelSurfaceData>()
@@ -2851,6 +2866,14 @@ impl BridgeState {
                         minimized:model.state()==WindowDisplayState::Minimized,
                     })
                 }).collect::<Vec<_>>();
+                for (surface,x11) in &self.native_x11_roles {
+                    let Some(id)=self.known_window_surfaces.id_of(surface) else{continue;};
+                    let Some(visible)=self.direct_gpu_layout.is_visible(id) else{continue;};
+                    if !self.native_x11_admitted(surface) || windows.iter().any(|w|w.id==id) {continue;}
+                    windows.push(WindowInfo{id,title:x11.title().chars().take(96).collect(),
+                        app_id:x11.class().chars().take(96).collect(),
+                        active:visible && self.focused.as_ref()==Some(surface),minimized:!visible});
+                }
                 respond_list(&windows)
             },
             ControlCommand::Status=>respond_workspace(1),
@@ -2858,6 +2881,16 @@ impl BridgeState {
                 let Some(surface)=self.known_window_surfaces.get(id).cloned() else {
                     return respond_error("Finestra non trovata");
                 };
+                if self.native_x11_admitted(&surface) {
+                    if self.direct_gpu_layout.is_visible(id)!=Some(true) {
+                        return respond_error("Ripristinare la finestra X11 con Super+Su prima di attivarla");
+                    }
+                    self.direct_gpu_selected=Some(id);
+                    let keyboard=self.seat.get_keyboard().expect("keyboard");
+                    keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+                    self.focused=Some(surface);
+                    return ACK.into();
+                }
                 let Some((_,model))=self.managed_windows.iter_mut()
                     .find(|(role,_)|role==&surface) else {
                     return respond_error("Ruolo finestra non trovato");
@@ -2911,6 +2944,17 @@ impl BridgeState {
                 ACK.into()
             },
             ControlCommand::Minimize(id) | ControlCommand::Close(id)=>{
+                if let Some(surface)=self.known_window_surfaces.get(id).cloned() {
+                    if self.native_x11_admitted(&surface) {
+                        if matches!(command,ControlCommand::Minimize(_)) {
+                            self.direct_gpu_selected=Some(id);
+                            self.request_gpu_visibility(id,false);
+                        } else if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==&surface) {
+                            if let Err(error)=x11.close() {return respond_error(&format!("X11 close: {error}"));}
+                        }
+                        return ACK.into();
+                    }
+                }
                 let top=self.xdg_shell.toplevel_surfaces().iter()
                     .find(|top|self.known_window_surfaces.id_of(top.wl_surface())==Some(id))
                     .cloned();
@@ -4115,8 +4159,21 @@ impl SeatHandler for BridgeState {
         // input. A delayed Wayland focus notification after a VT pause, GPU
         // removal or fatal DRM loss must NOT resurrect an old client's
         // clipboard/primary offer on a new surface.
-        let client=if self.lifecycle.seat_active() &&
-            !self.native_presentation_guard.permanently_revoked() {
+        let active_seat=self.lifecycle.seat_active() &&
+            !self.native_presentation_guard.permanently_revoked();
+        if active_seat {
+            let mut active_x11=None;
+            for (surface,x11) in &self.native_x11_roles {
+                let active=focused==Some(surface) && self.known_window_surfaces.id_of(surface)
+                    .is_some_and(|id|self.direct_gpu_layout.is_visible(id)==Some(true));
+                let _=x11.set_activated(active);
+                if active {active_x11=Some(x11.clone());}
+            }
+            if let (Some(wm),Some(x11))=(self.native_xwm.as_mut(),active_x11) {
+                let _=wm.raise_window(&x11);
+            }
+        }
+        let client=if active_seat {
             focused.and_then(|surface|surface.client())
         } else {None};
         set_data_device_focus(&self.display_handle,seat,client.clone());
@@ -6211,7 +6268,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     } else {None};
     // VM-only user-private control socket. Never advertise a production
     // display-manager session from this experimental seat bridge.
-    let control_listener=if state.managed_xdg_mode {
+    let control_listener=if state.managed_xdg_mode || state.native_xwayland_shell.is_some() {
         let runtime=PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")
             .ok_or("QEMU native control requires XDG_RUNTIME_DIR")?);
         let meta=fs::symlink_metadata(&runtime)?;
@@ -6923,7 +6980,27 @@ impl XwmHandler for BridgeState {
     }
     fn configure_notify(&mut self,_:XwmId,_:X11Surface,_:Rectangle<i32,Logical>,_:Option<X11Window>) {}
     fn resize_request(&mut self,_:XwmId,_:X11Surface,_:u32,_:ResizeEdge) {}
-    fn move_request(&mut self,_:XwmId,_:X11Surface,_:u32) {}
+    fn move_request(&mut self,xwm:XwmId,window:X11Surface,button:u32) {
+        if button!=1 || !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) ||
+            !self.pointer_buttons_held.contains(&0x110) ||
+            self.window_interaction.active_key().is_some() ||
+            self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() ||
+            self.gpu_resize_pending.is_some() {return;}
+        let Some(surface)=window.wl_surface() else{return;};
+        if !self.native_x11_admitted(&surface) || self.focused.as_ref()!=Some(&surface) ||
+            self.gpu_forwarded_left.as_ref()!=Some(&surface) ||
+            !self.last_xdg_press.as_ref().is_some_and(|(role,_)|role==&surface) {return;}
+        let Some(slot)=self.known_window_surfaces.id_of(&surface) else{return;};
+        if self.direct_gpu_layout.is_visible(slot)!=Some(true) {return;}
+        let Some(rect)=self.direct_gpu_layout.geometry(slot) else{return;};
+        self.last_xdg_press=None;
+        if self.window_interaction.begin(slot,WindowRect{x:rect.x,y:rect.y,
+            width:rect.width,height:rect.height},self.pointer_position.x,
+            self.pointer_position.y,InteractionKind::Move) {
+            self.direct_gpu_selected=Some(slot);
+            println!("MELANIA_NATIVE_X11_MOVE_GRANTED={slot}");
+        }
+    }
     fn disconnected(&mut self,_:XwmId) {
         let roles=std::mem::take(&mut self.native_x11_roles);
         for (surface,_) in roles {self.retire_native_window(surface);}
