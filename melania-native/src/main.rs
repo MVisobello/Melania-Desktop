@@ -933,6 +933,54 @@ fn experimental_gbm_kms_scanout() -> Result<(),Box<dyn Error>> {
     Ok(())
 }
 
+/// Real multi-CRTC GPU probe, never used by the default/native login path.
+/// Pump libseat and udev throughout the short-lived experiment; once any
+/// loss occurs this epoch is permanently revoked, even if libseat resumes.
+fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
+    assert_dedicated_console();
+    assert_qemu_test_guest();
+    if env::var("MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
+        blocked("explicit MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU required");
+    }
+    let (mut session,notifier)=LibSeatSession::new()?;
+    let udev=UdevBackend::new(session.seat())?;
+    let mut valid=session.is_active();
+    let mut events=calloop::EventLoop::<bool>::try_new()?;
+    events.handle().insert_source(notifier,|event,_,valid|{
+        if matches!(event,SessionEvent::PauseSession) {*valid=false;}
+    })?;
+    events.handle().insert_source(udev,|_event,_,valid|*valid=false)?;
+    events.dispatch(Some(Duration::ZERO),&mut valid)?;
+    if !valid || !session.is_active() {
+        return Err("multi-output probe requires active stable libseat epoch".into());
+    }
+    let path=Path::new("/dev/dri/card0");
+    let fd=session.open(path,OFlags::RDWR|OFlags::CLOEXEC|OFlags::NOCTTY|OFlags::NONBLOCK)?;
+    let work=(||->Result<(),Box<dyn Error>> {
+        let node=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(path,&fd,None)?;
+        let cloned=fd.try_clone()?;
+        melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(cloned,||{
+            events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
+            if !valid || !session.is_active() {
+                valid=false;
+                return Err("multi-output libseat/udev epoch revoked".into());
+            }
+            if let Err(error)=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                path,&fd,Some(node)) {
+                valid=false;
+                return Err(error.to_string());
+            }
+            Ok(())
+        })
+    })();
+    let released=session.close(fd);
+    println!("MELANIA_NATIVE_MULTI_OUTPUT_LIBSEAT_RELEASED={}",released.is_ok());
+    released?;
+    work?;
+    println!("NATIVE_SESSION_READY=false");
+    Ok(())
+}
+
 /// One short-lived atomic TEST_ONLY and offscreen GLES frame on QEMU/vkms.
 /// No frame is submitted to a scanout plane, even if all checks pass.
 fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
@@ -1084,6 +1132,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        [flag] if flag=="--experimental-multi-output-gbm-kms" =>{
+            if let Err(error)=experimental_multi_output_gbm_kms_scanout() {
+                eprintln!("Melania VM multi-output scanout: {error}");
+                std::process::exit(1);
+            }
+        }
         [flag] if flag=="--experimental-gbm-kms-scanout" =>{
             if let Err(error)=experimental_gbm_kms_scanout() {
                 eprintln!("Melania VM GPU scanout: {error}");
@@ -1114,7 +1168,7 @@ fn main() {
             }
         }
         _ =>{
-            eprintln!("Usage: melania-native --capabilities | --experimental-seat | --experimental-vt-reacquire | --experimental-drm | --experimental-offscreen | --experimental-gbm-output | --experimental-gbm-kms-scanout | --experimental-kms-test");
+            eprintln!("Usage: melania-native --capabilities | --experimental-seat | --experimental-vt-reacquire | --experimental-drm | --experimental-offscreen | --experimental-gbm-output | --experimental-gbm-kms-scanout | --experimental-multi-output-gbm-kms | --experimental-kms-test");
             std::process::exit(2);
         }
     }
