@@ -1855,6 +1855,69 @@ pub fn rebuild_logical_scene_textures(
     Ok(textures)
 }
 
+/// Real offscreen recovery proof, runnable on the existing single-output
+/// QEMU fixture. Draw from owned CPU backing in two independent EGL
+/// contexts and verify actual rendered pixels. No KMS ioctl or scanout.
+pub fn verify_recovered_scene_offscreen(
+    card:DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::{retained_gpu_layout::{GpuRect,RecoverableLogicalScene},
+        owned_shm::{OwnedClientPixels,AlphaType},
+        output_scale::{ScaledOutput,OutputScale120}};
+    let mut scene=RecoverableLogicalScene::default();
+    let pixels=|bgra:[u8;4]|OwnedClientPixels{
+        width:8,height:8,alpha:AlphaType::Opaque,data:bgra.repeat(64),
+    };
+    scene.upsert(1,GpuRect{x:8,y:16,width:96,height:64},pixels([20,40,220,255]))?;
+    scene.upsert(2,GpuRect{x:40,y:16,width:48,height:64},pixels([40,220,20,255]))?;
+    let output=ScaledOutput{id:1,logical_x:0,logical_y:0,
+        physical_width:128,physical_height:96,scale:OutputScale120::new(120)
+            .map_err(|error|format!("offscreen recovery scale: {error:?}"))?};
+    for phase in 0..2 {
+        guard()?;
+        // Everything allocated in this block is dropped before the next
+        // phase; only the scene's CPU data survives.
+        {
+            let gbm=GbmDevice::new(card.clone())?;
+            let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+                GbmBufferFlags::RENDERING));
+            let mut buffer=allocator.create_buffer(128,96,Fourcc::Abgr8888,&[Modifier::Linear])?;
+            let display=unsafe {EGLDisplay::new(gbm)}?;
+            let context=EGLContext::new(&display)?;
+            let mut renderer=unsafe {GlesRenderer::new(context)}?;
+            let textures=rebuild_logical_scene_textures(&mut renderer,&scene)?;
+            if textures.len()!=2 {return Err("offscreen recovery lost hidden texture".into());}
+            let windows=scene.windows().iter().filter(|w|w.visible).map(|w|
+                LogicalGpuWindow{texture:&textures[&w.id],x:w.rect.x,y:w.rect.y,
+                    width:w.rect.width as u32,height:w.rect.height as u32}
+            ).collect::<Vec<_>>();
+            let mut target=renderer.bind(&mut buffer)?;
+            let mut frame=renderer.render(&mut target,(128,96).into(),Transform::Normal)?;
+            frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size((128,96).into())])?;
+            draw_logical_output_scene(&mut frame,output,&windows)?;
+            frame.finish()?.wait()?;
+            // Both windows cover the center Y coordinate even if the GL
+            // backend flips Y. Actual readback distinguishes overlap,
+            // background and the surviving window, not merely draw success.
+            let expected=if phase==0 {[20,220,40]}else{[220,40,20]};
+            let left=if phase==0 {[220,40,20]}else{[0,0,0]};
+            for (x,wanted) in [(12,left),(64,expected),(120,[0,0,0])] {
+                let actual=sample_direct_gpu_pixel(&mut renderer,x,48)?;
+                if !actual.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
+                    return Err(format!("offscreen recovery phase {phase} pixel {x}: {actual:?} expected {wanted:?}").into());
+                }
+            }
+        }
+        guard()?;
+        if phase==0 {
+            scene.move_to(1,24,16)?;
+            scene.set_visible(2,false)?;
+        }
+    }
+    println!("MELANIA_NATIVE_RECOVERED_SCENE_GPU_PIXELS_PASS=true");
+    Ok(())
+}
+
 /// Explicit disposable-VM multi-CRTC GPU smoke. Unlike the retained
 /// Wayland scene this draws test colors, not application content. Require
 /// two genuinely active independent outputs; never simulate extra CRTCs.
