@@ -1802,3 +1802,139 @@ fn qemu_gpu_scene_stream(
     println!("NATIVE_SESSION_READY=false");
     Ok(())
 }
+
+
+/// Explicit disposable-VM multi-CRTC GPU smoke. Unlike the retained
+/// Wayland scene this draws test colors, not application content. Require
+/// two genuinely active independent outputs; never simulate extra CRTCs.
+/// The caller pumps libseat/udev and verifies the device identity through
+/// guard before every submission, receipt and rollback.
+pub fn qemu_multi_output_gpu_frames(
+    card_fd:OwnedFd, mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use rustix::event::{poll,PollFd,PollFlags};
+    use crate::native_output_dispatch::NativeMultiOutputFlips;
+    let card=DrmDeviceFd::new(DeviceFd::from(card_fd));
+    guard()?;
+    let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+    if topology.active.len()<2 {
+        return Err("multi-output GPU smoke requires at least two active independent CRTCs".into());
+    }
+    crate::native_output_probe_plan::plan_active_output_probes(&topology)?;
+    // The smoke uses mode-sized GBM buffers. A nonzero framebuffer viewport
+    // needs a different allocation/modeset strategy; refuse it here.
+    if timings.iter().any(|timing|timing.position!=(0,0)) {
+        return Err("multi-output GPU smoke requires zero-offset CRTC viewports".into());
+    }
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+        GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
+    let mut swapchains=Vec::new();
+    let mut buffers=Vec::new();
+    let mut originals=Vec::new();
+    for route in &topology.active {
+        guard()?;
+        let original=card.get_crtc(route.crtc)?;
+        let timing=timings.iter().find(|t|t.crtc==route.crtc).ok_or("missing output timing")?;
+        if original.framebuffer()!=Some(route.original_fb) ||
+            original.mode()!=Some(timing.mode) || original.position()!=timing.position {
+            return Err("multi-output original CRTC changed during allocation".into());
+        }
+        let a=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
+            Fourcc::Argb8888,&[Modifier::Linear])?;
+        let b=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
+            Fourcc::Argb8888,&[Modifier::Linear])?;
+        let fa=framebuffer_from_dmabuf(&card,&gbm,&a,true,true)?;
+        let fb=framebuffer_from_dmabuf(&card,&gbm,&b,true,true)?;
+        let ids=[*fa.as_ref(),*fb.as_ref()];
+        swapchains.push((route.connector,ids));
+        originals.push((*route,original,ids));
+        buffers.push((ids[0],a,fa));
+        buffers.push((ids[1],b,fb));
+    }
+    let display=unsafe {EGLDisplay::new(gbm)}?;
+    let context=EGLContext::new(&display)?;
+    let mut renderer=unsafe {GlesRenderer::new(context)}?;
+    guard()?;
+    // Pin the original topology again before constructing the dispatcher.
+    let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+    crate::native_output_topology::verify_unchanged_scanout_epoch(
+        &topology,&timings,&current,&current_timings)?;
+    let mut flips=NativeMultiOutputFlips::capture(&card,&swapchains)?;
+    let mut rollback=originals.into_iter().map(|(route,original,ids)|Restore{
+        card:&card,original,connector:route.connector,original_encoder:route.original_encoder,
+        owned_fbs:ids,submitted:false,restored:false,ownership_lost:false,
+    }).collect::<Vec<_>>();
+    let work=(||->Result<(),Box<dyn Error>> {
+        // Submit one real GPU frame to EVERY output without waiting for
+        // an earlier output's completion. No pre-emptive modeset.
+        let count=flips.render_dirty_outputs(1,Duration::from_secs(3),|rect,fb,_damage|{
+            guard()?;
+            let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
+                .ok_or("unknown multi-output GBM back buffer")?;
+            let size=(rect.physical_width as i32,rect.physical_height as i32);
+            let result=(||->Result<(),Box<dyn Error>>{
+                let mut target=renderer.bind(buffer)?;
+                let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+                let color=if rect.logical_x==0 {Color32F::new(0.08,0.28,0.65,1.0)}
+                    else {Color32F::new(0.18,0.65,0.25,1.0)};
+                frame.clear(color,&[Rectangle::from_size(size.into())])?;
+                frame.finish()?.wait()?;
+                Ok(())
+            })();
+            result.map_err(|error|error.to_string())?;
+            guard()?;
+            // Arm rollback even if a subsequent ioctl fails. No unowned
+            // framebuffer is ever dropped before restoration is attempted.
+            let entry=rollback.iter_mut().find(|r|r.owned_fbs.contains(&fb))
+                .ok_or("missing multi-output rollback owner")?;
+            entry.submitted=true;
+            Ok(())
+        })?;
+        if count!=topology.active.len() {return Err("not every active output submitted".into());}
+        let mut completed=std::collections::BTreeSet::new();
+        while completed.len()<count {
+            guard()?;
+            flips.check_deadlines(Instant::now())?;
+            let readable={
+                let mut fds=[PollFd::new(&card,PollFlags::IN)];
+                poll(&mut fds,100)?;
+                let flags=fds[0].revents();
+                if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                    return Err("multi-output DRM event FD lost".into());
+                }
+                flags.contains(PollFlags::IN)
+            };
+            guard()?;
+            if !readable {continue;}
+            for receipt in flips.receive_ready()? {
+                if receipt.generation!=1 || !completed.insert(u32::from(receipt.connector)) {
+                    return Err("duplicate or foreign multi-output receipt".into());
+                }
+                println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_ACK connector={} crtc={:?} fb={:?}",
+                    u32::from(receipt.connector),receipt.crtc,receipt.framebuffer);
+            }
+        }
+        guard()?;
+        Ok(())
+    })();
+    flips.revoke();
+    drop(flips);
+    let mut restore_error=None;
+    // Attempt every rollback independently while the original seat is
+    // still valid. Never issue stale modesets after ownership is revoked.
+    for entry in &mut rollback {
+        if let Err(error)=guard() {
+            entry.ownership_lost=true;
+            restore_error.get_or_insert(error);
+            continue;
+        }
+        if let Err(error)=entry.restore() {
+            restore_error.get_or_insert(error.to_string());
+        }
+    }
+    work?;
+    if let Some(error)=restore_error {return Err(error.into());}
+    println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs={}",topology.active.len());
+    Ok(())
+}
