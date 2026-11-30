@@ -213,3 +213,64 @@ mod mixed_scale_tests {
         assert_eq!(layout.route_pointer(100.0,100.0),Some((1,150.0,150.0)));
     }
 }
+
+
+/// One output-local draw of a desktop-global, logical window texture.
+/// Source coordinates are in texture pixels, destination in scanout pixels.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct TextureProjection {
+    pub source:[f64;4],
+    pub destination:crate::damage_regions::DamageRect,
+}
+
+impl ScaledOutput {
+    /// Clip in logical space first, then map the visible portion into the
+    /// source texture and outward-rounded physical output bounds.
+    /// Texture dimensions need not equal logical dimensions (HiDPI client).
+    pub fn project_texture(self,x:i32,y:i32,w:u32,h:u32,tw:u32,th:u32)
+        ->Option<TextureProjection> {
+        if w==0 || h==0 || tw==0 || th==0 {return None;}
+        let rect=self.logical_rect()?;
+        let left=i64::from(x).max(i64::from(rect.x));
+        let top=i64::from(y).max(i64::from(rect.y));
+        let right=(i64::from(x)+i64::from(w)).min(i64::from(rect.x)+i64::from(rect.width));
+        let bottom=(i64::from(y)+i64::from(h)).min(i64::from(rect.y)+i64::from(rect.height));
+        if left>=right || top>=bottom {return None;}
+        let sx=|v:i64| (v-i64::from(x)) as f64*f64::from(tw)/f64::from(w);
+        let sy=|v:i64| (v-i64::from(y)) as f64*f64::from(th)/f64::from(h);
+        Some(TextureProjection{
+            source:[sx(left),sy(top),sx(right)-sx(left),sy(bottom)-sy(top)],
+            destination:self.physical_damage(x,y,w,h)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod texture_projection_tests {
+    use super::*;
+    use crate::damage_regions::DamageRect;
+    #[test]
+    fn one_hidpi_texture_spans_two_differently_scaled_outputs() {
+        let a=ScaledOutput{id:1,logical_x:-1280,logical_y:0,
+            physical_width:1280,physical_height:800,scale:OutputScale120::new(120).unwrap()};
+        let b=ScaledOutput{id:2,logical_x:0,logical_y:0,
+            physical_width:1920,physical_height:1080,scale:OutputScale120::new(180).unwrap()};
+        let left=a.project_texture(-80,40,160,100,320,200).unwrap();
+        let right=b.project_texture(-80,40,160,100,320,200).unwrap();
+        assert_eq!(left.source,[0.0,0.0,160.0,200.0]);
+        assert_eq!(right.source,[160.0,0.0,160.0,200.0]);
+        assert_eq!(left.destination,DamageRect{x:1200,y:40,width:80,height:100});
+        assert_eq!(right.destination,DamageRect{x:0,y:60,width:120,height:150});
+        assert!(a.project_texture(0,0,10,10,20,20).is_none());
+        assert!(b.project_texture(0,0,0,10,20,20).is_none());
+    }
+    #[test]
+    fn negative_and_overflowing_window_origins_are_clipped_before_conversion() {
+        let output=ScaledOutput{id:1,logical_x:0,logical_y:0,
+            physical_width:100,physical_height:100,scale:OutputScale120::new(120).unwrap()};
+        let draw=output.project_texture(-25,-20,50,40,100,80).unwrap();
+        assert_eq!(draw.source,[50.0,40.0,50.0,40.0]);
+        assert_eq!(draw.destination,DamageRect{x:0,y:0,width:25,height:20});
+        assert!(output.project_texture(i32::MAX,0,u32::MAX,5,50,5).is_none());
+    }
+}
