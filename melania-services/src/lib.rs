@@ -32,11 +32,8 @@ pub type Result<T> = std::result::Result<T, ServiceError>;
 const SERVICE_COMMAND_TIMEOUT: &str = "3s";
 
 fn command(program: &str, args: &[&str]) -> Result<String> {
-    command_with_timeout(program,args,SERVICE_COMMAND_TIMEOUT,false)
-}
-fn command_with_timeout(program:&str,args:&[&str],limit:&str,sensitive:bool)->Result<String>{
     let output = Command::new("timeout")
-        .args(["--signal=TERM", "--kill-after=1s", limit, program])
+        .args(["--signal=TERM", "--kill-after=1s", SERVICE_COMMAND_TIMEOUT, program])
         .args(args)
         .env("LC_ALL", "C")
         .output()
@@ -47,11 +44,10 @@ fn command_with_timeout(program:&str,args:&[&str],limit:&str,sensitive:bool)->Re
         })?;
     if matches!(output.status.code(), Some(124 | 137)) {
         return Err(ServiceError::Failed(format!(
-            "{program}: servizio non risponde entro {limit}"
+            "{program}: servizio non risponde entro {SERVICE_COMMAND_TIMEOUT}"
         )));
     }
     if !output.status.success() {
-        if sensitive{return Err(ServiceError::Failed(format!("{program}: autenticazione o connessione non riuscita")));}
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ServiceError::Failed(if message.is_empty() {
             format!("{program}: codice {}", output.status)
@@ -287,95 +283,6 @@ pub fn activate_wifi_profile(id:&str)->Result<()> {
     }
     Ok(())
 }
-/// Fresh access-point data, not saved profiles. Unsupported authentication
-/// modes are displayed but never silently downgraded.
-#[derive(Debug,Clone,PartialEq,Eq)]
-pub struct WifiAccessPoint{
-    pub bssid:String,pub ssid:String,pub security:String,pub signal:u8,pub active:bool,
-}
-impl WifiAccessPoint{
-    pub fn key_management(&self)->Option<&'static str>{
-        let security=self.security.trim();
-        if security.is_empty()||security=="--"{Some("open")}
-        else if security.contains("802.1X")||security.contains("WEP")||security.contains("OWE"){None}
-        else if security.split_whitespace().any(|s|s=="WPA2"||s=="WPA1"){Some("wpa-psk")}
-        else if security.split_whitespace().any(|s|s=="WPA3"){Some("sae")}
-        else{None}
-    }
-}
-pub fn parse_wifi_access_points(text:&str)->Result<Vec<WifiAccessPoint>>{
-    let mut result=Vec::new();let mut seen=std::collections::HashSet::new();
-    for line in text.lines().filter(|l|!l.is_empty()){
-        let fields=nmcli_fields(line)?;
-        if fields.len()!=5||!valid_mac(&fields[0]){return Err(ServiceError::Unexpected("Access point non valido".into()));}
-        let signal=fields[3].parse::<u8>().ok().filter(|v|*v<=100).ok_or_else(||ServiceError::Unexpected("Segnale Wi-Fi non valido".into()))?;
-        if fields[1].is_empty()||fields[1]=="--"||fields[1].len()>32||fields[1].chars().any(char::is_control){continue;}
-        if !seen.insert(fields[0].to_ascii_uppercase()){continue;}
-        result.push(WifiAccessPoint{bssid:fields[0].clone(),ssid:fields[1].clone(),security:fields[2].clone(),signal,active:fields[4]=="*"});
-        if result.len()>128{return Err(ServiceError::Unexpected("Troppi access point".into()));}
-    }
-    result.sort_by_key(|ap|(!ap.active,std::cmp::Reverse(ap.signal)));
-    Ok(result)
-}
-pub fn wifi_access_points(rescan:bool)->Result<Vec<WifiAccessPoint>>{
-    parse_wifi_access_points(&command_with_timeout("nmcli",&["-t","-e","yes","-f","BSSID,SSID,SECURITY,SIGNAL,IN-USE",
-        "device","wifi","list","--rescan",if rescan{"yes"}else{"no"}],"12s",false)?)
-}
-fn valid_wifi_secret(secret:&str)->bool{
-    !secret.chars().any(char::is_control) &&
-    ((8..=63).contains(&secret.len()) || (secret.len()==64&&secret.bytes().all(|c|c.is_ascii_hexdigit())))
-}
-/// Password material stays out of argv, logs and permanent NetworkManager
-/// storage. A private temporary runtime file is deleted on every return.
-struct WifiSecretFile(std::path::PathBuf);
-impl Drop for WifiSecretFile{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
-fn wifi_secret_file(uuid:&str,secret:&str)->Result<WifiSecretFile>{
-    use std::{io::Write,os::unix::fs::{MetadataExt,OpenOptionsExt,PermissionsExt}};
-    let dir=std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)
-        .filter(|p|p.is_absolute()).ok_or_else(||ServiceError::Failed("Directory runtime privata assente".into()))?;
-    let meta=std::fs::symlink_metadata(&dir).map_err(|_|ServiceError::Failed("Directory runtime non accessibile".into()))?;
-    if !meta.is_dir()||meta.uid()!=unsafe{libc::geteuid()}||meta.permissions().mode()&0o077!=0{
-        return Err(ServiceError::Failed("Directory runtime non privata".into()));
-    }
-    let path=dir.join(format!("melania-wifi-{uuid}.secret"));
-    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
-        .map_err(|_|ServiceError::Failed("Impossibile creare file credenziali privato".into()))?;
-    let guard=WifiSecretFile(path);
-    writeln!(file,"802-11-wireless-security.psk:{secret}")
-        .map_err(|_|ServiceError::Failed("Impossibile preparare credenziali".into()))?;
-    Ok(guard)
-}
-/// Explicit connection to the chosen BSSID, with a temporary in-memory
-/// profile. The password is not remembered; enterprise/hidden/WEP networks
-/// require a separate supported configuration workflow.
-pub fn connect_wifi_access_point(bssid:&str,secret:Option<&str>)->Result<()>{
-    if !valid_mac(bssid){return Err(ServiceError::InvalidValue("BSSID Wi-Fi".into()));}
-    let ap=wifi_access_points(false)?.into_iter().find(|a|a.bssid.eq_ignore_ascii_case(bssid))
-        .ok_or_else(||ServiceError::InvalidValue("Rete non più disponibile".into()))?;
-    let key=ap.key_management().ok_or_else(||ServiceError::InvalidValue("Autenticazione non supportata".into()))?;
-    if ap.active{return Ok(());}
-    if key!="open"&&!secret.is_some_and(valid_wifi_secret){return Err(ServiceError::InvalidValue("Password Wi-Fi non valida".into()));}
-    let uuid=std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_|ServiceError::Failed("UUID non disponibile".into()))?;
-    let uuid=uuid.trim();if !valid_uuid(uuid){return Err(ServiceError::Unexpected("UUID non valido".into()));}
-    let secret_file=if key=="open"{None}else{Some(wifi_secret_file(uuid,secret.unwrap())?)};
-    let name=format!("Melania Wi-Fi {uuid}");
-    let mut add=vec!["connection","add","save","no","type","wifi","ifname","*","con-name",&name,
-        "connection.uuid",uuid,"connection.autoconnect","no","ssid",&ap.ssid];
-    if key!="open"{add.extend(["wifi-sec.key-mgmt",key,"wifi-sec.psk-flags","2"]);}
-    command_with_timeout("nmcli",&add,"5s",false)?;
-    let result=(||{
-        let mut args=vec!["--wait","25","connection","up","uuid",uuid,"ap",&ap.bssid];
-        if let Some(file)=&secret_file{
-            args.extend(["passwd-file",file.0.to_str().ok_or_else(||ServiceError::Failed("Percorso credenziali non valido".into()))?]);
-        }
-        command_with_timeout("nmcli",&args,"28s",true)?;
-        let active=command("nmcli",&["-t","-f","UUID","connection","show","--active"])?;
-        if !active.lines().any(|l|l.trim()==uuid){return Err(ServiceError::Failed("Connessione non confermata".into()));}
-        Ok(())
-    })();
-    if result.is_err(){let _=command("nmcli",&["connection","delete","uuid",uuid]);}
-    result
-}
 pub fn parse_paired_devices(text:&str)->Result<Vec<QuickDevice>> {
     let mut devices=Vec::new();
     for line in text.lines().filter(|l|!l.trim().is_empty()) {
@@ -407,32 +314,6 @@ pub fn connect_paired_bluetooth(id:&str)->Result<()> {
     let info=command("bluetoothctl",&["info",id])?;
     if !info.lines().any(|l|l.trim()=="Connected: yes"){
         return Err(ServiceError::Failed("Connessione Bluetooth non confermata".into()));
-    }
-    Ok(())
-}
-pub fn discover_bluetooth_devices()->Result<Vec<QuickDevice>>{
-    // BlueZ discovery belongs to the requesting bluetoothctl connection;
-    // exit after its bounded scan, without toggling the adapter globally.
-    command_with_timeout("bluetoothctl",&["--timeout","8","scan","on"],"12s",false)?;
-    parse_paired_devices(&command("bluetoothctl",&["devices"])?)
-}
-pub fn disconnect_bluetooth(id:&str)->Result<()>{
-    if !valid_mac(id)||!paired_bluetooth_devices()?.iter().any(|d|d.id.eq_ignore_ascii_case(id)&&d.active){
-        return Err(ServiceError::InvalidValue("Dispositivo non connesso".into()));
-    }
-    command_with_timeout("bluetoothctl",&["disconnect",id],"10s",false)?;
-    if paired_bluetooth_devices()?.iter().any(|d|d.id.eq_ignore_ascii_case(id)&&d.active){
-        return Err(ServiceError::Failed("Disconnessione non confermata".into()));
-    }
-    Ok(())
-}
-pub fn forget_bluetooth(id:&str)->Result<()>{
-    if !valid_mac(id)||!paired_bluetooth_devices()?.iter().any(|d|d.id.eq_ignore_ascii_case(id)){
-        return Err(ServiceError::InvalidValue("Dispositivo non associato".into()));
-    }
-    command_with_timeout("bluetoothctl",&["remove",id],"10s",false)?;
-    if paired_bluetooth_devices()?.iter().any(|d|d.id.eq_ignore_ascii_case(id)){
-        return Err(ServiceError::Failed("Rimozione non confermata".into()));
     }
     Ok(())
 }
@@ -468,19 +349,6 @@ pub fn select_audio_sink(id:&str)->Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn wifi_scan_parses_escaped_ssid_and_security_without_downgrade(){
-        let text=r"AA\:BB\:CC\:DD\:EE\:01:Casa\:5G:WPA2 WPA3:85:*
-AA\:BB\:CC\:DD\:EE\:02:Enterprise:WPA2 802.1X:90:
-AA\:BB\:CC\:DD\:EE\:03:Guest:--:70:
-AA\:BB\:CC\:DD\:EE\:04:Hidden::50:";
-        let aps=parse_wifi_access_points(text).unwrap();
-        assert_eq!(aps[0].ssid,"Casa:5G");assert_eq!(aps[0].key_management(),Some("wpa-psk"));
-        assert_eq!(aps.iter().find(|a|a.ssid=="Enterprise").unwrap().key_management(),None);
-        assert_eq!(aps.iter().find(|a|a.ssid=="Guest").unwrap().key_management(),Some("open"));
-        assert!(parse_wifi_access_points("invalid:foo:--:50:").is_err());
-        assert!(!valid_wifi_secret("short"));assert!(!valid_wifi_secret("password\nwrong"));
-        assert!(valid_wifi_secret("correct horse"));
-    }
     #[test] fn wifi_parsing() {
         assert!(parse_nmcli_enabled("enabled\n").unwrap());
         assert!(!parse_nmcli_enabled("disabled").unwrap());
