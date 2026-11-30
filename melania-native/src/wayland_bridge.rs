@@ -332,6 +332,10 @@ struct BridgeState {
     // revokes this QEMU resource generation until a fresh acquisition.
     gpu_watch:NativeGpuWatch,
     delivered_keys: u32,
+    lock_input_probe:bool,
+    lock_input:melania_native::session_lock::SessionLock,
+    blocked_keys:u32,
+    blocked_buttons:u32,
     // Only the disposable QEMU Stage87 experiment tracks one Super key.
     // Any intervening key press cancels the standalone-press shortcut.
     qemu_start_super_down:Option<u32>,
@@ -2648,6 +2652,7 @@ impl BridgeState {
     /// The current compositor uses the *same* bounded IPC protocol as
     /// Melania Panel, without adding a QEMU-specific command syntax.
     fn control_command(&mut self,command:ControlCommand)->String {
+        if self.lock_input.input_blocked(){return respond_error("Input isolation active");}
         match command {
             ControlCommand::List=>{
                 let windows=self.managed_windows.iter().filter_map(|(surface,model)|{
@@ -2897,6 +2902,15 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
+        // Headless lock-input probe only: an ordinary surface cannot regain
+        // focus by committing again or by creating a fresh surface.
+        if self.lock_input.input_blocked(){
+            let assignment=with_states(surface,|states|{
+                states.cached_state.get::<SurfaceAttributes>().current().buffer.take()
+            });
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment{buffer.release();}
+            return;
+        }
         if self.layer_pixels_mode {
             if let Some(role)=self.layer_surfaces.iter().find(|(_,r)|r.wl_surface()==surface)
                 .map(|(_,r)|r.clone()) {
@@ -3752,7 +3766,7 @@ impl SeatHandler for BridgeState {
         // input. A delayed Wayland focus notification after a VT pause, GPU
         // removal or fatal DRM loss must NOT resurrect an old client's
         // clipboard/primary offer on a new surface.
-        let client=if self.lifecycle.seat_active() &&
+        let client=if self.lifecycle.seat_active() && !self.lock_input.input_blocked() &&
             !self.native_presentation_guard.permanently_revoked() {
             focused.and_then(|surface|surface.client())
         } else {None};
@@ -4406,6 +4420,26 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
+    // Do not process any application input or compositor shortcut while
+    // isolated. Keep device registration events flowing for seat cleanup.
+    if state.lock_input.input_blocked(){
+        match &event{
+            InputEvent::Keyboard{event}=>{
+                if state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok(){
+                    state.blocked_keys=state.blocked_keys.saturating_add(1);
+                }
+                return;
+            }
+            InputEvent::PointerButton{event}=>{
+                if state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok(){
+                    state.blocked_buttons=state.blocked_buttons.saturating_add(1);
+                }
+                return;
+            }
+            InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}=>{},
+            _=>return,
+        }
+    }
     match event {
         InputEvent::DeviceAdded {device} =>register(state,device),
         InputEvent::DeviceRemoved {device} => {
@@ -5398,6 +5432,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         xdg_toplevel_count:0,layer_surface_count:0,
         seats,seat,focused:None,pointer_position:(0.0,0.0).into(),
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
+        lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
+        lock_input:Default::default(),blocked_keys:0,blocked_buttons:0,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
         delivered_scroll_frames:0,
     };
@@ -5950,6 +5986,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // A longer, explicitly bounded VM frame sequence needs more than the
     // historical twelve-frame watchdog. Keep the old 70-second default;
     // scale only this QEMU experiment (never a production login session).
+    if state.lock_input_probe&&(shell_probe||trusted_ime_pid.is_some()||state.pixel_probe||
+        state.continuous_kms_mode||state.layer_pixels_mode||state.managed_xdg_mode){
+        return Err("lock input probe requires isolated headless seat mode".into());
+    }
+    let mut lock_input_seen_at:Option<Instant>=None;
     let continuous_deadline_secs=state.continuous_frame_target
         .saturating_mul(3).clamp(70,240);
     let deadline=Instant::now()+Duration::from_secs(
@@ -6280,7 +6321,32 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 return Ok(());
             }
         }
-        if trusted_ime_pid.is_none() && !shell_probe && !state.pixel_probe &&
+        if state.lock_input_probe{
+            if !state.lock_input.input_blocked() && state.delivered_keys>=2 && state.delivered_buttons>=2 && state.focused.is_some(){
+                if !state.lock_input.request_lock(){return Err("lock input probe could not request isolation".into());}
+                revoke_wayland_input_for_lost_seat(&mut state);
+                println!("MELANIA_NATIVE_LOCK_INPUT_GATE_ARMED=true");
+                // Not locked: output coverage is not proven in this headless probe.
+                display.flush_clients()?;
+            }
+            if state.lock_input.input_blocked(){
+                if state.focused.is_some()||state.delivered_keys!=2||state.delivered_buttons!=2{
+                    return Err("ordinary input or focus escaped lock-input gate".into());
+                }
+                if state.blocked_keys>=2&&state.blocked_buttons>=2{
+                    let since=lock_input_seen_at.get_or_insert_with(Instant::now);
+                    if since.elapsed()>=Duration::from_secs(3){
+                        println!("MELANIA_NATIVE_LOCK_INPUT_BLOCKED_KEYS={}",state.blocked_keys);
+                        println!("MELANIA_NATIVE_LOCK_INPUT_BLOCKED_BUTTONS={}",state.blocked_buttons);
+                        println!("MELANIA_NATIVE_LOCK_INPUT_GATE_PASS=true");
+                        println!("MELANIA_NATIVE_WAYLAND_INPUT_FORWARDED=true");
+                        println!("MELANIA_NATIVE_SESSION_READY=false");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if !state.lock_input_probe && trusted_ime_pid.is_none() && !shell_probe && !state.pixel_probe &&
            state.delivered_keys>=2 && state.delivered_buttons>=2 &&
            state.focused.is_some() {
             println!("MELANIA_NATIVE_WAYLAND_KEYBOARD_EVENTS={}",state.delivered_keys);
