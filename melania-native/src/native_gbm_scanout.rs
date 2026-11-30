@@ -226,6 +226,12 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     let mut rollback=Restore {
         card:&card, original, connector, original_encoder, submitted:false, restored:false, ownership_lost:false,owned_fbs:handles,
     };
+    // The test owns a single real route. Multi-output coverage uses the same
+    // ledger, but this probe does not claim that multiple CRTCs were tested.
+    let mut coverage=if blackout_proof{
+        Some(crate::session_lock::BlackoutCoverage::new(1,&[crtc])
+            .ok_or("invalid blackout output inventory")?)
+    }else{None};
     let work=(||->Result<(),Box<dyn Error>> {
         for index in 0..total_frames {
             // Never render into the currently visible buffer: the preceding
@@ -238,6 +244,10 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
                 Transform::Normal,
             )?;
             let blackout=blackout_proof&&index>=2;
+            let ticket=if blackout{
+                Some(coverage.as_mut().ok_or("missing blackout coverage")?
+                    .queue(crtc,u64::from(index)+1).ok_or("blackout ticket rejected")?)
+            }else{None};
             let color=if blackout {Color32F::new(0.0,0.0,0.0,1.0)} else if index%2==0 {
                 Color32F::new(0.07,0.28,0.67,1.0)
             } else {
@@ -342,7 +352,11 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
                          flip_ledger.completed_count());
             }
             println!("MELANIA_NATIVE_GBM_KMS_GPU_FRAME_VISIBLE={}",index+1);
-            if blackout_proof&&blackout{
+            if let Some(ticket)=ticket{
+                let ledger=coverage.as_mut().ok_or("missing blackout coverage")?;
+                if !ledger.confirm_verified(ticket)||!ledger.complete(){
+                    return Err("verified blackout receipt did not cover the acquired output".into());
+                }
                 println!("MELANIA_NATIVE_LOCK_PROOF_BLACK_SCANOUT_ACK={} buffer={}",index+1,index%2);
             }
             // Keep a visible interval for an isolated future QMP pixel check.
@@ -352,10 +366,14 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     })();
     // IMPORTANT: restoration must precede dropping the GBM DMA-BUFs and
     // GbmFramebuffer kernel FB_ID handles, also when work failed.
+    if work.is_err(){if let Some(ledger)=coverage.as_mut(){ledger.revoke();}}
     let restore=rollback.restore();
     work?;
     restore?;
     if blackout_proof{
+        if !coverage.as_ref().is_some_and(|ledger|ledger.complete()){
+            return Err("blackout coverage not confirmed".into());
+        }
         // Only after verified scanout of both cleared buffers AND restoration.
         println!("MELANIA_NATIVE_LOCK_BLACKOUT_PROBE_PASS=true");
     }else if total_frames==2 {
