@@ -2017,6 +2017,106 @@ pub fn verify_recovered_scene_offscreen(
     Ok(())
 }
 
+/// Copy a retained image into an independently allocated compositor-owned
+/// GBM DMA-BUF. The destination must be newly allocated, never alias a
+/// client buffer or the active scanout. A completed GPU fence is mandatory.
+/// This backing can survive EGL context replacement on the SAME GPU/FD
+/// epoch, but not a device reset or loss of the underlying DRM allocation.
+/// No client buffer release, CPU readback or KMS operation is performed.
+pub fn copy_gpu_recovery_backing(
+    renderer:&mut GlesRenderer,
+    source:&smithay::backend::renderer::gles::GlesTexture,
+    destination:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::{allocator::Buffer,renderer::Texture};
+    let (w,h)=(source.width() as i32,source.height() as i32);
+    crate::window_placement::retained_gpu_geometry(1,w,h)
+        .ok_or("recovery GPU backing exceeds retained scene limits")?;
+    let size=destination.size();
+    if (size.w,size.h)!=(w,h) || destination.format().code!=Fourcc::Abgr8888 {
+        return Err("invalid compositor-owned recovery DMA-BUF dimensions or format".into());
+    }
+    let rect=Rectangle::from_size((w,h).into());
+    let src=Rectangle::from_size((f64::from(w),f64::from(h)).into());
+    let mut target=renderer.bind(destination)?;
+    let mut frame=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
+    // Preserve transparency instead of flattening against the desktop.
+    frame.clear(Color32F::new(0.0,0.0,0.0,0.0),&[rect])?;
+    frame.render_texture_from_to(source,src,rect,&[rect],&[],
+        Transform::Normal,1.0,None,&[])?;
+    frame.finish()?.wait()?;
+    Ok(())
+}
+
+/// Offscreen, same-device EGL recreation proof for GPU-owned DMA-BUF
+/// backing. Two independent contexts: the first samples a real GBM source
+/// into a separate backing, then all original source/context objects are
+/// dropped. The second imports only the compositor-owned backing.
+/// This is NOT a physical GPU reset or proof of client session resume.
+pub fn verify_gpu_recovery_backing_offscreen(
+    card:DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::renderer::{ImportDma,Texture};
+    guard()?;
+    let backing={
+        let gbm=GbmDevice::new(card.clone())?;
+        let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+            GbmBufferFlags::RENDERING));
+        let mut source=allocator.create_buffer(64,64,Fourcc::Abgr8888,&[Modifier::Linear])?;
+        let mut backing=allocator.create_buffer(64,64,Fourcc::Abgr8888,&[Modifier::Linear])?;
+        let display=unsafe {EGLDisplay::new(gbm)}?;
+        let context=EGLContext::new(&display)?;
+        let mut renderer=unsafe {GlesRenderer::new(context)}?;
+        let rect=Rectangle::from_size((64,64).into());
+        {
+            let mut target=renderer.bind(&mut source)?;
+            let mut frame=renderer.render(&mut target,(64,64).into(),Transform::Normal)?;
+            // Premultiplied half-alpha foreground.
+            frame.clear(Color32F::new(0.5,0.25,0.0,0.5),&[rect])?;
+            frame.finish()?.wait()?;
+        }
+        let texture=renderer.import_dmabuf(&source,None)?;
+        copy_gpu_recovery_backing(&mut renderer,&texture,&mut backing)?;
+        // Drop the sampled source texture before the original BO.
+        drop(texture);
+        drop(renderer);
+        drop(source);
+        backing
+    };
+    guard()?;
+    {
+        let gbm=GbmDevice::new(card.clone())?;
+        let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+            GbmBufferFlags::RENDERING));
+        let mut output=allocator.create_buffer(64,64,Fourcc::Abgr8888,&[Modifier::Linear])?;
+        let display=unsafe {EGLDisplay::new(gbm)}?;
+        let context=EGLContext::new(&display)?;
+        let mut renderer=unsafe {GlesRenderer::new(context)}?;
+        let texture=renderer.import_dmabuf(&backing,None)?;
+        if (texture.width(),texture.height())!=(64,64) {
+            return Err("reimported recovery backing has wrong size".into());
+        }
+        let rect=Rectangle::from_size((64,64).into());
+        let src=Rectangle::from_size((64.0,64.0).into());
+        let mut target=renderer.bind(&mut output)?;
+        let mut frame=renderer.render(&mut target,(64,64).into(),Transform::Normal)?;
+        // Over opaque blue: the recovered half-alpha foreground must
+        // preserve alpha, not become opaque or be multiplied twice.
+        frame.clear(Color32F::new(0.0,0.0,1.0,1.0),&[rect])?;
+        frame.render_texture_from_to(&texture,src,rect,&[rect],&[],
+            Transform::Normal,1.0,None,&[])?;
+        frame.finish()?.wait()?;
+        let actual=sample_direct_gpu_pixel(&mut renderer,32,32)?;
+        let expected=[128u8,64,128];
+        if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=5) {
+            return Err(format!("GPU recovery backing alpha/color mismatch: {actual:?} expected {expected:?}").into());
+        }
+    }
+    guard()?;
+    println!("MELANIA_NATIVE_GPU_RECOVERY_DMABUF_SAME_DEVICE_PIXELS_PASS=true");
+    Ok(())
+}
+
 /// Explicit disposable-VM multi-CRTC GPU smoke. Unlike the retained
 /// Wayland scene this draws test colors, not application content. Require
 /// two genuinely active independent outputs; never simulate extra CRTCs.
