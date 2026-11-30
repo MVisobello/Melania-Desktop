@@ -436,6 +436,91 @@ pub fn forget_bluetooth(id:&str)->Result<()>{
     }
     Ok(())
 }
+pub fn audio_sources()->Result<Vec<QuickDevice>>{
+    let sources=command("pactl",&["list","short","sources"])?;
+    let default=command("pactl",&["get-default-source"])?;
+    parse_audio_sinks(&sources,&default)
+}
+pub fn select_audio_source(id:&str)->Result<()>{
+    if !valid_sink(id)||!audio_sources()?.iter().any(|d|d.id==id){
+        return Err(ServiceError::InvalidValue("Ingresso audio non disponibile".into()));
+    }
+    command("pactl",&["set-default-source",id])?;
+    if command("pactl",&["get-default-source"])?!=id{return Err(ServiceError::Failed("Ingresso non confermato".into()));}
+    Ok(())
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct AudioStream{pub id:u32,pub client:u32,pub name:String,pub percent:u16,pub muted:bool}
+pub fn parse_audio_streams(text:&str)->Result<Vec<AudioStream>>{
+    let mut streams=Vec::new();
+    for block in text.split("Sink Input #").skip(1){
+        let Some((id,body))=block.split_once('\n') else{continue;};
+        let Ok(id)=id.trim().parse::<u32>() else{continue;};
+        let field=|key:&str|body.lines().find_map(|line|line.trim().strip_prefix(key).map(str::trim));
+        let Some(client)=field("Client:").and_then(|s|s.parse::<u32>().ok()) else{continue;};
+        let Some(name)=field("application.name =").map(|s|s.trim_matches('"').chars().filter(|c|!c.is_control()).take(120).collect::<String>()).filter(|s|!s.is_empty()) else{continue;};
+        let Some(percent)=field("Volume:").and_then(|v|v.split_whitespace().find_map(|s|s.strip_suffix('%').and_then(|n|n.parse::<u16>().ok()))) else{continue;};
+        let muted=match field("Mute:"){Some("yes")=>true,Some("no")=>false,_=>continue};
+        if streams.iter().any(|s:&AudioStream|s.id==id){return Err(ServiceError::Unexpected("Stream audio duplicato".into()));}
+        streams.push(AudioStream{id,client,name,percent,muted});
+        if streams.len()>128{return Err(ServiceError::Unexpected("Troppi stream audio".into()));}
+    }
+    Ok(streams)
+}
+pub fn audio_streams()->Result<Vec<AudioStream>>{
+    parse_audio_streams(&command("pactl",&["list","sink-inputs"])?)
+}
+fn same_audio_stream(a:&AudioStream,b:&AudioStream)->bool{a.id==b.id&&a.client==b.client&&a.name==b.name}
+pub fn set_stream_volume(stream:&AudioStream,percent:u8)->Result<AudioStream>{
+    if percent>100||!audio_streams()?.iter().any(|a|same_audio_stream(a,stream)){
+        return Err(ServiceError::InvalidValue("Stream audio non più disponibile o volume non valido".into()));
+    }
+    command("pactl",&["set-sink-input-volume",&stream.id.to_string(),&format!("{percent}%")])?;
+    let actual=audio_streams()?.into_iter().find(|a|same_audio_stream(a,stream)).ok_or_else(||ServiceError::Failed("Stream terminato".into()))?;
+    if actual.percent.abs_diff(u16::from(percent))>1{return Err(ServiceError::Failed("Volume non confermato".into()));}
+    Ok(actual)
+}
+pub fn set_stream_mute(stream:&AudioStream,muted:bool)->Result<AudioStream>{
+    if !audio_streams()?.iter().any(|a|same_audio_stream(a,stream)){return Err(ServiceError::InvalidValue("Stream audio non più disponibile".into()));}
+    command("pactl",&["set-sink-input-mute",&stream.id.to_string(),if muted{"1"}else{"0"}])?;
+    let actual=audio_streams()?.into_iter().find(|a|same_audio_stream(a,stream)).ok_or_else(||ServiceError::Failed("Stream terminato".into()))?;
+    if actual.muted!=muted{return Err(ServiceError::Failed("Stato mute non confermato".into()));}
+    Ok(actual)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SleepMode{Suspend,Hibernate}
+impl SleepMode{
+    fn method(self)->&'static str{match self{Self::Suspend=>"CanSuspend",Self::Hibernate=>"CanHibernate"}}
+    fn action(self)->&'static str{match self{Self::Suspend=>"suspend",Self::Hibernate=>"hibernate"}}
+}
+pub fn parse_sleep_capability(text:&str)->Result<bool>{
+    match text.trim(){r#"s "yes""#=>Ok(true),r#"s "no""#|r#"s "na""#|r#"s "challenge""#=>Ok(false),_=>Err(ServiceError::Unexpected("Risposta logind non valida".into()))}
+}
+pub fn sleep_available(mode:SleepMode)->Result<bool>{
+    parse_sleep_capability(&command("busctl",&["--system","call","org.freedesktop.login1",
+        "/org/freedesktop/login1","org.freedesktop.login1.Manager",mode.method()])?)
+}
+pub fn sleep_session_allowed(get:impl Fn(&str)->Option<String>)->bool{
+    get("MELANIA_EXTERNAL_COMPOSITOR").as_deref()==Some("labwc")
+        &&get("MELANIA_NESTED_SESSION").as_deref()!=Some("1")
+        &&get("MELANIA_SMOKE_OPEN_START").as_deref()!=Some("1")
+        &&get("MELANIA_ALLOW_HOST_POWER_ACTIONS").as_deref()==Some("1")
+        &&get("XDG_SESSION_TYPE").as_deref()==Some("wayland")
+        &&get("WAYLAND_DISPLAY").is_some_and(|v|!v.is_empty())
+}
+pub fn request_sleep(mode:SleepMode)->Result<()>{
+    if !sleep_session_allowed(|key|std::env::var(key).ok())||!sleep_available(mode)?{
+        return Err(ServiceError::Failed("Azione energetica non disponibile nella sessione corrente".into()));
+    }
+    // Fail closed: never suspend an unlocked desktop or a nested session.
+    let proof=command_with_timeout("melania-sessionctl",&["lock"],"15s",false)?;
+    if !proof.lines().any(|line|line=="MELANIA_SESSION_LOCK_ACQUIRED=true"){
+        return Err(ServiceError::Failed("Blocco sicuro non confermato".into()));
+    }
+    command_with_timeout("systemctl",&[mode.action()],"20s",false)?;
+    Ok(())
+}
+
 pub fn parse_audio_sinks(text:&str,default:&str)->Result<Vec<QuickDevice>> {
     if !valid_sink(default.trim()) {return Err(ServiceError::Unexpected("Uscita audio predefinita non valida".into()));}
     let mut devices=Vec::new();
@@ -480,6 +565,23 @@ AA\:BB\:CC\:DD\:EE\:04:Hidden::50:";
         assert!(parse_wifi_access_points("invalid:foo:--:50:").is_err());
         assert!(!valid_wifi_secret("short"));assert!(!valid_wifi_secret("password\nwrong"));
         assert!(valid_wifi_secret("correct horse"));
+    }
+    #[test] fn application_streams_parse_identity_and_real_volume(){
+        let text="Sink Input #7\n Client: 12\n Mute: no\n Volume: front-left: 32768 / 50% / -18 dB\n Properties:\n application.name = \"Player\"\n";
+        let stream=parse_audio_streams(text).unwrap().pop().unwrap();
+        assert_eq!((stream.id,stream.client,stream.percent,stream.muted),(7,12,50,false));
+        let mut reused=stream.clone();reused.client=13;assert!(!same_audio_stream(&stream,&reused));
+        assert!(parse_audio_streams(&format!("{text}{text}")).is_err());
+    }
+    #[test] fn sleep_capability_requires_yes_and_preview_is_never_allowed(){
+        assert_eq!(parse_sleep_capability(r#"s "yes""#).unwrap(),true);
+        assert_eq!(parse_sleep_capability(r#"s "challenge""#).unwrap(),false);
+        assert!(!sleep_session_allowed(|_|None));
+        assert!(!sleep_session_allowed(|key|match key{
+            "MELANIA_EXTERNAL_COMPOSITOR"=>Some("labwc".into()),
+            "MELANIA_NESTED_SESSION"|"MELANIA_ALLOW_HOST_POWER_ACTIONS"=>Some("1".into()),
+            "XDG_SESSION_TYPE"=>Some("wayland".into()),"WAYLAND_DISPLAY"=>Some("wayland-1".into()),_=>None
+        }));
     }
     #[test] fn wifi_parsing() {
         assert!(parse_nmcli_enabled("enabled\n").unwrap());

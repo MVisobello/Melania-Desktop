@@ -31,6 +31,8 @@ pub struct Preferences {
     pub desktop_wallpaper: String,
     pub desktop_wallpaper_fit: String,
     pub desktop_show_icons: bool,
+    /// Explicit opt-in; never auto-mount in nested preview sessions.
+    pub automount_removable:bool,
 }
 impl Default for Preferences {
     fn default() -> Self { Self {
@@ -43,6 +45,7 @@ impl Default for Preferences {
         panel_auto_hide: false, panel_opacity: 94,
         desktop_wallpaper: String::new(), desktop_wallpaper_fit: "cover".into(),
         desktop_show_icons: true,
+        automount_removable:false,
     } }
 }
 /// Per-user recent Start launches shared between Panel and Settings.
@@ -171,18 +174,19 @@ impl Preferences {
                 "desktop_wallpaper_fit" if matches!(v,"cover"|"contain"|"fill") =>
                     prefs.desktop_wallpaper_fit=v.to_owned(),
                 "desktop_show_icons" => if let Some(b)=as_bool(){prefs.desktop_show_icons=b;},
+                "automount_removable" => if let Some(b)=as_bool(){prefs.automount_removable=b;},
                 _ => {}, // future versions can read older/newer files
             }
         }
         prefs
     }
     pub fn to_text(&self) -> String { format!(
-        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\n",
+        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\nautomount_removable={}\n",
         self.dark_mode, self.aero_glass, self.animations, self.snap_windows,
         self.preview_windows, self.do_not_disturb, self.blur_strength, self.workspace_count,
         self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme,
         self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_opacity,
-        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons)
+        self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons,self.automount_removable)
     }
     pub fn read_from(path: &Path) -> io::Result<Self> {
         match fs::read_to_string(path) {
@@ -275,6 +279,12 @@ mod tests {
         assert_eq!(layout.order.len(),6);assert_eq!(layout.order[0],"clock");
         assert!(!layout.visible("overview"));assert!(layout.visible("quick"));assert!(layout.visible("clock"));
         assert_eq!(PanelLayout::parse(&layout.encode()),layout);
+    }
+    #[test] fn automount_is_explicit_opt_in(){
+        assert!(!Preferences::default().automount_removable);
+        let p=Preferences::from_text("automount_removable=true");assert!(p.automount_removable);
+        assert!(Preferences::from_text(&p.to_text()).automount_removable);
+        assert!(!Preferences::from_text("automount_removable=maybe").automount_removable);
     }
     #[test] fn retains_defaults_for_unknown_or_bad_values() {
         let p = Preferences::from_text("dark_mode=false\nunknown_key=7\nblur_strength=500\nanimations=maybe");
