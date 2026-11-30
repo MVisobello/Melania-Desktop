@@ -462,7 +462,20 @@ fn build(app: &Application) {
         if let Some((path,group))=LOCAL_ICON_DRAG.with(|d|d.borrow().clone()){
             if group.iter().all(|p|sources.contains(p)){
                 let Some(bounds)=drop_grid.compute_bounds(&drop_overlay) else{return false;};
-                return place_icon(&drop_grid,&drop_registry,&dir_after_drop,&path,&group,x-f64::from(bounds.x()),y-f64::from(bounds.y()),&message_after_drop);
+                let placed=place_icon(&drop_grid,&drop_registry,&dir_after_drop,&path,&group,x-f64::from(bounds.x()),y-f64::from(bounds.y()),&message_after_drop);
+                if placed && std::env::var_os("MELANIA_SMOKE_OUTSIDE_CLICK").as_deref()==Some(std::ffi::OsStr::new("1")){
+                    let registry=drop_registry.clone();let overlay=drop_overlay.clone();
+                    gtk::glib::timeout_add_local_once(Duration::from_millis(200),move ||{
+                        for (path,button) in registry.borrow().iter(){
+                            let Some(name)=path.file_name().and_then(|n|n.to_str()) else{continue;};
+                            if !matches!(name,"placement-probe.txt"|"second-probe.txt"){continue;}
+                            if let Some(bounds)=button.compute_bounds(&overlay){
+                                eprintln!("MELANIA_ICON_CENTER {name} {} {}",(bounds.x()+bounds.width()/2.0) as i32,(bounds.y()+bounds.height()/2.0) as i32);
+                            }
+                        }
+                    });
+                }
+                return placed;
             }
         }
         copy_desktop_async(sources,dir_after_drop.clone(),message_after_drop.clone())
