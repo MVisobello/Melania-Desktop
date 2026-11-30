@@ -170,6 +170,9 @@ struct BridgeState {
     native_xwm:Option<smithay::xwayland::X11Wm>,
     native_x11_roles:Vec<(WlSurface,smithay::xwayland::X11Surface)>,
     native_x11_resize:Option<(WlSurface,GpuRect,Instant)>,
+    // Managed mode is committed only on the matching GPU presentation.
+    native_x11_mode_pending:Option<(u64,GpuRect,Option<GpuRect>,bool)>,
+    native_x11_mode_inflight:Option<(u64,Option<GpuRect>,bool)>,
     shm:ShmState,
     // No linux-dmabuf global exists unless the isolated QEMU bridge has
     // independently acquired a real, active libseat-owned GBM/EGL renderer.
@@ -615,6 +618,9 @@ impl BridgeState {
             let movement=match &dmabuf {DirectGpuUpdate::Move{x,y}=>Some((slot,*x,*y)),_=>None};
             let visibility=match &dmabuf {DirectGpuUpdate::Visibility{visible}=>Some((slot,*visible)),_=>None};
             let raise=matches!(&dmabuf,DirectGpuUpdate::Raise).then_some(slot);
+            let mode_ready=self.native_x11_mode_pending.as_ref().is_some_and(|(id,target,_,_)|
+                *id==slot && self.direct_gpu_layout.geometry(slot)==Some(*target) &&
+                matches!(&dmabuf,DirectGpuUpdate::Move{..}|DirectGpuUpdate::Resize{..}|DirectGpuUpdate::ShmResize{..}));
             let sent=self.direct_gpu_sender.as_ref().is_some_and(|sender|
                 sender.try_send((planned,slot,dmabuf)).is_ok());
             if !sent {
@@ -635,6 +641,10 @@ impl BridgeState {
             self.direct_gpu_move_inflight=movement;
             self.direct_gpu_visibility_inflight=visibility;
             self.direct_gpu_raise_inflight=raise;
+            if mode_ready {
+                let (id,_,restore,maximized)=self.native_x11_mode_pending.take().expect("matching X11 mode");
+                self.native_x11_mode_inflight=Some((id,restore,maximized));
+            }
             println!("MELANIA_NATIVE_DIRECT_GPU_TICKET_SUBMITTED={} generation={}",
                      planned.ticket.sequence,planned.generation);
             println!("MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED={} generation={}",
@@ -1002,6 +1012,19 @@ impl BridgeState {
                     !self.known_window_surfaces.is_retiring(slot) {
                     return Err("persistent GPU visibility ACK lost its role reservation".into());
                 }
+                if let Some(surface)=self.known_window_surfaces.get(slot) {
+                    if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==surface) {
+                        let _=x11.set_suspended(!visible);
+                    }
+                }
+                if visible && self.direct_gpu_selected==Some(slot) &&
+                    self.direct_gpu_layout.is_visible(slot)==Some(true) {
+                    if let Some(surface)=self.known_window_surfaces.get(slot).cloned() {
+                        let keyboard=self.seat.get_keyboard().expect("keyboard");
+                        keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+                        self.focused=Some(surface);
+                    }
+                }
                 println!("MELANIA_NATIVE_PERSISTENT_GPU_VISIBILITY_ACK={} slot={slot} visible={visible}",self.continuous_frame_count);
             } else {
             if !self.gpu_visibility_probe() || slot!=1 ||
@@ -1026,6 +1049,18 @@ impl BridgeState {
             }
             publish_verified_crtc_receipt(Path::new("/run/melania-native-qemu/retained-gpu-raise-acked"))?;
             println!("MELANIA_NATIVE_RETAINED_GPU_RAISE_ACK=19 slot={slot}");
+        }
+        if let Some((slot,restore,maximized))=self.native_x11_mode_inflight.take() {
+            if let Some(surface)=self.known_window_surfaces.get(slot) {
+                if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==surface) {
+                    if let Some(rect)=restore {self.gpu_restore_rects.insert(slot,rect);}
+                    else {self.gpu_restore_rects.remove(&slot);}
+                    if let Err(error)=x11.set_maximized(maximized) {
+                        eprintln!("native X11 mode state notification failed: {error}");
+                    }
+                    println!("MELANIA_NATIVE_X11_MANAGED_MODE_KMS_ACK={slot} maximized={maximized}");
+                }
+            }
         }
         println!("MELANIA_NATIVE_CONTINUOUS_KMS_ACK={} generation={}",
                  self.continuous_frame_count,planned.generation);
@@ -1138,7 +1173,12 @@ impl BridgeState {
             self.gpu_resize_latest=Some((slot,target,finished));
             return;
         }
-        if self.direct_gpu_layout.is_visible(slot)!=Some(true) {return;}
+        if self.direct_gpu_layout.is_visible(slot)!=Some(true) {
+            if self.native_x11_mode_pending.as_ref().is_some_and(|(id,_,_,_)|*id==slot) {
+                self.native_x11_mode_pending=None;
+            }
+            return;
+        }
         let Some(surface)=self.known_window_surfaces.get(slot).cloned() else{return;};
         if self.persistent_gpu_resize() && self.direct_gpu_clients.has_waiting_for(&surface) {
             self.gpu_resize_latest=Some((slot,target,finished));
@@ -1163,6 +1203,7 @@ impl BridgeState {
             }
             let geo=Rectangle::from_loc_and_size((target.x,target.y),(target.width,target.height));
             if let Err(error)=x11.configure(geo) {
+                self.native_x11_mode_pending=None;
                 eprintln!("native X11 resize configure failed: {error}");
                 return;
             }
@@ -1200,9 +1241,28 @@ impl BridgeState {
             self.window_interaction.active_key().is_some() ||
             self.direct_gpu_layout.is_visible(slot)!=Some(true) ||
             self.known_window_surfaces.get(slot).is_none() {return;}
-        if self.known_window_surfaces.get(slot).is_some_and(|surface|
-            self.native_x11_roles.iter().any(|(role,_)|role==surface)) {return;}
+        let x11=self.known_window_surfaces.get(slot).is_some_and(|surface|
+            self.native_x11_roles.iter().any(|(role,_)|role==surface));
         let Some(current)=self.direct_gpu_layout.geometry(slot) else{return;};
+        if x11 {
+            if self.native_x11_mode_pending.is_some() || self.native_x11_mode_inflight.is_some() {return;}
+            let (target,restore,maximized)=match mode {
+                Some(mode)=>{
+                    let zone=match mode {EdgeDrop::Maximize=>None,EdgeDrop::Snap(zone)=>Some(zone)};
+                    let Some(target)=melania_native::retained_gpu_layout::gpu_managed_target(zone) else{return;};
+                    (target,Some(self.gpu_restore_rects.get(&slot).copied().unwrap_or(current)),matches!(mode,EdgeDrop::Maximize))
+                },
+                None=>{
+                    let Some(target)=self.gpu_restore_rects.get(&slot).copied() else{return;};
+                    (target,None,false)
+                },
+            };
+            if target==current {return;}
+            self.native_x11_mode_pending=Some((slot,target,restore,maximized));
+            self.gpu_resize_latest=Some((slot,target,true));
+            self.gpu_resize_flush();
+            return;
+        }
         let (target,maximized)=match mode {
             Some(mode)=>{
                 let zone=match mode {EdgeDrop::Maximize=>None,EdgeDrop::Snap(zone)=>Some(zone)};
@@ -2924,7 +2984,11 @@ impl BridgeState {
                 };
                 if self.native_x11_admitted(&surface) {
                     if self.direct_gpu_layout.is_visible(id)!=Some(true) {
-                        return respond_error("Ripristinare la finestra X11 con Super+Su prima di attivarla");
+                        self.direct_gpu_selected=Some(id);
+                        self.request_gpu_visibility(id,true);
+                        // Focus is assigned by the verified visibility ACK,
+                        // not before the formerly hidden window is presented.
+                        return ACK.into();
                     }
                     self.direct_gpu_selected=Some(id);
                     let keyboard=self.seat.get_keyboard().expect("keyboard");
@@ -3015,6 +3079,8 @@ impl BridgeState {
 /// client never explicitly destroys its protocol buffer.
 fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
     state.native_x11_resize=None;
+    state.native_x11_mode_pending=None;
+    state.native_x11_mode_inflight=None;
     state.gpu_resize_pending.take();
     state.gpu_resize_latest=None;
             state.gpu_restore_rects.clear();state.gpu_managed_configure=None;state.gpu_visibility_queue.clear();
@@ -3210,6 +3276,12 @@ impl BridgeState {
         let mut gpu_removed=false;
         if let Some(slot)=parent_key {
             self.gpu_restore_rects.remove(&slot);
+            if self.native_x11_mode_pending.as_ref().is_some_and(|(id,_,_,_)|*id==slot) {
+                self.native_x11_mode_pending=None;
+            }
+            if self.native_x11_mode_inflight.as_ref().is_some_and(|(id,_,_)|*id==slot) {
+                self.native_x11_mode_inflight=None;
+            }
             self.gpu_visibility_queue.remove(&slot);
             if self.gpu_managed_configure.is_some_and(|(id,_)|id==slot) {
                 self.gpu_managed_configure=None;
@@ -5600,6 +5672,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut state=BridgeState{
         compositor:CompositorState::new::<BridgeState>(&handle),
         native_xwayland_shell:None,native_xwm:None,native_x11_roles:Vec::new(),native_x11_resize:None,
+        native_x11_mode_pending:None,native_x11_mode_inflight:None,
         shm:ShmState::new::<BridgeState>(&handle,vec![]),
         dmabuf:DmabufState::new(),
         explicit_syncobj:None,explicit_acquires:Vec::new(),explicit_release:None,
@@ -6409,6 +6482,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if let Some((surface,_,_))=state.native_x11_resize.take() {
                 if let Some(slot)=state.known_window_surfaces.id_of(&surface) {
                     state.window_interaction.cancel_for_key(slot);
+                    if state.native_x11_mode_pending.as_ref().is_some_and(|(id,_,_,_)|*id==slot) {
+                        state.native_x11_mode_pending=None;
+                    }
                     if state.gpu_resize_latest.as_ref().is_some_and(|(id,_,_)|*id==slot) {
                         state.gpu_resize_latest=None;
                     }
@@ -7042,6 +7118,27 @@ impl XwmHandler for BridgeState {
         let _=window.configure(geo);
     }
     fn configure_notify(&mut self,_:XwmId,_:X11Surface,_:Rectangle<i32,Logical>,_:Option<X11Window>) {}
+    fn maximize_request(&mut self,xwm:XwmId,window:X11Surface) {
+        if let Some(slot)=self.native_x11_slot(xwm,&window) {
+            self.request_gpu_managed_geometry(slot,Some(EdgeDrop::Maximize));
+        }
+    }
+    fn unmaximize_request(&mut self,xwm:XwmId,window:X11Surface) {
+        if let Some(slot)=self.native_x11_slot(xwm,&window) {
+            self.request_gpu_managed_geometry(slot,None);
+        }
+    }
+    fn minimize_request(&mut self,xwm:XwmId,window:X11Surface) {
+        if let Some(slot)=self.native_x11_slot(xwm,&window) {
+            self.direct_gpu_selected=Some(slot);
+            self.request_gpu_visibility(slot,false);
+        }
+    }
+    fn unminimize_request(&mut self,xwm:XwmId,window:X11Surface) {
+        if let Some(slot)=self.native_x11_slot(xwm,&window) {
+            self.request_gpu_visibility(slot,true);
+        }
+    }
     fn resize_request(&mut self,xwm:XwmId,window:X11Surface,button:u32,edge:ResizeEdge) {
         let direction=match edge {
             ResizeEdge::Top=>ResizeDirection::Top,ResizeEdge::Bottom=>ResizeDirection::Bottom,
@@ -7062,6 +7159,12 @@ impl XwmHandler for BridgeState {
     }
 }
 impl BridgeState {
+    fn native_x11_slot(&self,xwm:XwmId,window:&X11Surface)->Option<u64> {
+        if !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {return None;}
+        let surface=window.wl_surface()?;
+        if !self.native_x11_admitted(&surface) {return None;}
+        self.known_window_surfaces.id_of(&surface)
+    }
     fn begin_native_x11_grab(&mut self,xwm:XwmId,window:X11Surface,button:u32,kind:InteractionKind) {
         if button!=1 || !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) ||
             !self.pointer_buttons_held.contains(&0x110) ||
@@ -7073,7 +7176,9 @@ impl BridgeState {
             self.gpu_forwarded_left.as_ref()!=Some(&surface) ||
             !self.last_xdg_press.as_ref().is_some_and(|(role,_)|role==&surface) {return;}
         let Some(slot)=self.known_window_surfaces.id_of(&surface) else{return;};
-        if self.direct_gpu_layout.is_visible(slot)!=Some(true) {return;}
+        if self.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+            self.gpu_restore_rects.contains_key(&slot) ||
+            self.native_x11_mode_pending.is_some() || self.native_x11_mode_inflight.is_some() {return;}
         let Some(rect)=self.direct_gpu_layout.geometry(slot) else{return;};
         self.last_xdg_press=None;
         if self.window_interaction.begin(slot,WindowRect{x:rect.x,y:rect.y,
