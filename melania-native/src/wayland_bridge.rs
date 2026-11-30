@@ -169,6 +169,7 @@ struct BridgeState {
     native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     native_xwm:Option<smithay::xwayland::X11Wm>,
     native_x11_roles:Vec<(WlSurface,smithay::xwayland::X11Surface)>,
+    native_x11_resize:Option<(WlSurface,GpuRect,Instant)>,
     shm:ShmState,
     // No linux-dmabuf global exists unless the isolated QEMU bridge has
     // independently acquired a real, active libseat-owned GBM/EGL renderer.
@@ -565,9 +566,12 @@ impl BridgeState {
                 let target=self.gpu_resize_pending.as_ref().and_then(|(role,_,rect,acked)|
                     (role==&surface && *acked && (width,height)==(rect.width,rect.height))
                         .then_some(*rect));
-                let update=if let Some(rect)=target {
+                let x11_target=self.native_x11_resize.as_ref().and_then(|(role,rect,_)|
+                    (role==&surface && (width,height)==(rect.width,rect.height)).then_some(*rect));
+                let update=if let Some(rect)=target.or(x11_target) {
                     self.direct_gpu_layout.commit_resize(slot,rect,width,height)?;
-                    self.gpu_resize_pending=None;
+                    if target.is_some() {self.gpu_resize_pending=None;}
+                    if x11_target.is_some() {self.native_x11_resize=None;}
                     match update {
                         DirectGpuUpdate::Buffer(buffer)=>DirectGpuUpdate::Resize{buffer,rect},
                         DirectGpuUpdate::Shm(source)=>DirectGpuUpdate::ShmResize{source,rect},
@@ -1089,6 +1093,14 @@ impl BridgeState {
     // configure is outstanding, but cannot change geometry. Only the exact
     // acknowledged size can complete the configure transaction.
     fn persistent_gpu_resize_accepts(&self,surface:&WlSurface,width:i32,height:i32)->bool {
+        if let Some((role,rect,_))=self.native_x11_resize.as_ref() {
+            if role==surface {
+                return (width,height)==(rect.width,rect.height) ||
+                    self.known_window_surfaces.id_of(surface)
+                        .and_then(|slot|self.direct_gpu_layout.geometry(slot))
+                        .is_some_and(|old|(width,height)==(old.width,old.height));
+            }
+        }
         let Some((role,_,rect,acked))=self.gpu_resize_pending.as_ref() else{return true;};
         if role!=surface {return true;}
         if *acked && (width,height)==(rect.width,rect.height) {return true;}
@@ -1118,7 +1130,7 @@ impl BridgeState {
 
     fn gpu_resize_flush(&mut self) {
         if !self.gpu_resize_can_submit() || self.gpu_resize_pending.is_some() ||
-            self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() ||
+            self.native_x11_resize.is_some() || self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() ||
             !self.lifecycle.seat_active() || self.native_presentation_guard.permanently_revoked() {return;}
         let Some((slot,target,finished))=self.gpu_resize_latest.take() else{return;};
         // Reserve the final finite proof frame for the physical release.
@@ -1130,6 +1142,32 @@ impl BridgeState {
         let Some(surface)=self.known_window_surfaces.get(slot).cloned() else{return;};
         if self.persistent_gpu_resize() && self.direct_gpu_clients.has_waiting_for(&surface) {
             self.gpu_resize_latest=Some((slot,target,finished));
+            return;
+        }
+        if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==&surface) {
+            let Some(old)=self.direct_gpu_layout.geometry(slot) else{return;};
+            if old==target {return;}
+            // X11 has no XDG configure serial. Only a matching actual
+            // client buffer may commit a changed size. A same-size move
+            // has its own KMS transaction and needs no new client pixels.
+            if (old.width,old.height)==(target.width,target.height) {
+                if self.direct_gpu_layout.move_to(slot,target.x,target.y)==Ok(true) {
+                    self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Move{x:target.x,y:target.y}));
+                    self.multi_scene.note_external_gpu_frame();
+                    self.note_scene_change();
+                    if let Err(error)=self.submit_continuous_frame() {
+                        eprintln!("native X11 resize position submission: {error}");
+                    }
+                }
+                return;
+            }
+            let geo=Rectangle::from_loc_and_size((target.x,target.y),(target.width,target.height));
+            if let Err(error)=x11.configure(geo) {
+                eprintln!("native X11 resize configure failed: {error}");
+                return;
+            }
+            self.native_x11_resize=Some((surface,target,Instant::now()));
+            println!("MELANIA_NATIVE_X11_RESIZE_CONFIGURE={slot} {}x{}",target.width,target.height);
             return;
         }
         let Some(top)=self.xdg_shell.toplevel_surfaces().iter()
@@ -1157,10 +1195,13 @@ impl BridgeState {
     fn request_gpu_managed_geometry(&mut self,slot:u64,mode:Option<EdgeDrop>) {
         if !self.persistent_gpu_resize() || !self.lifecycle.seat_active() ||
             self.native_presentation_guard.permanently_revoked() ||
-            self.gpu_resize_pending.is_some() || self.gpu_resize_latest.is_some() ||
+            self.gpu_resize_pending.is_some() || self.native_x11_resize.is_some() ||
+            self.gpu_resize_latest.is_some() ||
             self.window_interaction.active_key().is_some() ||
             self.direct_gpu_layout.is_visible(slot)!=Some(true) ||
             self.known_window_surfaces.get(slot).is_none() {return;}
+        if self.known_window_surfaces.get(slot).is_some_and(|surface|
+            self.native_x11_roles.iter().any(|(role,_)|role==surface)) {return;}
         let Some(current)=self.direct_gpu_layout.geometry(slot) else{return;};
         let (target,maximized)=match mode {
             Some(mode)=>{
@@ -2973,6 +3014,7 @@ impl BridgeState {
 /// No old EGL import may outlive VT pause or GPU hotplug, even if a Wayland
 /// client never explicitly destroys its protocol buffer.
 fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
+    state.native_x11_resize=None;
     state.gpu_resize_pending.take();
     state.gpu_resize_latest=None;
             state.gpu_restore_rects.clear();state.gpu_managed_configure=None;state.gpu_visibility_queue.clear();
@@ -3115,6 +3157,9 @@ impl BridgeState {
 }
 impl BridgeState {
     fn retire_native_window(&mut self,surface:WlSurface){
+        if self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|role==&surface) {
+            self.native_x11_resize=None;
+        }
         if self.gpu_resize_pending.as_ref().is_some_and(|(role,_,_,_)|role==&surface) {self.gpu_resize_pending=None;}
         if self.gpu_resize_latest.as_ref().is_some_and(|(slot,_,_)|
             self.known_window_surfaces.get(*slot)==Some(&surface)) {self.gpu_resize_latest=None;}
@@ -5554,7 +5599,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     seat.add_pointer();
     let mut state=BridgeState{
         compositor:CompositorState::new::<BridgeState>(&handle),
-        native_xwayland_shell:None,native_xwm:None,native_x11_roles:Vec::new(),
+        native_xwayland_shell:None,native_xwm:None,native_x11_roles:Vec::new(),native_x11_resize:None,
         shm:ShmState::new::<BridgeState>(&handle,vec![]),
         dmabuf:DmabufState::new(),
         explicit_syncobj:None,explicit_acquires:Vec::new(),explicit_release:None,
@@ -6360,6 +6405,23 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         events.dispatch(Some(Duration::from_millis(12)),&mut state)?;
         state.continuous_submission_failure.check()?;
+        if state.native_x11_resize.as_ref().is_some_and(|(_,_,since)|since.elapsed()>=Duration::from_secs(3)) {
+            if let Some((surface,_,_))=state.native_x11_resize.take() {
+                if let Some(slot)=state.known_window_surfaces.id_of(&surface) {
+                    state.window_interaction.cancel_for_key(slot);
+                    if state.gpu_resize_latest.as_ref().is_some_and(|(id,_,_)|*id==slot) {
+                        state.gpu_resize_latest=None;
+                    }
+                    if let Some(old)=state.direct_gpu_layout.geometry(slot) {
+                        if let Some((_,x11))=state.native_x11_roles.iter().find(|(role,_)|role==&surface) {
+                            let _=x11.configure(Rectangle::from_loc_and_size(
+                                (old.x,old.y),(old.width,old.height)));
+                        }
+                    }
+                }
+                eprintln!("MELANIA_NATIVE_X11_RESIZE_TIMEOUT=true");
+            }
+        }
         // A real pause requires complete KMS/VT re-acquisition and rollback
         // before resuming. The Stage89 VM bridge deliberately has no such
         // operation: exit instead of accepting stale DRM ACKs or input.
@@ -6972,20 +7034,40 @@ impl XwmHandler for BridgeState {
     fn destroyed_window(&mut self,_:XwmId,window:X11Surface) {self.remove_native_x11(&window);}
     fn configure_request(&mut self,_:XwmId,window:X11Surface,
         _x:Option<i32>,_y:Option<i32>,w:Option<u32>,h:Option<u32>,_:Option<Reorder>) {
-        if window.is_override_redirect() {return;}
+        if window.is_override_redirect() || self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|
+            window.wl_surface().as_ref()==Some(role)) {return;}
         let mut geo=window.geometry();
         if let Some(w)=w {geo.size.w=w.clamp(1,1268) as i32;}
         if let Some(h)=h {geo.size.h=h.clamp(1,788) as i32;}
         let _=window.configure(geo);
     }
     fn configure_notify(&mut self,_:XwmId,_:X11Surface,_:Rectangle<i32,Logical>,_:Option<X11Window>) {}
-    fn resize_request(&mut self,_:XwmId,_:X11Surface,_:u32,_:ResizeEdge) {}
+    fn resize_request(&mut self,xwm:XwmId,window:X11Surface,button:u32,edge:ResizeEdge) {
+        let direction=match edge {
+            ResizeEdge::Top=>ResizeDirection::Top,ResizeEdge::Bottom=>ResizeDirection::Bottom,
+            ResizeEdge::Left=>ResizeDirection::Left,ResizeEdge::Right=>ResizeDirection::Right,
+            ResizeEdge::TopLeft=>ResizeDirection::TopLeft,ResizeEdge::TopRight=>ResizeDirection::TopRight,
+            ResizeEdge::BottomLeft=>ResizeDirection::BottomLeft,ResizeEdge::BottomRight=>ResizeDirection::BottomRight,
+            _=>return,
+        };
+        self.begin_native_x11_grab(xwm,window,button,InteractionKind::Resize(direction));
+    }
     fn move_request(&mut self,xwm:XwmId,window:X11Surface,button:u32) {
+        self.begin_native_x11_grab(xwm,window,button,InteractionKind::Move);
+    }
+    fn disconnected(&mut self,_:XwmId) {
+        let roles=std::mem::take(&mut self.native_x11_roles);
+        for (surface,_) in roles {self.retire_native_window(surface);}
+        eprintln!("MELANIA_NATIVE_XWAYLAND_DISCONNECTED");
+    }
+}
+impl BridgeState {
+    fn begin_native_x11_grab(&mut self,xwm:XwmId,window:X11Surface,button:u32,kind:InteractionKind) {
         if button!=1 || !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) ||
             !self.pointer_buttons_held.contains(&0x110) ||
             self.window_interaction.active_key().is_some() ||
             self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() ||
-            self.gpu_resize_pending.is_some() {return;}
+            self.gpu_resize_pending.is_some() || self.native_x11_resize.is_some() {return;}
         let Some(surface)=window.wl_surface() else{return;};
         if !self.native_x11_admitted(&surface) || self.focused.as_ref()!=Some(&surface) ||
             self.gpu_forwarded_left.as_ref()!=Some(&surface) ||
@@ -6996,14 +7078,9 @@ impl XwmHandler for BridgeState {
         self.last_xdg_press=None;
         if self.window_interaction.begin(slot,WindowRect{x:rect.x,y:rect.y,
             width:rect.width,height:rect.height},self.pointer_position.x,
-            self.pointer_position.y,InteractionKind::Move) {
+            self.pointer_position.y,kind) {
             self.direct_gpu_selected=Some(slot);
-            println!("MELANIA_NATIVE_X11_MOVE_GRANTED={slot}");
+            println!("MELANIA_NATIVE_X11_GRAB_GRANTED={slot} kind={kind:?}");
         }
-    }
-    fn disconnected(&mut self,_:XwmId) {
-        let roles=std::mem::take(&mut self.native_x11_roles);
-        for (surface,_) in roles {self.retire_native_window(surface);}
-        eprintln!("MELANIA_NATIVE_XWAYLAND_DISCONNECTED");
     }
 }
