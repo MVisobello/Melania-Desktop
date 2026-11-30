@@ -303,7 +303,12 @@ fn exercise_real_client_dmabuf(
         return Err("SHM recovery fixture requires persistent mixed-capable scene".into());
     }
     let gpu_frames:u32=if multi_gpu {12} else if double_gpu {2} else {1};
-    let gpu_frames=if recovery_shm {12} else if persistent_gpu {48} else {gpu_frames};
+    let recovery_mixed=std::env::var("MELANIA_QEMU_MIXED_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
+    if std::env::var_os("MELANIA_QEMU_MIXED_RECOVERY_CLIENT").is_some() &&
+        (!recovery_mixed || recovery_shm || !mixed_shm || !persistent_gpu) {
+        return Err("mixed recovery fixture requires persistent retained mixed client".into());
+    }
+    let gpu_frames=if recovery_shm || recovery_mixed {12} else if persistent_gpu {48} else {gpu_frames};
 
     // VirtIO's GBM allocator uses DRM_IOCTL_MODE_CREATE_DUMB on the
     // unprivileged primary device. It never acquires DRM_MASTER; only the
@@ -340,7 +345,12 @@ fn exercise_real_client_dmabuf(
             melania_native::window_placement::retained_gpu_probe_size(u64::from(fixture_index))
                 .ok_or("missing retained GPU fixture dimensions")?
         } else {(W as i32,H as i32)};
-        if mixed_shm && (recovery_shm || gpu_index%4==3) {
+        // Two consecutive SHM commits drain the old context's import
+        // retirement ledger. At frame four the scene contains two SHM
+        // and two DMA windows; subsequent commits use the new renderer.
+        if mixed_shm && (recovery_shm ||
+            (recovery_mixed && matches!(gpu_index%4,0|3)) ||
+            (!recovery_mixed && gpu_index%4==3)) {
             let slot=melania_native::window_placement::RETAINED_GPU_PROBE_SLOTS[fixture_index as usize];
             let probe=if slot==1 {xdg_surface.clone()} else {extra_surfaces[(slot-2) as usize].clone()};
             let [r,g,b]=melania_native::window_placement::retained_gpu_probe_rgb(u64::from(fixture_index))
@@ -781,7 +791,8 @@ fn main()->Result<(),Box<dyn Error>> {
         exercise_real_client_dmabuf(&mut state,&mut queue,&qh,&compositor,&surface,&extra_surfaces,&shm)?;
         if std::env::var("MELANIA_QEMU_PERSISTENT_DIRECT_GPU_CLIENT").as_deref()==Ok("YES_QEMU_VM") {
             let recovery_shm=std::env::var("MELANIA_QEMU_SHM_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
-            let expected=if recovery_shm {12}else{48};
+            let recovery_mixed=std::env::var("MELANIA_QEMU_MIXED_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
+            let expected=if recovery_shm || recovery_mixed {12}else{48};
             if state.frame_done_count!=expected {return Err("persistent GPU client did not complete expected real callbacks".into());}
             // Destroy four roles in one client flush. The compositor must
             // serialize four independent reserved GPU removal receipts.
@@ -795,6 +806,8 @@ fn main()->Result<(),Box<dyn Error>> {
             if state.frame_done_count!=expected {return Err("persistent GPU removal fabricated callbacks".into());}
             if recovery_shm {
                 println!("MELANIA_QEMU_SHM_RECOVERY_CLIENT_12_ACKS=true");
+            } else if recovery_mixed {
+                println!("MELANIA_QEMU_MIXED_RECOVERY_CLIENT_12_ACKS=true");
             } else {
                 println!("MELANIA_QEMU_PERSISTENT_DIRECT_GPU_CLIENT_48_ACKS=true");
             }
