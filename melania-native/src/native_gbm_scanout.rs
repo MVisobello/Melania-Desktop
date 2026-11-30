@@ -1037,6 +1037,13 @@ fn qemu_gpu_scene_stream(
          std::env::var("MELANIA_QEMU_GPU_AERO_BLUR").as_deref()==Ok("1")) {
         return Err("SHM context rebuild requires persistent mixed GPU mode without blur".into());
     }
+    let retain_dma_recovery=std::env::var("MELANIA_NATIVE_VM_RETAIN_DMA_RECOVERY")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if std::env::var_os("MELANIA_NATIVE_VM_RETAIN_DMA_RECOVERY").is_some() &&
+        (!retain_dma_recovery || !mixed_shm || !persistent_direct || !rolling_retire ||
+         rebuild_shm_context) {
+        return Err("DMA recovery backing requires persistent mixed GPU mode with rolling imports".into());
+    }
     if persistent &&
        std::env::var("MELANIA_NATIVE_PERSISTENT_KMS").as_deref()
            !=Ok("YES_DISPOSABLE_QEMU") {
@@ -1088,6 +1095,8 @@ fn qemu_gpu_scene_stream(
     let fb_a=framebuffer_from_dmabuf(&card,&gbm,&a,true,true)?;
     let fb_b=framebuffer_from_dmabuf(&card,&gbm,&b,true,true)?;
     let handles=[*fb_a.as_ref(),*fb_b.as_ref()];
+    let mut recovery_allocator=retain_dma_recovery.then(||
+        DmabufAllocator(GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING)));
     let display=unsafe {EGLDisplay::new(gbm)}?;
     let context=EGLContext::new(&display)?;
     let mut renderer=if direct_mode {
@@ -1162,6 +1171,12 @@ fn qemu_gpu_scene_stream(
         // Keep recoverable SHM sources only in the explicit mixed scene
         // experiment. Do not retain old pixels for DMA-BUF-only windows.
         let confirmed_shm=mixed_shm.then(||recovery.unwrap_or_default());
+        // These independent GBM allocations survive client buffer release.
+        // They are valid only on the current GPU acquisition, not across
+        // device loss. The bounded budget includes the next staged image.
+        let mut confirmed_dma=std::collections::BTreeMap::<u64,(
+            smithay::backend::allocator::dmabuf::Dmabuf,usize)>::new();
+        const DMA_RECOVERY_BUDGET:usize=64*1024*1024;
         if let Some(cache)=confirmed_shm.as_ref() {
             let cache=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
             // This worker starts from an empty scene. Until replay is wired,
@@ -1431,6 +1446,25 @@ fn qemu_gpu_scene_stream(
                     retained_layout.update_buffer(*slot,size.w,size.h)?;
                 }
                 retained.insert(*slot,image);
+            }
+            // Copy a new DMA image before rendering the output. Never
+            // replace the previous confirmed backing until the real flip.
+            let mut staged_dma=None;
+            if let (Some(allocator),Some((slot,_)))=
+                (recovery_allocator.as_mut(),client_dmabuf.as_ref()) {
+                let rect=retained_layout.geometry(*slot).ok_or("missing DMA recovery geometry")?;
+                let bytes=(rect.width as usize).checked_mul(rect.height as usize)
+                    .and_then(|n|n.checked_mul(4)).ok_or("DMA recovery size overflow")?;
+                let used=confirmed_dma.values().try_fold(0usize,|sum,(_,n)|sum.checked_add(*n))
+                    .ok_or("DMA recovery budget overflow")?;
+                if used.checked_add(bytes).is_none_or(|n|n>DMA_RECOVERY_BUDGET) {
+                    return Err("DMA recovery backing budget exceeded".into());
+                }
+                let mut backing=allocator.create_buffer(rect.width as u32,rect.height as u32,
+                    Fourcc::Abgr8888,&[Modifier::Linear])?;
+                copy_gpu_recovery_backing(&mut renderer,
+                    retained.get(slot).ok_or("missing retained DMA texture")?,&mut backing)?;
+                staged_dma=Some((*slot,backing,bytes));
             }
             let buffer_index=(index%2) as usize;
             if partial_gpu {
@@ -1729,6 +1763,20 @@ fn qemu_gpu_scene_stream(
                 }
                 println!("MELANIA_NATIVE_CONFIRMED_SHM_BACKING frame={} windows={} unbacked={} bytes={}",
                     index+1,cache.scene().windows().len(),cache.unbacked().len(),cache.scene().used_bytes());
+            }
+            if retain_dma_recovery {
+                if let Some((slot,backing,bytes))=staged_dma.take() {
+                    confirmed_dma.insert(slot,(backing,bytes));
+                }
+                if let Some(slot)=removed_slot {confirmed_dma.remove(&slot);}
+                if had_shm {
+                    if let Some(slot)=updated_slot {confirmed_dma.remove(&slot);}
+                }
+                if confirmed_dma.keys().any(|slot|retained_layout.geometry(*slot).is_none()) {
+                    return Err("stale confirmed DMA recovery slot".into());
+                }
+                println!("MELANIA_NATIVE_CONFIRMED_DMA_RECOVERY frame={} windows={} bytes={}",
+                    index+1,confirmed_dma.len(),confirmed_dma.values().map(|(_,n)|*n).sum::<usize>());
             }
             println!("MELANIA_NATIVE_GPU_WAYLAND_ORIGINAL_ENCODER_FRAME_ACK={}",index+1);
             println!("MELANIA_NATIVE_GPU_WAYLAND_FRAME_VISIBLE={}",index+1);
