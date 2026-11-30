@@ -37,7 +37,7 @@ pub fn printers()->Result<Vec<Printer>>{
     parse_printers(&text,default)
 }
 pub fn set_default_printer(name:&str)->Result<()>{
-    if !valid_queue(name)||!printers()?.iter().any(|p|p.name==name){
+    if unsafe{libc::geteuid()}==0||!valid_queue(name)||!printers()?.iter().any(|p|p.name==name){
         return Err(ServiceError::InvalidValue("Stampante non disponibile".into()));
     }
     // lpoptions changes the user's default, not the CUPS server default.
@@ -69,7 +69,7 @@ pub fn my_jobs()->Result<Vec<PrintJob>>{
     parse_jobs(&command("lpstat",&["-W","not-completed","-u",&user])?,&user)
 }
 pub fn cancel_my_job(job:&PrintJob)->Result<()>{
-    if !valid_job(&job.id)||!my_jobs()?.iter().any(|j|j==job){
+    if unsafe{libc::geteuid()}==0||!valid_job(&job.id)||!my_jobs()?.iter().any(|j|j==job){
         return Err(ServiceError::InvalidValue("Lavoro di stampa non più disponibile".into()));
     }
     command_with_timeout("cancel",&[&job.id],"8s",false)?;
