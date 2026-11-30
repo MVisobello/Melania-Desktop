@@ -964,7 +964,10 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         return Err("multi-output probe requires active stable libseat epoch".into());
     }
     let mut original_node=None;
-    let mut original_topology=None;
+    let mut original_topology:Option<(
+        melania_native::native_output_topology::NativeOutputTopology,
+        Vec<melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+    )>=None;
     for cycle in 1..=cycles {
         events.dispatch(Some(Duration::ZERO),&mut valid)?;
         if !valid || !session.is_active() {
