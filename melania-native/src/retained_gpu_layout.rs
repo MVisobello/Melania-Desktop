@@ -286,3 +286,138 @@ mod tests {
         assert_eq!(scene.bottom_to_top().count(),1);
     }
 }
+
+
+/// Renderer-independent backing for logical windows. A GPU texture is
+/// disposable; these owned pixels and window properties survive the
+/// destruction of an EGL context. No DRM handles or client buffer IDs
+/// are retained. DMA-BUF-only clients still need a separately verified
+/// copy or fresh commit after GPU loss.
+#[derive(Debug)]
+pub struct RecoverableLogicalWindow {
+    pub id:u64,
+    pub rect:GpuRect,
+    pub visible:bool,
+    pixels:crate::owned_shm::OwnedClientPixels,
+}
+impl RecoverableLogicalWindow {
+    pub fn pixels(&self)->&crate::owned_shm::OwnedClientPixels {&self.pixels}
+    pub fn format(&self)->smithay::backend::allocator::Fourcc {
+        use smithay::backend::allocator::Fourcc;
+        match self.pixels.alpha {
+            crate::owned_shm::AlphaType::Opaque=>Fourcc::Xrgb8888,
+            crate::owned_shm::AlphaType::Premultiplied=>Fourcc::Argb8888,
+        }
+    }
+}
+
+/// Bounded in-memory scene, ordered back to front. Replacing a pixel
+/// source preserves geometry, visibility and stacking. It never grants
+/// permission to release a live Wayland buffer or restore an input grab.
+#[derive(Debug,Default)]
+pub struct RecoverableLogicalScene {
+    windows:Vec<RecoverableLogicalWindow>,
+    bytes:usize,
+}
+impl RecoverableLogicalScene {
+    pub const MAX_BYTES:usize=64*1024*1024;
+    pub fn windows(&self)->&[RecoverableLogicalWindow] {&self.windows}
+    pub fn get(&self,id:u64)->Option<&RecoverableLogicalWindow> {
+        self.windows.iter().find(|window|window.id==id)
+    }
+    pub fn used_bytes(&self)->usize {self.bytes}
+    pub fn upsert(&mut self,id:u64,rect:GpuRect,pixels:crate::owned_shm::OwnedClientPixels)
+        ->Result<(),&'static str> {
+        let valid_rect=|r:GpuRect|r.width>0 && r.height>0 &&
+            r.width<=16384 && r.height<=16384 &&
+            r.x.checked_add(r.width).is_some() && r.y.checked_add(r.height).is_some();
+        let size=pixels.width.checked_mul(pixels.height).and_then(|n|n.checked_mul(4))
+            .ok_or("recovery pixel size overflow")?;
+        if id==0 || !valid_rect(rect) || pixels.width==0 || pixels.height==0 ||
+            pixels.width>crate::owned_shm::MAX_CLIENT_DIMENSION ||
+            pixels.height>crate::owned_shm::MAX_CLIENT_DIMENSION ||
+            pixels.data.len()!=size {
+            return Err("invalid recoverable window");
+        }
+        let existing=self.windows.iter().position(|window|window.id==id);
+        if existing.is_none() && self.windows.len()>=MAX_PLACED_WINDOWS as usize {
+            return Err("recoverable window capacity reached");
+        }
+        let old=existing.map(|i|self.windows[i].pixels.data.len()).unwrap_or(0);
+        let next=self.bytes.checked_sub(old).and_then(|n|n.checked_add(size))
+            .ok_or("recovery scene budget overflow")?;
+        if next>Self::MAX_BYTES {return Err("recovery scene budget exceeded");}
+        if let Some(i)=existing {
+            self.windows[i].pixels=pixels;
+            self.windows[i].rect=rect;
+        } else {
+            self.windows.push(RecoverableLogicalWindow{id,rect,visible:true,pixels});
+        }
+        self.bytes=next;
+        Ok(())
+    }
+    pub fn move_to(&mut self,id:u64,x:i32,y:i32)->Result<(),&'static str> {
+        let window=self.windows.iter_mut().find(|w|w.id==id).ok_or("unknown recovery window")?;
+        if x.checked_add(window.rect.width).is_none() || y.checked_add(window.rect.height).is_none() {
+            return Err("recovery window position overflow");
+        }
+        window.rect.x=x;
+        window.rect.y=y;
+        Ok(())
+    }
+    pub fn set_visible(&mut self,id:u64,visible:bool)->Result<(),&'static str> {
+        self.windows.iter_mut().find(|w|w.id==id).ok_or("unknown recovery window")?.visible=visible;
+        Ok(())
+    }
+    pub fn raise(&mut self,id:u64)->Result<(),&'static str> {
+        let index=self.windows.iter().position(|w|w.id==id && w.visible)
+            .ok_or("unknown or hidden recovery window")?;
+        let window=self.windows.remove(index);
+        self.windows.push(window);
+        Ok(())
+    }
+    pub fn remove(&mut self,id:u64)->bool {
+        let Some(index)=self.windows.iter().position(|w|w.id==id) else{return false;};
+        self.bytes-=self.windows.remove(index).pixels.data.len();
+        true
+    }
+}
+
+#[cfg(test)]
+mod recoverable_scene_tests {
+    use super::*;
+    use crate::owned_shm::{OwnedClientPixels,AlphaType};
+    fn pixels(value:u8)->OwnedClientPixels {
+        OwnedClientPixels{width:2,height:2,alpha:AlphaType::Opaque,data:vec![value;16]}
+    }
+    #[test]
+    fn retained_geometry_stack_visibility_and_pixel_budget_survive_replacement() {
+        let mut scene=RecoverableLogicalScene::default();
+        let rect=GpuRect{x:-20,y:10,width:100,height:80};
+        scene.upsert(1,rect,pixels(1)).unwrap();
+        scene.upsert(2,rect,pixels(2)).unwrap();
+        scene.raise(1).unwrap();
+        scene.move_to(1,1600,200).unwrap();
+        scene.set_visible(2,false).unwrap();
+        scene.upsert(2,rect,pixels(3)).unwrap();
+        assert_eq!(scene.windows().iter().map(|w|w.id).collect::<Vec<_>>(),[2,1]);
+        assert!(!scene.get(2).unwrap().visible);
+        assert_eq!(scene.get(2).unwrap().pixels().data,vec![3;16]);
+        assert_eq!(scene.get(1).unwrap().rect.x,1600);
+        assert_eq!(scene.used_bytes(),32);
+        assert!(scene.remove(2));
+        assert_eq!(scene.used_bytes(),16);
+    }
+    #[test]
+    fn invalid_source_or_position_leaves_previous_window_intact() {
+        let mut scene=RecoverableLogicalScene::default();
+        let rect=GpuRect{x:0,y:0,width:20,height:20};
+        scene.upsert(1,rect,pixels(7)).unwrap();
+        let mut bad=pixels(8);
+        bad.data.pop();
+        assert!(scene.upsert(1,rect,bad).is_err());
+        assert!(scene.move_to(1,i32::MAX,0).is_err());
+        assert_eq!(scene.get(1).unwrap().rect,rect);
+        assert_eq!(scene.get(1).unwrap().pixels().data,vec![7;16]);
+    }
+}
