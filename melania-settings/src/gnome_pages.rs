@@ -575,6 +575,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         "bluetooth" => {
         let bluetooth = page("Bluetooth", "bluetooth");
         crate::connectivity_controls::append_bluetooth(&bluetooth);
+        crate::connectivity_controls::append_bluetooth_devices(&bluetooth);
         crate::system_integrations::append_tool(&bluetooth,crate::system_integrations::Tool::BluetoothDevices);
         group(&bluetooth, "Stato del controller");
         let controller=label("Rilevamento controller in corso…","settings-row-description");
