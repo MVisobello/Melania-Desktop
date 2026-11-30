@@ -41,7 +41,7 @@ pub fn current()->Result<Account>{
     Ok(Account{username,real_name,administrator,locked})
 }
 fn valid_real_name(name:&str)->bool{
-    name==name.trim()&&!name.is_empty()&&name.len()<=128&&!name.chars().any(|c|c.is_control()||matches!(c,'"'|'\\'|':'))
+    name==name.trim()&&!name.is_empty()&&!name.starts_with('-')&&name.len()<=128&&!name.chars().any(|c|c.is_control()||matches!(c,'"'|'\\'|':'))
 }
 pub fn set_real_name(name:&str)->Result<()>{
     if unsafe{libc::geteuid()}==0||!sleep_session_allowed(|key|std::env::var(key).ok()){
@@ -60,6 +60,6 @@ mod tests{
         assert_eq!(parse_string(r#"s "Mario Rossi""#).unwrap(),"Mario Rossi");
         assert_eq!(parse_string(r#"s "A \"B\"""#).unwrap(),"A \"B\"");
         assert!(parse_string("b true").is_err());
-        assert!(valid_real_name("Mario Rossi"));assert!(!valid_real_name(""));assert!(!valid_real_name("a\nb"));
+        assert!(valid_real_name("Mario Rossi"));assert!(!valid_real_name(""));assert!(!valid_real_name("--help"));assert!(!valid_real_name("a\nb"));
     }
 }
