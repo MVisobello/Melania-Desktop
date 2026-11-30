@@ -62,16 +62,17 @@ struct Service {
     budget:RestartBudget,
     retry_after:Option<Instant>,
     disabled:bool,
+    polkit_managed:bool,
 }
 impl Service {
     fn new(name:&'static str,program:PathBuf,args:Vec<String>,policy:Policy)->Self {
         Self{name,program,args,policy,child:None,budget:RestartBudget::default(),
-            retry_after:None,disabled:false}
+            retry_after:None,disabled:false,polkit_managed:false}
     }
     fn start(&mut self)->io::Result<()>{
         let mut command=Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null());
-        if self.name=="autostart"{
+        if self.polkit_managed{
             command.env("MELANIA_SUPERVISED_POLKIT","1");
         }
         // Dedicated process group permits cleanup of owned children without
@@ -293,8 +294,10 @@ fn run()->Result<(),String>{
         if !nested{
             // Launch startup apps ONCE per login. Never rerun them when a
             // panel/desktop component recovers from an isolated crash.
-            services.push(Service::new("autostart",bin.join("melania-autostart"),
-                vec![],Policy::Once));
+            let managed=services.iter().any(|s|s.name=="polkit-agent"&&s.child.is_some()&&!s.disabled);
+            let mut autostart=Service::new("autostart",bin.join("melania-autostart"),vec![],Policy::Once);
+            autostart.polkit_managed=managed;
+            services.push(autostart);
             if let Some(service)=services.last_mut(){
                 if let Err(e)=service.start(){
                     eprintln!("MELANIA_LABWC_AUTOSTART_WARNING={e}");
