@@ -1066,6 +1066,74 @@ report 'MELANIA_QEMU_NATIVE_LOCK_INPUT_ISOLATION_PASS=true'
 report 'MELANIA_QEMU_NATIVE_WAYLAND_INPUT_PASS=true'
 report 'MELANIA_QEMU_NATIVE_WAYLAND_RENDER_READY=false'
 
+# Real ext-session-lock-v1 configure/ack/SHM handshake. No locked event
+# is allowed in this headless probe: the real live KMS path is absent.
+lock_client=/mnt/melania-native/melania-lock-wire-client
+[[ -x "$lock_client" ]] || fatal 'lock_wire_client_missing'
+lock_target=/run/melania-native-qemu/lock-wire-socket-name
+rm -f "$lock_target" "$lock_target.pending"
+lock_server_log="$(mktemp -t melania-lock-server-XXXXXX)"
+lock_client_log="$(mktemp -t melania-lock-client-XXXXXX)"
+MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM "$lock_client" locker "$lock_target" > "$lock_client_log" 2>&1 &
+lock_client_pid=$!
+MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+MELANIA_NATIVE_LOCK_WIRE_PROBE=YES_QEMU_VM \
+MELANIA_NATIVE_TRUSTED_LOCK_PID="$lock_client_pid" \
+  timeout --signal=TERM --kill-after=3s 32s "$binary" --experimental-wayland-seat < /dev/tty1 > "$lock_server_log" 2>&1 &
+lock_server_pid=$!
+lock_socket=''
+for attempt in $(seq 1 100); do
+  lock_socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$lock_server_log" | head -n 1)"
+  [[ -n "$lock_socket" ]] && break
+  kill -0 "$lock_server_pid" 2>/dev/null || break
+  sleep .05
+done
+if [[ -z "$lock_socket" ]]; then
+  cat "$lock_server_log" "$lock_client_log"
+  kill "$lock_client_pid" "$lock_server_pid" 2>/dev/null || true
+  fatal 'lock_wire_socket_missing'
+fi
+# A different kernel PID must not see the manager at all.
+if ! MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM WAYLAND_DISPLAY="$lock_socket" \
+  timeout --signal=TERM --kill-after=2s 5s "$lock_client" intruder; then
+  kill "$lock_client_pid" "$lock_server_pid" 2>/dev/null || true
+  fatal 'lock_wire_untrusted_global_filter_failed'
+fi
+(umask 077; printf '%s\n' "$lock_socket" > "$lock_target.pending"; mv "$lock_target.pending" "$lock_target")
+# The actual trusted process PID was captured before opening its socket.
+# Bound the shell wait independently of the Rust client's wire roundtrips.
+for attempt in $(seq 1 180); do
+  kill -0 "$lock_client_pid" 2>/dev/null || break
+  sleep .05
+done
+if kill -0 "$lock_client_pid" 2>/dev/null; then
+  cat "$lock_client_log" "$lock_server_log"
+  kill "$lock_client_pid" "$lock_server_pid" 2>/dev/null || true
+  fatal 'lock_wire_client_timeout'
+fi
+if ! wait "$lock_client_pid" || ! wait "$lock_server_pid"; then
+  cat "$lock_client_log" "$lock_server_log"
+  fatal 'lock_wire_roundtrip_failed'
+fi
+cat "$lock_client_log" "$lock_server_log"
+for marker in \
+  'MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true' \
+  'MELANIA_NATIVE_LOCK_WIRE_CLIENT_REFUSED=true'; do
+  grep -Fxq "$marker" "$lock_client_log" || fatal "lock_wire_client_missing_${marker}"
+done
+for marker in \
+  'MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED=false' \
+  'MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED=true' \
+  'MELANIA_NATIVE_LOCK_WIRE_REQUEST_PENDING=true' \
+  'MELANIA_NATIVE_LOCK_WIRE_SURFACE_CONFIGURED=true' \
+  'MELANIA_NATIVE_LOCK_WIRE_CONFIGURED_BUFFER=true' \
+  'MELANIA_NATIVE_LOCK_WIRE_REFUSED_NO_SCANOUT=true'; do
+  grep -Fxq "$marker" "$lock_server_log" || fatal "lock_wire_server_missing_${marker}"
+done
+rm -f "$lock_target" "$lock_client_log" "$lock_server_log"
+report 'MELANIA_QEMU_NATIVE_LOCK_WIRE_PASS=true'
+
+
 # Stage 25: same Rust Wayland server, but exercise actual xdg-shell window and
 # wlr-layer-shell panel configure/ack with a second client in a second,
 # disposable VM-only run. This is a PROTOCOL milestone, not a visible GTK UI.
