@@ -4,6 +4,7 @@
  * events forwarded from libinput into wl_keyboard and wl_pointer.
  * This does not prove rendering, GTK window management or login readiness.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <wayland-client.h>
 #include <poll.h>
 #include <stdint.h>
