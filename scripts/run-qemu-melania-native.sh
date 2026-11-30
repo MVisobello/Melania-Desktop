@@ -573,6 +573,7 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
    ! test -s "$report/continuous-frame12.ppm" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_GBM_OUTPUT_SIZED_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_GBM_KMS_TWO_REAL_FRAMES_PASS=true' "$serial" ||
+   ! grep -q '^MELANIA_QEMU_NATIVE_LOCK_BLACKOUT_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_CONTINUOUS_12_REAL_FRAMES_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_IN_PROCESS_WAYLAND_KMS_12_FRAMES_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_IN_PROCESS_WAYLAND_KMS_24_FRAMES_PASS=true' "$serial" ||
