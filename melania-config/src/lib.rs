@@ -217,9 +217,65 @@ pub fn config_path() -> io::Result<PathBuf> {
 pub fn load() -> io::Result<Preferences> { Preferences::read_from(&config_path()?) }
 pub fn save(p: &Preferences) -> io::Result<()> { p.write_to(&config_path()?) }
 
+/// Built-in tray components; keep the essential controls accessible.
+pub const PANEL_ITEMS:[&str;6]=["overview","settings","workspaces","quick","notifications","clock"];
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct PanelLayout {pub order:Vec<String>,pub hidden:Vec<String>}
+impl Default for PanelLayout{
+    fn default()->Self{Self{order:PANEL_ITEMS.iter().map(|s|s.to_string()).collect(),hidden:Vec::new()}}
+}
+impl PanelLayout{
+    pub fn optional(id:&str)->bool{matches!(id,"overview"|"settings"|"workspaces")}
+    pub fn parse(text:&str)->Self{
+        let mut layout=Self{order:Vec::new(),hidden:Vec::new()};
+        for line in text.lines(){
+            let Some((key,value))=line.split_once('=') else{continue;};
+            for id in value.split(',').map(str::trim).take(16){
+                let target=match key{
+                    "order" if PANEL_ITEMS.contains(&id)=>&mut layout.order,
+                    "hidden" if Self::optional(id)=>&mut layout.hidden,
+                    _=>continue
+                };
+                if !target.iter().any(|v|v==id){target.push(id.to_owned());}
+            }
+        }
+        for id in PANEL_ITEMS{if !layout.order.iter().any(|v|v==id){layout.order.push(id.to_owned());}}
+        layout
+    }
+    pub fn encode(&self)->String{format!("order={}\nhidden={}\n",self.order.join(","),self.hidden.join(","))}
+    pub fn visible(&self,id:&str)->bool{!Self::optional(id)||!self.hidden.iter().any(|v|v==id)}
+}
+pub fn load_panel_layout()->PanelLayout{
+    use std::io::Read;
+    let Ok(path)=config_path().map(|p|p.with_file_name("panel-layout.conf")) else{return PanelLayout::default();};
+    let Ok(file)=fs::File::open(path) else{return PanelLayout::default();};
+    let mut text=String::new();
+    if file.take(4097).read_to_string(&mut text).is_err()||text.len()>4096{return PanelLayout::default();}
+    PanelLayout::parse(&text)
+}
+pub fn save_panel_layout(layout:&PanelLayout)->io::Result<()>{
+    use std::{io::Write,os::unix::fs::OpenOptionsExt};
+    let path=config_path()?.with_file_name("panel-layout.conf");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let temp=path.with_extension(format!("tmp-{}",std::process::id()));
+    let mut file=fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp)?;
+    let result=(||{
+        file.write_all(PanelLayout::parse(&layout.encode()).encode().as_bytes())?;
+        file.sync_all()?;drop(file);fs::rename(&temp,&path)
+    })();
+    if result.is_err(){let _=fs::remove_file(&temp);}
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn panel_layout_rejects_unknown_duplicates_and_hidden_essential_items(){
+        let layout=PanelLayout::parse("order=clock,clock,bogus,overview\nhidden=quick,clock,overview,overview");
+        assert_eq!(layout.order.len(),6);assert_eq!(layout.order[0],"clock");
+        assert!(!layout.visible("overview"));assert!(layout.visible("quick"));assert!(layout.visible("clock"));
+        assert_eq!(PanelLayout::parse(&layout.encode()),layout);
+    }
     #[test] fn retains_defaults_for_unknown_or_bad_values() {
         let p = Preferences::from_text("dark_mode=false\nunknown_key=7\nblur_strength=500\nanimations=maybe");
         assert!(!p.dark_mode);
