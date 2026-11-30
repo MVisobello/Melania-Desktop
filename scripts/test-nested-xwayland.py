@@ -82,11 +82,23 @@ def main():
                 client_env["DISPLAY"]=display
                 client=subprocess.Popen(["xterm","-title",TITLE,"-geometry","32x8"],
                                         env=client_env)
+                # X11 WM_NAME can be populated after MapNotify; WM_CLASS
+                # is a separate identity. Only xterm is launched here.
+                # Decode the actual escaped IPC metadata, never fabricate it.
+                from urllib.parse import unquote
+                def find_xterm():
+                    rows=windows(control)
+                    return next((row for row in rows if len(row)==6 and
+                        (unquote(row[4])==TITLE or unquote(row[5]).lower()=="xterm")),None)
+                try:
+                    row=until(find_xterm,"mapped xterm in compositor IPC")
+                except RuntimeError:
+                    print("X11 IPC snapshot:",repr(windows(control)))
+                    raise
+                identity=row[1]
                 def window():
                     return next((row for row in windows(control)
-                                 if row[4]==TITLE),None)
-                row=until(window,"mapped xterm in compositor IPC")
-                identity=row[1]
+                                 if row[1]==identity),None)
                 until(lambda:"MELANIA_WL_COMMIT toplevel" in logs(),
                       "actual associated X11 Wayland surface commit")
                 request(control,"ACTIVATE "+identity)
