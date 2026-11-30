@@ -355,6 +355,30 @@ fn context_page(stack:&gtk::Stack, name:&str, title:&str, content:&GtkBox) {
     page.append(&back);page.append(&gtk::Separator::new(Orientation::Horizontal));page.append(content);
     stack.add_named(&page,Some(name));
 }
+/// Mount only newly attached, OS-designated removable volumes after opt-in.
+/// Never request credentials automatically or modify the nested host.
+fn install_removable_automount(window:&ApplicationWindow,status:&Label){
+    if std::env::var("MELANIA_EXTERNAL_COMPOSITOR").as_deref()!=Ok("labwc")
+        ||std::env::var("MELANIA_NESTED_SESSION").as_deref()==Ok("1")
+        ||std::env::var("MELANIA_SMOKE_OPEN_START").as_deref()==Ok("1")
+        ||std::env::var("MELANIA_ALLOW_HOST_POWER_ACTIONS").as_deref()!=Ok("1")
+        ||std::env::var("XDG_SESSION_TYPE").as_deref()!=Ok("wayland"){return;}
+    let monitor=gio::VolumeMonitor::get();
+    let weak=status.downgrade();
+    let handler=monitor.connect_volume_added(move |_,volume|{
+        if !melania_config::load().is_ok_and(|prefs|prefs.automount_removable)
+            ||!volume.should_automount()||!volume.can_mount()||volume.get_mount().is_some()
+            ||!volume.drive().is_some_and(|drive|drive.is_media_removable()||drive.is_removable()){return;}
+        let weak=weak.clone();
+        // No interactive authentication prompt for automatic operations.
+        volume.mount(gio::MountMountFlags::NONE,None::<&gio::MountOperation>,None::<&gio::Cancellable>,move |result|{
+            if let Some(status)=weak.upgrade(){status.set_text(if result.is_ok(){"Unità rimovibile montata."}else{"Montaggio automatico non riuscito; apri Archiviazione."});}
+        });
+    });
+    let handler=Rc::new(RefCell::new(Some(handler)));
+    window.connect_destroy(move |_|{if let Some(id)=handler.borrow_mut().take(){monitor.disconnect(id);}});
+}
+
 fn build(app: &Application) {
     setup_melania_icon_theme();
     if !gtk4_layer_shell::is_supported() {
@@ -430,6 +454,7 @@ fn build(app: &Application) {
         }
         gtk::glib::ControlFlow::Continue
     });
+    install_removable_automount(&window,&message);
     let directory = desktop_directory();
     let selected: DesktopSelection = Rc::new(RefCell::new(Selection::default()));
     let icon_registry: IconRegistry = Rc::new(RefCell::new(Vec::new()));
