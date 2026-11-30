@@ -1833,6 +1833,28 @@ pub fn draw_logical_output_scene(
     Ok(())
 }
 
+/// Rebuild every retained CPU-backed window in the new renderer. Keep
+/// hidden windows as well, so showing them later does not require the
+/// client to commit another buffer. The map is returned only after all
+/// uploads succeed; an incomplete rebuild is never presented.
+pub fn rebuild_logical_scene_textures(
+    renderer:&mut GlesRenderer,
+    scene:&crate::retained_gpu_layout::RecoverableLogicalScene,
+)->Result<std::collections::BTreeMap<u64,smithay::backend::renderer::gles::GlesTexture>,Box<dyn Error>> {
+    use smithay::backend::renderer::Texture;
+    let mut textures=std::collections::BTreeMap::new();
+    for window in scene.windows() {
+        let pixels=window.pixels();
+        let texture=renderer.import_memory(&pixels.data,window.format(),
+            (pixels.width as i32,pixels.height as i32).into(),false)?;
+        if (texture.width() as usize,texture.height() as usize)!=(pixels.width,pixels.height) {
+            return Err("recovered window texture dimensions changed".into());
+        }
+        textures.insert(window.id,texture);
+    }
+    Ok(textures)
+}
+
 /// Explicit disposable-VM multi-CRTC GPU smoke. Unlike the retained
 /// Wayland scene this draws test colors, not application content. Require
 /// two genuinely active independent outputs; never simulate extra CRTCs.
@@ -1919,14 +1941,23 @@ pub fn qemu_multi_output_gpu_frames(
         scene.upsert(1,crate::retained_gpu_layout::GpuRect{x:seam-80,y:40,width:160,height:100},
             crate::owned_shm::OwnedClientPixels{width:320,height:200,
                 alpha:crate::owned_shm::AlphaType::Opaque,data:pattern})?;
+        // A second, differently sized texture overlaps the moving window.
+        // Raise the first above it and preserve the non-default stack.
+        scene.upsert(2,crate::retained_gpu_layout::GpuRect{x:seam+20,y:80,width:120,height:80},
+            crate::owned_shm::OwnedClientPixels{width:120,height:80,
+                alpha:crate::owned_shm::AlphaType::Opaque,
+                data:[0x60,0xd0,0x30,0xff].repeat(120*80)})?;
+        scene.raise(1)?;
     }
-    let window=scene.get(1).ok_or("missing retained proof window")?;
-    let saved_x=window.rect.x;
-    let texture=renderer.import_memory(&window.pixels().data,window.format(),
-        (window.pixels().width as i32,window.pixels().height as i32).into(),false)?;
-    if recovering && saved_x!=seam+80 {
-        return Err("retained scene geometry lost between DRM acquisitions".into());
+    let saved_x=scene.get(1).ok_or("missing retained proof window")?.rect.x;
+    let second_window=scene.get(2).ok_or("missing second retained proof window")?;
+    if recovering && (saved_x!=seam+80 || second_window.visible ||
+        second_window.rect.x!=seam+20 ||
+        scene.windows().iter().map(|w|w.id).collect::<Vec<_>>()!=[2,1]) {
+        return Err("retained scene geometry, visibility or stack lost between DRM acquisitions".into());
     }
+    let textures=rebuild_logical_scene_textures(&mut renderer,scene)?;
+    if textures.len()!=2 {return Err("unexpected retained window inventory".into());}
     // Retain the same GPU texture across all three scene generations.
     // First it crosses the seam, then moves wholly onto the second output,
     // and finally moves locally. No client texture re-upload is needed.
@@ -1946,12 +1977,23 @@ pub fn qemu_multi_output_gpu_frames(
     }).collect::<Vec<_>>();
     let work=(||->Result<(),Box<dyn Error>> {
         let mut previous:Option<i32>=None;
+        let mut previous_visible=scene.get(2).ok_or("missing second window")?.visible;
+        let last_generation=positions.len() as u64;
         let mut presented_buffers=std::collections::BTreeMap::new();
         for (index,x) in positions.into_iter().enumerate() {
         let generation=index as u64+1;
+        // The first recovered frame must keep the second window hidden.
+        // Subsequent frames show it without uploading it again, and the
+        // final frame minimizes it before closing this renderer.
+        let second_visible=if recovering && generation==1 {previous_visible}
+            else {generation!=last_generation};
         if let Some(old)=previous {
             flips.invalidate_logical(old,40,160,100);
             flips.invalidate_logical(x,40,160,100);
+            if previous_visible!=second_visible {
+                let rect=scene.get(2).ok_or("missing second window")?.rect;
+                flips.invalidate_logical(rect.x,rect.y,rect.width as u32,rect.height as u32);
+            }
         }
         let expected=if generation==1 {
             flips.scaled_layout().outputs().iter().map(|o|o.id).collect::<std::collections::BTreeSet<_>>()
@@ -1963,7 +2005,14 @@ pub fn qemu_multi_output_gpu_frames(
         let dirty=flips.dirty_outputs().into_iter().collect::<std::collections::BTreeSet<_>>();
         if dirty!=expected {return Err("unexpected multi-output damage inventory".into());}
         let mut barrier=MultiOutputSceneBarrier::new(generation,expected.iter().copied())?;
-        let windows=[LogicalGpuWindow{texture:&texture,x,y:40,width:160,height:100}];
+        let windows=scene.windows().iter().filter(|window|
+            if window.id==2 {second_visible}else{window.visible}
+        ).map(|window|{
+            let texture=textures.get(&window.id).ok_or("missing rebuilt GPU texture")?;
+            Ok::<_,&str>(LogicalGpuWindow{texture,
+                x:if window.id==1 {x}else{window.rect.x},y:window.rect.y,
+                width:window.rect.width as u32,height:window.rect.height as u32})
+        }).collect::<Result<Vec<_>,_>>()?;
         let count=flips.render_dirty_outputs(generation,Duration::from_secs(3),|rect,fb,_damage|{
             guard()?;
             let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
@@ -2033,9 +2082,11 @@ pub fn qemu_multi_output_gpu_frames(
         println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_GENERATION_ACK={} outputs={}",generation,count);
         // Persist only geometry whose scene received all verified CRTC ACKs.
         scene.move_to(1,x,40)?;
+        scene.set_visible(2,second_visible)?;
         if recovering && generation==1 {
-            println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_SCENE_RESTORED x={x}");
+            println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_SCENE_RESTORED x={x} windows=2 hidden=1 stack=2,1");
         }
+        previous_visible=second_visible;
         previous=Some(x);
         }
         println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_TEXTURE_REUSED=true");
