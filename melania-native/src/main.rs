@@ -1128,8 +1128,13 @@ fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
         });
         match result {
             Ok(report)=>{
-                let (before,before_timings)=melania_native::native_output_topology::
-                    inspect_stable_active_outputs_with_timings(device.device_fd())?;
+                // TEST_ONLY may run with all CRTCs disabled by Smithay.
+                // Compare the full read-only atomic baseline, which also
+                // represents disconnected/disabled outputs, not the
+                // active-scanout-only inventory required for real flips.
+                let before=melania_native::kms_restore::capture_read_only(device.device_fd())?;
+                let before_resources=melania_native::kms_resources::capture_read_only(
+                    device.device_fd(),&before)?;
                 melania_native::native_gbm_scanout::verify_recovered_scene_offscreen(
                     device.device_fd().clone(),|| {
                         event_loop.dispatch(Some(Duration::ZERO),&mut state)
@@ -1139,10 +1144,13 @@ fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
                         }
                         Ok(())
                     })?;
-                let (after,after_timings)=melania_native::native_output_topology::
-                    inspect_stable_active_outputs_with_timings(device.device_fd())?;
-                melania_native::native_output_topology::verify_unchanged_scanout_epoch(
-                    &before,&before_timings,&after,&after_timings)?;
+                let after=melania_native::kms_restore::capture_read_only(device.device_fd())?;
+                let after_resources=melania_native::kms_resources::capture_read_only(
+                    device.device_fd(),&after)?;
+                if !after.unchanged_since(&before) ||
+                    !after_resources.unchanged_since(&before_resources) {
+                    return Err("offscreen EGL recovery changed the atomic KMS baseline".into());
+                }
                 println!("MELANIA_NATIVE_RECOVERED_SCENE_SCANOUT_UNCHANGED=true");
                 println!("Melania QEMU atomic TEST_ONLY passed: {} {}x{}, offscreen={} crtc_readable={} baseline_unchanged={} resource_blobs={} borrowed_fbs={} resources_unchanged={} restore_ready={} visible={} rollback_blockers={}",
                     report.connector,report.width,report.height,
