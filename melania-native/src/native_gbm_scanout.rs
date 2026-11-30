@@ -1139,6 +1139,9 @@ fn qemu_gpu_scene_stream(
         // texture allocations. IDs do not shift when another surface commits.
         let mut retained=std::collections::BTreeMap::<u64,smithay::backend::renderer::gles::GlesTexture>::new();
         let mut retained_layout=crate::retained_gpu_layout::RetainedGpuLayout::default();
+        // Keep recoverable SHM sources only in the explicit mixed scene
+        // experiment. Do not retain old pixels for DMA-BUF-only windows.
+        let mut confirmed_shm=mixed_shm.then(crate::retained_gpu_layout::ConfirmedShmRecovery::default);
         // QEMU-only opt-in. Track damage separately for both retained BOs:
         // the next back buffer may be two scene updates behind the front.
         let partial_gpu=multi_gpu && std::env::var("MELANIA_QEMU_GPU_PARTIAL_DAMAGE")
@@ -1678,6 +1681,22 @@ fn qemu_gpu_scene_stream(
                 // other BO still needs every change since its own last flip.
                 damage.clear_after_presented();
             }
+            // This is the actual retained Wayland presenter, not the
+            // synthetic recovery fixture. Transfer owned SHM pixels only
+            // after GPU completion and verified scanout. Never record a
+            // speculative resize or a failed page flip as recoverable.
+            let had_shm=client_shm.is_some();
+            if let Some(cache)=confirmed_shm.as_mut() {
+                if let Some((slot,source))=client_shm.take() {
+                    cache.confirm_shm(slot,&retained_layout,source)?;
+                } else if let Some((slot,_))=client_dmabuf.as_ref() {
+                    cache.confirm_dmabuf(*slot,&retained_layout)?;
+                } else {
+                    cache.sync_layout(&retained_layout)?;
+                }
+                println!("MELANIA_NATIVE_CONFIRMED_SHM_BACKING frame={} windows={} unbacked={} bytes={}",
+                    index+1,cache.scene().windows().len(),cache.unbacked().len(),cache.scene().used_bytes());
+            }
             println!("MELANIA_NATIVE_GPU_WAYLAND_ORIGINAL_ENCODER_FRAME_ACK={}",index+1);
             println!("MELANIA_NATIVE_GPU_WAYLAND_FRAME_VISIBLE={}",index+1);
             if index>0 {
@@ -1720,7 +1739,7 @@ fn qemu_gpu_scene_stream(
             stream.write_all(&ack)?;
             stream.flush()?;
             println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
-            if client_shm.is_some() {
+            if had_shm {
                 println!("MELANIA_NATIVE_RETAINED_SHM_KERNEL_ACK={}",index+1);
             }
             if direct_frame {
