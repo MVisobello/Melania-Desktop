@@ -1128,6 +1128,22 @@ fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
         });
         match result {
             Ok(report)=>{
+                let (before,before_timings)=melania_native::native_output_topology::
+                    inspect_stable_active_outputs_with_timings(device.device_fd())?;
+                melania_native::native_gbm_scanout::verify_recovered_scene_offscreen(
+                    device.device_fd().clone(),|| {
+                        event_loop.dispatch(Some(Duration::ZERO),&mut state)
+                            .map_err(|error|error.to_string())?;
+                        if !session.is_active() || epoch.verify(&state).is_err() {
+                            return Err("QEMU recovery proof invalidated by seat or GPU change".into());
+                        }
+                        Ok(())
+                    })?;
+                let (after,after_timings)=melania_native::native_output_topology::
+                    inspect_stable_active_outputs_with_timings(device.device_fd())?;
+                melania_native::native_output_topology::verify_unchanged_scanout_epoch(
+                    &before,&before_timings,&after,&after_timings)?;
+                println!("MELANIA_NATIVE_RECOVERED_SCENE_SCANOUT_UNCHANGED=true");
                 println!("Melania QEMU atomic TEST_ONLY passed: {} {}x{}, offscreen={} crtc_readable={} baseline_unchanged={} resource_blobs={} borrowed_fbs={} resources_unchanged={} restore_ready={} visible={} rollback_blockers={}",
                     report.connector,report.width,report.height,
                     report.buffer_rendered,report.crtc_state_readable,
