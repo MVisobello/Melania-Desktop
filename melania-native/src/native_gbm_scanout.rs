@@ -1839,7 +1839,9 @@ pub fn draw_logical_output_scene(
 /// The caller pumps libseat/udev and verifies the device identity through
 /// guard before every submission, receipt and rollback.
 pub fn qemu_multi_output_gpu_frames(
-    card_fd:OwnedFd, mut guard:impl FnMut()->Result<(),String>,
+    card_fd:OwnedFd,
+    scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
+    mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use rustix::event::{poll,PollFd,PollFlags};
     use crate::native_output_dispatch::{NativeMultiOutputFlips,MultiOutputSceneBarrier};
@@ -1904,15 +1906,27 @@ pub fn qemu_multi_output_gpu_frames(
     }
     let seam=logical[1].logical_x;
     flips.reconfigure_scaled_layout(logical)?;
-    let mut pattern=Vec::with_capacity(320*200*4);
-    for y in 0..200 {
-        for x in 0..320 {
-            let rgba=if (x/20+y/20)%2==0 {[0x20,0x80,0xe0,0xff]}
-                else {[0xe0,0x90,0x20,0xff]};
-            pattern.extend_from_slice(&rgba);
+    let recovering=scene.get(1).is_some();
+    if !recovering {
+        let mut pattern=Vec::with_capacity(320*200*4);
+        for y in 0..200 {
+            for x in 0..320 {
+                let bgra=if (x/20+y/20)%2==0 {[0x20,0x80,0xe0,0xff]}
+                    else {[0xe0,0x90,0x20,0xff]};
+                pattern.extend_from_slice(&bgra);
+            }
         }
+        scene.upsert(1,crate::retained_gpu_layout::GpuRect{x:seam-80,y:40,width:160,height:100},
+            crate::owned_shm::OwnedClientPixels{width:320,height:200,
+                alpha:crate::owned_shm::AlphaType::Opaque,data:pattern})?;
     }
-    let texture=renderer.import_memory(&pattern,Fourcc::Abgr8888,(320,200).into(),false)?;
+    let window=scene.get(1).ok_or("missing retained proof window")?;
+    let saved_x=window.rect.x;
+    let texture=renderer.import_memory(&window.pixels().data,window.format(),
+        (window.pixels().width as i32,window.pixels().height as i32).into(),false)?;
+    if recovering && saved_x!=seam+80 {
+        return Err("retained scene geometry lost between DRM acquisitions".into());
+    }
     // Retain the same GPU texture across all three scene generations.
     // First it crosses the seam, then moves wholly onto the second output,
     // and finally moves locally. No client texture re-upload is needed.
@@ -1924,7 +1938,8 @@ pub fn qemu_multi_output_gpu_frames(
     if seam<160 || second_rect.width<260 || second_rect.height<180 {
         return Err("multi-output smoke requires room for a cross-monitor move".into());
     }
-    let positions=[seam-80,seam+10,seam+80];
+    let positions=if recovering {vec![saved_x,seam-80,seam+10,seam+80]}
+        else {vec![saved_x,seam+10,seam+80]};
     let mut rollback=originals.into_iter().map(|(route,original,ids)|Restore{
         card:&card,original,connector:route.connector,original_encoder:route.original_encoder,
         owned_fbs:ids,submitted:false,restored:false,ownership_lost:false,
@@ -1938,10 +1953,12 @@ pub fn qemu_multi_output_gpu_frames(
             flips.invalidate_logical(old,40,160,100);
             flips.invalidate_logical(x,40,160,100);
         }
-        let expected=match generation {
-            1=>flips.scaled_layout().outputs().iter().map(|o|o.id).collect::<std::collections::BTreeSet<_>>(),
-            2=>[first,second].into_iter().collect(),
-            _=>[second].into_iter().collect(),
+        let expected=if generation==1 {
+            flips.scaled_layout().outputs().iter().map(|o|o.id).collect::<std::collections::BTreeSet<_>>()
+        } else if previous.is_some_and(|old|old<seam) || x<seam {
+            [first,second].into_iter().collect()
+        } else {
+            [second].into_iter().collect()
         };
         let dirty=flips.dirty_outputs().into_iter().collect::<std::collections::BTreeSet<_>>();
         if dirty!=expected {return Err("unexpected multi-output damage inventory".into());}
@@ -2014,6 +2031,11 @@ pub fn qemu_multi_output_gpu_frames(
             Err("clean output unexpectedly rendered".into()))?;
         if idle!=0 {return Err("clean multi-output scene submitted redundant flips".into());}
         println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_GENERATION_ACK={} outputs={}",generation,count);
+        // Persist only geometry whose scene received all verified CRTC ACKs.
+        scene.move_to(1,x,40)?;
+        if recovering && generation==1 {
+            println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_SCENE_RESTORED x={x}");
+        }
         previous=Some(x);
         }
         println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_TEXTURE_REUSED=true");
