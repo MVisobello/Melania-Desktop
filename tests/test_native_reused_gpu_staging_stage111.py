@@ -19,7 +19,8 @@ class NativeReusedGpuStaging111(unittest.TestCase):
         self.assertIn("let mut have_prior_pixels=false;",setup)
         self.assertNotIn("vec![0u8;W*H*4]",render)
         self.assertNotIn("prior_pixels=Some(pixels)",render)
-        self.assertIn("stream.read_exact(&mut pixels)?;",render)
+        self.assertIn("read_finite_exact_guarded(",render)
+        self.assertIn("&mut stream,&mut pixels,",render)
 
     def test_swap_only_after_verified_kernel_scanout_and_client_ack(self):
         code=GPU[GPU.index("pub fn qemu_wayland_gpu_scene_stream("):]
