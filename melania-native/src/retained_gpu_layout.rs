@@ -421,3 +421,83 @@ mod recoverable_scene_tests {
         assert_eq!(scene.get(1).unwrap().pixels().data,vec![7;16]);
     }
 }
+
+
+/// Confirmed SHM backing for a real retained GPU scene. A DMA-BUF update
+/// explicitly removes stale CPU pixels. This store never claims that an
+/// unbacked DMA-BUF window can be restored from its previous SHM commit.
+#[derive(Debug,Default)]
+pub struct ConfirmedShmRecovery {
+    scene:RecoverableLogicalScene,
+    unbacked:BTreeSet<u64>,
+}
+impl ConfirmedShmRecovery {
+    pub fn scene(&self)->&RecoverableLogicalScene {&self.scene}
+    pub fn unbacked(&self)->&BTreeSet<u64> {&self.unbacked}
+    /// Only call after a matching real renderer/KMS receipt. New pixels
+    /// are transferred from the already owned SHM upload, without copying.
+    pub fn confirm_shm(&mut self,slot:u64,layout:&RetainedGpuLayout,
+        source:crate::owned_shm::RetainedShmPixels)->Result<(),&'static str> {
+        let rect=layout.geometry(slot).ok_or("missing confirmed SHM geometry")?;
+        self.scene.upsert(slot,rect,source.into_owned_pixels())?;
+        self.unbacked.remove(&slot);
+        self.sync_layout(layout)
+    }
+    pub fn confirm_dmabuf(&mut self,slot:u64,layout:&RetainedGpuLayout)->Result<(),&'static str> {
+        self.scene.remove(slot);
+        self.unbacked.insert(slot);
+        self.sync_layout(layout)
+    }
+    /// Reconcile confirmed position, visibility, stack and removals from
+    /// the compositor's authoritative layout, not untrusted client IDs.
+    pub fn sync_layout(&mut self,layout:&RetainedGpuLayout)->Result<(),&'static str> {
+        let order=layout.bottom_to_top().map(|(slot,_)|slot).collect::<Vec<_>>();
+        let retired=self.scene.windows().iter().filter(|w|!order.contains(&w.id))
+            .map(|w|w.id).collect::<Vec<_>>();
+        for slot in retired {self.scene.remove(slot);}
+        self.unbacked.retain(|slot|order.contains(slot));
+        for (slot,rect) in layout.bottom_to_top() {
+            if let Some(window)=self.scene.windows.iter_mut().find(|w|w.id==slot) {
+                window.rect=rect;
+                window.visible=layout.is_visible(slot).ok_or("missing recovery visibility")?;
+            } else {
+                self.unbacked.insert(slot);
+            }
+        }
+        self.scene.windows.sort_by_key(|w|order.iter().position(|id|*id==w.id)
+            .expect("retired recovery slots removed"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod confirmed_shm_tests {
+    use super::*;
+    use smithay::{reexports::wayland_server::protocol::wl_shm,
+        wayland::shm::BufferData};
+    #[test]
+    fn confirmed_shm_to_dmabuf_transition_never_restores_stale_pixels() {
+        let mut layout=RetainedGpuLayout::default();
+        layout.update_buffer(1,2,2).unwrap();
+        layout.update_buffer(2,2,2).unwrap();
+        let data=[11u8;16];
+        let source=||crate::owned_shm::copy_retained_gpu_client_shm(data.as_ptr(),data.len(),
+            BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+        let mut cache=ConfirmedShmRecovery::default();
+        cache.confirm_shm(1,&layout,source()).unwrap();
+        assert_eq!(cache.scene().windows().len(),1);
+        assert!(cache.unbacked().contains(&2));
+        cache.confirm_shm(2,&layout,source()).unwrap();
+        layout.raise(1).unwrap();
+        layout.set_visible(2,false).unwrap();
+        cache.sync_layout(&layout).unwrap();
+        assert_eq!(cache.scene().windows().iter().map(|w|w.id).collect::<Vec<_>>(),[2,1]);
+        assert!(!cache.scene().get(2).unwrap().visible);
+        cache.confirm_dmabuf(1,&layout).unwrap();
+        assert!(cache.scene().get(1).is_none());
+        assert!(cache.unbacked().contains(&1));
+        layout.remove(1);
+        cache.sync_layout(&layout).unwrap();
+        assert!(cache.unbacked().is_empty());
+    }
+}
