@@ -1767,6 +1767,7 @@ fn qemu_gpu_scene_stream(
             if retain_dma_recovery {
                 if let Some((slot,backing,bytes))=staged_dma.take() {
                     confirmed_dma.insert(slot,(backing,bytes));
+                    println!("MELANIA_NATIVE_DMA_RECOVERY_BACKING_ACK={} slot={slot}",index+1);
                 }
                 if let Some(slot)=removed_slot {confirmed_dma.remove(&slot);}
                 if had_shm {
