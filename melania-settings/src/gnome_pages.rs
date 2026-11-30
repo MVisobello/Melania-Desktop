@@ -444,6 +444,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         // clear unavailable state; no fake slider or host-wide mixer fallback.
         audio_device_controls(&audio, "Uscita audio", "@DEFAULT_AUDIO_SINK@");
         audio_device_controls(&audio, "Microfono", "@DEFAULT_AUDIO_SOURCE@");
+        crate::system_devices::append_audio(&audio);
         crate::system_integrations::append_tool(&audio,crate::system_integrations::Tool::AudioMixer);
         Some(audio)
         },
@@ -539,6 +540,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
             profiles_host.append(&controls);
             profiles_host.append(&feedback);
         });
+        crate::system_devices::append_power(&power);
         Some(power)
         },
         "storage" => {
@@ -570,6 +572,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         storage.append(&refresh);
         storage.append(&info_row("dialog-information", "Gestione delle unità",
             "Le operazioni sui dischi rimangono affidate alle utility del sistema operativo."));
+        crate::system_devices::append_storage(&storage);
         Some(storage)
         },
         "bluetooth" => {
