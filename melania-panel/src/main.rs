@@ -2159,6 +2159,12 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     trailing.append(&workspace_switcher());
     let workspace_item=trailing.last_child().expect("workspace switcher appended");
     let clipboard_item=clipboard_history::button();trailing.append(&clipboard_item);
+    if let Some(popup)=clipboard_item.popover(){
+        let panel=w.downgrade();
+        popup.connect_show(move |_|{if let Some(panel)=panel.upgrade(){panel.set_keyboard_mode(KeyboardMode::OnDemand);}});
+        let panel=w.downgrade();
+        popup.connect_closed(move |_|{if let Some(panel)=panel.upgrade(){panel.set_keyboard_mode(KeyboardMode::None);}});
+    }
     // Exact Melania compact symbolic glyphs: no glossy 96px app icon tiles.
     let status=Button::new();status.add_css_class("melania-system");
     status.add_css_class("melania-tray-button");
