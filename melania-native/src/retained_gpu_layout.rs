@@ -293,12 +293,12 @@ mod tests {
 /// destruction of an EGL context. No DRM handles or client buffer IDs
 /// are retained. DMA-BUF-only clients still need a separately verified
 /// copy or fresh commit after GPU loss.
-#[derive(Debug)]
+#[derive(Debug,Clone)]
 pub struct RecoverableLogicalWindow {
     pub id:u64,
     pub rect:GpuRect,
     pub visible:bool,
-    pixels:crate::owned_shm::OwnedClientPixels,
+    pixels:std::sync::Arc<crate::owned_shm::OwnedClientPixels>,
 }
 impl RecoverableLogicalWindow {
     pub fn pixels(&self)->&crate::owned_shm::OwnedClientPixels {&self.pixels}
@@ -314,7 +314,7 @@ impl RecoverableLogicalWindow {
 /// Bounded in-memory scene, ordered back to front. Replacing a pixel
 /// source preserves geometry, visibility and stacking. It never grants
 /// permission to release a live Wayland buffer or restore an input grab.
-#[derive(Debug,Default)]
+#[derive(Debug,Default,Clone)]
 pub struct RecoverableLogicalScene {
     windows:Vec<RecoverableLogicalWindow>,
     bytes:usize,
@@ -348,10 +348,10 @@ impl RecoverableLogicalScene {
             .ok_or("recovery scene budget overflow")?;
         if next>Self::MAX_BYTES {return Err("recovery scene budget exceeded");}
         if let Some(i)=existing {
-            self.windows[i].pixels=pixels;
+            self.windows[i].pixels=std::sync::Arc::new(pixels);
             self.windows[i].rect=rect;
         } else {
-            self.windows.push(RecoverableLogicalWindow{id,rect,visible:true,pixels});
+            self.windows.push(RecoverableLogicalWindow{id,rect,visible:true,pixels:std::sync::Arc::new(pixels)});
         }
         self.bytes=next;
         Ok(())
@@ -440,6 +440,29 @@ pub type SharedShmRecovery=std::sync::Arc<std::sync::Mutex<ConfirmedShmRecovery>
 impl ConfirmedShmRecovery {
     pub fn scene(&self)->&RecoverableLogicalScene {&self.scene}
     pub fn unbacked(&self)->&BTreeSet<u64> {&self.unbacked}
+
+    /// Plan an all-SHM rebuild at a verified frame boundary. The caller
+    /// provides the current authoritative renderer layout and separately
+    /// owns its live role and seat guards. Never silently omit a DMA-BUF
+    /// window or replay a retired/reused slot. Arc-backed immutable pixels
+    /// let the new renderer upload without holding the session mutex.
+    pub fn replay_snapshot(&self,layout:&RetainedGpuLayout)
+        ->Result<RecoverableLogicalScene,&'static str> {
+        if !self.unbacked.is_empty() || self.scene.windows().is_empty() {
+            return Err("recovery requires a nonempty fully backed SHM scene");
+        }
+        let mut live=layout.bottom_to_top();
+        for window in self.scene.windows() {
+            if live.next()!=Some((window.id,window.rect)) ||
+                layout.is_visible(window.id)!=Some(window.visible) ||
+                (window.pixels().width,window.pixels().height)!=
+                    (window.rect.width as usize,window.rect.height as usize) {
+                return Err("recovery backing does not match confirmed live layout");
+            }
+        }
+        if live.next().is_some() {return Err("recovery omitted a live window");}
+        Ok(self.scene.clone())
+    }
     /// A role destroyed while no renderer is running must not be replayed.
     pub fn forget(&mut self,slot:u64) {
         self.scene.remove(slot);
@@ -518,12 +541,17 @@ mod confirmed_shm_tests {
         assert_eq!(cache.scene().windows().len(),1);
         assert!(cache.unbacked().contains(&2));
         cache.confirm_shm(2,&layout,source()).unwrap();
+        let snapshot=cache.replay_snapshot(&layout).unwrap();
+        assert!(std::ptr::eq(snapshot.get(1).unwrap().pixels(),
+            cache.scene().get(1).unwrap().pixels()));
         layout.raise(1).unwrap();
+        assert!(cache.replay_snapshot(&layout).is_err());
         layout.set_visible(2,false).unwrap();
         cache.sync_layout(&layout).unwrap();
         assert_eq!(cache.scene().windows().iter().map(|w|w.id).collect::<Vec<_>>(),[2,1]);
         assert!(!cache.scene().get(2).unwrap().visible);
         cache.confirm_dmabuf(1,&layout).unwrap();
+        assert!(cache.replay_snapshot(&layout).is_err());
         assert!(cache.scene().get(1).is_none());
         assert!(cache.unbacked().contains(&1));
         layout.remove(1);
