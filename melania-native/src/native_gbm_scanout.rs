@@ -571,14 +571,24 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32)
 pub fn qemu_wayland_gpu_scene_stream(
     stream:UnixStream, card_fd:OwnedFd,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,None)
+    qemu_gpu_scene_stream(stream,card_fd,None,None)
 }
 
 pub fn qemu_direct_client_gpu_scene_stream(
     stream:UnixStream,card_fd:OwnedFd,
     gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,Some(gpu))
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),None)
+}
+
+/// The session owns this backing across worker teardown; the worker never
+/// holds its lock while importing textures, rendering, or waiting on DRM.
+pub fn qemu_direct_client_gpu_scene_stream_with_recovery(
+    stream:UnixStream,card_fd:OwnedFd,
+    gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
+    recovery:crate::retained_gpu_layout::SharedShmRecovery,
+)->Result<(),Box<dyn Error>> {
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),Some(recovery))
 }
 
 // Verify a few real rendered GBM pixels for the VM acceptance test only.
@@ -972,6 +982,7 @@ fn retain_direct_window(
 fn qemu_gpu_scene_stream(
     mut stream:UnixStream, card_fd:OwnedFd,
     direct:Option<std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>>,
+    recovery:Option<crate::retained_gpu_layout::SharedShmRecovery>,
 )->Result<(),Box<dyn Error>> {
     const W:usize=1280;
     const H:usize=800;
@@ -1141,7 +1152,15 @@ fn qemu_gpu_scene_stream(
         let mut retained_layout=crate::retained_gpu_layout::RetainedGpuLayout::default();
         // Keep recoverable SHM sources only in the explicit mixed scene
         // experiment. Do not retain old pixels for DMA-BUF-only windows.
-        let mut confirmed_shm=mixed_shm.then(crate::retained_gpu_layout::ConfirmedShmRecovery::default);
+        let confirmed_shm=mixed_shm.then(||recovery.unwrap_or_default());
+        if let Some(cache)=confirmed_shm.as_ref() {
+            let cache=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
+            // This worker starts from an empty scene. Until replay is wired,
+            // refuse to overwrite a previous worker's confirmed inventory.
+            if !cache.scene().windows().is_empty() || !cache.unbacked().is_empty() {
+                return Err("nonempty session backing requires explicit verified scene replay".into());
+            }
+        }
         // QEMU-only opt-in. Track damage separately for both retained BOs:
         // the next back buffer may be two scene updates behind the front.
         let partial_gpu=multi_gpu && std::env::var("MELANIA_QEMU_GPU_PARTIAL_DAMAGE")
@@ -1686,7 +1705,8 @@ fn qemu_gpu_scene_stream(
             // after GPU completion and verified scanout. Never record a
             // speculative resize or a failed page flip as recoverable.
             let had_shm=client_shm.is_some();
-            if let Some(cache)=confirmed_shm.as_mut() {
+            if let Some(cache)=confirmed_shm.as_ref() {
+                let mut cache=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
                 if let Some((slot,source))=client_shm.take() {
                     cache.confirm_shm(slot,&retained_layout,source)?;
                 } else if let Some((slot,_))=client_dmabuf.as_ref() {
