@@ -4977,7 +4977,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                                 Some(DownShortcutAction::Restore)=>
                                     state.request_managed_snap(top,None),
                                 Some(DownShortcutAction::Minimize)=>
-                                    state.minimize_request(top),
+                                    <BridgeState as XdgShellHandler>::minimize_request(state,top),
                                 _=>{},
                             }
                         }
