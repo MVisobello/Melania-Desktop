@@ -6247,6 +6247,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .map_err(|error|format!("QEMU seat DRM selection rejected: {error:?}"))?
             .to_path_buf())
     } else {None};
+    // The session owns this store independently of its DRM presenter.
+    // It is intentionally not replayed into a new epoch until live roles
+    // and the new GPU acquisition have been validated.
+    let recovery:melania_native::retained_gpu_layout::SharedShmRecovery=Default::default();
     let mut integrated_thread=None;
     let mut integrated_drm:Option<OwnedSeatCard>=None;
     // Include every fallible initialization in the cleanup boundary. An error
@@ -6351,9 +6355,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
             state.direct_gpu_sender=Some(gpu_tx);
             state.continuous_worker=Some(ContinuousKmsWorker::spawn_direct(sender)?);
+            let worker_recovery=recovery.clone();
             integrated_thread=Some(std::thread::spawn(move || {
                 qemu_continuous_receiver::run_embedded_direct(
-                    receiver,std::fs::File::from(presenter_fd),gpu_rx
+                    receiver,std::fs::File::from(presenter_fd),gpu_rx,worker_recovery
                 ).map_err(|error|error.to_string())
             }));
         } else {
@@ -6839,6 +6844,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.direct_gpu_sender.is_some() {
             state.direct_gpu_removal_queue.revoke();
             println!("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_ROLLBACK_JOINED=true");
+            // Worker and its EGL resources have exited. Only CPU pixels
+            // and layout metadata remain in the session-owned store.
+            let cache=recovery.lock().map_err(|_|"SHM recovery backing poisoned")?;
+            println!("MELANIA_NATIVE_SESSION_RECOVERY_AFTER_RENDERER_EXIT windows={} unbacked={} bytes={}",
+                cache.scene().windows().len(),cache.unbacked().len(),cache.scene().used_bytes());
         }
         // A clean persistent shutdown must retain the same DRM primary
         // node identity even after the kernel CRTC rollback completed.
