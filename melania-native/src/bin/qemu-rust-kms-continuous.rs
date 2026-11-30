@@ -52,11 +52,18 @@ fn update_scanout_rows(
             let target = y * pitch;
             destination[target..target + row_bytes].copy_from_slice(&pixels[start..end]);
             copied += 1;
+            if known {
+                if let Some(b) = baseline.as_mut() {
+                    b[start..end].copy_from_slice(&pixels[start..end]);
+                }
+            }
         }
     }
-    if let Some(b) = baseline.as_mut() {
-        b.clear();
-        b.extend_from_slice(pixels);
+    if !known {
+        if let Some(b) = baseline.as_mut() {
+            b.clear();
+            b.extend_from_slice(pixels);
+        }
     }
     Ok(copied)
 }
@@ -80,6 +87,21 @@ mod scanout_row_tests {
         assert_eq!(&a[4..6], &[99, 99]);
         assert_eq!(&a[10..12], &[99, 99]);
         assert_eq!(update_scanout_rows(&mut b, 6, &second, 4, 2, Some(&mut cb)), Ok(0));
+    }
+
+    #[test]
+    fn unchanged_back_buffer_needs_no_writes_even_when_front_buffer_differs() {
+        let mut a = [0; 8];
+        let mut b = [0; 8];
+        let mut ca = Vec::new();
+        let mut cb = Vec::new();
+        let first = [1; 8];
+        let second = [2; 8];
+        assert_eq!(update_scanout_rows(&mut a, 4, &first, 4, 2, Some(&mut ca)), Ok(2));
+        assert_eq!(update_scanout_rows(&mut b, 4, &second, 4, 2, Some(&mut cb)), Ok(2));
+        assert_eq!(update_scanout_rows(&mut a, 4, &first, 4, 2, Some(&mut ca)), Ok(0));
+        assert_eq!(a, first);
+        assert_eq!(b, second);
     }
 
     #[test]
