@@ -189,7 +189,12 @@ int main(void) {
             // The host watcher injects a second real key/button pair.
             // Observe the actual wire for a bounded period, not just counters
             // on the compositor. The server independently counts raw input.
-            for(int i=0;i<20;i++){
+            struct timespec begin,now;
+            if(clock_gettime(CLOCK_MONOTONIC,&begin)<0){ok=0;}
+            while(ok){
+                if(clock_gettime(CLOCK_MONOTONIC,&now)<0){ok=0;break;}
+                long elapsed_ms=(now.tv_sec-begin.tv_sec)*1000L+(now.tv_nsec-begin.tv_nsec)/1000000L;
+                if(elapsed_ms>=2000)break;
                 struct pollfd descriptor={.fd=fd,.events=POLLIN,.revents=0};
                 int result=poll(&descriptor,1,100);
                 if(result<0 || (result>0 && wl_display_dispatch(s.display)<0)){ok=0;break;}
@@ -197,7 +202,7 @@ int main(void) {
             if(s.focused_keyboard || s.focused_pointer || s.key_events!=2 || s.button_events!=2)ok=0;
         }
         wl_surface_destroy(attempt);
-        printf("MELANIA_NATIVE_LOCK_INPUT_CLIENT_PASS=%s\\n",ok?"true":"false");fflush(stdout);
+        printf("MELANIA_NATIVE_LOCK_INPUT_CLIENT_PASS=%s\n",ok?"true":"false");fflush(stdout);
     }
     printf("MELANIA_NATIVE_WAYLAND_CLIENT_INPUT_PASS=%s\n",ok?"true":"false");
     wl_surface_destroy(s.surface);
