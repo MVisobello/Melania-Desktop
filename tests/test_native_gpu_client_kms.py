@@ -288,7 +288,7 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn('std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW")',receiver)
         self.assertIn('std::env::var("MELANIA_QEMU_CONTINUOUS_FRAMES")',receiver)
         self.assertLess(receiver.index("direct_gpu_move_budget_matches("),
-                        receiver.index("qemu_direct_client_gpu_scene_stream("))
+                        receiver.index("qemu_direct_client_gpu_scene_stream_with_recovery("))
 
     def test_persistent_direct_receiver_keeps_finite_proofs_and_drm_gates(self):
         receiver=DRM.split("fn run_embedded_direct(",1)[1].split("fn run_stream(",1)[0]
