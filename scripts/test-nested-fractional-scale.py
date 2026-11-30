@@ -58,6 +58,7 @@ def main():
                     assert f"scale={units} " in result.stdout
                     assert server.poll() is None
                     assert f"MELANIA_NESTED_OUTPUT_SCALE_120={units}" in log.read_text()
+                    assert f"MELANIA_NESTED_SCALED_WINDOW_SUBMITTED scale={units}" in log.read_text(), "No actual scaled window swap"
                 finally:
                     if server.poll() is None:
                         server.terminate()
