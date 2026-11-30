@@ -26,7 +26,9 @@ class NativePrimarySelectionFocus(unittest.TestCase):
         )[0]
         # Both selections must share the *same* client, and never expose
         # an old source once libseat ownership is lost or the DRM epoch revoked.
-        self.assertIn("let client=if self.lifecycle.seat_active() &&",hook)
+        self.assertIn("let active_seat=self.lifecycle.seat_active() &&",hook)
+        self.assertIn("let client=if active_seat {",hook)
+        self.assertLess(hook.index("let active_seat="),hook.index("let client=if active_seat {"))
         self.assertIn("!self.native_presentation_guard.permanently_revoked()",hook)
         self.assertIn("focused.and_then(|surface|surface.client())",hook)
         self.assertIn("} else {None};",hook)
