@@ -1804,6 +1804,35 @@ fn qemu_gpu_scene_stream(
 }
 
 
+/// Render retained, desktop-global logical textures onto an independent
+/// output. Texture order is back-to-front, and projection clips the source
+/// as well as the destination at each physical monitor boundary.
+/// The caller owns the target BO, texture lifetime, and the KMS receipt.
+pub struct LogicalGpuWindow<'a> {
+    pub texture:&'a smithay::backend::renderer::gles::GlesTexture,
+    pub x:i32,pub y:i32,pub width:u32,pub height:u32,
+}
+pub fn draw_logical_output_scene(
+    frame:&mut smithay::backend::renderer::gles::GlesFrame<'_, '_>,
+    output:crate::output_scale::ScaledOutput,
+    windows:&[LogicalGpuWindow<'_>],
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::renderer::Texture;
+    for window in windows {
+        let Some(projection)=output.project_texture(window.x,window.y,window.width,window.height,
+            window.texture.width(),window.texture.height()) else {continue;};
+        let [sx,sy,sw,sh]=projection.source;
+        let dst=projection.destination;
+        let src=Rectangle::from_loc_and_size((sx,sy),(sw,sh));
+        let dest=Rectangle::from_loc_and_size((dst.x as i32,dst.y as i32),
+            (dst.width as i32,dst.height as i32));
+        let local=Rectangle::from_size((dst.width as i32,dst.height as i32).into());
+        frame.render_texture_from_to(window.texture,src,dest,&[local],&[],
+            Transform::Normal,1.0,None,&[])?;
+    }
+    Ok(())
+}
+
 /// Explicit disposable-VM multi-CRTC GPU smoke. Unlike the retained
 /// Wayland scene this draws test colors, not application content. Require
 /// two genuinely active independent outputs; never simulate extra CRTCs.
@@ -1861,6 +1890,30 @@ pub fn qemu_multi_output_gpu_frames(
     crate::native_output_topology::verify_unchanged_scanout_epoch(
         &topology,&timings,&current,&current_timings)?;
     let mut flips=NativeMultiOutputFlips::capture(&card,&swapchains)?;
+    // Exercise mixed DPI: logical positions follow scaled extents, not
+    // GETCRTC framebuffer offsets. One patterned texture spans the seam.
+    let mut logical=flips.scaled_layout().outputs().to_vec();
+    logical.sort_unstable_by_key(|output|output.logical_x);
+    let mut x=0i32;
+    for (index,output) in logical.iter_mut().enumerate() {
+        output.scale=crate::output_scale::OutputScale120::new(if index==0 {120}else{180})
+            .map_err(|error|format!("smoke scale: {error:?}"))?;
+        output.logical_x=x;
+        x=x.checked_add(output.logical_rect().ok_or("invalid smoke layout")?.width as i32)
+            .ok_or("smoke desktop width overflow")?;
+    }
+    let seam=logical[1].logical_x;
+    flips.reconfigure_scaled_layout(logical)?;
+    let mut pattern=Vec::with_capacity(320*200*4);
+    for y in 0..200 {
+        for x in 0..320 {
+            let rgba=if (x/20+y/20)%2==0 {[0x20,0x80,0xe0,0xff]}
+                else {[0xe0,0x90,0x20,0xff]};
+            pattern.extend_from_slice(&rgba);
+        }
+    }
+    let texture=renderer.import_memory(&pattern,Fourcc::Abgr8888,(320,200).into(),false)?;
+    let windows=[LogicalGpuWindow{texture:&texture,x:seam-80,y:40,width:160,height:100}];
     let mut rollback=originals.into_iter().map(|(route,original,ids)|Restore{
         card:&card,original,connector:route.connector,original_encoder:route.original_encoder,
         owned_fbs:ids,submitted:false,restored:false,ownership_lost:false,
@@ -1879,6 +1932,7 @@ pub fn qemu_multi_output_gpu_frames(
                 let color=if rect.logical_x==0 {Color32F::new(0.08,0.28,0.65,1.0)}
                     else {Color32F::new(0.18,0.65,0.25,1.0)};
                 frame.clear(color,&[Rectangle::from_size(size.into())])?;
+                draw_logical_output_scene(&mut frame,rect,&windows)?;
                 frame.finish()?.wait()?;
                 Ok(())
             })();
