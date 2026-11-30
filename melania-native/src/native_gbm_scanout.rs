@@ -1198,7 +1198,7 @@ fn qemu_gpu_scene_stream(
                 .map_err(|_|"invalid GPU damage dimensions")?,
         ];
         for damage in &mut gpu_damage { damage.invalidate_all(); }
-        let mut shm_context_rebuilt=false;
+        let mut shm_context_rebuilt_at:Option<u64>=None;
         loop {
             if !persistent && frames_seen>=total {break;}
             let index=frames_seen;
@@ -1763,7 +1763,7 @@ fn qemu_gpu_scene_stream(
             // boundary. Keep the existing GBM scanout buffers and DRM event
             // router; neither their ownership nor the Wayland transport is
             // restarted. Do not retain or migrate any DMA-BUF imports.
-            if rebuild_shm_context && !shm_context_rebuilt && had_shm &&
+            if rebuild_shm_context && shm_context_rebuilt_at.is_none() && had_shm &&
                 rolling_imports.len()==0 && rolling_deferred.is_none() &&
                 direct_import_lifetime.is_empty() && normalized_gpu_sources.is_empty() {
                 let snapshot={
@@ -1797,8 +1797,8 @@ fn qemu_gpu_scene_stream(
                         rollback.ownership_lost=true;
                         return Err("DRM ownership lost during SHM context rebuild".into());
                     }
-                    shm_context_rebuilt=true;
-                    println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_REBUILT windows={}",retained.len());
+                    shm_context_rebuilt_at=Some(index);
+                    println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_REBUILT frame={} windows={}",index+1,retained.len());
                 }
             }
             if !persistent && index+1==total {
@@ -1814,7 +1814,9 @@ fn qemu_gpu_scene_stream(
             stream.write_all(&ack)?;
             stream.flush()?;
             println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
-            if shm_context_rebuilt && index>0 {
+            // The frame before recreation was drawn by the OLD renderer.
+            // Only a later verified page flip can certify the new context.
+            if shm_context_rebuilt_at.is_some_and(|rebuilt_at|index>rebuilt_at) {
                 println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_ACTIVE_FRAME={}",index+1);
             }
             if had_shm {
