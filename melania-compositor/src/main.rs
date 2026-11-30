@@ -1316,6 +1316,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             !pending_previews.is_empty(),last_present.elapsed());
         let size = backend.window_size();
         let damage = Rectangle::from_size(size);
+        let mut scaled_window_rendered=false;
         if render_needed {
             state.visual_dirty=false;
             last_present=Instant::now();
@@ -1345,6 +1346,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 render_elements_from_surface_tree(renderer,&surface,physical_origin(origin.x,origin.y,output_scale),output_scale,1.0,Kind::Unspecified)
             }));
             let xdg_render_elements = elements.len() - top_render_elements;
+            scaled_window_rendered=output_scale>1.0 && xdg_render_elements>0;
             {
                 let map=layer_map_for_output(&output);
                 for kind in [WlrLayer::Bottom,WlrLayer::Background] {
@@ -1441,6 +1443,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else if profile_frames {
             sampled_skips+=1;
         }
+        // A newly rendered frame must be accepted by the host swap before
+        // callbacks for that render can be sent. Idle pacing remains
+        // independent of swaps. This is nested, not a physical KMS ACK.
+        if render_needed {
+            backend.submit(Some(&[damage]))?;
+            if debug_render && scaled_window_rendered {
+                eprintln!("MELANIA_NESTED_SCALED_WINDOW_SUBMITTED scale={}",
+                    (output_scale*120.0).round() as u32);
+            }
+        }
         // Frame callbacks must still advance while a scene is unchanged:
         // clients can use them to schedule their next animated buffer.
         for top in state.shell.toplevel_surfaces() {
@@ -1467,7 +1479,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         state.refresh_start_focus();
         display.flush_clients()?;
-        if render_needed {backend.submit(Some(&[damage]))?;}
         // Like Cinnamon's session phases, release ordinary applications only
         // after the panel/desktop phase. Spread cold GTK process startup over
         // successive frames instead of competing for one llvmpipe CPU burst.
