@@ -67,6 +67,7 @@ pub fn button()->gtk::MenuButton{
         // Use the offered text stream, reading at most MAX_BYTES + 1,
         // rather than allocating an unbounded clipboard string.
         let read_clip=clip.clone();
+        let read_token=token.clone();
         clip.read_async(&["text/plain;charset=utf-8","text/plain"],glib::Priority::DEFAULT,Some(&token),move |result|{
             let finish=move |text:Option<String>|{
                 if epoch.get()!=next{return;}
@@ -78,7 +79,7 @@ pub fn button()->gtk::MenuButton{
             match result{
                 Ok((stream,_))=>{
                     // read_all_async is bounded by the fixed buffer length.
-                    let cancel=token.clone();
+                    let cancel=read_token.clone();
                     stream.read_all_async(vec![0u8;MAX_BYTES+1],glib::Priority::DEFAULT,Some(&cancel),move |result|{
                         let text=match result{
                             Ok((buffer,n,None)) if n<=MAX_BYTES=>String::from_utf8(buffer[..n].to_vec()).ok(),
