@@ -259,13 +259,13 @@ pub fn append_bluetooth_devices(page:&GtkBox){
     let connect=Button::with_label("Connetti");let disconnect=Button::with_label("Disconnetti");let forget=Button::with_label("Dissocia");
     for button in [&connect,&disconnect,&forget]{button.set_sensitive(false);actions.append(button);}
     let status=label("","settings-action-feedback");
-    let list=discovered.clone();let feedback=status.clone();let refresh_button=refresh.clone();
+    let list=discovered.clone();let feedback=status.clone();let refresh_button=refresh.clone();let scan_actions=actions.clone();
     scan.connect_clicked(move |button|{
-        button.set_sensitive(false);refresh_button.set_sensitive(false);list.remove_all();list.set_sensitive(false);
+        button.set_sensitive(false);refresh_button.set_sensitive(false);scan_actions.set_sensitive(false);list.remove_all();list.set_sensitive(false);
         feedback.set_text("Ricerca Bluetooth in corso…");
-        let (button,list,feedback,refresh_button)=(button.clone(),list.clone(),feedback.clone(),refresh_button.clone());
+        let (button,list,feedback,refresh_button,scan_actions)=(button.clone(),list.clone(),feedback.clone(),refresh_button.clone(),scan_actions.clone());
         crate::settings_async::run_bounded("bluetooth-scan",Duration::from_secs(20),services::discover_bluetooth_devices,move |result|{
-            button.set_sensitive(true);refresh_button.set_sensitive(true);
+            button.set_sensitive(true);refresh_button.set_sensitive(true);scan_actions.set_sensitive(true);
             match result{
                 Some(Ok(devices))=>{
                     for d in &devices{list.append(Some(&d.id),&format!("{} · {}",d.label,d.id));}
@@ -307,8 +307,10 @@ pub fn append_bluetooth_devices(page:&GtkBox){
             confirm.set_active(false);list.set_sensitive(false);refresh.set_sensitive(false);scan.set_sensitive(false);actions.set_sensitive(false);
             feedback.set_text("Operazione Bluetooth in corso…");
             let (feedback,refresh,scan,actions)=(feedback.clone(),refresh.clone(),scan.clone(),actions.clone());
+            // Require a fresh inventory after every action, including failure.
             crate::settings_async::run_bounded("bluetooth-action",Duration::from_secs(45),move ||operation(&id),move |result|{
-                refresh.set_sensitive(true);scan.set_sensitive(true);actions.set_sensitive(true);
+                scan.set_sensitive(true);refresh.set_sensitive(true);actions.set_sensitive(true);
+                refresh.emit_by_name::<()>("clicked",&[]);
                 match result{
                     Some(Ok(()))=>feedback.set_text("Operazione confermata. Aggiorna l'elenco."),
                     Some(Err(error))=>feedback.set_text(&error.to_string()),
