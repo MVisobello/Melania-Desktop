@@ -11,6 +11,16 @@ pub fn run<T:Send+'static>(
     operation:impl FnOnce()->T+Send+'static,
     completed:impl FnOnce(Option<T>)+'static,
 ) {
+    run_bounded(service,Duration::from_secs(4),operation,completed);
+}
+/// Only for operations whose backend already enforces a finite process deadline.
+/// Allow Wi-Fi authentication and Bluetooth discovery to finish without
+/// re-enabling the user action while the original worker is still running.
+pub fn run_bounded<T:Send+'static>(
+    service:&'static str,deadline:Duration,
+    operation:impl FnOnce()->T+Send+'static,
+    completed:impl FnOnce(Option<T>)+'static,
+){
     let (tx,rx)=mpsc::sync_channel(1);
     std::thread::spawn(move ||{
         let _=tx.send(operation());
@@ -31,7 +41,7 @@ pub fn run<T:Send+'static>(
                 if let Some(callback)=completed.take(){callback(None);}
                 glib::ControlFlow::Break
             },
-            Err(TryRecvError::Empty) if started.elapsed()>=Duration::from_secs(4)=>{
+            Err(TryRecvError::Empty) if started.elapsed()>=deadline=>{
                 if std::env::var_os("MELANIA_PROFILE_SETTINGS").is_some() {
                     eprintln!("MELANIA_SETTINGS_SERVICE_MS={} service={service} outcome=timeout",
                         started.elapsed().as_millis());
