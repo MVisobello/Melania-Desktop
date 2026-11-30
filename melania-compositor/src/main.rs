@@ -145,6 +145,8 @@ struct Melania {
     x11_loop: Option<calloop::LoopHandle<'static,Melania>>,
     #[cfg(feature="xwayland")]
     x11_clipboard_mimes: Vec<String>,
+    #[cfg(feature="xwayland")]
+    x11_left_button_held: bool,
 }
 
 fn window_root_surface(window:&Window)->Option<WlSurface> {
@@ -510,9 +512,26 @@ impl Melania {
         let rect = active.model.updated((location.x, location.y));
         let operation = active.model.operation;
         let surface = active.surface.clone();
-        let window = self.space.elements().find(|w| w.toplevel().is_some_and(
-            |top| *top.wl_surface() == surface)).cloned();
+        let window = self.space.elements().find(|w|
+            window_root_surface(w).as_ref()==Some(&surface)).cloned();
         let Some(window) = window else { self.interaction = None; return; };
+        #[cfg(feature="xwayland")]
+        if let Some(x11)=window.x11_surface() {
+            if !self.x11_left_button_held {
+                self.interaction=None;
+                return;
+            }
+            let geo=Rectangle::from_loc_and_size(
+                (rect.x.clamp(-16384,16384),rect.y.clamp(-16384,16384)),
+                (rect.width.clamp(1,8192) as i32,rect.height.clamp(1,8192) as i32));
+            if let Err(error)=x11.configure(geo) {
+                eprintln!("Melania X11 interactive configure: {error}");
+                self.interaction=None;
+            }
+            // ConfigureNotify updates the real X11 position. Do not move
+            // the scene to geometry the X server has not accepted yet.
+            return;
+        }
         self.space.map_element(window.clone(), (rect.x, rect.y), false);
         if matches!(operation, Operation::Resize(_)) {
             if let Some(top) = window.toplevel() {
@@ -948,6 +967,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         x11_loop: None,
         #[cfg(feature="xwayland")]
         x11_clipboard_mimes: Vec::new(),
+        #[cfg(feature="xwayland")]
+        x11_left_button_held: false,
     };
     #[cfg(feature="xwayland")]
     let mut x11_events=xwayland_bridge::start(&handle)?;
@@ -1153,16 +1174,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                 InputEvent::PointerButton { event, .. } => {
                     let pointer = state.seat.get_pointer().expect("pointer");
                     let serial = SERIAL_COUNTER.next_serial();
+                    #[cfg(feature="xwayland")]
+                    if event.button_code()==0x110 {
+                        state.x11_left_button_held=event.state()==ButtonState::Pressed;
+                    }
                     if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
                         // The serial must originate from the same surface the
                         // client subsequently requests to move/resize.
                         let target=state.surface_at(pointer.current_location());
                         // A click on a popup, panel or desktop background must
                         // NEVER authorize an xdg_toplevel move below that layer.
-                        state.last_press = target.as_ref().and_then(|(surface, _)| {
-                            state.managed.iter().find(|w|w.surface==*surface)
-                                .map(|w| PressRecord {serial,surface:surface.clone()})
-                        });
+                        state.last_press = if event.button_code()==0x110 {
+                            target.as_ref().and_then(|(surface, _)| {
+                                state.managed.iter().find(|w|w.surface==*surface && !w.minimized &&
+                                    state.workspaces.is_visible(w.id))
+                                    .map(|_| PressRecord {serial,surface:surface.clone()})
+                            })
+                        } else {None};
                         if let Some((surface, _)) = target {
                             if let Some(w) = state.managed.iter().find(|w| w.surface == surface) {
                                 state.active_window = Some(w.id);
@@ -1197,7 +1225,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         button: event.button_code(), state: event.state(), serial, time: event.time_msec(),
                     });
                     pointer.frame(&mut state);
-                    if event.state() == ButtonState::Released {
+                    if event.state() == ButtonState::Released && event.button_code()==0x110 {
                         state.finish_interaction();
                     }
                 }
