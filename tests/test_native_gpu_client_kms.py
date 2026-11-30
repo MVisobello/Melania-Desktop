@@ -396,8 +396,9 @@ class RealClientDmabufToKms(unittest.TestCase):
     def test_persistent_direct_real_client_acceptance_is_separately_gated(self):
         self.assertIn("persistent_direct=native_frame_budget::persistent_direct_gpu_mode_matches(",BRIDGE)
         self.assertIn("persistent direct GPU requires isolated QEMU retained DMA-BUF session",BRIDGE)
-        self.assertIn("let gpu_frames=if persistent_gpu {48} else {gpu_frames};",CLIENT)
-        self.assertIn("state.frame_done_count!=48",CLIENT)
+        self.assertIn("let gpu_frames=if recovery_shm {12} else if persistent_gpu {48} else {gpu_frames};",CLIENT)
+        self.assertIn("let expected=if recovery_shm {12}else{48};",CLIENT)
+        self.assertIn("state.frame_done_count!=expected",CLIENT)
         stage=GUEST.split("run_persistent_direct_gpu_probe() {",1)[1].split('[[ "$(id -u)"',1)[0]
         for marker in ("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU=YES_DISPOSABLE_QEMU",
                        "MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM",
@@ -432,7 +433,7 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("seq 1 48",focused)
 
     def test_mixed_runtime_proof_separate_from_dma_only(self):
-        self.assertIn("mixed_shm && gpu_index%4==3",CLIENT)
+        self.assertIn("mixed_shm && (recovery_shm || gpu_index%4==3)",CLIENT)
         self.assertIn("MELANIA_QEMU_MIXED_SHM_CLIENT_ACK={gpu_index}",CLIENT)
         self.assertIn("MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM",GUEST)
         self.assertIn("run_persistent_direct_gpu_probe\nrun_mixed_retained_gpu_probe",GUEST)
