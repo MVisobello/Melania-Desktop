@@ -7,6 +7,8 @@
 //! This is deliberately *not* a display manager / DRM session / full desktop.
 //! The compositing and protocol APIs follow Smithay 0.7.0. Run nested only.
 mod window_preview;
+#[cfg(feature="xwayland")]
+mod xwayland_bridge;
 
 use std::{collections::VecDeque, error::Error, ffi::{OsStr, OsString}, fs, io::{self, Write}, os::{fd::OwnedFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixDatagram}}}, path::{Path, PathBuf}, process::{Child, Command}, sync::Arc, thread, time::{Duration, Instant}};
 
@@ -133,6 +135,19 @@ struct Melania {
     exit_requested: bool,
     /// True when client commits, input or mapped geometry may change pixels.
     visual_dirty: bool,
+    #[cfg(feature="xwayland")]
+    xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState,
+    #[cfg(feature="xwayland")]
+    xwm: Option<smithay::xwayland::X11Wm>,
+    #[cfg(feature="xwayland")]
+    x11_display: Option<u32>,
+}
+
+fn window_root_surface(window:&Window)->Option<WlSurface> {
+    if let Some(top)=window.toplevel() {return Some(top.wl_surface().clone());}
+    #[cfg(feature="xwayland")]
+    if let Some(x11)=window.x11_surface() {return x11.wl_surface();}
+    None
 }
 
 impl BufferHandler for Melania {
@@ -141,6 +156,10 @@ impl BufferHandler for Melania {
 impl CompositorHandler for Melania {
     fn compositor_state(&mut self) -> &mut CompositorState { &mut self.compositor }
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        #[cfg(feature="xwayland")]
+        if let Some(data)=client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &data.compositor_state;
+        }
         &client.get_data::<ClientState>().expect("known client").compositor
     }
     fn commit(&mut self, surface: &WlSurface) {
@@ -151,7 +170,7 @@ impl CompositorHandler for Melania {
             eprintln!("MELANIA_WL_COMMIT toplevel {:?}", surface.id());
         }
         for window in self.space.elements() {
-            if window.toplevel().is_some_and(|top| top.wl_surface() == surface) {
+            if window_root_surface(window).as_ref()==Some(surface) {
                 window.on_commit();
             }
         }
@@ -282,6 +301,8 @@ impl SeatHandler for Melania {
     type TouchFocus = WlSurface;
     fn seat_state(&mut self) -> &mut SeatState<Self> { &mut self.input }
     fn focus_changed(&mut self, seat: &Seat<Self>, focus: Option<&WlSurface>) {
+        #[cfg(feature="xwayland")]
+        self.sync_x11_focus(focus);
         // Necessary for clipboard and wl_data_device DnD focus negotiation.
         let client = focus.and_then(|surface| self.seat_client(surface));
         set_data_device_focus(&self.display, seat, client);
@@ -317,9 +338,9 @@ impl Melania {
         }
         // Space::elements() is back-to-front, just as in the render loop.
         let next = self.space.elements().rev().find_map(|element| {
-            let surface = element.toplevel()?.wl_surface();
+            let surface = window_root_surface(element)?;
             self.managed.iter()
-                .find(|window| window.surface == *surface && !window.minimized
+                .find(|window| window.surface == surface && !window.minimized
                     && self.workspaces.is_visible(window.id))
                 .map(|window| (window.id, window.surface.clone()))
         });
@@ -611,8 +632,8 @@ impl Melania {
         // If the previous focus is gone, select a surviving mapped window.
         // Never select a hidden/minimized client or the desktop layer.
         let next = remembered.or_else(|| self.space.elements().rev().find_map(|element| {
-            let surface = element.toplevel()?.wl_surface();
-            self.managed.iter().find(|w| w.surface == *surface && !w.minimized
+            let surface = window_root_surface(element)?;
+            self.managed.iter().find(|w| w.surface == surface && !w.minimized
                 && self.workspaces.is_visible(w.id))
                 .map(|w| (w.id, w.surface.clone(), w.window.clone()))
         }));
@@ -689,6 +710,10 @@ impl Melania {
                     })
                     .unwrap_or((None, None))
             });
+            #[cfg(feature="xwayland")]
+            let (title,app_id)=w.window.x11_surface()
+                .map(|x11|(Some(x11.title()),Some(x11.class())))
+                .unwrap_or((title,app_id));
             WindowInfo {
                 id: w.id,
                 title: title.filter(|s| !s.is_empty()).unwrap_or_else(||format!("Finestra {}",w.id)).chars().take(96).collect(),
@@ -764,6 +789,10 @@ impl Melania {
             }
             ControlCommand::Close(_) => {
                 if let Some(top) = self.managed[index].window.toplevel() { top.send_close(); }
+                #[cfg(feature="xwayland")]
+                if let Some(x11)=self.managed[index].window.x11_surface() {
+                    if let Err(error)=x11.close() {eprintln!("Melania X11 close: {error}");}
+                }
             }
             ControlCommand::List | ControlCommand::Status | ControlCommand::Workspace(_) | ControlCommand::Send(_,_) | ControlCommand::Preview(_) | ControlCommand::Quit => unreachable!(),
         }
@@ -895,7 +924,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         active_window: None,
         exit_requested: false,
         visual_dirty: true,
+        #[cfg(feature="xwayland")]
+        xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState::new::<Melania>(&handle),
+        #[cfg(feature="xwayland")]
+        xwm: None,
+        #[cfg(feature="xwayland")]
+        x11_display: None,
     };
+    #[cfg(feature="xwayland")]
+    let mut x11_events=xwayland_bridge::start(&handle)?;
     state.space.map_output(&output, (0, 0));
     let listener = ListeningSocket::bind_auto("melania", 1..=32)?;
     let socket: OsString = listener.socket_name().expect("named socket").to_owned();
@@ -1210,7 +1247,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let top_render_elements = elements.len();
             elements.extend(state.space.elements().rev().filter_map(|window| {
                 let origin=state.space.element_location(window)?;
-                Some((window.toplevel()?.wl_surface().clone(),origin))
+                Some((window_root_surface(window)?,origin))
             }).flat_map(|(surface,origin)| {
                 render_elements_from_surface_tree(renderer,&surface,(origin.x,origin.y),1.0,1.0,Kind::Unspecified)
             }));
@@ -1316,6 +1353,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         for top in state.shell.toplevel_surfaces() {
             frame_done(top.wl_surface(), begin.elapsed().as_millis() as u32);
         }
+        #[cfg(feature="xwayland")]
+        for window in state.space.elements() {
+            if let Some(surface)=window.x11_surface().and_then(|x11|x11.wl_surface()) {
+                frame_done(&surface,begin.elapsed().as_millis() as u32);
+            }
+        }
         for layer in layer_map_for_output(&output).layers() {
             frame_done(layer.wl_surface(), begin.elapsed().as_millis() as u32);
         }
@@ -1325,6 +1368,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         if state.exit_requested { break; }
         display.dispatch_clients(&mut state)?;
+        #[cfg(feature="xwayland")]
+        if let Some(events)=x11_events.as_mut() {
+            events.dispatch(Some(Duration::ZERO),&mut state)?;
+        }
         state.refresh_start_focus();
         display.flush_clients()?;
         if render_needed {backend.submit(Some(&[damage]))?;}
