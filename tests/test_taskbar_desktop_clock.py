@@ -49,7 +49,8 @@ class TaskbarDesktopClock(unittest.TestCase):
         self.assertIn('clock_separator=gtk::Separator::new(Orientation::Vertical);',PANEL)
         self.assertIn('trailing.append(&clock_separator);',PANEL)
         self.assertIn('badge.set_visible(false);',PANEL)
-        self.assertIn('badge.set_visible(unread>0);',PANEL)
+        self.assertIn('melania_notify_core::visible_unread_count(unread.unwrap_or(0),quiet)',PANEL)
+        self.assertIn('badge.set_visible(visible>0);',PANEL)
         self.assertIn('separator.melania-clock-separator',CSS)
         self.assertIn('min-width: 1px;',CSS)
 

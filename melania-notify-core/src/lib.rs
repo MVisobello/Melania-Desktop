@@ -100,6 +100,30 @@ impl Store {
     }
 }
 
+/// Quiet mode suppresses visual attention, not delivery, history or read state.
+pub fn visible_unread_count(unread:u32,quiet:bool)->u32 {
+    if quiet {0} else {unread}
+}
+
+/// Track newly delivered notifications without replaying old history at startup,
+/// after a missing snapshot, or when quiet mode is disabled.
+#[derive(Default)]
+pub struct NotificationAttention {
+    previous: Option<Snapshot>,
+}
+impl NotificationAttention {
+    pub fn observe(&mut self, snapshot:Option<Snapshot>, suppress:bool)->Option<Notice> {
+        let previous=std::mem::replace(&mut self.previous,snapshot);
+        let (Some(old),Some(current))=(previous.as_ref(),self.previous.as_ref()) else{return None;};
+        if suppress || current.generation<=old.generation{return None;}
+        current.notifications.iter().find(|notice|{
+            notice.unread && !old.notifications.iter().any(|prior|
+                prior.id==notice.id && prior.created_ms==notice.created_ms &&
+                prior.app==notice.app && prior.summary==notice.summary && prior.body==notice.body)
+        }).cloned()
+    }
+}
+
 pub fn snapshot_path() -> io::Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR mancante"))?;
@@ -136,6 +160,37 @@ pub fn read_snapshot(path: &Path) -> io::Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn quiet_mode_hides_indicator_without_marking_notifications_read() {
+        let mut store=Store::default();
+        store.notify(0,"Mail","New","Body");
+        let before=store.snapshot();
+        assert_eq!(visible_unread_count(store.unread_count() as u32,true),0);
+        assert_eq!(store.snapshot().generation,before.generation);
+        assert_eq!(store.snapshot().notifications,before.notifications);
+        assert_eq!(visible_unread_count(store.unread_count() as u32,false),1);
+        assert_eq!(visible_unread_count(0,false),0);
+    }
+    #[test] fn attention_only_reports_new_unread_and_never_replays_quiet_history() {
+        let mut store=Store::default();
+        let mut attention=NotificationAttention::default();
+        store.notify(0,"Old","Before panel","body");
+        assert!(attention.observe(Some(store.snapshot()),false).is_none());
+        let id=store.notify(0,"Mail","New","body");
+        assert_eq!(attention.observe(Some(store.snapshot()),false).unwrap().id,id);
+        assert!(attention.observe(Some(store.snapshot()),false).is_none());
+        store.mark_all_read();
+        assert!(attention.observe(Some(store.snapshot()),false).is_none());
+        store.notify(0,"Quiet","Silent","body");
+        assert!(attention.observe(Some(store.snapshot()),true).is_none());
+        assert!(attention.observe(Some(store.snapshot()),false).is_none());
+        store.notify(id,"Mail","Replacement","updated");
+        assert_eq!(attention.observe(Some(store.snapshot()),false).unwrap().summary,"Replacement");
+        assert!(attention.observe(None,false).is_none());
+        assert!(attention.observe(Some(store.snapshot()),false).is_none());
+        let mut restarted=Store::default();
+        restarted.notify(0,"New daemon","First","body");
+        assert!(attention.observe(Some(restarted.snapshot()),false).is_none());
+    }
     #[test] fn replace_and_close() {
         let mut store=Store::default();
         let id=store.notify(0,"Files","Copia","In corso");

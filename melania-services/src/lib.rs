@@ -176,6 +176,42 @@ pub fn set_power_profile(profile: PowerProfile) -> Result<()> {
     Ok(())
 }
 
+/// UPower's aggregate DisplayDevice reports the combined laptop battery,
+/// not an arbitrary first battery or a connected mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryState { Charging, Discharging, FullyCharged, PendingCharge, PendingDischarge, Empty, Unknown }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryStatus { pub percentage:u8, pub state:BatteryState }
+pub fn parse_battery_status(text:&str)->Result<Option<BatteryStatus>> {
+    let field=|key:&str|text.lines().find_map(|line|{
+        let (name,value)=line.trim().split_once(':')?;
+        (name==key).then_some(value.trim())
+    });
+    match field("present") {
+        Some("no")=>return Ok(None),
+        Some("yes")=>{},
+        _=>return Err(ServiceError::Unexpected("Presenza batteria non confermata".into())),
+    }
+    let raw=field("percentage").and_then(|v|v.strip_suffix('%'))
+        .and_then(|v|v.parse::<f64>().ok())
+        .filter(|v|v.is_finite() && (0.0..=100.0).contains(v))
+        .ok_or_else(||ServiceError::Unexpected("Percentuale batteria non valida".into()))?;
+    let state=match field("state") {
+        Some("charging")=>BatteryState::Charging,
+        Some("discharging")=>BatteryState::Discharging,
+        Some("fully-charged")=>BatteryState::FullyCharged,
+        Some("pending-charge")=>BatteryState::PendingCharge,
+        Some("pending-discharge")=>BatteryState::PendingDischarge,
+        Some("empty")=>BatteryState::Empty,
+        Some("unknown")=>BatteryState::Unknown,
+        _=>return Err(ServiceError::Unexpected("Stato batteria non valido".into())),
+    };
+    Ok(Some(BatteryStatus{percentage:raw.round() as u8,state}))
+}
+pub fn battery_status()->Result<Option<BatteryStatus>> {
+    parse_battery_status(&command("upower",&["-i","/org/freedesktop/UPower/devices/DisplayDevice"])?)
+}
+
 /// Read-only device/profile descriptions for the quick selector. IDs are
 /// passed as individual argv values, never shell commands or display labels.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,8 +293,18 @@ pub fn parse_paired_devices(text:&str)->Result<Vec<QuickDevice>> {
     }
     bounded_devices(devices)
 }
+pub fn parse_bluetooth_inventory(paired:&str,connected:&str)->Result<Vec<QuickDevice>> {
+    let mut devices=parse_paired_devices(paired)?;
+    let connected=parse_paired_devices(connected)?;
+    for device in &mut devices {
+        device.active=connected.iter().any(|d|d.id.eq_ignore_ascii_case(&device.id));
+    }
+    Ok(devices)
+}
 pub fn paired_bluetooth_devices()->Result<Vec<QuickDevice>> {
-    parse_paired_devices(&command("bluetoothctl",&["devices","Paired"])?)
+    let paired=command("bluetoothctl",&["devices","Paired"])?;
+    let connected=command("bluetoothctl",&["devices","Connected"])?;
+    parse_bluetooth_inventory(&paired,&connected)
 }
 pub fn connect_paired_bluetooth(id:&str)->Result<()> {
     if !valid_mac(id) || !paired_bluetooth_devices()?.iter().any(|d|d.id==id) {
@@ -342,6 +388,25 @@ mod tests {
         let sinks=parse_audio_sinks("42\talsa_output.usb-Headset\tPipeWire\ts16le","alsa_output.usb-Headset").unwrap();
         assert!(sinks[0].active);
         assert!(parse_audio_sinks("42\t--help\tPipeWire","--help").is_err());
+    }
+    #[test] fn bluetooth_inventory_marks_only_connected_paired_devices() {
+        let paired="Device AA:BB:CC:DD:EE:FF Headphones\nDevice 00:11:22:33:44:55 Keyboard";
+        let connected="Device aa:bb:cc:dd:ee:ff Headphones\nDevice 12:34:56:78:90:AB Other";
+        let devices=parse_bluetooth_inventory(paired,connected).unwrap();
+        assert_eq!(devices.len(),2);
+        assert!(devices[0].active);
+        assert!(!devices[1].active);
+        assert!(parse_bluetooth_inventory(paired,"").unwrap().iter().all(|d|!d.active));
+        assert!(parse_bluetooth_inventory(paired,"invalid response").is_err());
+    }
+    #[test] fn battery_status_reports_presence_charge_and_invalid_data() {
+        assert_eq!(parse_battery_status("present: yes\nstate: charging\npercentage: 62.4%").unwrap(),
+            Some(BatteryStatus{percentage:62,state:BatteryState::Charging}));
+        assert_eq!(parse_battery_status("present: no\npercentage: 0%").unwrap(),None);
+        assert!(parse_battery_status("present: yes\nstate: charging\npercentage: NaN%").is_err());
+        assert!(parse_battery_status("present: yes\nstate: charging\npercentage: 101%").is_err());
+        assert!(parse_battery_status("present: yes\nstate: invented\npercentage: 50%").is_err());
+        assert!(parse_battery_status("percentage: 50%").is_err());
     }
     #[test] fn brightness_parsing() {
         assert_eq!(parse_brightness("intel_backlight,backlight,200,1200,17%").unwrap(),17);

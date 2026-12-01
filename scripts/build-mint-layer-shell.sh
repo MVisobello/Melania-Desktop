@@ -39,6 +39,7 @@ meson setup "$temp/build" "$temp/source" \
   -Dsmoke-tests=false -Dintrospection=false -Dvapi=false
 ninja -C "$temp/build"
 meson install -C "$temp/build" --no-rebuild
+install -Dm644 "$temp/source/LICENSE" "$PREFIX/share/licenses/gtk4-layer-shell/LICENSE"
 test -s "$PREFIX/lib/libgtk4-layer-shell.so.1.0.4"
 test -s "$PREFIX/lib/pkgconfig/gtk4-layer-shell-0.pc"
 echo "MELANIA_MINT_LAYER_SHELL_READY=$PREFIX"
