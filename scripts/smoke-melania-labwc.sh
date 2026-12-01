@@ -22,7 +22,7 @@ case "${1:-}" in
   *) exit 2 ;;
 esac
 cd "$ROOT"
-for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot xterm; do
+for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot xterm xdotool; do
   command -v "$tool" >/dev/null || { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$tool" >&2; exit 3; }
 done
 for bin in melania-panel melania-desktop-surface melania-files melania-settings melania-notifyd melania-sessionctl melania-autostart melania-inputctl melania-session-supervisor; do
@@ -51,6 +51,7 @@ export XDG_CONFIG_HOME="$temp/config"
 export XDG_DATA_HOME="$temp/data"
 export MELANIA_LABWC_SMOKE_OPEN_FILES=1
 export MELANIA_SMOKE_OPEN_START=1
+export MELANIA_SMOKE_OUTSIDE_CLICK=1
 export WLR_BACKENDS=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export GALLIUM_DRIVER=llvmpipe
@@ -288,6 +289,88 @@ assert host and guest and host!=guest, "Melania panel inherited the host D-Bus"
 assert env.get(b"MELANIA_NESTED_SESSION")==b"1", "panel not in nested session"
 print("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true")
 PYBUS
+# A genuine pointer click on empty wallpaper must dismiss Start and
+# minimize, not destroy, the real Files window. Do not send a fake close IPC.
+python3 - "$panel_pid" "$temp/session.log" <<'PYDESKTOP'
+from pathlib import Path
+import os, subprocess, sys, time
+pid, log = sys.argv[1:]
+env = dict(item.split(b"=", 1) for item in
+           Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+           if b"=" in item)
+guest = {os.fsdecode(k): os.fsdecode(v) for k,v in env.items()}
+def find(state):
+    result = subprocess.run(["wlrctl","toplevel","find",f"state:{state}"],
+                            env=guest,timeout=2,capture_output=True)
+    return result.returncode == 0
+assert find("unminimized"), "no visible normal window before click"
+# The host Xvfb is 1280x800 but labwc 0.7.1 can use a 1024x768
+# nested output. The top strip at (900,30) is visible wallpaper on both.
+subprocess.run(["xdotool","mousemove","900","30","click","1"],check=True,timeout=3)
+deadline=time.monotonic()+8
+while True:
+    dismissed="MELANIA_OUTSIDE_CLICK_DISMISSED previously_open=true now_open=false" in Path(log).read_text(errors="replace")
+    if dismissed and find("minimized") and not find("unminimized"):
+        break
+    assert time.monotonic()<deadline, "desktop click did not dismiss and minimize"
+    time.sleep(.15)
+print("MELANIA_LABWC_REAL_DESKTOP_CLICK_PASS=true",flush=True)
+subprocess.run(["xdotool","mousemove","900","30","click","3"],check=True,timeout=3)
+deadline=time.monotonic()+5
+while "MELANIA_DESKTOP_CONTEXT_OPEN=true" not in Path(log).read_text(errors="replace"):
+    assert time.monotonic()<deadline, "real right click did not open desktop menu"
+    time.sleep(.15)
+print("MELANIA_LABWC_REAL_DESKTOP_CONTEXT_PASS=true",flush=True)
+# Dismiss the desktop menu on a different exposed background position.
+subprocess.run(["xdotool","mousemove","600","30","click","1"],check=True,timeout=3)
+# Restore the same surviving Wayland window for the remaining close tests.
+subprocess.run(["wlrctl","toplevel","focus","state:minimized"],env=guest,check=True,timeout=3)
+deadline=time.monotonic()+5
+while not find("unminimized"):
+    assert time.monotonic()<deadline, "minimized application could not be restored"
+    time.sleep(.15)
+print("MELANIA_LABWC_REAL_DESKTOP_RESTORE_PASS=true",flush=True)
+PYDESKTOP
+# Remote command-line request must open the requested folder in an existing
+# Files process, instead of rejecting argv or reusing its original home path.
+python3 - "$panel_pid" "$socket_path" "$temp" <<'PYFOLDERS'
+from pathlib import Path
+import os, socket, subprocess, sys, time
+pid, control, temporary = sys.argv[1:]
+raw=Path(f"/proc/{pid}/environ").read_bytes()
+env={os.fsdecode(k):os.fsdecode(v) for k,v in
+     (item.split(b"=",1) for item in raw.split(b"\0") if b"=" in item)}
+folder=Path(temporary)/"Melania-Start-Folder-Probe"
+folder.mkdir()
+def request(command):
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+        conn.settimeout(1.5)
+        conn.connect(control)
+        conn.sendall((command+"\n").encode())
+        conn.shutdown(socket.SHUT_WR)
+        result=bytearray()
+        while not result.endswith(b"END\n"):
+            chunk=conn.recv(4096)
+            if not chunk: break
+            result.extend(chunk)
+        assert result.startswith(b"OK\n") and result.endswith(b"END\n"),result
+        return result.decode("ascii")
+def ids():
+    return [int(row.split("\t")[1]) for row in request("LIST").splitlines()
+            if row.startswith("WINDOW\t") and folder.name in row.split("\t")[4]]
+subprocess.run(["melania-files",str(folder)],env=env,check=True,timeout=8)
+deadline=time.monotonic()+8
+while not ids():
+    assert time.monotonic()<deadline,"requested folder did not map"
+    time.sleep(.15)
+assert len(ids())==1
+request(f"CLOSE {ids()[0]}")
+deadline=time.monotonic()+5
+while ids():
+    assert time.monotonic()<deadline,"folder probe did not close"
+    time.sleep(.15)
+print("MELANIA_LABWC_REAL_START_FOLDER_PASS=true",flush=True)
+PYFOLDERS
 # Prove a real X11 client is on the guest display, listed through the same
 # taskbar IPC as Wayland clients, and actually disappears after CLOSE.
 python3 - "$panel_pid" "$socket_path" "$DISPLAY" <<'PYX11'

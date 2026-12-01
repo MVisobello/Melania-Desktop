@@ -127,6 +127,15 @@ impl Preferences {
             _ => false,
         }
     }
+    /// Shared Aero intensity for real premultiplied-alpha client surfaces.
+    /// No client-side CSS can sample the compositor backdrop.
+    pub fn aero_glass_band(&self) -> Option<&'static str> {
+        if self.appearance_theme()!="aero" || self.high_contrast {return None;}
+        Some(match self.blur_strength {
+            0..=24=>"glass-low",25..=49=>"glass-medium",
+            50..=79=>"glass-high",_=>"glass-max",
+        })
+    }
     pub fn from_text(data: &str) -> Self {
         let mut prefs = Self::default();
         for line in data.lines() {
@@ -216,6 +225,16 @@ mod tests {
         assert!(!p.dark_mode);
         assert_eq!(p.blur_strength, 70);
         assert!(p.animations);
+    }
+    #[test] fn aero_glass_band_is_exclusive_and_accessible() {
+        let mut p=Preferences::default();
+        for (strength,band) in [(0,"glass-low"),(24,"glass-low"),(25,"glass-medium"),(49,"glass-medium"),(50,"glass-high"),(79,"glass-high"),(80,"glass-max"),(100,"glass-max")] {
+            p.blur_strength=strength;
+            assert_eq!(p.aero_glass_band(),Some(band));
+        }
+        p.high_contrast=true;assert_eq!(p.aero_glass_band(),None);
+        p.high_contrast=false;p.set_appearance_theme("light");assert_eq!(p.aero_glass_band(),None);
+        p.set_appearance_theme("dark");assert_eq!(p.aero_glass_band(),None);
     }
     #[test] fn aero_light_is_the_default_for_new_installations() {
         let p = Preferences::default();

@@ -6,6 +6,10 @@ on:
       - scripts/smoke-melania-labwc.sh
       - scripts/melania-labwc-*
       - melania-panel/**
+      - melania-files/**
+      - branding/window_controls.rs
+      - branding/window-chrome-win7.css
+      - melania-desktop-surface/**
       - melania-notify-core/**
       - melania-services/**
       - integration/labwc/**
@@ -24,7 +28,7 @@ jobs:
       - name: Install build and preview test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config build-essential dpkg-dev libgtk-4-dev libgtk4-layer-shell-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libx11-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libdbus-1-dev libinput-dev labwc wlrctl dbus-x11 xvfb xauth xwayland xterm scrot python3-pil
+          sudo apt-get install -y pkg-config build-essential dpkg-dev libgtk-4-dev libgtk4-layer-shell-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libx11-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libdbus-1-dev libinput-dev labwc wlrctl dbus-x11 xvfb xauth xwayland xterm scrot python3-pil xdotool
       - name: Build all required labwc components
         run: cargo build -p melania-panel -p melania-desktop-surface -p melania-files -p melania-settings -p melania-services -p melania-notifyd -p melania-notifyctl
       - name: Build Debian package with versioned runtime dependencies
@@ -51,6 +55,10 @@ jobs:
           grep -q "^MELANIA_LABWC_REAL_NESTED_SESSION_PASS=true$" reports/labwc-deb/installed-session.log
           grep -q "^MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true$" reports/labwc-deb/installed-session.log
           grep -q "^MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_DESKTOP_CLICK_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_DESKTOP_RESTORE_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_DESKTOP_CONTEXT_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_START_FOLDER_PASS=true$" reports/labwc-deb/installed-session.log
           cp reports/melania-labwc-live-session.png reports/melania-labwc-session.log reports/labwc-deb/
           sudo apt-get remove -y melania-desktop-preview
           trap - EXIT

@@ -133,17 +133,9 @@ fn refresh_theme(window: &ApplicationWindow, root: &GtkBox, header: &HeaderBar, 
         root.remove_css_class("settings-dark");
         header.remove_css_class("settings-dark");
     }
-    for band in ["glass-low", "glass-medium", "glass-high", "glass-max"] {
-        root.remove_css_class(band);
-    }
-    if prefs.aero_glass {
-        let band = match prefs.blur_strength {
-            0..=24 => "glass-low",
-            25..=49 => "glass-medium",
-            50..=79 => "glass-high",
-            _ => "glass-max",
-        };
-        root.add_css_class(band);
+    for widget in [window.clone().upcast::<gtk::Widget>(),root.clone().upcast(),header.clone().upcast()] {
+        for band in ["glass-low","glass-medium","glass-high","glass-max"] {widget.remove_css_class(band);}
+        if let Some(band)=prefs.aero_glass_band(){widget.add_css_class(band);}
     }
 }
 
@@ -263,7 +255,7 @@ fn build_ui(
     let appearance_summary = GtkBox::new(Orientation::Vertical, 3);
     appearance_summary.set_hexpand(true);
     appearance_summary.append(&text("Stile di Melania", "settings-row-title"));
-    appearance_summary.append(&text("Light: chiaro e sobrio. Dark: scuro ispirato a GNOME. Aero: vetro traslucido e riflessi (sfocatura GPU nativa in sviluppo).", "settings-row-description"));
+    appearance_summary.append(&text("Light: chiaro e sobrio. Dark: scuro ispirato a GNOME. Aero: vetro traslucido e riflessi; Labwc non sfoca lo sfondo.", "settings-row-description"));
     appearance_row.append(&appearance_summary);
     let appearance_picker = gtk::DropDown::from_strings(&["Light · Chiaro", "Dark · Scuro", "Aero · Classico"]);
     appearance_picker.add_css_class("settings-appearance-choice");
@@ -343,7 +335,7 @@ fn build_ui(
     let blur = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     blur.set_value(prefs.borrow().blur_strength as f64);
     blur.add_css_class("settings-intensity");
-    blur.set_tooltip_text(Some("Regola la trasparenza del tema; il compositore userà in futuro il medesimo valore per la sfocatura."));
+    blur.set_tooltip_text(Some("Regola la trasparenza del vetro, non la sfocatura dello sfondo."));
     appearance.append(&blur);
     let save_blur = Button::with_label("Salva intensità");
     let slider = blur.clone();

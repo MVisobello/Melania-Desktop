@@ -7,6 +7,7 @@
 //! This is deliberately *not* a display manager / DRM session / full desktop.
 //! The compositing and protocol APIs follow Smithay 0.7.0. Run nested only.
 mod window_preview;
+mod aero_blur;
 
 use std::{collections::VecDeque, error::Error, ffi::{OsStr, OsString}, fs, io::{self, Write}, os::{fd::OwnedFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixDatagram}}}, path::{Path, PathBuf}, process::{Child, Command}, sync::Arc, thread, time::{Duration, Instant}};
 
@@ -14,7 +15,7 @@ use smithay::{
     backend::{
         input::{AbsolutePositionEvent, Axis, ButtonState, Event, InputEvent, KeyboardKeyEvent, KeyState, PointerAxisEvent, PointerButtonEvent},
         renderer::{
-            element::{surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement}, Kind},
+            element::{surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement}, Element, Kind},
             gles::GlesRenderer,
             utils::{draw_render_elements, on_commit_buffer_handler},
             Color32F, Frame, Renderer,
@@ -924,6 +925,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Opt-in instrumentation for nested software-rendering CI diagnostics.
     let debug_render = std::env::var_os("MELANIA_DEBUG_RENDER").is_some();
     let mut last_render_report = Instant::now();
+    let mut aero_backdrop:Option<aero_blur::Backdrop>=None;
+    let mut aero_failed=false;let mut aero_reported=false;
     let profile_frames = std::env::var_os("MELANIA_PROFILE_COMPOSITOR").is_some();
     let mut sample_started = Instant::now();
     let mut sampled_frames = 0u64;
@@ -1195,6 +1198,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             if profile_frames {sampled_redraws+=1;}
             let (renderer, mut framebuffer) = backend.bind()?;
             let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+            let mut aero_regions=Vec::new();
+            let aero_enabled=!aero_failed && aero_blur::enabled(&preferences,size);
             // Smithay draw_render_elements consumes FRONT-TO-BACK elements:
             // top/overlay first, then toplevels, then bottom/background.
             // The previous reversed stack allowed the full-screen wallpaper
@@ -1204,13 +1209,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 for kind in [WlrLayer::Overlay,WlrLayer::Top] {
                     for layer in map.layers_on(kind) {
                         if let Some(geo)=map.layer_geometry(layer) {
+                            let start=elements.len();
                             elements.extend(render_elements_from_surface_tree(renderer,layer.wl_surface(),
                                 (geo.loc.x,geo.loc.y),1.0,1.0,Kind::Unspecified));
+                            if aero_enabled && matches!(layer.namespace(),"melania-panel"|"melania-start"|"melania-quick"|"melania-notifications"|"melania-calendar"){
+                                aero_regions.extend(elements[start..].iter().filter_map(|element|
+                                    element.geometry(1.0.into()).intersection(damage)));
+                            }
                         }
                     }
                 }
             }
             let top_render_elements = elements.len();
+            // Only own visible layer geometry is included; retained concealed
+            // surfaces are clipped out by the output intersection.
             elements.extend(state.space.elements().rev().filter_map(|window| {
                 let origin=state.space.element_location(window)?;
                 Some((window.toplevel()?.wl_surface().clone(),origin))
@@ -1245,9 +1257,37 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let _=io::stderr().lock().write_all(line.as_bytes());
                 last_render_report = Instant::now();
             }
+            // Experimental path is opt-in and limited to nested shell glass.
+            // Sample only the scene below the shell, never its text or buttons.
+            let mut blur_ready=false;
+            if !aero_regions.is_empty() {
+                let capture=(|| {
+                    if aero_backdrop.as_ref().is_none_or(|b|b.size()!=size){
+                        aero_backdrop=Some(aero_blur::Backdrop::new(renderer,size)?);
+                    }
+                    aero_backdrop.as_mut().unwrap().capture(renderer,&elements[top_render_elements..])
+                })();
+                match capture{
+                    Ok(())=>blur_ready=true,
+                    Err(error)=>{eprintln!("MELANIA_AERO_BLUR_FALLBACK={error}");aero_failed=true;aero_backdrop=None;}
+                }
+            }else if !aero_blur::enabled(&preferences,size){aero_backdrop=None;}
             let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
             frame.clear(Color32F::new(0.035, 0.08, 0.18, 1.0), &[damage])?;
-            draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
+            if blur_ready{
+                draw_render_elements(&mut frame,1.0,&elements[top_render_elements..],&[damage])?;
+                match aero_backdrop.as_ref().unwrap().paint(&mut frame,&aero_regions,preferences.blur_strength){
+                    Ok(())=>{
+                        draw_render_elements(&mut frame,1.0,&elements[..top_render_elements],&[damage])?;
+                        if !aero_reported{eprintln!("MELANIA_AERO_BLUR_GPU_PASS_RENDERED=true");aero_reported=true;}
+                    }
+                    Err(error)=>{
+                        eprintln!("MELANIA_AERO_BLUR_FALLBACK={error}");aero_failed=true;
+                        frame.clear(Color32F::new(0.035, 0.08, 0.18, 1.0), &[damage])?;
+                        draw_render_elements(&mut frame,1.0,&elements,&[damage])?;
+                    }
+                }
+            }else{draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;}
             frame.finish()?;
             if shell_drawn_this_frame {
                 shell_frame_painted = true;

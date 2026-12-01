@@ -309,6 +309,40 @@ class LabwcStandaloneSession(unittest.TestCase):
         self.assertLess(ci.index("bash scripts/smoke-melania-labwc.sh --installed-preview"),
                         ci.index("\n          sudo apt-get remove -y melania-desktop-preview"))
 
+    def test_classic_context_and_remote_folder_contracts(self):
+        desktop=(ROOT/"melania-desktop-surface/src/main.rs").read_text()
+        files=(ROOT/"melania-files/src/main.rs").read_text()
+        panel=(ROOT/"melania-panel/src/main.rs").read_text()
+        self.assertIn("ApplicationFlags::HANDLES_COMMAND_LINE",files)
+        self.assertIn("create_files_window(app,Some(requested))",files)
+        self.assertIn('("Scrivania","user-desktop-symbolic","folder","DESKTOP")',panel)
+        for label in ("Visualizza","Ordina per","Aggiorna","Incolla","Nuovo",
+                      "Impostazioni schermo","Personalizza"):
+            self.assertIn(label,desktop)
+        self.assertIn("MELANIA_DESKTOP_CONTEXT_OPEN=true",desktop)
+        self.assertIn("overlay.add_overlay(&context)",desktop)
+        self.assertIn("create_new(true)",desktop)
+
+    def test_desktop_click_dismisses_all_shell_overlays_without_closing_apps(self):
+        desktop=(ROOT/"melania-desktop-surface/src/main.rs").read_text()
+        panel=(ROOT/"melania-panel/src/main.rs").read_text()
+        smoke=(ROOT/"scripts/smoke-melania-labwc.sh").read_text()
+        self.assertIn('socket.send_to(b"CLOSE_OVERLAYS",&panel)',desktop)
+        self.assertIn('widget.has_css_class("melania-desktop-icon")',desktop)
+        self.assertIn('["2s","wlrctl","toplevel","minimize","state:unminimized"]',desktop)
+        dismiss=panel.split('b"CLOSE_OVERLAYS" =>',1)[1].split('Ok(_)',1)[0]
+        self.assertIn("hide_start_surface(&open)",dismiss)
+        for name in ("quick","notifications","calendar"):
+            self.assertIn(f"hide_popup_surface(&{name})",dismiss)
+        self.assertIn('["xdotool","mousemove","900","30","click","1"]',smoke)
+        self.assertIn('find("minimized") and not find("unminimized")',smoke)
+        for path in (".github/workflows/mint22-labwc-deb.yml",
+                     ".github/workflows/labwc-deb-preview.yml",
+                     ".github/workflows/linux-verify.yml"):
+            ci=(ROOT/path).read_text()
+            self.assertIn("MELANIA_LABWC_REAL_DESKTOP_CLICK_PASS=true",ci)
+            self.assertIn("MELANIA_LABWC_REAL_DESKTOP_RESTORE_PASS=true",ci)
+
     def test_precompiled_labwc_artifact_covers_launcher_binaries_and_assets(self):
         ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
         prepare=ci.split("Prepare complete precompiled labwc checkout binaries",1)[1]
