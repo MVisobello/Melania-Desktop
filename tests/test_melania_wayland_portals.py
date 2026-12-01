@@ -32,9 +32,11 @@ class WaylandPortalContract(unittest.TestCase):
     def test_only_active_melania_session_exports_wayland_to_its_bus(self):
         self.assertIn('XDG_CURRENT_DESKTOP="Melania:labwc"',LAUNCH)
         self.assertIn('XDG_DATA_DIRS="$STAGE/share:',LAUNCH)
-        self.assertIn('dbus-update-activation-environment WAYLAND_DISPLAY',SUP)
-        self.assertIn('dbus-update-activation-environment --systemd WAYLAND_DISPLAY',SUP)
-        self.assertIn('MELANIA_NESTED_SESSION',SUP)
+        self.assertIn('activation_vars=(WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP)',SUP)
+        self.assertIn('dbus-update-activation-environment "${activation_vars[@]}"',SUP)
+        self.assertIn('if [[ "${MELANIA_NESTED_SESSION:-0}" != 1 ]]; then\n    dbus-update-activation-environment --systemd "${activation_vars[@]}"',SUP)
+        self.assertIn('activation_vars+=(DISPLAY)',SUP)
+        self.assertIn('unset DISPLAY',SUP)
         self.assertNotIn('systemctl --user restart xdg-desktop-portal',SUP)
         self.assertNotIn('sudo ',SUP)
 
