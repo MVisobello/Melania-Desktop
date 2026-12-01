@@ -35,6 +35,7 @@ fn command(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new("timeout")
         .args(["--signal=TERM", "--kill-after=1s", SERVICE_COMMAND_TIMEOUT, program])
         .args(args)
+        .env("LC_ALL", "C")
         .output()
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -71,8 +72,12 @@ pub fn set_wifi(on: bool) -> Result<()> {
 pub fn parse_bluetooth_enabled(text: &str) -> Result<bool> {
     text.lines()
         .find_map(|line| line.trim().strip_prefix("Powered:"))
-        .map(|v| v.trim() == "yes")
         .ok_or_else(|| ServiceError::Unexpected("BlueZ: stato Powered assente".into()))
+        .and_then(|v| match v.trim() {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            other => Err(ServiceError::Unexpected(other.into())),
+        })
 }
 pub fn bluetooth_enabled() -> Result<bool> { parse_bluetooth_enabled(&command("bluetoothctl", &["show"])?) }
 pub fn set_bluetooth(on: bool) -> Result<()> {
@@ -93,6 +98,22 @@ pub fn parse_wpctl_volume(text: &str) -> Result<u8> {
 pub fn volume() -> Result<u8> {
     parse_wpctl_volume(&command("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])?)
 }
+pub fn parse_wpctl_muted(text: &str) -> Result<bool> {
+    parse_wpctl_volume(text)?;
+    let fields: Vec<_> = text.split_whitespace().collect();
+    match fields.as_slice() {
+        ["Volume:", _] => Ok(false),
+        ["Volume:", _, "[MUTED]"] => Ok(true),
+        _ => Err(ServiceError::Unexpected(text.into())),
+    }
+}
+pub fn audio_muted() -> Result<bool> {
+    parse_wpctl_muted(&command("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])?)
+}
+pub fn set_audio_muted(muted: bool) -> Result<()> {
+    command("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", if muted {"1"} else {"0"}])?;
+    Ok(())
+}
 pub fn set_volume(pct: u8) -> Result<()> {
     if pct > 100 { return Err(ServiceError::InvalidValue("volume deve essere 0-100".into())); }
     let value = format!("{:.2}", pct as f32 / 100.0);
@@ -107,11 +128,11 @@ pub fn parse_brightness(text: &str) -> Result<u8> {
     if pct > 100 { return Err(ServiceError::Unexpected(text.into())); }
     Ok(pct)
 }
-pub fn brightness() -> Result<u8> { parse_brightness(&command("brightnessctl", &["-m"])?) }
+pub fn brightness() -> Result<u8> { parse_brightness(&command("brightnessctl", &["-c", "backlight", "-m"])?) }
 pub fn set_brightness(pct: u8) -> Result<()> {
     if pct > 100 { return Err(ServiceError::InvalidValue("luminosità deve essere 0-100".into())); }
     let value = format!("{pct}%");
-    command("brightnessctl", &["set", &value])?;
+    command("brightnessctl", &["-c", "backlight", "set", &value])?;
     Ok(())
 }
 
@@ -130,8 +151,152 @@ pub fn power_profile() -> Result<PowerProfile> {
         x => Err(ServiceError::Unexpected(x.into())),
     }
 }
+pub fn parse_power_profiles(text: &str) -> Result<Vec<PowerProfile>> {
+    let mut profiles = Vec::new();
+    for line in text.lines() {
+        let name = line.trim().trim_start_matches('*').trim().trim_end_matches(':');
+        let profile = match name {
+            "power-saver" => PowerProfile::PowerSaver,
+            "balanced" => PowerProfile::Balanced,
+            "performance" => PowerProfile::Performance,
+            _ => continue,
+        };
+        if !profiles.contains(&profile) { profiles.push(profile); }
+    }
+    if profiles.is_empty() {
+        return Err(ServiceError::Unexpected("Nessun profilo energetico rilevato".into()));
+    }
+    Ok(profiles)
+}
+pub fn available_power_profiles() -> Result<Vec<PowerProfile>> {
+    parse_power_profiles(&command("powerprofilesctl", &["list"])?)
+}
 pub fn set_power_profile(profile: PowerProfile) -> Result<()> {
     command("powerprofilesctl", &["set", profile.as_str()])?;
+    Ok(())
+}
+
+/// Read-only device/profile descriptions for the quick selector. IDs are
+/// passed as individual argv values, never shell commands or display labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickDevice {
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+}
+const MAX_QUICK_DEVICES: usize = 128;
+
+fn nmcli_fields(line: &str) -> Result<Vec<String>> {
+    let mut fields=vec![String::new()];
+    let mut escaped=false;
+    for c in line.chars() {
+        if escaped {
+            if !matches!(c, ':' | '\\') {return Err(ServiceError::Unexpected("nmcli escape non valido".into()));}
+            fields.last_mut().unwrap().push(c);escaped=false;
+        } else if c=='\\' {escaped=true;}
+        else if c==':' {fields.push(String::new());}
+        else {fields.last_mut().unwrap().push(c);}
+    }
+    if escaped {return Err(ServiceError::Unexpected("nmcli escape incompleto".into()));}
+    Ok(fields)
+}
+fn valid_uuid(id: &str) -> bool {
+    id.len()==36 && id.bytes().enumerate().all(|(i,c)|
+        if matches!(i,8|13|18|23) {c==b'-'} else {c.is_ascii_hexdigit()})
+}
+fn valid_mac(id: &str) -> bool {
+    id.len()==17 && id.bytes().enumerate().all(|(i,c)|
+        if i%3==2 {c==b':'} else {c.is_ascii_hexdigit()})
+}
+fn valid_sink(id: &str) -> bool {
+    !id.is_empty() && id.len()<=256 && !id.starts_with('-') &&
+        id.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'.'|b'_'|b'-'))
+}
+fn bounded_devices(devices: Vec<QuickDevice>) -> Result<Vec<QuickDevice>> {
+    if devices.len()>MAX_QUICK_DEVICES {return Err(ServiceError::Unexpected("Troppi dispositivi".into()));}
+    let mut ids=std::collections::HashSet::new();
+    if devices.iter().any(|d| !ids.insert(d.id.as_str())) {
+        return Err(ServiceError::Unexpected("Identificativo duplicato".into()));
+    }
+    Ok(devices)
+}
+pub fn parse_wifi_profiles(text:&str,active:&str)->Result<Vec<QuickDevice>> {
+    let mut devices=Vec::new();
+    for line in text.lines().filter(|l|!l.is_empty()) {
+        let fields=nmcli_fields(line)?;
+        if fields.len()!=3 {return Err(ServiceError::Unexpected("Profilo NetworkManager non valido".into()));}
+        if !matches!(fields[1].as_str(),"wifi"|"802-11-wireless"){continue;}
+        if !valid_uuid(&fields[0]) {return Err(ServiceError::Unexpected("UUID Wi-Fi non valido".into()));}
+        devices.push(QuickDevice{id:fields[0].clone(),label:fields[2].clone(),
+            active:active.lines().any(|l|l.trim()==fields[0])});
+    }
+    bounded_devices(devices)
+}
+pub fn wifi_profiles()->Result<Vec<QuickDevice>> {
+    let profiles=command("nmcli",&["-t","-e","yes","-f","UUID,TYPE,NAME","connection","show"])?;
+    let active=command("nmcli",&["-t","-f","UUID","connection","show","--active"])?;
+    parse_wifi_profiles(&profiles,&active)
+}
+pub fn activate_wifi_profile(id:&str)->Result<()> {
+    if !valid_uuid(id) || !wifi_profiles()?.iter().any(|d|d.id==id) {
+        return Err(ServiceError::InvalidValue("Profilo Wi-Fi non più disponibile".into()));
+    }
+    command("nmcli",&["--wait","2","connection","up","uuid",id])?;
+    if !wifi_profiles()?.iter().any(|d|d.id==id && d.active) {
+        return Err(ServiceError::Failed("Connessione non confermata; aggiornare lo stato".into()));
+    }
+    Ok(())
+}
+pub fn parse_paired_devices(text:&str)->Result<Vec<QuickDevice>> {
+    let mut devices=Vec::new();
+    for line in text.lines().filter(|l|!l.trim().is_empty()) {
+        let line=line.strip_prefix("Device ").ok_or_else(||ServiceError::Unexpected("Elenco BlueZ non valido".into()))?;
+        let (id,label)=line.split_once(' ').ok_or_else(||ServiceError::Unexpected("Nome BlueZ assente".into()))?;
+        if !valid_mac(id){return Err(ServiceError::Unexpected("Indirizzo BlueZ non valido".into()));}
+        devices.push(QuickDevice{id:id.into(),label:label.into(),active:false});
+    }
+    bounded_devices(devices)
+}
+pub fn paired_bluetooth_devices()->Result<Vec<QuickDevice>> {
+    parse_paired_devices(&command("bluetoothctl",&["devices","Paired"])?)
+}
+pub fn connect_paired_bluetooth(id:&str)->Result<()> {
+    if !valid_mac(id) || !paired_bluetooth_devices()?.iter().any(|d|d.id==id) {
+        return Err(ServiceError::InvalidValue("Dispositivo non associato o non disponibile".into()));
+    }
+    command("bluetoothctl",&["connect",id])?;
+    let info=command("bluetoothctl",&["info",id])?;
+    if !info.lines().any(|l|l.trim()=="Connected: yes"){
+        return Err(ServiceError::Failed("Connessione Bluetooth non confermata".into()));
+    }
+    Ok(())
+}
+pub fn parse_audio_sinks(text:&str,default:&str)->Result<Vec<QuickDevice>> {
+    if !valid_sink(default.trim()) {return Err(ServiceError::Unexpected("Uscita audio predefinita non valida".into()));}
+    let mut devices=Vec::new();
+    for line in text.lines().filter(|l|!l.is_empty()) {
+        let fields:Vec<_>=line.split('\t').collect();
+        if fields.len()<2 || fields[0].parse::<u32>().is_err() || !valid_sink(fields[1]) {
+            return Err(ServiceError::Unexpected("Elenco uscite audio non valido".into()));
+        }
+        let id=fields[1];
+        devices.push(QuickDevice{id:id.into(),label:id.into(),active:id==default.trim()});
+    }
+    bounded_devices(devices)
+}
+pub fn audio_sinks()->Result<Vec<QuickDevice>> {
+    let sinks=command("pactl",&["list","short","sinks"])?;
+    let default=command("pactl",&["get-default-sink"])?;
+    parse_audio_sinks(&sinks,&default)
+}
+pub fn select_audio_sink(id:&str)->Result<()> {
+    if !valid_sink(id) || !audio_sinks()?.iter().any(|d|d.id==id){
+        return Err(ServiceError::InvalidValue("Uscita audio non più disponibile".into()));
+    }
+    command("pactl",&["set-default-sink",id])?;
+    if command("pactl",&["get-default-sink"])?!=id {
+        return Err(ServiceError::Failed("Uscita audio non confermata".into()));
+    }
     Ok(())
 }
 
@@ -152,6 +317,31 @@ mod tests {
         assert_eq!(parse_wpctl_volume("Volume: 0.34 [MUTED]").unwrap(),34);
         assert_eq!(parse_wpctl_volume("Volume: 1.40").unwrap(),100);
         assert!(parse_wpctl_volume("Volume: NaN").is_err());
+    }
+    #[test] fn strict_mute_and_power_profile_parsing() {
+        assert!(parse_wpctl_muted("Volume: 0.34 [MUTED]").unwrap());
+        assert!(!parse_wpctl_muted("Volume: 0.34").unwrap());
+        assert!(parse_wpctl_muted("Volume: 0.34 [UNKNOWN]").is_err());
+        assert!(parse_wpctl_muted("Volume: NaN [MUTED]").is_err());
+        assert!(parse_bluetooth_enabled("Powered: unknown").is_err());
+        assert_eq!(parse_power_profiles("* balanced:\n    Driver: test\n  power-saver:\n  balanced:\n").unwrap(),
+            vec![PowerProfile::Balanced, PowerProfile::PowerSaver]);
+        assert!(parse_power_profiles("Driver: unknown").is_err());
+    }
+    #[test] fn quick_device_parsers_are_strict_and_preserve_ids() {
+        let uuid="00112233-4455-6677-8899-aabbccddeeff";
+        let wifi=parse_wifi_profiles(&format!(r"{uuid}:wifi:Cafe\: Wi-Fi"),uuid).unwrap();
+        assert_eq!(wifi[0].label,"Cafe: Wi-Fi");
+        assert!(wifi[0].active);
+        assert!(parse_wifi_profiles("bad:wifi:Test","").is_err());
+        assert!(parse_wifi_profiles(&format!("{uuid}:wifi:one\n{uuid}:wifi:two"),"").is_err());
+        let bt=parse_paired_devices("Device AA:BB:CC:DD:EE:FF Headphones").unwrap();
+        assert_eq!(bt[0].id,"AA:BB:CC:DD:EE:FF");
+        assert!(!bt[0].active);
+        assert!(parse_paired_devices("Device --help Invalid").is_err());
+        let sinks=parse_audio_sinks("42\talsa_output.usb-Headset\tPipeWire\ts16le","alsa_output.usb-Headset").unwrap();
+        assert!(sinks[0].active);
+        assert!(parse_audio_sinks("42\t--help\tPipeWire","--help").is_err());
     }
     #[test] fn brightness_parsing() {
         assert_eq!(parse_brightness("intel_backlight,backlight,200,1200,17%").unwrap(),17);
