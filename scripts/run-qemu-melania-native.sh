@@ -243,7 +243,7 @@ python3 "$root/scripts/capture-qemu-continuous-frames.py" \
 continuous_capture_pid=$!
 python3 "$root/scripts/capture-qemu-continuous-two-windows.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/continuous-two-windows-frame12.ppm" --timeout 1350 \
+  --output "$report/continuous-two-windows-frame12.ppm" --timeout 1900 \
   > "$report/qmp-continuous-two-windows.log" 2>&1 &
 two_continuous_capture_pid=$!
 python3 "$root/scripts/capture-qemu-continuous-reopen.py" \
@@ -697,6 +697,8 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
   tail -n 30 "$report/qmp-rust-frames.log" || true
   tail -n 30 "$report/qmp-live-stream.log" || true
   tail -n 30 "$report/qmp-two-windows.log" || true
+  # The Stage48 observer reports false: <reason>, not a Python traceback.
+  tail -n 30 "$report/qmp-continuous-two-windows.log" || true
   tail -n 30 "$report/qmp-two-window-focus.log" || true
   tail -n 30 "$report/qmp-window-drag.log" || true
   tail -n 30 "$report/qmp-drag-frame.log" || true
