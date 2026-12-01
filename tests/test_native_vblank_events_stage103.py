@@ -21,7 +21,8 @@ class VBlankGateContract(unittest.TestCase):
         self.assertIn("poll(&mut fds,timeout_ms)",POLL)
         self.assertIn("card.receive_events()",POLL)
         self.assertIn("control::Event::PageFlip(done)",POLL)
-        self.assertIn("router.enqueue(done.crtc, done.frame)?",POLL)
+        self.assertIn("self.enqueue(done.crtc, done.frame)?",POLL)
+        self.assertIn("router.receive_ready(card)?;",POLL)
         self.assertIn("DRM page flip vblank event timed out",POLL)
         self.assertIn("PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL",POLL)
 
