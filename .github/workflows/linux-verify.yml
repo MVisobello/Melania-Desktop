@@ -207,6 +207,22 @@ jobs:
             labwc-session-smoke.log
             reports/melania-labwc-session.log
             reports/melania-labwc-live-session.png
+      - name: Prepare complete precompiled labwc checkout binaries
+        run: |
+          set -euo pipefail
+          mkdir -p reports/labwc-binaries
+          for name in melania-panel melania-desktop-surface melania-files melania-settings melania-notifyd melania-sessionctl melania-autostart melania-inputctl melania-session-supervisor; do
+            test -x "target/debug/$name"
+            install -m755 "target/debug/$name" "reports/labwc-binaries/$name"
+          done
+          git rev-parse HEAD > reports/labwc-binaries/COMMIT
+          (cd reports/labwc-binaries && sha256sum melania-* COMMIT > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: melania-labwc-binaries-ubuntu26.04-x86_64
+          path: reports/labwc-binaries/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: success()
         with:

@@ -71,6 +71,16 @@ pub fn bundled_icon_paths() -> Vec<PathBuf> {
         let icons = PathBuf::from(data).join("icons");
         if icons.is_dir() { paths.push(icons); }
     }
+    // A precompiled labwc build may run from a different checkout path
+    // than the CI compiler's CARGO_MANIFEST_DIR.
+    if let Some(session_root) = std::env::var_os("MELANIA_ROOT")
+        .map(PathBuf::from).filter(|path| path.is_absolute()) {
+        paths.extend([
+            session_root.join("dist/melania-icon-themes"),
+            session_root.join("dist/melania-fluent-icons"),
+            session_root.join("branding"),
+        ]);
+    }
     paths.extend([
         root.join("dist/melania-icon-themes"),
         root.join("dist/melania-fluent-icons"),

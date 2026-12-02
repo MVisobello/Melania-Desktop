@@ -134,11 +134,13 @@ class RealClientDmabufToKms(unittest.TestCase):
     def test_egl_readback_converts_bottom_up_rgba_with_owned_bytes(self):
         for marker in (
             "readback_qemu_client_bgra",
-            "renderer.copy_texture(texture,region,Fourcc::Abgr8888)",
+            "renderer.copy_framebuffer(&target,region,Fourcc::Abgr8888)",
             "renderer.map_texture(&mapping)",
             "mapping.flipped()",
             "convert_rgba_readback_to_bgra",
-            "let alpha=if opaque {255} else {src[3]};",
+            "if opaque {",
+            "dst.copy_from_slice(&[src[2],src[1],src[0],0]);",
+            "let alpha=src[3];",
             "fn opaque_xrgb_xbgr_ignore_undefined_readback_alpha()",
             "let mut pixels=vec![0;len]",
             "over_opaque_background(src[2],QEMU_SCENE_BGRA[0],alpha)",
@@ -547,6 +549,97 @@ class RealClientDmabufToKms(unittest.TestCase):
                        "MELANIA_NATIVE_GPU_ROLLING_IMPORTS_DRAINED=true"):
             self.assertIn(marker,GUEST)
         self.assertIn("MELANIA_QEMU_GPU_ROLLING_IMPORTS_PASS=true",HOST)
+
+    def test_live_gpu_composition_precedes_opaque_readback(self):
+        compose=GPU.split("fn compose_client_texture_to_target(",1)[1].split(
+            "pub fn readback_qemu_client_bgra(",1)[0]
+        readback=GPU.split("pub fn readback_qemu_client_bgra(",1)[1].split(
+            "const QEMU_SCENE_BGRA",1)[0]
+        self.assertIn("frame.clear(Color32F::new(",compose)
+        self.assertIn("frame.render_texture_from_to(",compose)
+        self.assertIn("alpha composition requires an alpha-bearing client format",compose)
+        self.assertIn("texture,src,dest,&[dest],&[],Transform::Normal",compose)
+        self.assertLess(compose.index("frame.clear("),compose.index("frame.render_texture_from_to("))
+        self.assertLess(compose.index("frame.render_texture_from_to("),compose.index("frame.finish()"))
+        # The fence originates from this same renderer; require actual
+        # synchronous GL completion before dropping it or reading pixels.
+        self.assertNotIn("renderer.wait(&sync)",compose)
+        self.assertIn("renderer.with_context(",compose)
+        self.assertIn("gl.Finish();",compose)
+        self.assertIn("gl.GetError()",compose)
+        self.assertIn("if gl_error!=0",compose)
+        self.assertLess(compose.index("frame.finish()"),compose.index("renderer.with_context("))
+        self.assertLess(compose.index("renderer.with_context("),compose.index("gl.Finish();"))
+        self.assertLess(compose.index("if gl_error!=0"),compose.index("drop(sync)"))
+        self.assertLess(compose.index("drop(sync)"),compose.index('STAGE=fence_completed'))
+        self.assertLess(compose.index("gl.Finish();"),compose.index("gl.GetError()"))
+        self.assertLess(compose.index("if gl_error!=0"),compose.index('STAGE=fence_completed'))
+        self.assertNotIn("sync.wait()",compose)
+        self.assertIn("renderer.create_buffer(",readback)
+        self.assertLess(readback.index("compose_client_texture_to_target("),
+                        readback.index("renderer.copy_framebuffer(&target,"))
+        self.assertIn("flipped,Fourcc::Xrgb8888)",readback)
+        self.assertNotIn("renderer.copy_texture(texture,",readback)
+        self.assertIn("MELANIA_NATIVE_CLIENT_DMABUF_GLES_COMPOSITED=360x224",GUEST)
+
+    def test_gpu_sync_diagnostics_distinguish_wait_context_and_finish(self):
+        compose=GPU.split("fn compose_client_texture_to_target(",1)[1].split(
+            "pub fn readback_qemu_client_bgra(",1)[0]
+        markers=(
+            "STAGE=fence_wait_entered",
+            "GLES_SYNC=same_context_finish",
+            "renderer.with_context(",
+            "GLES_SYNC=gl_finish_entered",
+            "gl.Finish();",
+            "GLES_SYNC=gl_finish_returned",
+            "gl.GetError()",
+            "GLES_SYNC=context_returned",
+            "if gl_error!=0",
+            "drop(sync)",
+            "STAGE=fence_completed",
+        )
+        offsets=[compose.index(marker) for marker in markers]
+        self.assertEqual(offsets,sorted(set(offsets)))
+
+    def test_full_cover_opaque_uses_checked_gpu_blit_not_shader_or_cpu_readback(self):
+        opaque=GPU.split("fn compose_opaque_client_texture_to_target(",1)[1].split(
+            "fn validate_gpu_composition_format(",1)[0]
+        readback=GPU.split("pub fn readback_qemu_client_bgra(",1)[1].split(
+            "const QEMU_SCENE_BGRA",1)[0]
+        for marker in ("Fourcc::Xrgb8888 | Fourcc::Xbgr8888",
+                       "texture.width()!=360 || texture.height()!=224",
+                       "renderer.bind(&mut source_texture)",
+                       "renderer.blit(&source,target,region,region,TextureFilter::Nearest)",
+                       "gl.Finish();","gl.GetError()","if gl_error!=0","drop(source)",
+                       "GLES_OPAQUE_BLIT=complete"):
+            self.assertIn(marker,opaque)
+        offsets=[opaque.index(m) for m in (
+            "renderer.bind(&mut source_texture)","renderer.blit(",
+            "gl.Finish();","gl.GetError()","if gl_error!=0","drop(source)",
+            "GLES_OPAQUE_BLIT=complete")]
+        self.assertEqual(offsets,sorted(set(offsets)))
+        self.assertNotIn("frame.render_texture_from_to(",opaque)
+        self.assertNotIn("copy_texture(",opaque)
+        self.assertIn("if matches!(source_format,Fourcc::Xrgb8888 | Fourcc::Xbgr8888)",readback)
+        self.assertLess(readback.index("compose_opaque_client_texture_to_target("),
+                        readback.index("renderer.copy_framebuffer(&target,"))
+        self.assertIn("GLES_ALPHA_DRAW=complete",GUEST)
+        self.assertIn("GLES_OPAQUE_BLIT=complete",GUEST)
+        self.assertIn("gpu_client_missing_real_alpha_draw_and_opaque_GPU_blit",GUEST)
+
+    def test_composited_framebuffer_lifetime_is_bounded_per_frame(self):
+        readback=GPU.split("pub fn readback_qemu_client_bgra(",1)[1].split(
+            "const QEMU_SCENE_BGRA",1)[0]
+        self.assertIn("let mut composed:GlesRenderbuffer=renderer.create_buffer(",readback)
+        self.assertEqual(readback.count("renderer.bind(&mut composed)"),1)
+        self.assertNotIn("renderer.copy_texture(",readback)
+        self.assertEqual(readback.count("renderer.cleanup_texture_cache()"),2)
+        self.assertLess(readback.index("renderer.cleanup_texture_cache()"),
+                        readback.index("renderer.create_buffer("))
+        self.assertLess(readback.index("convert_rgba_readback_to_bgra(mapped"),
+                        readback.rindex("renderer.cleanup_texture_cache()"))
+        self.assertIn('MELANIA_NATIVE_CLIENT_DMABUF_GLES_STAGE=complete',GUEST)
+        self.assertIn("gpu_client_missing_two_completed_GLES_compositions",GUEST)
 
     def test_real_gpu_argb_alpha_is_verified_by_kernel_presenter(self):
         self.assertIn("Color32F::new(0.165,0.09,0.365,0.5)",CLIENT)
