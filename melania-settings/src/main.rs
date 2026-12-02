@@ -332,6 +332,7 @@ fn build_ui(
     appearance.append(&icon_row);
     appearance.append(&section("Effetti visivi"));
     appearance.append(&text("Intensità vetro (trasparenza)", "settings-row-title"));
+    appearance.append(&text("Trasparenza disponibile; sfocatura GPU nativa in sviluppo, sperimentale nel compositore nested.", "settings-row-description"));
     let blur = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
     blur.set_value(prefs.borrow().blur_strength as f64);
     blur.add_css_class("settings-intensity");
