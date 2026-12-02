@@ -33,6 +33,48 @@ use wayland_protocols::xdg::shell::client::{
 const W:usize=360;
 const H:usize=224;
 
+// Keep producer and callback validation on the same frame budget. These
+// are disposable-VM fixtures, not a native-session readiness claim.
+fn gpu_fixture_frame_count(persistent:bool,recovery_shm:bool,recovery_mixed:bool,finite:u32)->u32 {
+    if recovery_shm || recovery_mixed {12} else if persistent {48} else {finite}
+}
+
+fn gpu_fixture_uses_shm(mixed_shm:bool,recovery_shm:bool,recovery_mixed:bool,gpu_index:u32)->bool {
+    mixed_shm && (recovery_shm ||
+        (recovery_mixed && matches!(gpu_index%4,0|3)) ||
+        (!recovery_mixed && gpu_index%4==3))
+}
+
+#[cfg(test)]
+mod gpu_fixture_tests {
+    use super::{gpu_fixture_frame_count,gpu_fixture_uses_shm};
+
+    #[test]
+    fn budgets_preserve_finite_persistent_and_recovery_contracts() {
+        for finite in [1,2,12] {
+            assert_eq!(gpu_fixture_frame_count(false,false,false,finite),finite);
+        }
+        assert_eq!(gpu_fixture_frame_count(true,false,false,12),48);
+        assert_eq!(gpu_fixture_frame_count(true,true,false,12),12);
+        assert_eq!(gpu_fixture_frame_count(true,false,true,12),12);
+    }
+
+    #[test]
+    fn transport_schedule_preserves_dma_only_mixed_and_both_recovery_sequences() {
+        let shm_indices=|mixed,all_shm,recovery,count| {
+            (1..=count).filter(|&i|gpu_fixture_uses_shm(mixed,all_shm,recovery,i)).collect::<Vec<_>>()
+        };
+        assert!(shm_indices(false,false,false,48).is_empty());
+        assert_eq!(shm_indices(true,false,false,48),vec![3,7,11,15,19,23,27,31,35,39,43,47]);
+        assert_eq!(shm_indices(true,true,false,12),(1..=12).collect::<Vec<_>>());
+        assert_eq!(shm_indices(true,false,true,12),vec![3,4,7,8,11,12]);
+        // Recovery modes must never bypass the mixed transport gate.
+        assert!(shm_indices(false,true,false,12).is_empty());
+        assert!(shm_indices(false,false,true,12).is_empty());
+    }
+}
+
+
 #[derive(Default)]
 struct Client {
     compositor:Option<wl_compositor::WlCompositor>,
@@ -308,7 +350,7 @@ fn exercise_real_client_dmabuf(
         (!recovery_mixed || recovery_shm || !mixed_shm || !persistent_gpu) {
         return Err("mixed recovery fixture requires persistent retained mixed client".into());
     }
-    let gpu_frames=if recovery_shm || recovery_mixed {12} else if persistent_gpu {48} else {gpu_frames};
+    let gpu_frames=gpu_fixture_frame_count(persistent_gpu,recovery_shm,recovery_mixed,gpu_frames);
 
     // VirtIO's GBM allocator uses DRM_IOCTL_MODE_CREATE_DUMB on the
     // unprivileged primary device. It never acquires DRM_MASTER; only the
@@ -348,9 +390,7 @@ fn exercise_real_client_dmabuf(
         // Two consecutive SHM commits drain the old context's import
         // retirement ledger. At frame four the scene contains two SHM
         // and two DMA windows; subsequent commits use the new renderer.
-        if mixed_shm && (recovery_shm ||
-            (recovery_mixed && matches!(gpu_index%4,0|3)) ||
-            (!recovery_mixed && gpu_index%4==3)) {
+        if gpu_fixture_uses_shm(mixed_shm,recovery_shm,recovery_mixed,gpu_index) {
             let slot=melania_native::window_placement::RETAINED_GPU_PROBE_SLOTS[fixture_index as usize];
             let probe=if slot==1 {xdg_surface.clone()} else {extra_surfaces[(slot-2) as usize].clone()};
             let [r,g,b]=melania_native::window_placement::retained_gpu_probe_rgb(u64::from(fixture_index))
@@ -792,7 +832,7 @@ fn main()->Result<(),Box<dyn Error>> {
         if std::env::var("MELANIA_QEMU_PERSISTENT_DIRECT_GPU_CLIENT").as_deref()==Ok("YES_QEMU_VM") {
             let recovery_shm=std::env::var("MELANIA_QEMU_SHM_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
             let recovery_mixed=std::env::var("MELANIA_QEMU_MIXED_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
-            let expected=if recovery_shm || recovery_mixed {12}else{48};
+            let expected=gpu_fixture_frame_count(true,recovery_shm,recovery_mixed,12);
             if state.frame_done_count!=expected {return Err("persistent GPU client did not complete expected real callbacks".into());}
             // Destroy four roles in one client flush. The compositor must
             // serialize four independent reserved GPU removal receipts.
