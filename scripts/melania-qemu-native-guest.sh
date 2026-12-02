@@ -3620,11 +3620,21 @@ if [[ "${MELANIA_QEMU_CLIENT_GLES_GDB:-}" == YES_QEMU_VM ]]; then
   gpu_client_command=(gdb --batch --return-child-result
     -ex 'set pagination off' -ex 'set confirm off'
     -ex 'set debuginfod enabled off'
-    -ex 'run'
+    -ex 'run --experimental-wayland-seat < /dev/tty1'
     -ex 'thread apply all bt full'
     --args "$continuous_server" --experimental-wayland-seat)
   gpu_client_timeout=120
 fi
+case "${MELANIA_QEMU_CLIENT_GLES_LP_SERIAL:-}" in
+  '') ;;
+  YES_QEMU_VM)
+    # Mesa documents LP_NUM_THREADS=0 as disabling raster worker threads.
+    # This is an A/B diagnostic, not a production fix or a skipped frame.
+    gpu_client_command=(env LP_NUM_THREADS=0 "${gpu_client_command[@]}")
+    echo 'MELANIA_QEMU_CLIENT_GLES_LP_SERIAL_DIAGNOSTIC=true'
+    ;;
+  *) fatal 'gpu_client_invalid_llvmpipe_serial_opt_in' ;;
+esac
 gpu_client_server_log="$(mktemp -t melania-gpu-client-kms-server-XXXXXX)"
 gpu_client_client_log="$(mktemp -t melania-gpu-client-kms-client-XXXXXX)"
 MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \

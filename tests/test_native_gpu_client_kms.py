@@ -550,6 +550,45 @@ class RealClientDmabufToKms(unittest.TestCase):
             self.assertIn(marker,GUEST)
         self.assertIn("MELANIA_QEMU_GPU_ROLLING_IMPORTS_PASS=true",HOST)
 
+    def test_guest_overlay_resized_before_cloud_init(self):
+        create = HOST.index('qemu-img create -q -f qcow2')
+        resize = HOST.index('qemu-img resize -q overlay.qcow2 +4G')
+        cloud = HOST.index('#cloud-config')
+        self.assertLess(create, resize)
+        self.assertLess(resize, cloud)
+        self.assertIn('devices: ["/"]', HOST)
+        self.assertIn('resize_rootfs: true', HOST)
+
+    def test_legacy_gles_debugger_is_disposable_guest_opt_in(self):
+        self.assertIn('case "${MELANIA_QEMU_CLIENT_GLES_GDB:-}" in',HOST)
+        self.assertIn("gdb_package='  - gdb'",HOST)
+        self.assertIn("gdb_env='MELANIA_QEMU_CLIENT_GLES_GDB=YES_QEMU_VM '",HOST)
+        self.assertIn('invalid GLES guest debugger opt-in',HOST)
+        self.assertIn('$gdb_package',HOST)
+        self.assertIn('${gdb_env}bash /usr/local/sbin/melania-qemu-native-guest.sh',HOST)
+        self.assertIn('gles_guest_backtrace:',CI)
+        self.assertIn('default: false',CI)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.gles_guest_backtrace",CI)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository",CI)
+        self.assertIn("github.head_ref == 'diagnostics/gles-guest-backtrace-opt-in-20261125'",CI)
+        self.assertIn('--timeout 2050 > "$report/qmp-real-xdg-popup.log"',HOST)
+        self.assertIn('timeout --signal=TERM --kill-after=10s 2050s',HOST)
+        self.assertIn("gpu_client_command=(gdb --batch --return-child-result",GUEST)
+        self.assertIn("run --experimental-wayland-seat < /dev/tty1",GUEST)
+        self.assertIn("thread apply all bt full",GUEST)
+
+    def test_llvmpipe_serial_diagnostic_is_explicit_and_scoped(self):
+        flag="MELANIA_QEMU_CLIENT_GLES_LP_SERIAL"
+        self.assertIn('case "${'+flag+':-}" in',HOST)
+        self.assertIn('invalid GLES llvmpipe serial diagnostic opt-in',HOST)
+        self.assertIn(flag+'=YES_QEMU_VM ',HOST)
+        self.assertIn('case "${'+flag+':-}" in',GUEST)
+        self.assertEqual(GUEST.count('LP_NUM_THREADS=0 "'),1)
+        self.assertIn('gpu_client_command=(env LP_NUM_THREADS=0 "${gpu_client_command[@]}")',GUEST)
+        self.assertIn(flag+'_DIAGNOSTIC=true',GUEST)
+        self.assertIn(flag+':',CI)
+        self.assertIn("github.head_ref == 'diagnostics/gles-guest-backtrace-opt-in-20261125'",CI)
+
     def test_live_gpu_composition_precedes_opaque_readback(self):
         compose=GPU.split("fn compose_client_texture_to_target(",1)[1].split(
             "pub fn readback_qemu_client_bgra(",1)[0]
