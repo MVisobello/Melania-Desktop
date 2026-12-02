@@ -45,9 +45,29 @@ fn gpu_fixture_uses_shm(mixed_shm:bool,recovery_shm:bool,recovery_mixed:bool,gpu
         (!recovery_mixed && gpu_index%4==3))
 }
 
+// xdg_toplevel.configure is only a proposal until its own xdg_surface
+// configure arrives. A different role must not consume this proposal.
+fn accept_gpu_resize_configure<T:PartialEq>(target:Option<&T>,surface:&T,
+    pending:&mut Option<(i32,i32)>)->Option<(i32,i32)> {
+    if target==Some(surface) {pending.take()} else {None}
+}
+
 #[cfg(test)]
 mod gpu_fixture_tests {
-    use super::{gpu_fixture_frame_count,gpu_fixture_uses_shm};
+    use super::{gpu_fixture_frame_count,gpu_fixture_uses_shm,accept_gpu_resize_configure};
+
+    #[test]
+    fn resize_ack_only_consumes_the_target_roles_pending_dimensions() {
+        let mut pending=Some((446,268));
+        assert_eq!(accept_gpu_resize_configure(Some(&1),&2,&mut pending),None);
+        assert_eq!(pending,Some((446,268)));
+        assert_eq!(accept_gpu_resize_configure(None,&1,&mut pending),None);
+        assert_eq!(pending,Some((446,268)));
+        assert_eq!(accept_gpu_resize_configure(Some(&1),&1,&mut pending),Some((446,268)));
+        assert_eq!(accept_gpu_resize_configure(Some(&1),&1,&mut pending),None);
+        pending=Some((466,280));
+        assert_eq!(accept_gpu_resize_configure(Some(&1),&1,&mut pending),Some((466,280)));
+    }
 
     #[test]
     fn budgets_preserve_finite_persistent_and_recovery_contracts() {
@@ -95,6 +115,8 @@ struct Client {
     gpu_move_target:Option<(wl_surface::WlSurface,xdg_toplevel::XdgToplevel)>,
     gpu_move_requested:bool,
     gpu_resize_requested:bool,
+    gpu_resize_target:Option<xdg_surface::XdgSurface>,
+    gpu_resize_pending_size:Option<(i32,i32)>,
     gpu_resize_size:Option<(i32,i32)>,
     gpu_resize_configured:bool,
     xdg_acked:bool,
@@ -230,8 +252,12 @@ impl Dispatch<xdg_surface::XdgSurface,()> for Client {
         if let xdg_surface::Event::Configure{serial}=event {
             surface.ack_configure(serial);
             state.xdg_acked=true;
-            if state.gpu_resize_requested && state.gpu_resize_size.is_some() {
-                state.gpu_resize_configured=true;
+            if state.gpu_resize_requested {
+                if let Some(size)=accept_gpu_resize_configure(state.gpu_resize_target.as_ref(),surface,
+                    &mut state.gpu_resize_pending_size) {
+                    state.gpu_resize_size=Some(size);
+                    state.gpu_resize_configured=true;
+                }
             }
         }
     }
@@ -241,7 +267,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel,()> for Client {
              _:&(),_:&Connection,_:&QueueHandle<Self>){
         if state.gpu_resize_requested && state.gpu_move_target.as_ref().is_some_and(|(_,role)|role==top) {
             if let xdg_toplevel::Event::Configure{width,height,..}=event {
-                if width>0 && height>0 {state.gpu_resize_size=Some((width,height));}
+                state.gpu_resize_pending_size=(width>0 && height>0).then_some((width,height));
             }
         }
     }
@@ -795,6 +821,7 @@ fn main()->Result<(),Box<dyn Error>> {
     toplevel.set_title("Melania QEMU continuous real Wayland client".into());
     if state.gpu_seat.is_some() {
         state.gpu_move_target=Some((surface.clone(),toplevel.clone()));
+        state.gpu_resize_target=Some(xdg.clone());
     }
     surface.commit();
     for _ in 0..5 {

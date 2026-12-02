@@ -536,6 +536,16 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_GPU_XDG_RESIZE_PIXELS_VERIFIED=20",GUEST)
         self.assertIn("MELANIA_QEMU_GPU_XDG_RESIZE_PASS=true",HOST)
 
+    def test_gpu_resize_client_only_accepts_dimensions_on_matching_xdg_surface(self):
+        surface=CLIENT.split("impl Dispatch<xdg_surface::XdgSurface,()>",1)[1].split("impl Dispatch<xdg_toplevel::XdgToplevel,()>",1)[0]
+        top=CLIENT.split("impl Dispatch<xdg_toplevel::XdgToplevel,()>",1)[1].split("impl Dispatch<wl_compositor::WlCompositor,()>",1)[0]
+        self.assertIn("state.gpu_resize_target=Some(xdg.clone());",CLIENT)
+        self.assertIn("state.gpu_resize_pending_size=",top)
+        self.assertNotIn("state.gpu_resize_size=",top)
+        self.assertLess(surface.index("surface.ack_configure(serial)"),surface.index("accept_gpu_resize_configure(state.gpu_resize_target.as_ref(),surface,"))
+        self.assertLess(surface.index("accept_gpu_resize_configure("),surface.index("state.gpu_resize_size=Some(size)"))
+        self.assertIn("resize_ack_only_consumes_the_target_roles_pending_dimensions",CLIENT)
+
     def test_live_gpu_resize_serializes_real_configures_and_held_ack(self):
         self.assertIn("self.gpu_resize_motion(point,false)",BRIDGE)
         self.assertIn("self.gpu_resize_motion(point,true)",BRIDGE)
