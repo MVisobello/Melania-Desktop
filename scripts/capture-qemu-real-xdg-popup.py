@@ -171,8 +171,10 @@ def main()->int:
     qmp_mouse(args.qmp,"press")
     # Keep the physical button depressed until the compositor authenticates
     # xdg_popup.grab against the exact wl_pointer press serial.
-    wait_marker(args.serial,"MELANIA_NATIVE_XDG_POPUP_GRAB_GRANTED=true",deadline)
-    qmp_mouse(args.qmp,"release")
+    try:
+        wait_marker(args.serial,"MELANIA_NATIVE_XDG_POPUP_GRAB_GRANTED=true",deadline)
+    finally:
+        qmp_mouse(args.qmp,"release")
     print("MELANIA_QEMU_XDG_POPUP_REAL_USB_GRAB=true",flush=True)
     wait_marker(args.serial,"MELANIA_NATIVE_REAL_POPUP_CONFIGURE_ACK=280,115 180x100",deadline)
     wait_marker(args.serial,"MELANIA_NATIVE_XDG_POPUP_CLIENT_BUFFER_ACCEPTED=180x100",deadline)
@@ -181,9 +183,11 @@ def main()->int:
     capture_until(args.qmp,args.popup,True,min(deadline,time.monotonic()+5))
     print("MELANIA_QEMU_XDG_POPUP_REAL_CRTC_PIXELS=true",flush=True)
     qmp_key(args.qmp,"esc",True)
-    wait_marker(args.serial,"MELANIA_NATIVE_XDG_POPUP_ESCAPE_DISMISSED=2",deadline)
-    wait_marker(args.serial,"MELANIA_NATIVE_REAL_POPUP_CLIENT_POPUP_DONE_AFTER_ESCAPE=true",deadline)
-    qmp_key(args.qmp,"esc",False)
+    try:
+        wait_marker(args.serial,"MELANIA_NATIVE_XDG_POPUP_ESCAPE_DISMISSED=2",deadline)
+        wait_marker(args.serial,"MELANIA_NATIVE_REAL_POPUP_CLIENT_POPUP_DONE_AFTER_ESCAPE=true",deadline)
+    finally:
+        qmp_key(args.qmp,"esc",False)
     print("MELANIA_QEMU_XDG_POPUP_USB_ESC_POPUP_DONE=true",flush=True)
     wait_marker(args.serial,"MELANIA_NATIVE_REAL_POPUP_CLIENT_DESTROYED=true",deadline)
     wait_marker(args.serial,"MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=3",deadline)

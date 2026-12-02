@@ -9,12 +9,28 @@ set -euo pipefail
 : "${LABWC_PID:?}"
 BIN="$MELANIA_BIN_DIR"
 
+# labwc exports its own XWayland DISPLAY to the startup command. If the
+# backend is missing, never let a nested application fall back to the host X11.
+if [[ -n "${MELANIA_HOST_X11_DISPLAY:-}" && "${DISPLAY:-}" == "$MELANIA_HOST_X11_DISPLAY" ]]; then
+  unset DISPLAY
+fi
+unset MELANIA_HOST_X11_DISPLAY
+activation_vars=(WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP)
+if [[ -n "${DISPLAY:-}" ]]; then
+  # GTK prefers Wayland and may fall back to the session's XWayland.
+  export GDK_BACKEND=wayland,x11
+  activation_vars+=(DISPLAY)
+else
+  export GDK_BACKEND=wayland
+fi
+activation_vars+=(GDK_BACKEND)
+
 # The portal environment belongs only to this private Melania login.
 # Nested previews must not modify the host systemd user manager.
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-  dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP || true
+  dbus-update-activation-environment "${activation_vars[@]}" || true
   if [[ "${MELANIA_NESTED_SESSION:-0}" != 1 ]]; then
-    dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP || true
+    dbus-update-activation-environment --systemd "${activation_vars[@]}" || true
   fi
 fi
 if [[ ! -x "$BIN/melania-session-supervisor" ]]; then

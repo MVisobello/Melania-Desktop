@@ -19,8 +19,9 @@ class NativeReusedGpuStaging111(unittest.TestCase):
         self.assertIn("let mut have_prior_pixels=false;",setup)
         self.assertNotIn("vec![0u8;W*H*4]",render)
         self.assertNotIn("prior_pixels=Some(pixels)",render)
-        self.assertIn("read_finite_exact_guarded(",render)
-        self.assertIn("&mut stream,&mut pixels,",render)
+        self.assertRegex(render, r"read_finite_exact_guarded\(\s*&mut stream,&mut pixels,\s*"
+                         r'finite_deadline\.ok_or\("finite GPU pixel deadline missing"\)\?,\s*&mut verify_read_drm,')
+        self.assertIn("read.read_payload_guarded(&mut stream,&mut pixels,&mut verify_read_drm)?;",render)
 
     def test_swap_only_after_verified_kernel_scanout_and_client_ack(self):
         code=GPU[GPU.index("pub fn qemu_wayland_gpu_scene_stream("):]

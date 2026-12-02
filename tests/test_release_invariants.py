@@ -32,21 +32,29 @@ class ReleaseInvariants(unittest.TestCase):
         for token in ['init_layer_shell()', 'fn start_window', 'fn quick_window', 'fn taskbar']:
             self.assertIn(token, source)
 
-    def test_panel_defers_external_quick_probes_until_mapped(self):
+    def test_panel_defers_external_quick_probes_until_revealed(self):
         panel = (ROOT/'melania-panel/src/main.rs').read_text()
         binary = panel.split('fn binary(', 1)[1].split('fn slider(', 1)[0]
         slider = panel.split('fn slider(', 1)[1].split('fn quick_window(', 1)[0]
-        self.assertIn('b.connect_map(move |button|', binary)
-        self.assertIn('scale.connect_map(move |_|', slider)
+        quick = panel.split('fn quick_window(', 1)[1].split('/// Metadata-only', 1)[0]
+        reveal = panel.split('fn present_popup_surface(', 1)[1].split('fn toggle_surface(', 1)[0]
+        self.assertIn('if !was_open', reveal)
+        self.assertIn('w.lookup_action("refresh-quick-controls")', reveal)
+        self.assertIn('refresh_action.connect_activate(move |_,_|{for refresh in refreshers.iter(){refresh();}})', quick)
+        self.assertNotIn('w.connect_map', quick)
+        self.assertIn('Rc::new(move ||', binary)
+        self.assertIn('Rc::new(move ||', slider)
+        self.assertIn('if busy.replace(true){return;}', binary)
+        self.assertIn('if busy.replace(true){return;}', slider)
         self.assertIn('MELANIA_PANEL_STAGE=taskbar_presented', panel)
         self.assertIn('fn quick_service_async<T: Send', panel)
         self.assertIn('std::sync::mpsc::channel()', panel)
-        self.assertIn('quick_service_async(title, move || getter()', binary)
-        self.assertIn('quick_service_async(title, move || get()', slider)
+        self.assertIn('quick_service_async(title,getter,move |result|', binary)
+        self.assertIn('quick_service_async(title,get,move |result|', slider)
         self.assertNotIn('match getter() {', binary)
         self.assertNotIn('let value=get().ok()', slider)
         # The outer Gtk mapping callbacks are not allowed to block on D-Bus.
-        self.assertIn('let current=getter()?;', binary)
+        self.assertIn('let requested=!getter()?;', binary)
         services=(ROOT/'melania-services/src/lib.rs').read_text()
         self.assertIn('SERVICE_COMMAND_TIMEOUT', services)
         self.assertIn('Command::new("timeout")', services)

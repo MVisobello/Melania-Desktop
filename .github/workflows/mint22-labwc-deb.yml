@@ -1,0 +1,91 @@
+name: Melania Mint 22 Zena Debian preview
+on:
+  pull_request:
+    paths:
+      - scripts/package-labwc-deb.py
+      - scripts/smoke-melania-labwc.sh
+      - scripts/melania-labwc-*
+      - melania-panel/**
+      - melania-notify-core/**
+      - melania-services/**
+      - integration/labwc/**
+      - scripts/build-mint-layer-shell.sh
+      - .github/workflows/mint22-labwc-deb.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build and preview test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config build-essential dpkg-dev libgtk-4-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libx11-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libdbus-1-dev libinput-dev labwc wlrctl dbus-x11 xvfb xauth xwayland xterm scrot python3-pil git meson ninja-build wayland-protocols
+      - name: Build pinned private GTK4 layer shell
+        run: |
+          bash scripts/build-mint-layer-shell.sh "$GITHUB_WORKSPACE/target/mint-runtime"
+          echo "PKG_CONFIG_PATH=$GITHUB_WORKSPACE/target/mint-runtime/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/target/mint-runtime/lib" >> "$GITHUB_ENV"
+      - name: Build all required labwc components
+        run: cargo build -p melania-panel -p melania-desktop-surface -p melania-files -p melania-settings -p melania-services -p melania-notifyd -p melania-notifyctl
+      - name: Build Debian package with versioned runtime dependencies
+        run: python3 scripts/package-labwc-deb.py --commit "$(git rev-parse HEAD)" --output reports/labwc-deb --gtk-layer-shell-lib "$PWD/target/mint-runtime/lib/libgtk4-layer-shell.so.1.0.4" --gtk-layer-shell-license "$PWD/target/mint-runtime/share/licenses/gtk4-layer-shell/LICENSE"
+      - name: Inspect payload and test install and removal on disposable runner
+        run: |
+          set -euo pipefail
+          deb=$(find "$PWD/reports/labwc-deb" -maxdepth 1 -name '*.deb' -type f)
+          test -n "$deb"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb" > reports/labwc-deb/contents.txt
+          ! grep -Eq '\./usr/share/(wayland-sessions|xsessions)/|\./etc/' reports/labwc-deb/contents.txt
+          test "$(dpkg-deb -f "$deb" Package)" = melania-desktop-preview
+          unset LD_LIBRARY_PATH PKG_CONFIG_PATH MELANIA_LAYER_LIB_DIR
+          ! dpkg-deb -f "$deb" Depends | grep -q 'libgtk4-layer-shell0'
+          grep -q '/target/melania-labwc-session/lib/libgtk4-layer-shell.so.0$' reports/labwc-deb/contents.txt
+          grep -q '/gtk4-layer-shell.LICENSE$' reports/labwc-deb/contents.txt
+          before=$(mktemp)
+          after=$(mktemp)
+          find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$before" || true
+          sudo apt-get install -y "$deb"
+          trap 'sudo apt-get remove -y melania-desktop-preview' EXIT
+          bash /usr/lib/melania-desktop-preview/scripts/melania-labwc-session --check
+          python3 /usr/lib/melania-desktop-preview/scripts/stage-melania-labwc-session.py --bin /usr/lib/melania-desktop-preview/target/debug --verify
+          private=/usr/lib/melania-desktop-preview/target/melania-labwc-session/lib
+          test -f "$private/libgtk4-layer-shell.so.0"
+          LD_LIBRARY_PATH="$private" ldd /usr/lib/melania-desktop-preview/target/debug/melania-panel | grep -F "$private/libgtk4-layer-shell.so.0"
+          echo MELANIA_MINT_PRIVATE_LAYER_SHELL_PASS=true
+          test -x /usr/bin/melania-desktop-preview
+          bash scripts/smoke-melania-labwc.sh --installed-preview 2>&1 | tee reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_NESTED_SESSION_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true$" reports/labwc-deb/installed-session.log
+          grep -q "^MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true$" reports/labwc-deb/installed-session.log
+          cp reports/melania-labwc-live-session.png reports/melania-labwc-session.log reports/labwc-deb/
+          sudo apt-get remove -y melania-desktop-preview
+          trap - EXIT
+          test ! -e /usr/bin/melania-desktop-preview
+          test ! -e /usr/lib/melania-desktop-preview
+          find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$after" || true
+          cmp "$before" "$after"
+          (cd reports/labwc-deb && sha256sum *.deb > SHA256SUMS)
+          echo MELANIA_DEB_INSTALL_REMOVE_PASS=true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: melania-mint22-installed-session-diagnostics
+          path: |
+            reports/labwc-deb/installed-session.log
+            reports/melania-labwc-session.log
+            reports/melania-labwc-live-session.png
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: melania-labwc-deb-mint22-zena-amd64
+          path: reports/labwc-deb/
+          if-no-files-found: error

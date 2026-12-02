@@ -194,6 +194,51 @@ class LabwcStandaloneSession(unittest.TestCase):
             finally:
                 stage.STAGE=origin
 
+    def test_stage_rejects_redirected_destinations_before_any_write(self):
+        with tempfile.TemporaryDirectory() as temp:
+            origin=stage.STAGE
+            stage.STAGE=Path(temp)/"staging"
+            try:
+                binaries=Path(temp)/"bin"
+                outside=Path(temp)/"outside"
+                outside.mkdir()
+                victim=outside/"victim"
+                victim.write_text("unchanged")
+                paths=list(stage.entries(binaries))
+                paths[1].parent.mkdir(parents=True)
+                paths[1].symlink_to(victim)
+                with self.assertRaises(ValueError):
+                    stage.stage(binaries)
+                self.assertFalse(paths[0].exists())
+                self.assertEqual(victim.read_text(),"unchanged")
+                paths[1].unlink()
+                paths[1].parent.rmdir()
+                paths[1].parent.symlink_to(outside,target_is_directory=True)
+                with self.assertRaises(ValueError):
+                    stage.stage(binaries)
+                self.assertFalse(paths[0].exists())
+                self.assertEqual(list(outside.iterdir()),[victim])
+            finally:
+                stage.STAGE=origin
+
+    def test_stage_replaces_hardlink_without_modifying_external_inode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            origin=stage.STAGE
+            stage.STAGE=Path(temp)/"staging"
+            try:
+                binaries=Path(temp)/"bin"
+                victim=Path(temp)/"victim"
+                victim.write_text("unchanged")
+                paths=list(stage.entries(binaries))
+                paths[1].parent.mkdir(parents=True)
+                os.link(victim,paths[1])
+                stage.stage(binaries)
+                self.assertEqual(victim.read_text(),"unchanged")
+                self.assertNotEqual(victim.stat().st_ino,paths[1].stat().st_ino)
+                self.assertEqual(stage.verify_stage(binaries),paths)
+            finally:
+                stage.STAGE=origin
+
     def test_no_automatic_host_install_or_cinnamon_replacement(self):
         self.assertIn("--nested-test",SESSION)
         self.assertIn("--run",SESSION)
@@ -229,6 +274,55 @@ class LabwcStandaloneSession(unittest.TestCase):
         self.assertIn("MELANIA_LABWC_REAL_TASKBAR_CLOSE_PASS=true",source)
         self.assertIn("grep -q '^MELANIA_LABWC_REAL_TASKBAR_CLOSE_PASS=true$'",ci)
 
+    def test_xwayland_is_guest_scoped_and_real_client_is_required(self):
+        self.assertIn('export MELANIA_HOST_X11_DISPLAY="${DISPLAY:-}"',SESSION)
+        self.assertIn('"${DISPLAY:-}" == "$MELANIA_HOST_X11_DISPLAY"',SUPERVISOR)
+        self.assertIn('unset DISPLAY',SUPERVISOR)
+        self.assertIn('export GDK_BACKEND=wayland,x11',SUPERVISOR)
+        self.assertIn('activation_vars+=(DISPLAY)',SUPERVISOR)
+        smoke=(ROOT/"scripts/smoke-melania-labwc.sh").read_text()
+        self.assertIn('guest.split(".")[0] != host.split(".")[0]',smoke)
+        self.assertIn('subprocess.Popen(["xterm","-title",title',smoke)
+        self.assertIn('while probe_ids() or client.poll() is None:',smoke)
+        ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
+        for proof in ("MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true",
+                      "MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true"):
+            self.assertIn(proof,smoke)
+            self.assertIn("grep -q '^"+proof+"$'",ci)
+
+    def test_installed_preview_uses_exact_dpkg_payload_and_real_launcher(self):
+        smoke=(ROOT/"scripts/smoke-melania-labwc.sh").read_text()
+        self.assertIn("ROOT=/usr/lib/melania-desktop-preview",smoke)
+        self.assertIn("launch=(/usr/bin/melania-desktop-preview)",smoke)
+        self.assertIn("package_commit_mismatch",smoke)
+        self.assertIn('readlink -f "/proc/$panel_pid/exe"',smoke)
+        self.assertIn("MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true",smoke)
+        package=(ROOT/"scripts/package-labwc-deb.py").read_text()
+        self.assertIn('"melania-notifyctl"',package)
+        self.assertIn("labwc, wlrctl, xwayland",package)
+        ci=(ROOT/".github/workflows/labwc-deb-preview.yml").read_text()
+        self.assertIn("bash scripts/smoke-melania-labwc.sh --installed-preview",ci)
+        self.assertIn("MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true",ci)
+        self.assertIn("MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true",ci)
+        self.assertLess(ci.index("sudo apt-get install -y \"$deb\""),
+                        ci.index("bash scripts/smoke-melania-labwc.sh --installed-preview"))
+        self.assertLess(ci.index("bash scripts/smoke-melania-labwc.sh --installed-preview"),
+                        ci.index("\n          sudo apt-get remove -y melania-desktop-preview"))
+
+    def test_precompiled_labwc_artifact_covers_launcher_binaries_and_assets(self):
+        ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
+        prepare=ci.split("Prepare complete precompiled labwc checkout binaries",1)[1]
+        prepare=prepare.split("name: melania-labwc-binaries-ubuntu26.04-x86_64",1)[0]
+        names=SESSION.split("for name in melania-panel ",1)[1].split("; do",1)[0]
+        for name in ("melania-panel "+names).split():
+            self.assertIn(name,prepare)
+        self.assertIn("sha256sum melania-* COMMIT > SHA256SUMS",prepare)
+        self.assertIn("git rev-parse HEAD",prepare)
+        for relative in ("melania-config/src/lib.rs",
+                         "melania-desktop-surface/src/main.rs",
+                         "melania-panel/src/main.rs"):
+            self.assertIn('var_os("MELANIA_ROOT")',(ROOT/relative).read_text())
+    
     def test_labwc_shortcuts_and_isolated_config_are_well_formed(self):
         xml=ET.parse(ROOT/"integration/labwc/rc.xml").getroot()
         self.assertEqual(xml.tag,"labwc_config")

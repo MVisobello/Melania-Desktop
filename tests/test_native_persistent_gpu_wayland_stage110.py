@@ -36,9 +36,10 @@ class PersistentGpuWayland110(unittest.TestCase):
         self.assertIn("guard()?;",READER)
 
         self.assertIn("read.read_payload_guarded(&mut stream,&mut pixels,&mut verify_read_drm)?;",body)
-        self.assertIn("read_finite_exact_guarded(",body)
-        self.assertIn("&mut stream,&mut header,",body)
-        self.assertIn("&mut stream,&mut pixels,",body)
+        for buffer, label in (("header","header"),("pixels","pixel")):
+            self.assertRegex(body, r"read_finite_exact_guarded\(\s*&mut stream,&mut "+buffer+
+                r',\s*finite_deadline\.ok_or\("finite GPU '+label+
+                r' deadline missing"\)\?,\s*&mut verify_read_drm,')
         self.assertIn("stream.set_read_timeout(None)?;",READER)
         self.assertIn("Ok(0)=> {",READER)
         self.assertIn("stream.set_read_timeout(None)?;",READER)

@@ -31,6 +31,12 @@ fn wallpaper_path(prefs:&melania_config::Preferences)->PathBuf {
                 .map(|dir| dir.join("wallpaper.png"))
                 .filter(|path| path.is_file())
         })
+        .or_else(|| {
+            std::env::var_os("MELANIA_ROOT").map(PathBuf::from)
+                .filter(|root|root.is_absolute())
+                .map(|root|root.join("melania-desktop-surface/assets/wallpaper.png"))
+                .filter(|path|path.is_file())
+        })
         .unwrap_or_else(||PathBuf::from(WALLPAPER))
 }
 fn wallpaper_fit(value:&str)->gtk::ContentFit {

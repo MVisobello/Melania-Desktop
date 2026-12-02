@@ -908,8 +908,11 @@ fn spawn_nested_client(program: OsString, socket: &OsStr, control_path: &Path) -
         .env("XDG_CURRENT_DESKTOP", "Melania")
         .env("MELANIA_NESTED_SESSION", "1")
         .env("GDK_BACKEND", "wayland").spawn()?;
-    eprintln!("MELANIA_CLIENT_STARTED program={} pid={}",
+    // Format the entire marker before writing: GTK clients share this log,
+    // so fragmented formatting writes can interleave with Wayland diagnostics.
+    let marker=format!("MELANIA_CLIENT_STARTED program={} pid={}\n",
         program.to_string_lossy(), child.id());
+    let _=std::io::Write::write_all(&mut std::io::stderr(),marker.as_bytes());
     Ok((program, child))
 }
 

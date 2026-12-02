@@ -16,10 +16,9 @@ class NativeGpuWaylandScene109(unittest.TestCase):
     def test_gpu_input_is_actual_wayland_owned_composition_not_test_color(self):
         body=GPU[GPU.index("fn qemu_gpu_scene_stream("):]
         for marker in (
-            'read_finite_exact_guarded(',
-            '&mut stream,&mut header,',
+            'read_finite_exact_guarded(\n' + '                    &mut stream,&mut header,',
             'b"MLF1"',
-            '&mut stream,&mut pixels,',
+            'read_finite_exact_guarded(\n' + '                        &mut stream,&mut pixels,',
             'renderer.import_memory(',
             'Fourcc::Xrgb8888',
             'frame.render_texture_from_to(',

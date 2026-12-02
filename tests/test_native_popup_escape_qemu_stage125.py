@@ -8,7 +8,7 @@ import runpy
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[1]
 POLICY=(ROOT/"melania-native/src/native_popup_layout.rs").read_text()
@@ -285,6 +285,29 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
                       "state.keyboard_window_cycle.reset();",
                       "state.tab_keys.reset();"):
             self.assertIn(token,revoker)
+
+    def test_failed_popup_input_proof_releases_held_devices(self):
+        fn=runpy.run_path(str(ROOT/"scripts/capture-qemu-real-xdg-popup.py"))["main"]
+        args=SimpleNamespace(serial=Path("/serial"),qmp=Path("/qmp"),
+                             popup=Path("/popup"),cleared=Path("/cleared"),timeout=10)
+        for failure, expected_mouse, expected_key in (
+            ("MELANIA_NATIVE_XDG_POPUP_GRAB_GRANTED=true",
+             ["move","press","release"],[]),
+            ("MELANIA_NATIVE_XDG_POPUP_ESCAPE_DISMISSED=2",
+             ["move","press","release"],[True,False]),
+        ):
+            def wait(_serial,marker,_deadline):
+                if marker==failure:
+                    raise TimeoutError("missing real acknowledgement")
+            mouse,key=Mock(),Mock()
+            with patch.dict(fn.__globals__,{
+                "wait_marker":wait,"qmp_mouse":mouse,"qmp_key":key,
+                "capture_until":Mock(),
+            }), patch("argparse.ArgumentParser.parse_args",return_value=args):
+                with self.assertRaisesRegex(TimeoutError,"missing real acknowledgement"):
+                    fn()
+            self.assertEqual([c.args[1] for c in mouse.call_args_list],expected_mouse)
+            self.assertEqual([c.args[2] for c in key.call_args_list],expected_key)
 
     def test_qmp_emits_actual_usb_key_press_and_release(self):
         fn=runpy.run_path(str(ROOT/"scripts/capture-qemu-real-xdg-popup.py"))["qmp_key"]

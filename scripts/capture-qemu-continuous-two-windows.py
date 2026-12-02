@@ -71,16 +71,18 @@ def main()->int:
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--timeout",type=float,default=950)
     args=p.parse_args()
-    end=time.monotonic()+args.timeout
+    started=time.monotonic()
+    end=started+args.timeout
     while time.monotonic()<end:
         log=args.serial.read_text(errors="replace") if args.serial.exists() else ""
         if MARKER in log.splitlines():
+            print(f"MELANIA_QEMU_CONTINUOUS_TWO_WINDOWS_MARKER_ELAPSED_SEC={time.monotonic()-started:.3f}",flush=True)
             break
         if EXIT in log:
             raise RuntimeError("VM shut down before two-window KMS frame")
         time.sleep(.055)
     else:
-        raise TimeoutError("two-window continuous frame never active")
+        raise TimeoutError(f"two-window continuous frame never active within {args.timeout:g}s")
     error="no image"
     for _ in range(9):
         try:
