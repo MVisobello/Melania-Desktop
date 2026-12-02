@@ -1,5 +1,6 @@
 """Stage48: two real Wayland toplevels retain pixels across 12 KMS ACKs."""
 import unittest
+import re
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 BRIDGE=(ROOT/"melania-native/src/wayland_bridge.rs").read_text()
@@ -39,6 +40,23 @@ class TwoRetainedWaylandWindows(unittest.TestCase):
         self.assertIn("MELANIA_RUST_CONTINUOUS_TWO_WINDOW_FRAME_VISIBLE=12",QMP)
         self.assertIn("window_A_retained_from_frame11",QMP)
         self.assertIn("window_B_frame12",QMP)
+
+    def test_stage48_observer_budget_matches_adjacent_reopen_proof(self):
+        def budget(script):
+            match=re.search(r'python3 "\$root/scripts/'+re.escape(script)+
+                            r'"(?P<args>.*?)> "\$report/qmp-[^"]+" 2>&1 &',
+                            HOST,re.DOTALL)
+            self.assertIsNotNone(match,script)
+            timeout=re.search(r"--timeout (\d+)",match.group("args"))
+            self.assertIsNotNone(timeout,script)
+            return int(timeout.group(1))
+        two=budget("capture-qemu-continuous-two-windows.py")
+        reopen=budget("capture-qemu-continuous-reopen.py")
+        self.assertGreaterEqual(two,reopen)
+        self.assertLessEqual(two,2050)
+        self.assertIn('tail -n 30 "$report/qmp-continuous-two-windows.log"',HOST)
+        self.assertIn("MELANIA_QEMU_CONTINUOUS_TWO_WINDOWS_MARKER_ELAPSED_SEC=",QMP)
+        self.assertIn('"$two_continuous_capture_code" -ne 0',HOST)
 
 if __name__=="__main__":
     unittest.main()
