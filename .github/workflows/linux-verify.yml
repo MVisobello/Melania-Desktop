@@ -187,7 +187,7 @@ jobs:
           fi
           grep -q 'NATIVE_STAGE12_BLOCKED' native-stage12-denied.log
       - name: Install independent labwc Wayland session smoke dependencies
-        run: sudo apt-get install -y labwc wlrctl xvfb xauth dbus-x11 xwayland scrot python3-pil
+        run: sudo apt-get install -y labwc wlrctl xvfb xauth dbus-x11 xwayland xterm scrot python3-pil
       - name: Test actual Melania desktop on nested labwc (real Wayland)
         run: |
           set -euo pipefail
@@ -199,6 +199,8 @@ jobs:
           grep -q 'MELANIA_LABWC_ICON_VISIBILITY_PASS=true' labwc-session-smoke.log
           grep -q '^MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true$' labwc-session-smoke.log
           grep -q '^MELANIA_LABWC_REAL_TASKBAR_CLOSE_PASS=true$' labwc-session-smoke.log
+          grep -q '^MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true$' labwc-session-smoke.log
+          grep -q '^MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true$' labwc-session-smoke.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

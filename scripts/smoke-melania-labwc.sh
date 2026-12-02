@@ -2,9 +2,27 @@
 # Real Wayland shell smoke under a disposable Xvfb-hosted labwc.
 # This is a NESTED integration test, not proof of bare-metal DRM/VT login.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ROOT="$CHECKOUT"
+REPORTS="$CHECKOUT/reports"
+installed=0
+case "${1:-}" in
+  "") [[ $# -eq 0 ]] || exit 2 ;;
+  --installed-preview)
+    [[ $# -eq 1 ]] || exit 2
+    installed=1
+    ROOT=/usr/lib/melania-desktop-preview
+    [[ -x /usr/bin/melania-desktop-preview && -f "$ROOT/COMMIT" ]] ||
+      { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_missing" >&2; exit 3; }
+    [[ "$(dpkg-query -W -f='${Status}' melania-desktop-preview)" == "install ok installed" ]] ||
+      { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_not_installed" >&2; exit 3; }
+    [[ "$(cat "$ROOT/COMMIT")" == "$(git -C "$CHECKOUT" rev-parse HEAD)" ]] ||
+      { echo "MELANIA_LABWC_SMOKE_BLOCKED=package_commit_mismatch" >&2; exit 3; }
+    ;;
+  *) exit 2 ;;
+esac
 cd "$ROOT"
-for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot; do
+for tool in labwc wlrctl Xvfb dbus-run-session python3 scrot xterm; do
   command -v "$tool" >/dev/null || { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$tool" >&2; exit 3; }
 done
 for bin in melania-panel melania-desktop-surface melania-files melania-settings melania-notifyd melania-sessionctl melania-autostart melania-inputctl melania-session-supervisor; do
@@ -12,7 +30,13 @@ for bin in melania-panel melania-desktop-surface melania-files melania-settings 
     { echo "MELANIA_LABWC_SMOKE_BLOCKED=missing_$bin" >&2; exit 3; }
 done
 export MELANIA_BIN_DIR="$ROOT/target/debug"
-bash "$ROOT/scripts/melania-labwc-session" --stage >/dev/null
+if (( installed )); then
+  # The installed tree belongs to dpkg; no staging or checkout binary fallback.
+  launch=(/usr/bin/melania-desktop-preview)
+else
+  bash "$ROOT/scripts/melania-labwc-session" --stage >/dev/null
+  launch=(bash "$ROOT/scripts/melania-labwc-session" --nested-test)
+fi
 python3 "$ROOT/scripts/stage-melania-labwc-session.py" --bin "$MELANIA_BIN_DIR" --verify
 portal="$ROOT/target/melania-labwc-session/share/xdg-desktop-portal/melania-portals.conf"
 [[ -f "$portal" ]] || { echo "MELANIA_LABWC_SMOKE_FAIL=portal_config_not_staged" >&2; exit 1; }
@@ -54,8 +78,8 @@ PY
     kill "$xvfb_pid" 2>/dev/null || true
     wait "$xvfb_pid" 2>/dev/null || true
   fi
-  mkdir -p "$ROOT/reports"
-  cp "$temp/session.log" "$ROOT/reports/melania-labwc-session.log" 2>/dev/null || true
+  mkdir -p "$REPORTS"
+  cp "$temp/session.log" "$REPORTS/melania-labwc-session.log" 2>/dev/null || true
   rm -rf "$temp"
 }
 trap cleanup EXIT
@@ -84,8 +108,9 @@ export DISPLAY=":$(cat "$temp/display-number")"
 # session bus. Keep its address in the private CI directory for comparison.
 dbus-run-session -- bash -c '
   printf "%s\n" "$DBUS_SESSION_BUS_ADDRESS" > "$1"
-  exec bash "$2" --nested-test
-' melania-host-bus "$temp/host-bus" "$ROOT/scripts/melania-labwc-session" \
+  shift
+  exec "$@"
+' melania-host-bus "$temp/host-bus" "${launch[@]}" \
   >"$temp/session.log" 2>&1 &
 pid=$!
 
@@ -194,8 +219,8 @@ echo "MELANIA_LABWC_REAL_START_TOGGLE=true"
 
 # Real pixels captured from Xvfb hosting the actual nested labwc/Wayland
 # session, after the GTK Start overlay and Melania Files have been mapped.
-mkdir -p "$ROOT/reports"
-screenshot="$ROOT/reports/melania-labwc-live-session.png"
+mkdir -p "$REPORTS"
+screenshot="$REPORTS/melania-labwc-live-session.png"
 rm -f "$screenshot"
 sleep .35
 scrot "$screenshot"
@@ -242,6 +267,12 @@ panel_pid="$(sed -n 's/^MELANIA_LABWC_SERVICE_STARTED=panel pid=//p' "$temp/sess
    -r "/proc/$panel_pid/comm" &&
    "$(cat "/proc/$panel_pid/comm")" == "melania-panel" ]] ||
   { echo "MELANIA_LABWC_SMOKE_FAIL=panel_crash_target_invalid" >&2; exit 1; }
+if (( installed )); then
+  [[ "$(readlink -f "/proc/$panel_pid/exe")" == "$ROOT/target/debug/melania-panel" ]] ||
+    { echo "MELANIA_LABWC_SMOKE_FAIL=not_installed_panel" >&2; exit 1; }
+  [[ -x "$ROOT/target/debug/melania-notifyctl" ]] ||
+    { echo "MELANIA_LABWC_SMOKE_FAIL=missing_installed_notification_client" >&2; exit 1; }
+fi
 # Check the actual running GTK panel, not just an environment mock or
 # the fact that dbus-run-session was invoked. Do not print bus addresses.
 python3 - "$panel_pid" "$temp/host-bus" <<'PYBUS'
@@ -257,6 +288,70 @@ assert host and guest and host!=guest, "Melania panel inherited the host D-Bus"
 assert env.get(b"MELANIA_NESTED_SESSION")==b"1", "panel not in nested session"
 print("MELANIA_LABWC_REAL_PRIVATE_DBUS_PASS=true")
 PYBUS
+# Prove a real X11 client is on the guest display, listed through the same
+# taskbar IPC as Wayland clients, and actually disappears after CLOSE.
+python3 - "$panel_pid" "$socket_path" "$DISPLAY" <<'PYX11'
+from pathlib import Path
+import os, re, socket, subprocess, sys, time
+pid, control, host = sys.argv[1:]
+env = dict(item.split(b"=", 1) for item in
+           Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+           if b"=" in item)
+guest = os.fsdecode(env.get(b"DISPLAY", b""))
+assert re.fullmatch(r":[0-9]+(?:\.0)?", guest), "no local session XWayland display"
+assert guest.split(".")[0] != host.split(".")[0], "host X11 display leaked"
+assert env.get(b"GDK_BACKEND") == b"wayland,x11", "GTK fallback not enabled"
+assert b"WAYLAND_DISPLAY" in env, "missing guest Wayland display"
+client_env = {os.fsdecode(k): os.fsdecode(v) for k,v in env.items()}
+title = f"Melania-X11-Probe-{os.getpid()}"
+def request(command):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(1.5)
+        conn.connect(control)
+        conn.sendall((command+"\n").encode("ascii"))
+        conn.shutdown(socket.SHUT_WR)
+        response=bytearray()
+        while not response.endswith(b"END\n"):
+            chunk=conn.recv(4096)
+            if not chunk: break
+            response.extend(chunk)
+            assert len(response)<=128*1024,"oversized taskbar reply"
+        assert response.startswith(b"OK\n") and response.endswith(b"END\n"), response
+        return response.decode("ascii")
+def probe_ids():
+    result=[]
+    for row in request("LIST").splitlines():
+        fields=row.split("\t")
+        if len(fields)==6 and fields[0]=="WINDOW" and fields[4]==title:
+            result.append(int(fields[1]))
+    return result
+assert not probe_ids(), "unexpected pre-existing probe window"
+client=subprocess.Popen(["xterm","-title",title,"-name","melania-x11-probe","-e","sleep","60"],
+                        env=client_env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+try:
+    deadline=time.monotonic()+12
+    while True:
+        ids=probe_ids()
+        if ids: break
+        assert client.poll() is None, "X11 client exited before mapping"
+        assert time.monotonic()<deadline, "X11 window missing from Melania taskbar"
+        time.sleep(.15)
+    assert len(ids)==1, ids
+    print("MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true",flush=True)
+    request(f"CLOSE {ids[0]}")
+    deadline=time.monotonic()+8
+    while probe_ids() or client.poll() is None:
+        assert time.monotonic()<deadline, "X11 client did not close"
+        time.sleep(.15)
+    print("MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true",flush=True)
+finally:
+    if client.poll() is None:
+        client.terminate()
+        try: client.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            client.wait(timeout=2)
+PYX11
 kill -TERM "$panel_pid"
 recovery=0
 for _ in {1..95}; do
@@ -338,4 +433,7 @@ wait "$pid" || {
 pid=''
 socket_path=''
 echo "MELANIA_LABWC_REAL_LOGOUT_PASS=true"
+if (( installed )); then
+  echo "MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true"
+fi
 echo "MELANIA_LABWC_REAL_NESTED_SESSION_PASS=true"

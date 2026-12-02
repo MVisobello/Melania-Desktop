@@ -86,11 +86,19 @@ fn hide_popup_surface(w:&ApplicationWindow) {
     w.set_opacity(0.0);
 }
 fn present_popup_surface(w:&ApplicationWindow) {
+    let was_open=popup_is_open(w);
     w.remove_css_class("melania-popup-concealed");
     w.set_margin(Edge::Right, POPUP_RIGHT_MARGIN);
     w.set_opacity(1.0);
     w.set_keyboard_mode(KeyboardMode::OnDemand);
     if !w.is_visible() { w.present(); }
+    // Concealed popups keep their layer role and do not emit map again.
+    // Only Quick has this window action; refresh on every actual reveal.
+    if !was_open {
+        if let Some(action)=w.lookup_action("refresh-quick-controls") {
+            action.activate(None);
+        }
+    }
 }
 fn toggle_surface(w:&ApplicationWindow,other:&ApplicationWindow) {
     if other.has_css_class("melania-start-surface") {
@@ -1128,22 +1136,69 @@ fn quick_window(app:&Application, notifications:&ApplicationWindow)->Application
     refreshers.push(binary(&root,"Audio muto",services::audio_muted,services::set_audio_muted,&feedback));
     refreshers.push(slider(&root,"Luminosità",services::brightness,services::set_brightness,&feedback));
     refreshers.push(quick_power(&root,&feedback));
+    let battery=label("Batteria · Da verificare","melania-sub");
+    root.append(&battery);
+    let battery_busy=Rc::new(Cell::new(false));
+    let battery_refresh:QuickRefresh=Rc::new(move ||{
+        if battery_busy.replace(true){return;}
+        battery.set_text("Batteria · Verifica…");
+        let battery=battery.clone();let busy=battery_busy.clone();
+        quick_service_async("battery",services::battery_status,move |result|{
+            busy.set(false);
+            match result{
+                Ok(Some(info))=>{
+                    use services::BatteryState::*;
+                    let state=match info.state{
+                        Charging=>"in carica",Discharging=>"in uso",FullyCharged=>"carica completa",
+                        PendingCharge=>"in attesa di carica",PendingDischarge=>"in attesa di scarica",
+                        Empty=>"scarica",Unknown=>"stato sconosciuto",
+                    };
+                    battery.set_text(&format!("Batteria · {}% · {state}",info.percentage));
+                    battery.set_tooltip_text(None);
+                }
+                Ok(None)=>{battery.set_text("Batteria · Non presente");battery.set_tooltip_text(None);}
+                Err(error)=>{battery.set_text("Batteria · Non disponibile");battery.set_tooltip_text(Some(&error.to_string()));}
+            }
+        });
+    });
+    refreshers.push(battery_refresh);
+    let dnd=Button::with_label("Non disturbare: verifica…");
+    dnd.set_sensitive(false);
+    let dnd_refresh:QuickRefresh={
+        let button=dnd.clone();
+        Rc::new(move ||{
+            match melania_config::load(){
+                Ok(p)=>{button.set_label(if p.do_not_disturb {"Non disturbare: attivo"}else{"Non disturbare: spento"});button.set_sensitive(true);button.set_tooltip_text(None);}
+                Err(error)=>{button.set_label("Non disturbare: non disponibile");button.set_sensitive(false);button.set_tooltip_text(Some(&error.to_string()));}
+            }
+        })
+    };
+    let update_dnd=dnd_refresh.clone();let status=feedback.clone();
+    dnd.connect_clicked(move |_|{
+        // Read the latest preferences before changing only this field.
+        match melania_config::load().and_then(|mut p|{
+            p.do_not_disturb=!p.do_not_disturb;
+            melania_config::save(&p)?;
+            Ok(p.do_not_disturb)
+        }){
+            Ok(true)=>status.set_text("Avvisi visivi silenziati; le notifiche restano nel centro"),
+            Ok(false)=>status.set_text("Avvisi visivi riattivati"),
+            Err(error)=>status.set_text(&format!("Non disturbare: {error}")),
+        }
+        update_dnd();
+    });
+    refreshers.push(dnd_refresh);
     let refresh_button=Button::with_label("Aggiorna stato");
     let refreshers=Rc::new(refreshers);
-    let manual=refreshers.clone();
-    refresh_button.connect_clicked(move |_|{for refresh in manual.iter(){refresh();}});
+    // Register an explicit window action rather than relying on GTK map,
+    // which only runs on first presentation of a retained layer surface.
+    let refresh_action=gio::SimpleAction::new("refresh-quick-controls",None);
+    refresh_action.connect_activate(move |_,_|{for refresh in refreshers.iter(){refresh();}});
+    w.add_action(&refresh_action);
+    let manual=refresh_action.clone();
+    refresh_button.connect_clicked(move |_|{manual.activate(None);});
     root.append(&refresh_button);
-    // Initial reads only; the popup's layer remains mapped when concealed.
-    // Explicit refresh also allows retrying after hotplug or unavailable services.
-    w.connect_map(move |_|{for refresh in refreshers.iter(){refresh();}});
-    let prefs=Rc::new(RefCell::new(melania_config::load().unwrap_or_default()));
-    let dnd=Button::with_label(if prefs.borrow().do_not_disturb {"Non disturbare: attivo"} else {"Non disturbare: spento"});
-    let prefs_ref=prefs.clone();let status=feedback.clone();
-    dnd.connect_clicked(move |b| {
-        let mut p=prefs_ref.borrow_mut();p.do_not_disturb=!p.do_not_disturb;
-        b.set_label(if p.do_not_disturb {"Non disturbare: attivo"} else {"Non disturbare: spento"});
-        match melania_config::save(&p) {Ok(())=>status.set_text("Preferenza salvata; notifiche non ancora integrate"),Err(e)=>status.set_text(&format!("{e}"))}
-    });root.append(&dnd);
+    root.append(&dnd);
     feedback.set_wrap(true);feedback.set_max_width_chars(38);root.append(&feedback);
     let setting=Button::with_label("Apri Impostazioni");setting.connect_clicked(|_|run("melania-settings"));root.append(&setting);
     let scroll=gtk::ScrolledWindow::new();
@@ -1747,14 +1802,22 @@ fn notifications_window(app: &Application) -> ApplicationWindow {
     hint.set_wrap(true);root.append(&hint);
     w.set_child(Some(&root));
     let path=melania_notify_core::snapshot_path().ok();
-    let previous=Rc::new(Cell::new(u64::MAX));
+    let previous=Rc::new(Cell::new(None::<u64>));
     let refresh={
-        let entries=entries.clone();let previous=previous.clone();
+        let entries=entries.clone();let previous=previous.clone();let hint=hint.clone();
         move || {
             let result=path.as_ref().and_then(|p|melania_notify_core::read_snapshot(p).ok());
-            let Some(snapshot)=result else {return;};
-            if previous.get()==snapshot.generation {return;}
-            previous.set(snapshot.generation);
+            let quiet=melania_config::load().map(|p|p.do_not_disturb).unwrap_or(true);
+            hint.set_text(if quiet {"Non disturbare attivo · storico disponibile"} else {"Le notifiche arrivano dalle applicazioni Linux tramite D-Bus."});
+            let Some(snapshot)=result else {
+                if previous.take().is_some() || entries.first_child().is_none(){
+                    while let Some(child)=entries.first_child(){entries.remove(&child);}
+                    entries.append(&label("Servizio notifiche non disponibile", "melania-sub"));
+                }
+                return;
+            };
+            if previous.get()==Some(snapshot.generation) {return;}
+            previous.set(Some(snapshot.generation));
             while let Some(child)=entries.first_child(){entries.remove(&child);}
             if snapshot.notifications.is_empty(){
                 entries.append(&label("Nessuna notifica", "melania-sub"));
@@ -1938,7 +2001,6 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         ("melania-tray-wifi", "melania-status-wifi"),
         ("melania-tray-bluetooth", "melania-status-bluetooth"),
         ("melania-tray-volume", "melania-status-volume"),
-        ("melania-tray-battery", "melania-status-battery"),
     ] {
         // These are real SVG images, not GTK -symbolic masks; the latter
         // flattened the Bluetooth rune into an opaque circle.
@@ -1947,7 +2009,6 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
             "melania-tray-wifi" => "network-wireless",
             "melania-tray-bluetooth" => "bluetooth-active",
             "melania-tray-volume" => "audio-volume-high",
-            "melania-tray-battery" => "battery-full",
             _ => "dialog-information",
         };
         let icon=icon_with_fallback(&asset,fallback);
@@ -1956,6 +2017,45 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         icon.add_css_class(icon_class);
         status_row.append(&icon);
     }
+    // Do not display a fictitious full battery on desktops or before UPower replies.
+    let battery_row=GtkBox::new(Orientation::Horizontal,2);
+    battery_row.set_visible(false);
+    let battery_icon=Image::from_icon_name("battery-missing-symbolic");
+    battery_icon.set_pixel_size(22);
+    battery_icon.add_css_class("melania-tray-symbol");
+    battery_icon.add_css_class("melania-status-battery");
+    let battery_pct=label("","melania-battery-percent");
+    battery_row.append(&battery_icon);battery_row.append(&battery_pct);
+    status_row.append(&battery_row);
+    let tray_battery_busy=Rc::new(Cell::new(false));
+    let battery_weak=battery_row.downgrade();
+    let battery_poll=move ||{
+        let Some(row)=battery_weak.upgrade() else{return glib::ControlFlow::Break;};
+        if tray_battery_busy.replace(true){return glib::ControlFlow::Continue;}
+        let icon=battery_icon.clone();let percent=battery_pct.clone();let busy=tray_battery_busy.clone();
+        quick_service_async("tray-battery",services::battery_status,move |result|{
+            busy.set(false);
+            match result{
+                Ok(Some(info))=>{
+                    let charging=matches!(info.state,services::BatteryState::Charging);
+                    let level=match info.percentage{0..=4=>0,5..=14=>10,15..=24=>20,25..=34=>30,35..=44=>40,45..=54=>50,55..=64=>60,65..=74=>70,75..=84=>80,85..=94=>90,_=>100};
+                    // Retain original Melania artwork only when actually full.
+                    let name=if info.percentage==100 && !charging{
+                        if light_tray{"melania-tray-battery-light".to_owned()}else{"melania-tray-battery".to_owned()}
+                    }else{format!("battery-level-{level}{}-symbolic",if charging{"-charging"}else{""})};
+                    let has_icon=gdk::Display::default().map(|display|gtk::IconTheme::for_display(&display).has_icon(&name)).unwrap_or(false);
+                    icon.set_icon_name(Some(if has_icon{&name}else if charging{"battery-good-charging-symbolic"}else{"battery-good-symbolic"}));
+                    percent.set_text(&format!("{}%",info.percentage));
+                    row.set_tooltip_text(Some(&format!("Batteria: {}% · {:?}",info.percentage,info.state)));
+                    row.set_visible(true);
+                }
+                Ok(None)|Err(_)=>{row.set_visible(false);percent.set_text("");row.set_tooltip_text(None);}
+            }
+        });
+        glib::ControlFlow::Continue
+    };
+    // Delay the first read until after taskbar startup; each refresh is bounded.
+    glib::timeout_add_seconds_local(15,battery_poll);
     status.set_child(Some(&status_row));
     let qs=quick.clone();let sm=start.clone();let nt=notifications.clone();
     status.connect_clicked(move |_|{hide_popup_surface(&nt);toggle_surface(&qs,&sm);});trailing.append(&status);
@@ -1973,18 +2073,52 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     badge.set_visible(false);
     notification_row.append(&badge);
     notification_button.set_child(Some(&notification_row));
-    let mut previous_unread=u32::MAX;
+    // A compact timed preview stays on the existing taskbar layer. A floating
+    // toast will need its own compositor acceptance tests, not another untested surface.
+    let preview=Button::new();
+    preview.add_css_class("melania-tray-button");
+    preview.add_css_class("melania-notice-preview");
+    let preview_label=label("","melania-sub");
+    preview_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    preview_label.set_max_width_chars(24);
+    preview.set_child(Some(&preview_label));
+    preview.set_visible(false);
+    let open_center=notifications.clone();let open_quick=quick.clone();let open_start=start.clone();let open_calendar=calendar.clone();
+    preview.connect_clicked(move |button|{
+        button.set_visible(false);
+        hide_start_surface(&open_start);hide_popup_surface(&open_quick);hide_popup_surface(&open_calendar);
+        present_popup_surface(&open_center);
+    });
+    trailing.append(&preview);
+    let mut attention=melania_notify_core::NotificationAttention::default();
+    let mut preview_until:Option<Instant>=None;
+    let weak_center=notifications.downgrade();
+    let mut previous_indicator=None;
+    let weak_notification=notification_button.downgrade();
     glib::timeout_add_local(Duration::from_millis(800),move || {
-        if let Ok(path)=melania_notify_core::snapshot_path() {
-            if let Ok(snapshot)=melania_notify_core::read_snapshot(&path) {
-                let unread=snapshot.notifications.iter().filter(|n|n.unread).count() as u32;
-                if unread!=previous_unread {
-                    if unread == 0 { badge.set_label(""); }
-                    else { badge.set_label(&unread.to_string()); }
-                    badge.set_visible(unread>0);
-                    previous_unread=unread;
-                }
-            }
+        let Some(button)=weak_notification.upgrade() else{return glib::ControlFlow::Break;};
+        let quiet=melania_config::load().map(|p|p.do_not_disturb).unwrap_or(true);
+        let snapshot=melania_notify_core::snapshot_path().ok().and_then(|path|melania_notify_core::read_snapshot(&path).ok());
+        let unread=snapshot.as_ref().map(|s|s.notifications.iter().filter(|n|n.unread).count() as u32);
+        let center_open=weak_center.upgrade().map(|window|popup_is_open(&window)).unwrap_or(false);
+        let suppress=quiet || center_open || snapshot.is_none();
+        if suppress || preview_until.is_some_and(|until|Instant::now()>=until){
+            preview.set_visible(false);preview_label.set_text("");preview_until=None;
+        }
+        if let Some(notice)=attention.observe(snapshot,suppress){
+            // Show the originating app only, not potentially private message text.
+            let source:String=notice.app.chars().filter(|ch|!ch.is_control()).take(24).collect();
+            preview_label.set_text(&if source.is_empty(){"Nuova notifica".to_owned()}else{format!("Notifica · {source}")});
+            preview.set_visible(true);
+            preview_until=Some(Instant::now()+Duration::from_secs(5));
+        }
+        let indicator=(quiet,unread);
+        if previous_indicator!=Some(indicator){
+            let visible=melania_notify_core::visible_unread_count(unread.unwrap_or(0),quiet);
+            badge.set_label(&if visible==0 {String::new()}else{visible.to_string()});
+            badge.set_visible(visible>0);
+            button.set_tooltip_text(Some(if quiet {"Centro notifiche · Non disturbare attivo"}else if unread.is_none() {"Centro notifiche · servizio non disponibile"}else{"Centro notifiche"}));
+            previous_indicator=Some(indicator);
         }
         glib::ControlFlow::Continue
     });
