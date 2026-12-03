@@ -47,7 +47,8 @@ fn make_surface(app:&Application,kind:Layer,anchors:&[Edge],width:i32,height:i32
 const START_HIDE_OFFSET: i32 = -4000;
 const START_LEFT_MARGIN: i32 = 8;
 fn start_search_entry(w:&ApplicationWindow) -> Option<Entry> {
-    let root=w.child()?;
+    let overlay=w.child()?.downcast::<gtk::Overlay>().ok()?;
+    let root=overlay.child()?;
     root.first_child()?.downcast::<Entry>().ok()
 }
 fn hide_start_surface(w:&ApplicationWindow) {
@@ -269,7 +270,8 @@ fn taskbar_app_icon(app_id: &str) -> Image {
 fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
     let button = Button::new();
     button.add_css_class(class);
-    let row = GtkBox::new(Orientation::Horizontal, 10);
+    let is_category=class=="melania-launcher-nav-item";
+    let row = GtkBox::new(Orientation::Horizontal, if is_category {7}else{10});
     // Resolve the exact app name before falling back to a distro icon.
     // Fluent artwork must be visible in Start, not just in Files/Settings.
     let fallback=match icon_name {
@@ -277,7 +279,6 @@ fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
         "org.melaniadesktop.Files" => "system-file-manager",
         _ => "application-x-executable",
     };
-    let is_category=class=="melania-launcher-nav-item";
     let icon=if is_category && !gdk::Display::default().is_some_and(|display|
         gtk::IconTheme::for_display(&display).has_icon(icon_name))
     {
@@ -287,6 +288,11 @@ fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
     icon.add_css_class("melania-menu-app-icon");
     row.append(&icon);
     let caption = label(text, "melania-row-text");
+    if is_category {
+        caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        caption.set_max_width_chars(17);
+        button.set_tooltip_text(Some(text));
+    }
     caption.set_hexpand(true);
     row.append(&caption);
     button.set_child(Some(&row));
@@ -485,21 +491,46 @@ fn start_app_context(btn:&Button,id:String,ids:Favorites,repaint:RepaintFavorite
     btn.add_controller(key);
 }
 
+fn start_profile_avatar()->gtk::Widget {
+    let avatar=glib::home_dir().join(".face");
+    if fs::metadata(&avatar).is_ok_and(|meta|meta.is_file() && meta.len()<=4*1024*1024) {
+        use std::io::Read;
+        let mut bytes=Vec::new();
+        if fs::File::open(&avatar).and_then(|file|file.take(4*1024*1024+1).read_to_end(&mut bytes)).is_ok()
+            && bytes.len()<=4*1024*1024
+        {
+            if let Ok(texture)=gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
+                let picture=Picture::for_paintable(&texture);
+                picture.set_content_fit(gtk::ContentFit::Cover);
+                picture.set_can_shrink(true);
+                picture.set_size_request(44,44);
+                return picture.upcast();
+            }
+        }
+    }
+    let fallback=Image::from_icon_name("avatar-default-symbolic");
+    fallback.set_pixel_size(32);
+    fallback.upcast()
+}
+
 fn start_window(app:&Application)->ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],486,450,0,"melania-start",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],486,478,0,"melania-start",0);
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_margin(Edge::Bottom,6);
     w.add_css_class("melania-start-surface");
     w.set_keyboard_mode(KeyboardMode::Exclusive);
+    let overlay=gtk::Overlay::new();
     let root=GtkBox::new(Orientation::Vertical,0);
     root.add_css_class("melania-panel");
     root.add_css_class("melania-start-panel");
     root.add_css_class("melania-launcher");
+    root.set_margin_top(28);
     let prefs=melania_config::load().unwrap_or_default();
     if prefs.high_contrast {root.add_css_class("high-contrast");}
     let light_controls=prefs.appearance_theme()=="light";
     let query=Entry::builder().placeholder_text("Cerca app, cartelle o impostazioni…").build();
     query.add_css_class("melania-entry");
+    query.set_margin_end(68);
     query.set_hexpand(true);
     query.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("system-search-symbolic"));
     root.append(&query);
@@ -776,17 +807,18 @@ fn start_window(app:&Application)->ApplicationWindow {
 
     let footer=GtkBox::new(Orientation::Horizontal,8);
     footer.add_css_class("melania-start-footer");
-    let account=icon_row("Account","avatar-default-symbolic","melania-action");
-    account.set_tooltip_text(Some("Apri le impostazioni del tuo account"));
-    let owner=w.downgrade();
-    account.connect_clicked(move |_| {
-        match Command::new("melania-settings").arg("account").spawn() {
-            Ok(_)=>if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);},
-            Err(error)=>eprintln!("Melania account settings: {error}"),
-        }
+    let settings=Button::new();
+    settings.add_css_class("melania-start-settings-button");
+    settings.set_tooltip_text(Some("Impostazioni"));
+    settings.update_property(&[gtk::accessible::Property::Label("Impostazioni")]);
+    let settings_icon=icon_with_fallback("org.melaniadesktop.Settings","preferences-system-symbolic");
+    settings_icon.set_pixel_size(24);
+    settings.set_child(Some(&settings_icon));
+    let settings_owner=w.downgrade();
+    settings.connect_clicked(move |_|{
+        if let Some(window)=settings_owner.upgrade(){START_BUILTINS[1].launch(&window);}
     });
-    footer.append(&account);
-    footer.append(&start_app_button(&START_BUILTINS[1],&w,false));
+    footer.append(&settings);
     let footer_spacer=GtkBox::new(Orientation::Horizontal,0);
     footer_spacer.set_hexpand(true);
     footer.append(&footer_spacer);
@@ -821,7 +853,28 @@ fn start_window(app:&Application)->ApplicationWindow {
     more.set_popover(Some(&popover));
     footer.append(&more);
     root.append(&footer);
-    w.set_child(Some(&root));w
+    overlay.set_child(Some(&root));
+
+    // The top half of the profile tile sits in the transparent surface
+    // above the launcher card; the lower half overlaps the header.
+    let account=Button::new();
+    account.add_css_class("melania-start-profile");
+    account.set_halign(gtk::Align::End);
+    account.set_valign(gtk::Align::Start);
+    account.set_margin_end(18);
+    account.set_size_request(56,56);
+    account.set_tooltip_text(Some("Impostazioni utente"));
+    account.update_property(&[gtk::accessible::Property::Label("Impostazioni utente")]);
+    account.set_child(Some(&start_profile_avatar()));
+    let owner=w.downgrade();
+    account.connect_clicked(move |_| {
+        match Command::new("melania-settings").arg("account").spawn() {
+            Ok(_)=>if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);},
+            Err(error)=>eprintln!("Melania account settings: {error}"),
+        }
+    });
+    overlay.add_overlay(&account);
+    w.set_child(Some(&overlay));w
 }
 
 /// Work on D-Bus-based system services is never performed in a GTK

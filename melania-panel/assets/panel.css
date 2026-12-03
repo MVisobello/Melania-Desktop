@@ -1487,8 +1487,8 @@ window.melania-theme-aero:not(.melania-high-contrast) .melania-start-panel.melan
   margin-bottom: 5px;
 }
 .melania-launcher .melania-launcher-nav {
-  min-width: 151px;
-  padding: 6px;
+  min-width: 143px;
+  padding: 5px;
   border-radius: 10px;
   background: rgba(15,35,55,.34);
 }
@@ -1533,4 +1533,41 @@ window.melania-high-contrast .melania-launcher .melania-launcher-nav button.mela
   opacity: .8;
   font-size: 11px;
   font-weight: 700;
+}
+
+window.melania-start-surface {
+  background: transparent;
+}
+window .melania-start-profile {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 3px;
+  border: 1px solid #8eafce;
+  border-radius: 9px;
+  background: linear-gradient(to bottom,#4d7498,#274562);
+  color: #f0f8ff;
+  box-shadow: inset 0 1px #ffffff70, 0 2px 6px #10263e7f;
+}
+window .melania-start-profile > picture {
+  border-radius: 5px;
+}
+window.melania-theme-light .melania-start-profile {
+  background: linear-gradient(to bottom,#f8fbff,#d6e5f4);
+  border-color: #9cb8d3;
+  color: #244564;
+}
+window .melania-start-profile:hover,
+window .melania-start-profile:focus-visible {
+  border-color: #b6deff;
+}
+window.melania-high-contrast .melania-start-profile {
+  background: #101010;
+  color: #fff;
+  border-color: #fff;
+  box-shadow: none;
+}
+.melania-start-footer .melania-start-settings-button {
+  min-width: 32px;
+  min-height: 30px;
+  padding: 1px 5px;
 }

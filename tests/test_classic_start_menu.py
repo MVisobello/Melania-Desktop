@@ -25,7 +25,7 @@ class ClassicStartLayout(unittest.TestCase):
         self.assertLess(start.index('root.append(&query);'),start.index('root.append(&layout);'))
         self.assertNotIn('columns.append(&right)',start)
         self.assertNotIn('footer.append(&query);',start)
-        self.assertIn('],486,450,0,"melania-start",0)',start)
+        self.assertIn('],486,478,0,"melania-start",0)',start)
         self.assertIn('root.first_child()?.downcast::<Entry>().ok()',PANEL)
         self.assertIn('icon_row("Tutte le app","view-grid-symbolic","melania-launcher-nav-item")',start)
         self.assertIn('icon_row("Preferiti","starred-symbolic","melania-launcher-nav-item")',start)
@@ -76,14 +76,26 @@ class ClassicStartLayout(unittest.TestCase):
         self.assertNotIn('power.connect_clicked',PANEL)
         self.assertIn('menubutton.melania-power-icon-button > button',CSS)
 
-    def test_footer_exposes_builtin_shortcuts_and_session_menu(self):
-        self.assertIn('icon_row("Account","avatar-default-symbolic","melania-action")',PANEL)
-        self.assertIn('Command::new("melania-settings").arg("account").spawn()',PANEL)
-        self.assertIn('footer.append(&account);',PANEL)
-        self.assertIn('footer.append(&start_app_button(&START_BUILTINS[1],&w,false));',PANEL)
-        self.assertNotIn('for app in START_BUILTINS {footer.append',PANEL)
+    def test_footer_uses_only_the_settings_glyph_as_an_app_shortcut(self):
+        self.assertIn('settings.add_css_class("melania-start-settings-button");',PANEL)
+        self.assertIn('settings.set_child(Some(&settings_icon));',PANEL)
+        self.assertIn('footer.append(&settings);',PANEL)
         self.assertIn('footer.append(&more);',PANEL)
+        self.assertNotIn('footer.append(&account);',PANEL)
+        self.assertNotIn('for app in START_BUILTINS {footer.append',PANEL)
         self.assertIn('.melania-start-panel.melania-launcher .melania-start-footer',CSS)
+
+    def test_profile_tile_straddles_header_and_opens_local_user_settings(self):
+        self.assertIn('root.set_margin_top(28);',PANEL)
+        self.assertIn('account.set_size_request(56,56);',PANEL)
+        self.assertIn('account.set_valign(gtk::Align::Start);',PANEL)
+        self.assertIn('query.set_margin_end(68);',PANEL)
+        self.assertIn('w.child()?.downcast::<gtk::Overlay>().ok()?',PANEL)
+        self.assertIn('overlay.add_overlay(&account);',PANEL)
+        self.assertIn('Command::new("melania-settings").arg("account").spawn()',PANEL)
+        self.assertIn('glib::home_dir().join(".face")',PANEL)
+        self.assertIn('Image::from_icon_name("avatar-default-symbolic")',PANEL)
+        self.assertIn('window.melania-start-surface {\n  background: transparent;',CSS)
 
     def test_keyboard_toggle_and_instant_search_are_wired_to_compositor(self):
         COMPOSITOR=(ROOT/"melania-compositor/src/main.rs").read_text(encoding="utf-8")
