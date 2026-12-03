@@ -667,6 +667,7 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
    ! grep -q '^MELANIA_QEMU_VISIBLE_RESULT=PASS' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_VISIBLE_EXPERIMENT_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_DRM_PRESENT=true' "$serial" ||
+   ! grep -Eq '^MELANIA_QEMU_NATIVE_VT_GBM_ROUNDTRIP_PASS=true[[:space:]]*$' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_SEATD_READY=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_CAPABILITIES=true' "$serial" ||
    ! grep -Eq '^MELANIA_NATIVE_INPUT_ENUMERATED keyboards=[1-9][0-9]* pointers=[1-9][0-9]* touch=[0-9]+ forwarded=false' "$serial" ||
