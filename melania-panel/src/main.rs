@@ -810,7 +810,6 @@ fn start_window(app:&Application)->ApplicationWindow {
     let settings=Button::new();
     settings.add_css_class("melania-start-settings-button");
     settings.set_tooltip_text(Some("Impostazioni"));
-    settings.update_property(&[gtk::accessible::Property::Label("Impostazioni")]);
     let settings_icon=icon_with_fallback("org.melaniadesktop.Settings","preferences-system-symbolic");
     settings_icon.set_pixel_size(24);
     settings.set_child(Some(&settings_icon));
@@ -864,7 +863,6 @@ fn start_window(app:&Application)->ApplicationWindow {
     account.set_margin_end(18);
     account.set_size_request(56,56);
     account.set_tooltip_text(Some("Impostazioni utente"));
-    account.update_property(&[gtk::accessible::Property::Label("Impostazioni utente")]);
     account.set_child(Some(&start_profile_avatar()));
     let owner=w.downgrade();
     account.connect_clicked(move |_| {
