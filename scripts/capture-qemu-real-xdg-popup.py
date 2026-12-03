@@ -163,9 +163,15 @@ def main()->int:
     p.add_argument("--qmp",required=True,type=Path)
     p.add_argument("--popup",required=True,type=Path)
     p.add_argument("--cleared",required=True,type=Path)
-    p.add_argument("--timeout",default=1350,type=float)
+    p.add_argument("--timeout",default=2050,type=float,help="total observer budget")
+    p.add_argument("--stage-timeout",default=95,type=float,help="budget after the popup stage starts")
     args=p.parse_args()
-    deadline=time.monotonic()+args.timeout
+    total_deadline=time.monotonic()+args.timeout
+    # In slow TCG guests the earlier stages can consume most of the job.
+    # Do not expire the popup observer before its stage is even running.
+    # Conversely do not extend either the VM deadline or this stage budget.
+    stage_log(args.serial,total_deadline)
+    deadline=min(total_deadline,time.monotonic()+args.stage_timeout)
     wait_marker(args.serial,"MELANIA_NATIVE_REAL_POPUP_GRAB_PARENT_READY=true",deadline)
     qmp_mouse(args.qmp,"move",220,180)
     qmp_mouse(args.qmp,"press")

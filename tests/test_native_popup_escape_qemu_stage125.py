@@ -289,7 +289,7 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
     def test_failed_popup_input_proof_releases_held_devices(self):
         fn=runpy.run_path(str(ROOT/"scripts/capture-qemu-real-xdg-popup.py"))["main"]
         args=SimpleNamespace(serial=Path("/serial"),qmp=Path("/qmp"),
-                             popup=Path("/popup"),cleared=Path("/cleared"),timeout=10)
+                             popup=Path("/popup"),cleared=Path("/cleared"),timeout=10,stage_timeout=5)
         for failure, expected_mouse, expected_key in (
             ("MELANIA_NATIVE_XDG_POPUP_GRAB_GRANTED=true",
              ["move","press","release"],[]),
@@ -301,13 +301,27 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
                     raise TimeoutError("missing real acknowledgement")
             mouse,key=Mock(),Mock()
             with patch.dict(fn.__globals__,{
-                "wait_marker":wait,"qmp_mouse":mouse,"qmp_key":key,
+                "stage_log":Mock(),"wait_marker":wait,"qmp_mouse":mouse,"qmp_key":key,
                 "capture_until":Mock(),
             }), patch("argparse.ArgumentParser.parse_args",return_value=args):
                 with self.assertRaisesRegex(TimeoutError,"missing real acknowledgement"):
                     fn()
             self.assertEqual([c.args[1] for c in mouse.call_args_list],expected_mouse)
             self.assertEqual([c.args[2] for c in key.call_args_list],expected_key)
+
+    def test_late_popup_stage_gets_its_budget_without_extending_vm_deadline(self):
+        fn=runpy.run_path(str(ROOT/"scripts/capture-qemu-real-xdg-popup.py"))["main"]
+        args=SimpleNamespace(serial=Path("/serial"),qmp=Path("/qmp"),
+                             popup=Path("/popup"),cleared=Path("/cleared"),timeout=2050,stage_timeout=95)
+        for stage_time,expected_deadline in ((1400,1495),(2010,2050)):
+            stage,wait=Mock(),Mock(side_effect=TimeoutError("stop after deadline assertion"))
+            with patch.dict(fn.__globals__,{"stage_log":stage,"wait_marker":wait}), \
+                 patch("time.monotonic",side_effect=[0,stage_time]), \
+                 patch("argparse.ArgumentParser.parse_args",return_value=args):
+                with self.assertRaisesRegex(TimeoutError,"stop after deadline assertion"):
+                    fn()
+            stage.assert_called_once_with(args.serial,2050)
+            wait.assert_called_once_with(args.serial,"MELANIA_NATIVE_REAL_POPUP_GRAB_PARENT_READY=true",expected_deadline)
 
     def test_qmp_emits_actual_usb_key_press_and_release(self):
         fn=runpy.run_path(str(ROOT/"scripts/capture-qemu-real-xdg-popup.py"))["qmp_key"]
