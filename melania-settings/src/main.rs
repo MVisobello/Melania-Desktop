@@ -108,6 +108,8 @@ fn refresh_theme(window: &ApplicationWindow, root: &GtkBox, header: &HeaderBar, 
     }
     let theme_class = format!("melania-theme-{}", prefs.appearance_theme());
     window.add_css_class(&theme_class);
+    for accent in melania_config::accent::Accent::ALL {window.remove_css_class(&accent.css_class());}
+    window.add_css_class(&prefs.accent.css_class());
     root.add_css_class(&theme_class);
     header.add_css_class(&theme_class);
     if prefs.high_contrast {
@@ -194,6 +196,9 @@ fn build_ui(
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &rows_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
         gtk::style_context_add_provider_for_display(&display, &chrome_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+        let accent_css=gtk::CssProvider::new();
+        accent_css.load_from_data(&melania_config::accent::stylesheet());
+        gtk::style_context_add_provider_for_display(&display,&accent_css,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION+3);
     }
     let window = ApplicationWindow::builder().application(app).title("Melania — Impostazioni")
         .default_width(1020).default_height(690).build();
@@ -278,6 +283,39 @@ fn build_ui(
     });
     appearance_row.append(&appearance_picker);
     appearance.append(&appearance_row);
+    let accent_row=GtkBox::new(Orientation::Horizontal,12);
+    accent_row.add_css_class("settings-card");
+    let accent_copy=GtkBox::new(Orientation::Vertical,3);
+    accent_copy.set_hexpand(true);
+    accent_copy.append(&text("Colore d’accento","settings-row-title"));
+    accent_copy.append(&text("Cambia il colore di Melania e la tinta del vetro Aero, senza cambiare la trasparenza.","settings-row-description"));
+    accent_row.append(&accent_copy);
+    let choices=melania_config::accent::Accent::ALL.map(|accent|accent.label());
+    let accent_picker=gtk::DropDown::from_strings(&choices);
+    accent_picker.set_valign(gtk::Align::Center);
+    accent_picker.set_tooltip_text(Some("Scegli il colore d’accento di Melania"));
+    let initial=prefs.borrow().accent;
+    accent_picker.set_selected(melania_config::accent::Accent::ALL.iter()
+        .position(|accent|*accent==initial).unwrap_or(0) as u32);
+    let swatch=Label::new(None);
+    swatch.set_valign(gtk::Align::Center);
+    swatch.set_markup(&format!("<span foreground=\"{}\" size=\"large\">●</span>",initial.strong()));
+    let accent_prefs=prefs.clone();
+    let apply_accent=apply_style.clone();
+    let picked_swatch=swatch.clone();
+    accent_picker.connect_selected_notify(move |picker|{
+        let Some(&next)=melania_config::accent::Accent::ALL.get(picker.selected() as usize) else{return;};
+        match save_edit(&accent_prefs,|latest|latest.accent=next) {
+            Ok(p)=>{
+                picked_swatch.set_markup(&format!("<span foreground=\"{}\" size=\"large\">●</span>",next.strong()));
+                apply_accent(&p);
+            },
+            Err(e)=>eprintln!("Melania Settings: colore non salvato: {e}"),
+        }
+    });
+    accent_row.append(&swatch);
+    accent_row.append(&accent_picker);
+    appearance.append(&accent_row);
     appearance.append(&section("Comportamento"));
     appearance.append(&saved_option("Animazioni GTK", "Attiva le transizioni nelle finestre Melania, salvo la preferenza Riduci movimento.", prefs.borrow().animations, prefs.clone(), |p,v| p.animations = v, Some(apply_style.clone())));
     appearance.append(&section("Pacchetto di icone"));
