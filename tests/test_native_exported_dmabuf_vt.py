@@ -4,6 +4,8 @@ This source contract is in addition to Rust compilation and QEMU's real GPU
 probe; it does NOT certify actual Wayland-client DMA-BUF or physical VT login.
 """
 from pathlib import Path
+import re
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,6 +96,15 @@ class ExportedDmabufVtImport(unittest.TestCase):
         self.assertIn("impl Drop for OwnedSeatCard", LEASE)
         self.assertIn("self.release()", LEASE)
         self.assertIn("self.fd.take()", LEASE)
+
+    def test_host_requires_exact_live_vt_marker_from_crlf_serial(self):
+        host = (ROOT / "scripts/run-qemu-melania-native.sh").read_text()
+        marker = "MELANIA_QEMU_NATIVE_VT_GBM_ROUNDTRIP_PASS"
+        pattern = re.search(r"grep -Eq '(\^" + marker + r"[^']+)'", host).group(1)
+        for suffix, code in ((b"true\r\n", 0), (b"true\n", 0), (b"truex\r\n", 1)):
+            result = subprocess.run(["grep", "-Eq", pattern],
+                                    input=marker.encode() + b"=" + suffix, check=False)
+            self.assertEqual(result.returncode, code)
 
     def test_qemu_requires_both_real_fd_imports_and_never_claims_login(self):
         for index in (1, 2):
