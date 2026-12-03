@@ -833,11 +833,14 @@ fn experimental_gbm_kms_scanout() -> Result<(),Box<dyn Error>> {
     // This separate opt-in exercises twenty-four real GPU/KMS presentations
     // without enabling native host login or altering the two-frame smoke.
     let stress=env::var("MELANIA_NATIVE_VM_GBM_STRESS").ok();
-    let outcome=match stress.as_deref() {
-        None=>melania_native::native_gbm_scanout::qemu_two_gpu_frames(cloned),
-        Some("YES_DISPOSABLE_QEMU")=>
+    let blackout=env::var("MELANIA_NATIVE_VM_GBM_LOCK_BLACKOUT").ok();
+    let outcome=match (stress.as_deref(),blackout.as_deref()) {
+        (None,None)=>melania_native::native_gbm_scanout::qemu_two_gpu_frames(cloned),
+        (Some("YES_DISPOSABLE_QEMU"),None)=>
             melania_native::native_gbm_scanout::qemu_stress_gpu_frames(cloned,24),
-        Some(_)=>Err("invalid QEMU GBM stress opt-in".into()),
+        (None,Some("YES_DISPOSABLE_QEMU"))=>
+            melania_native::native_gbm_scanout::qemu_lock_blackout_proof(cloned),
+        _=>Err("invalid or conflicting QEMU GBM probe opt-in".into()),
     };
     // Even a successful real KMS presentation must not be accepted if the
     // node was removed/replaced while the scanout/rollback routine ran.

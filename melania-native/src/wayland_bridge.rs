@@ -31,7 +31,7 @@ use smithay::{
     delegate_compositor, delegate_seat, delegate_xdg_shell, delegate_layer_shell, delegate_shm, delegate_output,
     delegate_dmabuf, delegate_drm_syncobj,
     delegate_data_device, delegate_primary_selection,
-    delegate_text_input_manager, delegate_input_method_manager,
+    delegate_text_input_manager, delegate_input_method_manager, delegate_session_lock,
     input::{keyboard::FilterResult, pointer::{AxisFrame, ButtonEvent, CursorImageStatus,
            MotionEvent}, Seat, SeatHandler, SeatState},
     reexports::{
@@ -57,6 +57,7 @@ use smithay::{
                 set_primary_focus,clear_primary_selection}},
         output::{OutputHandler,OutputManagerState},
         text_input::TextInputManagerState,
+        session_lock::{SessionLockHandler,SessionLockManagerState,SessionLocker,LockSurface},
         input_method::{InputMethodHandler,InputMethodManagerState,
             PopupSurface as InputMethodPopupSurface},
         shell::{xdg::{XdgShellState,XdgShellHandler,ToplevelSurface,PopupSurface,PositionerState,XdgToplevelSurfaceData,XdgPopupSurfaceData,Configure},
@@ -346,6 +347,16 @@ struct BridgeState {
     // revokes this QEMU resource generation until a fresh acquisition.
     gpu_watch:NativeGpuWatch,
     delivered_keys: u32,
+    lock_input_probe:bool,
+    lock_wire_manager:Option<SessionLockManagerState>,
+    lock_wire_pending:Option<SessionLocker>,
+    lock_wire_surface:Option<LockSurface>,
+    lock_wire_requested_at:Option<Instant>,
+    lock_wire_finished_at:Option<Instant>,
+    lock_wire_error:bool,
+    lock_input:melania_native::session_lock::SessionLock,
+    blocked_keys:u32,
+    blocked_buttons:u32,
     // Only the disposable QEMU Stage87 experiment tracks one Super key.
     // Any intervening key press cancels the standalone-press shortcut.
     qemu_start_super_down:Option<u32>,
@@ -2962,6 +2973,7 @@ impl BridgeState {
     /// The current compositor uses the *same* bounded IPC protocol as
     /// Melania Panel, without adding a QEMU-specific command syntax.
     fn control_command(&mut self,command:ControlCommand)->String {
+        if self.lock_input.input_blocked(){return respond_error("Input isolation active");}
         match command {
             ControlCommand::List=>{
                 let mut windows=self.managed_windows.iter().filter_map(|(surface,model)|{
@@ -3421,6 +3433,38 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
+        if self.lock_wire_surface.as_ref().is_some_and(|role|role.wl_surface()==surface){
+            // The role is configured by Smithay. Consume only the test SHM
+            // buffer; do not treat it as scanout or forward it to a desktop.
+            let assignment=with_states(surface,|states|{
+                states.cached_state.get::<SurfaceAttributes>().current().buffer.take()
+            });
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment{
+                let valid=with_buffer_contents(&buffer,|_,_,metadata|{
+                    metadata.width==1280&&metadata.height==800
+                }).unwrap_or(false);
+                buffer.release();
+                if valid&&self.lock_wire_pending.is_some()&&!self.lock_wire_error{
+                    println!("MELANIA_NATIVE_LOCK_WIRE_CONFIGURED_BUFFER=true");
+                    // No protected KMS receipt: dropping SessionLocker
+                    // sends finished, NEVER locked. This is a safe refusal.
+                    self.lock_wire_pending.take();
+                    self.lock_wire_finished_at=Some(Instant::now());
+                }else{self.lock_wire_error=true;}
+            }else{self.lock_wire_error=true;}
+            return;
+        }
+        // Headless lock-input probe only: an ordinary surface cannot regain
+        // focus by committing again or by creating a fresh surface.
+        if self.lock_input.input_blocked(){
+            let assignment=with_states(surface,|states|{
+                states.cached_state.get::<SurfaceAttributes>().current().buffer.take()
+            });
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
+                if !self.direct_gpu_clients.contains_resource(&buffer) {buffer.release();}
+            }
+            return;
+        }
         // Only a live, mapped XWM-associated root may enter the native GPU
         // buffer ledger. Reject unassociated X11 roots/subsurfaces rather
         // than sending them down the legacy CPU or role-only test paths.
@@ -4283,6 +4327,44 @@ impl OutputHandler for BridgeState {}
 impl ShmHandler for BridgeState {
     fn shm_state(&self)->&ShmState {&self.shm}
 }
+// Explicitly headless, one-shot ext-session-lock-v1 handshake.
+// Do not issue locked() without a verified live, protected output.
+impl SessionLockHandler for BridgeState{
+    fn lock_state(&mut self)->&mut SessionLockManagerState{
+        self.lock_wire_manager.as_mut().expect("lock wire global is opt-in")
+    }
+    fn lock(&mut self,confirmation:SessionLocker){
+        if self.lock_wire_manager.is_none()||self.lock_wire_requested_at.is_some()||
+            !self.lock_input.request_lock(){
+            drop(confirmation);return;
+        }
+        revoke_wayland_input_for_lost_seat(self);
+        self.lock_wire_requested_at=Some(Instant::now());
+        self.lock_wire_pending=Some(confirmation);
+        println!("MELANIA_NATIVE_LOCK_WIRE_REQUEST_PENDING=true");
+    }
+    fn new_surface(&mut self,surface:LockSurface,output:WlOutput){
+        let Some(pending)=self.lock_wire_pending.as_ref()else{
+            self.lock_wire_error=true;return;
+        };
+        let same_client=surface.wl_surface().client().is_some_and(|client|
+            pending.ext_session_lock().client().is_some_and(|owner|owner.id()==client.id()));
+        if !same_client||!self.output.owns(&output)||self.lock_wire_surface.is_some(){
+            self.lock_wire_error=true;return;
+        }
+        // The probe exposes exactly one virtual output of this size.
+        surface.with_pending_state(|state|state.size=Some((1280u32,800u32).into()));
+        self.lock_wire_surface=Some(surface);
+        println!("MELANIA_NATIVE_LOCK_WIRE_SURFACE_CONFIGURED=true");
+    }
+    fn unlock(&mut self){
+        // Smithay reports invalid_unlock for a pending request, but still
+        // calls the handler. Never change the lock/input state here.
+        self.lock_wire_error=true;
+    }
+}
+delegate_session_lock!(BridgeState);
+
 impl SeatHandler for BridgeState {
     type KeyboardFocus=WlSurface;
     type PointerFocus=WlSurface;
@@ -4294,7 +4376,7 @@ impl SeatHandler for BridgeState {
         // input. A delayed Wayland focus notification after a VT pause, GPU
         // removal or fatal DRM loss must NOT resurrect an old client's
         // clipboard/primary offer on a new surface.
-        let active_seat=self.lifecycle.seat_active() &&
+        let active_seat=self.lifecycle.seat_active() && !self.lock_input.input_blocked() &&
             !self.native_presentation_guard.permanently_revoked();
         if active_seat {
             let mut active_x11=None;
@@ -4835,6 +4917,26 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
+    // Do not process any application input or compositor shortcut while
+    // isolated. Keep device registration events flowing for seat cleanup.
+    if state.lock_input.input_blocked(){
+        match &event{
+            InputEvent::Keyboard{event}=>{
+                if state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok(){
+                    state.blocked_keys=state.blocked_keys.saturating_add(1);
+                }
+                return;
+            }
+            InputEvent::PointerButton{event}=>{
+                if state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok(){
+                    state.blocked_buttons=state.blocked_buttons.saturating_add(1);
+                }
+                return;
+            }
+            InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}=>{},
+            _=>return,
+        }
+    }
     match event {
         InputEvent::DeviceAdded {device} =>register(state,device),
         InputEvent::DeviceRemoved {device} => {
@@ -5674,6 +5776,20 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut seat=seats.new_wl_seat(&handle,"melania-native-seat0");
     seat.add_keyboard(Default::default(),250,40)?;
     seat.add_pointer();
+    // The global is not advertised outside the explicitly isolated wire
+    // probe. A trusted test-process PID is checked against SO_PEERCRED.
+    let trusted_lock_pid=if std::env::var("MELANIA_NATIVE_LOCK_WIRE_PROBE").as_deref()==Ok("YES_QEMU_VM"){
+        if std::env::var("MELANIA_NATIVE_WAYLAND_EXPERIMENT").as_deref()!=Ok("YES_QEMU_VM"){
+            return Err("lock wire probe requires disposable QEMU".into());
+        }
+        Some(std::env::var("MELANIA_NATIVE_TRUSTED_LOCK_PID").ok()
+            .and_then(|v|v.parse::<u32>().ok()).filter(|pid|*pid>1)
+            .ok_or("lock wire probe requires trusted locker PID")?)
+    }else{None};
+    let lock_wire_manager=trusted_lock_pid.map(|pid|
+        SessionLockManagerState::new::<BridgeState,_>(&handle,move|client|{
+            client.get_data::<BridgeClientState>().is_some_and(|data|data.kernel_peer_pid==Some(pid))
+        }));
     let mut state=BridgeState{
         compositor:CompositorState::new::<BridgeState>(&handle),
         native_xwayland_shell:None,native_xwm:None,native_x11_roles:Vec::new(),native_x11_resize:None,
@@ -5868,6 +5984,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         xdg_toplevel_count:0,layer_surface_count:0,
         seats,seat,focused:None,pointer_position:(0.0,0.0).into(),
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
+        lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
+        lock_input:Default::default(),blocked_keys:0,blocked_buttons:0,
+        lock_wire_manager,lock_wire_pending:None,lock_wire_surface:None,
+        lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
         delivered_scroll_frames:0,
     };
@@ -6415,6 +6535,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // A longer, explicitly bounded VM frame sequence needs more than the
     // historical twelve-frame watchdog. Keep the old 70-second default;
     // scale only this QEMU experiment (never a production login session).
+    if state.lock_input_probe&&(shell_probe||trusted_ime_pid.is_some()||state.pixel_probe||
+        state.continuous_kms_mode||state.layer_pixels_mode||state.managed_xdg_mode){
+        return Err("lock input probe requires isolated headless seat mode".into());
+    }
+    if trusted_lock_pid.is_some()&&(state.lock_input_probe||shell_probe||trusted_ime_pid.is_some()||state.pixel_probe||state.continuous_kms_mode||state.layer_pixels_mode||state.managed_xdg_mode){
+        return Err("lock wire probe requires isolated headless mode".into());
+    }
+    let mut lock_input_seen_at:Option<Instant>=None;
     let continuous_deadline_secs=state.continuous_frame_target
         .saturating_mul(3).clamp(70,240);
     let deadline=Instant::now()+Duration::from_secs(
@@ -6499,7 +6627,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         while let Some(stream)=listener.accept()? {
             let mut kernel_peer_pid=None;
             let mut trusted_ime_socket=false;
-            if trusted_ime_pid.is_some() {
+            if trusted_ime_pid.is_some()||trusted_lock_pid.is_some() {
                 use std::os::fd::AsRawFd;
                 let mut credentials=libc::ucred{pid:0,uid:0,gid:0};
                 let mut length=std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -6513,6 +6641,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     return Err("Wayland IME guest socket peer credentials unavailable".into());
                 }
                 kernel_peer_pid=u32::try_from(credentials.pid).ok().filter(|pid|*pid>1);
+                if trusted_lock_pid.is_some(){
+                    println!("MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED={}",kernel_peer_pid==trusted_lock_pid);
+                }
+                if trusted_ime_pid.is_some(){
                 println!("MELANIA_NATIVE_IME_WAYLAND_ACCEPTED_KERNEL_PID={}",credentials.pid);
                 let allowed=kernel_peer_pid.is_some() && kernel_peer_pid==trusted_ime_pid;
                 trusted_ime_socket=allowed;
@@ -6522,6 +6654,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     ime_untrusted_connections=ime_untrusted_connections.saturating_add(1);
                 }
                 println!("MELANIA_NATIVE_IME_WAYLAND_ACCEPTED_TRUSTED_PID={}",allowed);
+                }
                 let _=std::io::stdout().flush();
             }
             handle.insert_client(stream,Arc::new(BridgeClientState{
@@ -6533,6 +6666,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         display.dispatch_clients(&mut state)?;
         state.continuous_submission_failure.check()?;
+        if trusted_lock_pid.is_some(){
+            if state.lock_wire_error{return Err("invalid lock wire request or buffer".into());}
+            if state.lock_wire_pending.is_some()&&state.lock_wire_requested_at.is_some_and(|t|t.elapsed()>=Duration::from_secs(8)){
+                state.lock_wire_pending.take();display.flush_clients()?;
+                return Err("lock wire configure/commit deadline exceeded".into());
+            }
+            if state.lock_wire_finished_at.is_some_and(|t|t.elapsed()>=Duration::from_secs(3)){
+                println!("MELANIA_NATIVE_LOCK_WIRE_REFUSED_NO_SCANOUT=true");
+                println!("MELANIA_NATIVE_SESSION_READY=false");
+                return Ok(());
+            }
+        }
         state.poll_explicit_acquires()?;
         // The old USB keyboard/pointer smoke exit predicate does not apply to
         // this real IME probe. Wait for the single kernel-authenticated IME
@@ -6750,7 +6895,32 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 return Ok(());
             }
         }
-        if trusted_ime_pid.is_none() && !shell_probe && !state.pixel_probe &&
+        if state.lock_input_probe{
+            if !state.lock_input.input_blocked() && state.delivered_keys>=2 && state.delivered_buttons>=2 && state.focused.is_some(){
+                if !state.lock_input.request_lock(){return Err("lock input probe could not request isolation".into());}
+                revoke_wayland_input_for_lost_seat(&mut state);
+                println!("MELANIA_NATIVE_LOCK_INPUT_GATE_ARMED=true");
+                // Not locked: output coverage is not proven in this headless probe.
+                display.flush_clients()?;
+            }
+            if state.lock_input.input_blocked(){
+                if state.focused.is_some()||state.delivered_keys!=2||state.delivered_buttons!=2{
+                    return Err("ordinary input or focus escaped lock-input gate".into());
+                }
+                if state.blocked_keys>=2&&state.blocked_buttons>=2{
+                    let since=lock_input_seen_at.get_or_insert_with(Instant::now);
+                    if since.elapsed()>=Duration::from_secs(3){
+                        println!("MELANIA_NATIVE_LOCK_INPUT_BLOCKED_KEYS={}",state.blocked_keys);
+                        println!("MELANIA_NATIVE_LOCK_INPUT_BLOCKED_BUTTONS={}",state.blocked_buttons);
+                        println!("MELANIA_NATIVE_LOCK_INPUT_GATE_PASS=true");
+                        println!("MELANIA_NATIVE_WAYLAND_INPUT_FORWARDED=true");
+                        println!("MELANIA_NATIVE_SESSION_READY=false");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if !state.lock_input_probe && trusted_ime_pid.is_none() && !shell_probe && !state.pixel_probe &&
            state.delivered_keys>=2 && state.delivered_buttons>=2 &&
            state.focused.is_some() {
             println!("MELANIA_NATIVE_WAYLAND_KEYBOARD_EVENTS={}",state.delivered_keys);

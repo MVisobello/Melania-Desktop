@@ -28,6 +28,8 @@ continuous_kms="$root/target/debug/qemu-rust-kms-continuous"
 continuous_client="$root/target/debug/qemu-continuous-client"
 two_continuous_client="$root/target/debug/qemu-continuous-two-windows"
 ime_probe="$root/target/debug/qemu-ime-roundtrip"
+lock_wire_probe="$root/target/debug/qemu-lock-wire-client"
+[[ -x "$lock_wire_probe" ]] || deny "actual ext-session-lock client ELF missing"
 [[ -x "$ime_probe" ]] || deny 'actual separate-process IME-v2 client ELF missing'
 real_popup_client="$root/target/debug/qemu-xdg-popup-client"
 [[ -x "$real_popup_client" ]] || deny 'build real xdg_popup Wayland QEMU client'
@@ -142,7 +144,7 @@ fluent_icons="${MELANIA_QEMU_FLUENT_ICONS_DIR:-$root/target/melania-qemu-fluent-
    -f "$fluent_icons/Melania-Fluent-Light/apps/scalable/org.melaniadesktop.Files.svg" ]] ||
   deny 'genuine Melania Fluent theme must be built before assembling VM ISO'
 genisoimage -quiet -R -J -V MELANIA_BIN -o melania-payload.iso \
-  -graft-points "melania-native=$native" "melania-vt-guest.py=$root/scripts/melania-vt-guest.py" "melania-fb2-probe=$fb_probe" "melania-visible-probe=$visible_probe" "melania-wayland-client=$client_probe" "melania-shell-client=$shell_probe" "melania-pixel-client=$pixel_client" "melania-pixel-scanout=$pixel_scanout" "melania-rust-kms=$rust_kms" "melania-rust-stream=$stream_kms" "melania-continuous-kms=$continuous_kms" "melania-continuous-client=$continuous_client" "melania-two-continuous-client=$two_continuous_client" "melania-ime-roundtrip=$ime_probe" "melania-auth-resize-client=$auth_resize_client" "melania-real-popup-client=$real_popup_client" "melania-super-snap-client=$snap_client" "melania-edge-drop-client=$edge_client" "melania-layer-panel-client=$layer_client" "melania-gtk-five-roles=$gtk_five_client" "melania-panel=$gtk_panel" "libgtk4-layer-shell.so.0=$gtk_layer_lib" "icons=$fluent_icons"
+  -graft-points "melania-native=$native" "melania-vt-guest.py=$root/scripts/melania-vt-guest.py" "melania-fb2-probe=$fb_probe" "melania-visible-probe=$visible_probe" "melania-wayland-client=$client_probe" "melania-shell-client=$shell_probe" "melania-pixel-client=$pixel_client" "melania-pixel-scanout=$pixel_scanout" "melania-rust-kms=$rust_kms" "melania-rust-stream=$stream_kms" "melania-continuous-kms=$continuous_kms" "melania-continuous-client=$continuous_client" "melania-two-continuous-client=$two_continuous_client" "melania-ime-roundtrip=$ime_probe" "melania-lock-wire-client=$lock_wire_probe" "melania-auth-resize-client=$auth_resize_client" "melania-real-popup-client=$real_popup_client" "melania-super-snap-client=$snap_client" "melania-edge-drop-client=$edge_client" "melania-layer-panel-client=$layer_client" "melania-gtk-five-roles=$gtk_five_client" "melania-panel=$gtk_panel" "libgtk4-layer-shell.so.0=$gtk_layer_lib" "icons=$fluent_icons"
 printf '%s\n' 'instance-id: melania-native-stage17' 'local-hostname: melania-native-qemu' > meta-data
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
 cat > user-data <<EOF
@@ -573,6 +575,7 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
    ! test -s "$report/continuous-frame12.ppm" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_GBM_OUTPUT_SIZED_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_GBM_KMS_TWO_REAL_FRAMES_PASS=true' "$serial" ||
+   ! grep -q '^MELANIA_QEMU_NATIVE_LOCK_BLACKOUT_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_CONTINUOUS_12_REAL_FRAMES_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_IN_PROCESS_WAYLAND_KMS_12_FRAMES_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_IN_PROCESS_WAYLAND_KMS_24_FRAMES_PASS=true' "$serial" ||
@@ -646,12 +649,18 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
    ! grep -q '^MELANIA_QEMU_NATIVE_CLIENT_WINDOW_SCANOUT_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_LIVE_KMS_RENDERING=false' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_USB_INPUT_INJECTED=true' "$report/qmp-input.log" ||
+   ! grep -q '^MELANIA_QEMU_NATIVE_LOCK_INPUT_INJECTED=true' "$report/qmp-input.log" ||
    ! grep -q '^MELANIA_NATIVE_WAYLAND_CLIENT_READY=true' "$serial" ||
    ! grep -Eq '^MELANIA_NATIVE_WAYLAND_CLIENT_KEY_PRESSES=[1-9]' "$serial" ||
    ! grep -Eq '^MELANIA_NATIVE_WAYLAND_CLIENT_POINTER_PRESSES=[1-9]' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_WAYLAND_CLIENT_INPUT_PASS=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_WAYLAND_INPUT_FORWARDED=true' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_WAYLAND_INPUT_PASS=true' "$serial" ||
+   ! grep -q '^MELANIA_QEMU_NATIVE_LOCK_INPUT_ISOLATION_PASS=true' "$serial" ||
+   ! grep -q '^MELANIA_NATIVE_LOCK_INPUT_CLIENT_PASS=true' "$serial" ||
+   ! grep -q '^MELANIA_QEMU_NATIVE_LOCK_WIRE_PASS=true' "$serial" ||
+   ! grep -q '^MELANIA_NATIVE_LOCK_WIRE_UNTRUSTED_HIDDEN=true' "$serial" ||
+   ! grep -q '^MELANIA_NATIVE_LOCK_WIRE_CLIENT_REFUSED=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_XDG_CONFIGURE_ACK=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_LAYER_CONFIGURE_ACK=true' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_SHELL_PROTOCOL_CLIENT_PASS=true' "$serial" ||
