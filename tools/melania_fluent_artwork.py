@@ -303,9 +303,13 @@ def _app(kind, compact, name=None):
     if kind=='files':
         return _folder('folder',compact)
     if kind=='terminal':
-        return _svg(_shadow()+
-           '<rect x="15" y="15" width="66" height="65" rx="15" fill="url(#a)"/>'+
-           '<path d="m29 39 12 11-12 11M47 63h18" fill="none" stroke="#EAF5FF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>'
+        # The silhouette is a real wide terminal window, with a title strip,
+        # not a centered prompt on a generic square app tile.
+        return _svg(_shadow(48,77,32)+
+           '<rect x="10" y="21" width="76" height="54" rx="8" fill="url(#a)"/>'
+           '<path d="M11 33h74" stroke="#BAD5EA" stroke-width="2" opacity=".8"/>'
+           '<circle cx="19" cy="27" r="2" fill="#DCEEFF"/><circle cx="26" cy="27" r="2" fill="#A4C5DE"/>'
+           '<path d="m25 45 9 8-9 8m16 0h19" fill="none" stroke="#EAF5FF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>'
            ,defs)
     if kind=='mail':
         return _svg(_shadow()+
