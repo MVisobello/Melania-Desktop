@@ -25,6 +25,8 @@ pub struct Preferences {
     pub panel_height: u16,
     pub panel_position: String,
     pub panel_auto_hide: bool,
+    pub panel_centered_apps: bool,
+    pub show_battery_percentage: bool,
     /// Percentage of panel surface opacity, 40–100; 94 matches Aero default.
     pub panel_opacity: u8,
     /// Empty means Melania's bundled original wallpaper.
@@ -40,7 +42,7 @@ impl Default for Preferences {
         group_windows: false, reduce_motion: false, high_contrast: false,
         icon_theme: "Melania-Fluent-Light".into(),
         panel_height: 52, panel_position: "bottom".into(),
-        panel_auto_hide: false, panel_opacity: 94,
+        panel_auto_hide: false, panel_centered_apps: false, show_battery_percentage: false, panel_opacity: 94,
         desktop_wallpaper: String::new(), desktop_wallpaper_fit: "cover".into(),
         desktop_show_icons: true,
     } }
@@ -161,6 +163,8 @@ impl Preferences {
                 "panel_position" if matches!(v,"bottom"|"top") =>
                     prefs.panel_position=v.to_owned(),
                 "panel_auto_hide" => if let Some(b)=as_bool(){prefs.panel_auto_hide=b;},
+                "panel_centered_apps" => if let Some(b)=as_bool(){prefs.panel_centered_apps=b;},
+                "show_battery_percentage" => if let Some(b)=as_bool(){prefs.show_battery_percentage=b;},
                 "panel_opacity" => if let Ok(n)=v.parse::<u8>() {
                     if (40..=100).contains(&n){prefs.panel_opacity=n;}
                 },
@@ -177,11 +181,12 @@ impl Preferences {
         prefs
     }
     pub fn to_text(&self) -> String { format!(
-        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\n",
+        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\n",
         self.dark_mode, self.aero_glass, self.animations, self.snap_windows,
         self.preview_windows, self.do_not_disturb, self.blur_strength, self.workspace_count,
         self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme,
-        self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_opacity,
+        self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_centered_apps,
+        self.show_battery_percentage, self.panel_opacity,
         self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons)
     }
     pub fn read_from(path: &Path) -> io::Result<Self> {
@@ -324,6 +329,13 @@ mod tests {
         let invalid=Preferences::from_text(
             "desktop_wallpaper=relative/path.png\ndesktop_wallpaper_fit=not-a-fit\ndesktop_show_icons=maybe");
         assert_eq!(invalid,defaults);
+    }
+    #[test] fn new_panel_options_are_opt_in_and_persisted(){
+        let old=Preferences::from_text("panel_opacity=74");
+        assert!(!old.panel_centered_apps && !old.show_battery_percentage);
+        let p=Preferences::from_text("panel_centered_apps=true\nshow_battery_percentage=true");
+        assert!(p.panel_centered_apps && p.show_battery_percentage);
+        assert_eq!(Preferences::from_text(&p.to_text()),p);
     }
     #[test] fn panel_controls_validate_and_keep_approved_defaults() {
         let default=Preferences::default();

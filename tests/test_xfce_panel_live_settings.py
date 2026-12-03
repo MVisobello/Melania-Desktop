@@ -16,7 +16,7 @@ class PanelFunctionalSettings(unittest.TestCase):
             self.assertIn(f"pub {key}:",CONFIG)
             self.assertIn(f'"{key}" =>',CONFIG) if key!="panel_position" else self.assertIn('"panel_position" if',CONFIG)
         self.assertIn('panel_height: 52, panel_position: "bottom".into()',CONFIG)
-        self.assertIn('panel_auto_hide: false, panel_opacity: 94',CONFIG)
+        self.assertIn('panel_auto_hide: false, panel_centered_apps: false, show_battery_percentage: false, panel_opacity: 94',CONFIG)
         self.assertIn('fn panel_controls_validate_and_keep_approved_defaults()',CONFIG)
 
     def test_settings_are_operational_and_offer_reset(self):
@@ -25,7 +25,7 @@ class PanelFunctionalSettings(unittest.TestCase):
         self.assertIn('crate::lazy_pages::register(stack,key,title);',PAGES)
         self.assertIn('("Pannello e barra", "xfce-panel"', (ROOT/"melania-settings/src/main.rs").read_text())
         for feature in ('"Altezza del pannello"','"Posizione dello schermo"',
-                        '"Nascondi automaticamente"','"Opacità del pannello"'):
+                        '"Nascondi automaticamente"','"Opacità del pannello"','"Allineamento delle app"','"Percentuale della batteria"'):
             self.assertIn(feature,SETTINGS)
         self.assertIn('save.connect_clicked(move |_|',SETTINGS)
         self.assertIn('reset.connect_clicked(move |_|',SETTINGS)
