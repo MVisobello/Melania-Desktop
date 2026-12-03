@@ -165,14 +165,15 @@ unsafe extern "C" {
     );
 }
 
-fn set_accessible_label(control: &impl IsA<gtk::Accessible>, label: &str) {
+fn set_accessible_label(control: &impl IsA<gtk::Widget>, label: &str) {
     let mut property = gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL;
     let value = label.to_value();
-    // GTK copies the initialized value during this call. Both pointers
-    // are valid for one property, and the widget is alive on the GTK thread.
+    let widget: *mut gtk::ffi::GtkWidget = control.as_ref().to_glib_none().0;
+    // GtkWidget implements the GtkAccessible interface. GTK copies the
+    // initialized value while both pointers and the GTK widget are live.
     unsafe {
         gtk_accessible_update_property_value(
-            control.as_ref().to_glib_none().0, 1, &mut property, value.to_glib_none().0,
+            widget.cast(), 1, &mut property, value.to_glib_none().0,
         );
     }
 }
