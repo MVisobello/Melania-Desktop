@@ -84,6 +84,18 @@ unchanged. This is the descriptor-ownership step, not live Wayland recovery:
 a real VT pause still revokes the running bridge, and native login remains
 disabled.
 
+### VM regression: DRM change with an in-flight receipt
+
+The full QEMU suite now has a separate negative scenario. An actual Wayland
+client supplies a frame; the CPU KMS receiver verifies the kernel's scanout
+and waits without sending its receipt. After SIGTERM enters the bounded drain,
+the guest sends a targeted kernel DRM change uevent via udevadm on the leased
+card. Acceptance requires observed revocation, cancellation without a frame
+ACK, CRTC restoration, presenter join, libseat release and nonzero compositor
+exit. The positive shutdown test remains unchanged. This covers the udev
+event path on a disposable VM; it does not physically unplug a monitor, switch
+VT or prove that a new lease can resume the same desktop.
+
 ### VM read-only seatd round trip
 
 The full native harness also drives the guest kernel from VT1 to VT2 and back

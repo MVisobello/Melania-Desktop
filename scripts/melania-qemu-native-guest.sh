@@ -17,6 +17,24 @@ verify_persistent_exit_order() {
 }
 
 
+# No successful frame ACK or clean shutdown is valid on a revoked lease.
+verify_revoked_drain_order() {
+  awk '
+    /^MELANIA_RUST_KMS_SCANOUT_ROUTE_VERIFIED=1$/ {if (!k) k=NR}
+    /^MELANIA_RUST_KMS_REVOCATION_ACK_HELD=true$/ {if (!h) h=NR}
+    /^MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=true$/ {if (!d) d=NR}
+    /^MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED=Changed$/ {if (!u) u=NR}
+    /^MELANIA_NATIVE_DRM_CHANGE_CANCELED_DRAIN=true$/ {if (!c) c=NR}
+    /^MELANIA_RUST_KMS_REVOCATION_ACK_CANCELED=true$/ {if (!a) a=NR}
+    /^MELANIA_RUST_KMS_RESTORE_VERIFIED=true$/ {if (!r) r=NR}
+    /^MELANIA_NATIVE_IN_PROCESS_KMS_EARLY_STOP=true$/ {if (!j) j=NR}
+    /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true$/ {if (!l) l=NR}
+    /^MELANIA_(RUST_CONTINUOUS_FRAME_ACKED|NATIVE_CONTINUOUS_KMS_ACK)=/ {bad=1}
+    /^MELANIA_NATIVE_PERSISTENT_KMS_(QUIESCED_WITH_LIVE_SEAT|SHUTDOWN_OK)=true$/ {bad=1}
+    END {exit !(k && k<h && h<d && d<u && u<c && c<j && a && a<r && r<j && j<l && !bad)}
+  ' "$1"
+}
+
 # Both the full suite and focused GPU diagnostic run *the same* acceptance
 # sequence, with real buffer imports, 12 kernel receipts and CRTC rollback.
 run_direct_gpu_probe() {
@@ -3381,6 +3399,74 @@ grep -q '^MELANIA_NATIVE_CONTINUOUS_CLIENT_EXTENDED_FRAMES_PASS=24$' "$persisten
 rm -f "$persistent_server_log" "$persistent_client_log"
 report 'MELANIA_QEMU_IN_PROCESS_PERSISTENT_KMS_SIGTERM_ROLLBACK_PASS=true'
 report 'MELANIA_NATIVE_SESSION_READY=false'
+
+# Stage105b: kernel uevent through the real udev monitor during the drain
+# of a verified but unacknowledged KMS frame. Emitting "change" on the
+# disposable guest's existing card does not unplug a real monitor or switch VT.
+(
+  dir="$(mktemp -d -t melania-kms-revoke-XXXXXX)"
+  server_pid='' client_pid=''
+  trap 'for pid in "$client_pid" "$server_pid"; do
+          [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
+        done
+        cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true
+        rm -rf "$dir"' EXIT
+  await_marker() {
+    local expression="$1"
+    for attempt in $(seq 1 200); do
+      grep -Eq "$expression" "$dir/server.log" && return 0
+      kill -0 "$server_pid" 2>/dev/null || return 1
+      sleep .025
+    done
+    return 1
+  }
+  MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
+  MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+  MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
+  MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE=YES_DISPOSABLE_QEMU \
+    "$continuous_server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+  server_pid=$!
+  await_marker '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=.+$' ||
+    fatal 'revocation_drain_server_not_ready'
+  socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n 1)"
+  card="$(sed -n 's|^MELANIA_NATIVE_SEAT_DRM_CARD=/dev/dri/||p' "$dir/server.log" | head -n 1)"
+  [[ "$card" =~ ^card[0-9]+$ && -e "/sys/class/drm/$card/uevent" ]] ||
+    fatal 'revocation_drain_missing_selected_drm_card'
+  MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
+  MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES=24 WAYLAND_DISPLAY="$socket" \
+    timeout --signal=TERM --kill-after=2s 20s "$continuous_client" > "$dir/client.log" 2>&1 &
+  client_pid=$!
+  await_marker '^MELANIA_RUST_KMS_REVOCATION_ACK_HELD=true$' ||
+    fatal 'revocation_drain_never_held_real_kernel_receipt'
+  kill -TERM "$server_pid"
+  await_marker '^MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=true$' ||
+    fatal 'revocation_drain_not_pending_at_signal'
+  timeout 3s udevadm trigger --action=change --subsystem-match=drm --sysname-match="$card" ||
+    fatal 'revocation_drain_drm_uevent_not_sent'
+  for attempt in $(seq 1 240); do
+    kill -0 "$server_pid" 2>/dev/null || break
+    sleep .05
+  done
+  if kill -0 "$server_pid" 2>/dev/null; then
+    fatal 'revocation_drain_server_did_not_exit'
+  fi
+  if wait "$server_pid"; then
+    fatal 'revocation_drain_incorrectly_exited_cleanly'
+  fi
+  server_pid=''
+  if wait "$client_pid"; then
+    fatal 'revocation_drain_client_incorrectly_received_frames'
+  fi
+  client_pid=''
+  verify_revoked_drain_order "$dir/server.log" ||
+    fatal 'revocation_drain_receipts_missing_or_out_of_order'
+)
+report 'MELANIA_QEMU_PERSISTENT_KMS_DRM_CHANGE_DRAIN_PASS=true'
 
 # Stage48: two INDEPENDENT xdg_toplevel surfaces alternate twelve real
 # wl_shm commits. Every one requires real KMS FB_ID, frame.done and release.
