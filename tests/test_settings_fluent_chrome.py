@@ -45,7 +45,7 @@ class MelaniaDesignContract(unittest.TestCase):
         self.assertIn('build_melania_fluent_themes.py', smoke)
         self.assertIn('install-melania-fluent-icons.sh', smoke)
         self.assertIn('XDG_DATA_HOME: ${{ runner.temp }}/melania-data', smoke)
-        self.assertIn('else {"Adwaita"}', config)
+        self.assertIn('else {"Adwaita".into()}', config)
 
     def test_system_icons_are_real_svg_pictograms_not_letter_tiles(self):
         from melania_fluent_settings_icons import artwork as system_icon
