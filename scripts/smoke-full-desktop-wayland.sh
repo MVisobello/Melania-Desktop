@@ -692,8 +692,20 @@ if (( passed != 1 )); then
   grep -E 'MELANIA_FILES_TAB_(DRAG|TEAROFF|COUNT)' "$TEMP/compositor.log" | tail -24 >&2 || true
   exit 1
 fi
-count=$(target/debug/melania-winctl list | grep -cF 'Melania Files' || true)
-if (( count < 3 )); then echo 'FAIL: detached Files window not mapped in compositor' >&2; exit 1; fi
+# The GTK tear-off receipt can precede the compositor's first map event.
+# Keep requiring a third real Files window; allow its bounded Wayland roundtrip.
+count=0
+for i in $(seq 1 50); do
+  count=$(target/debug/melania-winctl list | grep -cF 'Melania Files' || true)
+  if (( count >= 3 )); then break; fi
+  kill -0 "$PID" 2>/dev/null || break
+  sleep .1
+done
+if (( count < 3 )); then
+  echo 'FAIL: detached Files window not mapped in compositor' >&2
+  target/debug/melania-winctl list >&2 || true
+  exit 1
+fi
 echo 'PASS: actual GTK pointer release on the desktop detached a tab into a third Files window'
 kill -0 "$PID" || { echo 'FAIL: compositor stopped during test' >&2; exit 1; }
 target/debug/melania-winctl quit >/dev/null

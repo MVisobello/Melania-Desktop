@@ -40,7 +40,9 @@ fn set_revealed(window:&ApplicationWindow,prefs:&Preferences,revealed:bool) {
 fn glass_opacity(prefs:&Preferences)->f64 {
     let requested=f64::from(prefs.panel_opacity)/100.0;
     if prefs.appearance_theme()=="aero" && !prefs.high_contrast {
-        let glass=(0.92-f64::from(prefs.blur_strength)*0.0024).clamp(0.68,0.92);
+        // Only the backdrop gets lower alpha; icons, status text and
+        // focus/active indicators remain opaque.
+        let glass=(0.82-f64::from(prefs.blur_strength)*0.0024).clamp(0.58,0.82);
         requested.min(glass)
     } else {
         requested
@@ -57,7 +59,7 @@ fn install_opacity(provider:&gtk::CssProvider,prefs:&Preferences){
         // Actual translucent client-owned Wayland pixels. The higher
         // reflectance at the top is the Win7 glass highlight, but no shader
         // samples the scene behind this layer until the native blur pass lands.
-        let top=(alpha+0.10).min(0.96);
+        let top=(alpha+0.08).min(0.90);
         provider.load_from_data(&format!(
             "window.melania-theme-aero:not(.melania-high-contrast) .melania-bar {{ \
              background: linear-gradient(to bottom, \
@@ -222,7 +224,7 @@ mod aero_tests {
     fn glass_is_translucent_by_default_and_obeys_explicit_panel_opacity() {
         let mut p=Preferences::default();
         assert_eq!(p.appearance_theme(),"aero");
-        assert!(glass_opacity(&p)<0.80);
+        assert!((glass_opacity(&p)-0.652).abs()<0.0001);
         p.panel_opacity=60;
         assert!((glass_opacity(&p)-0.60).abs()<0.0001);
     }
@@ -232,7 +234,8 @@ mod aero_tests {
         p.blur_strength=0;
         let clear=glass_opacity(&p);
         p.blur_strength=100;
-        assert!(glass_opacity(&p)<clear);
+        assert!((clear-0.82).abs()<0.0001);
+        assert!((glass_opacity(&p)-0.58).abs()<0.0001);
         p.set_appearance_theme("light");
         assert!((glass_opacity(&p)-0.94).abs()<0.0001);
         p.set_appearance_theme("dark");

@@ -1411,7 +1411,7 @@ window.melania-theme-light .melania-start-panel .melania-start-shortcut-heading 
   color: #34506a;
 }
 
-/* Search-first launcher: unboxed favorites and a compact session footer. */
+/* Application navigator: a persistent left rail and a dedicated content pane. */
 .melania-start-panel.melania-launcher {
   padding: 14px;
   border-radius: 14px;
@@ -1451,8 +1451,8 @@ window.melania-theme-light .melania-launcher .melania-entry {
   color: #23384e; background: #fff; border-color: #bfcedf;
 }
 .melania-bar .melania-taskbar-app-icon {
-  min-width: 38px;
-  min-height: 38px;
+  min-width: 44px;
+  min-height: 44px;
 }
 
 /* Explicit GTK colors: a native light button must not inherit a white
@@ -1481,4 +1481,113 @@ window.melania-theme-dark .melania-launcher button.melania-launcher-link {
 }
 window.melania-theme-aero:not(.melania-high-contrast) .melania-start-panel.melania-launcher {
   background: linear-gradient(to bottom,rgba(56,102,148,.94),rgba(17,44,74,.94));
+}
+
+.melania-launcher .melania-launcher-layout {
+  margin-bottom: 5px;
+}
+.melania-launcher .melania-launcher-nav {
+  min-width: 202px;
+  padding: 5px;
+  border-radius: 10px;
+  background: rgba(15,35,55,.34);
+}
+.melania-launcher .melania-launcher-nav button.melania-launcher-nav-item {
+  min-height: 28px;
+  font-size: 12px;
+  padding: 1px 5px;
+  color: #f5fbff;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  box-shadow: none;
+}
+.melania-launcher .melania-launcher-nav button.melania-launcher-nav-active,
+.melania-launcher .melania-launcher-nav button.melania-launcher-nav-item:hover,
+.melania-launcher .melania-launcher-nav button.melania-launcher-nav-item:focus-visible {
+  color: #fff;
+  background: #365d81;
+  border-color: #7799ba;
+}
+window.melania-theme-light .melania-launcher .melania-launcher-nav {
+  background: #e7eef6;
+}
+window.melania-theme-light .melania-launcher .melania-launcher-nav button.melania-launcher-nav-item {
+  color: #213851;
+}
+window.melania-theme-light .melania-launcher .melania-launcher-nav button.melania-launcher-nav-active,
+window.melania-theme-light .melania-launcher .melania-launcher-nav button.melania-launcher-nav-item:hover {
+  background: #d3e4f6;
+}
+window.melania-high-contrast .melania-launcher .melania-launcher-nav button.melania-launcher-nav-item {
+  color: inherit;
+  background: transparent;
+  border-color: currentColor;
+}
+window.melania-high-contrast .melania-launcher .melania-launcher-nav button.melania-launcher-nav-active {
+  border-width: 2px;
+}
+
+.melania-launcher .melania-launcher-category-heading {
+  padding: 5px 5px 0;
+  opacity: .8;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+window.melania-start-surface {
+  background: transparent;
+}
+window .melania-start-profile {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 3px;
+  border: 1px solid #8eafce;
+  border-radius: 9px;
+  background: linear-gradient(to bottom,#4d7498,#274562);
+  color: #f0f8ff;
+  box-shadow: inset 0 1px #ffffff70, 0 2px 6px #10263e7f;
+}
+window .melania-start-profile > picture {
+  border-radius: 5px;
+}
+window.melania-theme-light .melania-start-profile {
+  background: linear-gradient(to bottom,#f8fbff,#d6e5f4);
+  border-color: #9cb8d3;
+  color: #244564;
+}
+window .melania-start-profile:hover,
+window .melania-start-profile:focus-visible {
+  border-color: #b6deff;
+}
+window.melania-high-contrast .melania-start-profile {
+  background: #101010;
+  color: #fff;
+  border-color: #fff;
+  box-shadow: none;
+}
+/* Start's Settings shortcut is a bare symbolic gear, not a GTK button tile. */
+window .melania-start-panel .melania-start-footer button.melania-start-settings-button {
+  min-width: 32px;
+  min-height: 30px;
+  padding: 1px 5px;
+  background: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  box-shadow: none;
+  color: #eef7ff;
+}
+window.melania-theme-light .melania-start-panel .melania-start-footer button.melania-start-settings-button {
+  color: #294a6b;
+}
+window .melania-start-panel .melania-start-footer button.melania-start-settings-button:hover {
+  background: rgba(136,181,221,.19);
+}
+window .melania-start-panel .melania-start-footer button.melania-start-settings-button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+window.melania-high-contrast .melania-start-panel .melania-start-footer button.melania-start-settings-button {
+  color: #fff;
 }
