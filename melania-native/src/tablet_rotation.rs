@@ -2,6 +2,7 @@
 //! No display write is performed here. The compositor must carry the same
 //! plan through its output commit and input mapping, not apply either alone.
 use crate::input_registry::TabletPosture;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PanelRotation {
@@ -128,6 +129,87 @@ impl TabletRotationPlan {
     }
 }
 
+/// A backend ticket is tied to one output/touch binding and one submission.
+/// Keep the coordinator on the compositor thread, not in Settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RotationTicket(u64);
+
+// An output transaction can outlive a coordinator. Never reuse its ticket,
+// even when the new coordinator represents the same physical pair.
+static NEXT_ROTATION_TICKET: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingRotation {
+    ticket: RotationTicket,
+    next: TabletRotationPlan,
+}
+
+/// Track the transform known to match the displayed image. Suspend routing
+/// while a new image can take effect. The bridge must cancel its existing
+/// touch sequences BEFORE submitting any pending display state. A failed
+/// or unknown commit must not resume routing until restoration is verified.
+pub struct TabletRotationCommit {
+    active: Option<TabletRotationPlan>,
+    pending: Option<PendingRotation>,
+}
+
+impl TabletRotationCommit {
+    /// Start from an orientation verified by the backend, not a sensor sample.
+    pub fn from_verified_output(plan: TabletRotationPlan) -> Self {
+        Self { active: Some(plan), pending: None }
+    }
+
+    /// The caller must not submit an automatic plan if this returns None.
+    /// Drop superseding samples until the in-flight output is resolved.
+    pub fn prepare(&mut self, next: TabletRotationPlan) -> Option<RotationTicket> {
+        let active = self.active?;
+        if self.pending.is_some() || active.binding != next.binding || active == next {
+            return None;
+        }
+        let ticket = RotationTicket(NEXT_ROTATION_TICKET
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()?);
+        self.pending = Some(PendingRotation { ticket, next });
+        Some(ticket)
+    }
+
+    /// Map only through a proven output orientation. The caller checks the
+    /// output/touch identity, generation and half-open logical hit bounds.
+    pub fn routing_plan(&self) -> Option<TabletRotationPlan> {
+        if self.pending.is_some() { None } else { self.active }
+    }
+
+    /// Call from a real output receipt for this ticket and its associated
+    /// generation. A different image/size leaves input suspended.
+    pub fn acknowledge(&mut self, ticket: RotationTicket, displayed: TabletRotationPlan) -> bool {
+        if self.pending != Some(PendingRotation { ticket, next: displayed }) {
+            return false;
+        }
+        self.active = Some(displayed);
+        self.pending = None;
+        true
+    }
+
+    /// A receiver may reject submission or time out after taking ownership.
+    /// Do not infer the old transform from that outcome: require readback
+    /// proving the previous state or a confirmed rollback of the same ticket.
+    pub fn acknowledge_restore(&mut self, ticket: RotationTicket, displayed: TabletRotationPlan) -> bool {
+        if self.pending.map(|p| p.ticket) != Some(ticket) || self.active != Some(displayed) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+
+    /// Seat loss, output removal or device remapping revokes both maps.
+    /// Late ACKs cannot resume routing. Recreate only after a new output
+    /// and seat generation have been confirmed by the backend.
+    pub fn invalidate(&mut self) {
+        self.active = None;
+        self.pending = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +221,59 @@ mod tests {
         panel_pixels: (1920, 1080),
         supports_paired_commit: true,
     };
+
+    fn plan(sensor: &str) -> TabletRotationPlan {
+        TabletRotationPlan::auto(PANEL, TabletPosture::Tablet, true, false, sensor, 1.0).unwrap()
+    }
+
+    #[test]
+    fn touch_is_suspended_until_the_exact_image_is_acknowledged() {
+        let normal = plan("normal");
+        let left = plan("left-up");
+        let mut commit = TabletRotationCommit::from_verified_output(normal);
+        assert!(commit.prepare(normal).is_none());
+        let ticket = commit.prepare(left).unwrap();
+        assert_eq!(commit.routing_plan(), None);
+        assert!(commit.prepare(plan("right-up")).is_none());
+        assert!(!commit.acknowledge(ticket, plan("right-up")));
+        let mut different_seat = left;
+        different_seat.binding.generation += 1;
+        assert!(!commit.acknowledge(ticket, different_seat));
+        assert_eq!(commit.routing_plan(), None);
+        assert!(commit.acknowledge(ticket, left));
+        assert_eq!(commit.routing_plan(), Some(left));
+        assert!(!commit.acknowledge(ticket, left));
+    }
+
+    #[test]
+    fn failed_rotation_requires_verified_rollback_and_cannot_replay_an_old_receipt() {
+        let normal = plan("normal");
+        let left = plan("left-up");
+        let mut commit = TabletRotationCommit::from_verified_output(normal);
+        let mut wrong_binding = left;
+        wrong_binding.binding.touch_id += 1;
+        assert!(commit.prepare(wrong_binding).is_none());
+        let failed = commit.prepare(left).unwrap();
+        assert!(!commit.acknowledge_restore(failed, left));
+        assert_eq!(commit.routing_plan(), None);
+        assert!(commit.acknowledge_restore(failed, normal));
+        assert_eq!(commit.routing_plan(), Some(normal));
+        let next = commit.prepare(left).unwrap();
+        assert_ne!(next, failed);
+        assert!(!commit.acknowledge(failed, left));
+        assert_eq!(commit.routing_plan(), None);
+        commit.invalidate();
+        assert!(!commit.acknowledge(next, left));
+        assert!(!commit.acknowledge_restore(next, normal));
+        assert!(commit.prepare(left).is_none());
+        assert_eq!(commit.routing_plan(), None);
+        let mut recreated = TabletRotationCommit::from_verified_output(normal);
+        let new_ticket = recreated.prepare(left).unwrap();
+        assert_ne!(next, new_ticket);
+        assert!(!recreated.acknowledge(next, left));
+        assert_eq!(recreated.routing_plan(), None);
+        assert!(recreated.acknowledge(new_ticket, left));
+    }
 
     #[test]
     fn inverse_touch_tracks_the_image_at_all_four_corners_and_hidpi() {
