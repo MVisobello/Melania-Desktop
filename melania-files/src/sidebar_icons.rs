@@ -11,20 +11,10 @@ pub enum SidebarIcon {
 
 impl SidebarIcon {
     pub fn widget(self) -> gtk::DrawingArea {
-        let area = gtk::DrawingArea::new();
-        area.set_content_width(21);
-        area.set_content_height(21);
-        area.set_valign(gtk::Align::Center);
-        area.set_can_target(false);
-        area.set_draw_func(move |area, cr, width, height| {
-            let ink = area.style_context().color();
-            cr.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), ink.alpha().into());
-            self.draw(cr, width, height);
-        });
-        area
+        glyph_widget(21, move |cr, width, height| self.draw(cr, width, height))
     }
 
-    fn draw(self, cr: &Context, width: i32, height: i32) {
+    pub(crate) fn draw(self, cr: &Context, width: i32, height: i32) {
         let scale = f64::from(width.min(height)) / 24.0;
         if scale <= 0.0 { return; }
         cr.translate((f64::from(width) - 24.0 * scale) / 2.0,
@@ -111,7 +101,23 @@ impl SidebarIcon {
     }
 }
 
-fn rounded(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+// Keep toolbar and sidebar scale, inherited GTK foreground and hit testing
+// consistent, without consulting the host's symbolic icon renderer.
+pub(crate) fn glyph_widget(size: i32, draw: impl Fn(&Context, i32, i32) + 'static) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(size);
+    area.set_content_height(size);
+    area.set_valign(gtk::Align::Center);
+    area.set_can_target(false);
+    area.set_draw_func(move |area, cr, width, height| {
+        let ink = area.style_context().color();
+        cr.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), ink.alpha().into());
+        draw(cr, width, height);
+    });
+    area
+}
+
+pub(crate) fn rounded(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     use std::f64::consts::FRAC_PI_2 as Q;
     cr.new_sub_path();
     cr.arc(x + w - r, y + r, r, -Q, 0.0);

@@ -8,6 +8,7 @@ use std::{cell::{Cell,RefCell},collections::BTreeSet,rc::Rc,sync::{Arc,atomic::{
           time::Duration};
 use super::gio_backend::{self,Item};
 use super::gio_mount;
+use super::toolbar_icons::ToolbarIcon;
 use melania_files_core as model;
 use std::time::{SystemTime,UNIX_EPOCH};
 
@@ -826,13 +827,13 @@ fn open_bookmarks_dialog(remote:&Remote){
     window.present();
 }
 
-fn command_menu(label: &str, icon: Option<&str>, content: &GtkBox, scroll: bool) -> gtk::MenuButton {
+fn command_menu(label: &str, icon: Option<ToolbarIcon>, content: &GtkBox, scroll: bool) -> gtk::MenuButton {
     let menu = gtk::MenuButton::new();
     menu.add_css_class("files-command");
     menu.set_tooltip_text(Some(label));
     if let Some(icon) = icon {
         menu.add_css_class("files-command-icon");
-        menu.set_icon_name(icon);
+        icon.menu(&menu, label);
     } else {
         menu.set_label(label);
     }
@@ -857,12 +858,9 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
     let toolbar=GtkBox::new(Orientation::Horizontal,5);
     toolbar.add_css_class("files-toolbar");
     toolbar.add_css_class("files-win11-navigation");
-    let back=Button::from_icon_name("go-previous-symbolic");
-    back.set_tooltip_text(Some("Indietro"));
-    let next=Button::from_icon_name("go-next-symbolic");
-    next.set_tooltip_text(Some("Avanti"));
-    let up=Button::from_icon_name("go-up-symbolic");
-    up.set_tooltip_text(Some("Cartella superiore"));
+    let back = super::navigation_icon_button(ToolbarIcon::Back, "Indietro", "Indietro");
+    let next = super::navigation_icon_button(ToolbarIcon::Forward, "Avanti", "Avanti");
+    let up = super::navigation_icon_button(ToolbarIcon::Up, "Cartella superiore", "Cartella superiore");
     let reload=Button::with_label("Aggiorna");
     reload.set_tooltip_text(Some("Aggiorna"));
     for b in [&back,&next,&up] {toolbar.append(b);}
@@ -872,17 +870,15 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
     location.set_placeholder_text(Some("smb://server/condivisione, sftp://server/cartella…"));
     location.set_hexpand(true);
     location.set_width_chars(12);
-    location.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("network-server-symbolic"));
     location.add_css_class("files-win11-address");
     location.set_tooltip_text(Some("Percorso di rete (Ctrl+L)"));
-    toolbar.append(&location);
+    toolbar.append(&ToolbarIcon::Network.field(&location));
     let search=Entry::new();
     search.set_placeholder_text(Some("Filtra…"));
     search.set_width_chars(12);
-    search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("system-search-symbolic"));
     search.add_css_class("files-win11-search");
     search.set_tooltip_text(Some("Filtra nella cartella corrente (Ctrl+F)"));
-    toolbar.append(&search);
+    toolbar.append(&ToolbarIcon::Search.field(&search));
     let sort=gtk::DropDown::from_strings(&[
         "Nome","Ultima modifica","Dimensione","Tipo"]);
     sort.set_tooltip_text(Some("Ordina con i metadati GIO, cartelle sempre prima"));
@@ -896,8 +892,8 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
     let actionbar=GtkBox::new(Orientation::Horizontal,6);
     actionbar.add_css_class("files-actions");
     actionbar.add_css_class("files-win11-commandbar");
-    let copy=Button::with_label("Copia");
-    let paste=Button::with_label("Incolla");
+    let copy=ToolbarIcon::Copy.button("Copia", "Copia la selezione (Ctrl+C)", true);
+    let paste=ToolbarIcon::Paste.button("Incolla", "Incolla nella cartella (Ctrl+V)", true);
     let rename_field=Entry::new();
     rename_field.set_placeholder_text(Some("Nuovo nome"));
     rename_field.set_width_chars(15);
@@ -948,10 +944,10 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
     sort_choices.append(&sort);
     sort_choices.append(&descending);
     sort_choices.append(&show_hidden);
-    actionbar.append(&command_menu("Ordinamento e visualizzazione", Some("view-sort-ascending-symbolic"), &sort_choices, false));
+    actionbar.append(&command_menu("Ordinamento e visualizzazione", Some(ToolbarIcon::Sort), &sort_choices, false));
 
     let more_choices = GtkBox::new(Orientation::Vertical, 6);
-    let more_menu = command_menu("Altre operazioni di rete", Some("view-more-symbolic"), &more_choices, true);
+    let more_menu = command_menu("Altre operazioni di rete", Some(ToolbarIcon::More), &more_choices, true);
     for button in [&reload, &connect, &trash, &undo, &redo, &quicklook, &properties,
         &deep_search, &add_bookmark, &remove_bookmark, &bookmarks] {
         let menu = more_menu.downgrade();

@@ -8,8 +8,8 @@ class RemoteToolbarContract(unittest.TestCase):
     def test_path_and_filter_keep_main_toolbar_space(self):
         chrome = UI.split("pub fn create(", 1)[1].split("root.append(&toolbar)", 1)[0]
         self.assertIn("location.set_hexpand(true)", chrome)
-        self.assertIn("toolbar.append(&location)", chrome)
-        self.assertIn("toolbar.append(&search)", chrome)
+        self.assertIn("toolbar.append(&ToolbarIcon::Network.field(&location))", chrome)
+        self.assertIn("toolbar.append(&ToolbarIcon::Search.field(&search))", chrome)
         for widget in ("sort", "descending", "show_hidden", "connect"):
             self.assertNotIn(f"toolbar.append(&{widget})", chrome)
 
@@ -18,7 +18,7 @@ class RemoteToolbarContract(unittest.TestCase):
         self.assertIn("for button in [&copy, &paste]", UI)
         self.assertIn("actionbar.append(&rename_menu)", UI)
         self.assertIn("actionbar.append(&cancel)", UI)
-        self.assertIn('Some("view-more-symbolic"), &more_choices, true', UI)
+        self.assertIn('Some(ToolbarIcon::More), &more_choices, true', UI)
         self.assertIn("scroller.set_max_content_height(360)", UI)
 
     def test_remote_content_shares_opaque_local_grid_surface(self):

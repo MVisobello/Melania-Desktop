@@ -12,9 +12,9 @@ from build_melania_fluent_themes import build, THEMES
 from melania_fluent_artwork import FOLDER_PALETTES, YELLOW_FOLDER_RAMPS, recolor_yellow_folder
 
 CHANGED = ['places/scalable/' + name + '.svg' for name in
-           ('folder', 'folder-open', 'inode-directory', 'folder-yellow', 'folder-projects', 'folder-publicshare')]
+           ('folder', 'folder-open', 'inode-directory', 'folder-yellow', 'folder-publicshare')]
 INHERITED = ['places/scalable/' + name + '.svg' for name in
-             ('folder-documents', 'folder-pictures', 'folder-music', 'folder-symbolic', 'user-trash', 'user-trash-full')]
+             ('folder-documents', 'folder-pictures', 'folder-projects', 'folder-download', 'folder-music', 'folder-symbolic', 'user-trash', 'user-trash-full')]
 INHERITED += ['apps/scalable/org.melaniadesktop.Files.svg',
               'apps/scalable/org.melaniadesktop.Settings.svg', 'mimetypes/scalable/application-pdf.svg']
 

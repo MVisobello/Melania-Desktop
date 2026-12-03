@@ -152,6 +152,8 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True, colors:bool=True)->
         for _label, name, context in CORE:
             for size in (16,24,32,48,64,96,128,256):
                 unique.add(f'{context}/{size}x{size}/{name}.svg')
+    # Project folders are used explicitly by Files and the desktop surface.
+    unique.add('places/scalable/folder-projects.svg')
     # Exact GTK application IDs must exist as real theme entries. Without
     # these names, Start and pinned Files/Settings show missing-image tiles.
     for app_name in ("melania", "start-here", "distributor-logo", "org.melaniadesktop.Preview",

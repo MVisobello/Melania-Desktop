@@ -24,7 +24,7 @@ export XDG_STATE_HOME="$tmp/state" GDK_BACKEND=wayland
 export MELANIA_SMOKE_FOLDER_COLORS=1 MELANIA_SMOKE_FILES_LISTING=1
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/melania" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -p "$HOME/Desktop/Cartella" "$HOME/Desktop/Immagini" "$HOME/Desktop/Progetti"
-mkdir -p "$HOME/Archivio" "$HOME/Progetti" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
+mkdir -p "$HOME/Archivio" "$HOME/Progetti" "$HOME/Download" "$HOME/Immagini" "$HOME/Documenti" "$HOME/Musica"
 printf 'Materiale dimostrativo\n' > "$HOME/Note.txt"
 printf 'folder_color=%s\n' "$color" > "$XDG_CONFIG_HOME/melania/settings.conf"
 log="$out/$color.log"
@@ -41,7 +41,7 @@ done
 [[ "$found" == 1 ]] || { cat "$log"; exit 1; }
 themes="$ROOT/dist/melania-fluent-icons"
 grep -Fq "MELANIA_FILES_FOLDER_COLOR_LOOKUP folder $themes/$expected/places/" "$log"
-for glyph in folder-documents user-trash user-trash-full; do
+for glyph in folder-documents folder-projects folder-download user-trash user-trash-full; do
   grep -Fq "MELANIA_FILES_FOLDER_COLOR_LOOKUP $glyph $themes/Melania-Fluent-Light/places/" "$log"
 done
 MELANIA_CONTROL_SOCKET="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'melania-*control.sock' -print -quit)"

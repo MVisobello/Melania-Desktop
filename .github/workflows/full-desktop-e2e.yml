@@ -83,6 +83,7 @@ jobs:
           set -euo pipefail
           cargo test -p melania-config
           cargo test -p melania-files sidebar_icons::tests
+          cargo test -p melania-files toolbar_icons::tests
           python3 tools/build_melania_fluent_themes.py --output dist/melania-fluent-icons
           for color in yellow green; do
             xvfb-run -a -s '-screen 0 1280x800x24' \

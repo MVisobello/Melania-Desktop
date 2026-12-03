@@ -103,7 +103,7 @@ for key, names in ALIASES.items():
     for n in names.split():
         REVERSE.setdefault(n, key)
 # Deliberately resolve ambiguities in the proper freedesktop context below.
-FOLDER_TYPES = {'folder','folder-open','documents','downloads','pictures','music','videos','desktop','public'}
+FOLDER_TYPES = {'folder','folder-open','documents','downloads','pictures','music','videos','desktop','public','projects'}
 FILE_TYPES = {'pdf','text','word','sheet','slides','image-file','audio-file','video-file','zip','code'}
 UI_TYPES = {'back','forward','up','down','refresh','search','copy','cut','paste','delete','new','new-folder','save','open','print','list','grid','zoom-in','zoom-out','undo','redo','close','plus','minus','play','pause','stop','power','lock','logout'}
 
@@ -129,7 +129,8 @@ FOLDER_COLOR = {
     'folder': ('#FFDE82','#FFC83D','#E89E21'),
     'folder-open': ('#FFDE82','#FFC83D','#E89E21'),
     'documents': ('#C6D9E6','#889FB8','#607D99'),
-    'downloads': ('#75E7C6','#10AE91','#057E78'),
+    'downloads': ('#4A4D52','#272A2F','#111316'),
+    'projects': ('#CB94F4','#9B5CC6','#743B9E'),
     'pictures': ('#78DDFC','#20A0E4','#0873C1'),
     'music': ('#FFB16A','#EF7E6D','#C65C9C'),
     'videos': ('#CFA4FE','#9874E9','#6E56C0'),
@@ -177,6 +178,11 @@ def _folder(kind, compact):
     glyphs={
       'documents':'<path d="M31 51h34M31 61h34M31 71h23"/>',
       'downloads':'<path d="M48 46v23m-11-11 11 11 11-11M34 75h28"/>',
+      # Three linked milestones, rather than a landscape recolor.
+      'projects':('<path d="M48 54v7M32 66v-5h32v5" stroke-width="4"/>'
+                  '<rect x="41" y="46" width="14" height="9" rx="2.3" fill="white" stroke="none"/>'
+                  '<rect x="25" y="66" width="14" height="9" rx="2.3" fill="white" stroke="none"/>'
+                  '<rect x="57" y="66" width="14" height="9" rx="2.3" fill="white" stroke="none"/>'),
       'pictures':'<path d="M25 71 40 53l11 12 9-10 13 16Z" fill="white" stroke="none"/><circle cx="65" cy="51" r="4" fill="white" stroke="none"/>',
       'music':'<path d="M44 67V46l21-4v20M44 51l21-4"/><ellipse cx="36" cy="68" rx="8" ry="5" fill="white" stroke="none"/><ellipse cx="57" cy="64" rx="8" ry="5" fill="white" stroke="none"/>',
       'videos':'<rect x="26" y="48" width="43" height="25" rx="3"/><path d="m43 53 14 8-14 8Z" fill="white" stroke="none"/>',
@@ -608,6 +614,7 @@ def resolve(name: str, category: str) -> str | None:
     if category in ('apps','categories') and name in ('applications-graphics',):return 'photos'
     if category=='mimetypes' and name=='application-pdf':return 'pdf'
     if category=='places' and name in ('folder', 'folder-open'):return name
+    if category=='places' and name=='folder-projects':return 'projects'
     return REVERSE.get(name)
 
 def _symbolic(kind, variant):
@@ -657,7 +664,8 @@ def artwork(name: str,category: str,variant='light',size=96) -> str:
 CORE=[
  ('Cartella','folder','places'),('Aperta','folder-open','places'),
  ('Documenti','folder-documents','places'),('Download','folder-download','places'),
- ('Immagini','folder-pictures','places'),('Musica','folder-music','places'),
+ ('Immagini','folder-pictures','places'),('Progetti','folder-projects','places'),
+ ('Musica','folder-music','places'),
  ('Video','folder-videos','places'),('Desktop','folder-desktop','places'),
  ('Home','user-home','places'),('Pubblica','folder-publicshare','places'),
  ('Recenti','document-open-recent','actions'),('Preferiti','user-bookmarks','places'),

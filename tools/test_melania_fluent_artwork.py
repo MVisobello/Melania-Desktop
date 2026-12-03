@@ -30,7 +30,8 @@ class FluentIconsTest(unittest.TestCase):
     def test_default_shapes_do_not_use_generic_icon_tiles(self):
         from melania_fluent_settings_icons import artwork as system_icon
         for name,category in [
-            ('folder','places'),('folder-download','places'),('user-trash','places'),
+            ('folder','places'),('folder-download','places'),('folder-projects','places'),
+            ('user-trash','places'),
             ('user-trash-full','places'),('system-file-manager','apps'),
             ('applications-games','categories'),('applications-development','apps'),
             ('a-sample-app','apps'),
@@ -45,9 +46,28 @@ class FluentIconsTest(unittest.TestCase):
         self.assertNotIn('linearGradient',symbolic)
         self.assertNotIn('width="78"',symbolic)
 
+    def test_projects_show_workflow_and_downloads_are_black(self):
+        svg = '{http://www.w3.org/2000/svg}'
+        for size in (24, 48, 96):
+            for variant in ('light', 'dark'):
+                with self.subTest(size=size, variant=variant):
+                    projects = ET.fromstring(artwork('folder-projects', 'places', variant, size))
+                    pictures = ET.fromstring(artwork('folder-pictures', 'places', variant, size))
+                    # The motifs must differ in geometry, even in monochrome.
+                    self.assertEqual(len(projects.findall('.//' + svg + 'rect')), 3)
+                    self.assertEqual(len(projects.findall('.//' + svg + 'circle')), 0)
+                    self.assertEqual(len(pictures.findall('.//' + svg + 'circle')), 1)
+                    self.assertEqual(len(pictures.findall('.//' + svg + 'rect')), 0)
+                    downloads = ET.fromstring(artwork('folder-download', 'places', variant, size))
+                    ramp = downloads.find(f'.//{svg}linearGradient[@id="f"]')
+                    colors = [stop.attrib['stop-color'] for stop in ramp]
+                    self.assertEqual(colors, ['#4A4D52', '#272A2F', '#111316'])
+                    arrow = downloads.find(f'.//{svg}g[@stroke="#FFFFFF"]')
+                    self.assertTrue(arrow.find(svg + 'path').attrib['d'].startswith('M48 46v23'))
+
     def test_all_essential_sizes_render_as_valid_svg(self):
         for name,cat in (('folder','places'),('folder-download','places'),
-                         ('folder-pictures','places'),('application-pdf','mimetypes'),
+                         ('folder-pictures','places'),('folder-projects','places'),('application-pdf','mimetypes'),
                          ('user-home','places'),('network-wireless-signal-excellent','panel')):
             for variant in ('light','dark'):
                 for size in (16,24,48,96,256):
