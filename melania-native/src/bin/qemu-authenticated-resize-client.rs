@@ -178,6 +178,38 @@ fn paint_frame(
     std::io::stdout().flush()?;
     Ok(())
 }
+fn persistent_shm_resize(
+    surface:&wl_surface::WlSurface,shm:&wl_shm::WlShm,
+    queue:&mut wayland_client::EventQueue<State>,state:&mut State,
+    target:(usize,usize),
+)->Result<()> {
+    // A real tablet may deliver X and Y in separate input events. The
+    // compositor serializes each configure until its matching KMS receipt;
+    // repaint intermediate dimensions instead of waiting for both axes.
+    let deadline=Instant::now()+Duration::from_secs(38);
+    let mut last=(W,H);
+    let mut index=1;
+    while !state.final_acked || last!=target {
+        if Instant::now()>=deadline {
+            return Err("persistent SHM resize did not reach target geometry and release".into());
+        }
+        queue.roundtrip(state)?;
+        if state.resized_acked {
+            let size=state.resized_size.ok_or("resize ACK has no size")?;
+            state.resized_acked=false;
+            if size!=last {
+                index+=1;
+                if index>8 {return Err("unexpected number of persistent resize frames".into());}
+                paint_frame(surface,shm,queue,state,size,index)?;
+                last=size;
+            }
+        }
+    }
+    println!("MELANIA_QEMU_PERSISTENT_SHM_RESIZE_CLIENT_PASS=true width={} height={}",last.0,last.1);
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
 fn main()->Result<()> {
     if std::env::var("MELANIA_QEMU_AUTH_RESIZE_CLIENT").as_deref()!=Ok("YES_QEMU_VM") {
         return Err("authenticated resize client is disposable-QEMU only".into());
@@ -205,6 +237,20 @@ fn main()->Result<()> {
         if state.initial_configure {break;}
     }
     if !state.initial_configure {return Err("initial xdg configure missing".into());}
+    let persistent_target=std::env::var("MELANIA_QEMU_PERSISTENT_SHM_RESIZE_TARGET");
+    if let Ok(ref value)=persistent_target {
+        let (w,h)=value.split_once('x').ok_or("expected persistent SHM target WIDTHxHEIGHT")?;
+        let target=(w.parse::<usize>()?,h.parse::<usize>()?);
+        if target.0<=W || target.1<=H || target.0>1280 || target.1>800 {
+            return Err("persistent SHM target must grow both axes and fit the output".into());
+        }
+        paint_frame(&surface,&shm,&mut queue,&mut state,(W,H),1)?;
+        persistent_shm_resize(&surface,&shm,&mut queue,&mut state,target)?;
+        top.destroy();
+        role.destroy();
+        surface.destroy();
+        return Ok(());
+    }
     paint_frame(&surface,&shm,&mut queue,&mut state,(W,H),1)?;
     let deadline=Instant::now()+Duration::from_secs(38);
     while !(state.resized_acked &&
