@@ -13,10 +13,13 @@ Smithay. Backend capabilities are explicitly gated.
 - **Displays:** live GDK monitor inventory on both backends. Labwc's
   wlr-output-management path can inspect advertised resolutions, refresh
   rates and scales using wlr-randr 0.3-compatible text output. Dry-run
-  checks are read-only. Actual changes to enabled output mode, scale and
-  position are restricted to the authorized standalone Labwc login. A
+  checks are read-only. Actual changes to enabled output mode, orientation,
+  scale and position are restricted to the authorized standalone Labwc login. A
   worker restores the original mode unless the user confirms within
-  15 seconds. The rollback is not crash-proof if the Settings process
+  50 seconds. The dialog offers Keep and Restore and displays the
+  remaining time; closing it or not confirming restores the previous
+  resolution and orientation as well as scale and position. Theme changes
+  do not use this dialog. The rollback is not crash-proof if the Settings process
   or compositor is killed. No output disable, persistent display
   profile or equivalent Smithay output-management API yet.
 - **Polkit:** use one installed, executable, root-owned whitelisted

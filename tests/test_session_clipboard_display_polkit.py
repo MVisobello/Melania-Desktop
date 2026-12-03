@@ -24,13 +24,22 @@ class IntegrationPolicy(unittest.TestCase):
         self.assertIn('display.monitors()',DISPLAY)
         self.assertIn('connect_items_changed',DISPLAY)
         self.assertIn('services::test_display_mode',DISPLAY)
-        self.assertIn('confirm_rx.recv_timeout(Duration::from_secs(15))',DISPLAY)
+        self.assertIn('DISPLAY_CONFIRM_TIMEOUT:Duration=Duration::from_secs(50)',DISPLAY)
+        self.assertIn('confirm_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))',DISPLAY)
+        self.assertIn('update_countdown(prompt,*deadline)',DISPLAY)
+        self.assertIn('set_default_response(gtk::ResponseType::Cancel)',DISPLAY)
+        self.assertIn('rotation.active_id()',DISPLAY)
         self.assertIn('services::restore_display_mode(&previous)',DISPLAY)
         apply=SERVICES.split("pub fn apply_display_mode(",1)[1].split("pub fn restore_display_mode",1)[0]
         self.assertIn('sleep_session_allowed',apply)
         self.assertIn('"--dryrun"',apply)
         self.assertIn('previous.modes.iter()',apply)
         self.assertNotIn('"--off"',apply)
+        self.assertIn('o.transform.is_some()',apply)
+        self.assertIn('o.transform.as_deref()==Some(transform)',apply)
+        restore=SERVICES.split("pub fn restore_display_mode",1)[1].split("pub fn parse_audio_sinks",1)[0]
+        self.assertIn('"--transform",transform',restore)
+        self.assertIn('o.transform.as_deref()==Some(transform)',restore)
     def test_polkit_is_supervised_without_launching_in_previews(self):
         self.assertIn("if nested||!authorized{return None;}",SUPERVISOR)
         self.assertIn('Service::new("polkit-agent"',SUPERVISOR)
