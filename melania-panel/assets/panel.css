@@ -1454,3 +1454,31 @@ window.melania-theme-light .melania-launcher .melania-entry {
   min-width: 38px;
   min-height: 38px;
 }
+
+/* Explicit GTK colors: a native light button must not inherit a white
+ * label from glass. Keep the launcher readable over bright windows. */
+.melania-launcher button.melania-launcher-link {
+  color: #f5fbff;
+  background: #294d70;
+  border: 1px solid #7595b4;
+  border-radius: 7px;
+  box-shadow: none;
+}
+.melania-launcher button.melania-launcher-link:hover,
+.melania-launcher button.melania-launcher-link:focus-visible {
+  color: #fff;
+  background: #365d81;
+}
+window.melania-theme-light .melania-launcher button.melania-launcher-link {
+  color: #243f5b;
+  background: #e6eff9;
+  border-color: #b7cde0;
+}
+window.melania-theme-dark .melania-launcher button.melania-launcher-link {
+  color: #f4f7fb;
+  background: #353d49;
+  border-color: #626d7a;
+}
+window.melania-theme-aero:not(.melania-high-contrast) .melania-start-panel.melania-launcher {
+  background: linear-gradient(to bottom,rgba(56,102,148,.94),rgba(17,44,74,.94));
+}
