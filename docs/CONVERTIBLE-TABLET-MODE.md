@@ -42,3 +42,12 @@ annullato se spariscono i dispositivi o il seat va in pausa. Non si presume
 la postura iniziale se libinput non ha ancora emesso un evento. Il log
 diagnostico non costituisce un servizio tablet per Labwc, né dimostra che
 la rotazione o la tastiera a schermo siano operative.
+
+## Lettura dell'orientamento
+
+Per un convertibile rilevato con accelerometro, la pagina Schermo può
+leggere una posizione effettiva da iio-sensor-proxy. La richiesta e il
+rilascio del sensore usano la stessa connessione D-Bus, che viene chiusa
+dopo il campione. Valori mancanti o indefiniti non fanno ruotare il
+display. È una lettura diagnostica: non costituisce ancora una
+sottoscrizione continua, né esegue cambiamenti allo schermo.
