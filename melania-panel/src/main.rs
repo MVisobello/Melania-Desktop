@@ -4,6 +4,9 @@
 mod window_groups;
 mod session_actions;
 mod start_history;
+mod start_favorites;
+mod battery_indicator;
+mod battery_model;
 mod panel_preferences;
 use gtk::{self, gdk, gio, glib, prelude::*};
 use gtk::{Application, ApplicationWindow, Box as GtkBox, Button, Entry, Image, Label, Orientation, Picture};
@@ -45,8 +48,7 @@ const START_HIDE_OFFSET: i32 = -4000;
 const START_LEFT_MARGIN: i32 = 8;
 fn start_search_entry(w:&ApplicationWindow) -> Option<Entry> {
     let root=w.child()?;
-    let footer=root.last_child()?;
-    footer.first_child()?.downcast::<Entry>().ok()
+    root.first_child()?.downcast::<Entry>().ok()
 }
 fn hide_start_surface(w:&ApplicationWindow) {
     if !w.is_visible() || w.has_css_class("melania-start-concealed") {return;}
@@ -271,26 +273,7 @@ fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
 }
 
 
-const TASKBAR_APP_ICON_SIZE: i32 = 34;
-
-/// Use the existing theme's symbolic artwork for Linux places and settings.
-fn start_shortcut_row(text: &str, icon_name: &str) -> Button {
-    let button=Button::new();
-    button.add_css_class("melania-classic-link");
-    let row=GtkBox::new(Orientation::Horizontal,9);
-    let image=Image::from_icon_name(icon_name);
-    image.set_pixel_size(16);
-    image.add_css_class("melania-classic-symbolic");
-    row.append(&image);
-    let caption=label(text,"melania-classic-link-text");
-    caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    caption.set_max_width_chars(25);
-    caption.set_hexpand(true);
-    row.append(&caption);
-    button.set_child(Some(&row));
-    button
-}
-
+const TASKBAR_APP_ICON_SIZE: i32 = 38;
 
 /// Keep the session control recognizable even on icon packs without a
 /// usable system-shutdown glyph.
@@ -350,423 +333,385 @@ fn confirm_session_action(parent: &ApplicationWindow, action: session_actions::A
     dialog.present();
 }
 
+#[derive(Clone)]
+enum StartApp {
+    Builtin(&'static str,&'static str,&'static str),
+    Installed(gio::AppInfo),
+}
+const START_BUILTINS:[StartApp;2]=[
+    StartApp::Builtin("melania-files","File","org.melaniadesktop.Files"),
+    StartApp::Builtin("melania-settings","Impostazioni","org.melaniadesktop.Settings"),
+];
+impl StartApp {
+    fn id(&self)->Option<String>{
+        match self {Self::Builtin(program,_,_)=>Some((*program).into()),
+            Self::Installed(app)=>app.id().map(|id|id.to_string())}
+    }
+    fn name(&self)->String{
+        match self {Self::Builtin(_,name,_)=> (*name).into(),Self::Installed(app)=>app.name().to_string()}
+    }
+    fn icon(&self)->Image{
+        match self {
+            Self::Builtin(_,_,icon)=>icon_with_fallback(icon,if *icon=="org.melaniadesktop.Files" {"system-file-manager"}else{"preferences-system"}),
+            Self::Installed(app)=>app.icon().map(|v|Image::from_gicon(&v))
+                .unwrap_or_else(||Image::from_icon_name("application-x-executable")),
+        }
+    }
+    fn category(&self)->usize{
+        match self {
+            Self::Builtin(..)=>8,
+            Self::Installed(app)=>{
+                let categories=app.downcast_ref::<gio_unix::DesktopAppInfo>().and_then(|desktop|desktop.categories());
+                start_favorites::category(categories.as_deref().unwrap_or(""))
+            },
+        }
+    }
+    fn launch(&self,window:&ApplicationWindow) {
+        let launched=match self {
+            Self::Builtin(program,_,_)=>Command::new(program).spawn().map(|_|()).map_err(|e|e.to_string()),
+            Self::Installed(app)=>app.launch(&[],None::<&gio::AppLaunchContext>).map_err(|e|e.to_string()),
+        };
+        match launched {
+            Ok(())=>{
+                if let Some(id)=self.id(){
+                    let id=match self {Self::Builtin(_,_,desktop)=>*desktop,_=>id.as_str()};
+                    start_history::record_launch(id);
+                }
+                hide_start_surface(window);
+            },
+            Err(e)=>eprintln!("Melania Start launch: {e}"),
+        }
+    }
+}
+
+type Favorites=Rc<RefCell<Vec<String>>>;
+type RepaintFavorites=Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+fn start_app_button(app:&StartApp,window:&ApplicationWindow,tile:bool)->Button{
+    let btn=Button::new();
+    btn.add_css_class(if tile {"melania-favorite-tile"}else{"melania-action"});
+    let name=app.name();
+    btn.set_tooltip_text(Some(&name));
+    let row=GtkBox::new(if tile {Orientation::Vertical}else{Orientation::Horizontal},if tile {5}else{10});
+    let icon=app.icon();
+    icon.set_pixel_size(if tile {42}else{27});
+    if tile{icon.set_halign(gtk::Align::Center);}
+    row.append(&icon);
+    let caption=label(&name,"melania-row-text");
+    caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    caption.set_max_width_chars(if tile{10}else{32});
+    if tile{caption.set_xalign(0.5);}
+    row.append(&caption);
+    btn.set_child(Some(&row));
+    let app=app.clone();let owner=window.downgrade();
+    btn.connect_clicked(move |_|if let Some(window)=owner.upgrade(){app.launch(&window);});
+    btn
+}
+
+fn start_app_context(btn:&Button,id:String,ids:Favorites,repaint:RepaintFavorites,status:Label) {
+    if !start_history::valid_id(&id){return;}
+    let popup=gtk::Popover::new();
+    popup.add_css_class("melania-pin-popover");
+    popup.set_parent(btn);
+    let list=GtkBox::new(Orientation::Vertical,3);
+    list.add_css_class("melania-pin-menu");
+    let edit=Button::with_label("Aggiungi ai preferiti");
+    let left=Button::with_label("Sposta prima");
+    let right=Button::with_label("Sposta dopo");
+    let pin=Button::with_label("Aggiungi alla barra");
+    for action in [&edit,&left,&right,&pin]{action.add_css_class("melania-pin-choice");list.append(action);}
+    popup.set_child(Some(&list));
+    for (action,offset) in [(&edit,0),(&left,-1),(&right,1)] {
+        let (id,ids,repaint,status,popup)=(id.clone(),ids.clone(),repaint.clone(),status.clone(),popup.clone());
+        action.connect_clicked(move |_|{
+            let mut next=ids.borrow().clone();
+            if offset==0 {
+                if let Some(index)=next.iter().position(|v|v==&id){next.remove(index);}
+                else if next.len()<start_favorites::LIMIT {next.push(id.clone());}
+                else {status.set_text("Hai già 8 preferiti. Rimuovine uno per aggiungerne un altro.");popup.popdown();return;}
+            } else if !start_favorites::move_by(&mut next,&id,offset){popup.popdown();return;}
+            if let Err(e)=start_favorites::persist(&next) {
+                status.set_text("Non ho potuto salvare i preferiti.");
+                eprintln!("Melania Start favorites: {e}");
+            } else {
+                *ids.borrow_mut()=next;
+                status.set_text("Preferiti aggiornati");
+                popup.popdown();
+                if let Some(update)=repaint.borrow().as_ref(){update();}
+            }
+        });
+    }
+    let id_for_pin=id.clone();let close=popup.clone();
+    pin.connect_clicked(move |_|{toggle_pin(&id_for_pin);close.popdown();});
+    let open=Rc::new(move ||{
+        let found=ids.borrow().iter().position(|v|v==&id);
+        edit.set_label(if found.is_some(){"Rimuovi dai preferiti"}else{"Aggiungi ai preferiti"});
+        left.set_visible(found.is_some_and(|p|p>0));
+        right.set_visible(found.is_some_and(|p|p+1<ids.borrow().len()));
+        pin.set_label(if load_pins().contains(&id){"Rimuovi dalla barra"}else{"Aggiungi alla barra"});
+        popup.popup();
+    });
+    let click=gtk::GestureClick::new();click.set_button(3);
+    let pointer_open=open.clone();click.connect_pressed(move |_,_,_,_|pointer_open());
+    btn.add_controller(click);
+    let key=gtk::EventControllerKey::new();
+    key.connect_key_pressed(move |_,key,_,mods|{
+        if key==gdk::Key::Menu || (key==gdk::Key::F10 && mods.contains(gdk::ModifierType::SHIFT_MASK)){
+            open();glib::Propagation::Stop
+        }else{glib::Propagation::Proceed}
+    });
+    btn.add_controller(key);
+}
+
 fn start_window(app:&Application)->ApplicationWindow {
-    // Two visually distinct Win7-style columns, with the original Melania
-    // branding and native GTK actions. The taskbar reserves 52 logical px;
-    // its GTK CSS adds ~6 px of visible height. Matching that offset removes
-    // the empty strip seen between Start and the taskbar in nested Wayland.
-    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],510,565,0,"melania-start",0);
-    w.set_margin(Edge::Left,8);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],510,430,0,"melania-start",0);
+    w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_margin(Edge::Bottom,6);
     w.add_css_class("melania-start-surface");
-    // Layer-shell keyboard focus is explicitly granted by the Melania compositor
-    // when this overlay is mapped; search can receive keystrokes immediately.
     w.set_keyboard_mode(KeyboardMode::Exclusive);
     let root=GtkBox::new(Orientation::Vertical,0);
     root.add_css_class("melania-panel");
     root.add_css_class("melania-start-panel");
-    // Preserve the approved Start surface without an added Melania heading.
-    // Keep search instantly focused, but place its widget in the footer like Windows 7.
-    if melania_config::load().unwrap_or_default().high_contrast {
-        root.add_css_class("high-contrast");
-    }
-    let query=Entry::builder().placeholder_text("Cerca app, file o impostazioni…").build();
+    root.add_css_class("melania-launcher");
+    let prefs=melania_config::load().unwrap_or_default();
+    if prefs.high_contrast {root.add_css_class("high-contrast");}
+    let light_controls=prefs.appearance_theme()=="light";
+    let query=Entry::builder().placeholder_text("Cerca app, cartelle o impostazioni…").build();
     query.add_css_class("melania-entry");
-    // Start always opens ready to type; closing clears the previous filter.
-    let search_focus=query.clone();
-    w.connect_notify_local(Some("visible"), move |surface,_| {
-        if surface.is_visible() {
-            // GTK may not have mapped the layer when "visible" changes.
-            // Defer the focus grab so typed text reaches the search entry.
-            let query=search_focus.clone();
-            glib::idle_add_local_once(move || { let _=query.grab_focus(); });
-        } else { search_focus.set_text(""); }
-    });
+    query.set_hexpand(true);
+    query.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("system-search-symbolic"));
+    root.append(&query);
     let mapped_search=query.clone();
     w.connect_map(move |_| { let _=mapped_search.grab_focus(); });
-    // Escape dismisses Start without modifying the current desktop session.
     let escape=gtk::EventControllerKey::new();
     let escape_owner=w.clone();
-    escape.connect_key_pressed(move |_,key,_,_| {
-        if key==gdk::Key::Escape {
-            hide_start_surface(&escape_owner);
-            glib::Propagation::Stop
-        } else { glib::Propagation::Proceed }
+    escape.connect_key_pressed(move |_,key,_,_|{
+        if key==gdk::Key::Escape {hide_start_surface(&escape_owner);glib::Propagation::Stop}
+        else {glib::Propagation::Proceed}
     });
     w.add_controller(escape);
-    let columns=GtkBox::new(Orientation::Horizontal,0);
-    columns.add_css_class("melania-start-columns");
-    let left=GtkBox::new(Orientation::Vertical,8);
-    left.set_hexpand(true);
-    left.add_css_class("melania-start-program-column");
+
+    let body=gtk::Stack::new();
+    body.set_vhomogeneous(false);
+    body.set_vexpand(true);
+    let home=GtkBox::new(Orientation::Vertical,8);
+    home.add_css_class("melania-launcher-page");
+    let home_heading=GtkBox::new(Orientation::Horizontal,12);
+    let favorites_title=label("Preferiti","melania-launcher-heading");
+    favorites_title.set_hexpand(true);
+    home_heading.append(&favorites_title);
+    let browse=Button::with_label("Tutte le app  ›");
+    browse.add_css_class("melania-launcher-link");
+    home_heading.append(&browse);
+    home.append(&home_heading);
+    let grid=gtk::Grid::new();
+    grid.set_column_spacing(7);
+    grid.set_row_spacing(7);
+    grid.set_column_homogeneous(true);
+    grid.add_css_class("melania-favorite-grid");
+    home.append(&grid);
+    let status=label("Per modificare i preferiti, usa il tasto destro o Maiusc+F10.","melania-launcher-hint");
+    status.set_wrap(true);
+    home.append(&status);
+    body.add_named(&home,Some("favorites"));
+
+    let catalog=GtkBox::new(Orientation::Vertical,7);
+    catalog.add_css_class("melania-launcher-page");
+    let catalog_head=GtkBox::new(Orientation::Horizontal,7);
+    let back=Button::with_label("‹ Preferiti");
+    back.add_css_class("melania-launcher-link");
+    catalog_head.append(&back);
+    let catalog_title=label("Tutte le app","melania-launcher-heading");
+    catalog_title.set_hexpand(true);
+    catalog_head.append(&catalog_title);
+    let category=gtk::DropDown::from_strings(start_favorites::CATEGORIES);
+    category.set_tooltip_text(Some("Filtra per categoria"));
+    catalog_head.append(&category);
+    catalog.append(&catalog_head);
     let scroll=gtk::ScrolledWindow::new();
-    // Do not set vexpand: it overrides the content-height cap and stretches
-    // the shell layer all the way to the top edge on smaller displays.
-    scroll.set_vexpand(false);
-    scroll.set_hexpand(true);
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
-    scroll.set_propagate_natural_height(true);
     scroll.set_min_content_height(220);
-    scroll.set_max_content_height(302);
-    let apps_box=GtkBox::new(Orientation::Vertical,1);
+    scroll.set_max_content_height(290);
+    scroll.set_vexpand(false);
+    scroll.set_propagate_natural_height(true);
+    let apps_box=GtkBox::new(Orientation::Vertical,2);
     apps_box.add_css_class("melania-start-apps");
-    // Search-only results remain hidden in the normal classic app list.
-    let searchable:Rc<RefCell<Vec<(Button,String,bool)>>>=Rc::new(RefCell::new(Vec::new()));
-    for (name,program,icon) in [
-        ("Melania Files", "melania-files", "org.melaniadesktop.Files"),
-        ("Impostazioni", "melania-settings", "org.melaniadesktop.Settings"),
-    ] {
-        let button=icon_row(name,icon,"melania-action");
-        let menu=w.clone();
-        button.connect_clicked(move |_| {
-            match Command::new(program).spawn() {
-                Ok(_) => {
-                    let id=if program=="melania-files" {
-                        "org.melaniadesktop.Files"
-                    } else { "org.melaniadesktop.Settings" };
-                    start_history::record_launch(id);
-                    hide_start_surface(&menu);
-                }
-                Err(error) => eprintln!("Melania app launch: {error}"),
+    let empty=label("Nessun risultato.","melania-launcher-hint");
+    let rows=GtkBox::new(Orientation::Vertical,2);
+    apps_box.append(&rows);
+    apps_box.append(&empty);
+    scroll.set_child(Some(&apps_box));
+    catalog.append(&scroll);
+    body.add_named(&catalog,Some("catalog"));
+    body.set_visible_child_name("favorites");
+    root.append(&body);
+
+    let installed:Rc<RefCell<Vec<StartApp>>>=Rc::new(RefCell::new(START_BUILTINS.to_vec()));
+    let ids=Rc::new(RefCell::new(start_favorites::load(|_|true)));
+    let repaint:RepaintFavorites=Rc::new(RefCell::new(None));
+    let update_grid:Rc<dyn Fn()>={
+        let installed=installed.clone();let ids=ids.clone();let grid=grid.clone();
+        let repaint=Rc::downgrade(&repaint);let status=status.clone();let owner=w.downgrade();
+        Rc::new(move ||{
+            let (Some(owner),Some(repaint))=(owner.upgrade(),repaint.upgrade())else{return;};
+            while let Some(child)=grid.first_child(){grid.remove(&child);}
+            let apps=installed.borrow();
+            let saved=ids.borrow();
+            for (i,(id,app)) in saved.iter().filter_map(|id|
+                apps.iter().find(|app|app.id().as_deref()==Some(id)).map(|app|(id,app))).enumerate(){
+                let tile=start_app_button(app,&owner,true);
+                start_app_context(&tile,id.clone(),ids.clone(),repaint.clone(),status.clone());
+                grid.attach(&tile,(i%4) as i32,(i/4) as i32,1,1);
             }
-        });
-        attach_pin_context(&button,program.to_string());
-        apps_box.append(&button);
-        searchable.borrow_mut().push((button,name.to_lowercase(),false));
-    }
-    // Keep the installed-app list separate so it can be filled after
-    // the first Start presentation rather than delaying the taskbar.
-    let installed_box=GtkBox::new(Orientation::Vertical,1);
-    apps_box.append(&installed_box);
-    // Share a single verified Gio catalog between the installed-app list
-    // and the Recent section. A second AppInfo::all() on Start opening
-    // previously duplicated the slowest synchronous operation on the UI.
-    let installed_cache:Rc<RefCell<Vec<gio::AppInfo>>>=Rc::new(RefCell::new(Vec::new()));
-    let refresh_recent:Rc<RefCell<Option<Rc<dyn Fn()>>>>=Rc::new(RefCell::new(None));
-    // GNOME/COSMIC-inspired unified search without background indexing or
-    // filesystem traversal: only apps, known settings sections and XDG folders.
-    for (name, page, keywords) in [
-        ("Aspetto", "appearance", "tema aero glass colori trasparenza scuro"),
-        ("Desktop e finestre", "desktop", "snap anteprime finestre barra raggruppamento"),
-        ("Spazi di lavoro", "workspaces", "workspace desktop virtuali"),
-        ("Rete e Bluetooth", "network", "wifi wi-fi bluetooth connessione"),
-        ("Accessibilità", "accessibility", "contrasto movimento animazioni"),
-        ("Scorciatoie", "shortcuts", "tastiera alt tab super e ctrl alt workspace"),
-        ("Sistema", "system", "informazioni versione sistema"),
-    ] {
-        let caption = format!("Impostazioni · {name}");
-        let button=icon_row(&caption,"preferences-system","melania-action");
-        button.add_css_class("melania-search-result");
-        button.set_visible(false);
-        let menu=w.clone();
-        button.connect_clicked(move |_| {
-            if let Err(e)=Command::new("melania-settings").arg(page).spawn() {
-                eprintln!("Melania settings search: {e}");
-            } else { hide_start_surface(&menu); }
-        });
-        searchable.borrow_mut().push((button.clone(),format!("{} {}",caption.to_lowercase(),keywords),true));
-        apps_box.append(&button);
-    }
-    for (name, kind, icon_name) in [
-        ("Home", "HOME", "user-home"),
-        ("Scrivania", "DESKTOP", "user-desktop"),
-        ("Musica", "MUSIC", "folder-music"),
-        ("Video", "VIDEOS", "folder-videos"),
-        ("Documenti", "DOCUMENTS", "folder-documents"),
-        ("Immagini", "PICTURES", "folder-pictures"),
-        ("Download", "DOWNLOAD", "folder-download"),
-    ] {
-        let caption=format!("Cartella · {name}");
-        let button=icon_row(&caption,icon_name,"melania-action");
-        button.add_css_class("melania-search-result");
-        button.set_visible(false);
-        let menu=w.clone();
-        button.connect_clicked(move |_| {
-            let folder=xdg_shortcut_directory(kind);
-            if let Err(e)=Command::new("melania-files").arg(folder).spawn() {
-                eprintln!("Melania folder search: {e}");
-            } else {hide_start_surface(&menu);}
-        });
-        searchable.borrow_mut().push((button.clone(),format!("{} {}",caption.to_lowercase(),kind.to_lowercase()),true));
-        apps_box.append(&button);
-    }
-    let empty=label("Nessun risultato: applicazioni, cartelle o impostazioni", "melania-sub");
-    empty.set_visible(false);apps_box.append(&empty);
-    let searchable_for_filter=searchable.clone();
-    query.connect_changed(move |q| {
-        let term=q.text().trim().to_lowercase();
-        if !term.is_empty() &&
-            std::env::var("MELANIA_QEMU_GTK_SEARCH_INPUT")
-                .as_deref()==Ok("YES_DISPOSABLE_QEMU") {
-            // Only the actual GtkEntry::changed signal can claim this proof.
-            // Never print the user's search text, even in disposable CI.
+        })
+    };
+    *repaint.borrow_mut()=Some(update_grid.clone());
+    update_grid();
+
+    type LauncherRows=Rc<RefCell<Vec<(Button,String,Option<usize>,Option<String>)>>>;
+    let searchable:LauncherRows=Rc::new(RefCell::new(Vec::new()));
+    let apply_filter:Rc<dyn Fn()>={
+        let searchable=searchable.clone();let empty=empty.clone();
+        let category=category.clone();let query=query.clone();let title=catalog_title.clone();
+        Rc::new(move ||{
+            let term=query.text().trim().to_lowercase();
+            let filter=category.selected() as usize;
+            category.set_visible(term.is_empty());
+            title.set_text(if term.is_empty(){"Tutte le app"}else{"Risultati"});
+            let recent=if term.is_empty()&&filter==start_favorites::RECENT_CATEGORY {start_history::recent()}else{Vec::new()};
+            let mut visible=0;
+            for (button,keywords,kind,id) in searchable.borrow().iter(){
+                let matches=if !term.is_empty(){keywords.contains(&term)}
+                    else if filter==start_favorites::RECENT_CATEGORY {
+                        id.as_ref().is_some_and(|id|recent.contains(id))
+                    } else {kind.is_some_and(|k|filter==0||filter==k)};
+                button.set_visible(matches);
+                visible+=usize::from(matches);
+            }
+            empty.set_visible(visible==0);
+        })
+    };
+    let refresh_filter=apply_filter.clone();
+    category.connect_selected_notify(move |_|refresh_filter());
+    let browse_body=body.clone();let browse_filter=apply_filter.clone();
+    browse.connect_clicked(move |_|{browse_body.set_visible_child_name("catalog");browse_filter();});
+    let home_body=body.clone();let home_query=query.clone();
+    back.connect_clicked(move |_|{home_query.set_text("");home_body.set_visible_child_name("favorites");});
+    let filter=apply_filter.clone();let target=body.clone();
+    query.connect_changed(move |q|{
+        let typed=!q.text().trim().is_empty();
+        if typed && std::env::var("MELANIA_QEMU_GTK_SEARCH_INPUT").as_deref()==Ok("YES_DISPOSABLE_QEMU"){
             eprintln!("MELANIA_QEMU_GTK_START_REAL_SEARCH_TYPED=true");
         }
-        if !term.is_empty() &&
-            std::env::var_os("MELANIA_SMOKE_OPEN_START").is_some() {
-            // Record only the fact that typing reached search in isolated CI,
-            // not the user's actual input content.
+        if typed && std::env::var_os("MELANIA_SMOKE_OPEN_START").is_some(){
             eprintln!("MELANIA_START_SEARCH_RECEIVED");
         }
-        let mut visible=0;
-        for (button,name,search_only) in searchable_for_filter.borrow().iter() {
-            let matches=if term.is_empty() { !search_only } else { name.contains(&term) };
-            button.set_visible(matches);
-            if matches {visible+=1;}
-        }
-        empty.set_visible(visible==0);
+        target.set_visible_child_name(if typed{"catalog"}else{"favorites"});
+        filter();
     });
     let searchable_for_enter=searchable.clone();
-    let entry=query.clone();
-    query.connect_activate(move |_| {
-        let term=entry.text().trim().to_lowercase();
-        if term.is_empty(){return;}
-        // Release the RefCell borrow before triggering a click: launching
-        // an app conceals Start and clears the search entry synchronously.
+    query.connect_activate(move |entry|{
+        if entry.text().trim().is_empty(){return;}
         let first=searchable_for_enter.borrow().iter()
-            .find(|(_,name,_)|name.contains(&term))
-            .map(|(button,_,_)|button.clone());
+            .find(|(button,_,_,_)|button.is_visible()).map(|(button,_,_,_)|button.clone());
         if let Some(button)=first {button.emit_clicked();}
     });
-    // Build app widgets only after Start becomes visible. Batch the work
-    // to avoid a one-shot GTK stall when many .desktop launchers are installed.
-    let installed_once=Rc::new(Cell::new(false));
-    let apps_for_open=installed_box.clone();
-    let all_searchable=searchable.clone();
-    let menu_for_apps=w.clone();
-    let query_for_apps=query.clone();
-    let cache_for_apps=installed_cache.clone();
-    let recents_after_catalog=refresh_recent.clone();
+    let reopened=body.clone();let reset_category=category.clone();
+    w.connect_notify_local(Some("opacity"),move |surface,_|{
+        if surface.opacity()>0.5{
+            reopened.set_visible_child_name("favorites");
+            reset_category.set_selected(0);
+        }
+    });
+
+    let catalog_app_row:Rc<dyn Fn(StartApp)>={
+        let rows=rows.clone();let owner=w.downgrade();let searchable=searchable.clone();
+        let ids=ids.clone();let repaint=repaint.clone();let status=status.clone();
+        Rc::new(move |app|{
+            let Some(owner)=owner.upgrade()else{return;};
+            let button=start_app_button(&app,&owner,false);
+            if let Some(id)=app.id(){start_app_context(&button,id,ids.clone(),repaint.clone(),status.clone());}
+            let name=app.name().to_lowercase();
+            let id=match &app {StartApp::Builtin(_,_,desktop)=>Some((*desktop).into()),_=>app.id()};
+            rows.append(&button);
+            searchable.borrow_mut().push((button,name,Some(app.category()),id));
+        })
+    };
+    for app in START_BUILTINS {catalog_app_row(app);}
+    // Search exposes actual settings routes and XDG folders, not speculative
+    // indexed content. All Apps stays an app-only catalog.
+    for (name,page,keywords) in [
+        ("Aspetto","appearance","tema aero glass colori trasparenza scuro"),
+        ("Schermo","display","risoluzione rotazione monitor"),
+        ("Rete e Bluetooth","network","wifi wi-fi bluetooth connessione"),
+        ("Accessibilità","accessibility","contrasto animazioni"),
+        ("Sistema","system","informazioni sistema"),
+    ] {
+        let caption=format!("Impostazioni · {name}");
+        let button=icon_row(&caption,"preferences-system","melania-action");
+        let owner=w.downgrade();
+        button.connect_clicked(move |_|{
+            if let Err(e)=Command::new("melania-settings").arg(page).spawn(){eprintln!("Melania settings search: {e}");}
+            else if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);}
+        });
+        rows.append(&button);searchable.borrow_mut().push((button,format!("{} {keywords}",caption.to_lowercase()),None,None));
+    }
+    for (name,kind,icon) in [
+        ("Cartella personale","HOME","user-home"),("Scrivania","DESKTOP","user-desktop"),
+        ("Documenti","DOCUMENTS","folder-documents"),("Scaricati","DOWNLOAD","folder-download"),
+        ("Musica","MUSIC","folder-music"),("Immagini","PICTURES","folder-pictures"),("Video","VIDEOS","folder-videos"),
+    ] {
+        let caption=format!("Cartella · {name}");
+        let button=icon_row(&caption,icon,"melania-action");
+        let owner=w.downgrade();
+        button.connect_clicked(move |_|{
+            if let Err(e)=Command::new("melania-files").arg(xdg_shortcut_directory(kind)).spawn(){
+                eprintln!("Melania folder search: {e}");
+            } else if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);}
+        });
+        rows.append(&button);
+        searchable.borrow_mut().push((button,format!("{} {}",caption.to_lowercase(),kind.to_lowercase()),None,None));
+    }
+    apply_filter();
+    let once=Cell::new(false);
     w.connect_notify_local(Some("visible"),move |surface,_|{
-        if !surface.is_visible() || installed_once.replace(true){return;}
-        let installed_box=apps_for_open.clone();
-        let searchable=all_searchable.clone();
-        let menu=menu_for_apps.clone();
-        let query=query_for_apps.clone();
-        let cache_for_apps=cache_for_apps.clone();
-        let recents_after_catalog=recents_after_catalog.clone();
+        if !surface.is_visible() || once.replace(true){return;}
+        let (cache,ids,paint,render,filter)=(installed.clone(),ids.clone(),update_grid.clone(),catalog_app_row.clone(),apply_filter.clone());
         glib::timeout_add_local_once(Duration::from_millis(75),move ||{
-            let scan_started=Instant::now();
-            let mut apps=gio::AppInfo::all().into_iter().filter(|app|{
-                if !app.should_show(){return false;}
-                let identifier=app.id().map(|id|id.to_string()).unwrap_or_default();
-                let normalized=identifier.trim_end_matches(".desktop");
-                normalized!="org.melaniadesktop.Files" && normalized!="org.melaniadesktop.Settings"
-            }).collect::<Vec<_>>();
-            apps.sort_by_key(|app|app.name().to_string().to_lowercase());
-            if std::env::var_os("MELANIA_PROFILE_START").is_some() {
-                eprintln!("MELANIA_START_CATALOG_MS={} installed={}",
-                    scan_started.elapsed().as_millis(),apps.len());
+            let started=Instant::now();
+            let mut all=gio::AppInfo::all().into_iter()
+                .filter(|a|a.should_show()&&a.id().is_some_and(|id|
+                    !matches!(id.trim_end_matches(".desktop"),"org.melaniadesktop.Files"|"org.melaniadesktop.Settings")))
+                .map(StartApp::Installed).collect::<Vec<_>>();
+            all.sort_by_key(|app|app.name().to_lowercase());
+            if std::env::var_os("MELANIA_PROFILE_START").is_some(){
+                eprintln!("MELANIA_START_CATALOG_MS={} installed={}",started.elapsed().as_millis(),all.len());
             }
+            cache.borrow_mut().extend(all.iter().cloned());
+            *ids.borrow_mut()=start_favorites::load(|id|cache.borrow().iter().any(|a|a.id().as_deref()==Some(id)));
+            paint();
+            let mut queued=VecDeque::from(all);
             let widget_started=Instant::now();
-            let widget_count=apps.len();
-            *cache_for_apps.borrow_mut()=apps.clone();
-            // The recent list now resolves IDs against the same snapshot.
-            if let Some(refresh)=recents_after_catalog.borrow().as_ref(){
-                refresh();
-            }
-            let pending=Rc::new(RefCell::new(VecDeque::from(apps)));
+            let count=queued.len();
             glib::timeout_add_local(Duration::from_millis(16),move ||{
-                for _ in 0..12 {
-                    let Some(app_info)=pending.borrow_mut().pop_front() else {
-                        return glib::ControlFlow::Break;
-                    };
-                    let name=app_info.name().to_string();
-                    let name_lower=name.to_lowercase();
-                    let button=Button::new();button.add_css_class("melania-action");
-                    let row=GtkBox::new(Orientation::Horizontal,12);
-                    let icon=app_info.icon().map(|i|Image::from_gicon(&i))
-                        .unwrap_or_else(||Image::from_icon_name("application-x-executable"));
-                    icon.set_pixel_size(27);
-                    icon.add_css_class("melania-menu-app-icon");
-                    row.append(&icon);
-                    let caption=label(&name,"melania-row-text");
-                    caption.set_hexpand(true);
-                    row.append(&caption);
-                    button.set_child(Some(&row));
-                    let window=menu.clone();
-                    let history_id=app_info.id().map(|id|id.to_string());
-                    let pin_id=history_id.clone();
-                    button.connect_clicked(move |_|{
-                        match app_info.launch(&[],None::<&gio::AppLaunchContext>){
-                            Ok(())=>{
-                                if let Some(id)=history_id.as_deref(){
-                                    start_history::record_launch(id);
-                                }
-                                hide_start_surface(&window);
-                            },
-                            Err(error)=>eprintln!("Melania app launch: {error}"),
-                        }
-                    });
-                    if let Some(id)=pin_id{
-                        // Trusted ID from this Gio installed-app enumeration.
-                        attach_pin_context_trusted(&button,id);
-                    }
-                    let term=query.text().trim().to_lowercase();
-                    button.set_visible(term.is_empty() || name_lower.contains(&term));
-                    installed_box.append(&button);
-                    searchable.borrow_mut().push((button,name_lower,false));
-                }
-                if pending.borrow().is_empty(){
-                    if std::env::var_os("MELANIA_PROFILE_START").is_some() {
-                        eprintln!("MELANIA_START_ROWS_MS={} count={}",
-                            widget_started.elapsed().as_millis(),widget_count);
+                for _ in 0..12{if let Some(app)=queued.pop_front(){render(app);}else{break;}}
+                filter();
+                if queued.is_empty(){
+                    if std::env::var_os("MELANIA_PROFILE_START").is_some(){
+                        eprintln!("MELANIA_START_ROWS_MS={} count={count}",widget_started.elapsed().as_millis());
                     }
                     glib::ControlFlow::Break
                 }else{glib::ControlFlow::Continue}
             });
         });
     });
-    scroll.set_child(Some(&apps_box));
-    // A bounded recent list, refreshed whenever Start opens. Store only
-    // freedesktop desktop IDs, never command lines or filenames. Unknown or
-    // uninstalled entries are skipped without launching anything.
-    let recent_heading=label("RECENTI","melania-section-label");
-    recent_heading.set_visible(false);
-    left.append(&recent_heading);
-    let recent_list=GtkBox::new(Orientation::Vertical,1);
-    recent_list.add_css_class("melania-recent-list");
-    recent_list.set_visible(false);
-    left.append(&recent_list);
-    let menu_for_recent=w.clone();
-    let installed_for_recent=installed_cache.clone();
-    let refresh_recents:Rc<dyn Fn()>=Rc::new(move || {
-        while let Some(child)=recent_list.first_child(){recent_list.remove(&child);}
-        let installed=installed_for_recent.borrow();
-        let mut count=0;
-        for id in start_history::recent() {
-            if count>=4 {break;}
-            if id=="org.melaniadesktop.Files" || id=="org.melaniadesktop.Settings" {
-                let (name,program,icon)=if id=="org.melaniadesktop.Files" {
-                    ("Melania Files","melania-files","org.melaniadesktop.Files")
-                } else {("Impostazioni","melania-settings","org.melaniadesktop.Settings")};
-                let launch=icon_row(name,icon,"melania-action");
-                let menu=menu_for_recent.clone();
-                launch.connect_clicked(move |_| {
-                    match Command::new(program).spawn() {
-                        Ok(_)=>{start_history::record_launch(if program=="melania-files" {
-                            "org.melaniadesktop.Files"
-                        } else {"org.melaniadesktop.Settings"});hide_start_surface(&menu);},
-                        Err(error)=>eprintln!("Melania recent app launch: {error}"),
-                    }
-                });
-                recent_list.append(&launch);
-                count+=1;
-                continue;
-            }
-            let Some(info)=installed.iter().find(|app| app.should_show() &&
-                app.id().as_deref()==Some(id.as_str())).cloned() else {continue;};
-            let launch=Button::new();
-            launch.add_css_class("melania-action");
-            let row=GtkBox::new(Orientation::Horizontal,8);
-            let image=info.icon().map(|icon|Image::from_gicon(&icon))
-                .unwrap_or_else(||Image::from_icon_name("application-x-executable"));
-            image.set_pixel_size(27);
-            row.append(&image);
-            let caption=label(&info.name(),"melania-row-text");
-            caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            caption.set_max_width_chars(13);
-            row.append(&caption);
-            launch.set_child(Some(&row));
-            let menu=menu_for_recent.clone();
-            launch.connect_clicked(move |_| {
-                match info.launch(&[],None::<&gio::AppLaunchContext>) {
-                    Ok(())=>{start_history::record_launch(&id);hide_start_surface(&menu);},
-                    Err(error)=>eprintln!("Melania recent app launch: {error}"),
-                }
-            });
-            recent_list.append(&launch);
-            count+=1;
-        }
-        recent_heading.set_visible(count>0);
-        recent_list.set_visible(count>0);
-    });
-    *refresh_recent.borrow_mut()=Some(refresh_recents.clone());
-    // The GTK layer-shell surface remains mapped while concealed. Opacity
-    // changes, not the visible property, mark subsequent Start openings.
-    let recent_visible=refresh_recents.clone();
-    w.connect_notify_local(Some("visible"),move |surface,_|{
-        if surface.is_visible(){recent_visible();}
-    });
-    let recent_reopened=refresh_recents.clone();
-    w.connect_notify_local(Some("opacity"),move |surface,_|{
-        if surface.is_visible() && surface.opacity()>0.5 {recent_reopened();}
-    });
-    // Recent launches belong with applications on the left, not among the
-    // stable system locations on the right.
-    left.append(&label("TUTTE LE APPLICAZIONI","melania-section-label"));
-    left.append(&scroll);
-    columns.append(&left);
-    let right=GtkBox::new(Orientation::Vertical,1);
-    right.set_valign(gtk::Align::Fill);
-    right.add_css_class("melania-start-shortcuts");
-    right.set_size_request(158,-1);
-    let light_controls=melania_config::load().unwrap_or_default().appearance_theme()=="light";
-    // Keep Linux user directories and actual Melania settings separate from
-    // the application list. Session actions remain in the guarded footer.
-    #[derive(Clone,Copy)]
-    enum Shortcut { Folder(&'static str), Settings(&'static str) }
-    const PLACES: &[(&str,&str,Shortcut)] = &[
-        ("Cartella personale","user-home-symbolic",Shortcut::Folder("HOME")),
-        ("Scrivania","user-desktop-symbolic",Shortcut::Folder("DESKTOP")),
-        ("Documenti","folder-documents-symbolic",Shortcut::Folder("DOCUMENTS")),
-        ("Scaricati","folder-download-symbolic",Shortcut::Folder("DOWNLOAD")),
-    ];
-    const SYSTEM: &[(&str,&str,Shortcut)] = &[
-        ("Impostazioni","preferences-system-symbolic",Shortcut::Settings("system")),
-        ("Rete","network-workgroup-symbolic",Shortcut::Settings("network")),
-        ("Archiviazione","drive-harddisk-symbolic",Shortcut::Settings("storage")),
-        ("Account","avatar-default-symbolic",Shortcut::Settings("account")),
-    ];
-    for (heading,shortcuts) in [("Luoghi",PLACES),("Sistema",SYSTEM)] {
-        let group=GtkBox::new(Orientation::Vertical,2);
-        group.add_css_class("melania-start-shortcut-group");
-        group.append(&label(heading,"melania-start-shortcut-heading"));
-        for &(name,icon_name,action) in shortcuts {
-            let button=start_shortcut_row(name,icon_name);
-            button.set_tooltip_text(Some(name));
-            let menu=w.clone();
-            button.connect_clicked(move |_| {
-                let result=match action {
-                    Shortcut::Folder(kind)=>Command::new("melania-files")
-                        .arg(xdg_shortcut_directory(kind)).spawn(),
-                    Shortcut::Settings(page)=>Command::new("melania-settings").arg(page).spawn(),
-                };
-                match result {
-                    Ok(_)=>hide_start_surface(&menu),
-                    Err(e)=>eprintln!("Melania Start shortcut {name}: {e}"),
-                }
-            });
-            group.append(&button);
-        }
-        right.append(&group);
-    }
-    columns.append(&right);
-    // Keep the two-column content above the footer: expanding this viewport
-    // lets the search and power buttons hug the taskbar even when the
-    // applications column contains fewer items than the available height.
-    let body_scroll = gtk::ScrolledWindow::new();
-    body_scroll.add_css_class("melania-start-body-scroll");
-    body_scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
-    body_scroll.set_propagate_natural_height(true);
-    body_scroll.set_vexpand(true);
-    body_scroll.set_min_content_height(280);
-    body_scroll.set_max_content_height(452);
-    body_scroll.set_child(Some(&columns));
-    root.append(&body_scroll);
-    let footer=GtkBox::new(Orientation::Horizontal,9);
+
+    let footer=GtkBox::new(Orientation::Horizontal,8);
     footer.add_css_class("melania-start-footer");
-    // Search applies to applications; session actions live in the footer.
-    query.set_hexpand(false);
-    query.set_valign(gtk::Align::Center);
-    query.set_size_request(250,-1);
-    footer.append(&query);
+    for app in START_BUILTINS {footer.append(&start_app_button(&app,&w,false));}
     let footer_spacer=GtkBox::new(Orientation::Horizontal,0);
     footer_spacer.set_hexpand(true);
     footer.append(&footer_spacer);
-    // One power icon, one click: open session choices. Never power off the
-    // host directly from the Start footer; each action retains its own
-    // availability guard and explicit confirmation dialog.
     let more=gtk::MenuButton::new();
     more.set_valign(gtk::Align::Center);
     more.set_child(Some(&session_power_glyph(light_controls)));
@@ -1300,7 +1245,35 @@ fn app_button(id:&str)->Option<Button> {
     attach_pin_context(&b,id.to_string());
     Some(b)
 }
-fn populate_pins(area:&GtkBox,buttons:&Rc<RefCell<Vec<(String,Button)>>>,
+type PinnedSlots=Rc<RefCell<Vec<(String,Button,GtkBox)>>>;
+
+fn pin_matches(id:&str,app_id:&str)->bool{
+    let key=match id {"melania-files"=>"org.melaniadesktop.Files",
+        "melania-settings"=>"org.melaniadesktop.Settings",_=>id.trim_end_matches(".desktop")};
+    app_id.trim_end_matches(".desktop").eq_ignore_ascii_case(key)
+}
+
+fn reset_pin_slots(pins:&PinnedSlots){
+    for (_,launcher,slot) in pins.borrow().iter(){
+        while let Some(last)=slot.last_child(){
+            if last==launcher.clone().upcast::<gtk::Widget>(){break;}
+            slot.remove(&last);
+        }
+        launcher.set_visible(true);
+    }
+}
+
+fn place_task(widget:&impl IsA<gtk::Widget>,id:&str,pins:&PinnedSlots,overflow:&GtkBox){
+    if let Some((_,launcher,slot))=pins.borrow().iter().find(|(pin,launcher,_)|
+        launcher.is_visible()&&pin_matches(pin,id)){
+        launcher.set_visible(false);
+        slot.append(widget);
+    }else{
+        overflow.append(widget);
+    }
+}
+
+fn populate_pins(area:&GtkBox,buttons:&PinnedSlots,
                  order:&Rc<RefCell<Vec<String>>>) {
     let ids=load_pins();
     *order.borrow_mut()=ids.clone();
@@ -1346,18 +1319,21 @@ fn populate_pins(area:&GtkBox,buttons:&Rc<RefCell<Vec<(String,Button)>>>,
             destination.grab_focus();true
         });
         b.add_controller(drop);
-        b.set_widget_name(&id);
-        buttons.borrow_mut().push((id,b.clone()));
-        area.append(&b);
+        let slot=GtkBox::new(Orientation::Horizontal,0);
+        slot.set_widget_name(&id);
+        slot.append(&b);
+        buttons.borrow_mut().push((id,b,slot.clone()));
+        area.append(&slot);
     }
 }
 
 /// The running-window strip is driven exclusively by compositor state.
 /// It never guesses windows from processes or .desktop launcher entries.
-fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> GtkBox {
+fn running_window_strip(pinned_buttons:PinnedSlots) -> GtkBox {
     let box_running = GtkBox::new(Orientation::Horizontal, 3);
     box_running.add_css_class("melania-running");
     let last: Rc<RefCell<Option<Vec<WindowInfo>>>> = Rc::new(RefCell::new(None));
+    let pinned_ordered:RefCell<Vec<String>>=RefCell::new(Vec::new());
     let settings = melania_config::load().unwrap_or_default();
     let group_enabled = settings.group_windows;
     let use_thumbnails = settings.preview_windows;
@@ -1368,27 +1344,17 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
         move |snapshot: Option<Vec<WindowInfo>>| {
             let Some(windows) = snapshot else {
                 if last.borrow().is_some() {
-                    for (_, button) in pinned_buttons.borrow().iter() {
-                        button.set_visible(true);
-                    }
-                    while let Some(child) = target.first_child() {target.remove(&child);}
-                    *last.borrow_mut() = None;
+                    reset_pin_slots(&pinned_buttons);
+                    while let Some(child)=target.first_child(){target.remove(&child);}
+                    *last.borrow_mut()=None;
                 }
                 return;
             };
-            // New pins may be added without any change to running windows.
-            for (id,button) in pinned_buttons.borrow().iter() {
-                let app_id=match id.as_str() {
-                    "melania-files"=>"org.melaniadesktop.Files",
-                    "melania-settings"=>"org.melaniadesktop.Settings",
-                    _=>id.trim_end_matches(".desktop")
-                };
-                let running=windows.iter().any(|w|
-                    w.app_id.trim_end_matches(".desktop").eq_ignore_ascii_case(app_id));
-                button.set_visible(!running);
-            }
-            if last.borrow().as_ref() == Some(&windows) {return;}
-            while let Some(child) = target.first_child() {target.remove(&child);}
+            let ids:Vec<_>=pinned_buttons.borrow().iter().map(|(id,_,_)|id.clone()).collect();
+            if last.borrow().as_ref()==Some(&windows) && *pinned_ordered.borrow()==ids {return;}
+            *pinned_ordered.borrow_mut()=ids;
+            reset_pin_slots(&pinned_buttons);
+            while let Some(child)=target.first_child(){target.remove(&child);}
             for group in window_groups::group_windows(&windows, group_enabled) {
                 // Grouped applications use a native, keyboard-accessible GTK
                 // popover. Each action still addresses one compositor window ID.
@@ -1553,7 +1519,7 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
                     let exited = hovering.clone();
                     hover_target.connect_leave(move |_| exited.set(false));
                     menu.add_controller(hover_target);
-                    target.append(&menu);
+                    place_task(&menu,&first.app_id,&pinned_buttons,&target);
                     continue;
                 }
                 let window = &group.windows[0];
@@ -1604,7 +1570,7 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
                 focus.add_controller(file_hover);
                 // Closing a window remains available through app controls,
                 // not as a stray × beside every taskbar icon.
-                target.append(&focus);
+                place_task(&focus,&window.app_id,&pinned_buttons,&target);
             }
             *last.borrow_mut()=Some(windows);
         }
@@ -1959,7 +1925,7 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     // All installed .desktop applications are pinnable. Changes from Start
     // appear automatically in the taskbar without restarting the session.
     let pinned=GtkBox::new(Orientation::Horizontal,3);
-    let pinned_buttons:Rc<RefCell<Vec<(String,Button)>>>=Rc::new(RefCell::new(Vec::new()));
+    let pinned_buttons:PinnedSlots=Rc::new(RefCell::new(Vec::new()));
     let pinned_order:Rc<RefCell<Vec<String>>>=Rc::new(RefCell::new(Vec::new()));
     populate_pins(&pinned,&pinned_buttons,&pinned_order);
     let pinned_area=pinned.clone();
@@ -1977,6 +1943,8 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         }
         glib::ControlFlow::Continue
     });
+    let leading_space=GtkBox::new(Orientation::Horizontal,0);
+    bar.append(&leading_space);
     bar.append(&pinned);
     // XFCE-like horizontal overflow rather than squeezing or hiding windows.
     // The original running-window buttons remain untouched inside the viewport.
@@ -1990,6 +1958,32 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     running_scroll.set_child(Some(&running));
     bar.append(&running_scroll);
     let space=GtkBox::new(Orientation::Horizontal,1);space.set_hexpand(true);bar.append(&space);
+    // Only the app cluster centers. Start remains anchored on the left,
+    // the status area stays on the right, and overflow stays reachable.
+    let layout=move |centered| {
+        leading_space.set_hexpand(centered);
+        leading_space.set_visible(centered);
+        running_scroll.set_min_content_width(if centered{40}else{140});
+        running_scroll.set_hexpand(!centered);
+        running_scroll.set_propagate_natural_width(centered);
+    };
+    let mut centered=melania_config::load().unwrap_or_default().panel_centered_apps;
+    layout(centered);
+    if let Ok(config)=melania_config::config_path(){
+        let mut stamp=file_stamp(&config);
+        let alive=bar.downgrade();
+        glib::timeout_add_local(Duration::from_millis(850),move ||{
+            if alive.upgrade().is_none(){return glib::ControlFlow::Break;}
+            let current=file_stamp(&config);
+            if current!=stamp {
+                stamp=current;
+                if let Ok(prefs)=melania_config::Preferences::read_from(&config) {
+                    if centered!=prefs.panel_centered_apps {centered=prefs.panel_centered_apps;layout(centered);}
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     // One compact trailing cluster keeps tray, notifications and clock close together
     // regardless of panel width, position or the number of running windows.
     let trailing=GtkBox::new(Orientation::Horizontal,2);
@@ -2031,45 +2025,8 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         icon.add_css_class(icon_class);
         status_row.append(&icon);
     }
-    // Do not display a fictitious full battery on desktops or before UPower replies.
-    let battery_row=GtkBox::new(Orientation::Horizontal,2);
-    battery_row.set_visible(false);
-    let battery_icon=Image::from_icon_name("battery-missing-symbolic");
-    battery_icon.set_pixel_size(22);
-    battery_icon.add_css_class("melania-tray-symbol");
-    battery_icon.add_css_class("melania-status-battery");
-    let battery_pct=label("","melania-battery-percent");
-    battery_row.append(&battery_icon);battery_row.append(&battery_pct);
-    status_row.append(&battery_row);
-    let tray_battery_busy=Rc::new(Cell::new(false));
-    let battery_weak=battery_row.downgrade();
-    let battery_poll=move ||{
-        let Some(row)=battery_weak.upgrade() else{return glib::ControlFlow::Break;};
-        if tray_battery_busy.replace(true){return glib::ControlFlow::Continue;}
-        let icon=battery_icon.clone();let percent=battery_pct.clone();let busy=tray_battery_busy.clone();
-        quick_service_async("tray-battery",services::battery_status,move |result|{
-            busy.set(false);
-            match result{
-                Ok(Some(info))=>{
-                    let charging=matches!(info.state,services::BatteryState::Charging);
-                    let level=match info.percentage{0..=4=>0,5..=14=>10,15..=24=>20,25..=34=>30,35..=44=>40,45..=54=>50,55..=64=>60,65..=74=>70,75..=84=>80,85..=94=>90,_=>100};
-                    // Retain original Melania artwork only when actually full.
-                    let name=if info.percentage==100 && !charging{
-                        if light_tray{"melania-tray-battery-light".to_owned()}else{"melania-tray-battery".to_owned()}
-                    }else{format!("battery-level-{level}{}-symbolic",if charging{"-charging"}else{""})};
-                    let has_icon=gdk::Display::default().map(|display|gtk::IconTheme::for_display(&display).has_icon(&name)).unwrap_or(false);
-                    icon.set_icon_name(Some(if has_icon{&name}else if charging{"battery-good-charging-symbolic"}else{"battery-good-symbolic"}));
-                    percent.set_text(&format!("{}%",info.percentage));
-                    row.set_tooltip_text(Some(&format!("Batteria: {}% · {:?}",info.percentage,info.state)));
-                    row.set_visible(true);
-                }
-                Ok(None)|Err(_)=>{row.set_visible(false);percent.set_text("");row.set_tooltip_text(None);}
-            }
-        });
-        glib::ControlFlow::Continue
-    };
-    // Delay the first read until after taskbar startup; each refresh is bounded.
-    glib::timeout_add_seconds_local(15,battery_poll);
+    status_row.append(&battery_indicator::new(||
+        melania_config::load().unwrap_or_default().show_battery_percentage));
     status.set_child(Some(&status_row));
     let qs=quick.clone();let sm=start.clone();let nt=notifications.clone();
     status.connect_clicked(move |_|{hide_popup_surface(&nt);toggle_surface(&qs,&sm);});trailing.append(&status);

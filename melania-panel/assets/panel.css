@@ -1410,3 +1410,47 @@ window.melania-theme-light .melania-bar menubutton.melania-icon-only > button:fo
 window.melania-theme-light .melania-start-panel .melania-start-shortcut-heading {
   color: #34506a;
 }
+
+/* Search-first launcher: unboxed favorites and a compact session footer. */
+.melania-start-panel.melania-launcher {
+  padding: 14px;
+  border-radius: 14px;
+}
+.melania-start-panel.melania-launcher > entry.melania-entry {
+  min-height: 34px;
+  padding: 3px 11px;
+  margin-bottom: 9px;
+}
+.melania-launcher .melania-launcher-page { padding: 4px 2px; }
+.melania-launcher .melania-launcher-heading { font-size: 15px; font-weight: 700; }
+.melania-launcher .melania-launcher-hint { opacity: .84; font-size: 11px; }
+.melania-launcher button.melania-favorite-tile {
+  min-height: 79px;
+  padding: 4px 5px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  box-shadow: none;
+  color: inherit;
+}
+.melania-launcher button.melania-favorite-tile:hover,
+.melania-launcher button.melania-favorite-tile:focus-visible {
+  border-color: rgba(165,211,249,.42);
+  background: rgba(136,181,221,.25);
+}
+.melania-start-panel.melania-launcher .melania-start-footer {
+  padding: 7px 2px 0;
+}
+.melania-launcher .melania-start-footer button.melania-action,
+.melania-launcher button.melania-launcher-link {
+  min-height: 28px;
+  padding: 2px 7px;
+  color: inherit;
+}
+window.melania-theme-light .melania-launcher .melania-entry {
+  color: #23384e; background: #fff; border-color: #bfcedf;
+}
+.melania-bar .melania-taskbar-app-icon {
+  min-width: 38px;
+  min-height: 38px;
+}
