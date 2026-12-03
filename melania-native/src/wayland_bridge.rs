@@ -5637,6 +5637,49 @@ fn verify_live_presentation(
     Ok(())
 }
 
+/// Resources that belong to one rendering transport generation. Build them
+/// completely before installing any of them in the Wayland bridge.
+type EmbeddedKmsJoin = std::thread::JoinHandle<Result<(),String>>;
+struct StagedEmbeddedKms {
+    worker: ContinuousKmsWorker,
+    presenter: EmbeddedKmsJoin,
+    gpu_sender: Option<std::sync::mpsc::SyncSender<
+        melania_native::continuous_kms_stream::DirectGpuFrame>>,
+}
+
+/// The same startup primitive can be used after acquiring a new lease.
+/// On a failed thread launch, drop the transport locally; the caller
+/// still owns the original lease and is responsible for closing it.
+fn stage_embedded_kms(
+    owner:&OwnedSeatCard,
+    direct_gpu:bool,
+    recovery:&melania_native::retained_gpu_layout::SharedShmRecovery,
+)->Result<StagedEmbeddedKms,Box<dyn Error>> {
+    let presenter_fd=owner.duplicate_live_fd()?;
+    let (sender,receiver)=UnixStream::pair()?;
+    sender.set_read_timeout(Some(Duration::from_secs(8)))?;
+    sender.set_write_timeout(Some(Duration::from_secs(7)))?;
+    let thread=std::thread::Builder::new().name("melania-kms-presenter".into());
+    let card=std::fs::File::from(presenter_fd);
+    if direct_gpu {
+        let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
+        let worker=ContinuousKmsWorker::spawn_direct(sender)?;
+        let worker_recovery=recovery.clone();
+        let presenter=thread.spawn(move || {
+            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery)
+                .map_err(|error|error.to_string())
+        })?;
+        Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)})
+    } else {
+        let worker=ContinuousKmsWorker::spawn(sender)?;
+        let presenter=thread.spawn(move || {
+            qemu_continuous_receiver::run_embedded(receiver,card)
+                .map_err(|error|error.to_string())
+        })?;
+        Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:None})
+    }
+}
+
 pub fn run() -> Result<(),Box<dyn Error>> {
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
     let (mut session,notifier)=LibSeatSession::new()?;
@@ -6282,7 +6325,6 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
         println!("MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true");
         println!("MELANIA_NATIVE_SEAT_DRM_CARD={}",card_path.display());
-        let presenter_fd=owner.duplicate_live_fd()?;
         if client_dmabuf_probe {
             // No bogus protocol advertisement: create the actual libseat-
             // owned GBM/EGL/GLES importer FIRST, filter the live GPU format/
@@ -6339,27 +6381,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WAYLAND_EXPLICIT_SYNC_GLOBAL_READY=true");
             }
         }
-        let (sender,receiver)=UnixStream::pair()?;
-        sender.set_read_timeout(Some(Duration::from_secs(8)))?;
-        sender.set_write_timeout(Some(Duration::from_secs(7)))?;
-        if direct_gpu {
-            let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
-            state.direct_gpu_sender=Some(gpu_tx);
-            state.continuous_worker=Some(ContinuousKmsWorker::spawn_direct(sender)?);
-            let worker_recovery=recovery.clone();
-            integrated_thread=Some(std::thread::spawn(move || {
-                qemu_continuous_receiver::run_embedded_direct(
-                    receiver,std::fs::File::from(presenter_fd),gpu_rx,worker_recovery
-                ).map_err(|error|error.to_string())
-            }));
-        } else {
-            state.continuous_worker=Some(ContinuousKmsWorker::spawn(sender)?);
-            integrated_thread=Some(std::thread::spawn(move || {
-                qemu_continuous_receiver::run_embedded(
-                    receiver,std::fs::File::from(presenter_fd)
-                ).map_err(|error|error.to_string())
-            }));
-        }
+        let staged=stage_embedded_kms(owner,direct_gpu,&recovery)?;
+        state.continuous_worker=Some(staged.worker);
+        state.direct_gpu_sender=staged.gpu_sender;
+        integrated_thread=Some(staged.presenter);
         println!("MELANIA_NATIVE_LIBSEAT_DRM_ACQUIRED=true");
         println!("MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true");
     }
