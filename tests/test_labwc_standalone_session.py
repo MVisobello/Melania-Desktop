@@ -2,7 +2,9 @@
 
 No compositor, seat device, display manager or /usr/share file is touched.
 """
+from contextlib import redirect_stderr
 import importlib.util
+from io import StringIO
 import os
 import subprocess
 from pathlib import Path
@@ -106,6 +108,75 @@ class LabwcStandaloneSession(unittest.TestCase):
         self.assertFalse(any(call[2]=="close" for call in stub.calls))
         with self.assertRaises(RuntimeError):
             ipc.snapshot(refresh=True)
+
+    def test_snapshot_failure_diagnostics_are_bounded_and_do_not_leak_titles(self):
+        def runner(args, **kw):
+            nonlocal calls
+            calls += 1
+            if calls <= 3:
+                raise subprocess.TimeoutExpired(args, kw["timeout"],
+                                                output="Private tab")
+            if calls == 4:
+                return SimpleNamespace(returncode=7, stdout="Private tab",
+                                       stderr="Private diagnostic")
+            raise FileNotFoundError(2, "Private helper path")
+        calls = 0
+        ipc = bridge.Bridge(runner)
+        output = StringIO()
+        with redirect_stderr(output):
+            for now in (100, 101, 111, 112, 113):
+                with patch.object(bridge.time, "monotonic", return_value=now):
+                    self.assertTrue(ipc.dispatch(b"LIST\n").startswith(b"ERR\t"))
+        self.assertEqual(output.getvalue().splitlines(), [
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=timeout",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=timeout",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=exit code=7",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=spawn code=2",
+        ])
+
+    def test_delayed_live_listing_has_time_without_reusing_stale_actions(self):
+        current = ["firefox: Live\n"]
+        calls = []
+        now = [100.0]
+        def runner(args, **kw):
+            calls.append(args[2])
+            if args[2] == "list":
+                self.assertGreater(kw["timeout"], 0.30)
+                now[0] += 0.30
+                return SimpleNamespace(returncode=0, stdout=current[0])
+            self.fail("A window action must not reuse a stale listing")
+        ipc = bridge.Bridge(runner)
+        with patch.object(bridge.time, "monotonic", side_effect=lambda: now[0]):
+            self.assertIn(b"Live", ipc.dispatch(b"LIST\n"))
+            wid = ipc.rows[0][0]
+            current[0] = ""
+            self.assertTrue(ipc.dispatch(f"CLOSE {wid}\n".encode()).startswith(b"ERR\t"))
+        self.assertEqual(calls, ["list", "list"])
+
+    def test_snapshot_and_action_share_one_deadline(self):
+        now = [100.0]
+        spent = [0.0]
+        def runner(args, **kw):
+            if args[2] == "list":
+                now[0] += spent[0]
+                return SimpleNamespace(returncode=0, stdout="firefox: Live\n")
+            self.assertEqual(args[2], "close")
+            self.assertAlmostEqual(kw["timeout"], bridge.REQUEST_BUDGET - spent[0])
+            return SimpleNamespace(returncode=0, stdout="")
+        ipc = bridge.Bridge(runner)
+        with patch.object(bridge.time, "monotonic", side_effect=lambda: now[0]):
+            wid = ipc.snapshot()[0][0]
+            spent[0] = 0.50
+            self.assertEqual(ipc.dispatch(f"CLOSE {wid}\n".encode()), b"OK\nEND\n")
+            spent[0] = 0.71
+            self.assertTrue(ipc.dispatch(f"CLOSE {wid}\n".encode()).startswith(b"ERR\t"))
+
+    def test_snapshot_lock_contention_fails_without_executing_helper(self):
+        stub = StubRunner("firefox: Live\n")
+        ipc = bridge.Bridge(stub)
+        with ipc.lock:
+            self.assertTrue(ipc.dispatch(b"LIST\n").startswith(b"ERR\t"))
+        self.assertEqual(stub.calls, [])
 
     def test_unicode_escape_matches_rust_wire_protocol(self):
         self.assertEqual(bridge.escape("Caffè ☕ 100%"),

@@ -123,7 +123,9 @@ impl From<io::Error> for ControlError { fn from(e: io::Error) -> Self {Self::Io(
 
 pub fn request(path: &Path, command: Command) -> Result<Vec<WindowInfo>, ControlError> {
     let mut sock = UnixStream::connect(path)?;
-    sock.set_read_timeout(Some(Duration::from_millis(350)))?;
+    // Labwc delegates to a bounded Wayland roundtrip and, for actions,
+    // a second helper. Allow its 700ms operation plus transport overhead.
+    sock.set_read_timeout(Some(Duration::from_millis(800)))?;
     sock.set_write_timeout(Some(Duration::from_millis(350)))?;
     sock.write_all(command.wire().as_bytes())?;
     // Explicit EOF lets the compositor reject truncated/multi-command requests.
