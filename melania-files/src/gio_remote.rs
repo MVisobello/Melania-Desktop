@@ -980,6 +980,8 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
     root.append(&actions_scroll);
 
     let scroll=ScrolledWindow::new();
+    // Match local file content: Aero applies to chrome, not to the list backdrop.
+    scroll.add_css_class("files-grid");
     scroll.set_vexpand(true);
     scroll.set_hexpand(true);
     let rows=GtkBox::new(Orientation::Vertical,2);

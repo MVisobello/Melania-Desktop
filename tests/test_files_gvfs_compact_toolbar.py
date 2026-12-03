@@ -21,6 +21,13 @@ class RemoteToolbarContract(unittest.TestCase):
         self.assertIn('Some("view-more-symbolic"), &more_choices, true', UI)
         self.assertIn("scroller.set_max_content_height(360)", UI)
 
+    def test_remote_content_shares_opaque_local_grid_surface(self):
+        content = UI.split("root.append(&actions_scroll)", 1)[1]
+        self.assertIn('scroll.add_css_class("files-grid")', content)
+        self.assertIn("scroll.set_child(Some(&rows))", content)
+        css = (Path(__file__).resolve().parents[1] / "melania-files/assets/style.css").read_text()
+        self.assertIn(".melania-theme-aero:not(.high-contrast) .files-grid { background: #ffffff; }", css)
+
     def test_text_inputs_keep_editing_and_confirm_on_enter(self):
         self.assertIn("field.connect_activate", UI)
         self.assertIn("key==gdk::Key::F2 && !is_editing", UI)

@@ -37,6 +37,17 @@ pub fn page()->GtkBox {
         "Sposta anche il menu Start, il calendario e i pannelli rapidi sullo stesso bordo.",
         &position));
 
+    let alignment=gtk::DropDown::from_strings(&["A sinistra","Centrate"]);
+    alignment.set_selected(u32::from(prefs.panel_centered_apps));
+    alignment.set_valign(gtk::Align::Center);
+    body.append(&row("Allineamento delle app",
+        "Start resta a sinistra e lo stato del sistema a destra.",&alignment));
+
+    let battery_percentage=Switch::builder().active(prefs.show_battery_percentage).build();
+    battery_percentage.set_valign(gtk::Align::Center);
+    body.append(&row("Percentuale della batteria",
+        "Mostra il numero accanto all’icona quando il computer ha una batteria.",&battery_percentage));
+
     let auto_hide=Switch::builder().active(prefs.panel_auto_hide).build();
     auto_hide.set_valign(gtk::Align::Center);
     body.append(&row("Nascondi automaticamente",
@@ -71,6 +82,8 @@ pub fn page()->GtkBox {
     let p=position.clone();
     let hide=auto_hide.clone();
     let alpha=opacity.clone();
+    let align=alignment.clone();
+    let battery=battery_percentage.clone();
     save.connect_clicked(move |_|{
         // Reload before updating to avoid overwriting other Settings values
         // that were changed in another Melania window meanwhile.
@@ -81,6 +94,8 @@ pub fn page()->GtkBox {
         latest.panel_height=h.value_as_int().clamp(52,96) as u16;
         latest.panel_position=if p.selected()==1 {"top"} else {"bottom"}.to_string();
         latest.panel_auto_hide=hide.is_active();
+        latest.panel_centered_apps=align.selected()==1;
+        latest.show_battery_percentage=battery.is_active();
         latest.panel_opacity=alpha.value().round().clamp(40.0,100.0) as u8;
         match melania_config::save(&latest) {
             Ok(())=>info.set_text(
@@ -101,12 +116,16 @@ pub fn page()->GtkBox {
         latest.panel_height=defaults.panel_height;
         latest.panel_position=defaults.panel_position;
         latest.panel_auto_hide=defaults.panel_auto_hide;
+        latest.panel_centered_apps=defaults.panel_centered_apps;
+        latest.show_battery_percentage=defaults.show_battery_percentage;
         latest.panel_opacity=defaults.panel_opacity;
         match melania_config::save(&latest) {
             Ok(())=>{
                 height.set_value(f64::from(defaults.panel_height));
                 position.set_selected(0);
                 auto_hide.set_active(false);
+                alignment.set_selected(0);
+                battery_percentage.set_active(false);
                 opacity.set_value(f64::from(defaults.panel_opacity));
                 info.set_text("Pannello ripristinato alla disposizione originale di Melania.");
             }
