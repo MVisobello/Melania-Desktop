@@ -5,6 +5,7 @@ mod settings_async;
 mod connectivity_controls;
 mod system_devices;
 mod display_controls;
+mod display_confirmation;
 mod xfce_catalog;
 mod xfce_defaults;
 mod xfce_autostart;
@@ -697,6 +698,17 @@ fn is_valid_page(page: &str) -> bool {
 }
 
 fn main() -> gtk::glib::ExitCode {
+    let mut args=std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg==display_confirmation::HELPER_ARG) {
+        let Ok(args)=args.map(|arg|arg.into_string()).collect::<Result<Vec<_>,_>>() else {
+            return gtk::glib::ExitCode::FAILURE;
+        };
+        return if display_confirmation::helper_main(&args) {
+            gtk::glib::ExitCode::SUCCESS
+        } else {
+            gtk::glib::ExitCode::FAILURE
+        };
+    }
     // Handle remote positional page requests even when Settings is already
     // open, using GTK's normal single-instance application activation.
     let app = Application::builder()

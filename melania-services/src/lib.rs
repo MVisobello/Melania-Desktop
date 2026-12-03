@@ -521,6 +521,119 @@ pub fn request_sleep(mode:SleepMode)->Result<()>{
     Ok(())
 }
 
+/// Read the wlr-output-management inventory with the Noble-compatible
+/// text format. No host XRandR calls and no invented modes.
+#[derive(Clone,Debug,PartialEq)]
+pub struct DisplayOutput{
+    pub name:String,pub enabled:bool,pub modes:Vec<String>,pub current:Option<String>,
+    pub scale:f64,pub position:(i32,i32),pub transform:Option<String>,
+}
+pub const DISPLAY_TRANSFORMS:[&str;8]=[
+    "normal","90","180","270","flipped","flipped-90","flipped-180","flipped-270",
+];
+pub fn parse_display_outputs(text:&str)->Result<Vec<DisplayOutput>>{
+    let mut outputs:Vec<DisplayOutput>=Vec::new();
+    for line in text.lines().filter(|l|!l.trim().is_empty()){
+        if !line.starts_with(char::is_whitespace){
+            let name=line.split_whitespace().next().unwrap_or("");
+            if name.is_empty()||name.len()>80||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')){
+                return Err(ServiceError::Unexpected("Identificativo schermo non valido".into()));
+            }
+            if outputs.len()>=32||outputs.iter().any(|o|o.name==name){return Err(ServiceError::Unexpected("Elenco schermi non valido".into()));}
+            outputs.push(DisplayOutput{name:name.to_owned(),enabled:false,modes:Vec::new(),current:None,scale:1.0,position:(0,0),transform:None});
+            continue;
+        }
+        let Some(output)=outputs.last_mut() else{continue;};
+        let line=line.trim();
+        if let Some(v)=line.strip_prefix("Enabled:"){output.enabled=v.trim()=="yes";}
+        else if let Some(v)=line.strip_prefix("Transform:"){
+            let v=v.trim();
+            output.transform=DISPLAY_TRANSFORMS.contains(&v).then(||v.to_owned());
+        }else if let Some(v)=line.strip_prefix("Scale:"){
+            output.scale=v.trim().parse::<f64>().ok().filter(|v|v.is_finite()&&*v>0.0&&*v<=8.0)
+                .ok_or_else(||ServiceError::Unexpected("Scala non valida".into()))?;
+        }else if let Some(v)=line.strip_prefix("Position:"){
+            let (x,y)=v.trim().split_once(',').ok_or_else(||ServiceError::Unexpected("Posizione non valida".into()))?;
+            output.position=(x.trim().parse().map_err(|_|ServiceError::Unexpected("Posizione X non valida".into()))?,
+                y.trim().parse().map_err(|_|ServiceError::Unexpected("Posizione Y non valida".into()))?);
+        }else if let Some((dimensions,rest))=line.split_once(" px, "){
+            let Some((w,h))=dimensions.split_once('x')else{continue;};
+            if ![w,h].iter().all(|n|n.parse::<u32>().is_ok_and(|v|v>0&&v<=32768)){continue;}
+            let Some((hz,flags))=rest.split_once(" Hz")else{continue;};
+            if !hz.parse::<f64>().is_ok_and(|v|v.is_finite()&&v>0.0&&v<=1000.0){continue;}
+            let mode=format!("{dimensions}@{hz}Hz");
+            if output.modes.len()>=256{return Err(ServiceError::Unexpected("Troppe modalità schermo".into()));}
+            if flags.contains("current"){output.current=Some(mode.clone());}
+            if !output.modes.contains(&mode){output.modes.push(mode);}
+        }
+    }
+    Ok(outputs)
+}
+pub fn display_outputs()->Result<Vec<DisplayOutput>>{
+    parse_display_outputs(&command("wlr-randr",&[])?)
+}
+/// Read-only test of a proposed advertised mode and scale. The full
+/// apply/rollback transaction belongs to the compositor-specific UI.
+pub fn test_display_mode(name:&str,mode:&str,scale:f64,transform:&str)->Result<()>{
+    if !DISPLAY_TRANSFORMS.contains(&transform){return Err(ServiceError::InvalidValue("Orientamento non valido".into()));}
+    if !scale.is_finite()||!(1.0..=3.0).contains(&scale){return Err(ServiceError::InvalidValue("Scala fuori intervallo".into()));}
+    let current=display_outputs()?.into_iter().find(|o|o.name==name&&o.enabled)
+        .ok_or_else(||ServiceError::InvalidValue("Schermo non disponibile".into()))?;
+    if !current.modes.iter().any(|m|m==mode){return Err(ServiceError::InvalidValue("Modalità non pubblicizzata dal compositore".into()));}
+    command("wlr-randr",&["--dryrun","--output",name,"--mode",mode,"--scale",&format!("{scale:.2}"),"--transform",transform])?;
+    Ok(())
+}
+
+/// Apply only to the independently authorized Labwc session, and only
+/// an advertised mode of an already-enabled output. Never turn screens off.
+pub fn apply_display_mode(name:&str,mode:&str,scale:f64,position:(i32,i32),transform:&str)->Result<DisplayOutput>{
+    if !sleep_session_allowed(|key|std::env::var(key).ok()){
+        return Err(ServiceError::Failed("Configurazione schermi consentita solo nella sessione autonoma autorizzata".into()));
+    }
+    if !scale.is_finite()||!(1.0..=3.0).contains(&scale)||!(-32768..=32768).contains(&position.0)||!(-32768..=32768).contains(&position.1){
+        return Err(ServiceError::InvalidValue("Scala o posizione non valida".into()));
+    }
+    if !DISPLAY_TRANSFORMS.contains(&transform){return Err(ServiceError::InvalidValue("Orientamento non valido".into()));}
+    let previous=display_outputs()?.into_iter().find(|o|o.name==name&&o.enabled&&o.current.is_some()&&o.transform.is_some())
+        .ok_or_else(||ServiceError::InvalidValue("Configurazione originale dello schermo non disponibile".into()))?;
+    if !previous.modes.iter().any(|m|m==mode){
+        return Err(ServiceError::InvalidValue("Modalità non pubblicizzata".into()));
+    }
+    let scale=format!("{scale:.2}");let pos=format!("{},{}",position.0,position.1);
+    let args=["--output",name,"--mode",mode,"--scale",&scale,"--pos",&pos,"--transform",transform];
+    let mut test=vec!["--dryrun"];test.extend(args);
+    command("wlr-randr",&test)?;
+    if let Err(error)=command("wlr-randr",&args){
+        restore_display_mode(&previous)?;
+        return Err(error);
+    }
+    let verified=display_outputs().is_ok_and(|outputs|outputs.iter().any(|o|
+        o.name==name&&o.enabled&&o.current.as_deref()==Some(mode)
+        &&(o.scale-scale.parse::<f64>().unwrap_or(0.0)).abs()<0.02&&o.position==position&&o.transform.as_deref()==Some(transform)));
+    if !verified{
+        restore_display_mode(&previous)?;
+        return Err(ServiceError::Failed("Nuova configurazione non confermata; ripristinata".into()));
+    }
+    Ok(previous)
+}
+pub fn restore_display_mode(previous:&DisplayOutput)->Result<()>{
+    if !sleep_session_allowed(|key|std::env::var(key).ok()){
+        return Err(ServiceError::Failed("Sessione non autorizzata".into()));
+    }
+    let mode=previous.current.as_deref().ok_or_else(||ServiceError::InvalidValue("Modalità originale assente".into()))?;
+    let transform=previous.transform.as_deref().filter(|v|DISPLAY_TRANSFORMS.contains(v))
+        .ok_or_else(||ServiceError::InvalidValue("Orientamento originale assente".into()))?;
+    let actual=display_outputs()?.into_iter().find(|o|o.name==previous.name&&o.enabled&&o.modes.iter().any(|m|m==mode))
+        .ok_or_else(||ServiceError::Failed("Schermo originale non più disponibile".into()))?;
+    let scale=format!("{:.6}",previous.scale);let pos=format!("{},{}",previous.position.0,previous.position.1);
+    command("wlr-randr",&["--output",&actual.name,"--mode",mode,"--scale",&scale,"--pos",&pos,"--transform",transform])?;
+    if !display_outputs()?.iter().any(|o|o.name==previous.name&&o.enabled&&o.current.as_deref()==Some(mode)
+        &&(o.scale-previous.scale).abs()<0.02&&o.position==previous.position&&o.transform.as_deref()==Some(transform)){
+        return Err(ServiceError::Failed("Ripristino non confermato".into()));
+    }
+    Ok(())
+}
+
 pub fn parse_audio_sinks(text:&str,default:&str)->Result<Vec<QuickDevice>> {
     if !valid_sink(default.trim()) {return Err(ServiceError::Unexpected("Uscita audio predefinita non valida".into()));}
     let mut devices=Vec::new();
@@ -582,6 +695,26 @@ AA\:BB\:CC\:DD\:EE\:04:Hidden::50:";
             "MELANIA_NESTED_SESSION"|"MELANIA_ALLOW_HOST_POWER_ACTIONS"=>Some("1".into()),
             "XDG_SESSION_TYPE"=>Some("wayland".into()),"WAYLAND_DISPLAY"=>Some("wayland-1".into()),_=>None
         }));
+    }
+    #[test] fn display_inventory_reads_rotations_and_rejects_unknown_baseline(){
+        for value in DISPLAY_TRANSFORMS{
+            let text=format!("DP-1 monitor\n  Enabled: yes\n  Transform: {value}\n");
+            let outputs=parse_display_outputs(&text).unwrap();
+            assert_eq!(outputs[0].transform.as_deref(),Some(value));
+        }
+        for text in ["DP-1 monitor\n  Enabled: yes\n",
+                     "DP-1 monitor\n  Enabled: yes\n  Transform: invalid\n"]{
+            assert!(parse_display_outputs(text).unwrap()[0].transform.is_none());
+        }
+    }
+
+    #[test] fn display_inventory_preserves_real_modes_and_current_state(){
+        let text="DP-1 \"Display\"\n  Enabled: yes\n  Modes:\n    1920x1080 px, 60.000000 Hz (preferred, current)\n    1280x720 px, 59.940000 Hz\n  Position: -1920,0\n  Scale: 1.500000\nHDMI-A-1\n  Enabled: no\n";
+        let outputs=parse_display_outputs(text).unwrap();
+        assert_eq!(outputs.len(),2);assert_eq!(outputs[0].position,(-1920,0));
+        assert_eq!(outputs[0].current.as_deref(),Some("1920x1080@60.000000Hz"));
+        assert_eq!(outputs[0].scale,1.5);assert!(!outputs[1].enabled);
+        assert!(parse_display_outputs("DP-1\nDP-1\n").is_err());
     }
     #[test] fn wifi_parsing() {
         assert!(parse_nmcli_enabled("enabled\n").unwrap());

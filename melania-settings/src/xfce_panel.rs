@@ -20,7 +20,7 @@ fn row(title:&str,description:&str,control:&impl IsA<gtk::Widget>)->GtkBox {
 }
 fn item_name(id:&str)->&str{
     match id{"overview"=>"Finestre aperte","settings"=>"Impostazioni pannello",
-        "workspaces"=>"Spazi di lavoro","quick"=>"Controlli rapidi",
+        "workspaces"=>"Spazi di lavoro","clipboard"=>"Appunti","quick"=>"Controlli rapidi",
         "notifications"=>"Notifiche","clock"=>"Orologio e calendario",_=>id}
 }
 fn render_items(list:&GtkBox,layout:&std::rc::Rc<std::cell::RefCell<melania_config::PanelLayout>>,status:&Label){

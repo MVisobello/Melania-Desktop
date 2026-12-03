@@ -62,15 +62,19 @@ struct Service {
     budget:RestartBudget,
     retry_after:Option<Instant>,
     disabled:bool,
+    polkit_managed:bool,
 }
 impl Service {
     fn new(name:&'static str,program:PathBuf,args:Vec<String>,policy:Policy)->Self {
         Self{name,program,args,policy,child:None,budget:RestartBudget::default(),
-            retry_after:None,disabled:false}
+            retry_after:None,disabled:false,polkit_managed:false}
     }
     fn start(&mut self)->io::Result<()>{
         let mut command=Command::new(&self.program);
         command.args(&self.args).stdin(Stdio::null());
+        if self.polkit_managed{
+            command.env("MELANIA_SUPERVISED_POLKIT","1");
+        }
         // Dedicated process group permits cleanup of owned children without
         // killing unrelated processes in the user's XFCE/Cinnamon session.
         command.process_group(0);
@@ -208,6 +212,20 @@ fn terminate_owned_labwc(){
     }
 }
 
+/// Select only known installed authentication agents. No shell, sudo,
+/// pkexec or credential collection; Polkit/PAM remains the authority.
+/// Never register an agent for the host while running nested.
+fn polkit_agent(nested:bool,authorized:bool,exists:impl Fn(&Path)->bool)->Option<PathBuf>{
+    if nested||!authorized{return None;}
+    [
+        "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1",
+        "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1",
+        "/usr/lib/mate-polkit/polkit-mate-authentication-agent-1",
+        "/usr/libexec/polkit-mate-authentication-agent-1",
+        "/usr/bin/lxqt-policykit-agent",
+        "/usr/bin/mate-polkit",
+    ].iter().map(PathBuf::from).find(|path|exists(path))
+}
 fn run()->Result<(),String>{
     if unsafe{libc::geteuid()}==0 {return Err("refusing to supervise a root session".into());}
     let labwc=labwc_owned_pid()?;
@@ -230,6 +248,13 @@ fn run()->Result<(),String>{
         Service::new("panel",bin.join("melania-panel"),vec![],Policy::RecoverCritical),
         Service::new("notify",bin.join("melania-notifyd"),vec![],Policy::RecoverOptional),
     ];
+    if let Some(agent)=polkit_agent(nested,
+        env::var("MELANIA_ALLOW_HOST_POWER_ACTIONS").as_deref()==Ok("1"),
+        |p|fs::metadata(p).is_ok_and(|m|m.is_file()&&m.uid()==0&&m.permissions().mode()&0o111!=0&&m.permissions().mode()&0o022==0)){
+        services.push(Service::new("polkit-agent",agent,vec![],Policy::RecoverOptional));
+    }else if !nested{
+        eprintln!("MELANIA_POLKIT_AGENT_UNAVAILABLE=true");
+    }
     if !nested{
         services.push(Service::new("idle",bin.join("melania-sessionctl"),
             vec!["idle".into()],Policy::FailClosed));
@@ -269,8 +294,10 @@ fn run()->Result<(),String>{
         if !nested{
             // Launch startup apps ONCE per login. Never rerun them when a
             // panel/desktop component recovers from an isolated crash.
-            services.push(Service::new("autostart",bin.join("melania-autostart"),
-                vec![],Policy::Once));
+            let managed=services.iter().any(|s|s.name=="polkit-agent"&&s.child.is_some()&&!s.disabled);
+            let mut autostart=Service::new("autostart",bin.join("melania-autostart"),vec![],Policy::Once);
+            autostart.polkit_managed=managed;
+            services.push(autostart);
             if let Some(service)=services.last_mut(){
                 if let Err(e)=service.start(){
                     eprintln!("MELANIA_LABWC_AUTOSTART_WARNING={e}");
@@ -323,6 +350,12 @@ fn main()->ExitCode {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn polkit_is_never_started_in_preview_or_without_authorization(){
+        assert!(polkit_agent(true,true,|_|true).is_none());
+        assert!(polkit_agent(false,false,|_|true).is_none());
+        assert!(polkit_agent(false,true,|_|false).is_none());
+        assert_eq!(polkit_agent(false,true,|p|p==Path::new("/usr/bin/mate-polkit")),Some(PathBuf::from("/usr/bin/mate-polkit")));
+    }
     #[test]fn restart_is_bounded_and_resets_after_stability(){
         let start=Instant::now();
         let mut budget=RestartBudget::default();
