@@ -28,8 +28,8 @@ class FilesNautilusTabs(unittest.TestCase):
         self.assertIn("window_controls::install(&window, &aero_header)",FILES)
 
     def test_both_backends_share_the_same_tab_actions(self):
-        self.assertIn('append_file_page(notebook,tab_strip,headers,window,text,child,"folder-symbolic",new_button,recently_closed,next_tab_location)',FILES)
-        self.assertIn('append_file_page(notebook,tab_strip,headers,window,title,child,"folder-symbolic",new_button,recently_closed,next_tab_location)',FILES)
+        self.assertIn('append_file_page(notebook,tab_strip,headers,window,text,child,new_button,recently_closed,next_tab_location)',FILES)
+        self.assertIn('append_file_page(notebook,tab_strip,headers,window,title,child,new_button,recently_closed,next_tab_location)',FILES)
         self.assertIn("browser.tab_title.set_tooltip_text(Some(&directory.display().to_string()))",FILES)
         self.assertIn("remote.title.set_tooltip_text(Some(&uri));",REMOTE)
         self.assertIn('place.as_deref().filter(|uri|uri.contains("://"))',FILES)
