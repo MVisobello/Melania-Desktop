@@ -166,6 +166,13 @@ impl ClientData for BridgeClientState {
 
 struct BridgeState {
     compositor: CompositorState,
+    native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
+    native_xwm:Option<smithay::xwayland::X11Wm>,
+    native_x11_roles:Vec<(WlSurface,smithay::xwayland::X11Surface)>,
+    native_x11_resize:Option<(WlSurface,GpuRect,Instant)>,
+    // Managed mode is committed only on the matching GPU presentation.
+    native_x11_mode_pending:Option<(u64,GpuRect,Option<GpuRect>,bool)>,
+    native_x11_mode_inflight:Option<(u64,Option<GpuRect>,bool)>,
     shm:ShmState,
     // No linux-dmabuf global exists unless the isolated QEMU bridge has
     // independently acquired a real, active libseat-owned GBM/EGL renderer.
@@ -188,12 +195,18 @@ struct BridgeState {
     direct_gpu_shm_inflight:Option<wl_buffer::WlBuffer>,
     direct_gpu_layout:RetainedGpuLayout,
     direct_gpu_move_inflight:Option<(u64,i32,i32)>,
+    persistent_xdg_resize_receipt:Option<(u64,Serial,GpuRect,&'static str)>,
     direct_gpu_visibility_inflight:Option<(u64,bool)>,
     direct_gpu_raise_inflight:Option<u64>,
     direct_gpu_selected:Option<u64>,
     gpu_forwarded_left:Option<WlSurface>,
     gpu_resize_pending:Option<(WlSurface,Serial,GpuRect,bool)>,
     gpu_resize_latest:Option<(u64,GpuRect,bool)>,
+    gpu_restore_rects:std::collections::BTreeMap<u64,GpuRect>,
+    // Mode to publish in the next XDG configure; geometry still waits for
+    // the actual acknowledged, correctly-sized buffer and KMS presentation.
+    gpu_managed_configure:Option<(u64,bool)>,
+    gpu_visibility_queue:std::collections::BTreeMap<u64,bool>,
     gpu_forwarded_keys:BTreeSet<u32>,
     direct_gpu_slots:std::collections::BTreeSet<u64>,
     direct_gpu_removal_inflight:Option<u64>,
@@ -496,6 +509,42 @@ impl BridgeState {
                 self.note_scene_change();
             }
         }
+        if self.persistent_gpu_resize() && self.direct_gpu_pending.is_none() {
+            // Do not hide a surface while its configure is awaiting a
+            // resized buffer. Other windows may still change visibility.
+            let eligible=self.gpu_visibility_queue.iter().find(|(slot,_)|
+                self.known_window_surfaces.get(**slot).is_some_and(|surface|
+                    !self.gpu_resize_pending.as_ref().is_some_and(|(role,_,_,_)|role==surface) &&
+                    !self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|role==surface)))
+                .map(|(slot,visible)|(*slot,*visible));
+            if let Some((slot,visible))=eligible {
+                self.gpu_visibility_queue.remove(&slot);
+                if self.direct_gpu_layout.set_visible(slot,visible)==Ok(true) {
+                    if !visible {
+                        if self.window_interaction.active_key()==Some(slot) {self.window_interaction.cancel();}
+                        if let Some(surface)=self.known_window_surfaces.get(slot).cloned() {
+                            if self.last_xdg_press.as_ref().is_some_and(|(role,_)|role==&surface) {
+                                self.last_xdg_press=None;
+                            }
+                            if self.focused.as_ref()==Some(&surface) {
+                                let keyboard=self.seat.get_keyboard().expect("keyboard");
+                                keyboard.set_focus(self,None,SERIAL_COUNTER.next_serial());
+                                self.focused=None;
+                            }
+                            let pointer=self.seat.get_pointer().expect("pointer");
+                            let point=self.pointer_position;
+                            let target=self.pointer_target(point);
+                            pointer.motion(self,target,&MotionEvent{location:point,
+                                serial:SERIAL_COUNTER.next_serial(),time:0});
+                            pointer.frame(self);
+                        }
+                    }
+                    self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Visibility{visible}));
+                    self.multi_scene.note_external_gpu_frame();
+                    self.note_scene_change();
+                }
+            }
+        }
         if self.persistent_kms_mode && self.direct_gpu_sender.is_some() &&
             self.direct_gpu_pending.is_none() {
             if let Some((surface,buffer))=self.direct_gpu_clients.activate_next() {
@@ -519,11 +568,37 @@ impl BridgeState {
                 };
                 let slot=self.known_window_surfaces.register(surface.clone())
                     .map_err(|_|"persistent GPU surface registry full")?;
-                self.direct_gpu_layout.update_buffer(slot,width,height)?;
+                let xdg_resize=self.gpu_resize_pending.as_ref().and_then(|(role,serial,rect,acked)|
+                    (role==&surface && *acked && (width,height)==(rect.width,rect.height))
+                        .then_some((*serial,*rect)));
+                let target=xdg_resize.map(|(_,rect)|rect);
+                let x11_target=self.native_x11_resize.as_ref().and_then(|(role,rect,_)|
+                    (role==&surface && (width,height)==(rect.width,rect.height)).then_some(*rect));
+                let update=if let Some(rect)=target.or(x11_target) {
+                    self.direct_gpu_layout.commit_resize(slot,rect,width,height)?;
+                    if target.is_some() {self.gpu_resize_pending=None;}
+                    if x11_target.is_some() {self.native_x11_resize=None;}
+                    match update {
+                        DirectGpuUpdate::Buffer(buffer)=>DirectGpuUpdate::Resize{buffer,rect},
+                        DirectGpuUpdate::Shm(source)=>DirectGpuUpdate::ShmResize{source,rect},
+                        _=>return Err("unexpected queued resize buffer".into()),
+                    }
+                } else {
+                    self.direct_gpu_layout.update_buffer(slot,width,height)?;
+                    update
+                };
                 // Only the exact selected update enters the ACK ledger.
                 // Other clients remain in the bounded sampling queue.
                 if !matches!(self.continuous_client_ledger.stage(surface,buffer),Ok(None)) {
                     return Err("persistent GPU client receipt ledger collision".into());
+                }
+                if let Some((serial,rect))=xdg_resize {
+                    // The matching Wayland ACK and resized client buffer are
+                    // prerequisites; publish only after this frame's KMS ACK.
+                    let transport=if matches!(&update,DirectGpuUpdate::ShmResize{..}) {
+                        "shm"
+                    } else {"dmabuf"};
+                    self.persistent_xdg_resize_receipt=Some((slot,serial,rect,transport));
                 }
                 self.direct_gpu_slots.insert(slot);
                 self.direct_gpu_pending=Some((slot,update));
@@ -554,6 +629,9 @@ impl BridgeState {
             let movement=match &dmabuf {DirectGpuUpdate::Move{x,y}=>Some((slot,*x,*y)),_=>None};
             let visibility=match &dmabuf {DirectGpuUpdate::Visibility{visible}=>Some((slot,*visible)),_=>None};
             let raise=matches!(&dmabuf,DirectGpuUpdate::Raise).then_some(slot);
+            let mode_ready=self.native_x11_mode_pending.as_ref().is_some_and(|(id,target,_,_)|
+                *id==slot && self.direct_gpu_layout.geometry(slot)==Some(*target) &&
+                matches!(&dmabuf,DirectGpuUpdate::Move{..}|DirectGpuUpdate::Resize{..}|DirectGpuUpdate::ShmResize{..}));
             let sent=self.direct_gpu_sender.as_ref().is_some_and(|sender|
                 sender.try_send((planned,slot,dmabuf)).is_ok());
             if !sent {
@@ -574,6 +652,10 @@ impl BridgeState {
             self.direct_gpu_move_inflight=movement;
             self.direct_gpu_visibility_inflight=visibility;
             self.direct_gpu_raise_inflight=raise;
+            if mode_ready {
+                let (id,_,restore,maximized)=self.native_x11_mode_pending.take().expect("matching X11 mode");
+                self.native_x11_mode_inflight=Some((id,restore,maximized));
+            }
             println!("MELANIA_NATIVE_DIRECT_GPU_TICKET_SUBMITTED={} generation={}",
                      planned.ticket.sequence,planned.generation);
             println!("MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED={} generation={}",
@@ -886,6 +968,27 @@ impl BridgeState {
             }
         }
         if let Some((slot,x,y))=self.direct_gpu_move_inflight.take() {
+            if self.persistent_gpu_resize() {
+                // A close may have reserved this slot while the immutable
+                // move was in flight. Its removal follows in ticket order.
+                if self.known_window_surfaces.get(slot).is_none() &&
+                    !self.known_window_surfaces.is_retiring(slot) {
+                    return Err("persistent GPU move ACK lost its role reservation".into());
+                }
+                // Synchronize the X11 root position only after the actual
+                // kernel-confirmed move. Keep its current client size.
+                if let Some(surface)=self.known_window_surfaces.get(slot) {
+                    if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==surface) {
+                        let mut geo=x11.geometry();
+                        geo.loc.x=x;
+                        geo.loc.y=y;
+                        if let Err(error)=x11.configure(geo) {
+                            eprintln!("native X11 move configure failed: {error}");
+                        }
+                    }
+                }
+                println!("MELANIA_NATIVE_PERSISTENT_GPU_MOVE_ACK={} slot={slot} x={x} y={y}",self.continuous_frame_count);
+            } else {
             let live=self.gpu_live_drag_probe();
             if slot!=1 || self.frame_callback_count!=12 ||
                 !(14..=self.continuous_frame_target).contains(&self.continuous_frame_count) ||
@@ -912,8 +1015,29 @@ impl BridgeState {
                 publish_verified_crtc_receipt(Path::new("/run/melania-native-qemu/retained-gpu-move-acked"))?;
                 println!("MELANIA_NATIVE_RETAINED_GPU_MOVE_KMS_ACK={slot}");
             }
+            }
         }
         if let Some((slot,visible))=self.direct_gpu_visibility_inflight.take() {
+            if self.persistent_gpu_resize() {
+                if self.known_window_surfaces.get(slot).is_none() &&
+                    !self.known_window_surfaces.is_retiring(slot) {
+                    return Err("persistent GPU visibility ACK lost its role reservation".into());
+                }
+                if let Some(surface)=self.known_window_surfaces.get(slot) {
+                    if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==surface) {
+                        let _=x11.set_suspended(!visible);
+                    }
+                }
+                if visible && self.direct_gpu_selected==Some(slot) &&
+                    self.direct_gpu_layout.is_visible(slot)==Some(true) {
+                    if let Some(surface)=self.known_window_surfaces.get(slot).cloned() {
+                        let keyboard=self.seat.get_keyboard().expect("keyboard");
+                        keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+                        self.focused=Some(surface);
+                    }
+                }
+                println!("MELANIA_NATIVE_PERSISTENT_GPU_VISIBILITY_ACK={} slot={slot} visible={visible}",self.continuous_frame_count);
+            } else {
             if !self.gpu_visibility_probe() || slot!=1 ||
                 self.continuous_frame_count!=(if visible {17} else {16}) ||
                 self.frame_callback_count!=12 ||
@@ -924,6 +1048,7 @@ impl BridgeState {
             println!("MELANIA_NATIVE_RETAINED_GPU_VISIBILITY_ACK={} slot={} visible={}",self.continuous_frame_count,slot,visible);
             if visible {
                 publish_verified_crtc_receipt(Path::new("/run/melania-native-qemu/retained-gpu-visibility-acked"))?;
+            }
             }
         }
         if let Some(slot)=self.direct_gpu_raise_inflight.take() {
@@ -936,9 +1061,30 @@ impl BridgeState {
             publish_verified_crtc_receipt(Path::new("/run/melania-native-qemu/retained-gpu-raise-acked"))?;
             println!("MELANIA_NATIVE_RETAINED_GPU_RAISE_ACK=19 slot={slot}");
         }
+        if let Some((slot,restore,maximized))=self.native_x11_mode_inflight.take() {
+            if let Some(surface)=self.known_window_surfaces.get(slot) {
+                if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==surface) {
+                    if let Some(rect)=restore {self.gpu_restore_rects.insert(slot,rect);}
+                    else {self.gpu_restore_rects.remove(&slot);}
+                    if let Err(error)=x11.set_maximized(maximized) {
+                        eprintln!("native X11 mode state notification failed: {error}");
+                    }
+                    println!("MELANIA_NATIVE_X11_MANAGED_MODE_KMS_ACK={slot} maximized={maximized}");
+                }
+            }
+        }
         println!("MELANIA_NATIVE_CONTINUOUS_KMS_ACK={} generation={}",
                  self.continuous_frame_count,planned.generation);
         let _=std::io::stdout().flush();
+        if let Some((slot,serial,rect,transport))=self.persistent_xdg_resize_receipt.take() {
+            let serial:u32=serial.into();
+            println!("MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED={} generation={} slot={slot} serial={serial} transport={transport} x={} y={} w={} h={}",
+                self.continuous_frame_count,planned.generation,rect.x,rect.y,rect.width,rect.height);
+            let _=std::io::stdout().flush();
+        }
+        // A persistent resize may coalesce many pointer motions while KMS
+        // is in flight. Send the next configure only after the actual ACK.
+        if self.persistent_gpu_resize() {self.gpu_resize_flush();}
         // If more damage arrived while KMS was in flight, render the latest.
         self.submit_continuous_frame()?;
         Ok(())
@@ -985,9 +1131,34 @@ impl BridgeState {
         self.gpu_live_resize_probe() || (self.direct_gpu_sender.is_some() && self.continuous_frame_target==20 &&
         std::env::var("MELANIA_NATIVE_DIRECT_GPU_MOVE").as_deref()==Ok("RESIZE_QEMU_VM"))
     }
+    fn persistent_gpu_resize(&self)->bool {
+        self.persistent_kms_mode && self.direct_gpu_sender.is_some() &&
+            std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM")
+    }
+
     fn gpu_resize_can_submit(&self)->bool {
-        self.gpu_resize_probe() && self.continuous_frame_count>=19 &&
-            self.continuous_frame_count<self.continuous_frame_target
+        self.persistent_gpu_resize() || (self.gpu_resize_probe() && self.continuous_frame_count>=19 &&
+            self.continuous_frame_count<self.continuous_frame_target)
+    }
+
+    // An older-sized commit can still repaint the current window while a
+    // configure is outstanding, but cannot change geometry. Only the exact
+    // acknowledged size can complete the configure transaction.
+    fn persistent_gpu_resize_accepts(&self,surface:&WlSurface,width:i32,height:i32)->bool {
+        if let Some((role,rect,_))=self.native_x11_resize.as_ref() {
+            if role==surface {
+                return (width,height)==(rect.width,rect.height) ||
+                    self.known_window_surfaces.id_of(surface)
+                        .and_then(|slot|self.direct_gpu_layout.geometry(slot))
+                        .is_some_and(|old|(width,height)==(old.width,old.height));
+            }
+        }
+        let Some((role,_,rect,acked))=self.gpu_resize_pending.as_ref() else{return true;};
+        if role!=surface {return true;}
+        if *acked && (width,height)==(rect.width,rect.height) {return true;}
+        self.known_window_surfaces.id_of(surface)
+            .and_then(|slot|self.direct_gpu_layout.geometry(slot))
+            .is_some_and(|old|(width,height)==(old.width,old.height))
     }
 
     // Serialize XDG configure/ACK/buffer/KMS transactions. New physical
@@ -1011,7 +1182,7 @@ impl BridgeState {
 
     fn gpu_resize_flush(&mut self) {
         if !self.gpu_resize_can_submit() || self.gpu_resize_pending.is_some() ||
-            self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() ||
+            self.native_x11_resize.is_some() || self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() ||
             !self.lifecycle.seat_active() || self.native_presentation_guard.permanently_revoked() {return;}
         let Some((slot,target,finished))=self.gpu_resize_latest.take() else{return;};
         // Reserve the final finite proof frame for the physical release.
@@ -1019,12 +1190,54 @@ impl BridgeState {
             self.gpu_resize_latest=Some((slot,target,finished));
             return;
         }
-        if self.direct_gpu_layout.is_visible(slot)!=Some(true) {return;}
+        if self.direct_gpu_layout.is_visible(slot)!=Some(true) {
+            if self.native_x11_mode_pending.as_ref().is_some_and(|(id,_,_,_)|*id==slot) {
+                self.native_x11_mode_pending=None;
+            }
+            return;
+        }
         let Some(surface)=self.known_window_surfaces.get(slot).cloned() else{return;};
+        if self.persistent_gpu_resize() && self.direct_gpu_clients.has_waiting_for(&surface) {
+            self.gpu_resize_latest=Some((slot,target,finished));
+            return;
+        }
+        if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==&surface) {
+            let Some(old)=self.direct_gpu_layout.geometry(slot) else{return;};
+            if old==target {return;}
+            // X11 has no XDG configure serial. Only a matching actual
+            // client buffer may commit a changed size. A same-size move
+            // has its own KMS transaction and needs no new client pixels.
+            if (old.width,old.height)==(target.width,target.height) {
+                if self.direct_gpu_layout.move_to(slot,target.x,target.y)==Ok(true) {
+                    self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Move{x:target.x,y:target.y}));
+                    self.multi_scene.note_external_gpu_frame();
+                    self.note_scene_change();
+                    if let Err(error)=self.submit_continuous_frame() {
+                        eprintln!("native X11 resize position submission: {error}");
+                    }
+                }
+                return;
+            }
+            let geo=Rectangle::from_loc_and_size((target.x,target.y),(target.width,target.height));
+            if let Err(error)=x11.configure(geo) {
+                self.native_x11_mode_pending=None;
+                eprintln!("native X11 resize configure failed: {error}");
+                return;
+            }
+            self.native_x11_resize=Some((surface,target,Instant::now()));
+            println!("MELANIA_NATIVE_X11_RESIZE_CONFIGURE={slot} {}x{}",target.width,target.height);
+            return;
+        }
         let Some(top)=self.xdg_shell.toplevel_surfaces().iter()
             .find(|top|top.wl_surface()==&surface).cloned() else{return;};
+        let managed=self.gpu_managed_configure.filter(|(id,_)|*id==slot);
+        if managed.is_some() {self.gpu_managed_configure=None;}
         let unchanged=self.direct_gpu_layout.geometry(slot)==Some(target);
         top.with_pending_state(|pending|{
+            if let Some((_,maximized))=managed {
+                if maximized {pending.states.set(xdg_toplevel::State::Maximized);}
+                else {pending.states.unset(xdg_toplevel::State::Maximized);}
+            }
             pending.size=Some((target.width,target.height).into());
             if finished {pending.states.unset(xdg_toplevel::State::Resizing);}
             else {pending.states.set(xdg_toplevel::State::Resizing);}
@@ -1037,6 +1250,88 @@ impl BridgeState {
         self.gpu_resize_pending=Some((surface,serial,target,false));
         println!("MELANIA_NATIVE_GPU_XDG_RESIZE_CONFIGURE={slot} {}x{}",target.width,target.height);
     }
+    fn request_gpu_managed_geometry(&mut self,slot:u64,mode:Option<EdgeDrop>) {
+        if !self.persistent_gpu_resize() || !self.lifecycle.seat_active() ||
+            self.native_presentation_guard.permanently_revoked() ||
+            self.gpu_resize_pending.is_some() || self.native_x11_resize.is_some() ||
+            self.gpu_resize_latest.is_some() ||
+            self.window_interaction.active_key().is_some() ||
+            self.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+            self.known_window_surfaces.get(slot).is_none() {return;}
+        let x11=self.known_window_surfaces.get(slot).is_some_and(|surface|
+            self.native_x11_roles.iter().any(|(role,_)|role==surface));
+        let Some(current)=self.direct_gpu_layout.geometry(slot) else{return;};
+        if x11 {
+            if self.native_x11_mode_pending.is_some() || self.native_x11_mode_inflight.is_some() {return;}
+            let (target,restore,maximized)=match mode {
+                Some(mode)=>{
+                    let zone=match mode {EdgeDrop::Maximize=>None,EdgeDrop::Snap(zone)=>Some(zone)};
+                    let Some(target)=melania_native::retained_gpu_layout::gpu_managed_target(zone) else{return;};
+                    (target,Some(self.gpu_restore_rects.get(&slot).copied().unwrap_or(current)),matches!(mode,EdgeDrop::Maximize))
+                },
+                None=>{
+                    let Some(target)=self.gpu_restore_rects.get(&slot).copied() else{return;};
+                    (target,None,false)
+                },
+            };
+            if target==current {return;}
+            self.native_x11_mode_pending=Some((slot,target,restore,maximized));
+            self.gpu_resize_latest=Some((slot,target,true));
+            self.gpu_resize_flush();
+            return;
+        }
+        let (target,maximized)=match mode {
+            Some(mode)=>{
+                let zone=match mode {EdgeDrop::Maximize=>None,EdgeDrop::Snap(zone)=>Some(zone)};
+                let Some(target)=melania_native::retained_gpu_layout::gpu_managed_target(zone) else{return;};
+                if current==target {return;}
+                self.gpu_restore_rects.entry(slot).or_insert(current);
+                (target,matches!(mode,EdgeDrop::Maximize))
+            },
+            None=>{
+                let Some(target)=self.gpu_restore_rects.remove(&slot) else{return;};
+                (target,false)
+            }
+        };
+        self.gpu_managed_configure=Some((slot,maximized));
+        self.gpu_resize_latest=Some((slot,target,true));
+        self.gpu_resize_flush();
+    }
+
+    fn request_gpu_visibility(&mut self,slot:u64,visible:bool) {
+        if !self.persistent_gpu_resize() || !self.lifecycle.seat_active() ||
+            self.native_presentation_guard.permanently_revoked() ||
+            self.known_window_surfaces.get(slot).is_none() {return;}
+        self.gpu_visibility_queue.insert(slot,visible);
+        if let Err(error)=self.submit_continuous_frame() {
+            eprintln!("persistent GPU visibility submission failed: {error}");
+        }
+    }
+
+    fn persistent_gpu_shortcut(&mut self,code:Option<u32>,pressed:bool)->bool {
+        let action=self.snap_keys.event(code,pressed);
+        if matches!(action,SnapKeyAction::Forward) {return true;}
+        let slot=self.focused.as_ref().and_then(|surface|self.known_window_surfaces.id_of(surface))
+            .or(self.direct_gpu_selected);
+        let Some(slot)=slot else{return false;};
+        match action {
+            SnapKeyAction::Snap(zone)=>self.request_gpu_managed_geometry(slot,Some(EdgeDrop::Snap(zone))),
+            SnapKeyAction::Maximize=>{
+                if self.direct_gpu_layout.is_visible(slot)==Some(false) {
+                    self.request_gpu_visibility(slot,true);
+                } else {self.request_gpu_managed_geometry(slot,Some(EdgeDrop::Maximize));}
+            },
+            SnapKeyAction::Restore=>self.request_gpu_managed_geometry(slot,None),
+            SnapKeyAction::RestoreOrMinimize=>{
+                if self.gpu_restore_rects.contains_key(&slot) {
+                    self.request_gpu_managed_geometry(slot,None);
+                } else {self.request_gpu_visibility(slot,false);}
+            },
+            _=>{},
+        }
+        false
+    }
+
     fn gpu_stack_probe(&self)->bool {
         self.gpu_resize_probe() || (self.direct_gpu_sender.is_some() && self.continuous_frame_target==19 &&
         std::env::var("MELANIA_NATIVE_DIRECT_GPU_MOVE").as_deref()==Ok("STACK_QEMU_VM"))
@@ -1131,11 +1426,16 @@ impl BridgeState {
         }
         let drag_limit=if self.gpu_stack_probe() && self.continuous_frame_count>=17 {18}
             else {self.continuous_frame_target.min(15)};
-        if self.continuous_frame_count<13 ||
-            self.continuous_frame_count + u64::from(self.continuous_inflight.is_some()) >= drag_limit {
+        if !self.persistent_gpu_resize() && (self.continuous_frame_count<13 ||
+            self.continuous_frame_count + u64::from(self.continuous_inflight.is_some()) >= drag_limit) {
             return;
         }
+        if self.persistent_gpu_resize() &&
+            !matches!(self.window_interaction.active_kind(),Some(InteractionKind::Move)) {return;}
         let Some((slot,rect))=self.window_interaction.motion(point.x,point.y) else{return;};
+        if self.persistent_gpu_resize() &&
+            (self.known_window_surfaces.get(slot).is_none() ||
+             self.direct_gpu_layout.is_visible(slot)!=Some(true)) {return;}
         // Never overwrite a pending client buffer or removal transaction.
         if let Some((pending,update))=self.direct_gpu_pending.as_ref() {
             if *pending!=slot || !matches!(update,DirectGpuUpdate::Move{..}) {return;}
@@ -1155,7 +1455,7 @@ impl BridgeState {
         if self.gpu_forwarded_left.is_some() || self.window_interaction.active_key().is_some() ||
             self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() {return;}
         let Some((surface,origin))=self.pointer_target(point) else{return;};
-        if self.continuous_frame_count==18 {
+        if !self.persistent_gpu_resize() && self.continuous_frame_count==18 {
             self.gpu_raise_clicked(point,time);
             if self.focused.as_ref()!=Some(&surface) {return;}
         } else {
@@ -1167,6 +1467,9 @@ impl BridgeState {
                 location:point,serial:SERIAL_COUNTER.next_serial(),time,
             });
             pointer.frame(self);
+        }
+        if self.persistent_gpu_resize() {
+            self.direct_gpu_selected=self.known_window_surfaces.id_of(&surface);
         }
         let serial=SERIAL_COUNTER.next_serial();
         self.last_xdg_press=Some((surface.clone(),serial));
@@ -1200,14 +1503,24 @@ impl BridgeState {
             }
             return;
         }
+        let snap=if self.persistent_gpu_resize() &&
+            matches!(self.window_interaction.active_kind(),Some(InteractionKind::Move)) {
+            self.window_interaction.active_key().and_then(|slot|
+                edge_drop_target(point.x,point.y,WindowRect{x:0,y:0,width:1280,height:800},
+                    1280,800,24).map(|mode|(slot,mode)))
+        } else {None};
         // Preserve the final position even when release follows a burst of
         // motion. An unchanged release cannot create another KMS frame.
         if self.gpu_resize_can_submit() &&
             matches!(self.window_interaction.active_kind(),Some(InteractionKind::Resize(_))) {
             self.gpu_resize_motion(point,true);
-        } else {self.gpu_drag_motion(point);}
+        } else if !self.persistent_gpu_resize() ||
+            matches!(self.window_interaction.active_kind(),Some(InteractionKind::Move)) {
+            self.gpu_drag_motion(point);
+        }
         self.window_interaction.end();
         self.last_xdg_press=None;
+        if let Some((slot,mode))=snap {self.request_gpu_managed_geometry(slot,Some(mode));}
         if self.gpu_forwarded_left.take().is_some() {
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.button(self,&ButtonEvent{
@@ -2650,7 +2963,7 @@ impl BridgeState {
     fn control_command(&mut self,command:ControlCommand)->String {
         match command {
             ControlCommand::List=>{
-                let windows=self.managed_windows.iter().filter_map(|(surface,model)|{
+                let mut windows=self.managed_windows.iter().filter_map(|(surface,model)|{
                     let id=self.known_window_surfaces.id_of(surface)?;
                     let (title,app_id)=with_states(surface,|states|{
                         states.data_map.get::<XdgToplevelSurfaceData>()
@@ -2671,6 +2984,14 @@ impl BridgeState {
                         minimized:model.state()==WindowDisplayState::Minimized,
                     })
                 }).collect::<Vec<_>>();
+                for (surface,x11) in &self.native_x11_roles {
+                    let Some(id)=self.known_window_surfaces.id_of(surface) else{continue;};
+                    let Some(visible)=self.direct_gpu_layout.is_visible(id) else{continue;};
+                    if !self.native_x11_admitted(surface) || windows.iter().any(|w|w.id==id) {continue;}
+                    windows.push(WindowInfo{id,title:x11.title().chars().take(96).collect(),
+                        app_id:x11.class().chars().take(96).collect(),
+                        active:visible && self.focused.as_ref()==Some(surface),minimized:!visible});
+                }
                 respond_list(&windows)
             },
             ControlCommand::Status=>respond_workspace(1),
@@ -2678,6 +2999,20 @@ impl BridgeState {
                 let Some(surface)=self.known_window_surfaces.get(id).cloned() else {
                     return respond_error("Finestra non trovata");
                 };
+                if self.native_x11_admitted(&surface) {
+                    if self.direct_gpu_layout.is_visible(id)!=Some(true) {
+                        self.direct_gpu_selected=Some(id);
+                        self.request_gpu_visibility(id,true);
+                        // Focus is assigned by the verified visibility ACK,
+                        // not before the formerly hidden window is presented.
+                        return ACK.into();
+                    }
+                    self.direct_gpu_selected=Some(id);
+                    let keyboard=self.seat.get_keyboard().expect("keyboard");
+                    keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+                    self.focused=Some(surface);
+                    return ACK.into();
+                }
                 let Some((_,model))=self.managed_windows.iter_mut()
                     .find(|(role,_)|role==&surface) else {
                     return respond_error("Ruolo finestra non trovato");
@@ -2731,6 +3066,17 @@ impl BridgeState {
                 ACK.into()
             },
             ControlCommand::Minimize(id) | ControlCommand::Close(id)=>{
+                if let Some(surface)=self.known_window_surfaces.get(id).cloned() {
+                    if self.native_x11_admitted(&surface) {
+                        if matches!(command,ControlCommand::Minimize(_)) {
+                            self.direct_gpu_selected=Some(id);
+                            self.request_gpu_visibility(id,false);
+                        } else if let Some((_,x11))=self.native_x11_roles.iter().find(|(role,_)|role==&surface) {
+                            if let Err(error)=x11.close() {return respond_error(&format!("X11 close: {error}"));}
+                        }
+                        return ACK.into();
+                    }
+                }
                 let top=self.xdg_shell.toplevel_surfaces().iter()
                     .find(|top|self.known_window_surfaces.id_of(top.wl_surface())==Some(id))
                     .cloned();
@@ -2749,8 +3095,12 @@ impl BridgeState {
 /// No old EGL import may outlive VT pause or GPU hotplug, even if a Wayland
 /// client never explicitly destroys its protocol buffer.
 fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
+    state.native_x11_resize=None;
+    state.native_x11_mode_pending=None;
+    state.native_x11_mode_inflight=None;
     state.gpu_resize_pending.take();
     state.gpu_resize_latest=None;
+            state.gpu_restore_rects.clear();state.gpu_managed_configure=None;state.gpu_visibility_queue.clear();
     state.direct_gpu_pending.take();
     state.direct_gpu_clients.revoke();
     state.direct_gpu_shm_waiting.clear();
@@ -2888,15 +3238,201 @@ impl BridgeState {
         Ok(())
     }
 }
+impl BridgeState {
+    fn retire_native_window(&mut self,surface:WlSurface){
+        if self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|role==&surface) {
+            self.native_x11_resize=None;
+        }
+        if self.gpu_resize_pending.as_ref().is_some_and(|(role,_,_,_)|role==&surface) {self.gpu_resize_pending=None;}
+        if self.gpu_resize_latest.as_ref().is_some_and(|(slot,_,_)|
+            self.known_window_surfaces.get(*slot)==Some(&surface)) {self.gpu_resize_latest=None;}
+        if self.gpu_forwarded_left.as_ref()==Some(&surface) {
+            self.gpu_forwarded_left=None;
+        }
+        if let Some(id)=self.known_window_surfaces.id_of(&surface) {
+            if self.tab_resize_transaction.abort_if_member_destroyed(id) {
+                self.tab_resize_images.clear();
+                self.tab_resize_started_at=None;
+                eprintln!("MELANIA_NATIVE_TAB_RESIZE_ABORTED_CLIENT_GONE={id}");
+            }
+        }
+        if self.last_xdg_press.as_ref().is_some_and(|(pressed,_)|pressed==&surface) {
+            self.last_xdg_press=None;
+        }
+        self.managed_windows.retain(|(role,_)|role!=&surface);
+        self.managed_pending_sizes.retain(|(role,_)|role!=&surface);
+        self.managed_pending_resize.retain(|(role,_)|role!=&surface);
+        if self.dynamic_xdg_resize_mode {
+            self.dynamic_toplevels.retain(|existing|existing.wl_surface()!=&surface);
+        }
+        // The parent and ALL attached child menus belong to one scene
+        // transaction. A destroyed toplevel cannot leave a ghost popup
+        // still mapped, and one child cannot trigger an intermediate KMS
+        // present while siblings are still being removed.
+        let popup_damage=self.evict_native_popup_tree(&surface,true,true);
+        if let Some(unsubmitted)=self.direct_gpu_clients.cancel_waiting(&surface) {
+            self.client_dmabuf_imports.retain(|(known,_)|known!=&unsubmitted);
+            self.direct_gpu_shm_waiting.retain(|(known,_)|known!=&unsubmitted);
+            unsubmitted.release();
+        }
+        // The existing finite retained scene has a real removal frame.
+        // Reserve its slot before removing the role from lookup/focus, so
+        // another surface cannot reuse the GPU ID while removal is queued.
+        let reserve_gpu_slot=self.known_window_surfaces.id_of(&surface)
+            .is_some_and(|slot|self.direct_gpu_slots.contains(&slot)) &&
+            std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW").as_deref()==Ok("YES_QEMU_VM") &&
+            (self.persistent_kms_mode ||
+             self.continuous_frame_count + u64::from(self.continuous_inflight.is_some()) < self.continuous_frame_target);
+        let parent_key=if reserve_gpu_slot {
+            self.known_window_surfaces.begin_retirement(&surface)
+        } else {
+            self.known_window_surfaces.remove(&surface)
+        };
+        // GPU-owned content does not live in the CPU multi_scene. A real
+        // destroyed XDG role must explicitly retire its independent texture.
+        let mut gpu_removed=false;
+        if let Some(slot)=parent_key {
+            self.gpu_restore_rects.remove(&slot);
+            if self.native_x11_mode_pending.as_ref().is_some_and(|(id,_,_,_)|*id==slot) {
+                self.native_x11_mode_pending=None;
+            }
+            if self.native_x11_mode_inflight.as_ref().is_some_and(|(id,_,_)|*id==slot) {
+                self.native_x11_mode_inflight=None;
+            }
+            self.gpu_visibility_queue.remove(&slot);
+            if self.gpu_managed_configure.is_some_and(|(id,_)|id==slot) {
+                self.gpu_managed_configure=None;
+            }
+            if self.direct_gpu_slots.remove(&slot) && reserve_gpu_slot {
+                println!("MELANIA_NATIVE_GPU_ROLE_SLOT_RESERVED={slot}");
+                if !self.persistent_kms_mode && self.direct_gpu_pending.is_some() {
+                    self.continuous_submission_failure.record("GPU removal collided with queued scene operation".into());
+                    return;
+                }
+                if self.direct_gpu_selected==Some(slot) {self.direct_gpu_selected=None;}
+                if !self.direct_gpu_layout.remove(slot) {
+                    self.continuous_submission_failure.record("missing GPU layout during removal".into());
+                    return;
+                }
+                if self.persistent_kms_mode {
+                    // A previously submitted or queued update keeps its
+                    // original order. The closing role is already invisible
+                    // to input and cannot be reused until its removal ACK.
+                    if self.direct_gpu_removal_queue.enqueue(slot).is_err() {
+                        self.continuous_submission_failure.record("GPU removal queue exceeded capacity".into());
+                        return;
+                    }
+                } else {
+                    self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Remove));
+                    self.multi_scene.note_external_gpu_frame();
+                }
+                gpu_removed=true;
+            }
+        }
+        let successor=if self.tab_stack_mode {
+            parent_key.and_then(|id|self.tab_groups.group_tabs(id).ok())
+                .and_then(|tabs|tabs.iter().copied().find(|id|Some(*id)!=parent_key))
+        } else {None};
+        if let Some(id)=parent_key {
+            self.auto_tiling.forget(id);
+            if self.tab_stack_mode {self.tab_groups.forget(id);}
+            self.reflow_auto_tiling();
+        }
+        // A parent can be destroyed before it ever committed an accepted
+        // wl_shm buffer. Its child roles may still have retained pixels: do
+        // not skip the scene damage just because the parent's slot is absent.
+        let removed=if let Some(key)=parent_key {
+            if self.dynamic_window_mode {
+                self.dynamic_scene.remove(key)
+            } else {
+                self.multi_scene.remove(key)
+            }
+        } else {false};
+        if removed || popup_damage || gpu_removed {
+            self.note_scene_change();
+            if self.continuous_kms_mode &&
+               (self.persistent_kms_mode ||
+                self.continuous_frame_count<self.continuous_frame_target) {
+                // One redraw after the entire parent/popup tree is removed.
+                if let Err(error)=self.submit_continuous_frame() {
+                    eprintln!("continuous close KMS frame not scheduled: {error}");
+                }
+            }
+        }
+        if let Some(key)=parent_key {
+            if removed && self.close_redraw_mode &&
+               self.multi_scene.window_count()==1 && self.pixel_frame_count>=3 {
+                // Defer the redraw until the outstanding fourth KMS frame
+                // receives its ACK. The scheduler coalesces this damage.
+                if !self.render_scheduler.damage() {
+                    eprintln!("QEMU native close damage ignored on paused seat");
+                } else {
+                    println!("MELANIA_NATIVE_CLOSE_DAMAGE_QUEUED=true");
+                }
+            }
+            if self.window_interaction.active_key()==Some(key) {
+                self.window_interaction.cancel();
+            }
+            println!("MELANIA_NATIVE_WINDOW_REMOVED={key}");
+            if self.close_redraw_mode && key==1 {
+                println!("MELANIA_NATIVE_CLIENT_FIRST_WINDOW_DESTROYED=true");
+            }
+            let _=std::io::stdout().flush();
+        }
+        // All descendant popup roles were evicted before the parent redraw.
+        if self.focused.as_ref()==Some(&surface) {
+            // Do not forward keys or pointer events to a destroyed Wayland
+            // role. Where possible retarget the remaining window beneath the
+            // last pointer position; otherwise clear keyboard/pointer focus.
+            self.focused=None;
+            let target=self.pointer_target(self.pointer_position);
+            let replacement=target.as_ref().map(|(next,_)|next.clone());
+            let keyboard=self.seat.get_keyboard().expect("keyboard");
+            keyboard.set_focus(self,replacement.clone(),SERIAL_COUNTER.next_serial());
+            self.focused=replacement;
+            let pointer=self.seat.get_pointer().expect("pointer");
+            pointer.motion(self,target,&MotionEvent{
+                location:self.pointer_position,
+                serial:SERIAL_COUNTER.next_serial(),time:0,
+            });
+            pointer.frame(self);
+        }
+        if self.tab_stack_mode {
+            // Only after removing the destroyed client's retained pixels,
+            // restore the previously hidden surviving tab; never focus a
+            // resource owned by the destroyed wl_surface.
+            self.sync_native_tab_visibility();
+            if self.focused.is_none() {
+                if let Some(id)=successor {self.activate_native_tab(id);}
+            }
+        }
+    }
+}
 impl CompositorHandler for BridgeState {
     fn compositor_state(&mut self)->&mut CompositorState {&mut self.compositor}
     fn client_compositor_state<'a>(&self,client:&'a Client)->&'a CompositorClientState {
+        if let Some(data)=client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &data.compositor_state;
+        }
         &client.get_data::<BridgeClientState>().expect("registered client").compositor
     }
     fn new_surface(&mut self,surface:&WlSurface) {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
+        // Only a live, mapped XWM-associated root may enter the native GPU
+        // buffer ledger. Reject unassociated X11 roots/subsurfaces rather
+        // than sending them down the legacy CPU or role-only test paths.
+        if surface.client().is_some_and(|client|
+            client.get_data::<smithay::xwayland::XWaylandClientData>().is_some()) &&
+            !self.native_x11_admitted(surface) {
+            let assignment=with_states(surface,|states|
+                states.cached_state.get::<SurfaceAttributes>().current().buffer.take());
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
+                if !self.direct_gpu_clients.contains_resource(&buffer) {buffer.release();}
+            }
+            return;
+        }
         if self.layer_pixels_mode {
             if let Some(role)=self.layer_surfaces.iter().find(|(_,r)|r.wl_surface()==surface)
                 .map(|(_,r)|r.clone()) {
@@ -3070,7 +3606,7 @@ impl CompositorHandler for BridgeState {
                     // Separate VM-only opt-in. Do not silently downgrade
                     // a required DMA-BUF proof or admit layer/popups here.
                     if std::env::var("MELANIA_NATIVE_RETAINED_SHM_GPU").as_deref()!=Ok("YES_QEMU_VM") ||
-                        !self.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) {
+                        !self.native_gpu_root(surface) {
                         buffer.release();
                         return;
                     }
@@ -3082,6 +3618,11 @@ impl CompositorHandler for BridgeState {
                         buffer.release();
                         return;
                     };
+                    let (width,height)=source.dimensions();
+                    if !self.persistent_gpu_resize_accepts(surface,width,height) {
+                        buffer.release();
+                        return;
+                    }
                     match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {
                         GpuQueueAdmission::Queued(replaced)=>{
                             if let Some(old)=replaced {
@@ -3112,11 +3653,11 @@ impl CompositorHandler for BridgeState {
                         // Do not release a duplicate attach while the same
                         // source is waiting or being sampled by GLES.
                         if self.direct_gpu_clients.contains_resource(&buffer) {return;}
-                        let is_toplevel=self.xdg_shell.toplevel_surfaces().iter()
-                            .any(|top|top.wl_surface()==surface);
+                        let is_toplevel=self.native_gpu_root(surface);
                         let valid=smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok_and(|dma|{
                             let size=dma.size();
-                            melania_native::window_placement::retained_gpu_geometry(1,size.w,size.h).is_some()
+                            melania_native::window_placement::retained_gpu_geometry(1,size.w,size.h).is_some() &&
+                                self.persistent_gpu_resize_accepts(surface,size.w,size.h)
                         });
                         if !is_toplevel || !valid {
                             self.client_dmabuf_imports.retain(|(known,_)|known!=&buffer);
@@ -3752,8 +4293,21 @@ impl SeatHandler for BridgeState {
         // input. A delayed Wayland focus notification after a VT pause, GPU
         // removal or fatal DRM loss must NOT resurrect an old client's
         // clipboard/primary offer on a new surface.
-        let client=if self.lifecycle.seat_active() &&
-            !self.native_presentation_guard.permanently_revoked() {
+        let active_seat=self.lifecycle.seat_active() &&
+            !self.native_presentation_guard.permanently_revoked();
+        if active_seat {
+            let mut active_x11=None;
+            for (surface,x11) in &self.native_x11_roles {
+                let active=focused==Some(surface) && self.known_window_surfaces.id_of(surface)
+                    .is_some_and(|id|self.direct_gpu_layout.is_visible(id)==Some(true));
+                let _=x11.set_activated(active);
+                if active {active_x11=Some(x11.clone());}
+            }
+            if let (Some(wm),Some(x11))=(self.native_xwm.as_mut(),active_x11) {
+                let _=wm.raise_window(&x11);
+            }
+        }
+        let client=if active_seat {
             focused.and_then(|surface|surface.client())
         } else {None};
         set_data_device_focus(&self.display_handle,seat,client.clone());
@@ -3845,20 +4399,23 @@ impl XdgShellHandler for BridgeState {
                  placement.width,placement.height);
     }
     fn move_request(&mut self,top:ToplevelSurface,seat:wl_seat::WlSeat,serial:Serial){
-        if self.gpu_stack_probe() {
+        if self.gpu_stack_probe() || self.persistent_gpu_resize() {
             // Only a real held, forwarded client press can start a GPU move.
             // The same one-shot token used by the CPU XDG path is consumed.
             let surface=top.wl_surface();
             if !self.seat.owns(&seat) || !self.lifecycle.seat_active() ||
                 self.native_presentation_guard.permanently_revoked() ||
-                self.continuous_frame_count!=17 ||
+                (!self.persistent_gpu_resize() && self.continuous_frame_count!=17) ||
+                (self.persistent_gpu_resize() && (self.gpu_resize_pending.is_some() ||
+                    self.direct_gpu_pending.is_some() || self.continuous_inflight.is_some())) ||
                 !self.pointer_buttons_held.contains(&0x110) ||
                 self.focused.as_ref()!=Some(surface) ||
                 self.gpu_forwarded_left.as_ref()!=Some(surface) ||
                 !take_xdg_pointer_press(&mut self.last_xdg_press,surface,serial) ||
                 self.window_interaction.active_key().is_some() {return;}
             let Some(key)=self.known_window_surfaces.id_of(surface) else{return;};
-            if self.direct_gpu_layout.is_visible(key)!=Some(true) {return;}
+            if self.direct_gpu_layout.is_visible(key)!=Some(true) ||
+                (self.persistent_gpu_resize() && self.gpu_restore_rects.contains_key(&key)) {return;}
             let Some(rect)=self.direct_gpu_layout.geometry(key) else{return;};
             if self.window_interaction.begin(key,WindowRect{x:rect.x,y:rect.y,width:rect.width,height:rect.height},
                 self.pointer_position.x,self.pointer_position.y,InteractionKind::Move) {
@@ -3905,9 +4462,9 @@ impl XdgShellHandler for BridgeState {
     fn resize_request(&mut self,top:ToplevelSurface,seat:wl_seat::WlSeat,
                       serial:Serial,edge:xdg_toplevel::ResizeEdge){
         let Some(direction)=xdg_resize_direction(edge) else{return;};
-        if self.gpu_resize_probe() {
+        if self.gpu_resize_probe() || self.persistent_gpu_resize() {
             let surface=top.wl_surface();
-            if self.continuous_frame_count!=19 ||
+            if (!self.persistent_gpu_resize() && self.continuous_frame_count!=19) ||
                 !self.seat.owns(&seat) || !self.lifecycle.seat_active() ||
                 self.native_presentation_guard.permanently_revoked() ||
                 !self.pointer_buttons_held.contains(&0x110) ||
@@ -3915,9 +4472,10 @@ impl XdgShellHandler for BridgeState {
                 self.gpu_forwarded_left.as_ref()!=Some(surface) ||
                 !take_xdg_pointer_press(&mut self.last_xdg_press,surface,serial) ||
                 self.gpu_resize_pending.is_some() || self.continuous_inflight.is_some() ||
-                self.direct_gpu_pending.is_some() {return;}
+                self.direct_gpu_pending.is_some() || self.window_interaction.active_key().is_some() {return;}
             let Some(key)=self.known_window_surfaces.id_of(surface) else{return;};
-            if self.direct_gpu_layout.is_visible(key)!=Some(true) {return;}
+            if self.direct_gpu_layout.is_visible(key)!=Some(true) ||
+                (self.persistent_gpu_resize() && self.gpu_restore_rects.contains_key(&key)) {return;}
             let Some(rect)=self.direct_gpu_layout.geometry(key) else{return;};
             if self.window_interaction.begin(key,WindowRect{x:rect.x,y:rect.y,width:rect.width,height:rect.height},
                 self.pointer_position.x,self.pointer_position.y,InteractionKind::Resize(direction)) {
@@ -3954,9 +4512,21 @@ impl XdgShellHandler for BridgeState {
         }
     }
     fn maximize_request(&mut self,top:ToplevelSurface) {
+        if self.persistent_gpu_resize() {
+            if let Some(slot)=self.known_window_surfaces.id_of(top.wl_surface()) {
+                self.request_gpu_managed_geometry(slot,Some(EdgeDrop::Maximize));
+            }
+            return;
+        }
         self.request_managed_maximize(top,true);
     }
     fn unmaximize_request(&mut self,top:ToplevelSurface) {
+        if self.persistent_gpu_resize() {
+            if let Some(slot)=self.known_window_surfaces.id_of(top.wl_surface()) {
+                self.request_gpu_managed_geometry(slot,None);
+            }
+            return;
+        }
         self.request_managed_maximize(top,false);
     }
     fn fullscreen_request(&mut self,top:ToplevelSurface,_:Option<WlOutput>) {
@@ -3966,6 +4536,13 @@ impl XdgShellHandler for BridgeState {
         self.request_managed_fullscreen(top,false);
     }
     fn minimize_request(&mut self,top:ToplevelSurface){
+        if self.persistent_gpu_resize() {
+            if let Some(slot)=self.known_window_surfaces.id_of(top.wl_surface()) {
+                self.direct_gpu_selected=Some(slot);
+                self.request_gpu_visibility(slot,false);
+            }
+            return;
+        }
         if !self.managed_xdg_mode {return;}
         let surface=top.wl_surface().clone();
         let Some((_,model))=self.managed_windows.iter_mut()
@@ -4031,7 +4608,7 @@ impl XdgShellHandler for BridgeState {
     /// pixel evidence. Until the transactional layout arming path is added,
     /// this callback is a no-op for ordinary native Wayland sessions.
     fn ack_configure(&mut self,surface:WlSurface,configure:Configure) {
-        if self.gpu_resize_probe() {
+        if self.gpu_resize_probe() || self.persistent_gpu_resize() {
             if let Configure::Toplevel(ref ack)=configure {
                 if let Some((role,serial,_,accepted))=self.gpu_resize_pending.as_mut() {
                     if role==&surface && *serial==ack.serial && !*accepted {
@@ -4050,159 +4627,7 @@ impl XdgShellHandler for BridgeState {
         }
     }
     fn toplevel_destroyed(&mut self,top:ToplevelSurface){
-        let surface=top.wl_surface().clone();
-        if self.gpu_resize_pending.as_ref().is_some_and(|(role,_,_,_)|role==&surface) {self.gpu_resize_pending=None;}
-        if self.gpu_resize_latest.as_ref().is_some_and(|(slot,_,_)|
-            self.known_window_surfaces.get(*slot)==Some(&surface)) {self.gpu_resize_latest=None;}
-        if self.gpu_forwarded_left.as_ref()==Some(&surface) {
-            self.gpu_forwarded_left=None;
-        }
-        if let Some(id)=self.known_window_surfaces.id_of(&surface) {
-            if self.tab_resize_transaction.abort_if_member_destroyed(id) {
-                self.tab_resize_images.clear();
-                self.tab_resize_started_at=None;
-                eprintln!("MELANIA_NATIVE_TAB_RESIZE_ABORTED_CLIENT_GONE={id}");
-            }
-        }
-        if self.last_xdg_press.as_ref().is_some_and(|(pressed,_)|pressed==&surface) {
-            self.last_xdg_press=None;
-        }
-        self.managed_windows.retain(|(role,_)|role!=&surface);
-        self.managed_pending_sizes.retain(|(role,_)|role!=&surface);
-        self.managed_pending_resize.retain(|(role,_)|role!=&surface);
-        if self.dynamic_xdg_resize_mode {
-            self.dynamic_toplevels.retain(|existing|existing.wl_surface()!=&surface);
-        }
-        // The parent and ALL attached child menus belong to one scene
-        // transaction. A destroyed toplevel cannot leave a ghost popup
-        // still mapped, and one child cannot trigger an intermediate KMS
-        // present while siblings are still being removed.
-        let popup_damage=self.evict_native_popup_tree(&surface,true,true);
-        if let Some(unsubmitted)=self.direct_gpu_clients.cancel_waiting(&surface) {
-            self.client_dmabuf_imports.retain(|(known,_)|known!=&unsubmitted);
-            self.direct_gpu_shm_waiting.retain(|(known,_)|known!=&unsubmitted);
-            unsubmitted.release();
-        }
-        // The existing finite retained scene has a real removal frame.
-        // Reserve its slot before removing the role from lookup/focus, so
-        // another surface cannot reuse the GPU ID while removal is queued.
-        let reserve_gpu_slot=self.known_window_surfaces.id_of(&surface)
-            .is_some_and(|slot|self.direct_gpu_slots.contains(&slot)) &&
-            std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW").as_deref()==Ok("YES_QEMU_VM") &&
-            (self.persistent_kms_mode ||
-             self.continuous_frame_count + u64::from(self.continuous_inflight.is_some()) < self.continuous_frame_target);
-        let parent_key=if reserve_gpu_slot {
-            self.known_window_surfaces.begin_retirement(&surface)
-        } else {
-            self.known_window_surfaces.remove(&surface)
-        };
-        // GPU-owned content does not live in the CPU multi_scene. A real
-        // destroyed XDG role must explicitly retire its independent texture.
-        let mut gpu_removed=false;
-        if let Some(slot)=parent_key {
-            if self.direct_gpu_slots.remove(&slot) && reserve_gpu_slot {
-                println!("MELANIA_NATIVE_GPU_ROLE_SLOT_RESERVED={slot}");
-                if !self.persistent_kms_mode && self.direct_gpu_pending.is_some() {
-                    self.continuous_submission_failure.record("GPU removal collided with queued scene operation".into());
-                    return;
-                }
-                if self.direct_gpu_selected==Some(slot) {self.direct_gpu_selected=None;}
-                if !self.direct_gpu_layout.remove(slot) {
-                    self.continuous_submission_failure.record("missing GPU layout during removal".into());
-                    return;
-                }
-                if self.persistent_kms_mode {
-                    // A previously submitted or queued update keeps its
-                    // original order. The closing role is already invisible
-                    // to input and cannot be reused until its removal ACK.
-                    if self.direct_gpu_removal_queue.enqueue(slot).is_err() {
-                        self.continuous_submission_failure.record("GPU removal queue exceeded capacity".into());
-                        return;
-                    }
-                } else {
-                    self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Remove));
-                    self.multi_scene.note_external_gpu_frame();
-                }
-                gpu_removed=true;
-            }
-        }
-        let successor=if self.tab_stack_mode {
-            parent_key.and_then(|id|self.tab_groups.group_tabs(id).ok())
-                .and_then(|tabs|tabs.iter().copied().find(|id|Some(*id)!=parent_key))
-        } else {None};
-        if let Some(id)=parent_key {
-            self.auto_tiling.forget(id);
-            if self.tab_stack_mode {self.tab_groups.forget(id);}
-            self.reflow_auto_tiling();
-        }
-        // A parent can be destroyed before it ever committed an accepted
-        // wl_shm buffer. Its child roles may still have retained pixels: do
-        // not skip the scene damage just because the parent's slot is absent.
-        let removed=if let Some(key)=parent_key {
-            if self.dynamic_window_mode {
-                self.dynamic_scene.remove(key)
-            } else {
-                self.multi_scene.remove(key)
-            }
-        } else {false};
-        if removed || popup_damage || gpu_removed {
-            self.note_scene_change();
-            if self.continuous_kms_mode &&
-               (self.persistent_kms_mode ||
-                self.continuous_frame_count<self.continuous_frame_target) {
-                // One redraw after the entire parent/popup tree is removed.
-                if let Err(error)=self.submit_continuous_frame() {
-                    eprintln!("continuous close KMS frame not scheduled: {error}");
-                }
-            }
-        }
-        if let Some(key)=parent_key {
-            if removed && self.close_redraw_mode &&
-               self.multi_scene.window_count()==1 && self.pixel_frame_count>=3 {
-                // Defer the redraw until the outstanding fourth KMS frame
-                // receives its ACK. The scheduler coalesces this damage.
-                if !self.render_scheduler.damage() {
-                    eprintln!("QEMU native close damage ignored on paused seat");
-                } else {
-                    println!("MELANIA_NATIVE_CLOSE_DAMAGE_QUEUED=true");
-                }
-            }
-            if self.window_interaction.active_key()==Some(key) {
-                self.window_interaction.cancel();
-            }
-            println!("MELANIA_NATIVE_WINDOW_REMOVED={key}");
-            if self.close_redraw_mode && key==1 {
-                println!("MELANIA_NATIVE_CLIENT_FIRST_WINDOW_DESTROYED=true");
-            }
-            let _=std::io::stdout().flush();
-        }
-        // All descendant popup roles were evicted before the parent redraw.
-        if self.focused.as_ref()==Some(&surface) {
-            // Do not forward keys or pointer events to a destroyed Wayland
-            // role. Where possible retarget the remaining window beneath the
-            // last pointer position; otherwise clear keyboard/pointer focus.
-            self.focused=None;
-            let target=self.pointer_target(self.pointer_position);
-            let replacement=target.as_ref().map(|(next,_)|next.clone());
-            let keyboard=self.seat.get_keyboard().expect("keyboard");
-            keyboard.set_focus(self,replacement.clone(),SERIAL_COUNTER.next_serial());
-            self.focused=replacement;
-            let pointer=self.seat.get_pointer().expect("pointer");
-            pointer.motion(self,target,&MotionEvent{
-                location:self.pointer_position,
-                serial:SERIAL_COUNTER.next_serial(),time:0,
-            });
-            pointer.frame(self);
-        }
-        if self.tab_stack_mode {
-            // Only after removing the destroyed client's retained pixels,
-            // restore the previously hidden surviving tab; never focus a
-            // resource owned by the destroyed wl_surface.
-            self.sync_native_tab_visibility();
-            if self.focused.is_none() {
-                if let Some(id)=successor {self.activate_native_tab(id);}
-            }
-        }
+        self.retire_native_window(top.wl_surface().clone());
     }
     fn grab(&mut self,popup:PopupSurface,seat:wl_seat::WlSeat,serial:Serial){
         // A request alone is never an input grab. Require exactly the
@@ -4412,6 +4837,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.pointer_buttons_held.clear();
             state.gpu_resize_pending=None;
             state.gpu_resize_latest=None;
+            state.gpu_restore_rects.clear();state.gpu_managed_configure=None;state.gpu_visibility_queue.clear();
             state.gpu_forwarded_left=None;
             state.gpu_forwarded_keys.clear();
             state.last_xdg_press=None;
@@ -4445,6 +4871,23 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 let _=std::io::stdout().flush();
             }
             if !device_registered {return;}
+            if state.persistent_gpu_resize() {
+                let pressed=event.state()==KeyState::Pressed;
+                let code=u32::from(event.key_code());
+                let forward=state.persistent_gpu_shortcut(code.checked_sub(8),pressed);
+                let visible=state.focused.as_ref().and_then(|surface|
+                    state.known_window_surfaces.id_of(surface)).is_some_and(|slot|
+                    state.direct_gpu_layout.is_visible(slot)==Some(true));
+                let deliver=if pressed {forward && visible && state.gpu_forwarded_keys.insert(code)}
+                    else {state.gpu_forwarded_keys.remove(&code)};
+                if deliver {
+                    let keyboard=state.seat.get_keyboard().expect("keyboard");
+                    keyboard.input::<(),_>(state,event.key_code(),event.state(),
+                        SERIAL_COUNTER.next_serial(),event.time_msec(),|_,_,_|FilterResult::Forward);
+                    state.delivered_keys+=1;
+                }
+                return;
+            }
             if state.gpu_visibility_probe() {
                 let pressed=event.state()==KeyState::Pressed;
                 let code=u32::from(event.key_code());
@@ -4668,7 +5111,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                                 Some(DownShortcutAction::Restore)=>
                                     state.request_managed_snap(top,None),
                                 Some(DownShortcutAction::Minimize)=>
-                                    state.minimize_request(top),
+                                    <BridgeState as XdgShellHandler>::minimize_request(state,top),
                                 _=>{},
                             }
                         }
@@ -4754,17 +5197,30 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_keys+=1;
         }
         InputEvent::PointerMotion {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe()) ||
+            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
             let point:Point<f64,Logical>=(
                 (state.pointer_position.x+event.delta_x())
-                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() {1279.0} else {639.0}),
+                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {1279.0} else {639.0}),
                 (state.pointer_position.y+event.delta_y())
-                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() {799.0} else {479.0})
+                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {799.0} else {479.0})
             ).into();
             state.pointer_position=point;
+            if state.persistent_gpu_resize() {
+                match state.window_interaction.active_kind() {
+                    Some(InteractionKind::Resize(_))=>{
+                        state.gpu_resize_motion(point,false);
+                        return;
+                    },
+                    Some(InteractionKind::Move)=>{
+                        state.gpu_drag_motion(point);
+                        return;
+                    },
+                    _=>{},
+                }
+            }
             if state.gpu_drag_probe() {
                 if state.gpu_live_drag_probe() {state.gpu_drag_motion(point);}
                 if state.gpu_stack_probe() && state.continuous_frame_count>=18 &&
@@ -4795,16 +5251,29 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_motions+=1;
         }
         InputEvent::PointerMotionAbsolute {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe()) ||
+            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
-            let point=if state.multi_window_mode || state.gpu_drag_probe() {
+            let point=if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {
                 event.position_transformed((1280,800).into())
             } else {
                 event.position_transformed((640,480).into())
             };
             state.pointer_position=point;
+            if state.persistent_gpu_resize() {
+                match state.window_interaction.active_kind() {
+                    Some(InteractionKind::Resize(_))=>{
+                        state.gpu_resize_motion(point,false);
+                        return;
+                    },
+                    Some(InteractionKind::Move)=>{
+                        state.gpu_drag_motion(point);
+                        return;
+                    },
+                    _=>{},
+                }
+            }
             if state.gpu_drag_probe() {
                 if state.gpu_live_drag_probe() {state.gpu_drag_motion(point);}
                 if state.gpu_stack_probe() && state.continuous_frame_count>=18 &&
@@ -4875,13 +5344,21 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_scroll_frames=state.delivered_scroll_frames.saturating_add(1);
         }
         InputEvent::PointerButton {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe()) ||
+            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
             match event.state() {
                 ButtonState::Pressed => {state.pointer_buttons_held.insert(event.button_code());},
                 ButtonState::Released => {state.pointer_buttons_held.remove(&event.button_code());},
+            }
+            if state.persistent_gpu_resize() && event.button_code()==0x110 {
+                if event.state()==ButtonState::Pressed {
+                    state.gpu_client_left_press(state.pointer_position,event.time_msec());
+                } else {
+                    state.gpu_drag_button(event.button_code(),false,event.time_msec());
+                }
+                return;
             }
             if state.gpu_drag_probe() {
                 state.gpu_drag_button(event.button_code(),event.state()==ButtonState::Pressed,event.time_msec());
@@ -5105,6 +5582,7 @@ fn revoke_wayland_input_for_lost_seat(state:&mut BridgeState) {
     state.pointer_buttons_held.clear();
     state.gpu_resize_pending=None;
             state.gpu_resize_latest=None;
+            state.gpu_restore_rects.clear();state.gpu_managed_configure=None;state.gpu_visibility_queue.clear();
             state.gpu_forwarded_left=None;
     state.gpu_forwarded_keys.clear();
     state.last_xdg_press=None;
@@ -5210,6 +5688,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     seat.add_pointer();
     let mut state=BridgeState{
         compositor:CompositorState::new::<BridgeState>(&handle),
+        native_xwayland_shell:None,native_xwm:None,native_x11_roles:Vec::new(),native_x11_resize:None,
+        native_x11_mode_pending:None,native_x11_mode_inflight:None,
         shm:ShmState::new::<BridgeState>(&handle,vec![]),
         dmabuf:DmabufState::new(),
         explicit_syncobj:None,explicit_acquires:Vec::new(),explicit_release:None,
@@ -5222,8 +5702,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         direct_gpu_slots:Default::default(),direct_gpu_removal_inflight:None,
         direct_gpu_removal_queue:Default::default(),
         direct_gpu_layout:Default::default(),direct_gpu_move_inflight:None,
+        persistent_xdg_resize_receipt:None,
         direct_gpu_visibility_inflight:None,direct_gpu_selected:None,direct_gpu_raise_inflight:None,
         gpu_forwarded_left:None,gpu_forwarded_keys:BTreeSet::new(),gpu_resize_pending:None,gpu_resize_latest:None,
+        gpu_restore_rects:Default::default(),gpu_managed_configure:None,gpu_visibility_queue:Default::default(),
         data_device:DataDeviceState::new::<BridgeState>(&handle),
         primary_selection:PrimarySelectionState::new::<BridgeState>(&handle),
         display_handle:handle.clone(),
@@ -5782,6 +6264,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .map_err(|error|format!("QEMU seat DRM selection rejected: {error:?}"))?
             .to_path_buf())
     } else {None};
+    // The session owns this store independently of its DRM presenter.
+    // It is intentionally not replayed into a new epoch until live roles
+    // and the new GPU acquisition have been validated.
+    let recovery:melania_native::retained_gpu_layout::SharedShmRecovery=Default::default();
     let mut integrated_thread=None;
     let mut integrated_drm:Option<OwnedSeatCard>=None;
     // Include every fallible initialization in the cleanup boundary. An error
@@ -5886,9 +6372,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
             state.direct_gpu_sender=Some(gpu_tx);
             state.continuous_worker=Some(ContinuousKmsWorker::spawn_direct(sender)?);
+            let worker_recovery=recovery.clone();
             integrated_thread=Some(std::thread::spawn(move || {
                 qemu_continuous_receiver::run_embedded_direct(
-                    receiver,std::fs::File::from(presenter_fd),gpu_rx
+                    receiver,std::fs::File::from(presenter_fd),gpu_rx,worker_recovery
                 ).map_err(|error|error.to_string())
             }));
         } else {
@@ -5902,6 +6389,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_LIBSEAT_DRM_ACQUIRED=true");
         println!("MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true");
     }
+    if std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") {
+        if !persistent_direct || !state.persistent_gpu_resize() ||
+            state.explicit_syncobj.is_some() || state.layer_pixels_mode {
+            return Err("native XWayland requires isolated persistent direct GPU mode without finite layer/explicit-sync probes".into());
+        }
+        state.native_xwayland_shell=Some(
+            smithay::wayland::xwayland_shell::XWaylandShellState::new::<BridgeState>(&handle));
+        start_native_xwayland(&handle,events.handle())?;
+    }
     let frame_listener=if live_stream && !integrated_kms {
         let path=if state.continuous_kms_mode {
             "/run/melania-native-qemu/continuous-frame-stream.sock"
@@ -5913,7 +6409,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     } else {None};
     // VM-only user-private control socket. Never advertise a production
     // display-manager session from this experimental seat bridge.
-    let control_listener=if state.managed_xdg_mode {
+    let control_listener=if state.managed_xdg_mode || state.native_xwayland_shell.is_some() {
         let runtime=PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")
             .ok_or("QEMU native control requires XDG_RUNTIME_DIR")?);
         let meta=fs::symlink_metadata(&runtime)?;
@@ -6005,6 +6501,26 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         events.dispatch(Some(Duration::from_millis(12)),&mut state)?;
         state.continuous_submission_failure.check()?;
+        if state.native_x11_resize.as_ref().is_some_and(|(_,_,since)|since.elapsed()>=Duration::from_secs(3)) {
+            if let Some((surface,_,_))=state.native_x11_resize.take() {
+                if let Some(slot)=state.known_window_surfaces.id_of(&surface) {
+                    state.window_interaction.cancel_for_key(slot);
+                    if state.native_x11_mode_pending.as_ref().is_some_and(|(id,_,_,_)|*id==slot) {
+                        state.native_x11_mode_pending=None;
+                    }
+                    if state.gpu_resize_latest.as_ref().is_some_and(|(id,_,_)|*id==slot) {
+                        state.gpu_resize_latest=None;
+                    }
+                    if let Some(old)=state.direct_gpu_layout.geometry(slot) {
+                        if let Some((_,x11))=state.native_x11_roles.iter().find(|(role,_)|role==&surface) {
+                            let _=x11.configure(Rectangle::from_loc_and_size(
+                                (old.x,old.y),(old.width,old.height)));
+                        }
+                    }
+                }
+                eprintln!("MELANIA_NATIVE_X11_RESIZE_TIMEOUT=true");
+            }
+        }
         // A real pause requires complete KMS/VT re-acquisition and rollback
         // before resuming. The Stage89 VM bridge deliberately has no such
         // operation: exit instead of accepting stale DRM ACKs or input.
@@ -6345,6 +6861,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.direct_gpu_sender.is_some() {
             state.direct_gpu_removal_queue.revoke();
             println!("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_ROLLBACK_JOINED=true");
+            // Worker and its EGL resources have exited. Only CPU pixels
+            // and layout metadata remain in the session-owned store.
+            let cache=recovery.lock().map_err(|_|"SHM recovery backing poisoned")?;
+            println!("MELANIA_NATIVE_SESSION_RECOVERY_AFTER_RENDERER_EXIT windows={} unbacked={} bytes={}",
+                cache.scene().windows().len(),cache.unbacked().len(),cache.scene().used_bytes());
         }
         // A clean persistent shutdown must retain the same DRM primary
         // node identity even after the kernel CRTC rollback completed.
@@ -6526,5 +7047,173 @@ mod ime_guest_lifecycle_tests {
         assert!(!tracker.all_three_disconnected(1,3));
         tracker.trusted_disconnects.store(2,Ordering::Release);
         assert!(!tracker.all_three_disconnected(1,2));
+    }
+}
+
+
+use smithay::xwayland::{X11Surface,X11Wm,XWayland,XWaylandEvent,XwmHandler,
+    xwm::{XwmId,Reorder,ResizeEdge,X11Window}};
+use smithay::wayland::xwayland_shell::{XWaylandShellHandler,XWaylandShellState};
+
+fn start_native_xwayland(display:&DisplayHandle,loop_handle:calloop::LoopHandle<'static,BridgeState>)
+    ->Result<(),Box<dyn Error>> {
+    use std::process::Stdio;
+    let wm_handle=loop_handle.clone();
+    let (server,client)=XWayland::spawn(display,None,
+        std::iter::empty::<(&str,&str)>(),false,Stdio::null(),Stdio::inherit(),|_|{})?;
+    loop_handle.insert_source(server,move |event,_,state|{
+        match event {
+            XWaylandEvent::Ready{x11_socket,display_number}=>{
+                if !state.lifecycle.seat_active() || state.native_presentation_guard.permanently_revoked() {return;}
+                match X11Wm::start_wm(wm_handle.clone(),x11_socket,client.clone()) {
+                    Ok(wm)=>{
+                        state.native_xwm=Some(wm);
+                        println!("MELANIA_NATIVE_XWAYLAND_READY DISPLAY=:{display_number}");
+                    },
+                    Err(error)=>eprintln!("native XWayland WM startup failed: {error}"),
+                }
+            },
+            XWaylandEvent::Error=>eprintln!("native XWayland server startup failed"),
+        }
+    }).map_err(|error|error.error)?;
+    Ok(())
+}
+
+impl BridgeState {
+    fn native_x11_admitted(&self,surface:&WlSurface)->bool {
+        self.native_xwm.is_some() && self.persistent_gpu_resize() &&
+            self.lifecycle.seat_active() && !self.native_presentation_guard.permanently_revoked() &&
+            self.native_x11_roles.iter().any(|(role,x11)|
+                role==surface && x11.alive() && x11.is_mapped() && !x11.is_override_redirect())
+    }
+
+    fn native_gpu_root(&self,surface:&WlSurface)->bool {
+        self.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) ||
+            self.native_x11_admitted(surface)
+    }
+
+    fn associate_native_x11(&mut self,x11:X11Surface,surface:Option<WlSurface>) {
+        if !self.persistent_gpu_resize() || !self.lifecycle.seat_active() ||
+            self.native_presentation_guard.permanently_revoked() ||
+            !x11.alive() || !x11.is_mapped() || x11.is_override_redirect() {return;}
+        let Some(surface)=surface.or_else(||x11.wl_surface()) else{return;};
+        if self.native_x11_roles.iter().any(|(role,window)|role==&surface || window==&x11) {return;}
+        if self.native_x11_roles.len()>=16 {let _=x11.set_mapped(false);return;}
+        self.native_x11_roles.push((surface,x11));
+        println!("MELANIA_NATIVE_XWAYLAND_ROOT_ASSOCIATED=true");
+    }
+
+    fn remove_native_x11(&mut self,x11:&X11Surface) {
+        if let Some(index)=self.native_x11_roles.iter().position(|(_,window)|window==x11) {
+            let (surface,_)=self.native_x11_roles.remove(index);
+            self.retire_native_window(surface);
+        }
+    }
+}
+
+impl XWaylandShellHandler for BridgeState {
+    fn xwayland_shell_state(&mut self)->&mut XWaylandShellState {
+        self.native_xwayland_shell.as_mut().expect("native XWayland opt-in")
+    }
+    fn surface_associated(&mut self,_:XwmId,surface:WlSurface,x11:X11Surface) {
+        self.associate_native_x11(x11,Some(surface));
+    }
+}
+smithay::delegate_xwayland_shell!(BridgeState);
+impl XwmHandler for BridgeState {
+    fn xwm_state(&mut self,_:XwmId)->&mut X11Wm {
+        self.native_xwm.as_mut().expect("active native XWM")
+    }
+    fn new_window(&mut self,_:XwmId,_:X11Surface) {}
+    fn new_override_redirect_window(&mut self,_:XwmId,_:X11Surface) {}
+    fn map_window_request(&mut self,_:XwmId,window:X11Surface) {
+        if self.lifecycle.seat_active() && !self.native_presentation_guard.permanently_revoked() &&
+            window.set_mapped(true).is_ok() {self.associate_native_x11(window,None);}
+    }
+    fn map_window_notify(&mut self,_:XwmId,window:X11Surface) {
+        self.associate_native_x11(window,None);
+    }
+    fn mapped_override_redirect_window(&mut self,_:XwmId,_:X11Surface) {}
+    fn unmapped_window(&mut self,_:XwmId,window:X11Surface) {self.remove_native_x11(&window);}
+    fn destroyed_window(&mut self,_:XwmId,window:X11Surface) {self.remove_native_x11(&window);}
+    fn configure_request(&mut self,_:XwmId,window:X11Surface,
+        _x:Option<i32>,_y:Option<i32>,w:Option<u32>,h:Option<u32>,_:Option<Reorder>) {
+        if window.is_override_redirect() || self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|
+            window.wl_surface().as_ref()==Some(role)) {return;}
+        let mut geo=window.geometry();
+        if let Some(w)=w {geo.size.w=w.clamp(1,1268) as i32;}
+        if let Some(h)=h {geo.size.h=h.clamp(1,788) as i32;}
+        let _=window.configure(geo);
+    }
+    fn configure_notify(&mut self,_:XwmId,_:X11Surface,_:Rectangle<i32,Logical>,_:Option<X11Window>) {}
+    fn maximize_request(&mut self,xwm:XwmId,window:X11Surface) {
+        if let Some(slot)=self.native_x11_slot(xwm,&window) {
+            self.request_gpu_managed_geometry(slot,Some(EdgeDrop::Maximize));
+        }
+    }
+    fn unmaximize_request(&mut self,xwm:XwmId,window:X11Surface) {
+        if let Some(slot)=self.native_x11_slot(xwm,&window) {
+            self.request_gpu_managed_geometry(slot,None);
+        }
+    }
+    fn minimize_request(&mut self,xwm:XwmId,window:X11Surface) {
+        if let Some(slot)=self.native_x11_slot(xwm,&window) {
+            self.direct_gpu_selected=Some(slot);
+            self.request_gpu_visibility(slot,false);
+        }
+    }
+    fn unminimize_request(&mut self,xwm:XwmId,window:X11Surface) {
+        if let Some(slot)=self.native_x11_slot(xwm,&window) {
+            self.request_gpu_visibility(slot,true);
+        }
+    }
+    fn resize_request(&mut self,xwm:XwmId,window:X11Surface,button:u32,edge:ResizeEdge) {
+        let direction=match edge {
+            ResizeEdge::Top=>ResizeDirection::Top,ResizeEdge::Bottom=>ResizeDirection::Bottom,
+            ResizeEdge::Left=>ResizeDirection::Left,ResizeEdge::Right=>ResizeDirection::Right,
+            ResizeEdge::TopLeft=>ResizeDirection::TopLeft,ResizeEdge::TopRight=>ResizeDirection::TopRight,
+            ResizeEdge::BottomLeft=>ResizeDirection::BottomLeft,ResizeEdge::BottomRight=>ResizeDirection::BottomRight,
+            _=>return,
+        };
+        self.begin_native_x11_grab(xwm,window,button,InteractionKind::Resize(direction));
+    }
+    fn move_request(&mut self,xwm:XwmId,window:X11Surface,button:u32) {
+        self.begin_native_x11_grab(xwm,window,button,InteractionKind::Move);
+    }
+    fn disconnected(&mut self,_:XwmId) {
+        let roles=std::mem::take(&mut self.native_x11_roles);
+        for (surface,_) in roles {self.retire_native_window(surface);}
+        eprintln!("MELANIA_NATIVE_XWAYLAND_DISCONNECTED");
+    }
+}
+impl BridgeState {
+    fn native_x11_slot(&self,xwm:XwmId,window:&X11Surface)->Option<u64> {
+        if !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {return None;}
+        let surface=window.wl_surface()?;
+        if !self.native_x11_admitted(&surface) {return None;}
+        self.known_window_surfaces.id_of(&surface)
+    }
+    fn begin_native_x11_grab(&mut self,xwm:XwmId,window:X11Surface,button:u32,kind:InteractionKind) {
+        if button!=1 || !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) ||
+            !self.pointer_buttons_held.contains(&0x110) ||
+            self.window_interaction.active_key().is_some() ||
+            self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() ||
+            self.gpu_resize_pending.is_some() || self.native_x11_resize.is_some() {return;}
+        let Some(surface)=window.wl_surface() else{return;};
+        if !self.native_x11_admitted(&surface) || self.focused.as_ref()!=Some(&surface) ||
+            self.gpu_forwarded_left.as_ref()!=Some(&surface) ||
+            !self.last_xdg_press.as_ref().is_some_and(|(role,_)|role==&surface) {return;}
+        let Some(slot)=self.known_window_surfaces.id_of(&surface) else{return;};
+        if self.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+            self.gpu_restore_rects.contains_key(&slot) ||
+            self.native_x11_mode_pending.is_some() || self.native_x11_mode_inflight.is_some() {return;}
+        let Some(rect)=self.direct_gpu_layout.geometry(slot) else{return;};
+        self.last_xdg_press=None;
+        if self.window_interaction.begin(slot,WindowRect{x:rect.x,y:rect.y,
+            width:rect.width,height:rect.height},self.pointer_position.x,
+            self.pointer_position.y,kind) {
+            self.direct_gpu_selected=Some(slot);
+            println!("MELANIA_NATIVE_X11_GRAB_GRANTED={slot} kind={kind:?}");
+        }
     }
 }

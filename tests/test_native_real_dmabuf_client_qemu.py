@@ -48,7 +48,7 @@ class RealWaylandDmabufClient(unittest.TestCase):
             "fn main()->Result",1)[0]
         # The mixed SHM branch has its own commit and continues before
         # allocating a DMA-BUF. Audit both paths independently.
-        mixed = imp[imp.index("if mixed_shm && gpu_index%4==3 {"):
+        mixed = imp[imp.index("if gpu_fixture_uses_shm(mixed_shm,recovery_shm,recovery_mixed,gpu_index) {"):
                     imp.index("let mut image=allocator.create_buffer(")]
         for marker in ("pool.create_buffer(", "probe.attach(Some(&buffer),0,0)",
                        "probe.commit()", "while !state.buffer_released",

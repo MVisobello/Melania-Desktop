@@ -46,7 +46,7 @@ class GpuKmsBridge(unittest.TestCase):
     def test_standalone_libseat_vm_entrypoint_never_enables_login(self):
         self.assertIn("fn experimental_gbm_kms_scanout()",MAIN)
         start=MAIN.index("fn experimental_gbm_kms_scanout()")
-        end=MAIN.index("/// One short-lived atomic TEST_ONLY",start)
+        end=MAIN.index("/// Real multi-CRTC GPU probe",start)
         body=MAIN[start:end]
         self.assertIn("assert_dedicated_console();",body)
         self.assertIn("assert_qemu_test_guest();",body)

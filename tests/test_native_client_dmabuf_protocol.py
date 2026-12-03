@@ -110,7 +110,7 @@ class QemuClientDmabufProtocol(unittest.TestCase):
 
     def test_no_fake_wayland_presentation_and_gpu_discard_on_each_loss_path(self):
         start=BRIDGE.index("impl DmabufHandler for BridgeState")
-        end=BRIDGE.index("impl CompositorHandler for BridgeState",start)
+        end=BRIDGE.index("impl BridgeState {\n    fn retire_native_window(",start)
         importer=BRIDGE[start:end]
         self.assertIn("self.native_presentation_guard.ticket(true).is_none()", importer)
         self.assertIn("self.lifecycle.seat_active()", importer)

@@ -129,6 +129,44 @@ pub fn append_backlight(page:&GtkBox) {
     });
 }
 
+/// Save a Melania-only scale, applied at the next nested startup. No
+/// host display command is run, and the current session is not rescaled.
+pub fn append_nested_scale(page:&GtkBox) {
+    let section=label("Scala interfaccia Melania","settings-section-heading");
+    page.append(&section);
+    page.append(&label("Dimensione di finestre, testo e controlli nella sessione Melania. La modifica si applica al prossimo avvio della sessione nested.","settings-row-description"));
+    let row=GtkBox::new(Orientation::Horizontal,9);
+    row.add_css_class("settings-action-row");
+    let stored=melania_config::load_nested_scale120();
+    let mut scales=melania_config::NESTED_OUTPUT_SCALES.to_vec();
+    if let Ok(value)=stored.as_ref() {
+        if !scales.contains(value) {scales.push(*value);scales.sort_unstable();}
+    }
+    let names:Vec<String>=scales.iter().map(|n|format!("{:.1}%",f64::from(*n)*100.0/120.0).replace(".0%","%")).collect();
+    let refs:Vec<&str>=names.iter().map(String::as_str).collect();
+    let selector=gtk::DropDown::from_strings(&refs);
+    selector.set_hexpand(true);
+    let initial=stored.as_ref().copied().unwrap_or(120);
+    selector.set_selected(scales.iter().position(|n|*n==initial).unwrap_or(0) as u32);
+    let save=Button::with_label("Salva scala");
+    save.add_css_class("settings-save");
+    let feedback=label("","settings-action-feedback");
+    if let Err(error)=stored {feedback.set_text(&format!("Preferenza non leggibile: {error}"));}
+    row.append(&selector);
+    row.append(&save);
+    page.append(&row);
+    page.append(&feedback);
+    save.connect_clicked(move |_|{
+        let Some(units)=scales.get(selector.selected() as usize).copied() else {
+            feedback.set_text("Seleziona un valore valido.");return;
+        };
+        match melania_config::save_nested_scale120(units) {
+            Ok(())=>feedback.set_text("Scala salvata. Riavvia la sessione nested per applicarla."),
+            Err(error)=>feedback.set_text(&format!("Impossibile salvare la scala: {error}")),
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

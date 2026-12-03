@@ -320,6 +320,7 @@ pub(crate) fn run_embedded(stream:UnixStream,card:File)->Result<(),Box<dyn Error
 pub(crate) fn run_embedded_direct(
     stream:UnixStream,card:File,
     gpu:std::sync::mpsc::Receiver<melania_native::continuous_kms_stream::DirectGpuFrame>,
+    recovery:melania_native::retained_gpu_layout::SharedShmRecovery,
 )->Result<(),Box<dyn Error>> {
     guest_only()?;
     let persistent_direct=melania_native::native_frame_budget::persistent_direct_gpu_mode_matches(
@@ -342,8 +343,8 @@ pub(crate) fn run_embedded_direct(
        )) {
         return Err("direct GBM requires explicit isolated QEMU opt-in and exact mode frame target".into());
     }
-    melania_native::native_gbm_scanout::qemu_direct_client_gpu_scene_stream(
-        stream,card.into(),gpu)
+    melania_native::native_gbm_scanout::qemu_direct_client_gpu_scene_stream_with_recovery(
+        stream,card.into(),gpu,recovery)
 }
 
 fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {

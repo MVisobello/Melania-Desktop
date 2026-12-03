@@ -38,6 +38,7 @@ class PersistentPartialFrameDeadline(unittest.TestCase):
                         r' deadline missing"\)\?,\s*&mut verify_read_drm,')
                 self.assertIn("finite_deadline.map_or(channel_deadline,|d|d.min(channel_deadline))",stream)
                 self.assertIn("receive_gpu_update_guarded(",stream)
+                self.assertIn("verify_read_drm()?;",stream)
         self.assertIn("let restored=rollback.restore();",CPU)
         self.assertIn("pub fn read_finite_exact_guarded(",READER)
         self.assertIn("original_timeout=stream.read_timeout()?",READER)

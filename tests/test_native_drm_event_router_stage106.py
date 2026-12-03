@@ -31,6 +31,7 @@ class KernelEventRouterStage106(unittest.TestCase):
         take=ROUTER.index("router.take(expected_crtc)",deadline)
         self.assertLess(dispatch,deadline)
         self.assertLess(deadline,take)
+        self.assertLess(loop,take)
         self.assertIn("preserves_interleaved_kernel_events_from_other_monitors",ROUTER)
 
     def test_duplicate_or_overflow_events_fail_closed(self):

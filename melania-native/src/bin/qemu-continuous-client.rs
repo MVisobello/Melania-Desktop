@@ -33,6 +33,68 @@ use wayland_protocols::xdg::shell::client::{
 const W:usize=360;
 const H:usize=224;
 
+// Keep producer and callback validation on the same frame budget. These
+// are disposable-VM fixtures, not a native-session readiness claim.
+fn gpu_fixture_frame_count(persistent:bool,recovery_shm:bool,recovery_mixed:bool,finite:u32)->u32 {
+    if recovery_shm || recovery_mixed {12} else if persistent {48} else {finite}
+}
+
+fn gpu_fixture_uses_shm(mixed_shm:bool,recovery_shm:bool,recovery_mixed:bool,gpu_index:u32)->bool {
+    mixed_shm && (recovery_shm ||
+        (recovery_mixed && matches!(gpu_index%4,0|3)) ||
+        (!recovery_mixed && gpu_index%4==3))
+}
+
+// xdg_toplevel.configure is only a proposal until its own xdg_surface
+// configure arrives. A different role must not consume this proposal.
+fn accept_gpu_resize_configure<T:PartialEq>(target:Option<&T>,surface:&T,
+    pending:&mut Option<(i32,i32)>)->Option<(i32,i32)> {
+    if target==Some(surface) {pending.take()} else {None}
+}
+
+#[cfg(test)]
+mod gpu_fixture_tests {
+    use super::{gpu_fixture_frame_count,gpu_fixture_uses_shm,accept_gpu_resize_configure};
+
+    #[test]
+    fn resize_ack_only_consumes_the_target_roles_pending_dimensions() {
+        let mut pending=Some((446,268));
+        assert_eq!(accept_gpu_resize_configure(Some(&1),&2,&mut pending),None);
+        assert_eq!(pending,Some((446,268)));
+        assert_eq!(accept_gpu_resize_configure(None,&1,&mut pending),None);
+        assert_eq!(pending,Some((446,268)));
+        assert_eq!(accept_gpu_resize_configure(Some(&1),&1,&mut pending),Some((446,268)));
+        assert_eq!(accept_gpu_resize_configure(Some(&1),&1,&mut pending),None);
+        pending=Some((466,280));
+        assert_eq!(accept_gpu_resize_configure(Some(&1),&1,&mut pending),Some((466,280)));
+    }
+
+    #[test]
+    fn budgets_preserve_finite_persistent_and_recovery_contracts() {
+        for finite in [1,2,12] {
+            assert_eq!(gpu_fixture_frame_count(false,false,false,finite),finite);
+        }
+        assert_eq!(gpu_fixture_frame_count(true,false,false,12),48);
+        assert_eq!(gpu_fixture_frame_count(true,true,false,12),12);
+        assert_eq!(gpu_fixture_frame_count(true,false,true,12),12);
+    }
+
+    #[test]
+    fn transport_schedule_preserves_dma_only_mixed_and_both_recovery_sequences() {
+        let shm_indices=|mixed,all_shm,recovery,count| {
+            (1..=count).filter(|&i|gpu_fixture_uses_shm(mixed,all_shm,recovery,i)).collect::<Vec<_>>()
+        };
+        assert!(shm_indices(false,false,false,48).is_empty());
+        assert_eq!(shm_indices(true,false,false,48),vec![3,7,11,15,19,23,27,31,35,39,43,47]);
+        assert_eq!(shm_indices(true,true,false,12),(1..=12).collect::<Vec<_>>());
+        assert_eq!(shm_indices(true,false,true,12),vec![3,4,7,8,11,12]);
+        // Recovery modes must never bypass the mixed transport gate.
+        assert!(shm_indices(false,true,false,12).is_empty());
+        assert!(shm_indices(false,false,true,12).is_empty());
+    }
+}
+
+
 #[derive(Default)]
 struct Client {
     compositor:Option<wl_compositor::WlCompositor>,
@@ -53,6 +115,8 @@ struct Client {
     gpu_move_target:Option<(wl_surface::WlSurface,xdg_toplevel::XdgToplevel)>,
     gpu_move_requested:bool,
     gpu_resize_requested:bool,
+    gpu_resize_target:Option<xdg_surface::XdgSurface>,
+    gpu_resize_pending_size:Option<(i32,i32)>,
     gpu_resize_size:Option<(i32,i32)>,
     gpu_resize_configured:bool,
     xdg_acked:bool,
@@ -188,8 +252,12 @@ impl Dispatch<xdg_surface::XdgSurface,()> for Client {
         if let xdg_surface::Event::Configure{serial}=event {
             surface.ack_configure(serial);
             state.xdg_acked=true;
-            if state.gpu_resize_requested && state.gpu_resize_size.is_some() {
-                state.gpu_resize_configured=true;
+            if state.gpu_resize_requested {
+                if let Some(size)=accept_gpu_resize_configure(state.gpu_resize_target.as_ref(),surface,
+                    &mut state.gpu_resize_pending_size) {
+                    state.gpu_resize_size=Some(size);
+                    state.gpu_resize_configured=true;
+                }
             }
         }
     }
@@ -199,7 +267,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel,()> for Client {
              _:&(),_:&Connection,_:&QueueHandle<Self>){
         if state.gpu_resize_requested && state.gpu_move_target.as_ref().is_some_and(|(_,role)|role==top) {
             if let xdg_toplevel::Event::Configure{width,height,..}=event {
-                if width>0 && height>0 {state.gpu_resize_size=Some((width,height));}
+                state.gpu_resize_pending_size=(width>0 && height>0).then_some((width,height));
             }
         }
     }
@@ -297,8 +365,18 @@ fn exercise_real_client_dmabuf(
          std::env::var_os("MELANIA_QEMU_CLIENT_EXPLICIT_SYNC").is_some()) {
         return Err("mixed SHM fixture requires persistent retained GPU client".into());
     }
+    let recovery_shm=std::env::var("MELANIA_QEMU_SHM_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
+    if std::env::var_os("MELANIA_QEMU_SHM_RECOVERY_CLIENT").is_some() &&
+        (!recovery_shm || !mixed_shm || !persistent_gpu) {
+        return Err("SHM recovery fixture requires persistent mixed-capable scene".into());
+    }
     let gpu_frames:u32=if multi_gpu {12} else if double_gpu {2} else {1};
-    let gpu_frames=if persistent_gpu {48} else {gpu_frames};
+    let recovery_mixed=std::env::var("MELANIA_QEMU_MIXED_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
+    if std::env::var_os("MELANIA_QEMU_MIXED_RECOVERY_CLIENT").is_some() &&
+        (!recovery_mixed || recovery_shm || !mixed_shm || !persistent_gpu) {
+        return Err("mixed recovery fixture requires persistent retained mixed client".into());
+    }
+    let gpu_frames=gpu_fixture_frame_count(persistent_gpu,recovery_shm,recovery_mixed,gpu_frames);
 
     // VirtIO's GBM allocator uses DRM_IOCTL_MODE_CREATE_DUMB on the
     // unprivileged primary device. It never acquires DRM_MASTER; only the
@@ -335,7 +413,10 @@ fn exercise_real_client_dmabuf(
             melania_native::window_placement::retained_gpu_probe_size(u64::from(fixture_index))
                 .ok_or("missing retained GPU fixture dimensions")?
         } else {(W as i32,H as i32)};
-        if mixed_shm && gpu_index%4==3 {
+        // Two consecutive SHM commits drain the old context's import
+        // retirement ledger. At frame four the scene contains two SHM
+        // and two DMA windows; subsequent commits use the new renderer.
+        if gpu_fixture_uses_shm(mixed_shm,recovery_shm,recovery_mixed,gpu_index) {
             let slot=melania_native::window_placement::RETAINED_GPU_PROBE_SLOTS[fixture_index as usize];
             let probe=if slot==1 {xdg_surface.clone()} else {extra_surfaces[(slot-2) as usize].clone()};
             let [r,g,b]=melania_native::window_placement::retained_gpu_probe_rgb(u64::from(fixture_index))
@@ -740,6 +821,7 @@ fn main()->Result<(),Box<dyn Error>> {
     toplevel.set_title("Melania QEMU continuous real Wayland client".into());
     if state.gpu_seat.is_some() {
         state.gpu_move_target=Some((surface.clone(),toplevel.clone()));
+        state.gpu_resize_target=Some(xdg.clone());
     }
     surface.commit();
     for _ in 0..5 {
@@ -775,7 +857,10 @@ fn main()->Result<(),Box<dyn Error>> {
         let extra_surfaces:Vec<_>=extra.iter().map(|(s,_,_)|s.clone()).collect();
         exercise_real_client_dmabuf(&mut state,&mut queue,&qh,&compositor,&surface,&extra_surfaces,&shm)?;
         if std::env::var("MELANIA_QEMU_PERSISTENT_DIRECT_GPU_CLIENT").as_deref()==Ok("YES_QEMU_VM") {
-            if state.frame_done_count!=48 {return Err("persistent GPU client did not complete 48 real callbacks".into());}
+            let recovery_shm=std::env::var("MELANIA_QEMU_SHM_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
+            let recovery_mixed=std::env::var("MELANIA_QEMU_MIXED_RECOVERY_CLIENT").as_deref()==Ok("YES_QEMU_VM");
+            let expected=gpu_fixture_frame_count(true,recovery_shm,recovery_mixed,12);
+            if state.frame_done_count!=expected {return Err("persistent GPU client did not complete expected real callbacks".into());}
             // Destroy four roles in one client flush. The compositor must
             // serialize four independent reserved GPU removal receipts.
             for (s,x,t) in extra {
@@ -785,8 +870,14 @@ fn main()->Result<(),Box<dyn Error>> {
             wm.destroy();
             connection.flush()?;
             queue.roundtrip(&mut state)?;
-            if state.frame_done_count!=48 {return Err("persistent GPU removal fabricated callbacks".into());}
-            println!("MELANIA_QEMU_PERSISTENT_DIRECT_GPU_CLIENT_48_ACKS=true");
+            if state.frame_done_count!=expected {return Err("persistent GPU removal fabricated callbacks".into());}
+            if recovery_shm {
+                println!("MELANIA_QEMU_SHM_RECOVERY_CLIENT_12_ACKS=true");
+            } else if recovery_mixed {
+                println!("MELANIA_QEMU_MIXED_RECOVERY_CLIENT_12_ACKS=true");
+            } else {
+                println!("MELANIA_QEMU_PERSISTENT_DIRECT_GPU_CLIENT_48_ACKS=true");
+            }
             return Ok(());
         }
         if multi_gpu {

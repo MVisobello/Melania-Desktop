@@ -21,9 +21,10 @@ class AeroGlassPolicy(unittest.TestCase):
         self.assertNotIn('map_texture',SHADER)
         self.assertNotIn('copy_framebuffer',SHADER)
     def test_composite_order_and_fallback(self):
-        self.assertIn('capture(renderer,&elements[top_render_elements..])',RENDER)
+        self.assertIn('capture(renderer,&elements[top_render_elements..],output_scale)',RENDER)
+        self.assertIn('element.geometry(output_scale.into()).intersection(damage)',RENDER)
         self.assertIn('paint(&mut frame,&aero_regions,preferences.blur_strength)',RENDER)
-        self.assertIn('draw_render_elements(&mut frame,1.0,&elements[..top_render_elements]',RENDER)
+        self.assertIn('draw_render_elements(&mut frame,output_scale,&elements[..top_render_elements]',RENDER)
         self.assertIn('MELANIA_AERO_BLUR_FALLBACK',RENDER)
         self.assertIn('layer.namespace()',RENDER)
         self.assertIn('.intersection(damage)',RENDER)

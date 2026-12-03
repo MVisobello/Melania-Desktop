@@ -83,8 +83,10 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         self.assertIn("parent_minimize_clears_all_nested_menus",POLICY)
         lifecycle=BRIDGE[BRIDGE.index("fn minimize_request(&mut self"): ]
         minimize=lifecycle[:lifecycle.index("fn toplevel_destroyed(")]
-        close=lifecycle[lifecycle.index("fn toplevel_destroyed("):
-                        lifecycle.index("fn grab(&mut self")]
+        close=BRIDGE[BRIDGE.index("fn retire_native_window("):
+                     BRIDGE.index("impl CompositorHandler for BridgeState")]
+        self.assertIn("self.retire_native_window(top.wl_surface().clone());",BRIDGE)
+        self.assertIn("self.retire_native_window(surface);",BRIDGE)
         self.assertLess(minimize.index("self.dynamic_scene.set_visible(key,false)"),
                         minimize.index("self.evict_native_popup_tree(&surface,true,true)"))
         self.assertLess(minimize.index("self.evict_native_popup_tree(&surface,true,true)"),
@@ -120,8 +122,10 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         self.assertIn("self.window_interaction.cancel_for_key(key)",BRIDGE)
 
     def test_close_redraws_orphan_popup_even_without_parent_scene_slot(self):
-        lifecycle=BRIDGE[BRIDGE.index("fn toplevel_destroyed(&mut self"):]
-        close=lifecycle[:lifecycle.index("fn grab(&mut self")]
+        close=BRIDGE[BRIDGE.index("fn retire_native_window("):
+                     BRIDGE.index("impl CompositorHandler for BridgeState")]
+        self.assertIn("self.retire_native_window(top.wl_surface().clone());",BRIDGE)
+        self.assertIn("self.retire_native_window(surface);",BRIDGE)
         self.assertIn("let parent_key=if reserve_gpu_slot {",close)
         self.assertIn("self.known_window_surfaces.begin_retirement(&surface)",close)
         self.assertIn("self.known_window_surfaces.remove(&surface)",close)

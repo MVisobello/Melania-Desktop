@@ -439,3 +439,437 @@ mod tests {
         assert_eq!(s.phase(), RecoveryPhase::Failed);
     }
 }
+
+
+/// A submitted framebuffer remains borrowed until its own CRTC's event and
+/// kernel readback complete. The outer renderer owns all FBs/BOs and performs
+/// rollback on failure; this coordinator must be revoked before VT pause,
+/// hotplug, or relinquishing DRM master. It is not a session/login permit.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct MultiOutputFlipReceipt {
+    pub connector: connector::Handle,
+    pub crtc: crtc::Handle,
+    pub framebuffer: framebuffer::Handle,
+    pub generation: u64,
+    pub vblank: u32,
+}
+
+#[derive(Clone,Copy,Debug)]
+struct PendingOutputFlip {
+    fb: framebuffer::Handle,
+    generation: u64,
+    deadline: std::time::Instant,
+}
+#[derive(Debug)]
+struct BoundOutput {
+    route: crate::native_output_topology::ActiveOutputRoute,
+    timing: crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>,
+    buffers: [framebuffer::Handle;2],
+    front: framebuffer::Handle,
+    pending: Option<PendingOutputFlip>,
+    ledger: crate::native_flip_ledger::NativeFlipLedger,
+}
+
+/// Independent real DRM page flips, one per output, on one borrowed card.
+/// No modesets, allocation or Wayland releases occur here. Construct ONLY
+/// after the outer libseat owner has acquired the device and allocated
+/// output-sized, distinct scanout FBs. The same FD must be the exclusive
+/// event reader for this acquisition epoch.
+pub struct NativeMultiOutputFlips<'card,C:ControlDevice> {
+    card: &'card C,
+    outputs: Vec<BoundOutput>,
+    router: crate::native_drm_flip::DrmFlipEventRouter,
+    damage: crate::damage_regions::MultiOutputDamage,
+    scaled_layout: crate::output_scale::ScaledDesktopLayout,
+    pending_damage: std::collections::BTreeMap<u32,crate::damage_regions::OutputDamageFrame>,
+    revoked: bool,
+}
+
+impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
+    /// Capture the live mode, encoder and original framebuffer once,
+    /// not a new baseline each time a frame is acknowledged.
+    pub fn capture(
+        card:&'card C,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    )->Result<Self,String> {
+        use crate::native_output_topology::{
+            inspect_stable_active_outputs_with_timings,validate_crtc_framebuffer_viewport,
+        };
+        let (topology,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        if swapchains.len()!=topology.active.len() {
+            return Err("multi-output swapchain inventory does not cover every active CRTC".into());
+        }
+        let damage=crate::native_output_probe_plan::plan_extended_output_damage(&topology)?;
+        let mut scaled_layout=crate::output_scale::ScaledDesktopLayout::default();
+        let scale=crate::output_scale::OutputScale120::new(120).expect("valid 1x scale");
+        scaled_layout.reconfigure(damage.layout().outputs().iter().map(|rect|
+            crate::output_scale::ScaledOutput{id:rect.id,logical_x:rect.x,logical_y:rect.y,
+                physical_width:rect.width,physical_height:rect.height,scale}).collect())
+            .map_err(|error|format!("initial logical output layout: {error:?}"))?;
+        let mut outputs:Vec<BoundOutput>=Vec::new();
+        for route in topology.active {
+            let timing=*timings.iter().find(|t|t.crtc==route.crtc)
+                .ok_or("missing bound CRTC timing")?;
+            let mut matching=swapchains.iter().filter(|(id,_)|*id==route.connector);
+            let (_,buffers)=matching.next().ok_or("missing connector swapchain")?;
+            if matching.next().is_some() || buffers[0]==buffers[1] ||
+                buffers.iter().any(|fb|*fb==route.original_fb ||
+                    outputs.iter().any(|output|output.buffers.contains(fb) || output.front==*fb)) {
+                return Err("duplicate or borrowed scanout framebuffer in swapchains".into());
+            }
+            // Validate actual kernel FB dimensions and the saved viewport,
+            // not the desktop-global location or a client-supplied size.
+            for fb in buffers {
+                let info=card.get_framebuffer(*fb).map_err(|e|format!("scanout FB query: {e}"))?;
+                validate_crtc_framebuffer_viewport(timing.mode.size(),timing.position,info.size())?;
+            }
+            outputs.push(BoundOutput{route,timing,buffers:*buffers,front:route.original_fb,
+                pending:None,ledger:Default::default()});
+        }
+        // Also reject an owned swapchain that aliases another connector's
+        // original framebuffer, independent of connector enumeration order.
+        if outputs.iter().any(|a|outputs.iter().any(|b|a.buffers.contains(&b.route.original_fb))) {
+            return Err("swapchain aliases an original scanout framebuffer".into());
+        }
+        let crtcs=outputs.iter().map(|o|o.route.crtc).collect::<Vec<_>>();
+        let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
+        router.bind_active_crtcs(&crtcs)?;
+        Ok(Self{card,outputs,router,damage,scaled_layout,pending_damage:Default::default(),revoked:false})
+    }
+
+    pub fn revoked(&self)->bool { self.revoked }
+
+    /// Re-read the complete kernel topology only when no owned flip is
+    /// outstanding. A double snapshot during an asynchronous flip could
+    /// legitimately observe two different FB_IDs. The caller still pumps
+    /// libseat/udev while frames are pending; this is an additional guard
+    /// against a missed connector change or an external modeset on an idle
+    /// output which is not the next output being rendered.
+    pub fn verify_quiescent_topology(&mut self)->Result<bool,String> {
+        if self.revoked {return Err("multi-output DRM epoch revoked".into());}
+        if self.outputs.iter().any(|o|o.pending.is_some()) {return Ok(false);}
+        let result=(||->Result<(),String>{
+            use crate::native_output_topology::{
+                inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch,
+                NativeOutputTopology,
+            };
+            let mut active=self.outputs.iter().map(|output|{
+                let mut route=output.route;
+                route.original_fb=output.front;
+                route
+            }).collect::<Vec<_>>();
+            let mut timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+            let (mut current,mut current_timings)=inspect_stable_active_outputs_with_timings(self.card)?;
+            active.sort_unstable_by_key(|r|u32::from(r.connector));
+            current.active.sort_unstable_by_key(|r|u32::from(r.connector));
+            timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+            current_timings.sort_unstable_by_key(|t|u32::from(t.crtc));
+            verify_unchanged_scanout_epoch(
+                &NativeOutputTopology{active},&timings,&current,&current_timings)
+        })();
+        match result {
+            Ok(())=>Ok(true),
+            Err(error)=>{
+                self.revoke();
+                Err(format!("multi-output topology changed: {error}"))
+            },
+        }
+    }
+
+    /// The output IDs requiring a new render, including newer damage on
+    /// an output still busy scanning a previous scene generation.
+    pub fn dirty_outputs(&self)->Vec<u32> {
+        self.damage.layout().outputs().iter().filter_map(|rect|
+            self.damage.pending(rect.id).map(|_|rect.id)).collect()
+    }
+
+    /// Snapshot the outstanding generations. No client callback may use
+    /// the absence of an entry as proof of presentation after revocation.
+    pub fn pending_generations(&self)->Vec<(u32,u64)> {
+        self.outputs.iter().filter_map(|output|
+            output.pending.map(|pending|(u32::from(output.route.connector),pending.generation)))
+            .collect()
+    }
+
+    pub fn layout(&self)->&crate::output_layout::OutputLayout { self.damage.layout() }
+    pub fn scaled_layout(&self)->&crate::output_scale::ScaledDesktopLayout { &self.scaled_layout }
+
+    /// Apply compositor-local placement/scale only, never a DRM modeset.
+    /// A physical mode or connector change requires a new acquisition.
+    /// All changed logical mappings require full repaint; old in-flight
+    /// snapshots cannot acknowledge that damage.
+    pub fn reconfigure_scaled_layout(&mut self,outputs:Vec<crate::output_scale::ScaledOutput>)
+        ->Result<bool,String> {
+        if self.revoked {return Err("multi-output DRM epoch revoked".into());}
+        // A logical layout change must never let a receipt from an old
+        // placement satisfy a scene barrier created for the new placement.
+        // Apply only at a quiescent boundary; callers may queue the desired
+        // settings and retry after all old flips and callbacks are retired.
+        if self.outputs.iter().any(|o|o.pending.is_some()) {
+            return Err("logical layout change requires a quiescent output set".into());
+        }
+        self.verify_quiescent_topology()?;
+        if outputs.len()!=self.outputs.len() ||
+            outputs.iter().any(|output|!self.damage.layout().get(output.id)
+                .is_some_and(|rect|(rect.width,rect.height)==
+                    (output.physical_width,output.physical_height))) {
+            return Err("logical layout does not match acquired physical connector modes".into());
+        }
+        let changed=self.scaled_layout.reconfigure(outputs)
+            .map_err(|error|format!("invalid mixed-scale layout: {error:?}"))?;
+        if changed {
+            for output in &self.outputs {
+                self.damage.invalidate_output(u32::from(output.route.connector));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Translate logical damage to output-local physical pixels. Translate
+    /// again into the internal physical damage atlas only; never confuse
+    /// logical desktop placement with GETCRTC framebuffer offsets.
+    pub fn invalidate_logical(&mut self,x:i32,y:i32,width:u32,height:u32) {
+        for (id,region) in self.scaled_layout.damage(x,y,width,height) {
+            if let Some(rect)=self.damage.layout().get(id) {
+                self.damage.invalidate(rect.x+region.x as i32,rect.y+region.y as i32,
+                    region.width as usize,region.height as usize);
+            }
+        }
+    }
+
+    /// Invalidation is desktop-global; each output receives its clipped
+    /// local damage, including windows crossing a monitor boundary.
+    pub fn invalidate(&mut self,x:i32,y:i32,width:usize,height:usize) {
+        self.damage.invalidate(x,y,width,height);
+    }
+
+    pub fn invalidate_output(&mut self,connector:connector::Handle)->bool {
+        self.damage.invalidate_output(u32::from(connector))
+    }
+
+    /// Render eligible dirty outputs independently. The renderer must
+    /// repaint the WHOLE chosen back buffer and finish its GPU fence before
+    /// returning Ok. Partial damage is scheduling information, not a proof
+    /// that an alternating BO contains the previous frame. No busy or clean
+    /// output is rendered. A render failure invalidates the device epoch.
+    /// The callback owns actual GPU rendering; this function only selects
+    /// the safe FB and submits real DRM EVENT flips.
+    pub fn render_dirty_outputs(
+        &mut self,generation:u64,timeout:std::time::Duration,
+        mut render:impl FnMut(crate::output_scale::ScaledOutput,framebuffer::Handle,
+            &crate::damage_regions::OutputDamageFrame)->Result<(),String>,
+    )->Result<usize,String> {
+        self.check_deadlines(std::time::Instant::now())?;
+        // Check ALL outputs before starting a fresh render batch, even
+        // those which have no pending damage and would otherwise be skipped.
+        self.verify_quiescent_topology()?;
+        let ready=self.outputs.iter().filter_map(|output|{
+            if output.pending.is_some() {return None;}
+            let id=u32::from(output.route.connector);
+            let damage=self.damage.pending(id)?;
+            let rect=*self.scaled_layout.outputs().iter().find(|rect|rect.id==id)?;
+            let fb=output.buffers.iter().copied().find(|fb|*fb!=output.front)?;
+            Some((output.route.connector,fb,rect,damage))
+        }).collect::<Vec<_>>();
+        let mut count=0;
+        for (connector,fb,rect,damage) in ready {
+            if let Err(error)=render(rect,fb,&damage) {
+                self.revoke();
+                return Err(error);
+            }
+            self.queue(connector,fb,generation,timeout)?;
+            self.pending_damage.insert(u32::from(connector),damage);
+            count+=1;
+        }
+        Ok(count)
+    }
+
+    /// The caller must retain all front and pending buffers until rollback
+    /// has finished. Revoking event authority is not a framebuffer release.
+    pub fn revoke(&mut self) {
+        self.revoked=true;
+        self.router.revoke();
+        for output in &mut self.outputs {output.ledger.revoke();}
+    }
+
+    pub fn check_deadlines(&mut self, now:std::time::Instant)->Result<(),String> {
+        if self.revoked {return Err("multi-output DRM epoch revoked".into());}
+        if self.outputs.iter().any(|o|o.pending.is_some_and(|p|now>=p.deadline)) {
+            self.revoke();
+            return Err("multi-output DRM flip deadline expired".into());
+        }
+        Ok(())
+    }
+
+    /// Submit a real EVENT flip for one output. Other independent outputs
+    /// can be submitted before this output completes. No fake ACK on ioctl.
+    /// Only call while the acquired libseat generation is still active.
+    pub fn queue(
+        &mut self,connector:connector::Handle,fb:framebuffer::Handle,
+        generation:u64,timeout:std::time::Duration,
+    )->Result<(),String> {
+        let result=self.queue_inner(connector,fb,generation,timeout);
+        if result.is_err() {self.revoke();}
+        result
+    }
+
+    fn queue_inner(
+        &mut self,connector:connector::Handle,fb:framebuffer::Handle,
+        generation:u64,timeout:std::time::Duration,
+    )->Result<(),String> {
+        use drm::control::PageFlipFlags;
+        let now=std::time::Instant::now();
+        self.check_deadlines(now)?;
+        if timeout.is_zero() {return Err("zero multi-output flip timeout".into());}
+        let deadline=now.checked_add(timeout).ok_or("multi-output flip deadline overflow")?;
+        let output=self.outputs.iter_mut().find(|o|o.route.connector==connector)
+            .ok_or("unknown multi-output connector")?;
+        if output.pending.is_some() || !output.buffers.contains(&fb) || output.front==fb {
+            return Err("invalid or busy multi-output back buffer".into());
+        }
+        let route=output.route;
+        let timing=output.timing;
+        if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+            self.card,route.crtc,route.connector,route.original_encoder,output.front,
+            (route.width,route.height),timing.mode,timing.position,
+        )? {
+            return Err("multi-output DRM route changed before page flip".into());
+        }
+        output.ledger.begin_flip().map_err(|e|format!("output flip ledger: {e:?}"))?;
+        self.card.page_flip(route.crtc,fb,PageFlipFlags::EVENT,None)
+            .map_err(|e|format!("multi-output page flip: {e}"))?;
+        self.router.arm_flip(route.crtc)?;
+        output.pending=Some(PendingOutputFlip{fb,generation,deadline});
+        Ok(())
+    }
+
+    /// Call exclusively on readability of the same captured DRM FD.
+    /// A failed receipt revokes the whole acquisition epoch and returns
+    /// no partial success batch. Unchanged outputs do not block a completed
+    /// output, and events from a different CRTC cannot retire its buffer.
+    pub fn receive_ready(&mut self)->Result<Vec<MultiOutputFlipReceipt>,String> {
+        let result=self.receive_inner();
+        match result {
+            Ok(receipts)=>{
+                // Commit only after the ENTIRE received batch was checked.
+                // New damage while a flip was pending survives the ACK.
+                for receipt in &receipts {
+                    if let Some(frame)=self.pending_damage.remove(&u32::from(receipt.connector)) {
+                        self.damage.confirm_presented(&frame);
+                    }
+                }
+                Ok(receipts)
+            },
+            Err(error)=>{
+                self.revoke();
+                Err(error)
+            },
+        }
+    }
+
+    fn receive_inner(&mut self)->Result<Vec<MultiOutputFlipReceipt>,String> {
+        self.check_deadlines(std::time::Instant::now())?;
+        self.router.receive_ready(self.card)?;
+        self.check_deadlines(std::time::Instant::now())?;
+        let mut receipts=Vec::new();
+        for output in &mut self.outputs {
+            let Some(pending)=output.pending else {continue;};
+            let route=output.route;
+            let timing=output.timing;
+            let Some(vblank)=self.router.take(route.crtc)? else {continue;};
+            output.ledger.complete_flip(vblank).map_err(|e|format!("output vblank: {e:?}"))?;
+            if std::time::Instant::now()>=pending.deadline ||
+                !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                    self.card,route.crtc,route.connector,route.original_encoder,pending.fb,
+                    (route.width,route.height),timing.mode,timing.position,
+                )? || std::time::Instant::now()>=pending.deadline {
+                return Err("multi-output KMS completion did not match owned framebuffer or deadline".into());
+            }
+            output.front=pending.fb;
+            output.pending=None;
+            receipts.push(MultiOutputFlipReceipt{connector:route.connector,crtc:route.crtc,
+                framebuffer:pending.fb,generation:pending.generation,vblank});
+        }
+        self.check_deadlines(std::time::Instant::now())?;
+        // Before exposing the final receipts, verify every now-idle CRTC,
+        // including monitors untouched by this scene generation.
+        self.verify_quiescent_topology()?;
+        Ok(receipts)
+    }
+}
+
+
+/// A scene receipt barrier for a retained client texture spanning multiple
+/// outputs. Only the dispatcher which has checked the actual kernel scanout
+/// may feed receipts. This model by itself does not release a Wayland buffer.
+/// A newer generation on the same output subsumes an older complete scene;
+/// an older receipt cannot satisfy a newer generation.
+#[derive(Debug)]
+pub struct MultiOutputSceneBarrier {
+    generation:u64,
+    remaining:std::collections::BTreeSet<u32>,
+    revoked:bool,
+}
+
+impl MultiOutputSceneBarrier {
+    pub fn new(generation:u64,outputs:impl IntoIterator<Item=u32>)->Result<Self,String> {
+        let mut remaining=std::collections::BTreeSet::new();
+        for output in outputs {
+            if output==0 || !remaining.insert(output) ||
+                remaining.len()>crate::output_layout::MAX_LAYOUT_OUTPUTS {
+                return Err("invalid scene presentation output inventory".into());
+            }
+        }
+        if generation==0 || remaining.is_empty() {
+            return Err("scene barrier requires a generation and visible outputs".into());
+        }
+        Ok(Self{generation,remaining,revoked:false})
+    }
+
+    pub fn pending(&self)->usize { self.remaining.len() }
+    pub fn ready(&self)->bool { !self.revoked && self.remaining.is_empty() }
+    pub fn revoke(&mut self) { self.revoked=true; }
+
+    /// The caller must pass only verified receipts from the same
+    /// acquisition/layout epoch. Duplicate receipts are harmless.
+    pub fn observe(&mut self,receipt:&MultiOutputFlipReceipt)->bool {
+        if self.revoked || receipt.generation<self.generation {return false;}
+        self.remaining.remove(&u32::from(receipt.connector))
+    }
+}
+
+#[cfg(test)]
+mod multi_output_scene_tests {
+    use super::*;
+    fn receipt(id:u32,generation:u64)->MultiOutputFlipReceipt {
+        MultiOutputFlipReceipt{
+            connector:drm::control::from_u32(id).unwrap(),
+            crtc:drm::control::from_u32(id+100).unwrap(),
+            framebuffer:drm::control::from_u32(id+200).unwrap(),
+            generation,vblank:1,
+        }
+    }
+
+    #[test]
+    fn spanning_scene_waits_for_both_real_output_receipts() {
+        let mut barrier=MultiOutputSceneBarrier::new(9,[1,2]).unwrap();
+        assert!(!barrier.observe(&receipt(2,8)));
+        assert!(!barrier.observe(&receipt(3,10)));
+        assert!(barrier.observe(&receipt(2,9)));
+        assert!(!barrier.ready());
+        assert!(!barrier.observe(&receipt(2,9)));
+        assert!(barrier.observe(&receipt(1,10)));
+        assert!(barrier.ready());
+    }
+
+    #[test]
+    fn loss_or_layout_change_prevents_late_release() {
+        let mut barrier=MultiOutputSceneBarrier::new(2,[1,2]).unwrap();
+        assert!(barrier.observe(&receipt(1,2)));
+        barrier.revoke();
+        assert!(!barrier.observe(&receipt(2,2)));
+        assert!(!barrier.ready());
+        assert!(MultiOutputSceneBarrier::new(1,[1,1]).is_err());
+        assert!(MultiOutputSceneBarrier::new(1,[]).is_err());
+    }
+}

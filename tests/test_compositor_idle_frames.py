@@ -19,7 +19,9 @@ class IdleFrameSafety(unittest.TestCase):
 
     def test_idle_egl_and_swap_suppressed_without_disabling_protocol(self):
         self.assertIn("if render_needed {",SRC)
-        self.assertIn("if render_needed {backend.submit(Some(&[damage]))?;}",SRC)
+        self.assertIn("if render_needed {\n            backend.submit(Some(&[damage]))?;",SRC)
+        self.assertLess(SRC.index("backend.submit(Some(&[damage]))?;"),
+                        SRC.index("frame_done(top.wl_surface()"))
         self.assertIn("should_render_scene(state.visual_dirty",SRC)
         self.assertIn("frame_done(top.wl_surface()",SRC)
         self.assertIn("display.dispatch_clients(&mut state)?;",SRC)

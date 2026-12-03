@@ -80,12 +80,12 @@ impl Backdrop {
     }
     pub fn size(&self)->Size<i32,Physical>{self.size}
     pub fn capture(&mut self,renderer:&mut GlesRenderer,
-        elements:&[WaylandSurfaceRenderElement<GlesRenderer>])->Result<(),GlesError>{
+        elements:&[WaylandSurfaceRenderElement<GlesRenderer>],output_scale:f64)->Result<(),GlesError>{
         let mut target=<GlesRenderer as Bind<GlesTexture>>::bind(renderer,&mut self.texture)?;
         let damage=Rectangle::from_size(self.size);
         let mut frame=renderer.render(&mut target,self.size,Transform::Normal)?;
         frame.clear(Color32F::new(0.035,0.08,0.18,1.0),&[damage])?;
-        draw_render_elements(&mut frame,1.0,elements,&[damage])?;
+        draw_render_elements(&mut frame,output_scale,elements,&[damage])?;
         frame.finish()?;
         Ok(())
     }
