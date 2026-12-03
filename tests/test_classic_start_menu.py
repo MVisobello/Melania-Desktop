@@ -22,12 +22,16 @@ class ClassicStartLayout(unittest.TestCase):
     def test_start_search_and_catalog_replace_the_right_column(self):
         start=PANEL.split("fn start_window(",1)[1].split("/// Work on D-Bus",1)[0]
         self.assertIn('root.append(&query);',start)
-        self.assertLess(start.index('root.append(&query);'),start.index('root.append(&body);'))
+        self.assertLess(start.index('root.append(&query);'),start.index('root.append(&layout);'))
         self.assertNotIn('columns.append(&right)',start)
         self.assertNotIn('footer.append(&query);',start)
-        self.assertIn('],510,430,0,"melania-start",0)',start)
+        self.assertIn('],560,450,0,"melania-start",0)',start)
         self.assertIn('root.first_child()?.downcast::<Entry>().ok()',PANEL)
-        self.assertIn('Tutte le app  ›',start)
+        self.assertIn('icon_row("Tutte le app","view-grid-symbolic","melania-launcher-nav-item")',start)
+        self.assertIn('icon_row("Preferiti","starred-symbolic","melania-launcher-nav-item")',start)
+        self.assertLess(start.index('layout.append(&nav);'),start.index('layout.append(&body);'))
+        self.assertIn('target.set_visible_child_name(if typed || !search_pref.get()',start)
+        self.assertIn('reopened.set_visible_child_name("catalog");',start)
         self.assertIn('gtk::DropDown::from_strings(start_favorites::CATEGORIES)',start)
         self.assertIn('desktop.categories()',PANEL)
         self.assertIn('xdg_shortcut_directory(kind)',start)
@@ -88,7 +92,7 @@ class ClassicStartLayout(unittest.TestCase):
 
     def test_recents_are_optional(self):
         self.assertIn('filter==start_favorites::RECENT_CATEGORY',PANEL)
-        self.assertIn('body.set_visible_child_name("favorites");',PANEL)
+        self.assertIn('body.set_visible_child_name("catalog");',PANEL)
         self.assertNotIn('home.append(&recent_list);',PANEL)
 
 if __name__=="__main__":

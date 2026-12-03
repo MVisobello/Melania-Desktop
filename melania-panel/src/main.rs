@@ -273,7 +273,7 @@ fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
 }
 
 
-const TASKBAR_APP_ICON_SIZE: i32 = 38;
+const TASKBAR_APP_ICON_SIZE: i32 = 44;
 
 /// Keep the session control recognizable even on icon packs without a
 /// usable system-shutdown glyph.
@@ -394,7 +394,7 @@ fn start_app_button(app:&StartApp,window:&ApplicationWindow,tile:bool)->Button{
     btn.set_tooltip_text(Some(&name));
     let row=GtkBox::new(if tile {Orientation::Vertical}else{Orientation::Horizontal},if tile {5}else{10});
     let icon=app.icon();
-    icon.set_pixel_size(if tile {42}else{27});
+    icon.set_pixel_size(if tile {48}else{32});
     if tile{icon.set_halign(gtk::Align::Center);}
     row.append(&icon);
     let caption=label(&name,"melania-row-text");
@@ -464,7 +464,7 @@ fn start_app_context(btn:&Button,id:String,ids:Favorites,repaint:RepaintFavorite
 }
 
 fn start_window(app:&Application)->ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],510,430,0,"melania-start",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],560,450,0,"melania-start",0);
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_margin(Edge::Bottom,6);
     w.add_css_class("melania-start-surface");
@@ -491,26 +491,30 @@ fn start_window(app:&Application)->ApplicationWindow {
     });
     w.add_controller(escape);
 
+    let layout=GtkBox::new(Orientation::Horizontal,12);
+    layout.add_css_class("melania-launcher-layout");
+    layout.set_vexpand(true);
+    let nav=GtkBox::new(Orientation::Vertical,5);
+    nav.add_css_class("melania-launcher-nav");
+    let browse=icon_row("Tutte le app","view-grid-symbolic","melania-launcher-nav-item");
+    let back=icon_row("Preferiti","starred-symbolic","melania-launcher-nav-item");
+    nav.append(&browse);
+    nav.append(&back);
+    layout.append(&nav);
     let body=gtk::Stack::new();
     body.set_vhomogeneous(false);
     body.set_vexpand(true);
+    body.set_hexpand(true);
     let home=GtkBox::new(Orientation::Vertical,8);
     home.add_css_class("melania-launcher-page");
-    let home_heading=GtkBox::new(Orientation::Horizontal,12);
-    let favorites_title=label("Preferiti","melania-launcher-heading");
-    favorites_title.set_hexpand(true);
-    home_heading.append(&favorites_title);
-    let browse=Button::with_label("Tutte le app  ›");
-    browse.add_css_class("melania-launcher-link");
-    home_heading.append(&browse);
-    home.append(&home_heading);
+    home.append(&label("Preferiti","melania-launcher-heading"));
     let grid=gtk::Grid::new();
     grid.set_column_spacing(7);
     grid.set_row_spacing(7);
     grid.set_column_homogeneous(true);
     grid.add_css_class("melania-favorite-grid");
     home.append(&grid);
-    let status=label("Per modificare i preferiti, usa il tasto destro o Maiusc+F10.","melania-launcher-hint");
+    let status=label("","melania-launcher-hint");
     status.set_wrap(true);
     home.append(&status);
     body.add_named(&home,Some("favorites"));
@@ -518,9 +522,6 @@ fn start_window(app:&Application)->ApplicationWindow {
     let catalog=GtkBox::new(Orientation::Vertical,7);
     catalog.add_css_class("melania-launcher-page");
     let catalog_head=GtkBox::new(Orientation::Horizontal,7);
-    let back=Button::with_label("‹ Preferiti");
-    back.add_css_class("melania-launcher-link");
-    catalog_head.append(&back);
     let catalog_title=label("Tutte le app","melania-launcher-heading");
     catalog_title.set_hexpand(true);
     catalog_head.append(&catalog_title);
@@ -532,8 +533,8 @@ fn start_window(app:&Application)->ApplicationWindow {
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
     scroll.set_min_content_height(220);
     scroll.set_max_content_height(290);
-    scroll.set_vexpand(false);
-    scroll.set_propagate_natural_height(true);
+    scroll.set_vexpand(true);
+    scroll.set_propagate_natural_height(false);
     let apps_box=GtkBox::new(Orientation::Vertical,2);
     apps_box.add_css_class("melania-start-apps");
     let empty=label("Nessun risultato.","melania-launcher-hint");
@@ -543,8 +544,23 @@ fn start_window(app:&Application)->ApplicationWindow {
     scroll.set_child(Some(&apps_box));
     catalog.append(&scroll);
     body.add_named(&catalog,Some("catalog"));
-    body.set_visible_child_name("favorites");
-    root.append(&body);
+    body.set_visible_child_name("catalog");
+    layout.append(&body);
+    root.append(&layout);
+    let active_nav:Rc<dyn Fn()>={
+        let body=body.downgrade();
+        let browse=browse.downgrade();let back=back.downgrade();
+        Rc::new(move ||{
+            let (Some(body),Some(browse),Some(back))=(body.upgrade(),browse.upgrade(),back.upgrade()) else{return;};
+            let in_catalog=body.visible_child_name().as_deref()==Some("catalog");
+            for (button,active) in [(&browse,in_catalog),(&back,!in_catalog)]{
+                if active {button.add_css_class("melania-launcher-nav-active");}
+                else {button.remove_css_class("melania-launcher-nav-active");}
+            }
+        })
+    };
+    active_nav();
+    body.connect_notify_local(Some("visible-child-name"),move |_,_|active_nav());
 
     let installed:Rc<RefCell<Vec<StartApp>>>=Rc::new(RefCell::new(START_BUILTINS.to_vec()));
     let ids=Rc::new(RefCell::new(start_favorites::load(|_|true)));
@@ -593,11 +609,21 @@ fn start_window(app:&Application)->ApplicationWindow {
     };
     let refresh_filter=apply_filter.clone();
     category.connect_selected_notify(move |_|refresh_filter());
+    let selected_favorites=Rc::new(Cell::new(false));
     let browse_body=body.clone();let browse_filter=apply_filter.clone();
-    browse.connect_clicked(move |_|{browse_body.set_visible_child_name("catalog");browse_filter();});
+    let browse_query=query.clone();let browse_pref=selected_favorites.clone();
+    browse.connect_clicked(move |_|{
+        browse_pref.set(false);browse_query.set_text("");
+        browse_body.set_visible_child_name("catalog");browse_filter();
+    });
     let home_body=body.clone();let home_query=query.clone();
-    back.connect_clicked(move |_|{home_query.set_text("");home_body.set_visible_child_name("favorites");});
+    let home_pref=selected_favorites.clone();
+    back.connect_clicked(move |_|{
+        home_pref.set(true);home_query.set_text("");
+        home_body.set_visible_child_name("favorites");
+    });
     let filter=apply_filter.clone();let target=body.clone();
+    let search_pref=selected_favorites.clone();
     query.connect_changed(move |q|{
         let typed=!q.text().trim().is_empty();
         if typed && std::env::var("MELANIA_QEMU_GTK_SEARCH_INPUT").as_deref()==Ok("YES_DISPOSABLE_QEMU"){
@@ -606,7 +632,7 @@ fn start_window(app:&Application)->ApplicationWindow {
         if typed && std::env::var_os("MELANIA_SMOKE_OPEN_START").is_some(){
             eprintln!("MELANIA_START_SEARCH_RECEIVED");
         }
-        target.set_visible_child_name(if typed{"catalog"}else{"favorites"});
+        target.set_visible_child_name(if typed || !search_pref.get(){"catalog"}else{"favorites"});
         filter();
     });
     let searchable_for_enter=searchable.clone();
@@ -619,7 +645,8 @@ fn start_window(app:&Application)->ApplicationWindow {
     let reopened=body.clone();let reset_category=category.clone();
     w.connect_notify_local(Some("opacity"),move |surface,_|{
         if surface.opacity()>0.5{
-            reopened.set_visible_child_name("favorites");
+            selected_favorites.set(false);
+            reopened.set_visible_child_name("catalog");
             reset_category.set_selected(0);
         }
     });
@@ -1912,7 +1939,7 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
             .unwrap_or_else(||PathBuf::from(ICON));
         Image::from_file(icon)
     };
-    logo.set_pixel_size(30);menu.set_child(Some(&logo));menu.set_tooltip_text(Some("Menu Melania"));
+    logo.set_pixel_size(36);menu.set_child(Some(&logo));menu.set_tooltip_text(Some("Menu Melania"));
     menu.set_size_request(43,43); // only Start is circular; other task buttons stay rectangular.
     let sm=start.clone();let qs=quick.clone();let nt=notifications.clone();
     menu.connect_clicked(move |_|{hide_popup_surface(&nt);toggle_surface(&sm,&qs);});
@@ -1945,7 +1972,14 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     });
     let leading_space=GtkBox::new(Orientation::Horizontal,0);
     bar.append(&leading_space);
-    bar.append(&pinned);
+    let pinned_scroll=gtk::ScrolledWindow::new();
+    pinned_scroll.add_css_class("melania-running-scroll");
+    pinned_scroll.set_policy(gtk::PolicyType::Automatic,gtk::PolicyType::Never);
+    pinned_scroll.set_overlay_scrolling(true);
+    pinned_scroll.set_max_content_width(250);
+    pinned_scroll.set_propagate_natural_width(true);
+    pinned_scroll.set_child(Some(&pinned));
+    bar.append(&pinned_scroll);
     // XFCE-like horizontal overflow rather than squeezing or hiding windows.
     // The original running-window buttons remain untouched inside the viewport.
     let running = running_window_strip(pinned_buttons);
