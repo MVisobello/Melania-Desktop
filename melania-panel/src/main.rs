@@ -2433,7 +2433,10 @@ fn install_start_hotkey_listener(
                         Some(std::ffi::OsStr::new("1")) {
                         let still_open=open.is_visible() && !open.has_css_class("melania-start-concealed") ||
                             [&quick,&notifications,&calendar].iter().any(|window|popup_is_open(window));
-                        eprintln!("MELANIA_OUTSIDE_CLICK_DISMISSED previously_open={was_open} now_open={still_open}");
+                        // This proof shares stderr with compositor trace records.
+                        // Format first so the marker reaches the log in one write.
+                        let marker=format!("MELANIA_OUTSIDE_CLICK_DISMISSED previously_open={was_open} now_open={still_open}\n");
+                        let _=std::io::stderr().lock().write_all(marker.as_bytes());
                     }
                 },
                 Ok(_)=>{},

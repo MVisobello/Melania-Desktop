@@ -232,6 +232,7 @@ fn context_page(stack:&gtk::Stack, name:&str, title:&str, content:&GtkBox) {
     stack.add_named(&page,Some(name));
 }
 fn build(app: &Application) {
+    melania_config::gtk_font::apply_default("Desktop");
     setup_melania_icon_theme();
     if !gtk4_layer_shell::is_supported() {
         eprintln!("Melania Desktop requires zwlr_layer_shell_v1; use a Wayland compositor supporting it.");
