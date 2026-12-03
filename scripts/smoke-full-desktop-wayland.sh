@@ -126,10 +126,15 @@ assert max(start_d,start_p)<paint<released<min(files,settings), (start_d,start_p
 print("PASS: real desktop wallpaper and panel rendered before Files/Settings launch")
 PYBOOT
 if [[ "${MELANIA_PREVIEW_UI_FONT:-}" == inter ]]; then
-  WAYLAND_SOCKET="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-*' -print -quit)"
-  [[ -n "$WAYLAND_SOCKET" ]] || { echo 'FAIL: no nested Wayland socket for GTK font probe' >&2; exit 1; }
+  # Use the compositor's announced name (e.g. melania-1), not Wayland's
+  # conventional wayland-* prefix. Refuse paths outside the test runtime.
+  WAYLAND_NAME="$(sed -nE 's/^Melania nested Wayland ready: WAYLAND_DISPLAY=([[:alnum:]_-]+)$/\1/p' "$TEMP/compositor.log" | head -n 1)"
+  [[ -n "$WAYLAND_NAME" && -S "$XDG_RUNTIME_DIR/$WAYLAND_NAME" ]] || {
+    echo 'FAIL: no announced nested Wayland socket for GTK font probe' >&2
+    exit 1
+  }
   cc -Wall -Wextra scripts/check-preview-gtk-font.c -o "$TEMP/gtk-font-proof" $(pkg-config --cflags --libs gtk4)
-  GDK_BACKEND=wayland WAYLAND_DISPLAY="$(basename "$WAYLAND_SOCKET")" \
+  GDK_BACKEND=wayland WAYLAND_DISPLAY="$WAYLAND_NAME" \
     "$TEMP/gtk-font-proof" | tee reports/inter-font-proof.log
 fi
 for name in melania-desktop-surface melania-panel melania-files melania-settings; do
