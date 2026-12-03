@@ -301,11 +301,7 @@ def _app(kind, compact, name=None):
           '<path d="M59 41q-2 14-19 16-11 0-15-6Q30 31 49 32q10 0 10 9Z" fill="#D2F5F8"/>')
         return _svg(body,defs)
     if kind=='files':
-        body=(_shadow()+
-              '<rect x="16" y="17" width="64" height="62" rx="16" fill="#3598E2"/>'+
-              '<path d="M24 35h18l6 7h25v26q0 6-6 6H29q-6 0-6-6Z" fill="url(#a)"/>'+
-              '<path d="M26 42h45" stroke="#FFE6A0" stroke-width="2"/>')
-        return _svg(body,defs)
+        return _folder('folder',compact)
     if kind=='terminal':
         return _svg(_shadow()+
            '<rect x="15" y="15" width="66" height="65" rx="15" fill="url(#a)"/>'+
@@ -327,25 +323,56 @@ def _app(kind, compact, name=None):
         return _svg(_shadow()+f'<polygon points="{" ".join(points)}" fill="url(#a)"/>'+
                     '<circle cx="48" cy="48" r="17" fill="#E7F5FF"/>'+
                     '<circle cx="48" cy="48" r="9" fill="#5D9BC7"/>',defs)
-    glyphs={
-      'photos':'<path d="m21 66 18-25 17 18 9-11 14 18Z" fill="#FFFFFF" stroke="none"/><circle cx="65" cy="36" r="6" fill="#FFF3BA" stroke="none"/>',
-      'office':'<path d="M27 27h31v40H27Z"/><path d="M43 37h26v37H43Z"/><path d="M31 35h15M31 46h16M49 52h13M49 62h13"/>',
-      'graphics':'<path d="M23 65q15-45 33-38t17 23q-4 24-29 23Z"/><circle cx="46" cy="38" r="3" fill="#FFF" stroke="none"/><circle cx="60" cy="50" r="3" fill="#FFF" stroke="none"/>',
-      'calculator':'<rect x="26" y="17" width="44" height="62" rx="6"/><rect x="32" y="24" width="32" height="15" rx="3"/><path d="M36 50h7M57 50h7M36 63h7M57 63h7"/>',
-      'calendar':'<rect x="20" y="23" width="56" height="55" rx="7"/><path d="M21 40h54M34 18v13M62 18v13M34 50h8M52 50h9M34 62h8"/>',
-      'editor':'<rect x="26" y="18" width="44" height="62" rx="4"/><path d="M35 35h26M35 45h26M35 55h22M35 65h18"/>',
-      'help':'<circle cx="48" cy="48" r="29"/><path d="M39 37q1-10 12-10t11 10q-1 8-13 13v7M49 66v2"/>',
-      'archive':'<rect x="23" y="21" width="50" height="55" rx="5"/><path d="M44 25v44M40 29h8M40 38h8M40 47h8M40 56h8"/>',
-      'multimedia':'<path d="M29 25 70 48 29 71Z" fill="#FFFFFF" stroke="none"/>',
-      'games':'<path d="M27 42h43q10 0 12 14l2 12q0 10-10 6L59 64H36L21 74q-10 4-10-6l2-12q2-14 14-14Z"/><path d="M28 52h16M36 44v16"/><circle cx="61" cy="51" r="3"/><circle cx="71" cy="59" r="3"/>',
-      'development':'<path d="m38 30-17 18 17 18M58 30l17 18-17 18M55 24 41 74"/>',
-      'utilities':'<path d="M28 27 68 67M68 27 28 67"/><circle cx="28" cy="27" r="8"/><circle cx="68" cy="67" r="8"/>',
-      'science':'<path d="M37 19h22M43 19v26L27 73q-5 7 5 7h32q10 0 5-7L53 45V19M33 64h30"/>',
-      'system':'<circle cx="48" cy="48" r="28" stroke-dasharray="12 6"/><circle cx="48" cy="48" r="12"/>',
+    # Fill the object itself, never a generic backdrop tile. The physical
+    # outline of a photo, calculator or calendar remains part of its silhouette.
+    if kind=='system':
+        return _app('settings',compact)
+    w=6 if compact else 4.5
+    motifs={
+      'photos':(
+        '<rect x="11" y="18" width="74" height="59" rx="8" fill="url(#a)"/>',
+        '<path d="m19 68 20-26 15 18 10-13 13 21Z" fill="#E9FAFF" stroke="none"/>'
+        '<circle cx="65" cy="36" r="6" fill="#FFF1AA" stroke="none"/>'),
+      'graphics':(
+        '<path d="M47 13c24 0 42 13 42 31 0 9-6 15-15 15h-9q-9 0-7 9 2 14-13 14C23 82 8 68 8 49c0-22 16-36 39-36Z" fill="url(#a)"/>',
+        '<circle cx="25" cy="41" r="5" fill="#8CE6EE" stroke="none"/>'
+        '<circle cx="36" cy="27" r="5" fill="#FFF0A2" stroke="none"/>'
+        '<circle cx="55" cy="25" r="5" fill="#FFD4B4" stroke="none"/>'
+        '<circle cx="70" cy="35" r="5" fill="#E7DBFF" stroke="none"/>'),
+      'calculator':(
+        '<rect x="24" y="9" width="48" height="76" rx="9" fill="url(#a)"/>',
+        '<rect x="32" y="18" width="32" height="18" rx="3" fill="#E1F7FF" stroke="none"/>'
+        '<path d="M35 50h6m14 0h6M35 62h6m14 0h6M35 74h6m14 0h6"/>'),
+      'calendar':(
+        '<rect x="14" y="18" width="68" height="66" rx="9" fill="url(#a)"/>',
+        '<path d="M17 38h62" stroke="#E8F7FF" opacity=".8"/>'
+        '<path d="M33 12v18m30-18v18M33 50h8m13 0h8M33 63h8m13 0h8M33 75h8"/>'),
+      'editor':(
+        '<path d="M25 11h34l14 14v54q0 6-6 6H25q-5 0-5-5V17q0-6 5-6Z" fill="url(#a)"/>',
+        '<path d="M58 12v16h14M31 39h28M31 50h28M31 61h28M31 72h17"/>'),
+      'archive':(
+        '<path d="M22 13h39l14 14v51q0 7-7 7H22q-5 0-5-5V18q0-5 5-5Z" fill="url(#a)"/>',
+        '<path d="M60 14v15h13M42 20v47M44 28h7m-7 11h7m-7 11h7"/>'
+        '<rect x="37" y="64" width="11" height="10" rx="2"/>'),
+      'multimedia':('<path d="M28 20q-7-4-7 4v49q0 8 7 4l51-26q6-3 0-6Z" fill="url(#a)"/>',''),
+      'games':(
+        '<path d="M26 35h44q11 0 16 15l4 15q3 13-9 12L61 65H35L15 77Q3 78 6 65l4-15q5-15 16-15Z" fill="url(#a)"/>',
+        '<path d="M22 51h20m-10-10v20"/>'
+        '<circle cx="63" cy="48" r="3" fill="#E5F8FF" stroke="none"/>'
+        '<circle cx="73" cy="57" r="3" fill="#E5F8FF" stroke="none"/>'),
+      'science':(
+        '<path d="M34 14h28v8h-6v22l20 30q4 9-6 9H26q-10 0-6-9l20-30V22h-6Z" fill="url(#a)"/>',
+        '<path d="M28 66h40M36 58h9m8-12h5"/>'),
     }
-    body=_shadow()+ '<rect x="12" y="12" width="72" height="72" rx="19" fill="url(#a)"/>'
-    body += _paths(glyphs[kind],width=(6 if compact else 4.5))
-    return _svg(body,defs)
+    outlines={
+      'development':'<path d="m33 25-23 23 23 23m30-46 23 23-23 23M57 16 39 80"/>',
+      'utilities':'<path d="M23 18a18 18 0 0 0 19 27l28 28a8 8 0 1 0 11-11L53 34a18 18 0 0 0-27-19l12 12-10 10-12-12Z"/>',
+      'help':'<path d="M30 33c1-13 11-20 22-20 13 0 23 9 23 21 0 11-7 15-16 21-6 4-9 8-9 14M50 81v2"/>',
+    }
+    if kind in outlines:
+        return _svg(_paths(outlines[kind],'url(#a)',w+3),defs)
+    shape,glyph=motifs[kind]
+    return _svg(_shadow()+shape+(_paths(glyph,'#EFF9FF',w) if glyph else ''),defs)
 
 # Last-resort app monograms: recognisable and distinct instead of several
 # thousand identical generic "Utilities" tiles. No external brand assets.
@@ -360,14 +387,16 @@ def _fallback_app(name,compact):
              ('#B9E6A1','#70A757'),('#D3DBEC','#758BA6'),('#F4C2A4','#C76F5B'),
              ('#A4DAED','#327DAD'),('#D9C4F9','#8661B8'),('#F3DF99','#BA9949')]
     a,b=palette[digest[0]%len(palette)]
-    # A layer and a clean monogram, visually matching Windows 11 generic UWP apps.
+    # Compatibility aliases keep legible initials, but no colored casing.
+    # A light edge plus a dark keyline keeps the glyph legible on either theme.
     defs=_grad('g',a,b)
-    body=(_shadow()+
-          '<rect x="11" y="11" width="74" height="74" rx="19" fill="url(#g)"/>'+
-          '<path d="M17 26Q19 16 34 16h29" stroke="#FFFFFF" opacity=".24" stroke-width="3" fill="none"/>')
-    # Font is never embedded. On Linux the system can use its installed UI font.
-    body+=f'<text x="48" y="61" text-anchor="middle" font-family="DejaVu Sans,sans-serif" font-size="{34 if len(label)==1 else 29}" font-weight="bold" fill="#FFFFFF">{html.escape(label)}</text>'
+    size=46 if len(label)==1 else 39
+    body=f'<g font-family="DejaVu Sans,sans-serif" font-size="{size}" font-weight="bold" text-anchor="middle" stroke-linejoin="round">'
+    mark=f'<text x="48" y="64">{{}}</text>'
+    body+=f'<g fill="#F2F9FF" stroke="#F2F9FF" stroke-width="5">{mark.format(html.escape(label))}</g>'
+    body+=f'<g fill="url(#g)" stroke="#233D61" stroke-width="1">{mark.format(html.escape(label))}</g></g>'
     return _svg(body,defs)
+
 
 # True line-art system glyphs (no blue round background).
 ACTION_SHAPES={
@@ -511,6 +540,7 @@ def resolve(name: str, category: str) -> str | None:
 def _symbolic(kind, variant):
     ink='#F4FAFF' if variant=='dark' else '#395674'
     glyphs={
+        'settings':'<path d="M40 11h16l3 11 8 4 11-4 9 14-8 9v8l8 9-9 14-11-4-8 4-3 10H40l-3-10-8-4-11 4-9-14 8-9v-8l-8-9 9-14 11 4 8-4Z"/><circle cx="48" cy="49" r="13"/>',
         'folder':'<path d="M12 34h26l9 9h36l-8 31H19Z"/>',
         'folder-open':'<path d="M12 34h26l9 9h36l-8 31H19Z"/>',
         'documents':'<path d="M20 26h27l8 8h23v40H20Z"/><path d="M33 49h30M33 60h26"/>',

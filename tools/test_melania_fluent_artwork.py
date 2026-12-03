@@ -27,6 +27,24 @@ class FluentIconsTest(unittest.TestCase):
             self.assertNotEqual(artwork(name,'actions','light',16),
                                 artwork(name,'actions','dark',16))
 
+    def test_default_shapes_do_not_use_generic_icon_tiles(self):
+        from melania_fluent_settings_icons import artwork as system_icon
+        for name,category in [
+            ('folder','places'),('folder-download','places'),('user-trash','places'),
+            ('user-trash-full','places'),('system-file-manager','apps'),
+            ('applications-games','categories'),('applications-development','apps'),
+            ('a-sample-app','apps'),
+        ]:
+            with self.subTest(name=name,category=category):
+                data=artwork(name,category,'light',48)
+                self.assertNotIn('<image',data)
+                self.assertNotIn('height="72" rx="19"',data)
+                self.assertNotIn('width="74" height="74"',data)
+        symbolic=system_icon('preferences-system-notifications-symbolic','apps','dark',24)
+        self.assertIn('stroke="#F5FAFF"',symbolic)
+        self.assertNotIn('linearGradient',symbolic)
+        self.assertNotIn('width="78"',symbolic)
+
     def test_all_essential_sizes_render_as_valid_svg(self):
         for name,cat in (('folder','places'),('folder-download','places'),
                          ('folder-pictures','places'),('application-pdf','mimetypes'),

@@ -17,7 +17,6 @@ import shutil
 import tarfile
 import xml.etree.ElementTree as ET
 from melania_fluent_artwork import artwork,CORE,REVERSE
-from melania_fluent_reference import artwork as approved_artwork
 from melania_fluent_settings_icons import artwork as settings_artwork
 from melania_shell_symbolic_icons import artwork as shell_artwork, SIDEBAR, TRAY, WIDGETS
 
@@ -161,7 +160,6 @@ def build(dest:Path, paths:list[str], extra_sizes:bool=True)->dict:
                      ('melania','start-here','distributor-logo','org.melaniadesktop.Preview') else
                      core_app_icon(name,category,'dark' if variant=='dark' else 'light',size)
                      or shell_artwork(name,category,'dark' if variant=='dark' else 'light',size)
-                     or approved_artwork(name,category,'dark' if variant=='dark' else 'light',size)
                      or settings_artwork(name,category,'dark' if variant=='dark' else 'light',size)
                      or artwork(name,category,'dark' if variant=='dark' else 'light',size))
                 ET.fromstring(svg)

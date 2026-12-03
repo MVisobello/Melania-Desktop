@@ -74,7 +74,8 @@ class StartTrayDesignContracts(unittest.TestCase):
         self.assertIn('light_tray=',panel)
         self.assertIn('format!("{icon_name}-light")',panel)
         self.assertIn('unique.add(f"status/{size}/{name}.svg")',builder)
-        self.assertIn('or approved_artwork(',builder)
+        self.assertNotIn('or approved_artwork(',builder)
+        self.assertIn('or settings_artwork(',builder)
 
     def test_status_icons_22px_with_correct_semantics(self):
         panel=(ROOT/"melania-panel/src/main.rs").read_text()
