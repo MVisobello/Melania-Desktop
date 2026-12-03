@@ -29,8 +29,8 @@ class UniversalPinning(unittest.TestCase):
         self.assertIn('if !path.exists(){return DEFAULT',PANEL)
 
     def test_start_context_and_taskbar_live_refresh(self):
-        self.assertIn('attach_pin_context(&button,program.to_string());',PANEL)
-        self.assertIn('attach_pin_context_trusted(&button,id);',PANEL)
+        self.assertIn('start_app_context(&button,id,',PANEL)
+        self.assertIn('toggle_pin(&id_for_pin)',PANEL)
         self.assertIn('fn attach_pin_context(widget:&Button,id:String)',PANEL)
         self.assertIn('if !valid_pin(&id){return;}',PANEL)
         self.assertIn('fn attach_pin_context_trusted(widget:&Button,id:String)',PANEL)
@@ -40,9 +40,16 @@ class UniversalPinning(unittest.TestCase):
         self.assertIn('populate_pins(&pinned,&pinned_buttons,&pinned_order);',PANEL)
         self.assertIn('if load_pins()!=*pinned_ids.borrow(){',PANEL)
         self.assertIn('Duration::from_millis(800)',PANEL)
-        self.assertIn('if last.borrow().as_ref() == Some(&windows) {return;}',PANEL)
-        self.assertIn('w.app_id.trim_end_matches(".desktop").eq_ignore_ascii_case(app_id)',PANEL)
+        self.assertIn('if last.borrow().as_ref()==Some(&windows) && *pinned_ordered.borrow()==ids {return;}',PANEL)
+        self.assertIn('app_id.trim_end_matches(".desktop").eq_ignore_ascii_case(key)',PANEL)
         self.assertIn('melania-pin-popover',CSS)
+
+    def test_open_app_uses_its_pin_slot_instead_of_moving_to_end(self):
+        self.assertIn('launcher.set_visible(false);',PANEL)
+        self.assertIn('slot.append(widget);',PANEL)
+        self.assertIn('place_task(&focus,&window.app_id,&pinned_buttons,&target)',PANEL)
+        self.assertIn('place_task(&menu,&first.app_id,&pinned_buttons,&target)',PANEL)
+        self.assertIn('target.reorder_child_after(widget,previous.as_ref())',PANEL)
 
 if __name__=="__main__":
     unittest.main(verbosity=2)
