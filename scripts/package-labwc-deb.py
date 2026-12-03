@@ -176,6 +176,7 @@ def build(bin_dir: Path, output: Path, commit: str, *, gtk_layer_shell_lib: Path
             "Section: x11\nPriority: optional\n"
             "Maintainer: Melania Desktop contributors <maintainers@example.invalid>\n"
             f"Depends: {dependencies(target, work, private_lib)}\n"
+            "Recommends: fonts-inter (>= 4.0)\n"
             "Description: Nested Melania desktop development preview\n"
             " Runs on an existing graphical session using labwc.\n"
             " Does not register a login session or replace an existing desktop.\n")

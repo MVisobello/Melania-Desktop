@@ -76,3 +76,14 @@ libraries from another Linux release. Report the
 `manifest.json` commit, distribution version, GPU, terminal output and the
 relevant GitHub Actions run URLs. Never treat "runner started" as equivalent
 to "end-to-end tests passed".
+
+## Inter font
+
+Melania's desktop, panel (including Start), Files and Settings use Inter 10 when
+Inter is installed. On Debian 13 or Linux Mint 22, install `fonts-inter` through
+your package manager if it is not already present (the Debian preview package
+recommends it). The distro package supplies the font and its SIL Open Font License;
+Melania does not bundle or install private font binaries. With no Inter font,
+Melania keeps the GTK-provided font. Run `MELANIA_USE_HOST_FONT=1 ./run.sh` to
+keep the host GTK font even when Inter is installed. This only changes Melania's
+own processes, not the host desktop, other applications, or settings files.
