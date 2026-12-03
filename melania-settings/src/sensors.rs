@@ -1,7 +1,9 @@
 //! Read-only, fail-closed detection of convertible hardware and orientation sensors.
 //! Do not rotate the host or advertise an enabled switch until the Smithay
 //! output transforms and touchscreen coordinates are wired end-to-end.
-use std::{fs,io::{Read,Result},path::Path,process::Command};
+use gtk::{gio,glib};
+use glib::variant::ToVariant;
+use std::{fs,io::{Read,Result},path::Path,process::Command,time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accelerometer { Present, Absent, Unknown }
@@ -16,7 +18,7 @@ fn parse_busctl_boolean(output: &str) -> Accelerometer {
 
 pub fn accelerometer() -> Accelerometer {
     let result=Command::new("busctl").args([
-        "--system", "get-property", "net.hadess.SensorProxy",
+        "--system", "--timeout=1s", "get-property", "net.hadess.SensorProxy",
         "/net/hadess/SensorProxy", "net.hadess.SensorProxy",
         "HasAccelerometer",
     ]).output();
@@ -88,17 +90,73 @@ fn convertible_hardware(inputs:&Path,udev:&Path,seat:&str)->Convertible{
 
 // This reports hardware capability, not the live hinge state or the
 // output association. Neither may be inferred from this inventory.
-pub fn tablet_description()->&'static str{
-    let seat=std::env::var("XDG_SEAT").unwrap_or_else(|_|"seat0".into());
-    match convertible_hardware(Path::new("/sys/class/input"),Path::new("/run/udev/data"),&seat){
+fn tablet_description(hardware:Convertible)->&'static str{
+    match hardware{
         Convertible::Present=>"Rilevati touchscreen e interruttore tablet. L’attivazione automatica richiede ancora il supporto del compositore.",
         Convertible::Absent=>"Non risultano insieme touchscreen e interruttore tablet per questa sessione.",
         Convertible::Unknown=>"Impossibile verificare il supporto alla modalità tablet in questa sessione.",
     }
 }
 
+fn orientation_label(value:&str)->Option<&'static str>{
+    match value{
+        "normal"=>Some("Sensore: orientamento normale."),
+        "bottom-up"=>Some("Sensore: schermo capovolto."),
+        "left-up"=>Some("Sensore: lato sinistro in alto."),
+        "right-up"=>Some("Sensore: lato destro in alto."),
+        _=>None,
+    }
+}
+
+/// Read a scoped sample on one private D-Bus connection. Claim and release
+/// must use the same unique sender; separate busctl invocations cannot do this.
+fn read_tablet_orientation()->Option<&'static str>{
+    const NAME:&str="net.hadess.SensorProxy";
+    const PATH:&str="/net/hadess/SensorProxy";
+    const DBUS_TIMEOUT_MS:i32=300;
+    let address=gio::dbus_address_get_for_bus_sync(gio::BusType::System,gio::Cancellable::NONE).ok()?;
+    let conn=gio::DBusConnection::for_address_sync(address.as_str(),
+        gio::DBusConnectionFlags::AUTHENTICATION_CLIENT|gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+        None,gio::Cancellable::NONE).ok()?;
+    // Pin the owner so a service restart cannot substitute a reading or
+    // receive a release on behalf of the instance that granted the claim.
+    let owner=conn.call_sync(Some("org.freedesktop.DBus"),"/org/freedesktop/DBus",
+        "org.freedesktop.DBus","GetNameOwner",Some(&(NAME,).to_variant()),None,
+        gio::DBusCallFlags::NO_AUTO_START,DBUS_TIMEOUT_MS,gio::Cancellable::NONE)
+        .ok().and_then(|v|v.get::<(String,)>().map(|v|v.0));
+    let sample=owner.filter(|name|name.starts_with(':')).and_then(|owner|{
+        let call=|iface:&str,method:&str,params:Option<&glib::Variant>|{
+            conn.call_sync(Some(owner.as_str()),PATH,iface,method,params,None,
+                gio::DBusCallFlags::NO_AUTO_START,DBUS_TIMEOUT_MS,gio::Cancellable::NONE)
+        };
+        let get=|property:&str|call("org.freedesktop.DBus.Properties","Get",
+            Some(&(NAME,property).to_variant())).ok()
+            .and_then(|v|v.get::<(glib::Variant,)>().map(|v|v.0));
+        if get("HasAccelerometer").and_then(|v|v.get::<bool>())!=Some(true){return None;}
+        call(NAME,"ClaimAccelerometer",None).ok()?;
+        let mut sample=None;
+        for attempt in 0..5{
+            if attempt>0{std::thread::sleep(Duration::from_millis(120));}
+            let Some(property)=get("AccelerometerOrientation")else{break;};
+            sample=property.str().and_then(orientation_label);
+            if sample.is_some(){break;}
+        }
+        let _=call(NAME,"ReleaseAccelerometer",None);
+        sample
+    });
+    // The private sender disappears even if the request/release timed out.
+    let _=conn.close_sync(gio::Cancellable::NONE);
+    sample
+}
+
 pub fn display_capabilities()->(&'static str,&'static str){
-    (explanation(accelerometer()),tablet_description())
+    let seat=std::env::var("XDG_SEAT").unwrap_or_else(|_|"seat0".into());
+    let hardware=convertible_hardware(Path::new("/sys/class/input"),Path::new("/run/udev/data"),&seat);
+    let status=accelerometer();
+    let sensor=if hardware==Convertible::Present&&status==Accelerometer::Present{
+        read_tablet_orientation().unwrap_or("Accelerometro presente, orientamento non ancora disponibile.")
+    }else{explanation(status)};
+    (sensor,tablet_description(hardware))
 }
 
 pub fn explanation(state: Accelerometer) -> &'static str {
@@ -154,6 +212,16 @@ mod tests {
         assert_eq!(convertible_hardware(&inputs,&udev,"seat0"),Convertible::Absent);
         fs::remove_file(metadata).unwrap();
         assert_eq!(convertible_hardware(&inputs,&udev,"seat0"),Convertible::Unknown);
+    }
+
+    #[test]
+    fn undefined_orientation_is_not_treated_as_landscape(){
+        for value in ["normal","bottom-up","left-up","right-up"]{
+            assert!(orientation_label(value).is_some());
+        }
+        for value in ["undefined","","face-up","NORMAL","normal\n"]{
+            assert!(orientation_label(value).is_none());
+        }
     }
 
     #[test]
