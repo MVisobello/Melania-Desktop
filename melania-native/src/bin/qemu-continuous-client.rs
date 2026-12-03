@@ -991,6 +991,12 @@ fn main()->Result<(),Box<dyn Error>> {
     let total=frame_budget(
         std::env::var("MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES").ok().as_deref(),12
     )? as u32;
+    let prepared_vt=match std::env::var("MELANIA_QEMU_PREPARED_VT_CLIENT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if total==12 &&
+            std::env::var_os("MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF").is_none()=>true,
+        _=>return Err("prepared VT client proof requires bounded twelve-frame SHM mode".into()),
+    };
     // Only the Stage110 disposable-QEMU proof deliberately suspends client
     // commits and resumes afterwards. No callback may be synthesized in the
     // idle interval, and all resumed commits still require a real KMS ACK.
@@ -1077,6 +1083,19 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
+        if prepared_vt && index==1 {
+            // Keep the SAME connection, wl_surface and xdg role across the
+            // complete real kernel VT trip. Do not send a new client commit
+            // until the retained first frame has been scanned out again.
+            let gate=std::path::Path::new("/run/melania-native-qemu/prepared-vt-continue");
+            let deadline=Instant::now()+Duration::from_secs(40);
+            while !gate.is_file() {
+                if Instant::now()>=deadline {
+                    return Err("prepared VT retained scanout receipt never arrived".into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
         if pause_for_gpu && index==24 {
             println!("MELANIA_NATIVE_GPU_WAYLAND_CLIENT_IDLE_AFTER_24=true");
             std::io::stdout().flush()?;
