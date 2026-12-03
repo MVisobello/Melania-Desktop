@@ -51,3 +51,13 @@ rilascio del sensore usano la stessa connessione D-Bus, che viene chiusa
 dopo il campione. Valori mancanti o indefiniti non fanno ruotare il
 display. È una lettura diagnostica: non costituisce ancora una
 sottoscrizione continua, né esegue cambiamenti allo schermo.
+
+## Preparazione della trasformazione immagine/tocco
+
+Il compositore può costruire una sola mappa per rotazione dell'immagine e
+conversione inversa dei tocchi. Servono un pannello interno, un touchscreen
+associato e lo stesso identificativo della configurazione video corrente.
+La mappa non si prepara in modalità portatile, con blocco attivo o durante
+una conferma manuale. Un test matematico dei quattro angoli non sostituisce
+una prova di commit simultaneo e hit-test su hardware: il toggle resta
+non disponibile finché non è operativo il backend.

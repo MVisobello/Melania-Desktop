@@ -50,6 +50,7 @@ pub mod device_epoch;
 pub mod rollback_audit;
 pub mod framebuffer_lease;
 pub mod input_registry;
+pub mod tablet_rotation;
 pub mod native_presentation_guard;
 pub mod native_frame_budget;
 pub mod native_resource_recovery;
