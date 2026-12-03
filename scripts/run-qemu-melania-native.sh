@@ -270,7 +270,7 @@ python3 "$root/scripts/capture-qemu-real-xdg-popup.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
   --popup "$report/real-popup-frame2.ppm" \
   --cleared "$report/real-popup-cleared-frame3.ppm" \
-  --timeout 1350 > "$report/qmp-real-xdg-popup.log" 2>&1 &
+  --timeout 2050 > "$report/qmp-real-xdg-popup.log" 2>&1 &
 real_popup_capture_pid=$!
 python3 "$root/scripts/inject-qemu-alt-tab.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \

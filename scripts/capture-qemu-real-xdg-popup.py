@@ -163,10 +163,18 @@ def main()->int:
     p.add_argument("--qmp",required=True,type=Path)
     p.add_argument("--popup",required=True,type=Path)
     p.add_argument("--cleared",required=True,type=Path)
-    p.add_argument("--timeout",default=1350,type=float)
+    p.add_argument("--timeout",default=2050,type=float,
+                   help="maximum wait for the guest to reach the popup input stage")
     args=p.parse_args()
-    deadline=time.monotonic()+args.timeout
-    wait_marker(args.serial,"MELANIA_NATIVE_REAL_POPUP_GRAB_PARENT_READY=true",deadline)
+    started=time.monotonic()
+    wait_marker(args.serial,"MELANIA_NATIVE_REAL_POPUP_GRAB_PARENT_READY=true",
+                started+args.timeout)
+    active=time.monotonic()
+    print(f"MELANIA_QEMU_XDG_POPUP_OBSERVER_READY_ELAPSED_SEC={active-started:.3f}",
+          flush=True)
+    # This stage runs after many unrelated GPU scenarios. Time spent waiting
+    # for them must not consume the live grab/popup_done/frame-3 window.
+    deadline=active+45
     qmp_mouse(args.qmp,"move",220,180)
     qmp_mouse(args.qmp,"press")
     # Keep the physical button depressed until the compositor authenticates
