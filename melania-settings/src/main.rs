@@ -180,6 +180,7 @@ fn build_ui(
     shared_stack: &Rc<RefCell<Option<Stack>>>,
 ) {
     let first_window_start=Instant::now();
+    melania_config::gtk_font::apply_default("Settings");
     setup_melania_icon_theme();
     let css = gtk::CssProvider::new();
     #[allow(deprecated)]

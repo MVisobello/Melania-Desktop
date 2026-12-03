@@ -128,6 +128,7 @@ pub fn attach_live_preferences(
     start:&ApplicationWindow,quick:&ApplicationWindow,
     notifications:&ApplicationWindow,calendar:&ApplicationWindow
 ) {
+    melania_config::gtk_font::apply_default("Panel");
     let provider=gtk::CssProvider::new();
     if let Some(display)=gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
