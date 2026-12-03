@@ -752,3 +752,59 @@ window.melania-files-window.melania-theme-aero:not(.high-contrast) notebook.file
 window.melania-files-window.melania-theme-aero:not(.high-contrast) notebook.files-notebook > stack,
 window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-notebook scrolledwindow > viewport { background: transparent; }
 window.melania-files-window.melania-theme-aero:not(.high-contrast) .files-grid { background: #ffffff; }
+
+/* Quiet navigation: the path gets the space; the command row has no tiles. */
+.files-toolbar.files-win11-navigation {
+  padding: 5px 10px 3px;
+  min-height: 34px;
+  border-bottom-width: 0;
+}
+.files-toolbar.files-win11-navigation .files-nav-button {
+  min-width: 27px; min-height: 28px; padding: 2px;
+}
+.files-toolbar.files-win11-navigation .files-location-display,
+.files-toolbar.files-win11-navigation entry.files-win11-address,
+.files-toolbar.files-win11-navigation entry.files-win11-search {
+  min-height: 30px;
+  min-width: 0;
+  padding: 2px 8px;
+  border-radius: 7px;
+  border: 1px solid #d5dfe8;
+  background: #fff;
+  color: #233d52;
+  box-shadow: none;
+}
+.files-toolbar.files-win11-navigation .files-location-display:hover {
+  background: #eaf3fb;
+}
+.files-toolbar.files-win11-navigation .files-location-display:focus-visible,
+.files-toolbar.files-win11-navigation entry:focus-within {
+  outline: 2px solid #3478c8;
+  outline-offset: -2px;
+}
+.files-actions.files-win11-commandbar { padding: 2px 10px 4px; }
+.files-actions.files-win11-commandbar button.files-command,
+.files-actions.files-win11-commandbar menubutton.files-command > button {
+  min-height: 28px;
+  padding: 2px 7px;
+}
+.files-actions.files-win11-commandbar .files-command-icon > button,
+.files-actions.files-win11-commandbar button.files-command-icon {
+  min-width: 27px;
+  padding: 2px 4px;
+}
+window.melania-theme-dark .files-toolbar.files-win11-navigation .files-location-display,
+window.melania-theme-dark .files-toolbar.files-win11-navigation entry {
+  background: #35383e;
+  color: #edf0f4;
+  border-color: #50535a;
+}
+window.melania-theme-dark .files-toolbar.files-win11-navigation .files-location-display:hover {
+  background: #444951;
+}
+window.melania-files-window.high-contrast .files-toolbar.files-win11-navigation .files-location-display,
+window.melania-files-window.high-contrast .files-toolbar.files-win11-navigation entry {
+  background: #121b25;
+  color: #fff;
+  border-color: #fff;
+}

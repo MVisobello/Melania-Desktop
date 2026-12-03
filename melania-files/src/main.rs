@@ -72,6 +72,9 @@ struct Browser {
     preview_icon: Image,
     preview_heading: Label,
     location: Entry,
+    location_caption: Label,
+    location_button: Button,
+    location_switch: gtk::Stack,
     status: Label,
     preview: Label,
     preview_image: Picture,
@@ -1061,6 +1064,23 @@ fn start_local_thumbnail_worker(browser:&Browser) {
     });
 }
 
+/// A short reading view, not a reconstruction of the editable filesystem path.
+fn location_caption(directory: &Path) -> String {
+    if directory == home() { return "Cartella personale".into(); }
+    let Some(leaf)=directory.file_name() else { return "File system".into(); };
+    let parent=directory.parent().unwrap_or_else(||Path::new("/"));
+    let parent_name=if parent == home() { "Cartella personale".into() }
+        else { parent.file_name().map(|name|name.to_string_lossy().into_owned())
+            .unwrap_or_else(||"File system".into()) };
+    format!("{parent_name}  ›  {}",leaf.to_string_lossy())
+}
+
+fn begin_location_edit(view: &gtk::Stack, entry: &Entry) {
+    view.set_visible_child_name("edit");
+    entry.grab_focus();
+    entry.select_region(0,-1);
+}
+
 fn refresh(browser: &Browser) {
     if let Some(old)=browser.thumbnail_cancel.borrow_mut().take(){
         old.store(true,Ordering::Release);
@@ -1085,7 +1105,13 @@ fn refresh(browser: &Browser) {
         descending: browser.descending.get(),
         ..Default::default()
     };
-    browser.location.set_text(&directory.display().to_string());
+    let full_path=directory.display().to_string();
+    browser.location_caption.set_text(&location_caption(&directory));
+    browser.location_button.set_tooltip_text(Some(&format!("{full_path}\nModifica il percorso (Ctrl+L)")));
+    // A monitor refresh must not overwrite a path the user is still typing.
+    if browser.location_switch.visible_child_name().as_deref()!=Some("edit") {
+        browser.location.set_text(&full_path);
+    }
     let caption=directory.file_name().filter(|n|!n.is_empty())
         .map(|n|n.to_string_lossy().into_owned())
         .unwrap_or_else(||directory.display().to_string());
@@ -1452,6 +1478,7 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
     // The cancellable GIO listing worker reports inaccessible/non-folder paths.
     let previous = browser.current.borrow().clone();
     if target == previous { return; }
+    browser.location_switch.set_visible_child_name("browse");
     if keep_history {
         let mut history = browser.back.borrow_mut();
         history.push(previous);
@@ -1486,19 +1513,12 @@ fn navigation_icon_button(icon_name: &str, tooltip: &str) -> Button {
     button
 }
 
-/// Compact command button with icon and label; actions keep their existing
-/// handlers rather than cloning transfer/rename/trash logic.
-fn action_icon_button(title: &str, icon_name: &str, tooltip: &str) -> Button {
-    let button = Button::new();
+/// Keep icons for primary commands and readable labels for menu items.
+fn file_command_button(title: &str, icon_name: &str, tooltip: &str, show_label: bool) -> Button {
+    let button=if show_label { Button::with_label(title) } else { Button::from_icon_name(icon_name) };
     button.add_css_class("files-command");
+    if !show_label {button.add_css_class("files-command-icon");}
     button.set_tooltip_text(Some(tooltip));
-    let content = GtkBox::new(Orientation::Horizontal, 6);
-    let icon = Image::from_icon_name(icon_name);
-    icon.set_pixel_size(19);
-    content.append(&icon);
-    button.add_css_class("files-command-icon");
-    button.set_tooltip_text(Some(&format!("{title} — {tooltip}")));
-    button.set_child(Some(&content));
     button
 }
 
@@ -1734,25 +1754,45 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let back = navigation_icon_button("go-previous-symbolic", "Indietro (Alt+←)");
     let forward = navigation_icon_button("go-next-symbolic", "Avanti (Alt+→)");
     let up = navigation_icon_button("go-up-symbolic", "Cartella superiore (Alt+↑)");
-    let home_button = navigation_icon_button("go-home-symbolic", "Vai alla cartella personale");
-    let refresh_button = navigation_icon_button("view-refresh-symbolic", "Aggiorna (F5)");
+    let home_button=Button::with_label("Vai alla cartella personale");
+    let refresh_button=Button::with_label("Aggiorna (F5)");
     toolbar.append(&back);
     toolbar.append(&forward);
     toolbar.append(&up);
-    toolbar.append(&refresh_button);
-    toolbar.append(&home_button);
-    // Nautilus' Ctrl+L location entry: real, local filesystem paths only.
-    // GIO URI navigation needs a separate backend migration.
-    let location = Entry::builder().placeholder_text("Percorso della cartella (Ctrl+L)").build();
+    let location=Entry::builder().placeholder_text("Digita un percorso o un indirizzo").build();
     location.set_hexpand(true);
+    location.set_width_chars(12);
     location.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("folder-symbolic"));
     location.add_css_class("files-win11-address");
-    location.set_tooltip_text(Some("Digita un percorso assoluto, ~/cartella o un percorso relativo"));
-    toolbar.append(&location);
-    let search = Entry::builder().placeholder_text("Cerca in questa cartella...").build();
-    search.set_width_chars(19);search.set_max_width_chars(25);
+    let location_switch=gtk::Stack::new();
+    location_switch.set_hexpand(true);
+    location_switch.set_hhomogeneous(false);
+    let location_button=Button::new();
+    location_button.add_css_class("files-location-display");
+    location_button.set_tooltip_text(Some("Modifica il percorso (Ctrl+L)"));
+    let location_row=GtkBox::new(Orientation::Horizontal,8);
+    location_row.append(&Image::from_icon_name("folder-symbolic"));
+    let location_caption=Label::new(None);
+    location_caption.set_xalign(0.0);
+    location_caption.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    location_caption.set_max_width_chars(28);
+    location_caption.set_hexpand(true);
+    location_row.append(&location_caption);
+    location_button.set_child(Some(&location_row));
+    location_switch.add_named(&location_button,Some("browse"));
+    location_switch.add_named(&location,Some("edit"));
+    location_switch.set_visible_child_name("browse");
+    let view=location_switch.clone();
+    let entry=location.clone();
+    location_button.connect_clicked(move |_|begin_location_edit(&view,&entry));
+    toolbar.append(&location_switch);
+
+    let search=Entry::builder().placeholder_text("Cerca nella cartella").build();
+    search.set_width_chars(13);
+    search.set_max_width_chars(17);
     search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("system-search-symbolic"));
     search.add_css_class("files-win11-search");
+    search.set_tooltip_text(Some("Cerca nella cartella (Ctrl+F)"));
     toolbar.append(&search);
     // Native counterparts of the executable UX Lab's view/inspector controls.
     // They are ordinary GTK widgets; no custom compositor support required.
@@ -1785,8 +1825,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let unmark = Button::with_label("− Preferito");
     unmark.set_tooltip_text(Some("Rimuovi la cartella corrente dai preferiti"));
 
-    // Modern single-row command ribbon. Popovers retain ALL existing actions
-    // while keeping the main toolbar readable, including on narrow windows.
+    // Leave common file actions one click away; keep the other commands
+    // in the keyboard-accessible overflow instead of a crowded ribbon.
     let actions = GtkBox::new(Orientation::Horizontal, 3);
     actions.add_css_class("files-actions");actions.add_css_class("files-win11-commandbar");
     let actions_scroll = ScrolledWindow::new();
@@ -1799,7 +1839,6 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let new_label = GtkBox::new(Orientation::Horizontal, 6);
     new_label.append(&Image::from_icon_name("list-add-symbolic"));
     new_label.append(&Label::new(Some("Nuovo")));
-    new_label.append(&Image::from_icon_name("pan-down-symbolic"));
     new_menu.set_child(Some(&new_label));
     let new_choices = GtkBox::new(Orientation::Vertical, 6);
     new_choices.add_css_class("files-command-menu");
@@ -1811,11 +1850,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let sort_menu = gtk::MenuButton::new();
     sort_menu.add_css_class("files-command");
     sort_menu.set_tooltip_text(Some("Ordina i file"));
-    let sort_label = GtkBox::new(Orientation::Horizontal, 5);
-    sort_label.append(&Image::from_icon_name("view-sort-ascending-symbolic"));
-    sort_label.append(&Label::new(Some("Ordina")));
-    sort_label.append(&Image::from_icon_name("pan-down-symbolic"));
-    sort_menu.set_child(Some(&sort_label));
+    sort_menu.add_css_class("files-command-icon");
+    sort_menu.set_icon_name("view-sort-ascending-symbolic");
     let sort_choices = GtkBox::new(Orientation::Vertical, 7);
     sort_choices.add_css_class("files-command-menu");
     let sort_popover = gtk::Popover::new();
@@ -1825,11 +1861,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let view_menu = gtk::MenuButton::new();
     view_menu.add_css_class("files-command");
     view_menu.set_tooltip_text(Some("Visualizzazione e dettagli"));
-    let view_label = GtkBox::new(Orientation::Horizontal, 5);
-    view_label.append(&Image::from_icon_name("view-list-symbolic"));
-    view_label.append(&Label::new(Some("Visualizza")));
-    view_label.append(&Image::from_icon_name("pan-down-symbolic"));
-    view_menu.set_child(Some(&view_label));
+    view_menu.add_css_class("files-command-icon");
+    view_menu.set_icon_name("view-list-symbolic");
     let view_choices = GtkBox::new(Orientation::Vertical, 7);
     view_choices.add_css_class("files-command-menu");
     let view_popover = gtk::Popover::new();
@@ -1839,14 +1872,17 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let more_menu = gtk::MenuButton::new();
     more_menu.add_css_class("files-command");
     more_menu.set_tooltip_text(Some("Altre operazioni e strumenti"));
-    let more_label = GtkBox::new(Orientation::Horizontal, 5);
-    more_label.append(&Image::from_icon_name("view-more-symbolic"));
     more_menu.add_css_class("files-command-icon");
-    more_menu.set_child(Some(&more_label));
+    more_menu.set_icon_name("view-more-symbolic");
     let other_choices = GtkBox::new(Orientation::Vertical, 6);
     other_choices.add_css_class("files-command-menu");
     let other_popover = gtk::Popover::new();
-    other_popover.set_child(Some(&other_choices));
+    let overflow_scroll=ScrolledWindow::new();
+    overflow_scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
+    overflow_scroll.set_max_content_height(380);
+    overflow_scroll.set_propagate_natural_height(true);
+    overflow_scroll.set_child(Some(&other_choices));
+    other_popover.set_child(Some(&overflow_scroll));
     more_menu.set_popover(Some(&other_popover));
     let new_folder_name=Entry::builder().placeholder_text("Nome nuova cartella").build();
     new_folder_name.set_width_chars(22);
@@ -1868,10 +1904,6 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     view_choices.append(&inspector_toggle);
     view_choices.append(&hidden_toggle);
     view_choices.append(&images_toggle);
-    other_choices.append(&recursive_search_button);
-    other_choices.append(&mark);
-    other_choices.append(&unmark);
-    other_choices.append(&import_bookmarks);
     // Explorer order: titlebar tabs, address/navigation, then command bar.
     root.append(&toolbar);
     root.append(&actions_scroll);
@@ -1979,11 +2011,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let rename_button = Button::with_label("Rinomina senza sovrascrivere");
     let rename_menu = gtk::MenuButton::new();
     rename_menu.add_css_class("files-command");
-    rename_menu.set_tooltip_text(Some("Rinomina i file selezionati senza sovrascrivere"));
-    let rename_caption = GtkBox::new(Orientation::Horizontal, 5);
-    rename_caption.append(&Image::from_icon_name("document-edit-symbolic"));
+    rename_menu.set_tooltip_text(Some("Rinomina (F2)"));
     rename_menu.add_css_class("files-command-icon");
-    rename_menu.set_child(Some(&rename_caption));
+    rename_menu.set_icon_name("document-edit-symbolic");
     let rename_choices = GtkBox::new(Orientation::Vertical, 6);
     rename_choices.add_css_class("files-command-menu");
     rename_choices.append(&Label::new(Some("Nuovo nome")));
@@ -1996,33 +2026,36 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let rename_popover = gtk::Popover::new();
     rename_popover.set_child(Some(&rename_choices));
     rename_menu.set_popover(Some(&rename_popover));
-    // Transfer safety explanation belongs under "Altro", not permanently
-    // occupying the preview pane. The underlying safe operations do not change.
-    let transfer_label = Label::new(Some("Trasferimenti locali sicuri"));
-    transfer_label.set_xalign(0.0);
-    transfer_label.add_css_class("files-title");
-    other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
-    other_choices.append(&transfer_label);
-    let copy_button = action_icon_button("Copia", "edit-copy-symbolic", "Copia la selezione");
-    let cut_button = action_icon_button("Taglia", "edit-cut-symbolic", "Taglia la selezione");
-    let paste_button = action_icon_button("Incolla", "edit-paste-symbolic", "Incolla nella cartella");
-    let trash_button = action_icon_button("Elimina", "user-trash-symbolic", "Sposta nel Cestino");
+    let rename_focus=rename_name.clone();
+    rename_popover.connect_map(move |_|{rename_focus.grab_focus();});
+
+    let copy_button=file_command_button("Copia","edit-copy-symbolic","Copia la selezione (Ctrl+C)",false);
+    let cut_button=file_command_button("Taglia","edit-cut-symbolic","Taglia la selezione (Ctrl+X)",true);
+    let paste_button=file_command_button("Incolla","edit-paste-symbolic","Incolla nella cartella (Ctrl+V)",false);
+    let trash_button=file_command_button("Sposta nel Cestino","user-trash-symbolic","Eliminazione recuperabile (Canc)",true);
     trash_button.add_css_class("files-trash");
-    trash_button.set_tooltip_text(Some("Elimina in modo recuperabile tramite il Cestino del sistema"));
-    // File operations remain wired to the same handlers; surface them in the
-    // adaptive actions bar rather than hiding them behind the inspector.
-    let divider=gtk::Separator::new(Orientation::Vertical);divider.add_css_class("files-command-divider");actions.append(&divider);
-    for button in [&cut_button, &copy_button, &paste_button] {
-        actions.append(button);
-    }
+    actions.append(&copy_button);
+    actions.append(&paste_button);
     actions.append(&rename_menu);
-    actions.append(&trash_button);
-    let divider=gtk::Separator::new(Orientation::Vertical);divider.add_css_class("files-command-divider");actions.append(&divider);
+    let spacer=GtkBox::new(Orientation::Horizontal,0);
+    spacer.set_hexpand(true);
+    actions.append(&spacer);
     actions.append(&sort_menu);
     actions.append(&view_menu);
     actions.append(&more_menu);
-    let transfer_note = Label::new(Some("Copia pubblica file negli appunti GTK del sistema. Taglia resta interno a Melania e sposta solo sul filesystem locale, senza sovrascritture."));
+    other_choices.append(&cut_button);
+    other_choices.append(&trash_button);
+    other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
+    other_choices.append(&refresh_button);
+    other_choices.append(&home_button);
+    other_choices.append(&recursive_search_button);
+    other_choices.append(&gtk::Separator::new(Orientation::Horizontal));
+    other_choices.append(&mark);
+    other_choices.append(&unmark);
+    other_choices.append(&import_bookmarks);
+    let transfer_note=Label::new(Some("Taglia sposta i file solo in Melania, senza sovrascrivere."));
     transfer_note.set_wrap(true);
+    transfer_note.set_max_width_chars(32);
     transfer_note.set_xalign(0.0);
     transfer_note.add_css_class("files-info");
     other_choices.append(&transfer_note);
@@ -2066,7 +2099,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         visible_paths: Rc::new(RefCell::new(Vec::new())),
         tile_buttons: Rc::new(RefCell::new(Vec::new())),
         tiles, list_mode: Rc::new(Cell::new(true)), list_header: list_header.clone(),
-        preview_icon, preview_heading, location, status, preview, preview_image, search,
+        preview_icon, preview_heading, location, location_caption, location_button, location_switch,
+        status, preview, preview_image, search,
         back: Rc::new(RefCell::new(Vec::new())),
         forward: Rc::new(RefCell::new(Vec::new())),
         show_hidden: Rc::new(Cell::new(false)),
@@ -2189,15 +2223,34 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         let typed = entry.text().to_string();
         let typed = typed.trim();
         if typed.contains("://") {
+            state.location_switch.set_visible_child_name("browse");
+            entry.set_text(&state.current.borrow().display().to_string());
             (state.open_remote)(typed.to_string());
+            return;
+        }
+        if typed.is_empty() {
+            state.status.set_text("Digita un percorso prima di aprirlo.");
             return;
         }
         let target = if let Some(tail) = typed.strip_prefix("~/") { home().join(tail) }
             else if typed.starts_with('/') { PathBuf::from(typed) }
             else { state.current.borrow().join(typed) };
-        if target.is_dir() { navigate(&state, target, true); }
-        else { state.status.set_text("Percorso non valido o non locale: nessuna navigazione effettuata."); }
+        if target.is_dir() {
+            state.location_switch.set_visible_child_name("browse");
+            navigate(&state, target, true);
+            state.location_button.grab_focus();
+        } else { state.status.set_text("Percorso non valido o non locale: nessuna navigazione effettuata."); }
     });
+    let discard=gtk::EventControllerKey::new();
+    let state=browser.clone();
+    discard.connect_key_pressed(move |_,key,_,_| {
+        if key!=gdk::Key::Escape {return glib::Propagation::Proceed;}
+        state.location.set_text(&state.current.borrow().display().to_string());
+        state.location_switch.set_visible_child_name("browse");
+        state.location_button.grab_focus();
+        glib::Propagation::Stop
+    });
+    browser.location.add_controller(discard);
     let state=browser.clone();
     create_blank.connect_clicked(move |_| {
         let name = new_file_name.text().trim().to_string();
@@ -2525,6 +2578,8 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let do_refresh = refresh_button.clone();
     let do_search = browser.search.clone();
     let do_location = browser.location.clone();
+    let location_edit = browser.location_switch.clone();
+    let rename_controls=rename_menu.clone();
     let do_hidden = hidden_toggle.clone();
     let do_copy = copy_button.clone();
     let do_cut = cut_button.clone();
@@ -2545,13 +2600,14 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
         if mods.contains(gdk::ModifierType::ALT_MASK) && key == gdk::Key::Return {
             do_properties.emit_clicked(); return glib::Propagation::Stop;
         }
-        if key == gdk::Key::F2 { do_rename.grab_focus(); return glib::Propagation::Stop; }
+        if key == gdk::Key::F2 { rename_controls.popup(); return glib::Propagation::Stop; }
         // Do not steal text editing shortcuts from the search, location or
         // rename entry. Ctrl+C/X/V there must still work on selected text.
-        let typing = do_search.has_focus() || do_location.has_focus() || do_rename.has_focus();
+        let typing = [&do_search,&do_location,&do_rename].iter()
+            .any(|entry|entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN));
         if mods.contains(gdk::ModifierType::CONTROL_MASK) {
             if key == gdk::Key::f { do_search.grab_focus(); return glib::Propagation::Stop; }
-            if key == gdk::Key::l { do_location.grab_focus(); do_location.select_region(0,-1); return glib::Propagation::Stop; }
+            if key == gdk::Key::l { begin_location_edit(&location_edit,&do_location); return glib::Propagation::Stop; }
             if key == gdk::Key::h { do_hidden.set_active(!do_hidden.is_active()); return glib::Propagation::Stop; }
             if !typing {
                 if key == gdk::Key::a {
