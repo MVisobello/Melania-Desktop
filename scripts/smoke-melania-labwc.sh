@@ -399,20 +399,27 @@ def request(command):
             if not chunk: break
             response.extend(chunk)
             assert len(response)<=128*1024,"oversized taskbar reply"
+        if command == "LIST" and response == b"ERR\tElenco finestre Wayland non disponibile\nEND\n":
+            return None
         assert response.startswith(b"OK\n") and response.endswith(b"END\n"), response
         return response.decode("ascii")
 def probe_ids():
+    snapshot=request("LIST")
+    if snapshot is None: return None
     result=[]
-    for row in request("LIST").splitlines():
+    for row in snapshot.splitlines():
         fields=row.split("\t")
         if len(fields)==6 and fields[0]=="WINDOW" and fields[4]==title:
             result.append(int(fields[1]))
     return result
-assert not probe_ids(), "unexpected pre-existing probe window"
+assert probe_ids() == [], "pre-launch Wayland snapshot missing or probe window already present"
 client=subprocess.Popen(["xterm","-title",title,"-name","melania-x11-probe","-e","sleep","60"],
                         env=client_env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 try:
     deadline=time.monotonic()+12
+    # The first client lazily starts XWayland. Its startup can briefly
+    # stall wlrctl. Keep the existing mapping deadline without treating
+    # unavailable snapshots as success.
     while True:
         ids=probe_ids()
         if ids: break
@@ -423,8 +430,10 @@ try:
     print("MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true",flush=True)
     request(f"CLOSE {ids[0]}")
     deadline=time.monotonic()+8
-    while probe_ids() or client.poll() is None:
-        assert time.monotonic()<deadline, "X11 client did not close"
+    # An unavailable list is not an empty list. Require a successful fresh
+    # compositor snapshot and real process exit. Never retry CLOSE.
+    while probe_ids() != [] or client.poll() is None:
+        assert time.monotonic()<deadline, "X11 process or Wayland toplevel did not close"
         time.sleep(.15)
     print("MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true",flush=True)
 finally:

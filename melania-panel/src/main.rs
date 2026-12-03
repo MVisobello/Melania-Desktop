@@ -1662,10 +1662,21 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
     // on a bounded background worker: GTK only receives owned WindowInfo.
     let (sender,receiver)=std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
+        let mut missed_polls=0u8;
         loop {
             let snapshot=poll_path.as_ref().and_then(|endpoint|
                 control_request(endpoint,WindowCommand::List).ok());
-            if sender.send(snapshot).is_err(){break;}
+            if snapshot.is_some() {
+                missed_polls=0;
+                if sender.send(snapshot).is_err(){break;}
+            } else {
+                // A failed roundtrip is not an empty desktop. Keep the
+                // buttons across one missed poll; actions still require a
+                // fresh backend snapshot. Clear them on sustained failure.
+                missed_polls=missed_polls.saturating_add(1);
+                if (missed_polls>=2 || poll_path.is_none()) &&
+                    sender.send(None).is_err(){break;}
+            }
             thread::sleep(Duration::from_millis(400));
         }
     });
