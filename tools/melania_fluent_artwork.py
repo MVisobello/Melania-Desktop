@@ -24,8 +24,8 @@ ALIASES = {
     'public': 'folder-public folder-publicshare folder-shared',
     'recent': 'document-open-recent folder-recent user-recent recent',
     'favorites': 'user-bookmarks folder-bookmarks folder-favorites emblem-favorite starred',
-    'trash': 'user-trash user-trash-symbolic',
-    'trash-full': 'user-trash-full user-trash-full-symbolic',
+    'trash': 'user-trash user-trash-symbolic trash-empty',
+    'trash-full': 'user-trash-full user-trash-full-symbolic gnome-stock-trash-full xfce-trash-full',
     'computer': 'computer computer-desktop video-display display',
     'laptop': 'computer-laptop computer-notebook',
     'system-disk': 'drive-harddisk drive-harddisk-system drive-harddisk-root',
@@ -204,10 +204,57 @@ def _home():
         '<rect x="29" y="52" width="8" height="8" rx="1" fill="#73CBF1"/>')
     return _svg(body,defs)
 
+def _recycle_bin(full: bool, compact: bool) -> str:
+    """Open glass bin, with an original dimensional drawing for each state."""
+    defs=(
+        '<linearGradient id="glass" x1="0%" y1="30%" x2="95%" y2="100%">'
+        '<stop stop-color="#D8F4FC" stop-opacity=".85"/>'
+        '<stop offset=".35" stop-color="#9ED7EF" stop-opacity=".38"/>'
+        '<stop offset=".64" stop-color="#DEFBFF" stop-opacity=".48"/>'
+        '<stop offset="1" stop-color="#4F9AC5" stop-opacity=".73"/></linearGradient>'
+        + _grad('rim','#F0FCFF','#9CD5E9','#4E94B8')
+        + _grad('bottom','#95CFEB','#B0ECF8','#4F93BB')
+        + _grad('paper','#FFFFFF','#E9F7FD','#AAC9DB')
+        + _grad('mark','#5BD6FC','#267EB8','#135986')
+    )
+    outline='M20 31C20 24 32 19 48 19s28 5 28 12L69 77c-1 6-10 10-21 10s-20-4-21-10Z'
+    body=_shadow(48,88,25)+(
+        f'<path d="{outline}" fill="url(#glass)" stroke="#518AAC" stroke-width="2.1"/>'
+        '<ellipse cx="48" cy="31" rx="27" ry="11" fill="#287399" opacity=".29"/>'
+        '<ellipse cx="48" cy="77" rx="20" ry="8" fill="url(#bottom)" opacity=".8"/>'
+    )
+    if full:
+        body+=(
+            '<path d="m25 33-1-12 8-11 13 3 6 14-9 10Z" fill="url(#paper)" stroke="#7BA5C1" stroke-width="1.5"/>'
+            '<path d="m46 32-2-15 9-9 15 3 5 17-11 11Z" fill="url(#paper)" stroke="#7BA5C1" stroke-width="1.5"/>'
+            '<path d="m37 43-5-14 8-12 14-3 9 10 5 16-15 7Z" fill="url(#paper)" stroke="#7BA5C1" stroke-width="1.5"/>'
+            '<path d="m40 17 6 8 8-11m-21 15 13-4 9 5 8-6m-36-3 7 3m20-13 5 6 9-6"'
+            ' fill="none" stroke="#88ACC6" stroke-width="1.4"/>'
+        )
+    else:
+        body+=('<path d="M25 29c5 7 15 9 23 9s18-2 23-9" fill="none" stroke="#C9F0FC" stroke-width="1.6" opacity=".78"/>')
+    # Front wall stays translucent: the empty base or the paper shows through.
+    body+=(
+        '<path d="M20 31c4 7 14 12 28 12s24-5 28-12l-7 46c-1 6-10 10-21 10s-20-4-21-10Z"'
+        ' fill="url(#glass)" stroke="#5998BA" stroke-width="1.5"/>'
+        '<path d="M21 32c3 7 14 12 27 12s24-5 27-12" fill="none" stroke="#F0FCFF" stroke-width="2.2" stroke-linecap="round"/>'
+        '<path d="M27 44l5 31M69 44l-5 31" fill="none" stroke="#F1FDFF" stroke-width="2" opacity=".8" stroke-linecap="round"/>'
+        '<path d="M29 79c5 4 12 6 19 6s14-2 19-6" fill="none" stroke="#D6F8FF" stroke-width="1.6"/>'
+        '<path d="M20 30c2-7 15-12 28-12s26 5 28 12" fill="none" stroke="url(#rim)" stroke-width="1.8" opacity=".95"/>'
+    )
+    if not compact:
+        body+=('<path d="M34 47l3 28M42 46l1 32M55 46l-1 32M62 47l-3 28"'
+               ' fill="none" stroke="#5B9ABD" stroke-width="1" opacity=".52"/>')
+    # Three arrows are rotations of the same original segment.
+    arrow='<path d="M42 52q3-5 9-5h3v-4l8 7-8 7v-4h-3q-4 0-5 2Z" fill="url(#mark)"/>'
+    body+='<g>'+''.join(f'<g transform="rotate({turn} 49 61)">{arrow}</g>' for turn in (0,120,240))+'</g>'
+    return _svg(body,defs)
+
 def _simple_shape(kind,compact):
+    if kind in ('trash','trash-full'):
+        return _recycle_bin(kind=='trash-full',compact)
     bg={
       'recent':('#9FCDF6','#3C8BCB'), 'favorites':('#88BFF8','#2C72D0'),
-      'trash':('#EDF7FB','#9ABACE'), 'trash-full':('#EDF7FB','#9ABACE'),
       'computer':('#78D4FF','#107ABF'), 'laptop':('#78D4FF','#107ABF'),
       'system-disk':('#E5EDF3','#8AABBF'), 'disk':('#E5EDF3','#8AABBF'),
       'usb':('#E9F3F8','#8AAABC'), 'network':('#84CFEF','#2588BE'),
@@ -220,11 +267,6 @@ def _simple_shape(kind,compact):
         body+='<circle cx="48" cy="47" r="32" fill="url(#a)"/><circle cx="48" cy="47" r="25" fill="#F6FBFF"/><path d="M48 27v21l14 10" fill="none" stroke="#368AC6" stroke-width="6" stroke-linecap="round"/>'
     elif kind=='favorites':
         body+='<path d="m48 12 12 25 27 4-20 19 5 27-24-12-24 12 5-27-20-19 27-4Z" fill="url(#a)"/>'
-    elif kind.startswith('trash'):
-        body+=('<path d="M28 34h40l-4 45q-16 6-32 0Z" fill="url(#a)" stroke="#8AA6BB" stroke-width="2"/>'
-              '<path d="M23 30h50v8H23Z" fill="#B9CEDC"/><path d="M38 23h20" stroke="#839BAC" stroke-width="6" stroke-linecap="round"/>'
-              '<path d="M40 47v23M49 47v23M58 47v23" stroke="#92AABB" stroke-width="3"/>')
-        if kind=='trash-full': body+='<path d="m35 44 8-8 11 9 7-5v16H35Z" fill="#F3F8FE" stroke="#B0C3D0" stroke-width="2"/>'
     elif kind in ('computer','laptop'):
         body+=('<rect x="13" y="18" width="70" height="51" rx="5" fill="#B3CBDC"/>'
                '<rect x="17" y="22" width="62" height="42" rx="2" fill="url(#screen)"/>'
@@ -555,7 +597,7 @@ def _symbolic(kind, variant):
         'desktop':'<rect x="17" y="21" width="62" height="47" rx="4"/><path d="M48 69v10M33 79h30"/>',
         'home':'<path d="M16 46 48 19l32 27M26 43v35h44V43M40 78V55h16v23"/>',
         'trash':'<path d="M31 34h35l-5 43H35ZM25 34h47M39 24h19M43 46v21M55 46v21"/>',
-        'trash-full':'<path d="M31 34h35l-5 43H35ZM25 34h47M39 24h19M43 46v21M55 46v21"/>',
+        'trash-full':'<path d="M31 34h35l-5 43H35ZM25 34h47M39 24h19M41 49l7-7 9 8v15H41Z"/>',
         'computer':'<rect x="17" y="22" width="63" height="43" rx="4"/><path d="M48 66v10M33 76h30"/>',
         'server':'<rect x="30" y="16" width="38" height="63" rx="5"/><path d="M37 38h23M37 57h23"/>',
         'network':'<rect x="13" y="22" width="40" height="33" rx="3"/><rect x="43" y="45" width="40" height="33" rx="3"/>',
