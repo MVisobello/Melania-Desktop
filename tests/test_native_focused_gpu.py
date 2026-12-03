@@ -41,6 +41,10 @@ class NativeFocusedGpu(unittest.TestCase):
         case=GUEST.split("run_persistent_shm_resize_probe() (",1)[1].split("\n)",1)[0]
         self.assertIn("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE=YES_QEMU_VM",case)
         self.assertIn("MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM",case)
+        self.assertIn("MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM",case)
+        self.assertIn("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_ROLLBACK_JOINED=true",case)
+        self.assertNotIn("MELANIA_QEMU_CONTINUOUS_FRAMES=",case)
+        self.assertNotIn("MELANIA_NATIVE_QEMU_FRAME_TARGET=",case)
         self.assertIn("MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED=",case)
         self.assertIn("MELANIA_QEMU_PERSISTENT_SHM_RESIZE_CLIENT_PASS=true",case)
         self.assertIn("MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true",case)
