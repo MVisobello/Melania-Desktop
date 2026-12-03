@@ -40,6 +40,18 @@ class ClassicStartLayout(unittest.TestCase):
         self.assertIn('xdg_shortcut_directory(kind)',start)
         self.assertIn('Command::new("melania-settings").arg(page).spawn()',start)
 
+    def test_category_icons_keep_distinct_fallbacks_without_other_icon_themes(self):
+        for name,asset in [
+            ("applications-accessories","applications-accessories"),
+            ("applications-development","utilities-terminal"),
+            ("applications-internet","applications-internet"),
+            ("applications-system","applications-system"),
+            ("preferences-system","preferences-system"),
+        ]:
+            self.assertIn(f'"{name}" => include_bytes!("../../branding/Melania/64x64/apps/{asset}.png")',PANEL)
+        self.assertIn('let is_category=class=="melania-launcher-nav-item";',PANEL)
+        self.assertIn('packaged_core_app_icon(icon_name).unwrap_or_else',PANEL)
+
     def test_favorites_are_launchable_reorderable_and_bounded(self):
         model=(ROOT/"melania-panel/src/start_favorites.rs").read_text()
         self.assertIn('pub const LIMIT:usize=8;',model)

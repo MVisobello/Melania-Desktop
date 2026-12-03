@@ -165,6 +165,22 @@ fn packaged_core_app_icon(name: &str) -> Option<Image> {
         "org.melaniadesktop.Settings" => include_bytes!(
             "../../branding/Melania/64x64/apps/org.melaniadesktop.Settings.png"
         ),
+        "applications-accessories" => include_bytes!("../../branding/Melania/64x64/apps/applications-accessories.png"),
+        "preferences-desktop-accessibility" => include_bytes!("../../branding/Melania/64x64/apps/preferences-system-privacy.png"),
+        "applications-development" => include_bytes!("../../branding/Melania/64x64/apps/utilities-terminal.png"),
+        "applications-education" => include_bytes!("../../branding/Melania/64x64/apps/x-office-calendar.png"),
+        "applications-games" => include_bytes!("../../branding/Melania/64x64/apps/applications-games.png"),
+        "applications-graphics" => include_bytes!("../../branding/Melania/64x64/apps/applications-graphics.png"),
+        "applications-internet" => include_bytes!("../../branding/Melania/64x64/apps/applications-internet.png"),
+        "applications-multimedia" => include_bytes!("../../branding/Melania/64x64/apps/applications-multimedia.png"),
+        "applications-office" => include_bytes!("../../branding/Melania/64x64/apps/applications-office.png"),
+        "applications-science" => include_bytes!("../../branding/Melania/64x64/apps/accessories-calculator.png"),
+        "applications-system" => include_bytes!("../../branding/Melania/64x64/apps/applications-system.png"),
+        "applications-other" => include_bytes!("../../branding/Melania/64x64/apps/system-file-manager.png"),
+        "wine" => include_bytes!("../../branding/Melania/64x64/apps/system-software-install.png"),
+        "preferences-system" => include_bytes!("../../branding/Melania/64x64/apps/preferences-system.png"),
+        "system-software-update" => include_bytes!("../../branding/Melania/64x64/apps/system-software-update.png"),
+        "document-open-recent-symbolic" => include_bytes!("../../branding/Melania/64x64/apps/org.melaniadesktop.Files.png"),
         _ => return None,
     };
     match gdk::Texture::from_bytes(&glib::Bytes::from_static(bytes)) {
@@ -261,8 +277,13 @@ fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
         "org.melaniadesktop.Files" => "system-file-manager",
         _ => "application-x-executable",
     };
-    let icon=icon_with_fallback(icon_name,fallback);
-    icon.set_pixel_size(if class == "melania-shortcut" {18} else {27});
+    let is_category=class=="melania-launcher-nav-item";
+    let icon=if is_category && !gdk::Display::default().is_some_and(|display|
+        gtk::IconTheme::for_display(&display).has_icon(icon_name))
+    {
+        packaged_core_app_icon(icon_name).unwrap_or_else(||icon_with_fallback(icon_name,fallback))
+    }else{icon_with_fallback(icon_name,fallback)};
+    icon.set_pixel_size(if class == "melania-shortcut" || is_category {18} else {27});
     icon.add_css_class("melania-menu-app-icon");
     row.append(&icon);
     let caption = label(text, "melania-row-text");
