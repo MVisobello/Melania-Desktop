@@ -503,18 +503,18 @@ fn start_profile_avatar()->gtk::Widget {
                 let picture=Picture::for_paintable(&texture);
                 picture.set_content_fit(gtk::ContentFit::Cover);
                 picture.set_can_shrink(true);
-                picture.set_size_request(48,48);
+                picture.set_size_request(54,54);
                 return picture.upcast();
             }
         }
     }
     let fallback=Image::from_icon_name("avatar-default-symbolic");
-    fallback.set_pixel_size(34);
+    fallback.set_pixel_size(38);
     fallback.upcast()
 }
 
 fn start_window(app:&Application)->ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],486,480,0,"melania-start",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],486,484,0,"melania-start",0);
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_margin(Edge::Bottom,6);
     w.add_css_class("melania-start-surface");
@@ -524,7 +524,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     root.add_css_class("melania-panel");
     root.add_css_class("melania-start-panel");
     root.add_css_class("melania-launcher");
-    root.set_margin_top(30);
+    root.set_margin_top(34);
     let prefs=melania_config::load().unwrap_or_default();
     if prefs.high_contrast {root.add_css_class("high-contrast");}
     let light_controls=prefs.appearance_theme()=="light";
@@ -865,8 +865,8 @@ fn start_window(app:&Application)->ApplicationWindow {
     account.add_css_class("melania-start-profile");
     account.set_halign(gtk::Align::End);
     account.set_valign(gtk::Align::Start);
-    account.set_margin_end(26);
-    account.set_size_request(60,60);
+    account.set_margin_end(36);
+    account.set_size_request(68,68);
     account.set_tooltip_text(Some("Impostazioni utente"));
     account.set_child(Some(&start_profile_avatar()));
     let owner=w.downgrade();
