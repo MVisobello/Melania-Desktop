@@ -39,6 +39,21 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertIn('MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true', BRIDGE)
         self.assertIn('std::fs::File::from(presenter_fd)', BRIDGE)
 
+    def test_embedded_renderer_is_installed_only_after_fallible_startup(self):
+        startup=BRIDGE.split("fn stage_embedded_kms(", 1)[1].split(
+            "pub fn run()", 1
+        )[0]
+        self.assertIn("owner.duplicate_live_fd()?",startup)
+        self.assertIn('std::thread::Builder::new()',startup)
+        self.assertNotIn('std::thread::spawn(',startup)
+        for branch in startup.split("} else {"):
+            self.assertLess(branch.index("let worker=ContinuousKmsWorker::spawn"),
+                            branch.index("let presenter=thread.spawn"))
+        call=BRIDGE.index("let staged=stage_embedded_kms(owner,direct_gpu,&recovery)?;")
+        self.assertLess(call,BRIDGE.index("state.continuous_worker=Some(staged.worker)",call))
+        self.assertLess(call,BRIDGE.index("state.direct_gpu_sender=staged.gpu_sender",call))
+        self.assertLess(call,BRIDGE.index("integrated_thread=Some(staged.presenter)",call))
+
     def test_worker_completion_is_awaited_and_failure_is_fatal(self):
         self.assertIn('let outcome=join.join()', BRIDGE)
         self.assertIn('outcome.map_err(|e|format!("in-process KMS presenter failed: {e}"))?', BRIDGE)
