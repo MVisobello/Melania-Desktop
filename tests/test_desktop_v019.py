@@ -44,10 +44,15 @@ class Desktop019Integration(TestCase):
         self.assertIn("melania-folder-drop-ready", CSS)
 
     def test_context_menu_has_real_operations(self):
-        self.assertIn("gtk::Popover::new()", SURFACE)
-        self.assertIn('Button::with_label("Nuova cartella")', SURFACE)
-        self.assertIn('Button::with_label("Aggiorna desktop")', SURFACE)
-        self.assertIn('Button::with_label("Apri Melania Files")', SURFACE)
+        # Layer-shell background uses an in-surface menu, not an xdg_popup grab.
+        for token in ('overlay.add_overlay(&context)', 'menu_click.set_button(3)',
+                      'menu.set_visible(true)', 'context_stack.set_visible_child_name("main")',
+                      'context_row("Nuova cartella"', 'create.connect_clicked',
+                      'create_unique_folder(&create_dir)', 'context_row("Aggiorna desktop"',
+                      'refresh.connect_clicked', 'reload_icons(&refresh_grid',
+                      'context_row("Apri Melania Files"', 'files.connect_clicked',
+                      'Command::new("melania-files").arg(&files_dir).spawn()'):
+            self.assertIn(token, SURFACE)
 
     def test_localized_start_menu_shortcuts(self):
         self.assertIn('arg(kind).output()', PANEL)

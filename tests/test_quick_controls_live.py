@@ -8,6 +8,14 @@ SERVICES=(ROOT/"melania-services/src/lib.rs").read_text()
 QUICK=PANEL.split("type QuickRefresh",1)[1].split("/// Metadata-only",1)[0]
 
 class QuickControls(unittest.TestCase):
+    def test_modern_layout_keeps_real_services(self):
+        for marker in ("melania-quick-tile","melania-quick-active","row.set_homogeneous(true)",
+                       "details.set_child(Some(&details_body))","melania-quick-sliders"):
+            self.assertIn(marker,QUICK)
+        for marker in ("melania-notifications-modern","Cancella tutto","notifications-clear",
+                       "CloseNotification"):
+            haystack=PANEL if marker!="CloseNotification" else (ROOT/"melania-notifyctl/src/main.rs").read_text()
+            self.assertIn(marker,haystack)
     def test_reads_and_writes_are_background_and_serialized_per_control(self):
         self.assertIn("quick_service_async",QUICK)
         self.assertEqual(QUICK.count("if busy.replace(true){return;}"),4)
@@ -64,7 +72,7 @@ class QuickControls(unittest.TestCase):
         self.assertIn("refreshers.push(dnd_refresh)",QUICK)
         self.assertIn("melania_notify_core::visible_unread_count(unread.unwrap_or(0),quiet)",PANEL)
         self.assertIn("badge.set_visible(visible>0)",PANEL)
-        self.assertIn("Non disturbare attivo · storico disponibile",PANEL)
+        self.assertIn("Avvisi silenziati",PANEL)
         self.assertNotIn("notifiche non ancora integrate",QUICK)
     def test_battery_is_read_only_and_refreshed_in_worker(self):
         self.assertIn('quick_service_async("battery",services::battery_status',QUICK)
@@ -93,7 +101,7 @@ class QuickControls(unittest.TestCase):
         self.assertEqual(tray.count("make_surface("),1)
     def test_unavailable_state_is_visible_and_retryable(self):
         self.assertIn("Non disponibile",QUICK)
-        self.assertIn("Stato da verificare",QUICK)
+        self.assertIn("Da verificare",QUICK)
         self.assertIn("set_tooltip_text(Some(&error.to_string()))",QUICK)
         self.assertIn("gtk::ScrolledWindow::new()",QUICK)
 

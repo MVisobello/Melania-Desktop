@@ -2,7 +2,9 @@
 
 No compositor, seat device, display manager or /usr/share file is touched.
 """
+from contextlib import redirect_stderr
 import importlib.util
+from io import StringIO
 import os
 import subprocess
 from pathlib import Path
@@ -106,6 +108,75 @@ class LabwcStandaloneSession(unittest.TestCase):
         self.assertFalse(any(call[2]=="close" for call in stub.calls))
         with self.assertRaises(RuntimeError):
             ipc.snapshot(refresh=True)
+
+    def test_snapshot_failure_diagnostics_are_bounded_and_do_not_leak_titles(self):
+        def runner(args, **kw):
+            nonlocal calls
+            calls += 1
+            if calls <= 3:
+                raise subprocess.TimeoutExpired(args, kw["timeout"],
+                                                output="Private tab")
+            if calls == 4:
+                return SimpleNamespace(returncode=7, stdout="Private tab",
+                                       stderr="Private diagnostic")
+            raise FileNotFoundError(2, "Private helper path")
+        calls = 0
+        ipc = bridge.Bridge(runner)
+        output = StringIO()
+        with redirect_stderr(output):
+            for now in (100, 101, 111, 112, 113):
+                with patch.object(bridge.time, "monotonic", return_value=now):
+                    self.assertTrue(ipc.dispatch(b"LIST\n").startswith(b"ERR\t"))
+        self.assertEqual(output.getvalue().splitlines(), [
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=timeout",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=timeout",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=exit code=7",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=spawn code=2",
+        ])
+
+    def test_delayed_live_listing_has_time_without_reusing_stale_actions(self):
+        current = ["firefox: Live\n"]
+        calls = []
+        now = [100.0]
+        def runner(args, **kw):
+            calls.append(args[2])
+            if args[2] == "list":
+                self.assertGreater(kw["timeout"], 0.30)
+                now[0] += 0.30
+                return SimpleNamespace(returncode=0, stdout=current[0])
+            self.fail("A window action must not reuse a stale listing")
+        ipc = bridge.Bridge(runner)
+        with patch.object(bridge.time, "monotonic", side_effect=lambda: now[0]):
+            self.assertIn(b"Live", ipc.dispatch(b"LIST\n"))
+            wid = ipc.rows[0][0]
+            current[0] = ""
+            self.assertTrue(ipc.dispatch(f"CLOSE {wid}\n".encode()).startswith(b"ERR\t"))
+        self.assertEqual(calls, ["list", "list"])
+
+    def test_snapshot_and_action_share_one_deadline(self):
+        now = [100.0]
+        spent = [0.0]
+        def runner(args, **kw):
+            if args[2] == "list":
+                now[0] += spent[0]
+                return SimpleNamespace(returncode=0, stdout="firefox: Live\n")
+            self.assertEqual(args[2], "close")
+            self.assertAlmostEqual(kw["timeout"], bridge.REQUEST_BUDGET - spent[0])
+            return SimpleNamespace(returncode=0, stdout="")
+        ipc = bridge.Bridge(runner)
+        with patch.object(bridge.time, "monotonic", side_effect=lambda: now[0]):
+            wid = ipc.snapshot()[0][0]
+            spent[0] = 0.50
+            self.assertEqual(ipc.dispatch(f"CLOSE {wid}\n".encode()), b"OK\nEND\n")
+            spent[0] = 0.71
+            self.assertTrue(ipc.dispatch(f"CLOSE {wid}\n".encode()).startswith(b"ERR\t"))
+
+    def test_snapshot_lock_contention_fails_without_executing_helper(self):
+        stub = StubRunner("firefox: Live\n")
+        ipc = bridge.Bridge(stub)
+        with ipc.lock:
+            self.assertTrue(ipc.dispatch(b"LIST\n").startswith(b"ERR\t"))
+        self.assertEqual(stub.calls, [])
 
     def test_unicode_escape_matches_rust_wire_protocol(self):
         self.assertEqual(bridge.escape("Caffè ☕ 100%"),
@@ -283,7 +354,11 @@ class LabwcStandaloneSession(unittest.TestCase):
         smoke=(ROOT/"scripts/smoke-melania-labwc.sh").read_text()
         self.assertIn('guest.split(".")[0] != host.split(".")[0]',smoke)
         self.assertIn('subprocess.Popen(["xterm","-title",title',smoke)
-        self.assertIn('while probe_ids() or client.poll() is None:',smoke)
+        self.assertIn('while probe_ids() != [] or client.poll() is None:',smoke)
+        x11=smoke.split("<<'PYX11'\n",1)[1].split("\nPYX11",1)[0]
+        self.assertIn('if snapshot is None: return None',x11)
+        self.assertIn('assert probe_ids() == []',x11)
+        self.assertEqual(x11.count('request(f"CLOSE '),1)
         ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
         for proof in ("MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true",
                       "MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true"):
@@ -308,6 +383,40 @@ class LabwcStandaloneSession(unittest.TestCase):
                         ci.index("bash scripts/smoke-melania-labwc.sh --installed-preview"))
         self.assertLess(ci.index("bash scripts/smoke-melania-labwc.sh --installed-preview"),
                         ci.index("\n          sudo apt-get remove -y melania-desktop-preview"))
+
+    def test_classic_context_and_remote_folder_contracts(self):
+        desktop=(ROOT/"melania-desktop-surface/src/main.rs").read_text()
+        files=(ROOT/"melania-files/src/main.rs").read_text()
+        panel=(ROOT/"melania-panel/src/main.rs").read_text()
+        self.assertIn("ApplicationFlags::HANDLES_COMMAND_LINE",files)
+        self.assertIn("create_files_window(app,Some(requested))",files)
+        self.assertIn('("Scrivania","user-desktop-symbolic","folder","DESKTOP")',panel)
+        for label in ("Visualizza","Ordina per","Aggiorna","Incolla","Nuovo",
+                      "Impostazioni schermo","Personalizza"):
+            self.assertIn(label,desktop)
+        self.assertIn("MELANIA_DESKTOP_CONTEXT_OPEN=true",desktop)
+        self.assertIn("overlay.add_overlay(&context)",desktop)
+        self.assertIn("create_new(true)",desktop)
+
+    def test_desktop_click_dismisses_all_shell_overlays_without_closing_apps(self):
+        desktop=(ROOT/"melania-desktop-surface/src/main.rs").read_text()
+        panel=(ROOT/"melania-panel/src/main.rs").read_text()
+        smoke=(ROOT/"scripts/smoke-melania-labwc.sh").read_text()
+        self.assertIn('socket.send_to(b"CLOSE_OVERLAYS",&panel)',desktop)
+        self.assertIn('widget.has_css_class("melania-desktop-icon")',desktop)
+        self.assertIn('["2s","wlrctl","toplevel","minimize","state:unminimized"]',desktop)
+        dismiss=panel.split('b"CLOSE_OVERLAYS" =>',1)[1].split('Ok(_)',1)[0]
+        self.assertIn("hide_start_surface(&open)",dismiss)
+        for name in ("quick","notifications","calendar"):
+            self.assertIn(f"hide_popup_surface(&{name})",dismiss)
+        self.assertIn('["xdotool","mousemove","900","30","click","1"]',smoke)
+        self.assertIn('find("minimized") and not find("unminimized")',smoke)
+        for path in (".github/workflows/mint22-labwc-deb.yml",
+                     ".github/workflows/labwc-deb-preview.yml",
+                     ".github/workflows/linux-verify.yml"):
+            ci=(ROOT/path).read_text()
+            self.assertIn("MELANIA_LABWC_REAL_DESKTOP_CLICK_PASS=true",ci)
+            self.assertIn("MELANIA_LABWC_REAL_DESKTOP_RESTORE_PASS=true",ci)
 
     def test_precompiled_labwc_artifact_covers_launcher_binaries_and_assets(self):
         ci=(ROOT/".github/workflows/linux-verify.yml").read_text()

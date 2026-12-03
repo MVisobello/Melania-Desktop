@@ -3,7 +3,7 @@ use std::{env, error::Error};
 use zbus::blocking::{Connection, Proxy};
 
 fn usage() {
-    eprintln!("Uso: melania-notifyctl unread | mark-read | close ID");
+    eprintln!("Uso: melania-notifyctl unread | mark-read | close ID | close-all ID...");
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -29,6 +29,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             let proxy = Proxy::new(&conn, "org.freedesktop.Notifications",
                 "/org/freedesktop/Notifications", "org.freedesktop.Notifications")?;
             let _: () = proxy.call("CloseNotification", &(id,))?;
+        }
+        "close-all" if (3..=102).contains(&args.len()) => {
+            // Validate the complete bounded request before changing any notice.
+            let ids=args[2..].iter().map(|arg|arg.parse::<u32>()).collect::<Result<Vec<_>,_>>()?;
+            if ids.contains(&0){return Err("ID non valido".into());}
+            let proxy = Proxy::new(&conn, "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications", "org.freedesktop.Notifications")?;
+            for id in ids {
+                let _: () = proxy.call("CloseNotification", &(id,))?;
+            }
         }
         _ => { usage(); std::process::exit(2); }
     }

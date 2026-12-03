@@ -45,3 +45,30 @@ window, .melania-desktop-root { background-color: #102b4d; }
 .melania-desktop-context button:hover { background: alpha(#4d9bef, 0.35); }
 /* A separate visual response for dropping onto a folder is essential for DnD. */
 .melania-icon-grid:drop(active) { background: alpha(#2b8cff, 0.06); }
+
+/* Compact Windows 11-inspired menu, scoped to the in-surface menu only. */
+.melania-desktop-context {
+  min-width: 248px; padding: 6px; border-radius: 12px;
+  background: #27292d; color: #f3f4f6; border: 1px solid #44474d;
+  box-shadow: 0 5px 16px rgba(0,0,0,.32);
+}
+.melania-desktop-context button.melania-context-row {
+  min-height: 30px; min-width: 222px; padding: 3px 9px;
+  border: 1px solid transparent; border-radius: 6px;
+  background: transparent; box-shadow: none; font-size: 13px;
+}
+.melania-desktop-context .melania-context-row label { color: #f3f4f6; }
+.melania-desktop-context .melania-context-row image { color: #c9d0d8; }
+.melania-desktop-context button.melania-context-row:hover,
+.melania-desktop-context button.melania-context-row:focus-visible { background: #3b3e44; }
+.melania-desktop-context separator { background: #494c51; min-height: 1px; margin: 3px 5px; }
+.melania-desktop-context .melania-context-back { font-weight: 600; }
+.melania-desktop-context checkbutton { padding: 8px; color: #f3f4f6; }
+.melania-desktop-context.melania-context-light { background: #fafafa; color: #202124; border-color: #dadce0; }
+.melania-desktop-context.melania-context-light button.melania-context-row,
+.melania-desktop-context.melania-context-light .melania-context-row label,
+.melania-desktop-context.melania-context-light checkbutton { color: #202124; }
+.melania-desktop-context.melania-context-light .melania-context-row image { color: #454950; }
+.melania-desktop-context.melania-context-light button.melania-context-row:hover,
+.melania-desktop-context.melania-context-light button.melania-context-row:focus-visible { background: #e9ebee; }
+.melania-desktop-context.melania-context-light separator { background: #dce0e4; }

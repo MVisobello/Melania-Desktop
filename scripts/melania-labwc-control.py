@@ -21,6 +21,7 @@ import socket
 import socketserver
 import stat
 import subprocess
+import sys
 import threading
 import time
 
@@ -28,6 +29,19 @@ SAFE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 MAX_REQUEST = 64
 MAX_RESPONSE = 128 * 1024
 MAX_WINDOWS = 80
+SNAPSHOT_DIAGNOSTIC_INTERVAL = 10.0
+# wlrctl uses the live Wayland roundtrip; lazy XWayland startup can stall it.
+# Both lock acquisition and child processes fit inside the client IPC budget.
+REQUEST_BUDGET = 0.70
+SNAPSHOT_LOCK_BUDGET = 0.16
+SNAPSHOT_HELPER_BUDGET = 0.52
+ACTION_HELPER_BUDGET = 0.25
+
+def remaining(deadline: float, ceiling: float) -> float:
+    delay = min(deadline - time.monotonic(), ceiling)
+    if delay <= 0:
+        raise TimeoutError("Scadenza operazione Wayland")
+    return delay
 
 def escape(value: str) -> str:
     return "".join(chr(b) if b in SAFE else "%{:02X}".format(b)
@@ -71,17 +85,51 @@ class Bridge:
         self.next_id = 1
         self.cached_at = 0.0
         self.rows: list[tuple[int, str, str]] = []
+        self._snapshot_diagnostics: dict[str, float] = {}
 
-    def snapshot(self, refresh: bool = False) -> list[tuple[int, str, str]]:
-        with self.lock:
+    def _report_snapshot_failure(self, reason: str, code: int | None = None) -> None:
+        # Called with the snapshot lock held. Do not copy program output:
+        # either stream might contain private window titles.
+        now = time.monotonic()
+        last = self._snapshot_diagnostics.get(reason)
+        if last is not None and now - last < SNAPSHOT_DIAGNOSTIC_INTERVAL:
+            return
+        self._snapshot_diagnostics[reason] = now
+        detail = f" code={code}" if code is not None else ""
+        print(f"MELANIA_LABWC_TOPLEVEL_LIST_FAILURE={reason}{detail}",
+              file=sys.stderr, flush=True)
+
+    def snapshot(self, refresh: bool = False, *,
+                 deadline: float | None = None) -> list[tuple[int, str, str]]:
+        if deadline is None:
+            deadline = time.monotonic() + REQUEST_BUDGET
+        if not self.lock.acquire(timeout=remaining(deadline, SNAPSHOT_LOCK_BUDGET)):
+            raise TimeoutError("Lettura finestre Wayland occupata")
+        try:
             if not refresh and time.monotonic() - self.cached_at < 0.25:
                 return list(self.rows)
-            result = self.run(["wlrctl", "toplevel", "list"],
-                              capture_output=True, text=True, timeout=0.22,
-                              check=False)
+            try:
+                result = self.run(["wlrctl", "toplevel", "list"],
+                                  capture_output=True, text=True,
+                                  timeout=remaining(deadline, SNAPSHOT_HELPER_BUDGET),
+                                  check=False)
+            except subprocess.TimeoutExpired:
+                self._report_snapshot_failure("timeout")
+                raise
+            except TimeoutError:
+                self._report_snapshot_failure("deadline")
+                raise
+            except OSError as exc:
+                self._report_snapshot_failure("spawn", exc.errno)
+                raise
             if result.returncode:
+                self._report_snapshot_failure("exit", result.returncode)
                 raise RuntimeError("Impossibile leggere le finestre Wayland di labwc")
-            listed = parse_list(result.stdout)
+            try:
+                listed = parse_list(result.stdout)
+            except RuntimeError:
+                self._report_snapshot_failure("overflow")
+                raise
             previous_counts = Counter((app, title) for _, app, title in self.rows)
             next_counts = Counter(listed)
             # wlrctl exposes text selectors, not stable toplevel handles.
@@ -106,6 +154,8 @@ class Bridge:
             self.rows = current
             self.cached_at = time.monotonic()
             return list(current)
+        finally:
+            self.lock.release()
 
     def dispatch(self, raw: bytes) -> bytes:
         if not raw.endswith(b"\n") or len(raw) > MAX_REQUEST or b"\n" in raw[:-1]:
@@ -137,8 +187,9 @@ class Bridge:
         action, wid = matched.group(1), int(matched.group(2))
         if action == "PREVIEW":
             return error("Miniature non disponibili con labwc")
+        deadline = time.monotonic() + REQUEST_BUDGET
         try:
-            rows = self.snapshot(refresh=True)
+            rows = self.snapshot(refresh=True, deadline=deadline)
         except (OSError, subprocess.TimeoutExpired, RuntimeError):
             return error("Finestre Wayland non disponibili")
         selected = [(app, title) for ident, app, title in rows if ident == wid]
@@ -152,7 +203,8 @@ class Bridge:
         try:
             result = self.run(["wlrctl", "toplevel", operation,
                                "app_id:" + app, "title:" + title],
-                              capture_output=True, text=True, timeout=0.25,
+                              capture_output=True, text=True,
+                              timeout=remaining(deadline, ACTION_HELPER_BUDGET),
                               check=False)
         except (OSError, subprocess.TimeoutExpired):
             return error("Comando Wayland scaduto")
