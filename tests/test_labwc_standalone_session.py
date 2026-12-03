@@ -2,7 +2,9 @@
 
 No compositor, seat device, display manager or /usr/share file is touched.
 """
+from contextlib import redirect_stderr
 import importlib.util
+from io import StringIO
 import os
 import subprocess
 from pathlib import Path
@@ -106,6 +108,32 @@ class LabwcStandaloneSession(unittest.TestCase):
         self.assertFalse(any(call[2]=="close" for call in stub.calls))
         with self.assertRaises(RuntimeError):
             ipc.snapshot(refresh=True)
+
+    def test_snapshot_failure_diagnostics_are_bounded_and_do_not_leak_titles(self):
+        def runner(args, **kw):
+            nonlocal calls
+            calls += 1
+            if calls <= 3:
+                raise subprocess.TimeoutExpired(args, kw["timeout"],
+                                                output="Private tab")
+            if calls == 4:
+                return SimpleNamespace(returncode=7, stdout="Private tab",
+                                       stderr="Private diagnostic")
+            raise FileNotFoundError(2, "Private helper path")
+        calls = 0
+        ipc = bridge.Bridge(runner)
+        output = StringIO()
+        with redirect_stderr(output):
+            with patch.object(bridge.time, "monotonic",
+                              side_effect=[100, 100, 101, 101, 111, 111, 112, 112, 113, 113]):
+                for _ in range(5):
+                    self.assertTrue(ipc.dispatch(b"LIST\n").startswith(b"ERR\t"))
+        self.assertEqual(output.getvalue().splitlines(), [
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=timeout",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=timeout",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=exit code=7",
+            "MELANIA_LABWC_TOPLEVEL_LIST_FAILURE=spawn code=2",
+        ])
 
     def test_unicode_escape_matches_rust_wire_protocol(self):
         self.assertEqual(bridge.escape("Caffè ☕ 100%"),

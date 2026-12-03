@@ -21,6 +21,7 @@ import socket
 import socketserver
 import stat
 import subprocess
+import sys
 import threading
 import time
 
@@ -28,6 +29,7 @@ SAFE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 MAX_REQUEST = 64
 MAX_RESPONSE = 128 * 1024
 MAX_WINDOWS = 80
+SNAPSHOT_DIAGNOSTIC_INTERVAL = 10.0
 
 def escape(value: str) -> str:
     return "".join(chr(b) if b in SAFE else "%{:02X}".format(b)
@@ -71,17 +73,42 @@ class Bridge:
         self.next_id = 1
         self.cached_at = 0.0
         self.rows: list[tuple[int, str, str]] = []
+        self._snapshot_diagnostics: dict[str, float] = {}
+
+    def _report_snapshot_failure(self, reason: str, code: int | None = None) -> None:
+        # Called with the snapshot lock held. Do not copy program output:
+        # either stream might contain private window titles.
+        now = time.monotonic()
+        last = self._snapshot_diagnostics.get(reason)
+        if last is not None and now - last < SNAPSHOT_DIAGNOSTIC_INTERVAL:
+            return
+        self._snapshot_diagnostics[reason] = now
+        detail = f" code={code}" if code is not None else ""
+        print(f"MELANIA_LABWC_TOPLEVEL_LIST_FAILURE={reason}{detail}",
+              file=sys.stderr, flush=True)
 
     def snapshot(self, refresh: bool = False) -> list[tuple[int, str, str]]:
         with self.lock:
             if not refresh and time.monotonic() - self.cached_at < 0.25:
                 return list(self.rows)
-            result = self.run(["wlrctl", "toplevel", "list"],
-                              capture_output=True, text=True, timeout=0.22,
-                              check=False)
+            try:
+                result = self.run(["wlrctl", "toplevel", "list"],
+                                  capture_output=True, text=True, timeout=0.22,
+                                  check=False)
+            except subprocess.TimeoutExpired:
+                self._report_snapshot_failure("timeout")
+                raise
+            except OSError as exc:
+                self._report_snapshot_failure("spawn", exc.errno)
+                raise
             if result.returncode:
+                self._report_snapshot_failure("exit", result.returncode)
                 raise RuntimeError("Impossibile leggere le finestre Wayland di labwc")
-            listed = parse_list(result.stdout)
+            try:
+                listed = parse_list(result.stdout)
+            except RuntimeError:
+                self._report_snapshot_failure("overflow")
+                raise
             previous_counts = Counter((app, title) for _, app, title in self.rows)
             next_counts = Counter(listed)
             # wlrctl exposes text selectors, not stable toplevel handles.
