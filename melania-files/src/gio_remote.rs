@@ -826,45 +826,76 @@ fn open_bookmarks_dialog(remote:&Remote){
     window.present();
 }
 
+fn command_menu(label: &str, icon: Option<&str>, content: &GtkBox, scroll: bool) -> gtk::MenuButton {
+    let menu = gtk::MenuButton::new();
+    menu.add_css_class("files-command");
+    menu.set_tooltip_text(Some(label));
+    if let Some(icon) = icon {
+        menu.add_css_class("files-command-icon");
+        menu.set_icon_name(icon);
+    } else {
+        menu.set_label(label);
+    }
+    content.add_css_class("files-command-menu");
+    let popover = gtk::Popover::new();
+    if scroll {
+        let scroller = ScrolledWindow::new();
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_max_content_height(360);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_child(Some(content));
+        popover.set_child(Some(&scroller));
+    } else {
+        popover.set_child(Some(content));
+    }
+    menu.set_popover(Some(&popover));
+    menu
+}
+
 pub fn create(initial:&str,tab_title:Label)->GtkBox {
     let root=GtkBox::new(Orientation::Vertical,0);
     let toolbar=GtkBox::new(Orientation::Horizontal,5);
     toolbar.add_css_class("files-toolbar");
+    toolbar.add_css_class("files-win11-navigation");
     let back=Button::from_icon_name("go-previous-symbolic");
     back.set_tooltip_text(Some("Indietro"));
     let next=Button::from_icon_name("go-next-symbolic");
     next.set_tooltip_text(Some("Avanti"));
     let up=Button::from_icon_name("go-up-symbolic");
     up.set_tooltip_text(Some("Cartella superiore"));
-    let reload=Button::from_icon_name("view-refresh-symbolic");
+    let reload=Button::with_label("Aggiorna");
     reload.set_tooltip_text(Some("Aggiorna"));
-    for b in [&back,&next,&up,&reload] {toolbar.append(b);}
-    let connect=Button::from_icon_name("network-server-symbolic");
+    for b in [&back,&next,&up] {toolbar.append(b);}
+    let connect=Button::with_label("Connetti al server");
     connect.set_tooltip_text(Some("Connetti al server con autenticazione GVfs (SMB/SFTP/WebDAV)"));
-    toolbar.append(&connect);
     let location=Entry::new();
     location.set_placeholder_text(Some("smb://server/condivisione, sftp://server/cartella…"));
     location.set_hexpand(true);
+    location.set_width_chars(12);
+    location.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("network-server-symbolic"));
+    location.add_css_class("files-win11-address");
+    location.set_tooltip_text(Some("Percorso di rete (Ctrl+L)"));
     toolbar.append(&location);
     let search=Entry::new();
     search.set_placeholder_text(Some("Filtra…"));
-    search.set_width_chars(16);
+    search.set_width_chars(12);
+    search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("system-search-symbolic"));
+    search.add_css_class("files-win11-search");
+    search.set_tooltip_text(Some("Filtra nella cartella corrente (Ctrl+F)"));
     toolbar.append(&search);
     let sort=gtk::DropDown::from_strings(&[
         "Nome","Ultima modifica","Dimensione","Tipo"]);
     sort.set_tooltip_text(Some("Ordina con i metadati GIO, cartelle sempre prima"));
     sort.set_selected(0);
-    toolbar.append(&sort);
-    let descending=gtk::CheckButton::with_label("↓");
+    let descending=gtk::CheckButton::with_label("Inverti");
     descending.set_tooltip_text(Some("Inverti ordinamento, mantenendo le cartelle in alto"));
-    toolbar.append(&descending);
     let show_hidden=gtk::CheckButton::with_label("Nascosti");
     show_hidden.set_tooltip_text(Some("Mostra file nascosti (Ctrl+H)"));
-    toolbar.append(&show_hidden);
     root.append(&toolbar);
 
     let actionbar=GtkBox::new(Orientation::Horizontal,6);
     actionbar.add_css_class("files-actions");
+    actionbar.add_css_class("files-win11-commandbar");
     let copy=Button::with_label("Copia");
     let paste=Button::with_label("Incolla");
     let rename_field=Entry::new();
@@ -895,29 +926,62 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
     let remove_bookmark=Button::with_label("− Preferito");
     let bookmarks=Button::with_label("Preferiti rete");
     let cancel=Button::with_label("Annulla operazione");
-    for button in [&copy,&paste] {actionbar.append(button);}
-    actionbar.append(&rename_field);
-    actionbar.append(&rename);
-    actionbar.append(&undo);
-    actionbar.append(&redo);
-    actionbar.append(&blank_field);
-    actionbar.append(&blank);
-    actionbar.append(&folder_field);
-    actionbar.append(&folder);
-    actionbar.append(&trash);
-    actionbar.append(&deep_search);
-    actionbar.append(&properties);
-    actionbar.append(&quicklook);
-    actionbar.append(&add_bookmark);
-    actionbar.append(&remove_bookmark);
-    actionbar.append(&bookmarks);
+    let create_choices = GtkBox::new(Orientation::Vertical, 6);
+    create_choices.append(&folder_field);
+    create_choices.append(&folder);
+    create_choices.append(&gtk::Separator::new(Orientation::Horizontal));
+    create_choices.append(&blank_field);
+    create_choices.append(&blank);
+    actionbar.append(&command_menu("Nuovo", None, &create_choices, false));
+
+    for button in [&copy, &paste] {
+        button.add_css_class("files-command");
+        actionbar.append(button);
+    }
+    let rename_choices = GtkBox::new(Orientation::Vertical, 6);
+    rename_choices.append(&rename_field);
+    rename_choices.append(&rename);
+    let rename_menu = command_menu("Rinomina", None, &rename_choices, false);
+    actionbar.append(&rename_menu);
+
+    let sort_choices = GtkBox::new(Orientation::Vertical, 6);
+    sort_choices.append(&sort);
+    sort_choices.append(&descending);
+    sort_choices.append(&show_hidden);
+    actionbar.append(&command_menu("Ordinamento e visualizzazione", Some("view-sort-ascending-symbolic"), &sort_choices, false));
+
+    let more_choices = GtkBox::new(Orientation::Vertical, 6);
+    let more_menu = command_menu("Altre operazioni di rete", Some("view-more-symbolic"), &more_choices, true);
+    for button in [&reload, &connect, &trash, &undo, &redo, &quicklook, &properties,
+        &deep_search, &add_bookmark, &remove_bookmark, &bookmarks] {
+        let menu = more_menu.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(menu) = menu.upgrade() {
+                menu.popdown();
+            }
+        });
+        more_choices.append(button);
+    }
+    actionbar.append(&more_menu);
+    cancel.add_css_class("files-command");
     actionbar.append(&cancel);
+
+    for (field, button) in [(&rename_field, &rename), (&folder_field, &folder), (&blank_field, &blank)] {
+        let submit = button.downgrade();
+        field.connect_activate(move |_| {
+            if let Some(submit) = submit.upgrade() {
+                submit.emit_clicked();
+            }
+        });
+    }
     let actions_scroll=ScrolledWindow::new();
     actions_scroll.set_policy(gtk::PolicyType::Automatic,gtk::PolicyType::Never);
     actions_scroll.set_child(Some(&actionbar));
     root.append(&actions_scroll);
 
     let scroll=ScrolledWindow::new();
+    // Match local file content: Aero applies to chrome, not to the list backdrop.
+    scroll.add_css_class("files-grid");
     scroll.set_vexpand(true);
     scroll.set_hexpand(true);
     let rows=GtkBox::new(Orientation::Vertical,2);
@@ -968,14 +1032,14 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
     // Explicit authentication only: never prompt or mount from a background
     // directory listing, keyboard focus or an untrusted URI.
     let ui=state.clone();
-    let connect_root=root.clone();
+    let connect_root=root.downgrade();
     connect.connect_clicked(move |_| {
         if ui.mount_cancel.borrow().is_some(){
             ui.status.set_text("Connessione già in corso. Puoi annullarla.");
             return;
         }
         let uri=ui.current.borrow().clone();
-        let window=connect_root.root()
+        let window=connect_root.upgrade().and_then(|root|root.root())
             .and_then(|root|root.downcast::<gtk::Window>().ok());
         let finished=ui.clone();
         match gio_mount::connect_uri(&uri,window.as_ref(),move |result|{
@@ -1266,18 +1330,20 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
     let quicklook_button=quicklook.clone();
     keyboard.connect_key_pressed(move |_,key,_,modifiers|{
         if key==gdk::Key::F5 {refresh_button.emit_clicked();return glib::Propagation::Stop;}
-        if key==gdk::Key::F3
-            && !location_entry.has_focus() && !search_entry.has_focus()
-            && !rename_entry.has_focus() && !blank_entry.has_focus()
-            && !folder_entry.has_focus(){
+        let is_editing=location_entry.has_focus() || search_entry.has_focus()
+            || rename_entry.has_focus() || blank_entry.has_focus() || folder_entry.has_focus();
+        if key==gdk::Key::F2 && !is_editing {
+            rename_menu.popup();
+            rename_entry.grab_focus();
+            rename_entry.select_region(0,-1);
+            return glib::Propagation::Stop;
+        }
+        if key==gdk::Key::F3 && !is_editing {
             quicklook_button.emit_clicked();
             return glib::Propagation::Stop;
         }
         if modifiers.contains(gdk::ModifierType::CONTROL_MASK){
             // Preserve ordinary GTK Entry editing shortcuts.
-            let is_editing=location_entry.has_focus() || search_entry.has_focus()
-                || rename_entry.has_focus() || blank_entry.has_focus()
-                || folder_entry.has_focus();
             if !is_editing && key==gdk::Key::z {
                 if modifiers.contains(gdk::ModifierType::SHIFT_MASK){
                     if redo_button.is_sensitive(){redo_button.emit_clicked();}
@@ -1290,7 +1356,7 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
             }
             if key==gdk::Key::l {location_entry.grab_focus();location_entry.select_region(0,-1);return glib::Propagation::Stop;}
             if key==gdk::Key::f {search_entry.grab_focus();return glib::Propagation::Stop;}
-            if !location_entry.has_focus() && !search_entry.has_focus(){
+            if !is_editing {
                 if key==gdk::Key::c {copy_button.emit_clicked();return glib::Propagation::Stop;}
                 if key==gdk::Key::v {paste_button.emit_clicked();return glib::Propagation::Stop;}
             }
@@ -1302,7 +1368,7 @@ pub fn create(initial:&str,tab_title:Label)->GtkBox {
         }
         if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
             && key==gdk::Key::a
-            && !location_entry.has_focus() && !search_entry.has_focus(){
+            && !is_editing {
             let visible=ui.visible_uris.borrow();
             let mut selected=ui.selected_paths.borrow_mut();
             selected.clear();
