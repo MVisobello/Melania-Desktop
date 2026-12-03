@@ -96,6 +96,15 @@ exit. The positive shutdown test remains unchanged. This covers the udev
 event path on a disposable VM; it does not physically unplug a monitor, switch
 VT or prove that a new lease can resume the same desktop.
 
+### Presenter startup boundary
+
+Starting the embedded presenter now builds its transport worker, optional
+GPU sender and Rust thread as a single staged result backed by a verified
+live lease. A thread creation failure drops the staged transport and leaves
+the outer bridge in charge of releasing the original lease. The bridge
+publishes the new resources only after startup succeeds. This factors the
+startup path for a future VT recovery; a started thread is not a verified
+first frame and does not authorize restoring client input after a pause.
 ### VM read-only seatd round trip
 
 The full native harness also drives the guest kernel from VT1 to VT2 and back
