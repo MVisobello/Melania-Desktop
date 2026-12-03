@@ -1,10 +1,13 @@
 //! Config persistence for Melania-specific preferences.
 //! System-wide device settings are deliberately not stored here.
+pub mod accent;
+use accent::Accent;
 use std::{fs, io, path::{Path, PathBuf}};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub dark_mode: bool,
     pub aero_glass: bool,
+    pub accent: Accent,
     pub animations: bool,
     pub snap_windows: bool,
     pub preview_windows: bool,
@@ -34,7 +37,7 @@ pub struct Preferences {
 }
 impl Default for Preferences {
     fn default() -> Self { Self {
-        dark_mode: false, aero_glass: true, animations: true,
+        dark_mode: false, aero_glass: true, accent: Accent::Blue, animations: true,
         snap_windows: true, preview_windows: true,
         do_not_disturb: false, blur_strength: 70, workspace_count: 4,
         group_windows: false, reduce_motion: false, high_contrast: false,
@@ -145,6 +148,7 @@ impl Preferences {
             match k {
                 "dark_mode" => if let Some(b) = as_bool() { prefs.dark_mode = b },
                 "aero_glass" => if let Some(b) = as_bool() { prefs.aero_glass = b },
+                "accent" => if let Some(a) = Accent::from_id(v) { prefs.accent = a },
                 "animations" => if let Some(b) = as_bool() { prefs.animations = b },
                 "snap_windows" => if let Some(b) = as_bool() { prefs.snap_windows = b },
                 "preview_windows" => if let Some(b) = as_bool() { prefs.preview_windows = b },
@@ -177,8 +181,8 @@ impl Preferences {
         prefs
     }
     pub fn to_text(&self) -> String { format!(
-        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\n",
-        self.dark_mode, self.aero_glass, self.animations, self.snap_windows,
+        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\naccent={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\n",
+        self.dark_mode, self.aero_glass, self.accent.id(), self.animations, self.snap_windows,
         self.preview_windows, self.do_not_disturb, self.blur_strength, self.workspace_count,
         self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme,
         self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_opacity,
@@ -275,6 +279,23 @@ mod tests {
         assert!(!p.dark_mode);
         assert_eq!(p.blur_strength, 70);
         assert!(p.animations);
+    }
+    #[test] fn accent_round_trips_independently_of_glass_and_theme() {
+        let mut p=Preferences::default();
+        p.blur_strength=68;
+        p.panel_opacity=74;
+        for accent in Accent::ALL {
+            p.accent=accent;
+            for theme in ["aero","light","dark"] {
+                assert!(p.set_appearance_theme(theme));
+                let loaded=Preferences::from_text(&p.to_text());
+                assert_eq!(loaded,p);
+                assert_eq!(loaded.blur_strength,68);
+                assert_eq!(loaded.panel_opacity,74);
+            }
+        }
+        assert_eq!(Preferences::from_text("accent=bad").accent,Accent::Blue);
+        assert_eq!(Preferences::from_text("aero_glass=true").accent,Accent::Blue);
     }
     #[test] fn aero_glass_band_is_exclusive_and_accessible() {
         let mut p=Preferences::default();

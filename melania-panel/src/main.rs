@@ -2378,7 +2378,12 @@ fn build(app:&Application){
         gtk_settings.set_property("gtk-application-prefer-dark-theme", preferences.dark_mode);
     }
     let css=gtk::CssProvider::new();css.load_from_data(include_str!("../assets/panel.css"));
-    if let Some(display)=gdk::Display::default(){gtk::style_context_add_provider_for_display(&display,&css,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);}
+    if let Some(display)=gdk::Display::default(){
+        gtk::style_context_add_provider_for_display(&display,&css,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        let accent_css=gtk::CssProvider::new();
+        accent_css.load_from_data(&melania_config::accent::stylesheet());
+        gtk::style_context_add_provider_for_display(&display,&accent_css,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION+2);
+    }
     eprintln!("MELANIA_PANEL_STAGE=start_begin");
     let start=start_window(app);
     let start_ready = startup.elapsed();

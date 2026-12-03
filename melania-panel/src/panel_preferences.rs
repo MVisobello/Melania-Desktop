@@ -58,11 +58,12 @@ fn install_opacity(provider:&gtk::CssProvider,prefs:&Preferences){
         // reflectance at the top is the Win7 glass highlight, but no shader
         // samples the scene behind this layer until the native blur pass lands.
         let top=(alpha+0.10).min(0.96);
+        let [(tr,tg,tb),(mr,mg,mb),(br,bg,bb)]=prefs.accent.panel_rgb();
         provider.load_from_data(&format!(
             "window.melania-theme-aero:not(.melania-high-contrast) .melania-bar {{ \
              background: linear-gradient(to bottom, \
-             rgba(84,151,215,{top:.3}) 0%, rgba(18,64,112,{alpha:.3}) 48%, \
-             rgba(6,31,67,{alpha:.3}) 100%); \
+             rgba({tr},{tg},{tb},{top:.3}) 0%, rgba({mr},{mg},{mb},{alpha:.3}) 48%, \
+             rgba({br},{bg},{bb},{alpha:.3}) 100%); \
              border-top: 1px solid rgba(245,252,255,0.79); \
              box-shadow: inset 0 1px rgba(255,255,255,0.75), \
              inset 0 8px 18px rgba(221,244,255,0.19), \
@@ -92,6 +93,8 @@ fn apply_preferences(
             surface.remove_css_class(class);
         }
         surface.add_css_class(&format!("melania-theme-{}",prefs.appearance_theme()));
+        for accent in melania_config::accent::Accent::ALL {surface.remove_css_class(&accent.css_class());}
+        surface.add_css_class(&prefs.accent.css_class());
         for band in ["glass-low","glass-medium","glass-high","glass-max"] {surface.remove_css_class(band);}
         if let Some(band)=prefs.aero_glass_band(){surface.add_css_class(band);}
         if prefs.high_contrast {surface.add_css_class("melania-high-contrast");}

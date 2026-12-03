@@ -3213,6 +3213,30 @@ fn files_initial_size(screen_width: i32, screen_height: i32) -> (i32, i32) {
     (width,height)
 }
 
+fn watch_files_accent(window:&ApplicationWindow,initial:melania_config::accent::Accent) {
+    window.add_css_class(&initial.css_class());
+    let Ok(path)=melania_config::config_path() else{return;};
+    let stamp=|path:&Path|fs::metadata(path).ok().and_then(|meta|meta.modified().ok());
+    let mut previous=stamp(&path);
+    let mut active=initial;
+    let weak=window.downgrade();
+    glib::timeout_add_local(Duration::from_millis(850),move ||{
+        let Some(window)=weak.upgrade() else{return glib::ControlFlow::Break;};
+        let now=stamp(&path);
+        if now!=previous {
+            if let Ok(p)=melania_config::Preferences::read_from(&path) {
+                if active!=p.accent {
+                    window.remove_css_class(&active.css_class());
+                    window.add_css_class(&p.accent.css_class());
+                    active=p.accent;
+                }
+                previous=now;
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
 fn create_files_window(app: &Application, explicitly_requested: Option<String>) {
     let startup_clock=Instant::now();
     install_files_ui_stall_probe();
@@ -3227,6 +3251,9 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     chrome_css.load_from_data(include_str!("../../branding/window-chrome-win7.css"));
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(&display, &chrome_css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+        let accent_css=gtk::CssProvider::new();
+        accent_css.load_from_data(&melania_config::accent::stylesheet());
+        gtk::style_context_add_provider_for_display(&display,&accent_css,gtk::STYLE_PROVIDER_PRIORITY_APPLICATION+3);
     }
     let screen = gdk::Display::default()
         .and_then(|display| display.monitors().item(0))
@@ -3240,6 +3267,7 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
         .default_width(initial_width).default_height(initial_height).build();
     window.add_css_class("melania-files-window");
     let appearance = melania_config::load().unwrap_or_default();
+    watch_files_accent(&window,appearance.accent);
     window.add_css_class(&format!("melania-theme-{}", appearance.appearance_theme()));
     if let Some(gtk_settings) = gtk::Settings::default() {
         gtk_settings.set_property("gtk-application-prefer-dark-theme", appearance.dark_mode);
