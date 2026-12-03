@@ -24,7 +24,7 @@ class StartSessionPrivacyContracts(unittest.TestCase):
     def test_recent_apps_only_successful_launches_and_no_commands_persisted(self):
         self.assertIn('start_history::record_launch(id);',self.panel)
         self.assertIn('start_history::recent()',self.panel)
-        self.assertIn('if let Some(id)=history_id.as_deref()',self.panel)
+        self.assertIn('if let Some(id)=self.id()',self.panel)
         self.assertIn('fn valid_id(id: &str)',self.history)
         self.assertIn('create_dir_all(parent)',self.history)
         self.assertIn('LIMIT: usize = 8',self.history)

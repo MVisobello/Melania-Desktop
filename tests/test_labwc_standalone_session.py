@@ -390,7 +390,7 @@ class LabwcStandaloneSession(unittest.TestCase):
         panel=(ROOT/"melania-panel/src/main.rs").read_text()
         self.assertIn("ApplicationFlags::HANDLES_COMMAND_LINE",files)
         self.assertIn("create_files_window(app,Some(requested))",files)
-        self.assertIn('("Scrivania","user-desktop-symbolic","folder","DESKTOP")',panel)
+        self.assertIn('("Scrivania","DESKTOP","user-desktop")',panel)
         for label in ("Visualizza","Ordina per","Aggiorna","Incolla","Nuovo",
                       "Impostazioni schermo","Personalizza"):
             self.assertIn(label,desktop)

@@ -28,7 +28,7 @@ class StartTrayDesignContracts(unittest.TestCase):
         self.assertNotIn('root.append(&heading);', panel)
         self.assertIn('mod session_actions;', panel)
         self.assertIn('confirm_session_action(', panel)
-        for phrase in ('melania-menu-app-icon', 'icon.set_pixel_size(27);',
+        for phrase in ('melania-favorite-tile', 'icon.set_pixel_size(if tile {42}else{27});',
                        '"org.melaniadesktop.Settings"',
                        '"org.melaniadesktop.Files"',
                        'MELANIA_SMOKE_OPEN_START'):
@@ -37,14 +37,14 @@ class StartTrayDesignContracts(unittest.TestCase):
                       '.melania-start-open',
                       '.melania-session-choices',
                       'melania-start-panel .melania-start-apps .melania-action',
-                      'melania-start-panel .melania-start-shortcuts'):
+                      'melania-launcher .melania-launcher-heading'):
             self.assertIn(label,css)
         self.assertIn('min-height: 47px;',css)
-        self.assertIn('scroll.set_max_content_height(302);',panel)
+        self.assertIn('scroll.set_max_content_height(290);',panel)
         self.assertIn('scroll.set_vexpand(false);',panel)
-        self.assertIn('body_scroll.set_max_content_height(452);',panel)
-        self.assertIn('body_scroll.set_vexpand(true);',panel)
-        self.assertIn('root.append(&body_scroll);',panel)
+        self.assertIn('scroll.set_max_content_height(290);',panel)
+        self.assertIn('body.set_vexpand(true);',panel)
+        self.assertIn('root.append(&body);',panel)
         self.assertIn('scroll.set_propagate_natural_height(true);',panel)
         self.assertIn('window.melania-theme-light .melania-start-panel',css)
         self.assertIn('window.melania-theme-dark .melania-start-panel',css)
@@ -56,7 +56,7 @@ class StartTrayDesignContracts(unittest.TestCase):
         for icon in DEFAULT_ICONS:
             with self.subTest(icon=icon):
                 self.assertIn(icon,TRAY)
-                self.assertIn(icon,panel)
+                if icon!="melania-tray-battery": self.assertIn(icon,panel)
                 for variant in ("light","dark"):
                     source=artwork(icon,"status",variant,22)
                     self.assertIsNotNone(source)
@@ -81,8 +81,10 @@ class StartTrayDesignContracts(unittest.TestCase):
         css=(ROOT/"melania-panel/assets/panel.css").read_text()
         self.assertIn('icon.set_pixel_size(22);',panel)
         self.assertIn('notice_icon.set_pixel_size(22);',panel)
-        for cls in ('melania-status-wifi','melania-status-bluetooth',
-                    'melania-status-volume','melania-status-battery'):
+        battery=(ROOT/"melania-panel/src/battery_indicator.rs").read_text()
+        self.assertIn('icon.set_pixel_size(22);',battery)
+        self.assertIn('melania-status-battery',battery)
+        for cls in ('melania-status-wifi','melania-status-bluetooth','melania-status-volume'):
             self.assertIn(cls,panel)
         self.assertIn('.melania-bar .melania-tray-button .melania-tray-symbol',css)
         self.assertIn('min-width: 22px;',css)

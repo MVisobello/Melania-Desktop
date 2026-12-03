@@ -68,11 +68,17 @@ pub fn stylesheet()->String {
         let _=writeln!(css,"{base} .melania-window-active, {base} .melania-window-group.melania-window-active > button {{ border-bottom-color: {soft}; }}");
         let _=writeln!(css,"{base}.melania-theme-light .melania-window-active, {base}.melania-theme-light .melania-window-group.melania-window-active > button {{ border-bottom-color: {strong}; }}");
         let _=writeln!(css,"{base} .files-top-tab.files-tab-active {{ box-shadow: inset 0 2px {strong}; }}");
-        // Keep the existing dark, readable contrast on flyouts.
+        // Start keeps the same alpha and dark contrast as the blue launcher.
+        // Use the darker flyout palette, not the bright panel highlight.
+        let launch_top=(
+            ((u16::from(mid.0)*3+u16::from(top.0))/4) as u8,
+            ((u16::from(mid.1)*3+u16::from(top.1))/4) as u8,
+            ((u16::from(mid.2)*3+u16::from(top.2))/4) as u8,
+        );
         let aero=format!("{base}.melania-theme-aero");
         let _=writeln!(css,
-            "{aero} .melania-start-shortcuts {{background: linear-gradient(to bottom,{},{});}}",
-            rgba(mid,0.94),rgba(bottom,0.97));
+            "{aero} .melania-start-panel.melania-launcher {{ background: linear-gradient(to bottom,{},{}); }}",
+            rgba(launch_top,0.94),rgba(bottom,0.94));
         for (band,alpha) in [("glass-low",0.96),("glass-medium",0.91),
                              ("glass-high",0.84),("glass-max",0.76)] {
             let _=writeln!(css,"{aero}.{band} .melania-panel.melania-quick-modern, {aero}.{band} .melania-panel.melania-notifications-modern, {aero}.{band} .melania-calendar-panel {{ background: linear-gradient(to bottom,{},{} 30%,{}); }}",
@@ -102,6 +108,17 @@ mod tests {
         assert!(!css.contains("melania-accent-blue"));
         for a in Accent::ALL.into_iter().skip(1) {assert!(css.contains(&a.css_class()));}
         assert!(css.contains(":not(.high-contrast):not(.melania-high-contrast)"));
+    }
+    #[test] fn launcher_accent_preserves_readable_aero_opacity() {
+        let css=stylesheet();
+        for accent in Accent::ALL.into_iter().skip(1) {
+            let rule=css.lines().find(|line|line.contains(&accent.css_class())
+                && line.contains(".melania-start-panel.melania-launcher")).unwrap();
+            assert!(rule.contains(".melania-theme-aero"));
+            assert!(rule.contains(":not(.high-contrast):not(.melania-high-contrast)"));
+            assert_eq!(rule.matches(",0.94)").count(),2);
+            assert!(!rule.contains("color:"));
+        }
     }
     #[test] fn alpha_stays_separate_from_color() {
         assert_eq!(rgba(Accent::Green.panel_rgb()[0],0.76),"rgba(83,159,123,0.76)");

@@ -83,12 +83,16 @@ class QuickControls(unittest.TestCase):
         self.assertIn('command("upower",&["-i","/org/freedesktop/UPower/devices/DisplayDevice"])',SERVICES)
     def test_tray_battery_is_periodic_nonblocking_and_not_fake(self):
         tray=PANEL.split("fn taskbar(",1)[1].split("fn install_start_hotkey_listener(",1)[0]
-        self.assertIn('quick_service_async("tray-battery",services::battery_status',tray)
-        self.assertIn("if tray_battery_busy.replace(true)",tray)
-        self.assertIn("glib::timeout_add_seconds_local(15,battery_poll)",tray)
-        self.assertIn('percent.set_text(&format!("{}%",info.percentage))',tray)
-        self.assertIn("Ok(None)|Err(_)=>{row.set_visible(false)",tray)
-        self.assertNotIn('("melania-tray-battery", "melania-status-battery")',tray)
+        battery=(ROOT/"melania-panel/src/battery_indicator.rs").read_text()
+        model=(ROOT/"melania-panel/src/battery_model.rs").read_text()
+        self.assertIn('status_row.append(&battery_indicator::new',tray)
+        self.assertIn('show_battery_percentage',tray)
+        self.assertIn('read_system_battery(Path::new(POWER_SUPPLY))',battery)
+        self.assertIn('thread::Builder::new()',battery)
+        self.assertIn('row.set_visible(false)',battery)
+        self.assertIn('info.icon_names()',battery)
+        self.assertIn('text.set_visible(always_show_percentage)',battery)
+        self.assertIn('System',model)
     def test_timed_preview_is_quiet_aware_and_uses_existing_layer(self):
         tray=PANEL.split("fn taskbar(",1)[1].split("fn install_start_hotkey_listener(",1)[0]
         self.assertIn("let suppress=quiet || center_open || snapshot.is_none()",tray)

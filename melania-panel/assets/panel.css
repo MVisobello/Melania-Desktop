@@ -798,20 +798,6 @@ window.melania-theme-light popover.melania-session-popup button.melania-session-
   border-radius: 0 9px 0 0;
   border-spacing: 1px;
 }
-.melania-start-panel .melania-start-user {
-  padding: 1px 5px 7px;
-  margin-bottom: 1px;
-  border-bottom: 1px solid #697f96;
-  border-spacing: 10px;
-}
-.melania-start-panel .melania-start-user image {
-  color: #f3f8ff;
-}
-.melania-start-panel .melania-start-user-name {
-  font-size: 14px;
-  font-weight: 650;
-  color: #f3f7ff;
-}
 .melania-start-panel .melania-start-shortcuts .melania-classic-link {
   min-height: 23px;
   padding: 1px 5px;
@@ -834,10 +820,6 @@ window.melania-theme-light popover.melania-session-popup button.melania-session-
   color: #d7e2ee;
   min-width: 16px;
   min-height: 16px;
-}
-.melania-start-panel .melania-classic-divider {
-  margin: 3px 5px;
-  background: #637b94;
 }
 .melania-start-panel .melania-start-footer {
   margin-top: 0;
@@ -885,19 +867,11 @@ window.melania-theme-light .melania-start-panel .melania-start-shortcuts {
   background: #e7edf5;
   border-left-color: #c5d1df;
 }
-window.melania-theme-light .melania-start-panel .melania-classic-link-text,
-window.melania-theme-light .melania-start-panel .melania-start-user-name {
+window.melania-theme-light .melania-start-panel .melania-classic-link-text {
   color: #30475d;
 }
-window.melania-theme-light .melania-start-panel .melania-classic-symbolic,
-window.melania-theme-light .melania-start-panel .melania-start-user image {
+window.melania-theme-light .melania-start-panel .melania-classic-symbolic {
   color: #607990;
-}
-window.melania-theme-light .melania-start-panel .melania-start-user {
-  border-bottom-color: #c4d2e0;
-}
-window.melania-theme-light .melania-start-panel .melania-classic-divider {
-  background: #ccd8e5;
 }
 window.melania-theme-light .melania-start-panel .melania-start-shortcuts .melania-classic-link:hover {
   background: #d4e4f6;
@@ -905,34 +879,9 @@ window.melania-theme-light .melania-start-panel .melania-start-shortcuts .melani
 }
 
 
-/* Compact Start: the account portrait is in the RIGHT column header;
- * the bottom row contains ONLY search and one power-menu control. */
-.melania-start-panel .melania-start-user {
-  padding: 3px 3px 8px;
-  margin-bottom: 3px;
-  min-height: 54px;
-  border-spacing: 8px;
-}
-.melania-start-panel .melania-start-user-name {
-  font-size: 13px;
-}
+/* Search and session power remain in the footer. */
 .melania-start-panel .melania-start-footer {
   border-spacing: 7px;
-}
-.melania-start-panel button.melania-account-orb {
-  min-width: 46px;
-  min-height: 46px;
-  padding: 7px;
-  border-radius: 999px;
-  background: #4b627b;
-  border: 1px solid #9bb5d0;
-  color: #f1f7fc;
-  box-shadow: inset 0 1px rgba(255,255,255,.22);
-}
-.melania-start-panel button.melania-account-orb:hover,
-.melania-start-panel button.melania-account-orb:focus-visible {
-  background: #5b7b9e;
-  border-color: #c4dfff;
 }
 .melania-start-panel menubutton.melania-power-icon-button > button {
   min-width: 42px;
@@ -953,15 +902,6 @@ window.melania-theme-light .melania-start-panel .melania-start-shortcuts .melani
   min-height: 38px;
   border-radius: 7px;
 }
-window.melania-theme-light .melania-start-panel button.melania-account-orb {
-  background: #e3edf8;
-  border-color: #a4bdd7;
-  color: #365570;
-}
-window.melania-theme-light .melania-start-panel button.melania-account-orb:hover {
-  background: #cddff2;
-  border-color: #84aacd;
-}
 window.melania-theme-light .melania-start-panel menubutton.melania-power-icon-button > button {
   background: #e9edf3;
   border-color: #d3dce6;
@@ -971,8 +911,7 @@ window.melania-theme-light .melania-start-panel menubutton.melania-power-icon-bu
   background: #d8e5f1;
 }
 
-/* The right-side links occupy the vertical column, like Windows 7, rather
- * than floating above a large unused panel. GTK's vexpand controls spacing. */
+/* Compact secondary links in the Start sidebar. */
 .melania-start-panel .melania-start-shortcuts .melania-classic-link {
   min-height: 27px;
 }
@@ -1400,3 +1339,146 @@ window.melania-theme-aero.glass-max:not(.melania-high-contrast) .melania-panel {
 window.melania-theme-aero:not(.melania-high-contrast) .melania-quick-modern button.melania-quick-tile { background: #345675; color: #f5f8ff; }
 window.melania-theme-aero:not(.melania-high-contrast) .melania-quick-modern button.melania-quick-active { background: #a4d5fb; color: #173a59; }
 window.melania-theme-aero:not(.melania-high-contrast) .melania-notifications-modern .melania-notice { background: #284868; }
+
+/* Unboxed app slots: reserve the click area but show the original artwork
+ * directly on the bar. The thin line communicates running/active without
+ * relying on a raised tile. GTK MenuButton has a separate inner button. */
+window .melania-bar:not(.high-contrast) button.melania-pin.melania-icon-only,
+window .melania-bar:not(.high-contrast) button.melania-window.melania-icon-only,
+window .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-icon-only,
+window .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-icon-only > button {
+  background: transparent;
+  border: 0;
+  border-radius: 2px;
+  box-shadow: none;
+  padding: 0 4px;
+  min-width: 42px;
+  min-height: 39px;
+}
+window .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-icon-only {
+  padding: 0;
+}
+window .melania-bar:not(.high-contrast) button.melania-pin.melania-icon-only,
+window .melania-bar:not(.high-contrast) button.melania-window.melania-icon-only,
+window .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-icon-only > button {
+  border-bottom: 2px solid transparent;
+}
+window .melania-bar:not(.high-contrast) button.melania-pin.melania-icon-only:hover,
+window .melania-bar:not(.high-contrast) button.melania-window.melania-icon-only:hover,
+window .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-icon-only > button:hover,
+window .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-icon-only > button:checked {
+  background: rgba(130,166,194,.23);
+}
+window .melania-bar:not(.high-contrast) button.melania-window.melania-icon-only,
+window .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-icon-only > button {
+  border-bottom-color: #9ab6cd;
+}
+window .melania-bar:not(.high-contrast) button.melania-window.melania-window-active.melania-icon-only,
+window .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-window-active.melania-icon-only > button {
+  border-bottom-color: #74caff;
+}
+window.melania-theme-light .melania-bar:not(.high-contrast) button.melania-window.melania-icon-only,
+window.melania-theme-light .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-icon-only > button {
+  border-bottom-color: #637a91;
+}
+window.melania-theme-light .melania-bar:not(.high-contrast) button.melania-window.melania-window-active.melania-icon-only,
+window.melania-theme-light .melania-bar:not(.high-contrast) menubutton.melania-window-group.melania-window-active.melania-icon-only > button {
+  border-bottom-color: #1762a8;
+}
+window.melania-theme-light .melania-bar button.melania-icon-only:focus-visible,
+window.melania-theme-light .melania-bar menubutton.melania-icon-only > button:focus-visible {
+  outline-color: #1762a8;
+  outline-offset: -2px;
+}
+.melania-bar .melania-taskbar-app-icon {
+  min-width: 34px;
+  min-height: 34px;
+}
+
+/* Linux places and system actions are distinct, top-aligned groups rather
+ * than stretching a list of Windows-style destinations to fill the menu. */
+.melania-start-panel .melania-start-shortcut-group { margin: 2px 0 9px; }
+.melania-start-panel .melania-start-shortcut-heading {
+  padding: 6px 5px 3px;
+  color: #e0efff;
+  font-size: 11px;
+  font-weight: 700;
+}
+.melania-start-panel .melania-start-shortcuts .melania-classic-link {
+  min-height: 29px;
+}
+window.melania-theme-light .melania-start-panel .melania-start-shortcut-heading {
+  color: #34506a;
+}
+
+/* Search-first launcher: unboxed favorites and a compact session footer. */
+.melania-start-panel.melania-launcher {
+  padding: 14px;
+  border-radius: 14px;
+}
+.melania-start-panel.melania-launcher > entry.melania-entry {
+  min-height: 34px;
+  padding: 3px 11px;
+  margin-bottom: 9px;
+}
+.melania-launcher .melania-launcher-page { padding: 4px 2px; }
+.melania-launcher .melania-launcher-heading { font-size: 15px; font-weight: 700; }
+.melania-launcher .melania-launcher-hint { opacity: .84; font-size: 11px; }
+.melania-launcher button.melania-favorite-tile {
+  min-height: 79px;
+  padding: 4px 5px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  box-shadow: none;
+  color: inherit;
+}
+.melania-launcher button.melania-favorite-tile:hover,
+.melania-launcher button.melania-favorite-tile:focus-visible {
+  border-color: rgba(165,211,249,.42);
+  background: rgba(136,181,221,.25);
+}
+.melania-start-panel.melania-launcher .melania-start-footer {
+  padding: 7px 2px 0;
+}
+.melania-launcher .melania-start-footer button.melania-action,
+.melania-launcher button.melania-launcher-link {
+  min-height: 28px;
+  padding: 2px 7px;
+  color: inherit;
+}
+window.melania-theme-light .melania-launcher .melania-entry {
+  color: #23384e; background: #fff; border-color: #bfcedf;
+}
+.melania-bar .melania-taskbar-app-icon {
+  min-width: 38px;
+  min-height: 38px;
+}
+
+/* Explicit GTK colors: a native light button must not inherit a white
+ * label from glass. Keep the launcher readable over bright windows. */
+.melania-launcher button.melania-launcher-link {
+  color: #f5fbff;
+  background: #294d70;
+  border: 1px solid #7595b4;
+  border-radius: 7px;
+  box-shadow: none;
+}
+.melania-launcher button.melania-launcher-link:hover,
+.melania-launcher button.melania-launcher-link:focus-visible {
+  color: #fff;
+  background: #365d81;
+}
+window.melania-theme-light .melania-launcher button.melania-launcher-link {
+  color: #243f5b;
+  background: #e6eff9;
+  border-color: #b7cde0;
+}
+window.melania-theme-dark .melania-launcher button.melania-launcher-link {
+  color: #f4f7fb;
+  background: #353d49;
+  border-color: #626d7a;
+}
+window.melania-theme-aero:not(.melania-high-contrast) .melania-start-panel.melania-launcher {
+  background: linear-gradient(to bottom,rgba(56,102,148,.94),rgba(17,44,74,.94));
+}
