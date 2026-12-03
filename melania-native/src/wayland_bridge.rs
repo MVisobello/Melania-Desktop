@@ -195,6 +195,7 @@ struct BridgeState {
     direct_gpu_shm_inflight:Option<wl_buffer::WlBuffer>,
     direct_gpu_layout:RetainedGpuLayout,
     direct_gpu_move_inflight:Option<(u64,i32,i32)>,
+    persistent_xdg_resize_receipt:Option<(u64,Serial,GpuRect,&'static str)>,
     direct_gpu_visibility_inflight:Option<(u64,bool)>,
     direct_gpu_raise_inflight:Option<u64>,
     direct_gpu_selected:Option<u64>,
@@ -567,9 +568,10 @@ impl BridgeState {
                 };
                 let slot=self.known_window_surfaces.register(surface.clone())
                     .map_err(|_|"persistent GPU surface registry full")?;
-                let target=self.gpu_resize_pending.as_ref().and_then(|(role,_,rect,acked)|
+                let xdg_resize=self.gpu_resize_pending.as_ref().and_then(|(role,serial,rect,acked)|
                     (role==&surface && *acked && (width,height)==(rect.width,rect.height))
-                        .then_some(*rect));
+                        .then_some((*serial,*rect)));
+                let target=xdg_resize.map(|(_,rect)|rect);
                 let x11_target=self.native_x11_resize.as_ref().and_then(|(role,rect,_)|
                     (role==&surface && (width,height)==(rect.width,rect.height)).then_some(*rect));
                 let update=if let Some(rect)=target.or(x11_target) {
@@ -589,6 +591,14 @@ impl BridgeState {
                 // Other clients remain in the bounded sampling queue.
                 if !matches!(self.continuous_client_ledger.stage(surface,buffer),Ok(None)) {
                     return Err("persistent GPU client receipt ledger collision".into());
+                }
+                if let Some((serial,rect))=xdg_resize {
+                    // The matching Wayland ACK and resized client buffer are
+                    // prerequisites; publish only after this frame's KMS ACK.
+                    let transport=if matches!(&update,DirectGpuUpdate::ShmResize{..}) {
+                        "shm"
+                    } else {"dmabuf"};
+                    self.persistent_xdg_resize_receipt=Some((slot,serial,rect,transport));
                 }
                 self.direct_gpu_slots.insert(slot);
                 self.direct_gpu_pending=Some((slot,update));
@@ -1066,6 +1076,12 @@ impl BridgeState {
         println!("MELANIA_NATIVE_CONTINUOUS_KMS_ACK={} generation={}",
                  self.continuous_frame_count,planned.generation);
         let _=std::io::stdout().flush();
+        if let Some((slot,serial,rect,transport))=self.persistent_xdg_resize_receipt.take() {
+            let serial:u32=serial.into();
+            println!("MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED={} generation={} slot={slot} serial={serial} transport={transport} x={} y={} w={} h={}",
+                self.continuous_frame_count,planned.generation,rect.x,rect.y,rect.width,rect.height);
+            let _=std::io::stdout().flush();
+        }
         // A persistent resize may coalesce many pointer motions while KMS
         // is in flight. Send the next configure only after the actual ACK.
         if self.persistent_gpu_resize() {self.gpu_resize_flush();}
@@ -5686,6 +5702,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         direct_gpu_slots:Default::default(),direct_gpu_removal_inflight:None,
         direct_gpu_removal_queue:Default::default(),
         direct_gpu_layout:Default::default(),direct_gpu_move_inflight:None,
+        persistent_xdg_resize_receipt:None,
         direct_gpu_visibility_inflight:None,direct_gpu_selected:None,direct_gpu_raise_inflight:None,
         gpu_forwarded_left:None,gpu_forwarded_keys:BTreeSet::new(),gpu_resize_pending:None,gpu_resize_latest:None,
         gpu_restore_rects:Default::default(),gpu_managed_configure:None,gpu_visibility_queue:Default::default(),
