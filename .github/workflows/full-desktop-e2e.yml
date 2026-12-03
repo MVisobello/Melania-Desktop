@@ -6,6 +6,7 @@ on:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
       - scripts/check-real-desktop-preview.py
+      - scripts/check-preview-gtk-font.c
       - tests/test_full_desktop_ci.py
       - melania-compositor/**
       - melania-desktop-surface/**
@@ -20,6 +21,7 @@ on:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
       - scripts/check-real-desktop-preview.py
+      - scripts/check-preview-gtk-font.c
       - tests/test_full_desktop_ci.py
       - melania-compositor/**
       - melania-desktop-surface/**
@@ -42,6 +44,9 @@ jobs:
     name: Real Wayland shell + GTK windows under isolated Xvfb
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    env:
+      # Preview-only: do not change regular builds or the host's UI setting.
+      MELANIA_PREVIEW_UI_FONT: ${{ github.head_ref == 'preview/inter-ui-font' && 'inter' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -57,6 +62,9 @@ jobs:
             mesa-utils libgl1-mesa-dri xvfb xauth xdotool scrot \
             python3-pil dbus-user-session dbus-x11
           python3 -c 'from PIL import Image; print("Pillow available")'
+      - name: Install open Inter font on the disposable preview runner
+        if: github.head_ref == 'preview/inter-ui-font'
+        run: sudo apt-get install -y --no-install-recommends fonts-inter
       - name: Compile real compositor and all four desktop client binaries
         run: |
           set -euo pipefail
@@ -83,13 +91,19 @@ jobs:
             2>&1 | tee reports/full-desktop-e2e.log
           grep -q 'PASS: desktop layer, panel, Files, Settings, workspace switch, screenshot and clean quit' \
             reports/full-desktop-e2e.log
+            reports/inter-font-proof.log
           grep -q 'PASS: mandatory real nested screenshot and Start input evidence retained' \
             reports/full-desktop-e2e.log
+            reports/inter-font-proof.log
           grep -q 'MELANIA_REAL_NESTED_DESKTOP_PREVIEW=PASS' reports/full-desktop-e2e.log
           test -s reports/nested-wayland-full-desktop.png
           test -s reports/nested-wayland-start-search.png
           test -s reports/melania-real-desktop-preview.png
           test -s reports/melania-real-desktop-preview.json
+          if [[ "${MELANIA_PREVIEW_UI_FONT:-}" == inter ]]; then
+            grep -Fxq 'MELANIA_INTER_PREVIEW_GTK_RESOLVED=Inter 10' reports/full-desktop-e2e.log
+            test -s reports/inter-font-proof.log
+          fi
       - name: Upload real rendered screenshots and debug logs
         uses: actions/upload-artifact@v4
         if: always()
@@ -102,4 +116,5 @@ jobs:
             reports/melania-real-desktop-preview.json
             reports/wayland-full-*.log
             reports/full-desktop-e2e.log
+            reports/inter-font-proof.log
           if-no-files-found: warn

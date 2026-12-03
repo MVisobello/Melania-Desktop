@@ -33,6 +33,19 @@ mkdir -m 700 "$TEMP/config"
 export XDG_RUNTIME_DIR="$TEMP/runtime"
 # No CI settings test may mutate developer or runner personal config files.
 export XDG_CONFIG_HOME="$TEMP/config"
+# Choose a font only inside this throwaway GTK configuration. Never touch
+# normal Melania preferences or the user's existing desktop fonts.
+if [[ "${MELANIA_PREVIEW_UI_FONT:-}" == inter ]]; then
+  command -v fc-match >/dev/null || { echo 'BLOCKED: fontconfig tooling not installed' >&2; exit 3; }
+  [[ "$(fc-match -f '%{family[0]}' Inter)" == Inter ]] || {
+    echo 'BLOCKED: actual Inter font is missing; refusing a fallback preview' >&2
+    exit 3
+  }
+  for gtk_version in gtk-3.0 gtk-4.0; do
+    mkdir -p "$XDG_CONFIG_HOME/$gtk_version"
+    printf '[Settings]\ngtk-font-name=Inter 10\n' >"$XDG_CONFIG_HOME/$gtk_version/settings.ini"
+  done
+fi
 # Real GVfs local URI exercises the exact same GIO tab rendering pipeline as
 # network:/// and sftp:/// without relying on a server on shared CI runners.
 mkdir -p "$TEMP/gvfs-case"
@@ -112,6 +125,13 @@ settings=line_index(r"MELANIA_CLIENT_STARTED program=.*melania-settings")
 assert max(start_d,start_p)<paint<released<min(files,settings), (start_d,start_p,paint,released,files,settings)
 print("PASS: real desktop wallpaper and panel rendered before Files/Settings launch")
 PYBOOT
+if [[ "${MELANIA_PREVIEW_UI_FONT:-}" == inter ]]; then
+  WAYLAND_SOCKET="$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-*' -print -quit)"
+  [[ -n "$WAYLAND_SOCKET" ]] || { echo 'FAIL: no nested Wayland socket for GTK font probe' >&2; exit 1; }
+  cc -Wall -Wextra scripts/check-preview-gtk-font.c -o "$TEMP/gtk-font-proof" $(pkg-config --cflags --libs gtk4)
+  GDK_BACKEND=wayland WAYLAND_DISPLAY="$(basename "$WAYLAND_SOCKET")" \
+    "$TEMP/gtk-font-proof" | tee reports/inter-font-proof.log
+fi
 for name in melania-desktop-surface melania-panel melania-files melania-settings; do
   pgrep -P "$PID" -f "target/debug/$name" >/dev/null || { echo "FAIL: $name exited early" >&2; cat "$TEMP/compositor.log" >&2; exit 1; }
 done

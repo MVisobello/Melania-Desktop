@@ -22,6 +22,18 @@ class RealNestedUI(unittest.TestCase):
         self.assertIn("dbus-x11",CI)
         self.assertIn("melania-real-full-desktop-screens",CI)
 
+    def test_inter_trial_is_isolated_and_fails_if_gtk_uses_a_fallback(self):
+        self.assertIn("github.head_ref == 'preview/inter-ui-font'", CI)
+        self.assertIn("fonts-inter", CI)
+        ensure_config = SMOKE.index('export XDG_CONFIG_HOME="$TEMP/config"')
+        font_file = SMOKE.index('gtk-font-name=Inter 10')
+        self.assertLess(ensure_config, font_file)
+        self.assertIn('>"$XDG_CONFIG_HOME/$gtk_version/settings.ini"', SMOKE)
+        self.assertIn("MELANIA_INTER_PREVIEW_GTK_RESOLVED=Inter 10", CI)
+        probe = (ROOT / "scripts/check-preview-gtk-font.c").read_text()
+        self.assertIn("pango_context_load_font(context, description)", probe)
+        self.assertIn('g_strcmp0(family, "Inter") == 0', probe)
+
     def test_ui_smoke_checks_rendered_pixels_not_just_process_presence(self):
         for term in ("scrot -z -o reports/nested-wayland-full-desktop.png",
                      "from PIL import Image",
