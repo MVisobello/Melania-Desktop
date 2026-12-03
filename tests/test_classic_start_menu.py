@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression contracts for Melania's real Win7-inspired Start layout.
+"""Regression contracts for Melania's real Start layout with Linux shortcuts.
 
 These source checks complement, never replace, the nested-Wayland visual smoke.
 """
@@ -31,22 +31,24 @@ class ClassicStartLayout(unittest.TestCase):
         self.assertIn('window.melania-theme-dark',CSS)
         self.assertIn('window.melania-theme-light',CSS)
 
-    def test_classic_system_categories_are_real_actions(self):
-        self.assertNotIn('ACCESSI RAPIDI',PANEL)
-        for item in ('Documenti','Immagini','Musica','Video','Download',
-                     'Computer','Pannello di controllo',
-                     'Dispositivi e stampanti','Programmi predefiniti',
-                     'Guida e supporto'):
-            self.assertIn(f'("{item}",',PANEL)
-        for page in ('"system"','"devices"','"applications"'):
-            self.assertIn(page,PANEL)
-        self.assertIn('Command::new("melania-files")',PANEL)
-        self.assertIn('Command::new("melania-settings")',PANEL)
-        self.assertIn('Command::new("xdg-open")',PANEL)
-        self.assertIn('la gestione completa delle stampanti non è ancora disponibile',PANEL)
+    def test_linux_sidebar_groups_open_local_places_and_settings(self):
+        sidebar=PANEL.split('let right=GtkBox::new',1)[1].split('columns.append(&right);',1)[0]
+        self.assertIn('[("Luoghi",PLACES),("Sistema",SYSTEM)]',sidebar)
+        for label,target in (("Cartella personale","HOME"),("Scrivania","DESKTOP"),
+                             ("Documenti","DOCUMENTS"),("Scaricati","DOWNLOAD")):
+            self.assertRegex(sidebar,fr'\("{label}",[^\n]*Shortcut::Folder\("{target}"\)\)')
+        for label,target in (("Impostazioni","system"),("Rete","network"),
+                             ("Archiviazione","storage"),("Account","account")):
+            self.assertRegex(sidebar,fr'\("{label}",[^\n]*Shortcut::Settings\("{target}"\)\)')
+        for obsolete in ("Computer","Pannello di controllo","Dispositivi e stampanti",
+                         "Programmi predefiniti","Guida e supporto","account-orb"):
+            self.assertNotIn(obsolete,sidebar)
+        self.assertIn('.arg(xdg_shortcut_directory(kind)).spawn()',sidebar)
+        self.assertIn('Command::new("melania-settings").arg(page).spawn()',sidebar)
+        self.assertNotIn('Command::new("xdg-open")',sidebar)
 
     def test_right_icons_monochrome_and_search_at_bottom(self):
-        self.assertIn('fn classic_link_row(',PANEL)
+        self.assertIn('fn start_shortcut_row(',PANEL)
         self.assertIn('image.set_pixel_size(16);',PANEL)
         self.assertIn('melania-classic-symbolic',CSS)
         self.assertIn('color: #d7e2ee;',CSS)
@@ -64,26 +66,18 @@ class ClassicStartLayout(unittest.TestCase):
         self.assertIn('w.set_margin(Edge::Bottom,6);',PANEL)
         self.assertIn('right.add_css_class("melania-start-shortcuts");',PANEL)
 
-    def test_circular_account_and_icon_only_power_are_functional(self):
-        self.assertIn('account.add_css_class("melania-account-orb");',PANEL)
-        self.assertIn('classic_control_glyph("account",light_controls)',PANEL)
-        self.assertIn('Command::new("melania-settings").arg("account").spawn()',PANEL)
-        self.assertIn('profile.append(&account);',PANEL)
-        self.assertNotIn('footer.append(&account);',PANEL)
-        self.assertNotIn('footer.append(&power);',PANEL)
-        self.assertLess(PANEL.index('profile.append(&account);'), PANEL.index('let footer=GtkBox::new'))
-        self.assertIn('classic_control_glyph("power",light_controls)',PANEL)
+    def test_icon_only_power_keeps_session_guards(self):
+        self.assertNotIn('melania-account-orb',PANEL+CSS)
+        self.assertIn('fn session_power_glyph(',PANEL)
         self.assertIn('drawing.set_draw_func(',PANEL)
         self.assertNotIn('power.set_icon_name("system-shutdown-symbolic");',PANEL)
-        self.assertNotIn('Image::from_icon_name("avatar-default-symbolic")',PANEL)
         self.assertNotIn('Button::with_label("Spegni")',PANEL)
         self.assertIn('for action in session_actions::Action::ALL',PANEL)
+        self.assertIn('session_actions::availability(action)',PANEL)
         self.assertIn('choice.connect_clicked(move |_| confirm_session_action(&owner,action))',PANEL)
-        self.assertIn('more.set_child(Some(&classic_control_glyph("power",light_controls)))',PANEL)
+        self.assertIn('more.set_child(Some(&session_power_glyph(light_controls)))',PANEL)
         self.assertIn('footer.append(&more);',PANEL)
         self.assertNotIn('power.connect_clicked',PANEL)
-        self.assertIn('border-radius: 999px;',CSS)
-        self.assertIn('button.melania-account-orb',CSS)
         self.assertIn('menubutton.melania-power-icon-button > button',CSS)
 
     def test_compact_footer_height_and_alignment(self):
@@ -122,14 +116,14 @@ class ClassicStartLayout(unittest.TestCase):
         self.assertIn('hide_start_surface(&sm);',PANEL)
         self.assertNotIn('menu.set_visible(false);',PANEL[PANEL.index('fn start_window('):PANEL.index('fn binary(')])
 
-    def test_power_menu_only_in_footer_and_sidebar_uses_height(self):
-        self.assertIn('button.set_vexpand(true);',PANEL)
+    def test_sidebar_groups_do_not_stretch_and_power_is_in_footer(self):
+        sidebar=PANEL.split('let right=GtkBox::new',1)[1].split('columns.append(&right);',1)[0]
+        self.assertNotIn('set_vexpand(true)',sidebar)
+        self.assertIn('group.append(&label(heading,"melania-start-shortcut-heading"));',sidebar)
+        self.assertIn('right.append(&group);',sidebar)
         self.assertIn('let more=gtk::MenuButton::new();',PANEL)
         self.assertIn('more.set_popover(Some(&popover));',PANEL)
-        self.assertIn('right.append(&profile);',PANEL)
-        self.assertIn('drawing.set_content_width(size);',PANEL)
-        self.assertIn('let size=if kind=="account" {27} else {22};',PANEL)
-        self.assertIn('min-width: 46px;',CSS)
+        self.assertIn('drawing.set_content_width(22);',PANEL)
         self.assertNotIn('let power=Button::new();',PANEL)
 
     def test_recent_apps_stay_on_application_side(self):

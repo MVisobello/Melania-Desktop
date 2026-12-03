@@ -271,9 +271,10 @@ fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
 }
 
 
-/// Win7-like Start sidebar links use quiet symbolic glyphs instead of colorful
-/// folder tiles. The system icon theme supplies the *-symbolic artwork.
-fn classic_link_row(text: &str, icon_name: &str) -> Button {
+const TASKBAR_APP_ICON_SIZE: i32 = 34;
+
+/// Use the existing theme's symbolic artwork for Linux places and settings.
+fn start_shortcut_row(text: &str, icon_name: &str) -> Button {
     let button=Button::new();
     button.add_css_class("melania-classic-link");
     let row=GtkBox::new(Orientation::Horizontal,9);
@@ -291,37 +292,23 @@ fn classic_link_row(text: &str, icon_name: &str) -> Button {
 }
 
 
-/// Original vector glyphs drawn in Cairo, not themed freedesktop aliases.
-/// Several user icon packs remap system-shutdown or avatar-default to a blank
-/// dot/document: drawing these two controls avoids that and needs no assets
-/// installed separately from the Melania Panel binary.
-fn classic_control_glyph(kind: &'static str, light: bool) -> gtk::DrawingArea {
+/// Keep the session control recognizable even on icon packs without a
+/// usable system-shutdown glyph.
+fn session_power_glyph(light: bool) -> gtk::DrawingArea {
     let drawing=gtk::DrawingArea::new();
-    let size=if kind=="account" {27} else {22};
-    drawing.set_content_width(size);
-    drawing.set_content_height(size);
+    drawing.set_content_width(22);
+    drawing.set_content_height(22);
     drawing.set_draw_func(move |_, cr, width, height| {
         if width<=0 || height<=0 { return; }
         cr.scale(width as f64 / 24.0, height as f64 / 24.0);
         if light { cr.set_source_rgb(0.20,0.30,0.42); }
         else { cr.set_source_rgb(0.94,0.97,1.0); }
-        if kind=="account" {
-            cr.arc(12.0,7.4,4.0,0.0,std::f64::consts::TAU);
-            let _=cr.fill();
-            cr.move_to(3.9,21.0);
-            cr.curve_to(4.3,15.0,8.0,13.6,12.0,13.6);
-            cr.curve_to(16.0,13.6,19.7,15.0,20.1,21.0);
-            cr.close_path();
-            let _=cr.fill();
-        } else {
-            // Familiar power glyph with a deliberate break at the top.
-            cr.set_line_width(2.5);
-            cr.arc(12.0,12.5,8.0,-1.03,4.17);
-            let _=cr.stroke();
-            cr.move_to(12.0,2.0);
-            cr.line_to(12.0,11.2);
-            let _=cr.stroke();
-        }
+        cr.set_line_width(2.5);
+        cr.arc(12.0,12.5,8.0,-1.03,4.17);
+        let _=cr.stroke();
+        cr.move_to(12.0,2.0);
+        cr.line_to(12.0,11.2);
+        let _=cr.stroke();
     });
     drawing
 }
@@ -714,80 +701,45 @@ fn start_window(app:&Application)->ApplicationWindow {
     right.set_valign(gtk::Align::Fill);
     right.add_css_class("melania-start-shortcuts");
     right.set_size_request(158,-1);
-    // Windows 7 places the current account above the system shortcuts.
-    let username=std::env::var("USER").ok()
-        .filter(|name|!name.trim().is_empty())
-        .unwrap_or_else(||"Utente".to_owned());
-    let profile=GtkBox::new(Orientation::Horizontal,9);
-    profile.add_css_class("melania-start-user");
-    // A single larger, circular account avatar lives beside the user name at
-    // the TOP of the system column, exactly like the classic Start portrait.
-    let account=Button::new();
-    account.add_css_class("melania-account-orb");
-    account.set_tooltip_text(Some("Account · Impostazioni utente"));
     let light_controls=melania_config::load().unwrap_or_default().appearance_theme()=="light";
-    let account_icon=classic_control_glyph("account",light_controls);
-    account.set_child(Some(&account_icon));
-    let account_menu=w.clone();
-    account.connect_clicked(move |_| {
-        match Command::new("melania-settings").arg("account").spawn() {
-            Ok(_)=>hide_start_surface(&account_menu),
-            Err(error)=>eprintln!("Melania account settings: {error}"),
+    // Keep Linux user directories and actual Melania settings separate from
+    // the application list. Session actions remain in the guarded footer.
+    #[derive(Clone,Copy)]
+    enum Shortcut { Folder(&'static str), Settings(&'static str) }
+    const PLACES: &[(&str,&str,Shortcut)] = &[
+        ("Cartella personale","user-home-symbolic",Shortcut::Folder("HOME")),
+        ("Scrivania","user-desktop-symbolic",Shortcut::Folder("DESKTOP")),
+        ("Documenti","folder-documents-symbolic",Shortcut::Folder("DOCUMENTS")),
+        ("Scaricati","folder-download-symbolic",Shortcut::Folder("DOWNLOAD")),
+    ];
+    const SYSTEM: &[(&str,&str,Shortcut)] = &[
+        ("Impostazioni","preferences-system-symbolic",Shortcut::Settings("system")),
+        ("Rete","network-workgroup-symbolic",Shortcut::Settings("network")),
+        ("Archiviazione","drive-harddisk-symbolic",Shortcut::Settings("storage")),
+        ("Account","avatar-default-symbolic",Shortcut::Settings("account")),
+    ];
+    for (heading,shortcuts) in [("Luoghi",PLACES),("Sistema",SYSTEM)] {
+        let group=GtkBox::new(Orientation::Vertical,2);
+        group.add_css_class("melania-start-shortcut-group");
+        group.append(&label(heading,"melania-start-shortcut-heading"));
+        for &(name,icon_name,action) in shortcuts {
+            let button=start_shortcut_row(name,icon_name);
+            button.set_tooltip_text(Some(name));
+            let menu=w.clone();
+            button.connect_clicked(move |_| {
+                let result=match action {
+                    Shortcut::Folder(kind)=>Command::new("melania-files")
+                        .arg(xdg_shortcut_directory(kind)).spawn(),
+                    Shortcut::Settings(page)=>Command::new("melania-settings").arg(page).spawn(),
+                };
+                match result {
+                    Ok(_)=>hide_start_surface(&menu),
+                    Err(e)=>eprintln!("Melania Start shortcut {name}: {e}"),
+                }
+            });
+            group.append(&button);
         }
-    });
-    profile.append(&account);
-    let username_label=label(&username,"melania-start-user-name");
-    username_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    username_label.set_max_width_chars(14);
-    profile.append(&username_label);
-    right.append(&profile);
-    // The set of destinations mirrors classic Windows 7, but it opens real
-    // Linux folders and Melania Settings sections. No Windows-only commands.
-    for (name,icon_name,action,arg) in [
-        ("Scrivania","user-desktop-symbolic","folder","DESKTOP"),
-        ("Documenti","folder-documents-symbolic","folder","DOCUMENTS"),
-        ("Immagini","folder-pictures-symbolic","folder","PICTURES"),
-        ("Musica","folder-music-symbolic","folder","MUSIC"),
-        ("Video","folder-videos-symbolic","folder","VIDEOS"),
-        ("Download","folder-download-symbolic","folder","DOWNLOAD"),
-        ("Computer","computer-symbolic","computer",""),
-        ("Pannello di controllo","preferences-system-symbolic","settings","system"),
-        ("Dispositivi e stampanti","printer-symbolic","settings","devices"),
-        ("Programmi predefiniti","preferences-desktop-default-applications-symbolic","settings","applications"),
-        ("Guida e supporto","help-browser-symbolic","help",""),
-    ] {
-        let button=classic_link_row(name,icon_name);
-        // Stretch the ten real destinations through the column's remaining
-        // height instead of leaving unused dark space below them.
-        button.set_vexpand(true);
-        if name=="Dispositivi e stampanti" {
-            button.set_tooltip_text(Some("Apre Dispositivi in Impostazioni; la gestione completa delle stampanti non è ancora disponibile."));
-        }
-        if name=="Programmi predefiniti" {
-            button.set_tooltip_text(Some("Apre Applicazioni in Impostazioni; la scelta dei programmi predefiniti è in sviluppo."));
-        }
-        let menu=w.clone();
-        button.connect_clicked(move |_| {
-            let result=match action {
-                "folder"=>Command::new("melania-files")
-                    .arg(xdg_shortcut_directory(arg)).spawn(),
-                "computer"=>Command::new("melania-files").arg("/").spawn(),
-                "settings"=>Command::new("melania-settings").arg(arg).spawn(),
-                "help"=>Command::new("xdg-open")
-                    .arg("https://github.com/MVisobello/Melania-Desktop#readme").spawn(),
-                _=>return,
-            };
-            match result {
-                Ok(_)=>{hide_start_surface(&menu);},
-                Err(e)=>eprintln!("Melania Start shortcut {name}: {e}"),
-            }
-        });
-        right.append(&button);
-        if name=="Download" || name=="Computer" || name=="Dispositivi e stampanti" {
-            let divider=gtk::Separator::new(Orientation::Horizontal);
-            divider.add_css_class("melania-classic-divider");
-            right.append(&divider);
-        }
+        right.append(&group);
     }
     columns.append(&right);
     // Keep the two-column content above the footer: expanding this viewport
@@ -804,8 +756,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     root.append(&body_scroll);
     let footer=GtkBox::new(Orientation::Horizontal,9);
     footer.add_css_class("melania-start-footer");
-    // Keep the search field under the application column and the power
-    // controls on the right, in the same places as Windows 7.
+    // Search applies to applications; session actions live in the footer.
     query.set_hexpand(false);
     query.set_valign(gtk::Align::Center);
     query.set_size_request(250,-1);
@@ -818,7 +769,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     // availability guard and explicit confirmation dialog.
     let more=gtk::MenuButton::new();
     more.set_valign(gtk::Align::Center);
-    more.set_child(Some(&classic_control_glyph("power",light_controls)));
+    more.set_child(Some(&session_power_glyph(light_controls)));
     more.add_css_class("melania-session-more");
     more.add_css_class("melania-power-icon-button");
     more.set_tooltip_text(Some("Alimentazione e sessione"));
@@ -1325,7 +1276,7 @@ fn app_button(id:&str)->Option<Button> {
                 .unwrap_or_else(||Image::from_icon_name("application-x-executable")))
         }
     };
-    icon.set_pixel_size(28);
+    icon.set_pixel_size(TASKBAR_APP_ICON_SIZE);
     icon.set_halign(gtk::Align::Center);
     icon.set_valign(gtk::Align::Center);
     icon.add_css_class("melania-taskbar-app-icon");
@@ -1404,7 +1355,7 @@ fn populate_pins(area:&GtkBox,buttons:&Rc<RefCell<Vec<(String,Button)>>>,
 /// The running-window strip is driven exclusively by compositor state.
 /// It never guesses windows from processes or .desktop launcher entries.
 fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> GtkBox {
-    let box_running = GtkBox::new(Orientation::Horizontal, 4);
+    let box_running = GtkBox::new(Orientation::Horizontal, 3);
     box_running.add_css_class("melania-running");
     let last: Rc<RefCell<Option<Vec<WindowInfo>>>> = Rc::new(RefCell::new(None));
     let settings = melania_config::load().unwrap_or_default();
@@ -1453,7 +1404,7 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
                     menu.set_tooltip_text(Some(&format!("{count} finestre — {}", group.app_id)));
                     let entry = gtk::Overlay::new();
                     let icon = taskbar_app_icon(&first.app_id);
-                    icon.set_pixel_size(28);
+                    icon.set_pixel_size(TASKBAR_APP_ICON_SIZE);
                     icon.set_halign(gtk::Align::Center);
                     icon.set_valign(gtk::Align::Center);
                     icon.add_css_class("melania-taskbar-app-icon");
@@ -1611,7 +1562,7 @@ fn running_window_strip(pinned_buttons: Rc<RefCell<Vec<(String, Button)>>>) -> G
                 focus.add_css_class("melania-window");
                 focus.add_css_class("melania-icon-only");
                 let window_icon = taskbar_app_icon(&window.app_id);
-                window_icon.set_pixel_size(28);
+                window_icon.set_pixel_size(TASKBAR_APP_ICON_SIZE);
                 window_icon.set_halign(gtk::Align::Center);
                 window_icon.set_valign(gtk::Align::Center);
                 window_icon.add_css_class("melania-taskbar-app-icon");
@@ -2007,7 +1958,7 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
     bar.append(&menu);
     // All installed .desktop applications are pinnable. Changes from Start
     // appear automatically in the taskbar without restarting the session.
-    let pinned=GtkBox::new(Orientation::Horizontal,6);
+    let pinned=GtkBox::new(Orientation::Horizontal,3);
     let pinned_buttons:Rc<RefCell<Vec<(String,Button)>>>=Rc::new(RefCell::new(Vec::new()));
     let pinned_order:Rc<RefCell<Vec<String>>>=Rc::new(RefCell::new(Vec::new()));
     populate_pins(&pinned,&pinned_buttons,&pinned_order);
