@@ -6127,6 +6127,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let reason=state.gpu_watch.observe(&change);
         state.lifecycle.on_udev(event);
         if let Some(reason)=reason {
+            let canceled_drain=state.persistent_shutdown_requested &&
+                state.continuous_inflight.is_some();
             // Revoke BEFORE KMS transport teardown. The outer error branch
             // joins the presenter, attempts CRTC rollback and calls libseat
             // close() on the original device FD; no Wayland callback is sent.
@@ -6145,6 +6147,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             // input stream. No resume until a fresh DRM/GBM acquisition.
             udev_input_context.suspend();
             eprintln!("MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED={reason:?}");
+            if canceled_drain {
+                println!("MELANIA_NATIVE_DRM_CHANGE_CANCELED_DRAIN=true");
+            }
         }
     })?;
 
@@ -6936,6 +6941,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // A timeout or transport failure exits via the ERROR cleanup branch.
         state.persistent_shutdown_requested=true;
         let drain_deadline=Instant::now()+Duration::from_secs(4);
+        if state.continuous_inflight.is_some() {
+            println!("MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=true");
+        }
         loop {
             // A pause or hotplug may already be queued when SIGTERM arrives.
             // Observe it before even a successfully queued ACK: otherwise
@@ -7046,8 +7054,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             }
         }
         if let Some(mut owner)=integrated_drm.take() {
-            if let Err(error)=owner.release() {
-                eprintln!("MELANIA_NATIVE_LIBSEAT_DRM_RELEASE_ERROR={error}");
+            match owner.release() {
+                Ok(())=>println!("MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true"),
+                Err(error)=>eprintln!("MELANIA_NATIVE_LIBSEAT_DRM_RELEASE_ERROR={error}"),
             }
         }
         println!("MELANIA_NATIVE_IN_PROCESS_KMS_ERROR_CLEANUP_ATTEMPTED=true");
