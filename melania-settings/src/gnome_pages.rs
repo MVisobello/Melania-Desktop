@@ -414,10 +414,15 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         let sensor_status=label("Rilevamento accelerometro in corso…","settings-row-description");
         sensor_status.add_css_class("settings-card");
         display.append(&sensor_status);
-        let initial_status=sensor_status.clone();
-        crate::settings_async::run("display-sensor",sensors::accelerometer,move |result|{
-            initial_status.set_text(sensors::explanation(
-                result.unwrap_or(sensors::Accelerometer::Unknown)));
+        let tablet_status=label("Rilevamento modalità tablet in corso…","settings-row-description");
+        display.append(&tablet_status);
+        let (initial_status,initial_tablet)=(sensor_status.clone(),tablet_status.clone());
+        let unavailable=(sensors::explanation(sensors::Accelerometer::Unknown),
+            "Impossibile verificare il supporto alla modalità tablet in questa sessione.");
+        crate::settings_async::run("display-sensor",sensors::display_capabilities,move |result|{
+            let (sensor,tablet)=result.unwrap_or(unavailable);
+            initial_status.set_text(sensor);
+            initial_tablet.set_text(tablet);
         });
         let sensor_refresh=Button::with_label("Rileva nuovamente i sensori");
         sensor_refresh.add_css_class("settings-save");
@@ -427,16 +432,18 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
             button.set_sensitive(false);
             sensor_description.set_text("Rilevamento accelerometro in corso…");
             let label=sensor_description.clone();
-            let refresh=button.clone();
-            crate::settings_async::run("display-sensor-refresh",sensors::accelerometer,move |result|{
-                label.set_text(sensors::explanation(
-                    result.unwrap_or(sensors::Accelerometer::Unknown)));
+            tablet_status.set_text("Rilevamento modalità tablet in corso…");
+            let (refresh,tablet_label)=(button.clone(),tablet_status.clone());
+            crate::settings_async::run("display-sensor-refresh",sensors::display_capabilities,move |result|{
+                let (sensor,tablet)=result.unwrap_or(unavailable);
+                label.set_text(sensor);
+                tablet_label.set_text(tablet);
                 refresh.set_sensitive(true);
             });
         });
         display.append(&sensor_refresh);
-        display.append(&info_row("dialog-information", "Rotazione manuale e blocco",
-            "Non ancora disponibili: occorre una connessione al compositore Wayland, con sincronizzazione di touchscreen, finestre e area utile. Nessun comando esterno modifica lo schermo."));
+        display.append(&info_row("dialog-information", "Rotazione automatica e blocco",
+            "I controlli automatici saranno disponibili solo con sensore, touchscreen e supporto del compositore."));
         Some(display)
         },
         "audio" => {

@@ -21,8 +21,10 @@ class StorageAndHardwareResponsiveness(unittest.TestCase):
 
     def test_accelerometer_probe_is_async_and_never_changes_rotation(self):
         section=GNOME[GNOME.index('        "display" => {'):GNOME.index('        "audio" => {')]
-        self.assertIn('crate::settings_async::run("display-sensor",sensors::accelerometer',section)
-        self.assertIn('crate::settings_async::run("display-sensor-refresh",sensors::accelerometer',section)
+        self.assertIn('crate::settings_async::run("display-sensor",sensors::display_capabilities',section)
+        self.assertIn('crate::settings_async::run("display-sensor-refresh",sensors::display_capabilities',section)
+        self.assertIn("tablet_label.set_text(tablet)",section)
+        self.assertNotIn("gtk::Switch",section)
         self.assertIn('sensor_refresh.connect_clicked(move |button|',section)
         self.assertIn('sensor_description.set_text("Rilevamento accelerometro in corso…");',section)
         self.assertIn('"HasAccelerometer"',SENSORS)
