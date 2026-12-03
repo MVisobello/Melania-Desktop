@@ -24,11 +24,16 @@ pub enum InputRegistryError {
     NoCapabilities,
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TabletPosture { Unknown, Laptop, Tablet }
+
 #[derive(Debug, Default)]
 pub struct NativeInputRegistry {
     seat_active: bool,
     generation: u64,
     devices: BTreeMap<String, InputCapabilities>,
+    tablet_switches:BTreeMap<String,bool>,
+    tablet_switch_overflow:bool,
     accepted_events: u64,
     rejected_events: u64,
 }
@@ -47,6 +52,8 @@ impl NativeInputRegistry {
         self.seat_active = active;
         self.generation = self.generation.wrapping_add(1);
         self.devices.clear();
+        self.tablet_switches.clear();
+        self.tablet_switch_overflow=false;
     }
 
     pub fn device_added(
@@ -66,6 +73,29 @@ impl NativeInputRegistry {
 
     pub fn device_removed(&mut self, id: &str) {
         self.devices.remove(id);
+        self.tablet_switches.remove(id);
+    }
+
+    /// Call only for real SW_TABLET_MODE events from the active libinput
+    /// context. The switch can be a separate node without keyboard/touch.
+    pub fn tablet_switch_changed(&mut self, id:String, folded:bool) {
+        if !self.seat_active || id.is_empty() || self.tablet_switch_overflow {return;}
+        if !self.tablet_switches.contains_key(&id) && self.tablet_switches.len()>=16 {
+            self.tablet_switches.clear();
+            self.tablet_switch_overflow=true;
+            return;
+        }
+        self.tablet_switches.insert(id,folded);
+    }
+
+    pub fn tablet_posture(&self)->TabletPosture {
+        if !self.seat_active || !self.devices.values().any(|caps|caps.touch) {
+            return TabletPosture::Unknown;
+        }
+        let mut states=self.tablet_switches.values();
+        let Some(&folded)=states.next() else{return TabletPosture::Unknown;};
+        if states.any(|state|*state!=folded) {return TabletPosture::Unknown;}
+        if folded {TabletPosture::Tablet} else {TabletPosture::Laptop}
     }
 
     /// Count only events from currently registered devices on the active
@@ -103,6 +133,31 @@ mod tests {
     const MOUSE:InputCapabilities=InputCapabilities{
         keyboard:false,pointer:true,touch:false
     };
+    #[test]
+    fn folded_state_requires_touch_and_is_revoked_on_device_or_seat_loss() {
+        let mut r=NativeInputRegistry::default();
+        r.set_seat_active(true);
+        assert_eq!(r.tablet_posture(),TabletPosture::Unknown);
+        r.tablet_switch_changed("hinge".into(),true);
+        assert_eq!(r.tablet_posture(),TabletPosture::Unknown);
+        let touch=InputCapabilities{keyboard:false,pointer:false,touch:true};
+        r.device_added("screen".into(),touch).unwrap();
+        assert_eq!(r.tablet_posture(),TabletPosture::Tablet);
+        r.tablet_switch_changed("hinge".into(),false);
+        assert_eq!(r.tablet_posture(),TabletPosture::Laptop);
+        r.tablet_switch_changed("second".into(),true);
+        assert_eq!(r.tablet_posture(),TabletPosture::Unknown);
+        r.device_removed("hinge");
+        assert_eq!(r.tablet_posture(),TabletPosture::Tablet);
+        r.device_removed("screen");
+        assert_eq!(r.tablet_posture(),TabletPosture::Unknown);
+        r.set_seat_active(false);
+        r.tablet_switch_changed("second".into(),true);
+        r.set_seat_active(true);
+        r.device_added("screen".into(),touch).unwrap();
+        assert_eq!(r.tablet_posture(),TabletPosture::Unknown);
+    }
+
     #[test]
     fn enumerates_multiple_real_capability_classes_without_accepting_host_input() {
         let mut r=NativeInputRegistry::default();
