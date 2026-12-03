@@ -2,6 +2,7 @@
 //! buttons, focus, shortcuts and popovers intact; only their artwork changes.
 use crate::sidebar_icons::{glyph_widget, rounded, SidebarIcon};
 use gtk::cairo::{Context, LineCap, LineJoin};
+use gtk::glib::{gobject_ffi, translate::ToGlibPtr};
 use gtk::{prelude::*, Align, Box as GtkBox, Button, Entry, Label, MenuButton, Orientation, Overlay};
 
 #[derive(Clone, Copy, Debug)]
@@ -34,13 +35,13 @@ impl ToolbarIcon {
             button.set_child(Some(&self.widget(20)));
         }
         button.set_tooltip_text(Some(tooltip));
-        button.update_property(&[gtk::accessible::Property::Label(label)]);
+        set_accessible_label(&button, label);
         button
     }
 
     pub fn menu(self, menu: &MenuButton, label: &str) {
         menu.set_child(Some(&self.widget(20)));
-        menu.update_property(&[gtk::accessible::Property::Label(label)]);
+        set_accessible_label(menu, label);
     }
 
     // The overlay is decorative and never consumes clicks. The native entry
@@ -151,6 +152,28 @@ impl ToolbarIcon {
             Self::Trash => {}
         }
         let _ = cr.stroke();
+    }
+}
+
+// GTK 4.8 exports this API; gtk4-rs gates its newer wrapper at 4.10.
+unsafe extern "C" {
+    fn gtk_accessible_update_property_value(
+        object: *mut gtk::ffi::GtkAccessible,
+        n_properties: std::ffi::c_int,
+        properties: *mut gtk::ffi::GtkAccessibleProperty,
+        values: *const gobject_ffi::GValue,
+    );
+}
+
+fn set_accessible_label(control: &impl IsA<gtk::Accessible>, label: &str) {
+    let mut property = gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL;
+    let value = label.to_value();
+    // GTK copies the initialized value during this call. Both pointers
+    // are valid for one property, and the widget is alive on the GTK thread.
+    unsafe {
+        gtk_accessible_update_property_value(
+            control.as_ref().to_glib_none().0, 1, &mut property, value.to_glib_none().0,
+        );
     }
 }
 

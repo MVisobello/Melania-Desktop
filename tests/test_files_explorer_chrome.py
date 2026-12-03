@@ -48,7 +48,7 @@ class ExplorerChrome(unittest.TestCase):
         for name in ("Copy", "Cut", "Paste", "Rename", "Sort", "View", "More", "Search"):
             self.assertIn(f"ToolbarIcon::{name}", FILES)
             self.assertIn(f"Self::{name} =>", module)
-        self.assertIn('button.update_property(&[gtk::accessible::Property::Label(label)])', module)
+        self.assertIn('set_accessible_label(&button, label)', module)
         self.assertIn("overlay.set_child(Some(entry))", module)
         self.assertNotIn("Image::from_icon_name", module)
 
