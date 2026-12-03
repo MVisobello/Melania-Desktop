@@ -323,6 +323,44 @@ fn session_power_glyph(light: bool) -> gtk::DrawingArea {
     drawing
 }
 
+fn start_settings_gear() -> gtk::DrawingArea {
+    let drawing=gtk::DrawingArea::new();
+    drawing.set_content_width(26);
+    drawing.set_content_height(26);
+    drawing.set_halign(gtk::Align::Center);
+    drawing.set_valign(gtk::Align::Center);
+    drawing.set_draw_func(|area,cr,width,height| {
+        if width<=0 || height<=0 {return;}
+        let side=f64::from(width.min(height));
+        cr.translate((f64::from(width)-side)/2.0,(f64::from(height)-side)/2.0);
+        cr.scale(side/96.0,side/96.0);
+        let light=area.root().and_then(|root|root.downcast::<gtk::Window>().ok())
+            .is_some_and(|window|window.has_css_class("melania-theme-light")
+                && !window.has_css_class("melania-high-contrast"));
+        if light {cr.set_source_rgb(0.16,0.29,0.42);}
+        else {cr.set_source_rgb(0.94,0.97,1.0);}
+        // Deliberately use our own unboxed gear. The distro's generic
+        // preferences-system-symbolic may be crossed tools instead.
+        let teeth=[
+            (40.0,11.0),(56.0,11.0),(59.0,22.0),(67.0,26.0),
+            (78.0,22.0),(87.0,36.0),(79.0,45.0),(79.0,53.0),
+            (87.0,62.0),(78.0,76.0),(67.0,72.0),(59.0,76.0),
+            (56.0,86.0),(40.0,86.0),(37.0,76.0),(29.0,72.0),
+            (18.0,76.0),(9.0,62.0),(17.0,53.0),(17.0,45.0),
+            (9.0,36.0),(18.0,22.0),(29.0,26.0),(37.0,22.0),
+        ];
+        cr.set_line_width(7.0);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.move_to(teeth[0].0,teeth[0].1);
+        for &(x,y) in &teeth[1..] {cr.line_to(x,y);}
+        cr.close_path();
+        let _=cr.stroke();
+        cr.arc(48.0,49.0,13.0,0.0,std::f64::consts::TAU);
+        let _=cr.stroke();
+    });
+    drawing
+}
+
 fn confirm_session_action(parent: &ApplicationWindow, action: session_actions::Action) {
     // A separate positive response is required for every action, including
     // log out; merely opening Start can never change system/session state.
@@ -815,8 +853,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     let settings=Button::new();
     settings.add_css_class("melania-start-settings-button");
     settings.set_tooltip_text(Some("Impostazioni"));
-    let settings_icon=Image::from_icon_name("preferences-system-symbolic");
-    settings_icon.set_pixel_size(26);
+    let settings_icon=start_settings_gear();
     settings.set_child(Some(&settings_icon));
     let settings_owner=w.downgrade();
     settings.connect_clicked(move |_|{

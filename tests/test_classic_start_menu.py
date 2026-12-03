@@ -79,7 +79,11 @@ class ClassicStartLayout(unittest.TestCase):
     def test_footer_uses_only_the_settings_glyph_as_an_app_shortcut(self):
         self.assertIn('settings.add_css_class("melania-start-settings-button");',PANEL)
         self.assertIn('settings.set_child(Some(&settings_icon));',PANEL)
-        self.assertIn('Image::from_icon_name("preferences-system-symbolic")',PANEL)
+        self.assertIn('let settings_icon=start_settings_gear();',PANEL)
+        gear=PANEL.split('fn start_settings_gear()',1)[1].split('fn confirm_session_action',1)[0]
+        self.assertIn('let teeth=[',gear)
+        self.assertIn('cr.arc(48.0,49.0,13.0',gear)
+        self.assertNotIn('Image::from_icon_name',gear)
         style=CSS.split("button.melania-start-settings-button {",1)[1].split("}",1)[0]
         self.assertIn("background: transparent;",style)
         self.assertIn("background-image: none;",style)
