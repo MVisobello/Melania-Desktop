@@ -11,6 +11,7 @@ import subprocess
 import stat
 import struct
 import sys
+import tempfile
 import time
 
 VT_GETSTATE = 0x5603
@@ -57,6 +58,64 @@ def virtual_vga_present():
         except OSError:
             continue
     return False
+
+
+def native_vt_roundtrip(executable):
+    """Drive the kernel VT, never synthesize libseat pause/resume receipts."""
+    if not dmi_is_qemu() or os.geteuid() != 0:
+        raise RuntimeError("native VT roundtrip requires a disposable root QEMU guest")
+    # Keep the actuator tied to the immutable payload staged by the native
+    # guest harness. Do not execute arbitrary programs with guest privileges.
+    if executable != "/mnt/melania-native/melania-native":
+        raise RuntimeError("native VT roundtrip requires the staged native binary")
+    fd = os.open("/dev/tty0", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        if active_vt(fd) != 1:
+            raise RuntimeError("native roundtrip requires original VT1 to be active")
+        with open("/dev/tty1", "rb") as tty1, tempfile.TemporaryFile() as log:
+            env = dict(os.environ, MELANIA_NATIVE_QEMU_VT_PROOF="YES_DISPOSABLE_QEMU")
+            with subprocess.Popen([executable, "--experimental-vt-reacquire"],
+                                  stdin=tty1, stdout=log, stderr=subprocess.STDOUT,
+                                  env=env) as child:
+                def await_line(marker, seconds=12):
+                    deadline = time.monotonic() + seconds
+                    while time.monotonic() < deadline:
+                        # pread does not move the log's shared write offset.
+                        content = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
+                        if marker in content.splitlines():
+                            return
+                        if child.poll() is not None:
+                            break
+                        time.sleep(.04)
+                    raise RuntimeError("native VT proof missing " + marker)
+
+                try:
+                    await_line("MELANIA_NATIVE_VT_GBM_EGL_DMA_BUF_REBUILT=1 frames=2")
+                    try:
+                        switch_vt(fd, 2)
+                        print("MELANIA_QEMU_NATIVE_VT_SWITCHED_AWAY=true", flush=True)
+                        await_line("MELANIA_NATIVE_VT_READONLY_PAUSED=true")
+                    finally:
+                        switch_vt(fd, 1)
+                    print("MELANIA_QEMU_NATIVE_VT_SWITCHED_BACK=true", flush=True)
+                    await_line("MELANIA_NATIVE_QEMU_VT_RESUME_GBM_VERIFIED=true")
+                    if child.wait(timeout=5) != 0:
+                        raise RuntimeError("native VT probe failed after resumption")
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        try:
+                            child.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait()
+                    print(os.pread(log.fileno(), 65536, 0).decode(errors="replace"),
+                          end="", flush=True)
+        if active_vt(fd) != 1:
+            raise RuntimeError("original VT not restored after native VT proof")
+        print("MELANIA_QEMU_NATIVE_VT_GBM_ROUNDTRIP_PASS=true", flush=True)
+    finally:
+        os.close(fd)
 
 
 def main():
@@ -130,7 +189,12 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if len(sys.argv) == 3 and sys.argv[1] == "--native-reacquire":
+            native_vt_roundtrip(sys.argv[2])
+        elif len(sys.argv) == 1:
+            main()
+        else:
+            raise RuntimeError("unknown guest VT arguments")
     except Exception as exc:
         print(f"MELANIA_QEMU_VT_FAIL={type(exc).__name__}: {exc}", flush=True)
         sys.exit(1)
