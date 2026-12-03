@@ -890,13 +890,15 @@ cat "$direct_persist_server_log" "$direct_persist_client_log"
 rm -f "$direct_persist_server_log" "$direct_persist_client_log"
 }
 
-# Independent physical-tablet proof for the persistent SHM resize route.
-run_persistent_shm_resize_probe() (
+# Independent physical-tablet proof for the persistent resize routes.
+run_persistent_resize_probe() (
   local server=/mnt/melania-native/melania-native
   local client=/mnt/melania-native/melania-auth-resize-client
   local dir server_pid='' tail_pid='' socket='' attempt
-  [[ -x "$server" && -x "$client" ]] || fatal 'persistent_SHM_resize_real_binaries_missing'
-  dir="$(mktemp -d -t melania-persistent-shm-resize-XXXXXX)"
+  local transport="$1" kind
+  case "$transport" in shm) kind=SHM;; dmabuf) kind=DMA;; *) fatal 'unknown_resize_transport';; esac
+  [[ -x "$server" && -x "$client" ]] || fatal 'persistent_resize_real_binaries_missing'
+  dir="$(mktemp -d -t melania-persistent-resize-XXXXXX)"
   trap 'if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi
         if [[ -n "$tail_pid" ]]; then kill "$tail_pid" 2>/dev/null || true; fi
         rm -rf "$dir"' EXIT
@@ -935,8 +937,8 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
     cat "$dir/server.log"
     fatal 'persistent_SHM_resize_server_not_ready'
   fi
-  if ! MELANIA_QEMU_AUTH_RESIZE_CLIENT=YES_QEMU_VM \
-       MELANIA_QEMU_PERSISTENT_SHM_RESIZE_TARGET=400x254 \
+  if ! env MELANIA_QEMU_AUTH_RESIZE_CLIENT=YES_QEMU_VM \
+       "MELANIA_QEMU_PERSISTENT_${kind}_RESIZE_TARGET=400x254" \
        WAYLAND_DISPLAY="$socket" timeout --signal=TERM --kill-after=3s 100s \
        "$client" > "$dir/client.log" 2>&1; then
     cat "$dir/server.log" "$dir/client.log"
@@ -952,9 +954,9 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   kill -TERM "$server_pid"
   wait "$server_pid" || fatal 'persistent_SHM_resize_rollback_failed'
   server_pid=''
-  grep -Fqx 'MELANIA_QEMU_PERSISTENT_SHM_RESIZE_CLIENT_PASS=true width=400 height=254' "$dir/client.log" ||
+  grep -Fqx "MELANIA_QEMU_PERSISTENT_${kind}_RESIZE_CLIENT_PASS=true width=400 height=254" "$dir/client.log" ||
     fatal 'persistent_SHM_resize_missing_client_completion'
-  grep -Eq '^MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED=[0-9]+ generation=[0-9]+ slot=1 serial=[0-9]+ transport=shm x=120 y=90 w=400 h=254$' "$dir/server.log" ||
+  grep -Eq "^MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED=[0-9]+ generation=[0-9]+ slot=1 serial=[0-9]+ transport=$transport x=120 y=90 w=400 h=254$" "$dir/server.log" ||
     fatal 'persistent_SHM_resize_missing_matching_KMS_result'
   for marker in \
     'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' \
@@ -962,7 +964,7 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
     'NATIVE_SESSION_READY=false'; do
     grep -Fqx "$marker" "$dir/server.log" || fatal "persistent_SHM_resize_missing_$marker"
   done
-  report 'MELANIA_QEMU_FOCUSED_PERSISTENT_SHM_RESIZE_PASS=true'
+  report "MELANIA_QEMU_FOCUSED_PERSISTENT_${kind}_RESIZE_PASS=true"
 )
 
 [[ "$(id -u)" == "0" ]] || fatal 'root_required_inside_disposable_guest'
@@ -983,7 +985,7 @@ file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
-      "${1:-}" == --persistent-shm-resize-only ]]; then
+      "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -994,7 +996,9 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   export MELANIA_KMS_TEST_ONLY=YES_QEMU_VM
   unset DISPLAY WAYLAND_DISPLAY
   if [[ "$1" == --persistent-shm-resize-only ]]; then
-    run_persistent_shm_resize_probe
+    run_persistent_resize_probe shm
+  elif [[ "$1" == --persistent-dma-resize-only ]]; then
+    run_persistent_resize_probe dmabuf
   elif [[ "$1" == --retained-gpu-only ]]; then
     run_retained_gpu_probe
     run_persistent_direct_gpu_probe

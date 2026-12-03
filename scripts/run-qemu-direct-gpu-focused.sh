@@ -22,6 +22,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_FOCUSED_PERSISTENT_SHM_RESIZE_PASS=true
     focused=$proof ;;
+  persistent-dma-resize)
+    guest_arg=--persistent-dma-resize-only
+    vm_timeout=850
+    proof=MELANIA_QEMU_FOCUSED_PERSISTENT_DMA_RESIZE_PASS=true
+    focused=$proof ;;
   *) echo 'Unknown focused GPU mode' >&2; exit 78 ;;
 esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,7 +34,7 @@ native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
 payload=("melania-native=$native" "melania-continuous-client=$client")
-if [[ "$guest_arg" == --persistent-shm-resize-only ]]; then
+if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persistent-dma-resize-only ]]; then
   resize_client="$root/target/debug/qemu-authenticated-resize-client"
   [[ -x "$resize_client" ]] || { echo 'Build authenticated resize client first' >&2; exit 78; }
   payload+=("melania-auth-resize-client=$resize_client")
@@ -91,11 +96,13 @@ observer_log="$report/qmp-retained-drag.log"
 if [[ "$guest_arg" == --retained-gpu-only ]]; then
   python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
-elif [[ "$guest_arg" == --persistent-shm-resize-only ]]; then
-  observer_log="$report/qmp-persistent-shm-resize.log"
+elif [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persistent-dma-resize-only ]]; then
+  transport=shm
+  [[ "$guest_arg" != --persistent-dma-resize-only ]] || transport=dmabuf
+  observer_log="$report/qmp-persistent-${transport}-resize.log"
   python3 "$root/scripts/inject-qemu-authenticated-resize.py" \
     --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
-    --output "$report/persistent-shm-resize.ppm" --persistent-transport shm \
+    --output "$report/persistent-${transport}-resize.ppm" --persistent-transport "$transport" \
     --ready-marker 'MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true' \
     --grant-marker 'MELANIA_NATIVE_GPU_XDG_RESIZE_GRANTED=1' \
     --start 200,160 --end 160,130 --geometry 120,90,400,254 --new-pixel 135,105 \
@@ -168,8 +175,8 @@ if [[ "$guest_arg" == --retained-gpu-only ]]; then
   grep -qxF 'MELANIA_QEMU_RETAINED_GPU_USB_RAISE_SENT=true' "$report/qmp-retained-drag.log"
   grep -qxF 'MELANIA_QEMU_RETAINED_GPU_USB_VISIBILITY_SENT=true' "$report/qmp-retained-drag.log"
 fi
-if [[ "$guest_arg" == --persistent-shm-resize-only ]]; then
-  grep -Eq '^MELANIA_QEMU_PERSISTENT_RESIZE_CRTC_PIXELS=true slot=1 transport=shm frame=[0-9]+ generation=[0-9]+ serial=[0-9]+$' "$observer_log"
-  [[ -s "$report/persistent-shm-resize-before.ppm" && -s "$report/persistent-shm-resize.ppm" ]]
+if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persistent-dma-resize-only ]]; then
+  grep -Eq "^MELANIA_QEMU_PERSISTENT_RESIZE_CRTC_PIXELS=true slot=1 transport=$transport frame=[0-9]+ generation=[0-9]+ serial=[0-9]+$" "$observer_log"
+  [[ -s "$report/persistent-${transport}-resize-before.ppm" && -s "$report/persistent-${transport}-resize.ppm" ]]
 fi
 echo 'MELANIA_QEMU_FOCUSED_DIRECT_GPU_RESULT=PASS'

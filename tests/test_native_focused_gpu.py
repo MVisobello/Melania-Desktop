@@ -34,16 +34,18 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_RESIZE_VERIFIED=$index",case)
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_SHRINK_CLEARED=$index",case)
         self.assertIn("--retained-gpu-only",HOST)
-        self.assertIn("mode: [direct, retained, persistent-shm-resize]",CI)
+        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize]",CI)
         self.assertIn("fail-fast: false",CI)
 
-    def test_persistent_shm_resize_proves_guest_and_host_independently(self):
-        case=GUEST.split("run_persistent_shm_resize_probe() (",1)[1].split("\n)",1)[0]
+    def test_persistent_resize_proves_guest_and_host_independently(self):
+        case=GUEST.split("run_persistent_resize_probe() (",1)[1].split("\n)",1)[0]
         self.assertIn("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE=YES_QEMU_VM",case)
         self.assertIn("MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM",case)
         self.assertIn("MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED=",case)
-        self.assertIn("MELANIA_QEMU_PERSISTENT_SHM_RESIZE_CLIENT_PASS=true",case)
+        self.assertIn("RESIZE_CLIENT_PASS=true",case)
         self.assertIn("MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true",case)
         self.assertIn("MELANIA_QEMU_PERSISTENT_RESIZE_CRTC_PIXELS=true",HOST)
-        self.assertIn("--persistent-transport shm",HOST)
-        self.assertIn("persistent-shm-resize-before.ppm",HOST)
+        self.assertIn('--persistent-transport "$transport"',HOST)
+        self.assertIn("run_persistent_resize_probe shm",GUEST)
+        self.assertIn("run_persistent_resize_probe dmabuf",GUEST)
+        self.assertIn("resize-before.ppm",HOST)

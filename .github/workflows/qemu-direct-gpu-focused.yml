@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [direct, retained, persistent-shm-resize]
+        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize]
     runs-on: ubuntu-24.04
     # Includes image download, compilation, package provisioning and the
     # bounded 1200-second retained/persistent/mixed guest sequence.
