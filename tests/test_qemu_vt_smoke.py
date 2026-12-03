@@ -19,6 +19,52 @@ spec.loader.exec_module(guest)
 
 
 class QemuVtSmokeTests(unittest.TestCase):
+    def _native_run(self, transcripts):
+        child = mock.MagicMock()
+        child.__enter__.return_value = child
+        child.poll.return_value = None
+        child.wait.return_value = 0
+        with mock.patch.object(guest, "dmi_is_qemu", return_value=True), \
+             mock.patch.object(guest.os, "geteuid", return_value=0), \
+             mock.patch.object(guest.os, "open", return_value=23), \
+             mock.patch.object(guest.os, "close"), \
+             mock.patch.object(guest.os, "pread", side_effect=transcripts), \
+             mock.patch.object(guest, "active_vt", return_value=1), \
+             mock.patch.object(guest, "open", mock.mock_open(), create=True), \
+             mock.patch.object(guest.tempfile, "TemporaryFile", mock.mock_open()), \
+             mock.patch.object(guest.subprocess, "Popen", return_value=child) as spawn, \
+             mock.patch.object(guest, "switch_vt") as switch, \
+             mock.patch.object(guest.time, "monotonic",
+                               side_effect=[0, 0, 20, 20, 40, 40]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                guest.native_vt_roundtrip("/mnt/melania-native/melania-native")
+            except RuntimeError as error:
+                return switch.call_args_list, output.getvalue(), error
+            self.assertEqual(spawn.call_args.kwargs["env"]["MELANIA_NATIVE_QEMU_VT_PROOF"],
+                             "YES_DISPOSABLE_QEMU")
+            return switch.call_args_list, output.getvalue(), None
+
+    def test_native_roundtrip_requires_fresh_gpu_receipt_after_actual_switch_back(self):
+        calls, log, error = self._native_run([
+            b"MELANIA_NATIVE_VT_GBM_EGL_DMA_BUF_REBUILT=1 frames=2\n",
+            b"MELANIA_NATIVE_VT_READONLY_PAUSED=true\n",
+            b"MELANIA_NATIVE_QEMU_VT_RESUME_GBM_VERIFIED=true\n", b"",
+        ])
+        self.assertIsNone(error)
+        self.assertEqual(calls, [mock.call(23, 2), mock.call(23, 1)])
+        self.assertIn("MELANIA_QEMU_NATIVE_VT_GBM_ROUNDTRIP_PASS=true", log)
+
+    def test_native_roundtrip_restores_original_vt_if_pause_receipt_is_missing(self):
+        # The second poll sees an expired deadline and must still restore VT1.
+        calls, log, error = self._native_run([
+            b"MELANIA_NATIVE_VT_GBM_EGL_DMA_BUF_REBUILT=1 frames=2\n",
+            b"wrong receipt\n", b"",
+        ])
+        self.assertIn("MELANIA_NATIVE_VT_READONLY_PAUSED=true", str(error))
+        self.assertEqual(calls, [mock.call(23, 2), mock.call(23, 1)])
+        self.assertNotIn("MELANIA_QEMU_NATIVE_VT_GBM_ROUNDTRIP_PASS=true", log)
+
     def test_guest_roundtrip_uses_real_vt_ioctls_and_restores_original(self):
         vt = [1]
         calls = []

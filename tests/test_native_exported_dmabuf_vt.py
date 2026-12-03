@@ -74,7 +74,7 @@ class ExportedDmabufVtImport(unittest.TestCase):
                         method.index("let (after,after_timings)"))
         self.assertLess(method.index("lease.live_fd()?"),
                         method.index("MELANIA_NATIVE_VT_DUPLICATED_DMABUF_IMPORT_VERIFIED="))
-        self.assertIn("let render_gbm_each_acquire=render_gbm_each_acquire || physical_vt_proof;", method)
+        self.assertIn("let render_gbm_each_acquire=render_gbm_each_acquire || live_vt_proof;", method)
 
     def test_shared_lease_cannot_duplicate_inactive_or_unverified_descriptor(self):
         acquire = LEASE.split("pub(crate) fn acquire(", 1)[1].split(

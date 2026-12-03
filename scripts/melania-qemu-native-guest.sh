@@ -1147,6 +1147,31 @@ rm -f "$readonly_reopen_log"
 report 'MELANIA_QEMU_REAL_LIBSEAT_DRM_NODE_IDENTITY_PASS=true'
 report 'MELANIA_QEMU_REAL_LIBSEAT_DRM_REOPEN_PASS=true'
 
+# Separate genuine kernel VT transition through the same active seatd.
+# This is still read-only DRM validation: neither probe presents a desktop.
+vt_live_log="$(mktemp -t melania-qemu-native-vt-live-XXXXXX)"
+if ! timeout --signal=TERM --kill-after=3s 45s python3 \
+  /mnt/melania-native/melania-vt-guest.py --native-reacquire "$binary" |
+  tee "$vt_live_log"; then
+  rm -f "$vt_live_log"
+  fatal 'native_live_VT_roundtrip_failed'
+fi
+awk '
+  /^MELANIA_QEMU_NATIVE_VT_SWITCHED_AWAY=true$/ {if (!away) away=NR}
+  /^MELANIA_QEMU_NATIVE_VT_SWITCHED_BACK=true$/ {if (!back) back=NR}
+  /^MELANIA_NATIVE_VT_GBM_EGL_DMA_BUF_REBUILT=1 frames=2$/ {if (!one) one=NR}
+  /^MELANIA_NATIVE_VT_READONLY_PAUSED=true$/ {if (!pause) pause=NR}
+  /^MELANIA_NATIVE_VT_GBM_EGL_DMA_BUF_REBUILT=2 frames=2$/ {if (!two) two=NR}
+  /^MELANIA_NATIVE_VT_DUPLICATED_DMABUF_IMPORT_VERIFIED=2 count=[1-9][0-9]*$/ {if (!imported) imported=NR}
+  /^MELANIA_NATIVE_VT_READONLY_ACQUISITIONS=2$/ {if (!acquired) acquired=NR}
+  /^MELANIA_NATIVE_VT_READONLY_ACTUAL_PAUSE_OBSERVED=true$/ {if (!observed) observed=NR}
+  /^MELANIA_QEMU_NATIVE_VT_GBM_ROUNDTRIP_PASS=true$/ {if (!pass) pass=NR}
+  /^MELANIA_NATIVE_PHYSICAL_VT_RESUME_GBM_VERIFIED=true$/ {bad=1}
+  END {exit !(away && away<back && one && one<pause && pause<two &&
+              two<imported && imported<acquired && acquired<observed && observed<pass && back<pass && !bad)}
+' "$vt_live_log" || fatal 'native_live_VT_roundtrip_evidence_missing'
+rm -f "$vt_live_log"
+
 # Try the genuine Rust/Smithay KMS preflight, not a C substitute or mock.
 # It is TEST_ONLY and never issues an atomic commit/page flip/scanout.
 kms_test_log="$(mktemp -t melania-kms-preflight-XXXXXX)"
