@@ -277,13 +277,19 @@ fn copy_conflict_dialog(browser:&Browser,targets:&[PathBuf],
         let _=decision.try_send(None);
         return None;
     };
+    Some(show_copy_conflict_dialog(&parent,targets,decision))
+}
+
+fn show_copy_conflict_dialog(parent:&gtk::Window,targets:&[PathBuf],
+    decision:std::sync::mpsc::SyncSender<Option<transfer::CopyConflictPolicy>>,
+)->gtk::MessageDialog {
     let names=targets.iter().take(3).filter_map(|path|path.file_name())
         .map(|name|name.to_string_lossy().chars().filter(|c|!c.is_control()).take(70).collect::<String>())
         .collect::<Vec<_>>().join("\n");
     let additional=targets.len().saturating_sub(3);
     let summary=if additional>0 {format!("{names}\n… e altri {additional}")} else {names};
     let text=format!("{summary}\n\nPuoi saltare questi elementi oppure salvare le copie con un nome diverso. Nessun file esistente sarà sostituito.");
-    let dialog=gtk::MessageDialog::new(Some(&parent),gtk::DialogFlags::MODAL|gtk::DialogFlags::DESTROY_WITH_PARENT,
+    let dialog=gtk::MessageDialog::new(Some(parent),gtk::DialogFlags::MODAL|gtk::DialogFlags::DESTROY_WITH_PARENT,
         gtk::MessageType::Question,gtk::ButtonsType::None,"Ci sono nomi già presenti");
     dialog.set_secondary_text(Some(&text));
     dialog.add_button("Annulla copia",gtk::ResponseType::Cancel);
@@ -305,7 +311,7 @@ fn copy_conflict_dialog(browser:&Browser,targets:&[PathBuf],
         glib::Propagation::Proceed
     });
     dialog.present();
-    Some(dialog)
+    dialog
 }
 
 fn poll_copy_job(browser:&Browser,job:transfer::background::Job) {
@@ -3806,4 +3812,83 @@ fn main() -> gtk::glib::ExitCode {
         glib::ExitCode::SUCCESS
     });
     app.run()
+}
+
+
+#[cfg(test)]
+mod copy_conflict_gtk_tests {
+    use super::*;
+    use std::{fs, path::PathBuf, time::{Duration, SystemTime, UNIX_EPOCH}};
+    use transfer::background::{start_copy_interactive, Event};
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable X11 display; run under xvfb-run"]
+    fn gtk_conflict_buttons_preserve_existing_files() {
+        gtk::init().expect("a real GTK display is required");
+        let parent=gtk::Window::new();
+        parent.present();
+        let base=std::env::temp_dir().join(format!("melania-gtk-conflict-{}-{}",
+            std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let fixture=Fixture(base);
+
+        for (case,response,expected_label) in [
+            ("cancel",gtk::ResponseType::Cancel,"Annulla copia"),
+            ("skip",gtk::ResponseType::Other(1),"Salta i conflitti"),
+            ("keep",gtk::ResponseType::Other(2),"Tieni entrambe le versioni"),
+        ] {
+            let from=fixture.0.join(case).join("from");
+            let to=fixture.0.join(case).join("to");
+            fs::create_dir_all(&from).unwrap();
+            fs::create_dir_all(&to).unwrap();
+            fs::write(from.join("same.txt"),b"new").unwrap();
+            fs::write(from.join("fresh.txt"),b"fresh").unwrap();
+            fs::write(to.join("same.txt"),b"original").unwrap();
+
+            let job=start_copy_interactive(vec![from.join("same.txt"),from.join("fresh.txt")],to.clone());
+            let Event::Conflict{targets,decision}=job.events.recv_timeout(Duration::from_secs(5)).unwrap()
+                else {panic!("expected a suspended transfer with a conflict");};
+            assert_eq!(targets,vec![to.join("same.txt")]);
+            assert!(!to.join("fresh.txt").exists(),"no writes while the menu is pending");
+
+            let dialog=show_copy_conflict_dialog(&parent,&targets,decision);
+            let button=dialog.widget_for_response(response).unwrap().downcast::<gtk::Button>().unwrap();
+            assert_eq!(button.label().as_deref(),Some(expected_label));
+            button.emit_clicked();
+
+            let mut skipped=0;
+            let event=loop{
+                match job.events.recv_timeout(Duration::from_secs(5)).unwrap(){
+                    Event::Progress(_)=>{},
+                    Event::Skipped(n)=>skipped=n,
+                    other=>break other,
+                }
+            };
+            assert_eq!(fs::read(to.join("same.txt")).unwrap(),b"original");
+            assert_eq!(fs::read(from.join("same.txt")).unwrap(),b"new");
+            if case=="cancel"{
+                assert!(matches!(event,Event::Cancelled),"{event:?}");
+                assert!(!to.join("fresh.txt").exists());
+                assert!(!to.join("same (copia 1).txt").exists());
+            }else{
+                let Event::Finished(copied)=event else {panic!("copy failed: {event:?}");};
+                assert_eq!(fs::read(to.join("fresh.txt")).unwrap(),b"fresh");
+                if case=="skip"{
+                    assert_eq!(copied,vec![to.join("fresh.txt")]);
+                    assert_eq!(skipped,1);
+                    assert!(!to.join("same (copia 1).txt").exists());
+                }else{
+                    assert_eq!(copied.len(),2);
+                    assert_eq!(skipped,0);
+                    assert_eq!(fs::read(to.join("same (copia 1).txt")).unwrap(),b"new");
+                }
+            }
+        }
+        parent.close();
+    }
 }

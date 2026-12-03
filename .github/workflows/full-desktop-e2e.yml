@@ -69,6 +69,12 @@ jobs:
           done
           bash -n scripts/smoke-full-desktop-wayland.sh
           python3 -m unittest discover -s tests -p test_full_desktop_ci.py -v
+      - name: Exercise all GTK copy-conflict buttons against real files
+        env:
+          GDK_BACKEND: x11
+        run: |
+          xvfb-run -a dbus-run-session -- cargo test -p melania-files --bin melania-files \
+            gtk_conflict_buttons_preserve_existing_files -- --ignored --test-threads=1
       - name: Full real nested desktop, actual window pixels, input and clean quit
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
