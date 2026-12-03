@@ -463,6 +463,13 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
     ) {
         return Err("persistent DRM requires one-process QEMU, no legacy frame budget or GTK proof".into());
     }
+    // Disposable regression only: hold the first real CRTC receipt until
+    // the owner cancels the transport. Normal KMS never waits here.
+    let hold_for_drm_change=match std::env::var("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").ok().as_deref() {
+        None=>false,
+        Some("YES_DISPOSABLE_QEMU") if idle_persistent && persistent=>true,
+        Some(_)=>return Err("DRM-change drain probe requires isolated persistent CPU KMS".into()),
+    };
     let total=if persistent {None} else {
         Some(melania_native::native_frame_budget::receiver_frame_budget(
             configured.as_deref(),gtk_expected,
@@ -833,6 +840,17 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
                     if real_gtk_start && index==2 {5500} else {2500}
                    } else {350}
             ));
+            if hold_for_drm_change {
+                println!("MELANIA_RUST_KMS_REVOCATION_ACK_HELD=true");
+                std::io::stdout().flush()?;
+                stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+                let mut unexpected=[0u8;1];
+                if stream.read(&mut unexpected)?!=0 {
+                    return Err("received another frame while the DRM-change probe held its ACK".into());
+                }
+                println!("MELANIA_RUST_KMS_REVOCATION_ACK_CANCELED=true");
+                break; // The existing restore/destroy path below still runs.
+            }
             if total==Some(index+1) {rollback.restore()?;}
             let mut ack=[0u8;29];
             ack[..4].copy_from_slice(b"MLA1");
