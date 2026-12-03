@@ -19,7 +19,7 @@ use std::{
 use smithay::{
     backend::{
         input::{InputEvent, ButtonState, KeyboardKeyEvent, PointerButtonEvent, PointerMotionEvent,
-                AbsolutePositionEvent, PointerAxisEvent, Axis, AxisSource, Event, KeyState},
+                AbsolutePositionEvent, PointerAxisEvent, Axis, AxisSource, Event, KeyState, Switch, SwitchState, SwitchToggleEvent},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         allocator::{gbm::GbmDevice,dmabuf::Dmabuf,Buffer},
         drm::DrmDeviceFd,
@@ -4382,6 +4382,26 @@ delegate_dmabuf!(BridgeState);
 delegate_drm_syncobj!(BridgeState);
 delegate_output!(BridgeState);
 
+fn report_tablet_posture_change(state:&BridgeState,previous:melania_native::input_registry::TabletPosture) {
+    let current=state.lifecycle.input_registry().tablet_posture();
+    if current!=previous {
+        // Report only the posture; never log input identities or raw events.
+        println!("MELANIA_NATIVE_TABLET_POSTURE={current:?}");
+    }
+}
+
+fn handle_tablet_switch(state:&mut BridgeState,event:libinput::event::switch::SwitchToggleEvent) {
+    if state.native_presentation_guard.ticket(state.lifecycle.seat_active()).is_none() ||
+       SwitchToggleEvent::<LibinputInputBackend>::switch(&event)!=Some(Switch::TabletMode) {return;}
+    let previous=state.lifecycle.input_registry().tablet_posture();
+    // libinput manages inaccessible internal devices itself. Do not blanket
+    // filter keyboard events: an external keyboard can remain usable.
+    state.lifecycle.input_registry_mut().tablet_switch_changed(
+        InputDevice::id(&event.device()),
+        SwitchToggleEvent::<LibinputInputBackend>::state(&event)==SwitchState::On);
+    report_tablet_posture_change(state,previous);
+}
+
 fn register(state:&mut BridgeState,device:libinput::Device) {
     let caps=melania_native::input_registry::InputCapabilities{
         keyboard:device.has_capability(DeviceCapability::Keyboard),
@@ -4389,7 +4409,9 @@ fn register(state:&mut BridgeState,device:libinput::Device) {
         touch:device.has_capability(DeviceCapability::Touch),
     };
     if caps.any() {
+        let previous=state.lifecycle.input_registry().tablet_posture();
         let _=state.lifecycle.input_registry_mut().device_added(InputDevice::id(&device),caps);
+        report_tablet_posture_change(state,previous);
     }
 }
 
@@ -4408,6 +4430,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
     match event {
         InputEvent::DeviceAdded {device} =>register(state,device),
+        InputEvent::SwitchToggle {event} =>handle_tablet_switch(state,event),
         InputEvent::DeviceRemoved {device} => {
             state.pointer_buttons_held.clear();
             state.gpu_resize_pending=None;
@@ -4426,7 +4449,9 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.auto_tile_keys.reset();
             state.tile_swap_keys.reset();
             state.tab_keys.reset();
+            let previous=state.lifecycle.input_registry().tablet_posture();
             state.lifecycle.input_registry_mut().device_removed(&InputDevice::id(&device));
+            report_tablet_posture_change(state,previous);
         },
         InputEvent::Keyboard {event} => {
             let device_registered=state.lifecycle.input_registry_mut()
@@ -5444,8 +5469,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     state.continuous_redraw.set_seat_active(true);
     context.dispatch()?;
     for event in &mut context {
-        if let libinput::Event::Device(libinput::event::DeviceEvent::Added(added))=event {
-            register(&mut state,libinput::event::EventTrait::device(&added));
+        match event {
+            libinput::Event::Device(libinput::event::DeviceEvent::Added(added))=>
+                register(&mut state,libinput::event::EventTrait::device(&added)),
+            libinput::Event::Switch(libinput::event::SwitchEvent::Toggle(toggle))=>
+                handle_tablet_switch(&mut state,toggle),
+            _=>{},
         }
     }
     let backend=LibinputInputBackend::new(context.clone());

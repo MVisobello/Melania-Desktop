@@ -33,3 +33,12 @@ cerniera, non toglie l'input e non attiva la rotazione.
 
 L'accettazione finale richiede una sessione su un 2-in-1 reale. Le prove
 di inventario non certificano la disattivazione della tastiera su hardware.
+
+## Stato live nel compositore nativo sperimentale
+
+Il bridge Smithay osserva gli eventi tablet mode del contesto libinput già
+autorizzato. Il cambio di postura richiede un touchscreen attivo e viene
+annullato se spariscono i dispositivi o il seat va in pausa. Non si presume
+la postura iniziale se libinput non ha ancora emesso un evento. Il log
+diagnostico non costituisce un servizio tablet per Labwc, né dimostra che
+la rotazione o la tastiera a schermo siano operative.
