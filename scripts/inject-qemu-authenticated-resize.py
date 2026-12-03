@@ -57,14 +57,122 @@ def ppm(path:Path)->tuple[bytes,int]:
         raise ValueError("truncated QEMU framebuffer")
     return data,offset
 
+# The persistent fixture must give its readiness markers only after the
+# initial frame and Wayland role are live. No finite frame counts are reused.
+PERSISTENT_PRESENTED = re.compile(
+    r"^MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED=(\d+) generation=(\d+) "
+    r"slot=(\d+) serial=(\d+) transport=(dmabuf|shm) "
+    r"x=(\d+) y=(\d+) w=(\d+) h=(\d+)$", re.MULTILINE)
+
+
+def parse_point(value):
+    try:
+        x, y = map(int, value.split(","))
+        if 0 <= x < W and 0 <= y < H:
+            return x, y
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected an in-bounds x,y pair")
+
+
+def geometry(value):
+    try:
+        x, y, w, h = map(int, value.split(","))
+        if 0 <= x < W and 0 <= y < H and w > 0 and h > 0 and x+w <= W and y+h <= H:
+            return x, y, w, h
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected an in-bounds x,y,width,height")
+
+
+def persistent_receipt(log, slot, transport, expected):
+    for match in PERSISTENT_PRESENTED.finditer(log):
+        frame, generation, actual_slot, serial, actual_transport, x, y, w, h = match.groups()
+        if (int(actual_slot) == slot and actual_transport == transport
+                and tuple(map(int, (x, y, w, h))) == expected):
+            return int(frame), int(generation), int(serial)
+    return None
+
+
+def pixel(path, xy):
+    data, offset = ppm(path)
+    x, y = xy
+    i = offset + 3 * (y * W + x)
+    return tuple(data[i:i+3])
+
+
+def capture(qmp_path, output):
+    qmp(qmp_path, {"execute": "screendump", "arguments": {
+        "filename": str(output.resolve()), "format": "ppm"}})
+
+
+def persistent_resize(args, deadline):
+    if not all((args.start, args.end, args.geometry, args.new_pixel,
+                args.ready_marker, args.grant_marker)) or args.slot < 1:
+        raise ValueError("persistent probe requires readiness, grant, geometry and pointer arguments")
+    x, y, w, h = args.geometry
+    sx, sy = args.new_pixel
+    if not (x < sx < x+w-1 and y < sy < y+h-1):
+        raise ValueError("new pixel must be strictly inside the resized surface")
+    wait_marker(args.serial, args.ready_marker, deadline)
+    before = args.output.with_name(args.output.stem + "-before.ppm")
+    capture(args.qmp, before)
+    if any(abs(a-b)>18 for a,b in zip(pixel(before,args.new_pixel),BG)):
+        raise ValueError("new pixel was not background before the drag")
+    tablet(args.qmp, *args.start)
+    time.sleep(.18)
+    baseline = args.serial.stat().st_size
+    tablet(args.qmp, *args.start, "press")
+    try:
+        moved = False
+        while time.monotonic() < deadline:
+            with args.serial.open("rb") as stream:
+                stream.seek(baseline)
+                log = stream.read().decode(errors="replace").replace("\r", "")
+            if EXIT in log:
+                raise RuntimeError("guest exited during persistent resize")
+            if not moved and args.grant_marker in log.splitlines():
+                baseline = args.serial.stat().st_size
+                tablet(args.qmp, *args.end)
+                moved = True
+                continue
+            if moved:
+                receipt = persistent_receipt(log, args.slot, args.persistent_transport, args.geometry)
+                if receipt is not None:
+                    break
+            time.sleep(.06)
+        else:
+            raise TimeoutError("no matching persistent resize KMS receipt during the physical drag")
+        capture(args.qmp, args.output)
+        if any(abs(a-b)>18 for a,b in zip(pixel(args.output,args.new_pixel),PIXEL)):
+            raise ValueError("new client pixels not visible after the KMS receipt")
+    finally:
+        tablet(args.qmp, *args.end, "release")
+    frame, generation, serial = receipt
+    print(f"MELANIA_QEMU_PERSISTENT_RESIZE_CRTC_PIXELS=true slot={args.slot} "
+          f"transport={args.persistent_transport} frame={frame} generation={generation} serial={serial}",
+          flush=True)
+    return 0
+
+
 def main()->int:
     p=argparse.ArgumentParser()
     p.add_argument("--serial",required=True,type=Path)
     p.add_argument("--qmp",required=True,type=Path)
     p.add_argument("--output",required=True,type=Path)
     p.add_argument("--timeout",type=float,default=1350)
+    p.add_argument("--persistent-transport", choices=("dmabuf", "shm"))
+    p.add_argument("--slot", type=int, default=1)
+    p.add_argument("--start", type=parse_point)
+    p.add_argument("--end", type=parse_point)
+    p.add_argument("--geometry", type=geometry)
+    p.add_argument("--new-pixel", type=parse_point)
+    p.add_argument("--ready-marker")
+    p.add_argument("--grant-marker")
     args=p.parse_args()
     deadline=time.monotonic()+args.timeout
+    if args.persistent_transport:
+        return persistent_resize(args, deadline)
     wait_marker(args.serial,"MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true",deadline)
     tablet(args.qmp,200,160)
     time.sleep(.18)
