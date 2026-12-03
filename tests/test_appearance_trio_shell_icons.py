@@ -47,8 +47,17 @@ class MelaniaAppearanceAndIconContracts(unittest.TestCase):
         panel = (ROOT / "melania-panel/src/main.rs").read_text()
         builder = (ROOT / "tools/build_melania_fluent_themes.py").read_text()
         self.assertIn("shell_artwork(name,category", builder)
+        # Bundled theme retains compatibility aliases; Files now draws its
+        # own monochrome glyphs to preserve their outlines in real GTK.
+        sidebar = (ROOT / "melania-files/src/sidebar_icons.rs").read_text()
+        self.assertIn("row.append(&icon.widget())", files)
+        self.assertIn("area.set_draw_func", sidebar)
+        self.assertNotIn("Image::from_icon_name", sidebar)
+        for glyph in ("Home", "Desktop", "Documents", "Pictures", "Download",
+                      "Music", "Video", "Disk", "Trash", "Bookmark", "Remote"):
+            self.assertIn(f"SidebarIcon::{glyph}", files)
+            self.assertIn(f"Self::{glyph} =>", sidebar)
         for name in SIDEBAR:
-            self.assertIn(name, files) if name != "user-bookmarks-symbolic" else None
             for variant in ("light", "dark"):
                 xml = artwork(name, "places", variant, 24)
                 ET.fromstring(xml)

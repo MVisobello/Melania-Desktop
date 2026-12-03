@@ -4,6 +4,8 @@ mod window_controls;
 mod gio_backend;
 mod gio_remote;
 mod gio_mount;
+mod sidebar_icons;
+use sidebar_icons::SidebarIcon;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -825,11 +827,12 @@ fn repaint_volumes(browser: &Browser) {
         let row=GtkBox::new(Orientation::Horizontal,5);
         let label=mount.name().to_string();
         if let Some(path)=root.path().filter(|p|p.is_dir()){
-            let open=navigation_button_with_icon(&label,path,browser,Some("drive-harddisk-symbolic"));
+            let open=navigation_button(&label,path,browser,SidebarIcon::Disk);
             open.set_hexpand(true);
             row.append(&open);
         } else {
-            let button=Button::with_label(&label);
+            let button = Button::new();
+            button.set_child(Some(&sidebar_row(&label, SidebarIcon::Remote)));
             button.set_hexpand(true);
             button.set_tooltip_text(Some(&root.uri()));
             let uri=root.uri().to_string();
@@ -1522,27 +1525,18 @@ fn file_command_button(title: &str, icon_name: &str, tooltip: &str, show_label: 
     button
 }
 
-fn navigation_button_with_icon(label: &str, target: PathBuf, browser: &Browser, forced_icon: Option<&str>) -> Button {
-    let button = Button::new();
+fn sidebar_row(label: &str, icon: SidebarIcon) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 9);
-    // Use the compact, purpose-built symbolic icons in Melania Files' sidebar.
-    // Detailed PNGs remain in the main file grid at larger sizes.
-    let icon_name = if label == "Home" { "user-home-symbolic" }
-        else if label == "Scrivania" { "user-desktop-symbolic" }
-        else if label.contains("Documenti") { "folder-documents-symbolic" }
-        else if label.contains("Immagini") { "folder-pictures-symbolic" }
-        else if label.contains("Download") { "folder-download-symbolic" }
-        else if label.contains("Musica") { "folder-music-symbolic" }
-        else if label.contains("Video") { "folder-videos-symbolic" }
-        else if label.contains("File system") { "drive-harddisk-symbolic" }
-        else { "user-bookmarks-symbolic" };
-    let icon = Image::from_icon_name(forced_icon.unwrap_or(icon_name));
-    icon.set_pixel_size(21);
-    row.append(&icon);
+    row.append(&icon.widget());
     let caption = Label::new(Some(label));
     caption.set_xalign(0.0);
     row.append(&caption);
-    button.set_child(Some(&row));
+    row
+}
+
+fn navigation_button(label: &str, target: PathBuf, browser: &Browser, icon: SidebarIcon) -> Button {
+    let button = Button::new();
+    button.set_child(Some(&sidebar_row(label, icon)));
     let state = browser.clone();
     let target_for_navigation = target.clone();
     button.connect_clicked(move |_| {
@@ -1550,10 +1544,6 @@ fn navigation_button_with_icon(label: &str, target: PathBuf, browser: &Browser, 
     });
     if target.is_dir() { attach_drop(&button, Some(target), browser.clone()); }
     button
-}
-
-fn navigation_button(label: &str, target: PathBuf, browser: &Browser) -> Button {
-    navigation_button_with_icon(label, target, browser, None)
 }
 
 fn repaint_favorites(browser: &Browser) {
@@ -1566,7 +1556,7 @@ fn repaint_favorites(browser: &Browser) {
     for path in browser.bookmarks.borrow().paths().iter() {
         if !path.is_dir() { continue; }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        container.append(&navigation_button_with_icon(&name, path.clone(), browser, Some("user-bookmarks-symbolic")));
+        container.append(&navigation_button(&name, path.clone(), browser, SidebarIcon::Bookmark));
     }
 }
 
@@ -2180,25 +2170,20 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     template_popover.set_child(Some(&template_choices));
     template_menu.set_popover(Some(&template_popover));
     new_choices.append(&template_menu);
-    for (label, dir) in [
-        ("Home", home()),
-        ("Scrivania", xdg_user_directory("DESKTOP", "Desktop")),
-        ("Documenti", xdg_user_directory("DOCUMENTS", "Documents")),
-        ("Immagini", xdg_user_directory("PICTURES", "Pictures")),
-        ("Download", xdg_user_directory("DOWNLOAD", "Downloads")),
-        ("Musica", xdg_user_directory("MUSIC", "Music")),
-        ("Video", xdg_user_directory("VIDEOS", "Videos")),
-        ("File system", PathBuf::from("/")),
+    for (label, dir, icon) in [
+        ("Home", home(), SidebarIcon::Home),
+        ("Scrivania", xdg_user_directory("DESKTOP", "Desktop"), SidebarIcon::Desktop),
+        ("Documenti", xdg_user_directory("DOCUMENTS", "Documents"), SidebarIcon::Documents),
+        ("Immagini", xdg_user_directory("PICTURES", "Pictures"), SidebarIcon::Pictures),
+        ("Download", xdg_user_directory("DOWNLOAD", "Downloads"), SidebarIcon::Download),
+        ("Musica", xdg_user_directory("MUSIC", "Music"), SidebarIcon::Music),
+        ("Video", xdg_user_directory("VIDEOS", "Videos"), SidebarIcon::Video),
+        ("File system", PathBuf::from("/"), SidebarIcon::Disk),
     ] {
-        sidebar.append(&navigation_button(label, dir, &browser));
+        sidebar.append(&navigation_button(label, dir, &browser, icon));
     }
     let open_trash = Button::new();
-    let trash_row = GtkBox::new(Orientation::Horizontal,9);
-    let trash_icon = Image::from_icon_name("user-trash-symbolic");
-    trash_icon.set_pixel_size(22);
-    trash_row.append(&trash_icon);
-    trash_row.append(&Label::new(Some("Cestino")));
-    open_trash.set_child(Some(&trash_row));
+    open_trash.set_child(Some(&sidebar_row("Cestino", SidebarIcon::Trash)));
     open_trash.set_tooltip_text(Some("Visualizza e ripristina file direttamente dal Cestino GIO"));
     let trash_browser=browser.clone();
     open_trash.connect_clicked(move |_| open_trash_window(&trash_browser));

@@ -82,6 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p melania-config
+          cargo test -p melania-files sidebar_icons::tests
           python3 tools/build_melania_fluent_themes.py --output dist/melania-fluent-icons
           for color in yellow green; do
             xvfb-run -a -s '-screen 0 1280x800x24' \
@@ -114,10 +115,8 @@ jobs:
             2>&1 | tee reports/full-desktop-e2e.log
           grep -q 'PASS: desktop layer, panel, Files, Settings, workspace switch, screenshot and clean quit' \
             reports/full-desktop-e2e.log
-            reports/folder-colors/
           grep -q 'PASS: mandatory real nested screenshot and Start input evidence retained' \
             reports/full-desktop-e2e.log
-            reports/folder-colors/
           grep -q 'MELANIA_REAL_NESTED_DESKTOP_PREVIEW=PASS' reports/full-desktop-e2e.log
           test -s reports/nested-wayland-full-desktop.png
           test -s reports/nested-wayland-start-search.png
