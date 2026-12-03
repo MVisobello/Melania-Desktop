@@ -133,12 +133,11 @@ pub fn append_backlight(page:&GtkBox) {
 /// output modes on a compositor exposing wlr-output-management.
 pub fn append_outputs(page:&GtkBox){
     use melania_services as services;
-    use std::{cell::RefCell,rc::Rc,time::{Duration,Instant}};
-    const DISPLAY_CONFIRM_TIMEOUT:Duration=Duration::from_secs(50);
-    enum ChangeEvent{Applied(Instant),Finished(Result<&'static str,String>)}
-    fn update_countdown(dialog:&gtk::MessageDialog,deadline:Instant){
-        let remaining=deadline.saturating_duration_since(Instant::now());
-        let seconds=remaining.as_secs()+u64::from(remaining.subsec_nanos()!=0);
+    use crate::display_confirmation::{self,ChangeEvent};
+    use std::{cell::{Cell,RefCell},rc::Rc,time::Duration};
+    fn update_countdown(dialog:&gtk::MessageDialog,deadline:i64){
+        let remaining=deadline.saturating_sub(gtk::glib::monotonic_time()).max(0);
+        let seconds=(remaining+999_999)/1_000_000;
         let text=if seconds==0{"Ripristino della configurazione precedente…".into()}
             else{format!("Ripristino automatico tra {seconds} s se non confermi.")};
         if dialog.secondary_text().as_deref()!=Some(text.as_str()){
@@ -241,37 +240,39 @@ pub fn append_outputs(page:&GtkBox){
         for w in [&button.clone(),&reload,&verify]{w.set_sensitive(false);}
         choices.set_sensitive(false);options.set_sensitive(false);ratio.set_sensitive(false);px.set_sensitive(false);py.set_sensitive(false);rotation.set_sensitive(false);
         reply.set_text("Applicazione temporanea in corso…");
-        // Worker owns both change and rollback; a missing UI confirmation
-        // is rejection. No GUI-thread waits or unbounded command.
         let (event_tx,event_rx)=std::sync::mpsc::channel::<ChangeEvent>();
         let (confirm_tx,confirm_rx)=std::sync::mpsc::sync_channel::<bool>(1);
         std::thread::spawn(move ||{
-            match services::apply_display_mode(&name,&mode,value,position,&orientation){
-                Ok(previous)=>{
-                    let deadline=Instant::now()+DISPLAY_CONFIRM_TIMEOUT;
-                    let sent=event_tx.send(ChangeEvent::Applied(deadline)).is_ok();
-                    let keep=sent&&confirm_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or(false)
-                        &&Instant::now()<deadline;
-                    let result=if keep{Ok("kept")}else{services::restore_display_mode(&previous).map(|_|"restored").map_err(|e|e.to_string())};
-                    let _=event_tx.send(ChangeEvent::Finished(result));
-                }
-                Err(error)=>{let _=event_tx.send(ChangeEvent::Finished(Err(error.to_string())));}
-            }
+            let args=[name,mode,value.to_string(),position.0.to_string(),position.1.to_string(),orientation];
+            let result=display_confirmation::supervise(args,&event_tx,confirm_rx);
+            let _=event_tx.send(ChangeEvent::Finished(result));
         });
         let (reply,reload)=(reply.clone(),reload.clone());
         let parent=parent.downgrade();
-        let mut dialog:Option<(gtk::MessageDialog,Instant)>=None;
+        let mut dialog:Option<(gtk::MessageDialog,i64)>=None;
         gtk::glib::timeout_add_local(Duration::from_millis(100),move ||{
             match event_rx.try_recv(){
                 Ok(ChangeEvent::Applied(deadline))=>{
-                    if Instant::now()>=deadline{return gtk::glib::ControlFlow::Continue;}
+                    if gtk::glib::monotonic_time()>=deadline{return gtk::glib::ControlFlow::Continue;}
                     let Some(parent)=parent.upgrade()else{let _=confirm_tx.try_send(false);return gtk::glib::ControlFlow::Continue;};
                     let prompt=gtk::MessageDialog::new(Some(&parent),gtk::DialogFlags::MODAL|gtk::DialogFlags::DESTROY_WITH_PARENT,gtk::MessageType::Question,gtk::ButtonsType::None,"Mantenere la nuova configurazione?");
                     update_countdown(&prompt,deadline);
                     prompt.add_button("Ripristina",gtk::ResponseType::Cancel);prompt.add_button("Mantieni",gtk::ResponseType::Accept);
                     prompt.set_default_response(gtk::ResponseType::Cancel);
                     let tx=confirm_tx.clone();
-                    prompt.connect_response(move |prompt,response|{let _=tx.try_send(response==gtk::ResponseType::Accept&&Instant::now()<deadline);prompt.close();});
+                    let decided=Rc::new(Cell::new(false));
+                    let responded=decided.clone();
+                    prompt.connect_response(move |prompt,response|{
+                        if !responded.replace(true) {
+                            let _=tx.try_send(response==gtk::ResponseType::Accept&&gtk::glib::monotonic_time()<deadline);
+                        }
+                        prompt.close();
+                    });
+                    let tx=confirm_tx.clone();
+                    prompt.connect_close_request(move |_|{
+                        if !decided.replace(true){let _=tx.try_send(false);}
+                        gtk::glib::Propagation::Proceed
+                    });
                     prompt.present();dialog=Some((prompt,deadline));gtk::glib::ControlFlow::Continue
                 }
                 Ok(ChangeEvent::Finished(result))=>{
