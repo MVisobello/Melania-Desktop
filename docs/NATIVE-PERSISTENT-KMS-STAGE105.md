@@ -70,3 +70,16 @@ than reporting a clean shutdown. The normal QEMU acceptance path requires
 an ordered sequence: live-seat quiescence, verified identity after rollback,
 device release and successful shutdown. This does not constitute a physical
 VT re-acquisition or a simultaneous loss-injection proof.
+
+### Shared libseat DRM lease for recovery
+
+The persistent Wayland path and the read-only VT reacquisition probe now use
+the same libseat DRM lease. Acquisition accepts an optional expected kernel
+node identity, closes a rejected descriptor through libseat, and only lends or
+duplicates the descriptor while both the seat and the identity remain valid.
+The Wayland bridge checks that lease before promoting a presentation receipt;
+the probe releases the old lease before acquiring a new one and rebuilding
+GBM/EGL and DMA-BUF import. The existing worker join and rollback ordering is
+unchanged. This is the descriptor-ownership step, not live Wayland recovery:
+a real VT pause still revokes the running bridge, and native login remains
+disabled.

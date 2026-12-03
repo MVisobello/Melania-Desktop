@@ -57,7 +57,7 @@ class NativeVtTransportShutdown(unittest.TestCase):
         self.assertEqual(offsets, sorted(offsets))
         lease = BRIDGE.split("fn verify_live_presentation(", 1)[1].split("pub fn run()", 1)[0]
         self.assertIn("state.native_presentation_guard.permanently_revoked()", lease)
-        self.assertIn("owner.verify_identity()", lease)
+        self.assertIn("owner.live_fd()", lease)
         self.assertIn("revoke_client_dmabuf_gpu(state)", lease)
         input_handler = BRIDGE.split("fn handle_input(", 1)[1].split("match event", 1)[0]
         self.assertIn("if state.persistent_shutdown_requested {return;}", input_handler)

@@ -198,7 +198,7 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         # Follow the callsite and check the complete helper implementation,
         # rather than relying on duplicated inline revocation code.
         revoker=BRIDGE[BRIDGE.index("fn revoke_wayland_input_for_lost_seat("):
-                       BRIDGE.index("/// Keep the original libseat-owned descriptor")]
+                       BRIDGE.index("/// Revalidate the live lease after calloop dispatch")]
         for lifecycle in ("InputEvent::DeviceRemoved", "SessionEvent::PauseSession"):
             begin=BRIDGE.index(lifecycle)
             if lifecycle=="InputEvent::DeviceRemoved":
@@ -271,7 +271,7 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         self.assertLess(callback.index("udev_input_context.suspend();"),
                         callback.index('MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED='))
         revoker=BRIDGE[BRIDGE.index("fn revoke_wayland_input_for_lost_seat("):
-                       BRIDGE.index("/// Keep the original libseat-owned descriptor")]
+                       BRIDGE.index("/// Revalidate the live lease after calloop dispatch")]
         for token in ("revoke_wayland_focus_for_lost_seat(state);",
                       "set_data_device_focus(&state.display_handle,&state.seat,None);",
                       "set_primary_focus(&state.display_handle,&state.seat,None);",

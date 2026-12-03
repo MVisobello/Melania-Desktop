@@ -74,6 +74,7 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel;
 use crate::{native_client_frame,qemu_continuous_receiver};
 use smithay::reexports::rustix::fs::OFlags;
 use std::os::fd::OwnedFd;
+use crate::seat_drm_lease::OwnedSeatCard;
 use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
@@ -5615,43 +5616,6 @@ fn qemu_is_drm_master(fd:&OwnedFd)->bool {
     unsafe {drmIsMaster(fd.as_raw_fd())!=0}
 }
 
-/// Keep the original libseat-owned descriptor until the DRM worker exits.
-/// The seat's close() callback (not a bare close(2)) retires its device ID.
-struct OwnedSeatCard {
-    session:LibSeatSession,
-    fd:Option<OwnedFd>,
-    // The selected udev path and the libseat-owned FD must continue to
-    // refer to the SAME kernel DRM primary node throughout this KMS epoch.
-    // A reused /dev/dri/cardN pathname is never sufficient evidence.
-    drm_path:PathBuf,
-    drm_identity:melania_native::native_drm_node_identity::DrmNodeIdentity,
-}
-impl OwnedSeatCard {
-    fn verify_identity(&self)->Result<(),String> {
-        let fd=self.fd.as_ref()
-            .ok_or("libseat DRM descriptor already released")?;
-        melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-            &self.drm_path,fd,Some(self.drm_identity),
-        ).map(|_|()).map_err(|error|
-            format!("libseat KMS primary node identity invalidated: {error}")
-        )
-    }
-
-    fn release(&mut self)->Result<(),String> {
-        if let Some(fd)=self.fd.take() {
-            self.session.close(fd)
-                .map_err(|error|format!("libseat failed to release DRM card: {error}"))
-        } else {Ok(())}
-    }
-}
-impl Drop for OwnedSeatCard {
-    fn drop(&mut self) {
-        if let Err(error)=self.release() {
-            eprintln!("MELANIA_NATIVE_LIBSEAT_DRM_RELEASE_ERROR={error}");
-        }
-    }
-}
-
 /// Revalidate the live lease after calloop dispatch and before consuming a
 /// kernel presentation receipt, including during signal-triggered teardown.
 fn verify_live_presentation(
@@ -5663,7 +5627,7 @@ fn verify_live_presentation(
     }
     // udev may lag node replacement. Check both the actual FD and its path.
     if let Some(owner) = owner {
-        if let Err(error) = owner.verify_identity() {
+        if let Err(error) = owner.live_fd() {
             state.native_presentation_guard.revoke();
             revoke_wayland_input_for_lost_seat(state);
             revoke_client_dmabuf_gpu(state);
@@ -6309,28 +6273,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // FD remains registered until the verified rollback/join succeeds.
         let card_path=selected_kms_card.as_deref()
             .ok_or("integrated KMS requires a seat-discovered DRM primary device")?;
-        let fd=session.open(
-            card_path,
-            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
-        )?;
-        // Bind the actual libseat-issued FD to the exact kernel character
-        // node, not just the udev pathname. A replaced device or unexpected
-        // render node must abort BEFORE creating the presenter or GBM buffers.
-        let drm_identity=match melania_native::native_drm_node_identity::
-            verify_libseat_drm_primary_card(card_path,&fd,None) {
-            Ok(identity)=>identity,
-            Err(error)=>{
-                session.close(fd)?;
-                return Err(format!("libseat KMS initial DRM node identity refused: {error}").into());
-            },
-        };
-        integrated_drm=Some(OwnedSeatCard{
-            session:session.clone(),fd:Some(fd),
-            drm_path:card_path.to_path_buf(),drm_identity,
-        });
+        integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
+        let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
         println!("MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true");
         println!("MELANIA_NATIVE_SEAT_DRM_CARD={}",card_path.display());
-        let presenter_fd=integrated_drm.as_ref().unwrap().fd.as_ref().unwrap().try_clone()?;
+        let presenter_fd=owner.duplicate_live_fd()?;
         if client_dmabuf_probe {
             // No bogus protocol advertisement: create the actual libseat-
             // owned GBM/EGL/GLES importer FIRST, filter the live GPU format/
@@ -6340,9 +6287,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             let display=if independent_importer {
                 // The existing guest-only/seat-active/integrated KMS guards
                 // are mandatory. The libseat card remains the sole KMS owner.
-                let owner=integrated_drm.as_ref().ok_or("missing KMS owner for GPU importer")?;
-                owner.verify_identity()?;
-                let master=owner.fd.as_ref().ok_or("missing live KMS descriptor")?;
+                let master=owner.live_fd()?;
                 if !qemu_is_drm_master(master) {
                     return Err("rolling GPU importer requires an existing libseat DRM master".into());
                 }
@@ -6350,7 +6295,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::NOFOLLOW,
                     smithay::reexports::rustix::fs::Mode::empty())?;
                 melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-                    card_path,&gpu_fd,Some(owner.drm_identity))?;
+                    card_path,&gpu_fd,Some(owner.identity()))?;
                 if qemu_is_drm_master(&gpu_fd) || !qemu_is_drm_master(master) {
                     return Err("independent rolling GPU importer must not own DRM master".into());
                 }
@@ -6365,7 +6310,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_GPU_INDEPENDENT_NON_MASTER_IMPORTER=true");
                 display
             } else {
-                let gpu_fd=integrated_drm.as_ref().unwrap().fd.as_ref().unwrap().try_clone()?;
+                let gpu_fd=owner.duplicate_live_fd()?;
                 let card=DrmDeviceFd::new(DeviceFd::from(gpu_fd));
                 let gbm=GbmDevice::new(card)?;
                 unsafe {EGLDisplay::new(gbm)}?
@@ -6380,7 +6325,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             state.client_dmabuf_renderer=Some(renderer);
             println!("MELANIA_NATIVE_QEMU_CLIENT_DMABUF_GPU_GLOBAL_READY=true");
             if explicit_sync_probe {
-                let sync_fd=integrated_drm.as_ref().unwrap().fd.as_ref().unwrap().try_clone()?;
+                let sync_fd=owner.duplicate_live_fd()?;
                 let sync_device=DrmDeviceFd::new(DeviceFd::from(sync_fd));
                 if !supports_syncobj_eventfd(&sync_device) {
                     return Err("explicit sync requires actual DRM syncobj eventfd support".into());

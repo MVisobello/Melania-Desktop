@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / "melania-native/src/main.rs").read_text()
 BRIDGE = (ROOT / "melania-native/src/wayland_bridge.rs").read_text()
+LEASE = (ROOT / "melania-native/src/seat_drm_lease.rs").read_text()
 RECEIVER = (ROOT / "melania-native/src/bin/qemu-rust-kms-continuous.rs").read_text()
 CLIENT = (ROOT / "melania-native/src/bin/qemu-continuous-client.rs").read_text()
 TRANSPORT = (ROOT / "melania-native/src/continuous_kms_stream.rs").read_text()
@@ -29,12 +30,12 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertIn('if live_stream && !integrated_kms', BRIDGE)
         self.assertIn('MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true', BRIDGE)
         self.assertIn('MELANIA_NATIVE_IN_PROCESS_KMS_FRAMES_PASS={}', BRIDGE)
-        self.assertIn('session.open(', BRIDGE)
+        self.assertIn('OwnedSeatCard::acquire(&mut session,card_path,None)?', BRIDGE)
         self.assertIn('state.gpu_watch.single_primary_card()', BRIDGE)
         self.assertIn('MELANIA_NATIVE_SEAT_DRM_CARD={}', BRIDGE)
         self.assertNotIn('Path::new("/dev/dri/card0")', BRIDGE)
-        self.assertIn('struct OwnedSeatCard', BRIDGE)
-        self.assertIn('self.session.close(fd)', BRIDGE)
+        self.assertIn('struct OwnedSeatCard', LEASE)
+        self.assertIn('self.session.close(fd)', LEASE)
         self.assertIn('MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true', BRIDGE)
         self.assertIn('std::fs::File::from(presenter_fd)', BRIDGE)
 
@@ -50,7 +51,7 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         # the cleanup boundary: a failed socket bind cannot leak the KMS
         # worker or release the libseat card while scanout is still active.
         boundary=BRIDGE.index('let run_result=(||->Result<(),Box<dyn Error>> {')
-        self.assertLess(boundary,BRIDGE.index('let fd=session.open(',boundary))
+        self.assertLess(boundary,BRIDGE.index('OwnedSeatCard::acquire(&mut session,card_path,None)?',boundary))
         self.assertLess(boundary,BRIDGE.index('let listener=ListeningSocket::bind_auto(',boundary))
         self.assertLess(boundary,BRIDGE.index('std::io::stdout().flush()?',boundary))
         self.assertIn('if integrated_kms && run_result.is_err()', BRIDGE)

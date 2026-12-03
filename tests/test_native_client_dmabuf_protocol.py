@@ -33,7 +33,7 @@ class QemuClientDmabufProtocol(unittest.TestCase):
             'MELANIA_NATIVE_CLIENT_DMABUF',
             '"YES_QEMU_VM"',
             "!integrated_kms",
-            "let gpu_fd=integrated_drm.as_ref()",
+            "let gpu_fd=owner.duplicate_live_fd()?",
             "GbmDevice::new(card)?",
             "EGLDisplay::new(gbm)",
             "GlesRenderer::new(context)",

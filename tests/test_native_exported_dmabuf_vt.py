@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 RENDERER = (ROOT / "melania-native/src/renderer.rs").read_text()
 NATIVE = (ROOT / "melania-native/src/main.rs").read_text()
+LEASE = (ROOT / "melania-native/src/seat_drm_lease.rs").read_text()
 GUEST = (ROOT / "scripts/melania-qemu-native-guest.sh").read_text()
 
 
@@ -59,11 +60,11 @@ class ExportedDmabufVtImport(unittest.TestCase):
         for marker in (
             "MELANIA_NATIVE_PHYSICAL_VT_PROOF",
             "MELANIA_NATIVE_READONLY_CYCLE",
-            "session.open(",
+            "OwnedSeatCard::acquire(&mut session,&card_path,first_drm_node)?",
             "smoke_render_gbm_output_buffers(",
             "smoke_import_exported_dmabuf(",
             "inspect_stable_active_outputs_with_timings(&card)?",
-            "session.close(fd)?",
+            "lease.release()?",
             "MELANIA_NATIVE_VT_DUPLICATED_DMABUF_IMPORT_VERIFIED=",
         ):
             self.assertIn(marker, method)
@@ -71,9 +72,28 @@ class ExportedDmabufVtImport(unittest.TestCase):
                         method.index("smoke_import_exported_dmabuf("))
         self.assertLess(method.index("smoke_import_exported_dmabuf("),
                         method.index("let (after,after_timings)"))
-        self.assertLess(method.index("verify_libseat_drm_primary_card("),
+        self.assertLess(method.index("lease.live_fd()?"),
                         method.index("MELANIA_NATIVE_VT_DUPLICATED_DMABUF_IMPORT_VERIFIED="))
         self.assertIn("let render_gbm_each_acquire=render_gbm_each_acquire || physical_vt_proof;", method)
+
+    def test_shared_lease_cannot_duplicate_inactive_or_unverified_descriptor(self):
+        acquire = LEASE.split("pub(crate) fn acquire(", 1)[1].split(
+            "pub(crate) fn identity(", 1
+        )[0]
+        self.assertLess(acquire.index("!session.is_active()"), acquire.index(".open("))
+        self.assertLess(acquire.index(".open("),
+                        acquire.index("verify_libseat_drm_primary_card(path, &fd, expected)"))
+        self.assertIn("Ok(identity) if session.is_active()", acquire)
+        self.assertIn("session.close(fd)", acquire)
+        live = LEASE.split("pub(crate) fn live_fd(", 1)[1].split(
+            "pub(crate) fn release(", 1
+        )[0]
+        self.assertLess(live.index("!self.session.is_active()"),
+                        live.index("self.verify_identity()?"))
+        self.assertLess(live.index("self.live_fd()?"), live.index(".try_clone()"))
+        self.assertIn("impl Drop for OwnedSeatCard", LEASE)
+        self.assertIn("self.release()", LEASE)
+        self.assertIn("self.fd.take()", LEASE)
 
     def test_qemu_requires_both_real_fd_imports_and_never_claims_login(self):
         for index in (1, 2):
