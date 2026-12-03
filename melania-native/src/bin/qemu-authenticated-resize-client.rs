@@ -30,6 +30,7 @@ struct State {
     final_acked:bool,
     buffer_released:bool,
     callbacks:u32,
+    persistent:bool,
 }
 impl Dispatch<wl_registry::WlRegistry,()> for State {
     fn event(s:&mut Self,r:&wl_registry::WlRegistry,event:wl_registry::Event,
@@ -90,7 +91,7 @@ impl Dispatch<xdg_surface::XdgSurface,()> for State {
             role.ack_configure(serial);
             s.initial_configure=true;
             if s.requested && s.resized_size.is_some() {s.resized_acked=true;}
-            if s.released && s.final_configure_without_resizing {s.final_acked=true;}
+            if (s.released || s.persistent) && s.final_configure_without_resizing {s.final_acked=true;}
         }
     }
 }
@@ -104,7 +105,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel,()> for State {
             if s.requested && resizing && width>0 && height>0 {
                 s.resized_size=Some((width as usize,height as usize));
                 s.resized_acked=false;
-            } else if s.released && !resizing &&
+            } else if (s.released || s.persistent) && !resizing &&
                       s.resized_size==Some((width as usize,height as usize)) {
                 s.final_configure_without_resizing=true;
             }
@@ -189,7 +190,7 @@ fn persistent_shm_resize(
     let deadline=Instant::now()+Duration::from_secs(38);
     let mut last=(W,H);
     let mut index=1;
-    while !state.final_acked || last!=target {
+    while !state.released || !state.final_acked || last!=target {
         if Instant::now()>=deadline {
             return Err("persistent SHM resize did not reach target geometry and release".into());
         }
@@ -244,6 +245,7 @@ fn main()->Result<()> {
         if target.0<=W || target.1<=H || target.0>1280 || target.1>800 {
             return Err("persistent SHM target must grow both axes and fit the output".into());
         }
+        state.persistent=true;
         paint_frame(&surface,&shm,&mut queue,&mut state,(W,H),1)?;
         persistent_shm_resize(&surface,&shm,&mut queue,&mut state,target)?;
         top.destroy();
