@@ -354,7 +354,11 @@ class LabwcStandaloneSession(unittest.TestCase):
         smoke=(ROOT/"scripts/smoke-melania-labwc.sh").read_text()
         self.assertIn('guest.split(".")[0] != host.split(".")[0]',smoke)
         self.assertIn('subprocess.Popen(["xterm","-title",title',smoke)
-        self.assertIn('while probe_ids() or client.poll() is None:',smoke)
+        self.assertIn('while probe_ids() != [] or client.poll() is None:',smoke)
+        x11=smoke.split("<<'PYX11'\n",1)[1].split("\nPYX11",1)[0]
+        self.assertIn('if snapshot is None: return None',x11)
+        self.assertIn('assert probe_ids() == []',x11)
+        self.assertEqual(x11.count('request(f"CLOSE '),1)
         ci=(ROOT/".github/workflows/linux-verify.yml").read_text()
         for proof in ("MELANIA_LABWC_REAL_XWAYLAND_TOPLEVEL_PASS=true",
                       "MELANIA_LABWC_REAL_XWAYLAND_CLOSE_PASS=true"):
