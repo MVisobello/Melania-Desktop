@@ -272,8 +272,18 @@ fn experimental_vt_reacquire() -> Result<(),Box<dyn Error>> {
         Some("1")=>blocked("Physical VT proof is incompatible with the forced QEMU descriptor cycle"),
         Some(_)=>blocked("MELANIA_NATIVE_PHYSICAL_VT_PROOF must be 1"),
     };
-    // A physical VT proof MUST rebuild real GBM/DMA-BUFs on the resumed FD.
-    let render_gbm_each_acquire=render_gbm_each_acquire || physical_vt_proof;
+    let qemu_vt_proof=match env::var("MELANIA_NATIVE_QEMU_VT_PROOF").ok().as_deref() {
+        None=>false,
+        Some("YES_DISPOSABLE_QEMU") if !forced_cycle && !physical_vt_proof=>{
+            assert_qemu_test_guest();
+            true
+        }
+        Some(_)=>blocked("QEMU VT proof requires its own disposable VM opt-in"),
+    };
+    let live_vt_proof=physical_vt_proof || qemu_vt_proof;
+    // A real VT proof in either environment MUST rebuild GBM/DMA-BUF on
+    // the resumed seat's fresh descriptor. A VM never certifies hardware.
+    let render_gbm_each_acquire=render_gbm_each_acquire || live_vt_proof;
     let (mut session,notifier)=LibSeatSession::new()?;
     let seat=session.seat().to_string();
     let udev=UdevBackend::new(&seat)?;
@@ -321,8 +331,8 @@ fn experimental_vt_reacquire() -> Result<(),Box<dyn Error>> {
     let mut baseline_output_timings:Option<Vec<melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>>>=None;
     let mut observed_pause=false;
     let mut cycled=false;
-    let mut physical_resume_verified=false;
-    let cycles=if forced_cycle {40} else if physical_vt_proof {600} else {300};
+    let mut live_resume_verified=false;
+    let cycles=if forced_cycle {40} else if live_vt_proof {600} else {300};
     for _ in 0..cycles {
         event_loop.dispatch(Some(Duration::from_millis(100)),&mut state)?;
         let active=session.is_active() && state.seat_active();
@@ -387,7 +397,7 @@ fn experimental_vt_reacquire() -> Result<(),Box<dyn Error>> {
                     // CRTC has produced a real output-sized GBM/DMA-BUF.
                     // Headless discovery is valid for diagnostics, not proof
                     // that a visible desktop recovered after VT activation.
-                    if physical_vt_proof && plan.is_empty() {
+                    if live_vt_proof && plan.is_empty() {
                         return Err("Physical VT resume has no active DRM output to validate".into());
                     }
                     for probe in &plan {
@@ -414,7 +424,7 @@ fn experimental_vt_reacquire() -> Result<(),Box<dyn Error>> {
                     if before!=after || before_timings!=after_timings {
                         return Err("Active DRM route, full CRTC timing or position changed during GPU reacquisition".into());
                     }
-                    if physical_vt_proof {
+                    if live_vt_proof {
                         verified_output_topology=Some((after,after_timings));
                     }
                     plan
@@ -426,7 +436,7 @@ fn experimental_vt_reacquire() -> Result<(),Box<dyn Error>> {
             // readback after processing queued libseat/udev events. Unlike
             // across VT owners, a new framebuffer inside this same acquired
             // epoch is a race and must not pass the physical proof.
-            let post_dispatch_snapshot=if physical_vt_proof {
+            let post_dispatch_snapshot=if live_vt_proof {
                 reacquired_topology.clone()
             } else {None};
             // Verify that an actual post-VT restore has preserved the complete
@@ -469,7 +479,7 @@ fn experimental_vt_reacquire() -> Result<(),Box<dyn Error>> {
             // Re-read exact connector/encoder/CRTC/FB_ID, full mode and
             // origin from the same seat-owned DRM FD after event dispatch.
             // Every error path must release the real libseat descriptor.
-            if physical_vt_proof {
+            if live_vt_proof {
                 let (captured_routes,captured_timings)=post_dispatch_snapshot.as_ref()
                     .ok_or("Physical VT missing post-render DRM scanout snapshot")?;
                 let (final_routes,final_timings)={
@@ -494,10 +504,14 @@ fn experimental_vt_reacquire() -> Result<(),Box<dyn Error>> {
             // A physical proof can only complete after an actual libseat
             // PauseSession was observed and a NEW seat-owned FD has passed
             // every real output-sized GPU render/sync and epoch check.
-            if physical_vt_proof && observed_pause && opened>=2 &&
+            if live_vt_proof && observed_pause && opened>=2 &&
                 vt_transitions.load(std::sync::atomic::Ordering::SeqCst)==2 {
-                physical_resume_verified=true;
-                println!("MELANIA_NATIVE_PHYSICAL_VT_RESUME_GBM_VERIFIED=true");
+                live_resume_verified=true;
+                if physical_vt_proof {
+                    println!("MELANIA_NATIVE_PHYSICAL_VT_RESUME_GBM_VERIFIED=true");
+                } else {
+                    println!("MELANIA_NATIVE_QEMU_VT_RESUME_GBM_VERIFIED=true");
+                }
             }
             println!("MELANIA_NATIVE_VT_READONLY_DRM_OPEN={} crtcs={crtcs}",opened);
             if render_gbm_each_acquire {
@@ -520,11 +534,11 @@ fn experimental_vt_reacquire() -> Result<(),Box<dyn Error>> {
             println!("MELANIA_NATIVE_VT_READONLY_QEMU_CYCLE=true");
         }
         if forced_cycle && cycled && opened==2 {break;}
-        if physical_resume_verified {break;}
+        if live_resume_verified {break;}
     }
     if let Some((_,mut lease))=owned.take() {lease.release()?;}
-    if physical_vt_proof && !physical_resume_verified {
-        return Err("No genuine libseat VT pause and GPU-verified DRM resume within the physical test window".into());
+    if live_vt_proof && !live_resume_verified {
+        return Err("No genuine libseat VT pause and GPU-verified DRM resume within the dedicated VT test window".into());
     }
     if forced_cycle && (!cycled || opened!=2) {
         return Err("QEMU real libseat DRM descriptor reopen not observed".into());

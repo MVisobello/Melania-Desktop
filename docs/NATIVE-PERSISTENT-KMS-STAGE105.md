@@ -95,3 +95,13 @@ ACK, CRTC restoration, presenter join, libseat release and nonzero compositor
 exit. The positive shutdown test remains unchanged. This covers the udev
 event path on a disposable VM; it does not physically unplug a monitor, switch
 VT or prove that a new lease can resume the same desktop.
+
+### VM read-only seatd round trip
+
+The full native harness also drives the guest kernel from VT1 to VT2 and back
+using VT ioctls, waiting for the actual libseat pause before returning to VT1.
+The read-only probe must release its old lease, open a fresh descriptor for
+the same device, rebuild GBM/EGL and DMA-BUF import for every preserved output,
+and verify connector routing and exact timing again. The QEMU-specific
+receipt cannot satisfy physical acceptance, and the Wayland bridge does not
+yet keep client sessions across this transition.
