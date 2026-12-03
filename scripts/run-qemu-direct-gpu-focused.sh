@@ -17,12 +17,23 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_RETAINED_FOUR_WINDOW_GPU_KMS_12_FRAMES_PASS=true
     focused=MELANIA_QEMU_FOCUSED_RETAINED_GPU_PASS=true ;;
+  persistent-shm-resize)
+    guest_arg=--persistent-shm-resize-only
+    vm_timeout=850
+    proof=MELANIA_QEMU_FOCUSED_PERSISTENT_SHM_RESIZE_PASS=true
+    focused=$proof ;;
   *) echo 'Unknown focused GPU mode' >&2; exit 78 ;;
 esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
+payload=("melania-native=$native" "melania-continuous-client=$client")
+if [[ "$guest_arg" == --persistent-shm-resize-only ]]; then
+  resize_client="$root/target/debug/qemu-authenticated-resize-client"
+  [[ -x "$resize_client" ]] || { echo 'Build authenticated resize client first' >&2; exit 78; }
+  payload+=("melania-auth-resize-client=$resize_client")
+fi
 report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-direct-gpu}"
 mkdir -p "$report"
 report="$(realpath "$report")"
@@ -39,7 +50,7 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$work/$image" overlay.qcow2
 # Only the disposable guest overlay grows, not the verified base image.
 qemu-img resize -q overlay.qcow2 +4G
 genisoimage -quiet -R -J -V MELANIA_BIN -o payload.iso -graft-points \
-  "melania-native=$native" "melania-continuous-client=$client"
+  "${payload[@]}"
 printf '%s\n' 'instance-id: melania-direct-gpu-focused' 'local-hostname: melania-native-qemu' > meta-data
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
 cat > user-data <<EOF
@@ -76,8 +87,19 @@ cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
 : > "$serial"
 drag_pid=''
+observer_log="$report/qmp-retained-drag.log"
 if [[ "$guest_arg" == --retained-gpu-only ]]; then
-  python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$report/qmp-retained-drag.log" 2>&1 &
+  python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+  drag_pid=$!
+elif [[ "$guest_arg" == --persistent-shm-resize-only ]]; then
+  observer_log="$report/qmp-persistent-shm-resize.log"
+  python3 "$root/scripts/inject-qemu-authenticated-resize.py" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
+    --output "$report/persistent-shm-resize.ppm" --persistent-transport shm \
+    --ready-marker 'MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true' \
+    --grant-marker 'MELANIA_NATIVE_GPU_XDG_RESIZE_GRANTED=1' \
+    --start 200,160 --end 160,130 --geometry 120,90,400,254 --new-pixel 135,105 \
+    > "$observer_log" 2>&1 &
   drag_pid=$!
 fi
 set +e
@@ -97,7 +119,7 @@ status=$?
 drag_status=0
 if [[ -n "$drag_pid" ]]; then wait "$drag_pid"; drag_status=$?; fi
 set -e
-if [[ "$drag_status" != 0 ]]; then cat "$report/qmp-retained-drag.log"; exit 1; fi
+if [[ "$drag_status" != 0 ]]; then cat "$observer_log" "$serial"; exit 1; fi
 cat "$serial"
 # Preserve raw serial evidence; ttyS0 emits CRLF.
 normalized="$report/serial.normalized.log"
@@ -145,5 +167,9 @@ if [[ "$guest_arg" == --retained-gpu-only ]]; then
   done
   grep -qxF 'MELANIA_QEMU_RETAINED_GPU_USB_RAISE_SENT=true' "$report/qmp-retained-drag.log"
   grep -qxF 'MELANIA_QEMU_RETAINED_GPU_USB_VISIBILITY_SENT=true' "$report/qmp-retained-drag.log"
+fi
+if [[ "$guest_arg" == --persistent-shm-resize-only ]]; then
+  grep -Eq '^MELANIA_QEMU_PERSISTENT_RESIZE_CRTC_PIXELS=true slot=1 transport=shm frame=[0-9]+ generation=[0-9]+ serial=[0-9]+$' "$observer_log"
+  [[ -s "$report/persistent-shm-resize-before.ppm" && -s "$report/persistent-shm-resize.ppm" ]]
 fi
 echo 'MELANIA_QEMU_FOCUSED_DIRECT_GPU_RESULT=PASS'
