@@ -16,6 +16,7 @@ on:
       - melania-files/**
       - melania-settings/**
       - melania-control/**
+      - melania-config/**
       - tools/check_shared_window_chrome.py
   push:
     branches: [main]
@@ -33,6 +34,7 @@ on:
       - melania-files/**
       - melania-settings/**
       - melania-control/**
+      - melania-config/**
       - tools/check_shared_window_chrome.py
   workflow_dispatch:
 
@@ -62,7 +64,7 @@ jobs:
             libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
             libx11-dev libudev-dev libdbus-1-dev libinput-dev \
             mesa-utils libgl1-mesa-dri xvfb xauth xdotool scrot \
-            python3-pil dbus-user-session dbus-x11
+            python3-pil dbus-user-session dbus-x11 fonts-inter
           python3 -c 'from PIL import Image; print("Pillow available")'
       - name: Compile real compositor and all four desktop client binaries
         run: |
@@ -109,6 +111,7 @@ jobs:
           GALLIUM_DRIVER: llvmpipe
           GDK_BACKEND: wayland
           MELANIA_DEBUG_RENDER: "1"
+          MELANIA_SMOKE_VERIFY_UI_FONT: "1"
         run: |
           set -euo pipefail
           mkdir -p reports

@@ -3248,6 +3248,7 @@ fn files_initial_size(screen_width: i32, screen_height: i32) -> (i32, i32) {
 fn create_files_window(app: &Application, explicitly_requested: Option<String>) {
     let startup_clock=Instant::now();
     install_files_ui_stall_probe();
+    melania_config::gtk_font::apply_default("Files");
     setup_melania_icon_theme();
     let css = gtk::CssProvider::new();
     #[allow(deprecated)]

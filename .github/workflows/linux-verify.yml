@@ -15,6 +15,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install image comparison dependency for the repository audit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil
+          /usr/bin/python3 -c 'from PIL import Image'
       - name: Repository audit
         run: |
           mkdir -p reports
@@ -24,7 +29,7 @@ jobs:
           bash -n scripts/melania-qemu-native-guest.sh
           bash -n scripts/run-qemu-melania-native.sh
           bash -n scripts/melania-native-physical-preflight.sh
-          python3 -m unittest discover -s tests -p 'test_*.py' -v
+          /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -89,6 +89,17 @@ if [[ "$READY" != 1 ]]; then
   echo 'FAIL: Files and Settings did not both map' >&2
   cat "$TEMP/windows.log" >&2 || true; cat "$TEMP/compositor.log" >&2; exit 1
 fi
+# Verify effective GTK/Pango font in each actual component, not a probe process.
+if [[ "${MELANIA_SMOKE_VERIFY_UI_FONT:-}" == 1 ]]; then
+  for component in Desktop Panel Files Settings; do
+    grep -Fxq "MELANIA_UI_FONT=$component requested=Inter 10 resolved=Inter" "$TEMP/compositor.log" || {
+      echo "FAIL: missing verified Inter 10 in $component" >&2
+      grep -F 'MELANIA_UI_FONT=' "$TEMP/compositor.log" >&2 || true
+      exit 1
+    }
+  done
+  echo 'PASS: Desktop, Panel, Files and Settings each render with Inter 10'
+fi
 # Assert the shell was actually rendered and submitted *before* any
 # application window was spawned; process-start order alone isn't evidence.
 python3 - "$TEMP/compositor.log" <<'PYBOOT'

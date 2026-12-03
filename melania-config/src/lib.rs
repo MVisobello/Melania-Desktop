@@ -1,6 +1,10 @@
 //! Config persistence for Melania-specific preferences.
 //! System-wide device settings are deliberately not stored here.
 use std::{fs, io, path::{Path, PathBuf}};
+
+#[cfg(feature = "gtk-font")]
+pub mod gtk_font;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub dark_mode: bool,
