@@ -1566,8 +1566,28 @@ window.melania-high-contrast .melania-start-profile {
   border-color: #fff;
   box-shadow: none;
 }
-.melania-start-footer .melania-start-settings-button {
+/* Start's Settings shortcut is a bare symbolic gear, not a GTK button tile. */
+window .melania-start-panel .melania-start-footer button.melania-start-settings-button {
   min-width: 32px;
   min-height: 30px;
   padding: 1px 5px;
+  background: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  box-shadow: none;
+  color: #eef7ff;
+}
+window.melania-theme-light .melania-start-panel .melania-start-footer button.melania-start-settings-button {
+  color: #294a6b;
+}
+window .melania-start-panel .melania-start-footer button.melania-start-settings-button:hover {
+  background: rgba(136,181,221,.19);
+}
+window .melania-start-panel .melania-start-footer button.melania-start-settings-button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+window.melania-high-contrast .melania-start-panel .melania-start-footer button.melania-start-settings-button {
+  color: #fff;
 }
