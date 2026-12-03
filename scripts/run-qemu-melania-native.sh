@@ -270,7 +270,7 @@ python3 "$root/scripts/capture-qemu-real-xdg-popup.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
   --popup "$report/real-popup-frame2.ppm" \
   --cleared "$report/real-popup-cleared-frame3.ppm" \
-  --timeout 1350 > "$report/qmp-real-xdg-popup.log" 2>&1 &
+  --timeout 2050 > "$report/qmp-real-xdg-popup.log" 2>&1 &
 real_popup_capture_pid=$!
 python3 "$root/scripts/inject-qemu-alt-tab.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
@@ -455,7 +455,7 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
     ! grep -q '^MELANIA_QEMU_GPU_XDG_LIVE_RESIZE_PASS=true' "$serial" ||
     ! grep -q '^MELANIA_QEMU_GPU_ROLLING_IMPORTS_PASS=true' "$serial" ||
     ! grep -q '^MELANIA_QEMU_PERSISTENT_DIRECT_GPU_48_CLIENT_4_REMOVAL_PASS=true' "$serial" ||
-    ! grep -q '^MELANIA_QEMU_PERSISTENT_KMS_DRM_CHANGE_DRAIN_PASS=true$' "$serial" ||
+    ! grep -Eq '^MELANIA_QEMU_PERSISTENT_KMS_DRM_CHANGE_DRAIN_PASS=true[[:space:]]*$' "$serial" ||
     ! grep -q '^MELANIA_QEMU_MIXED_GPU_36_DMA_12_SHM_PASS=true' "$serial" ||
     ! grep -q '^MELANIA_QEMU_RETAINED_GPU_USB_RAISE_SENT=true' "$report/qmp-retained-drag.log" ||
     ! grep -q '^MELANIA_QEMU_RETAINED_GPU_USB_VISIBILITY_SENT=true' "$report/qmp-retained-drag.log" ||

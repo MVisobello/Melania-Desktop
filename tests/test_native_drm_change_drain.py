@@ -53,6 +53,15 @@ class NativeDrmChangeDrain(unittest.TestCase):
         self.assert_receipts(VALID[:-2] + VALID[-2:][::-1], False)
         self.assert_receipts(VALID[:2] + [VALID[3], VALID[2]] + VALID[4:], False)
 
+    def test_host_accepts_serial_crlf_but_not_a_similar_marker(self):
+        marker = "MELANIA_QEMU_PERSISTENT_KMS_DRM_CHANGE_DRAIN_PASS"
+        pattern = re.search(r"grep -Eq '(\^" + marker + r"[^']+)'", HOST).group(1)
+        for suffix, code in ((b"true\r\n", 0), (b"true\n", 0),
+                             (b"truex\r\n", 1), (b"false\r\n", 1)):
+            check = subprocess.run(["grep", "-Eq", pattern],
+                                   input=marker.encode() + b"=" + suffix, check=False)
+            self.assertEqual(check.returncode, code)
+
     def test_holds_only_a_verified_frame_and_triggers_real_guest_udev(self):
         self.assertIn('if idle_persistent && persistent=>true', KMS)
         hold = KMS.index("if hold_for_drm_change")
