@@ -223,7 +223,11 @@ def _recycle_bin(full: bool, compact: bool) -> str:
         '<ellipse cx="48" cy="31" rx="27" ry="11" fill="#287399" opacity=".29"/>'
         '<ellipse cx="48" cy="77" rx="20" ry="8" fill="url(#bottom)" opacity=".8"/>'
     )
+    rear_rim=('<path d="M20 30c2-7 15-12 28-12s26 5 28 12" fill="none" stroke="url(#rim)" stroke-width="1.8" opacity=".95"/>')
     if full:
+        # The papers occlude the back edge of the opening. The front rim
+        # and transparent wall are drawn afterwards, over the papers.
+        body+=rear_rim
         body+=(
             '<path d="m25 33-1-12 8-11 13 3 6 14-9 10Z" fill="url(#paper)" stroke="#7BA5C1" stroke-width="1.5"/>'
             '<path d="m46 32-2-15 9-9 15 3 5 17-11 11Z" fill="url(#paper)" stroke="#7BA5C1" stroke-width="1.5"/>'
@@ -240,14 +244,15 @@ def _recycle_bin(full: bool, compact: bool) -> str:
         '<path d="M21 32c3 7 14 12 27 12s24-5 27-12" fill="none" stroke="#F0FCFF" stroke-width="2.2" stroke-linecap="round"/>'
         '<path d="M27 44l5 31M69 44l-5 31" fill="none" stroke="#F1FDFF" stroke-width="2" opacity=".8" stroke-linecap="round"/>'
         '<path d="M29 79c5 4 12 6 19 6s14-2 19-6" fill="none" stroke="#D6F8FF" stroke-width="1.6"/>'
-        '<path d="M20 30c2-7 15-12 28-12s26 5 28 12" fill="none" stroke="url(#rim)" stroke-width="1.8" opacity=".95"/>'
     )
+    if not full:
+        body+=rear_rim
     if not compact:
         body+=('<path d="M34 47l3 28M42 46l1 32M55 46l-1 32M62 47l-3 28"'
                ' fill="none" stroke="#5B9ABD" stroke-width="1" opacity=".52"/>')
     # Three arrows are rotations of the same original segment.
     arrow='<path d="M42 52q3-5 9-5h3v-4l8 7-8 7v-4h-3q-4 0-5 2Z" fill="url(#mark)"/>'
-    body+='<g>'+''.join(f'<g transform="rotate({turn} 49 61)">{arrow}</g>' for turn in (0,120,240))+'</g>'
+    body+='<g transform="translate(49 62.5) scale(.90) translate(-49 -61)">'+''.join(f'<g transform="rotate({turn} 49 61)">{arrow}</g>' for turn in (0,120,240))+'</g>'
     return _svg(body,defs)
 
 def _simple_shape(kind,compact):
