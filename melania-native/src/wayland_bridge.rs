@@ -4828,6 +4828,9 @@ fn bounded_v120(value:Option<f64>)->Option<i32> {
 }
 
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
+    // Continue dispatching seat/udev events during shutdown, not user input.
+    // No new WM action or pixel request may race the final KMS receipt.
+    if state.persistent_shutdown_requested {return;}
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
@@ -5647,6 +5650,27 @@ impl Drop for OwnedSeatCard {
             eprintln!("MELANIA_NATIVE_LIBSEAT_DRM_RELEASE_ERROR={error}");
         }
     }
+}
+
+/// Revalidate the live lease after calloop dispatch and before consuming a
+/// kernel presentation receipt, including during signal-triggered teardown.
+fn verify_live_presentation(
+    state: &mut BridgeState,
+    owner: Option<&OwnedSeatCard>,
+) -> Result<(), Box<dyn Error>> {
+    if state.native_presentation_guard.permanently_revoked() {
+        return Err("native QEMU bridge stopped: libseat paused or DRM hotplug; safe revalidation unavailable".into());
+    }
+    // udev may lag node replacement. Check both the actual FD and its path.
+    if let Some(owner) = owner {
+        if let Err(error) = owner.verify_identity() {
+            state.native_presentation_guard.revoke();
+            revoke_wayland_input_for_lost_seat(state);
+            revoke_client_dmabuf_gpu(state);
+            return Err(format!("native KMS DRM identity revoked: {error}").into());
+        }
+    }
+    Ok(())
 }
 
 pub fn run() -> Result<(),Box<dyn Error>> {
@@ -6521,24 +6545,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 eprintln!("MELANIA_NATIVE_X11_RESIZE_TIMEOUT=true");
             }
         }
-        // A real pause requires complete KMS/VT re-acquisition and rollback
-        // before resuming. The Stage89 VM bridge deliberately has no such
-        // operation: exit instead of accepting stale DRM ACKs or input.
-        if state.native_presentation_guard.permanently_revoked() {
-            return Err("native QEMU bridge stopped: libseat paused or DRM hotplug; safe revalidation unavailable".into());
-        }
-        // udev may lag a node replacement. Recheck the real FD AND the
-        // discovered path before processing new client commits or retiring
-        // any KMS ACK. On mismatch, force the normal presenter join/rollback
-        // and libseat.close cleanup; never promote stale Wayland callbacks.
-        if let Some(owner)=integrated_drm.as_ref() {
-            if let Err(error)=owner.verify_identity() {
-                state.native_presentation_guard.revoke();
-                revoke_wayland_input_for_lost_seat(&mut state);
-                revoke_client_dmabuf_gpu(&mut state);
-                return Err(format!("native KMS DRM identity revoked: {error}").into());
-            }
-        }
+        // On pause or identity loss, unwind rather than accept stale ACKs:
+        // the VM bridge still has no full DRM/GBM re-acquisition.
+        verify_live_presentation(&mut state, integrated_drm.as_ref())?;
         // Actual Unix socket acceptance is separate from the Wayland
         // registry roundtrip. Keep PID-gated IME diagnostics anchored to
         // kernel SO_PEERCRED, never an app-supplied name or declared PID.
@@ -6812,16 +6821,27 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // A timeout or transport failure exits via the ERROR cleanup branch.
         state.persistent_shutdown_requested=true;
         let drain_deadline=Instant::now()+Duration::from_secs(4);
-        while state.continuous_inflight.is_some() &&
-              Instant::now()<drain_deadline {
+        loop {
+            // A pause or hotplug may already be queued when SIGTERM arrives.
+            // Observe it before even a successfully queued ACK: otherwise
+            // an old VT epoch may retire a frame during shutdown. Do not
+            // accept or dispatch Wayland client work in this loop.
+            events.dispatch(Some(Duration::ZERO), &mut state)?;
+            verify_live_presentation(&mut state, integrated_drm.as_ref())?;
+            if state.continuous_inflight.is_none() {
+                break;
+            }
+            if Instant::now() >= drain_deadline {
+                state.native_presentation_guard.revoke();
+                return Err("persistent KMS failed to drain pending DRM flip before shutdown".into());
+            }
             state.poll_continuous_kms()?;
-            // Only after shutdown was requested: never block the live event loop.
-            std::thread::park_timeout(Duration::from_millis(10));
+            if state.continuous_inflight.is_some() {
+                // Only after shutdown: never block the live event loop.
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
         }
-        if state.continuous_inflight.is_some() {
-            state.native_presentation_guard.revoke();
-            return Err("persistent KMS failed to drain pending DRM flip before shutdown".into());
-        }
+        println!("MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true");
         // A successful drain proves the active source completed. Waiting
         // sources never entered GLES sampling, so they may be canceled
         // without manufacturing a presentation or frame callback.

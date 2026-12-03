@@ -59,3 +59,14 @@ The new path is **not installable as a native login compositor**:
 The current practical Melania session still uses labwc. Leave
 `NATIVE_SESSION_READY=false`. No COSMIC GPL source is imported; Melania
 uses Smithay public APIs and original MIT-licensed Rust.
+
+### Seat epoch during shutdown
+
+SIGINT/SIGTERM may race a queued libseat pause or udev GPU change. The
+compositor stops dispatching client work and user input, but services the
+seat and udev sources before checking the live DRM descriptor and accepting
+the last in-flight receipt. A revocation goes through error cleanup rather
+than reporting a clean shutdown. The normal QEMU acceptance path requires
+an ordered sequence: live-seat quiescence, verified identity after rollback,
+device release and successful shutdown. This does not constitute a physical
+VT re-acquisition or a simultaneous loss-injection proof.
