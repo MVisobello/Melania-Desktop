@@ -1487,7 +1487,7 @@ window.melania-theme-aero:not(.melania-high-contrast) .melania-start-panel.melan
   margin-bottom: 5px;
 }
 .melania-launcher .melania-launcher-nav {
-  min-width: 135px;
+  min-width: 151px;
   padding: 6px;
   border-radius: 10px;
   background: rgba(15,35,55,.34);
@@ -1525,4 +1525,19 @@ window.melania-high-contrast .melania-launcher .melania-launcher-nav button.mela
 }
 window.melania-high-contrast .melania-launcher .melania-launcher-nav button.melania-launcher-nav-active {
   border-width: 2px;
+}
+
+.melania-launcher .melania-launcher-category-heading {
+  padding: 5px 5px 0;
+  opacity: .8;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.melania-launcher .melania-launcher-nav button.melania-launcher-nav-item {
+  min-height: 28px;
+  font-size: 12px;
+}
+.melania-launcher .melania-launcher-nav button.melania-launcher-nav-item image {
+  -gtk-icon-size: 18px;
 }

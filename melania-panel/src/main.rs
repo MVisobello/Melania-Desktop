@@ -359,10 +359,11 @@ impl StartApp {
     }
     fn category(&self)->usize{
         match self {
-            Self::Builtin(..)=>8,
+            Self::Builtin("melania-settings",..)=>start_favorites::PREFERENCES,
+            Self::Builtin(..)=>start_favorites::SYSTEM_TOOLS,
             Self::Installed(app)=>{
                 let categories=app.downcast_ref::<gio_unix::DesktopAppInfo>().and_then(|desktop|desktop.categories());
-                start_favorites::category(categories.as_deref().unwrap_or(""))
+                start_favorites::category(categories.as_deref().unwrap_or(""),app.id().as_deref())
             },
         }
     }
@@ -464,7 +465,7 @@ fn start_app_context(btn:&Button,id:String,ids:Favorites,repaint:RepaintFavorite
 }
 
 fn start_window(app:&Application)->ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],560,450,0,"melania-start",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],486,450,0,"melania-start",0);
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_margin(Edge::Bottom,6);
     w.add_css_class("melania-start-surface");
@@ -500,6 +501,21 @@ fn start_window(app:&Application)->ApplicationWindow {
     let back=icon_row("Preferiti","starred-symbolic","melania-launcher-nav-item");
     nav.append(&browse);
     nav.append(&back);
+    nav.append(&label("Categorie","melania-launcher-category-heading"));
+    let category_list=GtkBox::new(Orientation::Vertical,2);
+    let mut category_buttons=Vec::new();
+    for (index,(name,icon)) in start_favorites::CATEGORIES.iter().enumerate().skip(1) {
+        let button=icon_row(name,icon,"melania-launcher-nav-item");
+        category_list.append(&button);
+        category_buttons.push((index,button));
+    }
+    let category_buttons=Rc::new(category_buttons);
+    let category_scroll=gtk::ScrolledWindow::new();
+    category_scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
+    category_scroll.set_max_content_height(260);
+    category_scroll.set_vexpand(true);
+    category_scroll.set_child(Some(&category_list));
+    nav.append(&category_scroll);
     layout.append(&nav);
     let body=gtk::Stack::new();
     body.set_vhomogeneous(false);
@@ -525,9 +541,6 @@ fn start_window(app:&Application)->ApplicationWindow {
     let catalog_title=label("Tutte le app","melania-launcher-heading");
     catalog_title.set_hexpand(true);
     catalog_head.append(&catalog_title);
-    let category=gtk::DropDown::from_strings(start_favorites::CATEGORIES);
-    category.set_tooltip_text(Some("Filtra per categoria"));
-    catalog_head.append(&category);
     catalog.append(&catalog_head);
     let scroll=gtk::ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never,gtk::PolicyType::Automatic);
@@ -547,21 +560,6 @@ fn start_window(app:&Application)->ApplicationWindow {
     body.set_visible_child_name("catalog");
     layout.append(&body);
     root.append(&layout);
-    let active_nav:Rc<dyn Fn()>={
-        let body=body.downgrade();
-        let browse=browse.downgrade();let back=back.downgrade();
-        Rc::new(move ||{
-            let (Some(body),Some(browse),Some(back))=(body.upgrade(),browse.upgrade(),back.upgrade()) else{return;};
-            let in_catalog=body.visible_child_name().as_deref()==Some("catalog");
-            for (button,active) in [(&browse,in_catalog),(&back,!in_catalog)]{
-                if active {button.add_css_class("melania-launcher-nav-active");}
-                else {button.remove_css_class("melania-launcher-nav-active");}
-            }
-        })
-    };
-    active_nav();
-    body.connect_notify_local(Some("visible-child-name"),move |_,_|active_nav());
-
     let installed:Rc<RefCell<Vec<StartApp>>>=Rc::new(RefCell::new(START_BUILTINS.to_vec()));
     let ids=Rc::new(RefCell::new(start_favorites::load(|_|true)));
     let repaint:RepaintFavorites=Rc::new(RefCell::new(None));
@@ -577,7 +575,7 @@ fn start_window(app:&Application)->ApplicationWindow {
                 apps.iter().find(|app|app.id().as_deref()==Some(id)).map(|app|(id,app))).enumerate(){
                 let tile=start_app_button(app,&owner,true);
                 start_app_context(&tile,id.clone(),ids.clone(),repaint.clone(),status.clone());
-                grid.attach(&tile,(i%4) as i32,(i/4) as i32,1,1);
+                grid.attach(&tile,(i%3) as i32,(i/3) as i32,1,1);
             }
         })
     };
@@ -586,41 +584,60 @@ fn start_window(app:&Application)->ApplicationWindow {
 
     type LauncherRows=Rc<RefCell<Vec<(Button,String,Option<usize>,Option<String>)>>>;
     let searchable:LauncherRows=Rc::new(RefCell::new(Vec::new()));
+    let category=Rc::new(Cell::new(0usize));
+    let selected_favorites=Rc::new(Cell::new(false));
     let apply_filter:Rc<dyn Fn()>={
         let searchable=searchable.clone();let empty=empty.clone();
         let category=category.clone();let query=query.clone();let title=catalog_title.clone();
+        let browse=browse.downgrade();let back=back.downgrade();
+        let category_buttons=Rc::downgrade(&category_buttons);
+        let selected_favorites=selected_favorites.clone();
         Rc::new(move ||{
             let term=query.text().trim().to_lowercase();
-            let filter=category.selected() as usize;
-            category.set_visible(term.is_empty());
-            title.set_text(if term.is_empty(){"Tutte le app"}else{"Risultati"});
-            let recent=if term.is_empty()&&filter==start_favorites::RECENT_CATEGORY {start_history::recent()}else{Vec::new()};
+            let filter=category.get();
+            let in_favorites=term.is_empty() && selected_favorites.get();
+            let caption=if term.is_empty(){start_favorites::CATEGORIES[filter].0}else{"Risultati"};
+            title.set_text(caption);
+            let recent=if term.is_empty() && filter==start_favorites::RECENT_CATEGORY {start_history::recent()}else{Vec::new()};
+            let rows=searchable.borrow();
+            let populated=rows.iter().filter_map(|(_,_,kind,_)|*kind).fold(0,|mask,group|mask|group);
+            let highlight=|button:&Button,active|{
+                if active {button.add_css_class("melania-launcher-nav-active");}
+                else {button.remove_css_class("melania-launcher-nav-active");}
+            };
+            if let Some(browse)=browse.upgrade(){highlight(&browse,!in_favorites && term.is_empty() && filter==0);}
+            if let Some(back)=back.upgrade(){highlight(&back,in_favorites);}
+            if let Some(buttons)=category_buttons.upgrade(){
+                for (index,button) in buttons.iter(){
+                    button.set_visible(*index==start_favorites::RECENT_CATEGORY || populated & (1usize<<*index)!=0);
+                    highlight(button,!in_favorites && term.is_empty() && filter==*index);
+                }
+            }
             let mut visible=0;
-            for (button,keywords,kind,id) in searchable.borrow().iter(){
+            for (button,keywords,kind,id) in rows.iter(){
                 let matches=if !term.is_empty(){keywords.contains(&term)}
                     else if filter==start_favorites::RECENT_CATEGORY {
                         id.as_ref().is_some_and(|id|recent.contains(id))
-                    } else {kind.is_some_and(|k|filter==0||filter==k)};
+                    } else {kind.is_some_and(|mask|filter==0||mask & (1usize<<filter)!=0)};
                 button.set_visible(matches);
                 visible+=usize::from(matches);
             }
             empty.set_visible(visible==0);
         })
     };
-    let refresh_filter=apply_filter.clone();
-    category.connect_selected_notify(move |_|refresh_filter());
-    let selected_favorites=Rc::new(Cell::new(false));
-    let browse_body=body.clone();let browse_filter=apply_filter.clone();
-    let browse_query=query.clone();let browse_pref=selected_favorites.clone();
-    browse.connect_clicked(move |_|{
-        browse_pref.set(false);browse_query.set_text("");
-        browse_body.set_visible_child_name("catalog");browse_filter();
-    });
+    for (index,button) in std::iter::once((0,&browse)).chain(category_buttons.iter().map(|(index,button)|(*index,button))){
+        let target=body.clone();let query=query.clone();let category=category.clone();
+        let selected_favorites=selected_favorites.clone();let filter=apply_filter.clone();
+        button.connect_clicked(move |_|{
+            selected_favorites.set(false);category.set(index);query.set_text("");
+            target.set_visible_child_name("catalog");filter();
+        });
+    }
     let home_body=body.clone();let home_query=query.clone();
-    let home_pref=selected_favorites.clone();
+    let home_pref=selected_favorites.clone();let home_filter=apply_filter.clone();
     back.connect_clicked(move |_|{
         home_pref.set(true);home_query.set_text("");
-        home_body.set_visible_child_name("favorites");
+        home_body.set_visible_child_name("favorites");home_filter();
     });
     let filter=apply_filter.clone();let target=body.clone();
     let search_pref=selected_favorites.clone();
@@ -643,11 +660,13 @@ fn start_window(app:&Application)->ApplicationWindow {
         if let Some(button)=first {button.emit_clicked();}
     });
     let reopened=body.clone();let reset_category=category.clone();
+    let reopen_filter=apply_filter.clone();
     w.connect_notify_local(Some("opacity"),move |surface,_|{
         if surface.opacity()>0.5{
             selected_favorites.set(false);
             reopened.set_visible_child_name("catalog");
-            reset_category.set_selected(0);
+            reset_category.set(0);
+            reopen_filter();
         }
     });
 
@@ -702,6 +721,7 @@ fn start_window(app:&Application)->ApplicationWindow {
     apply_filter();
     let once=Cell::new(false);
     w.connect_notify_local(Some("visible"),move |surface,_|{
+        let _categories=&category_buttons;
         if !surface.is_visible() || once.replace(true){return;}
         let (cache,ids,paint,render,filter)=(installed.clone(),ids.clone(),update_grid.clone(),catalog_app_row.clone(),apply_filter.clone());
         glib::timeout_add_local_once(Duration::from_millis(75),move ||{
@@ -735,7 +755,17 @@ fn start_window(app:&Application)->ApplicationWindow {
 
     let footer=GtkBox::new(Orientation::Horizontal,8);
     footer.add_css_class("melania-start-footer");
-    for app in START_BUILTINS {footer.append(&start_app_button(&app,&w,false));}
+    let account=icon_row("Account","avatar-default-symbolic","melania-action");
+    account.set_tooltip_text(Some("Apri le impostazioni del tuo account"));
+    let owner=w.downgrade();
+    account.connect_clicked(move |_| {
+        match Command::new("melania-settings").arg("account").spawn() {
+            Ok(_)=>if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);},
+            Err(error)=>eprintln!("Melania account settings: {error}"),
+        }
+    });
+    footer.append(&account);
+    footer.append(&start_app_button(&START_BUILTINS[1],&w,false));
     let footer_spacer=GtkBox::new(Orientation::Horizontal,0);
     footer_spacer.set_hexpand(true);
     footer.append(&footer_spacer);
