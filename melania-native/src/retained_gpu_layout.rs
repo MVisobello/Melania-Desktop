@@ -18,6 +18,18 @@ impl GpuRect {
         x<f64::from(self.x+self.width) && y<f64::from(self.y+self.height)
     }
 }
+/// The isolated GPU output reserves six pixels for window decorations.
+/// Use the same snap policy as the software compositor; never ask clients
+/// to allocate a buffer larger than the retained GPU scene permits.
+pub fn gpu_managed_target(zone:Option<crate::snap_layout::SnapZone>)->Option<GpuRect> {
+    let work=WindowRect{x:6,y:6,width:1268,height:788};
+    let rect=match zone {
+        Some(zone)=>crate::snap_layout::snap_rect(zone,work,1280,800)?,
+        None=>work,
+    };
+    GpuRect::fit(rect.x,rect.y,rect.width,rect.height)
+}
+
 #[derive(Debug,Default)]
 pub struct RetainedGpuLayout {
     rects:BTreeMap<u64,GpuRect>,
@@ -126,6 +138,26 @@ impl RetainedGpuLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_targets_fit_gpu_bounds_and_restore_original_geometry() {
+        use crate::snap_layout::SnapZone::*;
+        let mut scene=RetainedGpuLayout::default();
+        let original=scene.update_buffer(1,360,224).unwrap();
+        let max=gpu_managed_target(None).unwrap();
+        assert_eq!(max,GpuRect{x:6,y:6,width:1268,height:788});
+        for zone in [LeftHalf,RightHalf,TopLeft,TopRight,BottomLeft,BottomRight,
+                     LeftThird,MiddleThird,RightThird] {
+            let target=gpu_managed_target(Some(zone)).unwrap();
+            assert_eq!(GpuRect::fit(target.x,target.y,target.width,target.height),Some(target));
+            assert!(scene.commit_resize(1,target,target.width-1,target.height).is_err());
+            scene.commit_resize(1,target,target.width,target.height).unwrap();
+            assert_eq!(scene.geometry(1),Some(target));
+        }
+        scene.commit_resize(1,max,max.width,max.height).unwrap();
+        scene.commit_resize(1,original,original.width,original.height).unwrap();
+        assert_eq!(scene.geometry(1),Some(original));
+    }
+
     #[test]
     fn moves_survive_real_buffer_dimension_changes_and_clamp_to_output() {
         let mut scene=RetainedGpuLayout::default();
@@ -252,5 +284,317 @@ mod tests {
         assert!(scene.update_buffer(1,0,224).is_err());
         assert_eq!(scene.geometry(1),Some(original));
         assert_eq!(scene.bottom_to_top().count(),1);
+    }
+}
+
+
+/// Renderer-independent backing for logical windows. A GPU texture is
+/// disposable; these owned pixels and window properties survive the
+/// destruction of an EGL context. No DRM handles or client buffer IDs
+/// are retained. DMA-BUF-only clients still need a separately verified
+/// copy or fresh commit after GPU loss.
+#[derive(Debug,Clone)]
+pub struct RecoverableLogicalWindow {
+    pub id:u64,
+    pub rect:GpuRect,
+    pub visible:bool,
+    pixels:std::sync::Arc<crate::owned_shm::OwnedClientPixels>,
+}
+impl RecoverableLogicalWindow {
+    pub fn pixels(&self)->&crate::owned_shm::OwnedClientPixels {&self.pixels}
+    pub fn format(&self)->smithay::backend::allocator::Fourcc {
+        use smithay::backend::allocator::Fourcc;
+        match self.pixels.alpha {
+            crate::owned_shm::AlphaType::Opaque=>Fourcc::Xrgb8888,
+            crate::owned_shm::AlphaType::Premultiplied=>Fourcc::Argb8888,
+        }
+    }
+}
+
+/// Bounded in-memory scene, ordered back to front. Replacing a pixel
+/// source preserves geometry, visibility and stacking. It never grants
+/// permission to release a live Wayland buffer or restore an input grab.
+#[derive(Debug,Default,Clone)]
+pub struct RecoverableLogicalScene {
+    windows:Vec<RecoverableLogicalWindow>,
+    bytes:usize,
+}
+impl RecoverableLogicalScene {
+    pub const MAX_BYTES:usize=64*1024*1024;
+    pub fn windows(&self)->&[RecoverableLogicalWindow] {&self.windows}
+    pub fn get(&self,id:u64)->Option<&RecoverableLogicalWindow> {
+        self.windows.iter().find(|window|window.id==id)
+    }
+    pub fn used_bytes(&self)->usize {self.bytes}
+    pub fn upsert(&mut self,id:u64,rect:GpuRect,pixels:crate::owned_shm::OwnedClientPixels)
+        ->Result<(),&'static str> {
+        let valid_rect=|r:GpuRect|r.width>0 && r.height>0 &&
+            r.width<=16384 && r.height<=16384 &&
+            r.x.checked_add(r.width).is_some() && r.y.checked_add(r.height).is_some();
+        let size=pixels.width.checked_mul(pixels.height).and_then(|n|n.checked_mul(4))
+            .ok_or("recovery pixel size overflow")?;
+        if id==0 || !valid_rect(rect) || pixels.width==0 || pixels.height==0 ||
+            pixels.width>crate::owned_shm::MAX_CLIENT_DIMENSION ||
+            pixels.height>crate::owned_shm::MAX_CLIENT_DIMENSION ||
+            pixels.data.len()!=size {
+            return Err("invalid recoverable window");
+        }
+        let existing=self.windows.iter().position(|window|window.id==id);
+        if existing.is_none() && self.windows.len()>=MAX_PLACED_WINDOWS as usize {
+            return Err("recoverable window capacity reached");
+        }
+        let old=existing.map(|i|self.windows[i].pixels.data.len()).unwrap_or(0);
+        let next=self.bytes.checked_sub(old).and_then(|n|n.checked_add(size))
+            .ok_or("recovery scene budget overflow")?;
+        if next>Self::MAX_BYTES {return Err("recovery scene budget exceeded");}
+        if let Some(i)=existing {
+            self.windows[i].pixels=std::sync::Arc::new(pixels);
+            self.windows[i].rect=rect;
+        } else {
+            self.windows.push(RecoverableLogicalWindow{id,rect,visible:true,pixels:std::sync::Arc::new(pixels)});
+        }
+        self.bytes=next;
+        Ok(())
+    }
+    pub fn move_to(&mut self,id:u64,x:i32,y:i32)->Result<(),&'static str> {
+        let window=self.windows.iter_mut().find(|w|w.id==id).ok_or("unknown recovery window")?;
+        if x.checked_add(window.rect.width).is_none() || y.checked_add(window.rect.height).is_none() {
+            return Err("recovery window position overflow");
+        }
+        window.rect.x=x;
+        window.rect.y=y;
+        Ok(())
+    }
+    pub fn set_visible(&mut self,id:u64,visible:bool)->Result<(),&'static str> {
+        self.windows.iter_mut().find(|w|w.id==id).ok_or("unknown recovery window")?.visible=visible;
+        Ok(())
+    }
+    pub fn raise(&mut self,id:u64)->Result<(),&'static str> {
+        let index=self.windows.iter().position(|w|w.id==id && w.visible)
+            .ok_or("unknown or hidden recovery window")?;
+        let window=self.windows.remove(index);
+        self.windows.push(window);
+        Ok(())
+    }
+    pub fn remove(&mut self,id:u64)->bool {
+        let Some(index)=self.windows.iter().position(|w|w.id==id) else{return false;};
+        self.bytes-=self.windows.remove(index).pixels.data.len();
+        true
+    }
+}
+
+#[cfg(test)]
+mod recoverable_scene_tests {
+    use super::*;
+    use crate::owned_shm::{OwnedClientPixels,AlphaType};
+    fn pixels(value:u8)->OwnedClientPixels {
+        OwnedClientPixels{width:2,height:2,alpha:AlphaType::Opaque,data:vec![value;16]}
+    }
+    #[test]
+    fn retained_geometry_stack_visibility_and_pixel_budget_survive_replacement() {
+        let mut scene=RecoverableLogicalScene::default();
+        let rect=GpuRect{x:-20,y:10,width:100,height:80};
+        scene.upsert(1,rect,pixels(1)).unwrap();
+        scene.upsert(2,rect,pixels(2)).unwrap();
+        scene.raise(1).unwrap();
+        scene.move_to(1,1600,200).unwrap();
+        scene.set_visible(2,false).unwrap();
+        scene.upsert(2,rect,pixels(3)).unwrap();
+        assert_eq!(scene.windows().iter().map(|w|w.id).collect::<Vec<_>>(),[2,1]);
+        assert!(!scene.get(2).unwrap().visible);
+        assert_eq!(scene.get(2).unwrap().pixels().data,vec![3;16]);
+        assert_eq!(scene.get(1).unwrap().rect.x,1600);
+        assert_eq!(scene.used_bytes(),32);
+        assert!(scene.remove(2));
+        assert_eq!(scene.used_bytes(),16);
+    }
+    #[test]
+    fn invalid_source_or_position_leaves_previous_window_intact() {
+        let mut scene=RecoverableLogicalScene::default();
+        let rect=GpuRect{x:0,y:0,width:20,height:20};
+        scene.upsert(1,rect,pixels(7)).unwrap();
+        let mut bad=pixels(8);
+        bad.data.pop();
+        assert!(scene.upsert(1,rect,bad).is_err());
+        assert!(scene.move_to(1,i32::MAX,0).is_err());
+        assert_eq!(scene.get(1).unwrap().rect,rect);
+        assert_eq!(scene.get(1).unwrap().pixels().data,vec![7;16]);
+    }
+}
+
+
+/// Confirmed SHM backing for a real retained GPU scene. A DMA-BUF update
+/// explicitly removes stale CPU pixels. This store never claims that an
+/// unbacked DMA-BUF window can be restored from its previous SHM commit.
+#[derive(Debug,Default)]
+pub struct ConfirmedShmRecovery {
+    scene:RecoverableLogicalScene,
+    unbacked:BTreeSet<u64>,
+}
+/// Owned by the Wayland session rather than the EGL/KMS worker. The
+/// renderer locks it only after verified scanout, never during a GPU wait.
+/// A future worker must validate live surface identities before replay;
+/// possession of this cache alone is not a scanout or buffer-release permit.
+pub type SharedShmRecovery=std::sync::Arc<std::sync::Mutex<ConfirmedShmRecovery>>;
+
+impl ConfirmedShmRecovery {
+    pub fn scene(&self)->&RecoverableLogicalScene {&self.scene}
+    pub fn unbacked(&self)->&BTreeSet<u64> {&self.unbacked}
+
+    /// Plan an all-SHM rebuild at a verified frame boundary. The caller
+    /// provides the current authoritative renderer layout and separately
+    /// owns its live role and seat guards. Never silently omit a DMA-BUF
+    /// window or replay a retired/reused slot. Arc-backed immutable pixels
+    /// let the new renderer upload without holding the session mutex.
+    pub fn replay_snapshot(&self,layout:&RetainedGpuLayout)
+        ->Result<RecoverableLogicalScene,&'static str> {
+        if !self.unbacked.is_empty() || self.scene.windows().is_empty() {
+            return Err("recovery requires a nonempty fully backed SHM scene");
+        }
+        let mut live=layout.bottom_to_top();
+        for window in self.scene.windows() {
+            if live.next()!=Some((window.id,window.rect)) ||
+                layout.is_visible(window.id)!=Some(window.visible) ||
+                (window.pixels().width,window.pixels().height)!=
+                    (window.rect.width as usize,window.rect.height as usize) {
+                return Err("recovery backing does not match confirmed live layout");
+            }
+        }
+        if live.next().is_some() {return Err("recovery omitted a live window");}
+        Ok(self.scene.clone())
+    }
+    /// Verify the exact partition of the current scene into SHM and
+    /// independently backed GPU windows. The GPU caller must additionally
+    /// check the actual allocation formats/dimensions and DRM epoch.
+    /// No missing or duplicate source is allowed, including hidden windows.
+    pub fn replay_mixed_snapshot(&self,layout:&RetainedGpuLayout,
+        dma_slots:&BTreeSet<u64>)->Result<RecoverableLogicalScene,&'static str> {
+        if dma_slots.is_empty() || self.scene.windows().is_empty() ||
+            &self.unbacked!=dma_slots {
+            return Err("mixed replay requires complete SHM and DMA backing");
+        }
+        let mut shm=self.scene.windows().iter();
+        let mut seen_dma=BTreeSet::new();
+        for (slot,rect) in layout.bottom_to_top() {
+            if dma_slots.contains(&slot) {
+                if self.scene.get(slot).is_some() || !seen_dma.insert(slot) {
+                    return Err("duplicate mixed recovery source");
+                }
+            } else {
+                let window=shm.next().ok_or("missing SHM replay source")?;
+                if (window.id,window.rect)!=(slot,rect) ||
+                    layout.is_visible(slot)!=Some(window.visible) ||
+                    (window.pixels().width,window.pixels().height)!=
+                        (rect.width as usize,rect.height as usize) {
+                    return Err("mixed recovery backing differs from live layout");
+                }
+            }
+        }
+        if shm.next().is_some() || &seen_dma!=dma_slots {
+            return Err("mixed recovery includes stale windows");
+        }
+        Ok(self.scene.clone())
+    }
+    /// A role destroyed while no renderer is running must not be replayed.
+    pub fn forget(&mut self,slot:u64) {
+        self.scene.remove(slot);
+        self.unbacked.remove(&slot);
+    }
+    /// Only call after a matching real renderer/KMS receipt. New pixels
+    /// are transferred from the already owned SHM upload, without copying.
+    pub fn confirm_shm(&mut self,slot:u64,layout:&RetainedGpuLayout,
+        source:crate::owned_shm::RetainedShmPixels)->Result<(),&'static str> {
+        let rect=layout.geometry(slot).ok_or("missing confirmed SHM geometry")?;
+        self.scene.upsert(slot,rect,source.into_owned_pixels())?;
+        self.unbacked.remove(&slot);
+        self.sync_layout(layout)
+    }
+    pub fn confirm_dmabuf(&mut self,slot:u64,layout:&RetainedGpuLayout)->Result<(),&'static str> {
+        self.scene.remove(slot);
+        self.unbacked.insert(slot);
+        self.sync_layout(layout)
+    }
+    /// Reconcile confirmed position, visibility, stack and removals from
+    /// the compositor's authoritative layout, not untrusted client IDs.
+    pub fn sync_layout(&mut self,layout:&RetainedGpuLayout)->Result<(),&'static str> {
+        let order=layout.bottom_to_top().map(|(slot,_)|slot).collect::<Vec<_>>();
+        let retired=self.scene.windows().iter().filter(|w|!order.contains(&w.id))
+            .map(|w|w.id).collect::<Vec<_>>();
+        for slot in retired {self.scene.remove(slot);}
+        self.unbacked.retain(|slot|order.contains(slot));
+        for (slot,rect) in layout.bottom_to_top() {
+            if let Some(window)=self.scene.windows.iter_mut().find(|w|w.id==slot) {
+                window.rect=rect;
+                window.visible=layout.is_visible(slot).ok_or("missing recovery visibility")?;
+            } else {
+                self.unbacked.insert(slot);
+            }
+        }
+        self.scene.windows.sort_by_key(|w|order.iter().position(|id|*id==w.id)
+            .expect("retired recovery slots removed"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod confirmed_shm_tests {
+    use super::*;
+    use smithay::{reexports::wayland_server::protocol::wl_shm,
+        wayland::shm::BufferData};
+    #[test]
+    fn session_backing_survives_worker_exit_and_can_forget_retired_roles() {
+        let session:SharedShmRecovery=Default::default();
+        let worker=session.clone();
+        std::thread::spawn(move || {
+            let mut layout=RetainedGpuLayout::default();
+            layout.update_buffer(1,2,2).unwrap();
+            let bytes=[23u8;16];
+            let source=crate::owned_shm::copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+                BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+            worker.lock().unwrap().confirm_shm(1,&layout,source).unwrap();
+        }).join().unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&session),1);
+        let mut cache=session.lock().unwrap();
+        assert_eq!(cache.scene().get(1).unwrap().pixels().data[0],23);
+        cache.forget(1);
+        assert!(cache.scene().windows().is_empty());
+        assert_eq!(cache.scene().used_bytes(),0);
+    }
+    #[test]
+    fn confirmed_shm_to_dmabuf_transition_never_restores_stale_pixels() {
+        let mut layout=RetainedGpuLayout::default();
+        layout.update_buffer(1,2,2).unwrap();
+        layout.update_buffer(2,2,2).unwrap();
+        let data=[11u8;16];
+        let source=||crate::owned_shm::copy_retained_gpu_client_shm(data.as_ptr(),data.len(),
+            BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+        let mut cache=ConfirmedShmRecovery::default();
+        cache.confirm_shm(1,&layout,source()).unwrap();
+        assert_eq!(cache.scene().windows().len(),1);
+        assert!(cache.unbacked().contains(&2));
+        cache.confirm_shm(2,&layout,source()).unwrap();
+        let snapshot=cache.replay_snapshot(&layout).unwrap();
+        assert!(std::ptr::eq(snapshot.get(1).unwrap().pixels(),
+            cache.scene().get(1).unwrap().pixels()));
+        layout.raise(1).unwrap();
+        assert!(cache.replay_snapshot(&layout).is_err());
+        layout.set_visible(2,false).unwrap();
+        cache.sync_layout(&layout).unwrap();
+        assert_eq!(cache.scene().windows().iter().map(|w|w.id).collect::<Vec<_>>(),[2,1]);
+        assert!(!cache.scene().get(2).unwrap().visible);
+        cache.confirm_dmabuf(1,&layout).unwrap();
+        assert!(cache.replay_snapshot(&layout).is_err());
+        assert!(cache.scene().get(1).is_none());
+        assert!(cache.unbacked().contains(&1));
+        assert!(cache.replay_mixed_snapshot(&layout,&[1].into_iter().collect()).is_ok());
+        assert!(cache.replay_mixed_snapshot(&layout,&[2].into_iter().collect()).is_err());
+        assert!(cache.replay_mixed_snapshot(&layout,&[1,2].into_iter().collect()).is_err());
+        layout.move_to(2,400,300).unwrap();
+        assert!(cache.replay_mixed_snapshot(&layout,&[1].into_iter().collect()).is_err());
+        cache.sync_layout(&layout).unwrap();
+        assert!(cache.replay_mixed_snapshot(&layout,&[1].into_iter().collect()).is_ok());
+        layout.remove(1);
+        cache.sync_layout(&layout).unwrap();
+        assert!(cache.unbacked().is_empty());
     }
 }

@@ -44,6 +44,43 @@ pub fn plan_active_output_probes(
 }
 
 
+/// Proposed extended desktop layout for one real DRM card. Connector IDs
+/// remain attached to their CRTC; framebuffer viewport offsets are NOT
+/// desktop positions. This is a deterministic initial arrangement only,
+/// not an applied modeset, saved user preference or mirror configuration.
+pub fn plan_extended_output_layout(
+    topology:&NativeOutputTopology,
+)->Result<Vec<crate::output_layout::DisplayRect>,String> {
+    use crate::output_layout::{DisplayRect,OutputLayout};
+    let mut probes=plan_active_output_probes(topology)?;
+    // drm-rs handles wrap the nonzero kernel object ID. Order by connector
+    // identity, not transient enumeration order or framebuffer origin.
+    probes.sort_unstable_by_key(|probe|u32::from(probe.connector));
+    let mut x=0i32;
+    let mut rects=Vec::with_capacity(probes.len());
+    for probe in probes {
+        rects.push(DisplayRect{id:u32::from(probe.connector),x,y:0,
+            width:probe.width,height:probe.height});
+        x=x.checked_add(i32::try_from(probe.width).map_err(|_|"output width overflow")?)
+            .ok_or("extended desktop width overflow")?;
+    }
+    let mut layout=OutputLayout::default();
+    layout.reconfigure(rects.iter().copied())
+        .map_err(|error|format!("invalid extended output proposal: {error:?}"))?;
+    Ok(rects)
+}
+
+/// Initialize independent repaint queues directly from the real kernel
+/// route inventory. The caller must still own scanout and verify each flip.
+pub fn plan_extended_output_damage(
+    topology:&NativeOutputTopology,
+)->Result<crate::damage_regions::MultiOutputDamage,String> {
+    let mut damage=crate::damage_regions::MultiOutputDamage::default();
+    damage.reconfigure(plan_extended_output_layout(topology)?)
+        .map_err(|error|format!("invalid output damage layout: {error:?}"))?;
+    Ok(damage)
+}
+
 /// Verify the complete set of previously active output routes after a real
 /// libseat VT pause and re-acquisition. A new FB_ID is legitimate when the
 /// other VT's compositor has replaced its own scanout framebuffer; however,
@@ -90,6 +127,31 @@ mod tests {
             width:w,height:h,
         }
     }
+    #[test]
+    fn extended_layout_is_stable_across_enumeration_and_routes_window_damage() {
+        let a=output(11,21,31,1920,1080);
+        let b=output(12,22,32,1280,720);
+        let topology=NativeOutputTopology{active:vec![b,a]};
+        let rects=plan_extended_output_layout(&topology).unwrap();
+        assert_eq!((rects[0].id,rects[0].x,rects[0].width),(11,0,1920));
+        assert_eq!((rects[1].id,rects[1].x,rects[1].width),(12,1920,1280));
+        assert_eq!(rects,plan_extended_output_layout(
+            &NativeOutputTopology{active:vec![a,b]}).unwrap());
+        let mut damage=plan_extended_output_damage(&topology).unwrap();
+        for id in [11,12] {
+            let frame=damage.pending(id).unwrap();
+            assert!(frame.full);
+            assert!(damage.confirm_presented(&frame));
+        }
+        damage.invalidate(1900,10,40,30);
+        assert_eq!(damage.pending(11).unwrap().rects[0].width,20);
+        assert_eq!(damage.pending(12).unwrap().rects[0].x,0);
+        assert_eq!(damage.pending(12).unwrap().rects[0].width,20);
+        let left=damage.pending(11).unwrap();
+        assert!(damage.confirm_presented(&left));
+        assert!(damage.pending(12).is_some());
+    }
+
     #[test]
     fn plans_every_physical_crtc_not_only_first_monitor() {
         let topo=NativeOutputTopology{active:vec![

@@ -31,8 +31,8 @@ class NativeWindowLifetime(unittest.TestCase):
 
     def test_destroy_drops_scene_and_cancels_grabs_before_refocus(self):
         code=BRIDGE.split(
-            "fn toplevel_destroyed(&mut self,top:ToplevelSurface){",1
-        )[1].split("\n    fn grab(",1)[0]
+            "fn retire_native_window(&mut self,surface:WlSurface){",1
+        )[1].split("impl CompositorHandler for BridgeState",1)[0]
         for marker in (
             "self.known_window_surfaces.remove(&surface)",
             "self.multi_scene.remove(key)",
@@ -61,7 +61,7 @@ class NativeWindowLifetime(unittest.TestCase):
         ack=BRIDGE.index("if !self.render_scheduler.complete_present(pending.ticket) {")
         flag=BRIDGE.index("self.drag_frame_presented=true;",ack)
         self.assertGreater(flag,BRIDGE.index("self.presented_layout_generation=pending.layout_generation;",ack))
-        destroy=BRIDGE.index("fn toplevel_destroyed(&mut self,top:ToplevelSurface){")
+        destroy=BRIDGE.index("fn retire_native_window(&mut self,surface:WlSurface){")
         self.assertIn("self.multi_scene.remove(key)",BRIDGE[destroy:])
         self.assertIn('MELANIA_NATIVE_SESSION_READY=false',BRIDGE)
 

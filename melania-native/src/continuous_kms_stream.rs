@@ -30,6 +30,7 @@ const ACK_BYTES: usize = 4 + 8 + 8 + 8 + 1;
 pub enum DirectGpuUpdate {
     Buffer(smithay::backend::allocator::dmabuf::Dmabuf),
     Shm(crate::owned_shm::RetainedShmPixels),
+    ShmResize {source:crate::owned_shm::RetainedShmPixels,rect:crate::retained_gpu_layout::GpuRect},
     Resize {buffer:smithay::backend::allocator::dmabuf::Dmabuf,rect:crate::retained_gpu_layout::GpuRect},
     Remove,
     Move {x:i32,y:i32},

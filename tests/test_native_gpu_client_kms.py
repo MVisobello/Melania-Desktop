@@ -290,7 +290,7 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn('std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW")',receiver)
         self.assertIn('std::env::var("MELANIA_QEMU_CONTINUOUS_FRAMES")',receiver)
         self.assertLess(receiver.index("direct_gpu_move_budget_matches("),
-                        receiver.index("qemu_direct_client_gpu_scene_stream("))
+                        receiver.index("qemu_direct_client_gpu_scene_stream_with_recovery("))
 
     def test_persistent_direct_receiver_keeps_finite_proofs_and_drm_gates(self):
         receiver=DRM.split("fn run_embedded_direct(",1)[1].split("fn run_stream(",1)[0]
@@ -313,9 +313,9 @@ class RealClientDmabufToKms(unittest.TestCase):
 
     def test_gpu_role_close_removes_texture_and_requires_real_13th_frame(self):
         gbm=(ROOT/"melania-native/src/native_gbm_scanout.rs").read_text()
-        close=BRIDGE.split("fn toplevel_destroyed(",1)[1]
+        close=BRIDGE.split("fn retire_native_window(",1)[1]
         self.assertIn("self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Remove))",close)
-        close=close.split("fn grab(&mut self",1)[0]
+        close=close.split("impl CompositorHandler for BridgeState",1)[0]
         self.assertLess(close.index("self.direct_gpu_pending=Some((slot,DirectGpuUpdate::Remove))"),
                         close.index("if removed || popup_damage || gpu_removed {"))
         self.assertLess(close.index("if removed || popup_damage || gpu_removed {"),
@@ -332,7 +332,7 @@ class RealClientDmabufToKms(unittest.TestCase):
                         poll.index('publish_verified_crtc_receipt(Path::new("/run/melania-native-qemu/retained-gpu-close-acked"))'))
 
     def test_gpu_slot_retirement_is_bound_to_real_removal_ticket(self):
-        close=BRIDGE.split("fn toplevel_destroyed(",1)[1].split("fn grab(&mut self",1)[0]
+        close=BRIDGE.split("fn retire_native_window(",1)[1].split("impl CompositorHandler for BridgeState",1)[0]
         submit=BRIDGE.split("fn try_submit_continuous_frame(",1)[1].split("fn poll_continuous_kms(",1)[0]
         poll=BRIDGE.split("fn poll_continuous_kms(",1)[1].split("fn begin_generation_proof(",1)[0]
         self.assertLess(close.index("begin_retirement(&surface)"),
@@ -348,7 +348,7 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=2",GUEST)
 
     def test_persistent_gpu_removals_are_dequeued_as_separate_generations(self):
-        close=BRIDGE.split("fn toplevel_destroyed(",1)[1].split("fn grab(&mut self",1)[0]
+        close=BRIDGE.split("fn retire_native_window(",1)[1].split("impl CompositorHandler for BridgeState",1)[0]
         submit=BRIDGE.split("fn try_submit_continuous_frame(",1)[1].split("fn poll_continuous_kms(",1)[0]
         self.assertLess(close.index("begin_retirement(&surface)"),
                         close.index("direct_gpu_removal_queue.enqueue(slot)"))
@@ -398,8 +398,12 @@ class RealClientDmabufToKms(unittest.TestCase):
     def test_persistent_direct_real_client_acceptance_is_separately_gated(self):
         self.assertIn("persistent_direct=native_frame_budget::persistent_direct_gpu_mode_matches(",BRIDGE)
         self.assertIn("persistent direct GPU requires isolated QEMU retained DMA-BUF session",BRIDGE)
-        self.assertIn("let gpu_frames=if persistent_gpu {48} else {gpu_frames};",CLIENT)
-        self.assertIn("state.frame_done_count!=48",CLIENT)
+        self.assertIn("let gpu_frames=gpu_fixture_frame_count(persistent_gpu,recovery_shm,recovery_mixed,gpu_frames);",CLIENT)
+        self.assertIn("let expected=gpu_fixture_frame_count(true,recovery_shm,recovery_mixed,12);",CLIENT)
+        budget=CLIENT.split("fn gpu_fixture_frame_count(",1)[1].split("fn gpu_fixture_uses_shm(",1)[0]
+        self.assertIn("if recovery_shm || recovery_mixed {12} else if persistent {48} else {finite}",budget)
+        self.assertIn("budgets_preserve_finite_persistent_and_recovery_contracts",CLIENT)
+        self.assertIn("state.frame_done_count!=expected",CLIENT)
         stage=GUEST.split("run_persistent_direct_gpu_probe() {",1)[1].split('[[ "$(id -u)"',1)[0]
         for marker in ("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU=YES_DISPOSABLE_QEMU",
                        "MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM",
@@ -434,7 +438,12 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("seq 1 48",focused)
 
     def test_mixed_runtime_proof_separate_from_dma_only(self):
-        self.assertIn("mixed_shm && gpu_index%4==3",CLIENT)
+        self.assertIn("if gpu_fixture_uses_shm(mixed_shm,recovery_shm,recovery_mixed,gpu_index) {",CLIENT)
+        schedule=CLIENT.split("fn gpu_fixture_uses_shm(",1)[1].split("#[cfg(test)]",1)[0]
+        self.assertIn("mixed_shm && (recovery_shm ||",schedule)
+        self.assertIn("(recovery_mixed && matches!(gpu_index%4,0|3))",schedule)
+        self.assertIn("(!recovery_mixed && gpu_index%4==3)",schedule)
+        self.assertIn("transport_schedule_preserves_dma_only_mixed_and_both_recovery_sequences",CLIENT)
         self.assertIn("MELANIA_QEMU_MIXED_SHM_CLIENT_ACK={gpu_index}",CLIENT)
         self.assertIn("MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM",GUEST)
         self.assertIn("run_persistent_direct_gpu_probe\nrun_mixed_retained_gpu_probe",GUEST)
@@ -528,6 +537,16 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertNotIn("direction!=ResizeDirection::BottomRight",BRIDGE)
         self.assertIn("MELANIA_NATIVE_GPU_XDG_RESIZE_PIXELS_VERIFIED=20",GUEST)
         self.assertIn("MELANIA_QEMU_GPU_XDG_RESIZE_PASS=true",HOST)
+
+    def test_gpu_resize_client_only_accepts_dimensions_on_matching_xdg_surface(self):
+        surface=CLIENT.split("impl Dispatch<xdg_surface::XdgSurface,()>",1)[1].split("impl Dispatch<xdg_toplevel::XdgToplevel,()>",1)[0]
+        top=CLIENT.split("impl Dispatch<xdg_toplevel::XdgToplevel,()>",1)[1].split("impl Dispatch<wl_compositor::WlCompositor,()>",1)[0]
+        self.assertIn("state.gpu_resize_target=Some(xdg.clone());",CLIENT)
+        self.assertIn("state.gpu_resize_pending_size=",top)
+        self.assertNotIn("state.gpu_resize_size=",top)
+        self.assertLess(surface.index("surface.ack_configure(serial)"),surface.index("accept_gpu_resize_configure(state.gpu_resize_target.as_ref(),surface,"))
+        self.assertLess(surface.index("accept_gpu_resize_configure("),surface.index("state.gpu_resize_size=Some(size)"))
+        self.assertIn("resize_ack_only_consumes_the_target_roles_pending_dimensions",CLIENT)
 
     def test_live_gpu_resize_serializes_real_configures_and_held_ack(self):
         self.assertIn("self.gpu_resize_motion(point,false)",BRIDGE)

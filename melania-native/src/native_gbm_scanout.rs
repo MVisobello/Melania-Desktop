@@ -113,6 +113,108 @@ mod gpu_channel_tests {
     }
 }
 
+/// Premultiplied RGBA strips for the existing six-pixel decoration extent.
+/// The highlight and shadow stay inside the same damage geometry; no client
+/// texture readback or additional GPU buffer is required.
+fn aero_glass_strips(rect:crate::retained_gpu_layout::GpuRect)
+    ->[(crate::retained_gpu_layout::GpuRect,[f32;4]);8] {
+    use crate::retained_gpu_layout::GpuRect;
+    let (x,y,w,h)=(rect.x,rect.y,rect.width,rect.height);
+    let premul=|r:f32,g:f32,b:f32,a:f32|[r*a,g*a,b*a,a];
+    let highlight=premul(0.82,0.93,1.0,0.70);
+    let glass=premul(0.23,0.61,0.87,0.60);
+    let shadow=premul(0.10,0.25,0.43,0.74);
+    [
+        (GpuRect{x:x-6,y:y-6,width:w+12,height:1},highlight),
+        (GpuRect{x:x-6,y:y-5,width:w+12,height:5},glass),
+        (GpuRect{x:x-6,y:y+h,width:w+12,height:5},glass),
+        (GpuRect{x:x-6,y:y+h+5,width:w+12,height:1},shadow),
+        (GpuRect{x:x-6,y,width:1,height:h},highlight),
+        (GpuRect{x:x-5,y,width:5,height:h},glass),
+        (GpuRect{x:x+w,y,width:5,height:h},glass),
+        (GpuRect{x:x+w+5,y,width:1,height:h},shadow),
+    ]
+}
+
+#[cfg(test)]
+mod aero_glass_tests {
+    use super::*;
+    #[test]
+    fn glass_strips_cover_only_decorations_with_premultiplied_colors() {
+        let rect=crate::retained_gpu_layout::GpuRect{x:6,y:6,width:100,height:80};
+        let strips=aero_glass_strips(rect);
+        let mut pixels=std::collections::BTreeSet::new();
+        for (r,c) in strips {
+            assert!(c[3]>0.0 && c[3]<1.0);
+            assert!(c[..3].iter().all(|v|*v>=0.0 && *v<=c[3]));
+            for y in r.y..r.y+r.height {
+                for x in r.x..r.x+r.width {
+                    assert!(x>=0 && y>=0);
+                    assert!(x<rect.x || x>=rect.x+rect.width ||
+                            y<rect.y || y>=rect.y+rect.height);
+                    assert!(pixels.insert((x,y)));
+                }
+            }
+        }
+        assert_eq!(pixels.len(),112*92-100*80);
+    }
+}
+
+/// Coarse GPU-only backdrop blur: downsample the already composed scene,
+/// linearly upscale it, and copy only the decoration region back before
+/// blending the current glass tint. Separate textures avoid GL feedback.
+/// This is an experimental low-pass filter, not an exact Gaussian shader.
+fn render_aero_blurred_scene(
+    renderer:&mut GlesRenderer,
+    bound:&mut smithay::backend::renderer::gles::GlesTarget<'_>,
+    small:&mut smithay::backend::renderer::gles::GlesTexture,
+    full:&mut smithay::backend::renderer::gles::GlesTexture,
+    layout:&crate::retained_gpu_layout::RetainedGpuLayout,
+    retained:&std::collections::BTreeMap<u64,smithay::backend::renderer::gles::GlesTexture>,
+    size:(i32,i32),
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::renderer::{Blit,Texture,TextureFilter};
+    let output=Rectangle::from_size(size.into());
+    let low=Rectangle::from_size(((size.0/4),(size.1/4)).into());
+    {
+        let mut frame=renderer.render(bound,size.into(),Transform::Normal)?;
+        frame.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),&[output])?;
+        frame.finish()?.wait()?;
+    }
+    for (slot,rect) in layout.bottom_to_top() {
+        if layout.is_visible(slot)!=Some(true) {continue;}
+        let image=retained.get(&slot).ok_or("missing Aero GPU window texture")?;
+        if (image.width() as i32,image.height() as i32)!=(rect.width,rect.height) {
+            return Err("Aero window texture geometry mismatch".into());
+        }
+        let strips=aero_glass_strips(rect);
+        {
+            let mut low_target=renderer.bind(small)?;
+            let mut full_target=renderer.bind(full)?;
+            renderer.blit(bound,&mut low_target,output,low,TextureFilter::Linear)?;
+            renderer.blit(&low_target,&mut full_target,low,output,TextureFilter::Linear)?;
+            for (strip,_) in strips {
+                let region=Rectangle::from_loc_and_size((strip.x,strip.y),(strip.width,strip.height));
+                renderer.blit(&full_target,bound,region,region,TextureFilter::Nearest)?;
+            }
+        }
+        let mut frame=renderer.render(bound,size.into(),Transform::Normal)?;
+        for (strip,color) in strips {
+            let dest=Rectangle::from_loc_and_size((strip.x,strip.y),(strip.width,strip.height));
+            let local=Rectangle::from_size((strip.width,strip.height).into());
+            Frame::draw_solid(&mut frame,dest,&[local],
+                Color32F::new(color[0],color[1],color[2],color[3]))?;
+        }
+        let dest=Rectangle::from_loc_and_size((rect.x,rect.y),(rect.width,rect.height));
+        let src=Rectangle::from_size((f64::from(rect.width),f64::from(rect.height)).into());
+        let local=Rectangle::from_size((rect.width,rect.height).into());
+        frame.render_texture_from_to(image,src,dest,&[local],&[],
+            Transform::Normal,1.0,None,&[])?;
+        frame.finish()?.wait()?;
+    }
+    Ok(())
+}
+
 fn invalidate_gpu_window_change(
     buffers: &mut [crate::damage_regions::DamageRegions;2],
     old: Option<crate::retained_gpu_layout::GpuRect>,
@@ -469,14 +571,24 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32)
 pub fn qemu_wayland_gpu_scene_stream(
     stream:UnixStream, card_fd:OwnedFd,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,None)
+    qemu_gpu_scene_stream(stream,card_fd,None,None)
 }
 
 pub fn qemu_direct_client_gpu_scene_stream(
     stream:UnixStream,card_fd:OwnedFd,
     gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,Some(gpu))
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),None)
+}
+
+/// The session owns this backing across worker teardown; the worker never
+/// holds its lock while importing textures, rendering, or waiting on DRM.
+pub fn qemu_direct_client_gpu_scene_stream_with_recovery(
+    stream:UnixStream,card_fd:OwnedFd,
+    gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
+    recovery:crate::retained_gpu_layout::SharedShmRecovery,
+)->Result<(),Box<dyn Error>> {
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),Some(recovery))
 }
 
 // Verify a few real rendered GBM pixels for the VM acceptance test only.
@@ -870,6 +982,7 @@ fn retain_direct_window(
 fn qemu_gpu_scene_stream(
     mut stream:UnixStream, card_fd:OwnedFd,
     direct:Option<std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>>,
+    recovery:Option<crate::retained_gpu_layout::SharedShmRecovery>,
 )->Result<(),Box<dyn Error>> {
     const W:usize=1280;
     const H:usize=800;
@@ -914,6 +1027,29 @@ fn qemu_gpu_scene_stream(
     if std::env::var_os("MELANIA_NATIVE_RETAINED_SHM_GPU").is_some() &&
        (!mixed_shm || !persistent_direct || !direct_mode || !multi_gpu) {
         return Err("retained SHM GPU upload requires persistent retained direct scene".into());
+    }
+    // Deliberate context recreation, not a VT takeover or device reset.
+    // Only the all-SHM retained scene can be restored without client commits.
+    let rebuild_shm_context=std::env::var("MELANIA_NATIVE_VM_REBUILD_SHM_CONTEXT")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if std::env::var_os("MELANIA_NATIVE_VM_REBUILD_SHM_CONTEXT").is_some() &&
+        (!rebuild_shm_context || !mixed_shm || !persistent_direct ||
+         std::env::var("MELANIA_QEMU_GPU_AERO_BLUR").as_deref()==Ok("1")) {
+        return Err("SHM context rebuild requires persistent mixed GPU mode without blur".into());
+    }
+    let retain_dma_recovery=std::env::var("MELANIA_NATIVE_VM_RETAIN_DMA_RECOVERY")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if std::env::var_os("MELANIA_NATIVE_VM_RETAIN_DMA_RECOVERY").is_some() &&
+        (!retain_dma_recovery || !mixed_shm || !persistent_direct || !rolling_retire ||
+         rebuild_shm_context) {
+        return Err("DMA recovery backing requires persistent mixed GPU mode with rolling imports".into());
+    }
+    let rebuild_mixed_context=std::env::var("MELANIA_NATIVE_VM_REBUILD_MIXED_CONTEXT")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if std::env::var_os("MELANIA_NATIVE_VM_REBUILD_MIXED_CONTEXT").is_some() &&
+        (!rebuild_mixed_context || !retain_dma_recovery || rebuild_shm_context ||
+         std::env::var("MELANIA_QEMU_GPU_AERO_BLUR").as_deref()==Ok("1")) {
+        return Err("mixed context rebuild requires retained GPU recovery without blur".into());
     }
     if persistent &&
        std::env::var("MELANIA_NATIVE_PERSISTENT_KMS").as_deref()
@@ -966,6 +1102,8 @@ fn qemu_gpu_scene_stream(
     let fb_a=framebuffer_from_dmabuf(&card,&gbm,&a,true,true)?;
     let fb_b=framebuffer_from_dmabuf(&card,&gbm,&b,true,true)?;
     let handles=[*fb_a.as_ref(),*fb_b.as_ref()];
+    let mut recovery_allocator=retain_dma_recovery.then(||
+        DmabufAllocator(GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING)));
     let display=unsafe {EGLDisplay::new(gbm)}?;
     let context=EGLContext::new(&display)?;
     let mut renderer=if direct_mode {
@@ -1037,10 +1175,44 @@ fn qemu_gpu_scene_stream(
         // texture allocations. IDs do not shift when another surface commits.
         let mut retained=std::collections::BTreeMap::<u64,smithay::backend::renderer::gles::GlesTexture>::new();
         let mut retained_layout=crate::retained_gpu_layout::RetainedGpuLayout::default();
+        // Keep recoverable SHM sources only in the explicit mixed scene
+        // experiment. Do not retain old pixels for DMA-BUF-only windows.
+        let confirmed_shm=mixed_shm.then(||recovery.unwrap_or_default());
+        // These independent GBM allocations survive client buffer release.
+        // They are valid only on the current GPU acquisition, not across
+        // device loss. The bounded budget includes the next staged image.
+        let mut confirmed_dma=std::collections::BTreeMap::<u64,(
+            smithay::backend::allocator::dmabuf::Dmabuf,usize)>::new();
+        const DMA_RECOVERY_BUDGET:usize=64*1024*1024;
+        if let Some(cache)=confirmed_shm.as_ref() {
+            let cache=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
+            // This worker starts from an empty scene. Until replay is wired,
+            // refuse to overwrite a previous worker's confirmed inventory.
+            if !cache.scene().windows().is_empty() || !cache.unbacked().is_empty() {
+                return Err("nonempty session backing requires explicit verified scene replay".into());
+            }
+        }
         // QEMU-only opt-in. Track damage separately for both retained BOs:
         // the next back buffer may be two scene updates behind the front.
         let partial_gpu=multi_gpu && std::env::var("MELANIA_QEMU_GPU_PARTIAL_DAMAGE")
             .as_deref()==Ok("1");
+        // Keep deterministic legacy fixture colors unchanged. This glass
+        // tint is real premultiplied GPU blending, not backdrop blur.
+        let aero_gpu=persistent_direct && multi_gpu &&
+            std::env::var("MELANIA_QEMU_GPU_AERO").as_deref()==Ok("1");
+        // Blur depends on neighbouring background pixels. Conservatively
+        // rebuild the entire back buffer until blur-aware damage exists.
+        let aero_blur=aero_gpu &&
+            std::env::var("MELANIA_QEMU_GPU_AERO_BLUR").as_deref()==Ok("1");
+        let mut blur_targets=if aero_blur {
+            use smithay::backend::renderer::Offscreen;
+            use smithay::backend::renderer::gles::GlesTexture;
+            let small:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,
+                ((W/4) as i32,(H/4) as i32).into())?;
+            let full:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,
+                (W as i32,H as i32).into())?;
+            Some((small,full))
+        } else {None};
         let mut gpu_damage=[
             crate::damage_regions::DamageRegions::new(W as u32,H as u32)
                 .map_err(|_|"invalid GPU damage dimensions")?,
@@ -1048,6 +1220,8 @@ fn qemu_gpu_scene_stream(
                 .map_err(|_|"invalid GPU damage dimensions")?,
         ];
         for damage in &mut gpu_damage { damage.invalidate_all(); }
+        let mut shm_context_rebuilt_at:Option<u64>=None;
+        let mut mixed_context_rebuilt_at:Option<u64>=None;
         loop {
             if !persistent && frames_seen>=total {break;}
             let index=frames_seen;
@@ -1145,6 +1319,14 @@ fn qemu_gpu_scene_stream(
                 match buffer {
                     DirectGpuUpdate::Buffer(buffer)=>Some((slot,buffer)),
                     DirectGpuUpdate::Shm(source) if mixed_shm=>{
+                        client_shm=Some((slot,source));
+                        None
+                    },
+                    DirectGpuUpdate::ShmResize{source,rect} if mixed_shm && persistent_direct=>{
+                        if !retained.contains_key(&slot) || retained_layout.is_visible(slot)!=Some(true) {
+                            return Err("GPU SHM resize references missing or hidden surface".into());
+                        }
+                        resize_target=Some(rect);
                         client_shm=Some((slot,source));
                         None
                     },
@@ -1250,7 +1432,11 @@ fn qemu_gpu_scene_stream(
                 // No source mmap, DMA-BUF readback or full-output CPU upload.
                 let (width,height)=source.dimensions();
                 let image=upload_retained_shm_texture(&mut renderer,source)?;
-                retained_layout.update_buffer(*slot,width,height)?;
+                if let Some(rect)=resize_target {
+                    retained_layout.commit_resize(*slot,rect,width,height)?;
+                } else {
+                    retained_layout.update_buffer(*slot,width,height)?;
+                }
                 retained.insert(*slot,image);
                 println!("MELANIA_NATIVE_RETAINED_SHM_GPU_UPLOAD={} slot={slot}",index+1);
             } else if multi_gpu && removed_slot.is_none() && moved_slot.is_none() && visibility_slot.is_none() && raised_slot.is_none() {
@@ -1269,6 +1455,25 @@ fn qemu_gpu_scene_stream(
                 }
                 retained.insert(*slot,image);
             }
+            // Copy a new DMA image before rendering the output. Never
+            // replace the previous confirmed backing until the real flip.
+            let mut staged_dma=None;
+            if let (Some(allocator),Some((slot,_)))=
+                (recovery_allocator.as_mut(),client_dmabuf.as_ref()) {
+                let rect=retained_layout.geometry(*slot).ok_or("missing DMA recovery geometry")?;
+                let bytes=(rect.width as usize).checked_mul(rect.height as usize)
+                    .and_then(|n|n.checked_mul(4)).ok_or("DMA recovery size overflow")?;
+                let used=confirmed_dma.values().try_fold(0usize,|sum,(_,n)|sum.checked_add(*n))
+                    .ok_or("DMA recovery budget overflow")?;
+                if used.checked_add(bytes).is_none_or(|n|n>DMA_RECOVERY_BUDGET) {
+                    return Err("DMA recovery backing budget exceeded".into());
+                }
+                let mut backing=allocator.create_buffer(rect.width as u32,rect.height as u32,
+                    Fourcc::Abgr8888,&[Modifier::Linear])?;
+                copy_gpu_recovery_backing(&mut renderer,
+                    retained.get(slot).ok_or("missing retained DMA texture")?,&mut backing)?;
+                staged_dma=Some((*slot,backing,bytes));
+            }
             let buffer_index=(index%2) as usize;
             if partial_gpu {
                 let new_rect=updated_slot.and_then(|slot|retained_layout.geometry(slot));
@@ -1280,11 +1485,19 @@ fn qemu_gpu_scene_stream(
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} bind",index+1);}
             let target=if index%2==0 {&mut a} else {&mut b};
             let mut bound=renderer.bind(target)?;
+            if let Some((small,full))=blur_targets.as_mut() {
+                render_aero_blurred_scene(&mut renderer,&mut bound,small,full,
+                    &retained_layout,&retained,(W as i32,H as i32))?;
+                println!("MELANIA_NATIVE_AERO_BACKDROP_BLUR_GPU={}",index+1);
+            }
             let mut frame=renderer.render(&mut bound,
                 (W as i32,H as i32).into(),Transform::Normal)?;
             let output_rect=Rectangle::from_size((W as i32,H as i32).into());
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} draw",index+1);}
-            if multi_gpu {
+            if aero_blur {
+                // The separate multi-pass renderer has already drawn the
+                // entire scene and finished each pass. Do not clear it again.
+            } else if multi_gpu {
                 let bg=Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0);
                 let damage=&gpu_damage[buffer_index];
                 let dirty:Vec<_>=if !partial_gpu || damage.is_full() {
@@ -1317,7 +1530,7 @@ fn qemu_gpu_scene_stream(
                     ];
                     let dest=Rectangle::from_loc_and_size((x,y),(w,h));
                     let src=Rectangle::from_size((f64::from(w),f64::from(h)).into());
-                    if !partial_gpu {
+                    if !partial_gpu && !aero_gpu {
                         // Preserve the exact established full-render path.
                         let local=Rectangle::from_size((w,h).into());
                         frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border)?;
@@ -1335,7 +1548,24 @@ fn qemu_gpu_scene_stream(
                             }
                         }
                     }
-                    if !border_damage.is_empty() {
+                    if aero_gpu {
+                        // Render actual translucent glass over previously
+                        // composed windows. All strips are disjoint, so
+                        // corners cannot accidentally blend twice.
+                        for (strip,color) in aero_glass_strips(rect) {
+                            let dest=Rectangle::from_loc_and_size((strip.x,strip.y),
+                                (strip.width,strip.height));
+                            let clipped:Vec<_>=dirty.iter().filter_map(|area|
+                                area.intersection(dest).map(|r|Rectangle::from_loc_and_size(
+                                    (r.loc.x-strip.x,r.loc.y-strip.y),(r.size.w,r.size.h)
+                                ))
+                            ).collect();
+                            if !clipped.is_empty() {
+                                Frame::draw_solid(&mut frame,dest,&clipped,
+                                    Color32F::new(color[0],color[1],color[2],color[3]))?;
+                            }
+                        }
+                    } else if !border_damage.is_empty() {
                         frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border_damage)?;
                     }
                     let local_damage:Vec<_>=dirty.iter().filter_map(|area|
@@ -1419,6 +1649,9 @@ fn qemu_gpu_scene_stream(
                 verify_direct_client_gpu_pixels(&mut renderer,&bound,index)?;
             }
             drop(bound);
+            // Capture only the slot before moving the DMA-BUF into the
+            // import lifetime ledger; do not clone or extend its lifetime.
+            let confirmed_dmabuf_slot=client_dmabuf.as_ref().map(|(slot,_)|*slot);
             if direct_frame && client_shm.is_none() && removed_slot.is_none() && moved_slot.is_none() && visibility_slot.is_none() && raised_slot.is_none() {
                 let (_,buffer)=client_dmabuf.ok_or("direct client import disappeared")?;
                 let texture=texture.ok_or("direct client texture disappeared")?;
@@ -1522,6 +1755,38 @@ fn qemu_gpu_scene_stream(
                 // other BO still needs every change since its own last flip.
                 damage.clear_after_presented();
             }
+            // This is the actual retained Wayland presenter, not the
+            // synthetic recovery fixture. Transfer owned SHM pixels only
+            // after GPU completion and verified scanout. Never record a
+            // speculative resize or a failed page flip as recoverable.
+            let had_shm=client_shm.is_some();
+            if let Some(cache)=confirmed_shm.as_ref() {
+                let mut cache=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
+                if let Some((slot,source))=client_shm.take() {
+                    cache.confirm_shm(slot,&retained_layout,source)?;
+                } else if let Some(slot)=confirmed_dmabuf_slot {
+                    cache.confirm_dmabuf(slot,&retained_layout)?;
+                } else {
+                    cache.sync_layout(&retained_layout)?;
+                }
+                println!("MELANIA_NATIVE_CONFIRMED_SHM_BACKING frame={} windows={} unbacked={} bytes={}",
+                    index+1,cache.scene().windows().len(),cache.unbacked().len(),cache.scene().used_bytes());
+            }
+            if retain_dma_recovery {
+                if let Some((slot,backing,bytes))=staged_dma.take() {
+                    confirmed_dma.insert(slot,(backing,bytes));
+                    println!("MELANIA_NATIVE_DMA_RECOVERY_BACKING_ACK={} slot={slot}",index+1);
+                }
+                if let Some(slot)=removed_slot {confirmed_dma.remove(&slot);}
+                if had_shm {
+                    if let Some(slot)=updated_slot {confirmed_dma.remove(&slot);}
+                }
+                if confirmed_dma.keys().any(|slot|retained_layout.geometry(*slot).is_none()) {
+                    return Err("stale confirmed DMA recovery slot".into());
+                }
+                println!("MELANIA_NATIVE_CONFIRMED_DMA_RECOVERY frame={} windows={} bytes={}",
+                    index+1,confirmed_dma.len(),confirmed_dma.values().map(|(_,n)|*n).sum::<usize>());
+            }
             println!("MELANIA_NATIVE_GPU_WAYLAND_ORIGINAL_ENCODER_FRAME_ACK={}",index+1);
             println!("MELANIA_NATIVE_GPU_WAYLAND_FRAME_VISIBLE={}",index+1);
             if index>0 {
@@ -1551,6 +1816,109 @@ fn qemu_gpu_scene_stream(
                     println!("MELANIA_NATIVE_GPU_ROLLING_IMPORTS_RETIRED={} frame={}",retired,index+1);
                 }
             }
+            // A controlled EGL-only rebuild at a fully verified frame
+            // boundary. Keep the existing GBM scanout buffers and DRM event
+            // router; neither their ownership nor the Wayland transport is
+            // restarted. Do not retain or migrate any DMA-BUF imports.
+            if rebuild_shm_context && shm_context_rebuilt_at.is_none() && had_shm &&
+                rolling_imports.len()==0 && rolling_deferred.is_none() &&
+                direct_import_lifetime.is_empty() && normalized_gpu_sources.is_empty() {
+                let snapshot={
+                    let cache=confirmed_shm.as_ref().ok_or("missing session recovery store")?
+                        .lock().map_err(|_|"SHM recovery backing poisoned")?;
+                    if cache.unbacked().is_empty() {
+                        Some(cache.replay_snapshot(&retained_layout)?)
+                    } else {None}
+                };
+                if let Some(snapshot)=snapshot {
+                    use smithay::backend::renderer::gles::Capability;
+                    // Independent EGL context, no sharing of old textures.
+                    let context=EGLContext::new(&display)?;
+                    let mut caps=unsafe {GlesRenderer::supported_capabilities(&context)}?;
+                    caps.retain(|cap|*cap!=Capability::ExportFence);
+                    let mut replacement=unsafe {GlesRenderer::with_capabilities(context,caps)}?;
+                    let rebuilt=rebuild_logical_scene_textures(&mut replacement,&snapshot)?;
+                    if rebuilt.len()!=retained.len() {
+                        return Err("SHM context rebuild changed window inventory".into());
+                    }
+                    // Old texture objects must be dropped before the old
+                    // renderer; no live framebuffer or client import is freed.
+                    retained.clear();
+                    renderer=replacement;
+                    retained=rebuilt;
+                    for damage in &mut gpu_damage {damage.invalidate_all();}
+                    if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                        &card,crtc,connector,original_encoder,framebuffer,
+                        (W as u16,H as u16),mode,original.position())? {
+                        event_router.revoke();
+                        rollback.ownership_lost=true;
+                        return Err("DRM ownership lost during SHM context rebuild".into());
+                    }
+                    shm_context_rebuilt_at=Some(index);
+                    println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_REBUILT frame={} windows={}",index+1,retained.len());
+                }
+            }
+            // A mixed scene can be reimported only after both the rolling
+            // client import queue and its one-frame deferred bundle drain.
+            // Retain the independent GBM backings, NOT the client imports.
+            if rebuild_mixed_context && mixed_context_rebuilt_at.is_none() &&
+                had_shm && !confirmed_dma.is_empty() &&
+                rolling_imports.len()==0 && rolling_deferred.is_none() &&
+                direct_import_lifetime.is_empty() && normalized_gpu_sources.is_empty() {
+                let snapshot={
+                    let cache=confirmed_shm.as_ref().ok_or("missing mixed recovery store")?
+                        .lock().map_err(|_|"SHM recovery backing poisoned")?;
+                    let slots=confirmed_dma.keys().copied().collect();
+                    cache.replay_mixed_snapshot(&retained_layout,&slots)?
+                };
+                use smithay::backend::renderer::{ImportDma,Texture,gles::Capability};
+                use smithay::backend::allocator::Buffer;
+                let context=EGLContext::new(&display)?;
+                let mut caps=unsafe {GlesRenderer::supported_capabilities(&context)}?;
+                caps.retain(|cap|*cap!=Capability::ExportFence);
+                let mut replacement=unsafe {GlesRenderer::with_capabilities(context,caps)}?;
+                let mut rebuilt=rebuild_logical_scene_textures(&mut replacement,&snapshot)?;
+                for (&slot,(backing,_)) in &confirmed_dma {
+                    let rect=retained_layout.geometry(slot).ok_or("missing mixed replay geometry")?;
+                    let size=backing.size();
+                    if (size.w,size.h)!=(rect.width,rect.height) ||
+                        backing.format().code!=Fourcc::Abgr8888 {
+                        return Err("mixed recovery backing geometry or format changed".into());
+                    }
+                    let image=replacement.import_dmabuf(backing,None)?;
+                    if (image.width() as i32,image.height() as i32)!=(rect.width,rect.height) ||
+                        rebuilt.insert(slot,image).is_some() {
+                        return Err("invalid or duplicate mixed replay texture".into());
+                    }
+                }
+                if rebuilt.len()!=retained.len() || rebuilt.keys().ne(retained.keys()) {
+                    return Err("mixed recovery changed retained window inventory".into());
+                }
+                // Validate ownership both before and after the context swap.
+                let owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                    &card,crtc,connector,original_encoder,framebuffer,
+                    (W as u16,H as u16),mode,original.position());
+                if !matches!(owned,Ok(true)) {
+                    event_router.revoke();
+                    rollback.ownership_lost=true;
+                    return Err("DRM ownership lost before mixed EGL rebuild".into());
+                }
+                retained.clear();
+                renderer=replacement;
+                retained=rebuilt;
+                for damage in &mut gpu_damage {damage.invalidate_all();}
+                let owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                    &card,crtc,connector,original_encoder,framebuffer,
+                    (W as u16,H as u16),mode,original.position());
+                if !matches!(owned,Ok(true)) {
+                    event_router.revoke();
+                    rollback.ownership_lost=true;
+                    return Err("DRM ownership lost during mixed EGL rebuild".into());
+                }
+                mixed_context_rebuilt_at=Some(index);
+                println!("MELANIA_NATIVE_MIXED_EGL_CONTEXT_REBUILT frame={} shm={} dma={}",
+                    index+1,snapshot.windows().len(),confirmed_dma.len());
+            }
             if !persistent && index+1==total {
                 // Finite mode must restore before its last client ACK.
                 rollback.restore()?;
@@ -1564,7 +1932,15 @@ fn qemu_gpu_scene_stream(
             stream.write_all(&ack)?;
             stream.flush()?;
             println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
-            if client_shm.is_some() {
+            // The frame before recreation was drawn by the OLD renderer.
+            // Only a later verified page flip can certify the new context.
+            if shm_context_rebuilt_at.is_some_and(|rebuilt_at|index>rebuilt_at) {
+                println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_ACTIVE_FRAME={}",index+1);
+            }
+            if mixed_context_rebuilt_at.is_some_and(|rebuilt_at|index>rebuilt_at) {
+                println!("MELANIA_NATIVE_MIXED_EGL_CONTEXT_ACTIVE_FRAME={}",index+1);
+            }
+            if had_shm {
                 println!("MELANIA_NATIVE_RETAINED_SHM_KERNEL_ACK={}",index+1);
             }
             if direct_frame {
@@ -1644,5 +2020,479 @@ fn qemu_gpu_scene_stream(
         println!("MELANIA_NATIVE_GPU_WAYLAND_24_KMS_FRAMES_PASS=true");
     }
     println!("NATIVE_SESSION_READY=false");
+    Ok(())
+}
+
+
+/// Render retained, desktop-global logical textures onto an independent
+/// output. Texture order is back-to-front, and projection clips the source
+/// as well as the destination at each physical monitor boundary.
+/// The caller owns the target BO, texture lifetime, and the KMS receipt.
+pub struct LogicalGpuWindow<'a> {
+    pub texture:&'a smithay::backend::renderer::gles::GlesTexture,
+    pub x:i32,pub y:i32,pub width:u32,pub height:u32,
+}
+pub fn draw_logical_output_scene(
+    frame:&mut smithay::backend::renderer::gles::GlesFrame<'_, '_>,
+    output:crate::output_scale::ScaledOutput,
+    windows:&[LogicalGpuWindow<'_>],
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::renderer::Texture;
+    for window in windows {
+        let Some(projection)=output.project_texture(window.x,window.y,window.width,window.height,
+            window.texture.width(),window.texture.height()) else {continue;};
+        let [sx,sy,sw,sh]=projection.source;
+        let dst=projection.destination;
+        let src=Rectangle::from_loc_and_size((sx,sy),(sw,sh));
+        let dest=Rectangle::from_loc_and_size((dst.x as i32,dst.y as i32),
+            (dst.width as i32,dst.height as i32));
+        let local=Rectangle::from_size((dst.width as i32,dst.height as i32).into());
+        frame.render_texture_from_to(window.texture,src,dest,&[local],&[],
+            Transform::Normal,1.0,None,&[])?;
+    }
+    Ok(())
+}
+
+/// Rebuild every retained CPU-backed window in the new renderer. Keep
+/// hidden windows as well, so showing them later does not require the
+/// client to commit another buffer. The map is returned only after all
+/// uploads succeed; an incomplete rebuild is never presented.
+pub fn rebuild_logical_scene_textures(
+    renderer:&mut GlesRenderer,
+    scene:&crate::retained_gpu_layout::RecoverableLogicalScene,
+)->Result<std::collections::BTreeMap<u64,smithay::backend::renderer::gles::GlesTexture>,Box<dyn Error>> {
+    use smithay::backend::renderer::Texture;
+    let mut textures=std::collections::BTreeMap::new();
+    for window in scene.windows() {
+        let pixels=window.pixels();
+        let texture=renderer.import_memory(&pixels.data,window.format(),
+            (pixels.width as i32,pixels.height as i32).into(),false)?;
+        if (texture.width() as usize,texture.height() as usize)!=(pixels.width,pixels.height) {
+            return Err("recovered window texture dimensions changed".into());
+        }
+        textures.insert(window.id,texture);
+    }
+    Ok(textures)
+}
+
+/// Real offscreen recovery proof, runnable on the existing single-output
+/// QEMU fixture. Draw from owned CPU backing in two independent EGL
+/// contexts and verify actual rendered pixels. No KMS ioctl or scanout.
+pub fn verify_recovered_scene_offscreen(
+    card:DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::{retained_gpu_layout::{GpuRect,RecoverableLogicalScene},
+        owned_shm::{OwnedClientPixels,AlphaType},
+        output_scale::{ScaledOutput,OutputScale120}};
+    let mut scene=RecoverableLogicalScene::default();
+    let pixels=|bgra:[u8;4]|OwnedClientPixels{
+        width:8,height:8,alpha:AlphaType::Opaque,data:bgra.repeat(64),
+    };
+    scene.upsert(1,GpuRect{x:8,y:16,width:96,height:64},pixels([20,40,220,255]))?;
+    scene.upsert(2,GpuRect{x:40,y:16,width:48,height:64},pixels([40,220,20,255]))?;
+    let output=ScaledOutput{id:1,logical_x:0,logical_y:0,
+        physical_width:128,physical_height:96,scale:OutputScale120::new(120)
+            .map_err(|error|format!("offscreen recovery scale: {error:?}"))?};
+    for phase in 0..2 {
+        guard()?;
+        // Everything allocated in this block is dropped before the next
+        // phase; only the scene's CPU data survives.
+        {
+            let gbm=GbmDevice::new(card.clone())?;
+            let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+                GbmBufferFlags::RENDERING));
+            let mut buffer=allocator.create_buffer(128,96,Fourcc::Abgr8888,&[Modifier::Linear])?;
+            let display=unsafe {EGLDisplay::new(gbm)}?;
+            let context=EGLContext::new(&display)?;
+            let mut renderer=unsafe {GlesRenderer::new(context)}?;
+            let textures=rebuild_logical_scene_textures(&mut renderer,&scene)?;
+            if textures.len()!=2 {return Err("offscreen recovery lost hidden texture".into());}
+            let windows=scene.windows().iter().filter(|w|w.visible).map(|w|
+                LogicalGpuWindow{texture:&textures[&w.id],x:w.rect.x,y:w.rect.y,
+                    width:w.rect.width as u32,height:w.rect.height as u32}
+            ).collect::<Vec<_>>();
+            let mut target=renderer.bind(&mut buffer)?;
+            let mut frame=renderer.render(&mut target,(128,96).into(),Transform::Normal)?;
+            frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size((128,96).into())])?;
+            draw_logical_output_scene(&mut frame,output,&windows)?;
+            frame.finish()?.wait()?;
+            // Both windows cover the center Y coordinate even if the GL
+            // backend flips Y. Actual readback distinguishes overlap,
+            // background and the surviving window, not merely draw success.
+            let expected=if phase==0 {[20,220,40]}else{[220,40,20]};
+            let left=if phase==0 {[220,40,20]}else{[0,0,0]};
+            for (x,wanted) in [(12,left),(64,expected),(120,[0,0,0])] {
+                let actual=sample_direct_gpu_pixel(&mut renderer,x,48)?;
+                if !actual.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
+                    return Err(format!("offscreen recovery phase {phase} pixel {x}: {actual:?} expected {wanted:?}").into());
+                }
+            }
+        }
+        guard()?;
+        if phase==0 {
+            scene.move_to(1,24,16)?;
+            scene.set_visible(2,false)?;
+        }
+    }
+    println!("MELANIA_NATIVE_RECOVERED_SCENE_GPU_PIXELS_PASS=true");
+    Ok(())
+}
+
+/// Copy a retained image into an independently allocated compositor-owned
+/// GBM DMA-BUF. The destination must be newly allocated, never alias a
+/// client buffer or the active scanout. A completed GPU fence is mandatory.
+/// This backing can survive EGL context replacement on the SAME GPU/FD
+/// epoch, but not a device reset or loss of the underlying DRM allocation.
+/// No client buffer release, CPU readback or KMS operation is performed.
+pub fn copy_gpu_recovery_backing(
+    renderer:&mut GlesRenderer,
+    source:&smithay::backend::renderer::gles::GlesTexture,
+    destination:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::{allocator::Buffer,renderer::Texture};
+    let (w,h)=(source.width() as i32,source.height() as i32);
+    crate::window_placement::retained_gpu_geometry(1,w,h)
+        .ok_or("recovery GPU backing exceeds retained scene limits")?;
+    let size=destination.size();
+    if (size.w,size.h)!=(w,h) || destination.format().code!=Fourcc::Abgr8888 {
+        return Err("invalid compositor-owned recovery DMA-BUF dimensions or format".into());
+    }
+    let rect=Rectangle::from_size((w,h).into());
+    let src=Rectangle::from_size((f64::from(w),f64::from(h)).into());
+    let mut target=renderer.bind(destination)?;
+    let mut frame=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
+    // Preserve transparency instead of flattening against the desktop.
+    frame.clear(Color32F::new(0.0,0.0,0.0,0.0),&[rect])?;
+    frame.render_texture_from_to(source,src,rect,&[rect],&[],
+        Transform::Normal,1.0,None,&[])?;
+    frame.finish()?.wait()?;
+    Ok(())
+}
+
+/// Offscreen, same-device EGL recreation proof for GPU-owned DMA-BUF
+/// backing. Two independent contexts: the first samples a real GBM source
+/// into a separate backing, then all original source/context objects are
+/// dropped. The second imports only the compositor-owned backing.
+/// This is NOT a physical GPU reset or proof of client session resume.
+pub fn verify_gpu_recovery_backing_offscreen(
+    card:DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::renderer::{ImportDma,Texture};
+    guard()?;
+    let backing={
+        let gbm=GbmDevice::new(card.clone())?;
+        let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+            GbmBufferFlags::RENDERING));
+        let mut source=allocator.create_buffer(64,64,Fourcc::Abgr8888,&[Modifier::Linear])?;
+        let mut backing=allocator.create_buffer(64,64,Fourcc::Abgr8888,&[Modifier::Linear])?;
+        let display=unsafe {EGLDisplay::new(gbm)}?;
+        let context=EGLContext::new(&display)?;
+        let mut renderer=unsafe {GlesRenderer::new(context)}?;
+        let rect=Rectangle::from_size((64,64).into());
+        {
+            let mut target=renderer.bind(&mut source)?;
+            let mut frame=renderer.render(&mut target,(64,64).into(),Transform::Normal)?;
+            // Premultiplied half-alpha foreground.
+            frame.clear(Color32F::new(0.5,0.25,0.0,0.5),&[rect])?;
+            frame.finish()?.wait()?;
+        }
+        let texture=renderer.import_dmabuf(&source,None)?;
+        copy_gpu_recovery_backing(&mut renderer,&texture,&mut backing)?;
+        // Drop the sampled source texture before the original BO.
+        drop(texture);
+        drop(renderer);
+        drop(source);
+        backing
+    };
+    guard()?;
+    {
+        let gbm=GbmDevice::new(card.clone())?;
+        let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+            GbmBufferFlags::RENDERING));
+        let mut output=allocator.create_buffer(64,64,Fourcc::Abgr8888,&[Modifier::Linear])?;
+        let display=unsafe {EGLDisplay::new(gbm)}?;
+        let context=EGLContext::new(&display)?;
+        let mut renderer=unsafe {GlesRenderer::new(context)}?;
+        let texture=renderer.import_dmabuf(&backing,None)?;
+        if (texture.width(),texture.height())!=(64,64) {
+            return Err("reimported recovery backing has wrong size".into());
+        }
+        let rect=Rectangle::from_size((64,64).into());
+        let src=Rectangle::from_size((64.0,64.0).into());
+        let mut target=renderer.bind(&mut output)?;
+        let mut frame=renderer.render(&mut target,(64,64).into(),Transform::Normal)?;
+        // Over opaque blue: the recovered half-alpha foreground must
+        // preserve alpha, not become opaque or be multiplied twice.
+        frame.clear(Color32F::new(0.0,0.0,1.0,1.0),&[rect])?;
+        frame.render_texture_from_to(&texture,src,rect,&[rect],&[],
+            Transform::Normal,1.0,None,&[])?;
+        frame.finish()?.wait()?;
+        let actual=sample_direct_gpu_pixel(&mut renderer,32,32)?;
+        let expected=[128u8,64,128];
+        if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=5) {
+            return Err(format!("GPU recovery backing alpha/color mismatch: {actual:?} expected {expected:?}").into());
+        }
+    }
+    guard()?;
+    println!("MELANIA_NATIVE_GPU_RECOVERY_DMABUF_SAME_DEVICE_PIXELS_PASS=true");
+    Ok(())
+}
+
+/// Explicit disposable-VM multi-CRTC GPU smoke. Unlike the retained
+/// Wayland scene this draws test colors, not application content. Require
+/// two genuinely active independent outputs; never simulate extra CRTCs.
+/// The caller pumps libseat/udev and verifies the device identity through
+/// guard before every submission, receipt and rollback.
+pub fn qemu_multi_output_gpu_frames(
+    card_fd:OwnedFd,
+    scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use rustix::event::{poll,PollFd,PollFlags};
+    use crate::native_output_dispatch::{NativeMultiOutputFlips,MultiOutputSceneBarrier};
+    let card=DrmDeviceFd::new(DeviceFd::from(card_fd));
+    guard()?;
+    let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+    if topology.active.len()<2 {
+        return Err("multi-output GPU smoke requires at least two active independent CRTCs".into());
+    }
+    crate::native_output_probe_plan::plan_active_output_probes(&topology)?;
+    // The smoke uses mode-sized GBM buffers. A nonzero framebuffer viewport
+    // needs a different allocation/modeset strategy; refuse it here.
+    if timings.iter().any(|timing|timing.position!=(0,0)) {
+        return Err("multi-output GPU smoke requires zero-offset CRTC viewports".into());
+    }
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+        GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
+    let mut swapchains=Vec::new();
+    let mut buffers=Vec::new();
+    let mut originals=Vec::new();
+    for route in &topology.active {
+        guard()?;
+        let original=card.get_crtc(route.crtc)?;
+        let timing=timings.iter().find(|t|t.crtc==route.crtc).ok_or("missing output timing")?;
+        if original.framebuffer()!=Some(route.original_fb) ||
+            original.mode()!=Some(timing.mode) || original.position()!=timing.position {
+            return Err("multi-output original CRTC changed during allocation".into());
+        }
+        let a=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
+            Fourcc::Argb8888,&[Modifier::Linear])?;
+        let b=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
+            Fourcc::Argb8888,&[Modifier::Linear])?;
+        let fa=framebuffer_from_dmabuf(&card,&gbm,&a,true,true)?;
+        let fb=framebuffer_from_dmabuf(&card,&gbm,&b,true,true)?;
+        let ids=[*fa.as_ref(),*fb.as_ref()];
+        swapchains.push((route.connector,ids));
+        originals.push((*route,original,ids));
+        buffers.push((ids[0],a,fa));
+        buffers.push((ids[1],b,fb));
+    }
+    let display=unsafe {EGLDisplay::new(gbm)}?;
+    let context=EGLContext::new(&display)?;
+    let mut renderer=unsafe {GlesRenderer::new(context)}?;
+    guard()?;
+    // Pin the original topology again before constructing the dispatcher.
+    let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+    crate::native_output_topology::verify_unchanged_scanout_epoch(
+        &topology,&timings,&current,&current_timings)?;
+    let mut flips=NativeMultiOutputFlips::capture(&card,&swapchains)?;
+    // Exercise mixed DPI: logical positions follow scaled extents, not
+    // GETCRTC framebuffer offsets. One patterned texture spans the seam.
+    let mut logical=flips.scaled_layout().outputs().to_vec();
+    logical.sort_unstable_by_key(|output|output.logical_x);
+    let mut x=0i32;
+    for (index,output) in logical.iter_mut().enumerate() {
+        output.scale=crate::output_scale::OutputScale120::new(if index==0 {120}else{180})
+            .map_err(|error|format!("smoke scale: {error:?}"))?;
+        output.logical_x=x;
+        x=x.checked_add(output.logical_rect().ok_or("invalid smoke layout")?.width as i32)
+            .ok_or("smoke desktop width overflow")?;
+    }
+    let seam=logical[1].logical_x;
+    flips.reconfigure_scaled_layout(logical)?;
+    let recovering=scene.get(1).is_some();
+    if !recovering {
+        let mut pattern=Vec::with_capacity(320*200*4);
+        for y in 0..200 {
+            for x in 0..320 {
+                let bgra=if (x/20+y/20)%2==0 {[0x20,0x80,0xe0,0xff]}
+                    else {[0xe0,0x90,0x20,0xff]};
+                pattern.extend_from_slice(&bgra);
+            }
+        }
+        scene.upsert(1,crate::retained_gpu_layout::GpuRect{x:seam-80,y:40,width:160,height:100},
+            crate::owned_shm::OwnedClientPixels{width:320,height:200,
+                alpha:crate::owned_shm::AlphaType::Opaque,data:pattern})?;
+        // A second, differently sized texture overlaps the moving window.
+        // Raise the first above it and preserve the non-default stack.
+        scene.upsert(2,crate::retained_gpu_layout::GpuRect{x:seam+20,y:80,width:120,height:80},
+            crate::owned_shm::OwnedClientPixels{width:120,height:80,
+                alpha:crate::owned_shm::AlphaType::Opaque,
+                data:[0x60,0xd0,0x30,0xff].repeat(120*80)})?;
+        scene.raise(1)?;
+    }
+    let saved_x=scene.get(1).ok_or("missing retained proof window")?.rect.x;
+    let second_window=scene.get(2).ok_or("missing second retained proof window")?;
+    if recovering && (saved_x!=seam+80 || second_window.visible ||
+        second_window.rect.x!=seam+20 ||
+        scene.windows().iter().map(|w|w.id).collect::<Vec<_>>()!=[2,1]) {
+        return Err("retained scene geometry, visibility or stack lost between DRM acquisitions".into());
+    }
+    let textures=rebuild_logical_scene_textures(&mut renderer,scene)?;
+    if textures.len()!=2 {return Err("unexpected retained window inventory".into());}
+    // Retain the same GPU texture across all three scene generations.
+    // First it crosses the seam, then moves wholly onto the second output,
+    // and finally moves locally. No client texture re-upload is needed.
+    let first=flips.scaled_layout().outputs().iter().find(|o|o.logical_x==0)
+        .ok_or("missing first logical output")?.id;
+    let second=flips.scaled_layout().outputs().iter().find(|o|o.logical_x==seam)
+        .ok_or("missing second logical output")?.id;
+    let second_rect=flips.scaled_layout().logical().get(second).ok_or("missing second logical rect")?;
+    if seam<160 || second_rect.width<260 || second_rect.height<180 {
+        return Err("multi-output smoke requires room for a cross-monitor move".into());
+    }
+    let positions=if recovering {vec![saved_x,seam-80,seam+10,seam+80]}
+        else {vec![saved_x,seam+10,seam+80]};
+    let mut rollback=originals.into_iter().map(|(route,original,ids)|Restore{
+        card:&card,original,connector:route.connector,original_encoder:route.original_encoder,
+        owned_fbs:ids,submitted:false,restored:false,ownership_lost:false,
+    }).collect::<Vec<_>>();
+    let work=(||->Result<(),Box<dyn Error>> {
+        let mut previous:Option<i32>=None;
+        let mut previous_visible=scene.get(2).ok_or("missing second window")?.visible;
+        let last_generation=positions.len() as u64;
+        let mut presented_buffers=std::collections::BTreeMap::new();
+        for (index,x) in positions.into_iter().enumerate() {
+        let generation=index as u64+1;
+        // The first recovered frame must keep the second window hidden.
+        // Subsequent frames show it without uploading it again, and the
+        // final frame minimizes it before closing this renderer.
+        let second_visible=if recovering && generation==1 {previous_visible}
+            else {generation!=last_generation};
+        if let Some(old)=previous {
+            flips.invalidate_logical(old,40,160,100);
+            flips.invalidate_logical(x,40,160,100);
+            if previous_visible!=second_visible {
+                let rect=scene.get(2).ok_or("missing second window")?.rect;
+                flips.invalidate_logical(rect.x,rect.y,rect.width as u32,rect.height as u32);
+            }
+        }
+        let expected=if generation==1 {
+            flips.scaled_layout().outputs().iter().map(|o|o.id).collect::<std::collections::BTreeSet<_>>()
+        } else if previous.is_some_and(|old|old<seam) || x<seam {
+            [first,second].into_iter().collect()
+        } else {
+            [second].into_iter().collect()
+        };
+        let dirty=flips.dirty_outputs().into_iter().collect::<std::collections::BTreeSet<_>>();
+        if dirty!=expected {return Err("unexpected multi-output damage inventory".into());}
+        let mut barrier=MultiOutputSceneBarrier::new(generation,expected.iter().copied())?;
+        let windows=scene.windows().iter().filter(|window|
+            if window.id==2 {second_visible}else{window.visible}
+        ).map(|window|{
+            let texture=textures.get(&window.id).ok_or("missing rebuilt GPU texture")?;
+            Ok::<_,&str>(LogicalGpuWindow{texture,
+                x:if window.id==1 {x}else{window.rect.x},y:window.rect.y,
+                width:window.rect.width as u32,height:window.rect.height as u32})
+        }).collect::<Result<Vec<_>,_>>()?;
+        let count=flips.render_dirty_outputs(generation,Duration::from_secs(3),|rect,fb,_damage|{
+            guard()?;
+            let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
+                .ok_or("unknown multi-output GBM back buffer")?;
+            let size=(rect.physical_width as i32,rect.physical_height as i32);
+            let result=(||->Result<(),Box<dyn Error>>{
+                let mut target=renderer.bind(buffer)?;
+                let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+                let color=if rect.logical_x==0 {Color32F::new(0.08,0.28,0.65,1.0)}
+                    else {Color32F::new(0.18,0.65,0.25,1.0)};
+                frame.clear(color,&[Rectangle::from_size(size.into())])?;
+                draw_logical_output_scene(&mut frame,rect,&windows)?;
+                frame.finish()?.wait()?;
+                Ok(())
+            })();
+            result.map_err(|error|error.to_string())?;
+            guard()?;
+            // Arm rollback even if a subsequent ioctl fails. No unowned
+            // framebuffer is ever dropped before restoration is attempted.
+            let entry=rollback.iter_mut().find(|r|r.owned_fbs.contains(&fb))
+                .ok_or("missing multi-output rollback owner")?;
+            entry.submitted=true;
+            Ok(())
+        })?;
+        if count!=expected.len() {return Err("unexpected number of damaged outputs submitted".into());}
+        let pending=flips.pending_generations().into_iter().collect::<std::collections::BTreeMap<_,_>>();
+        if pending.len()!=expected.len() || expected.iter().any(|id|pending.get(id)!=Some(&generation)) {
+            return Err("multi-output pending generation inventory mismatch".into());
+        }
+        let mut completed=std::collections::BTreeSet::new();
+        while !barrier.ready() {
+            guard()?;
+            flips.check_deadlines(Instant::now())?;
+            let readable={
+                let mut fds=[PollFd::new(&card,PollFlags::IN)];
+                poll(&mut fds,100)?;
+                let flags=fds[0].revents();
+                if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                    return Err("multi-output DRM event FD lost".into());
+                }
+                flags.contains(PollFlags::IN)
+            };
+            guard()?;
+            if !readable {continue;}
+            for receipt in flips.receive_ready()? {
+                let id=u32::from(receipt.connector);
+                if receipt.generation!=generation || !expected.contains(&id) || !completed.insert(id) {
+                    return Err("duplicate or foreign multi-output receipt".into());
+                }
+                if !barrier.observe(&receipt) {
+                    return Err("multi-output scene receipt rejected".into());
+                }
+                if presented_buffers.insert(id,receipt.framebuffer)==Some(receipt.framebuffer) {
+                    return Err("multi-output renderer reused its visible front buffer".into());
+                }
+                println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_ACK connector={} crtc={:?} fb={:?} generation={}",
+                    id,receipt.crtc,receipt.framebuffer,generation);
+            }
+        }
+        if completed!=expected || !barrier.ready() || !flips.pending_generations().is_empty() {
+            return Err("multi-output generation not fully confirmed".into());
+        }
+        // No changes after the last ACK: no renderer callback or page flip.
+        let idle=flips.render_dirty_outputs(generation,Duration::from_secs(3),|_,_,_|
+            Err("clean output unexpectedly rendered".into()))?;
+        if idle!=0 {return Err("clean multi-output scene submitted redundant flips".into());}
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_GENERATION_ACK={} outputs={}",generation,count);
+        // Persist only geometry whose scene received all verified CRTC ACKs.
+        scene.move_to(1,x,40)?;
+        scene.set_visible(2,second_visible)?;
+        if recovering && generation==1 {
+            println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_SCENE_RESTORED x={x} windows=2 hidden=1 stack=2,1");
+        }
+        previous_visible=second_visible;
+        previous=Some(x);
+        }
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_TEXTURE_REUSED=true");
+        guard()?;
+        Ok(())
+    })();
+    flips.revoke();
+    drop(flips);
+    let mut restore_error=None;
+    // Attempt every rollback independently while the original seat is
+    // still valid. Never issue stale modesets after ownership is revoked.
+    for entry in &mut rollback {
+        if let Err(error)=guard() {
+            entry.ownership_lost=true;
+            restore_error.get_or_insert(error);
+            continue;
+        }
+        if let Err(error)=entry.restore() {
+            restore_error.get_or_insert(error.to_string());
+        }
+    }
+    work?;
+    if let Some(error)=restore_error {return Err(error.into());}
+    println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs={}",topology.active.len());
     Ok(())
 }

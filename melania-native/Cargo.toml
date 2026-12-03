@@ -11,7 +11,7 @@ license.workspace = true
 smithay = { version = "0.7.0", default-features = false, features = [
     "backend_drm", "backend_gbm", "backend_libinput",
     "backend_udev", "backend_session_libseat", "backend_egl", "renderer_gl",
-    "wayland_frontend"
+    "wayland_frontend", "xwayland"
 ] }
 calloop = "0.14"
 # Kernel SO_PEERCRED on accepted Wayland sockets in isolated IME guest.

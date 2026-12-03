@@ -7,6 +7,8 @@
 //! This is deliberately *not* a display manager / DRM session / full desktop.
 //! The compositing and protocol APIs follow Smithay 0.7.0. Run nested only.
 mod window_preview;
+#[cfg(feature="xwayland")]
+mod xwayland_bridge;
 
 use std::{collections::VecDeque, error::Error, ffi::{OsStr, OsString}, fs, io::{self, Write}, os::{fd::OwnedFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixDatagram}}}, path::{Path, PathBuf}, process::{Child, Command}, sync::Arc, thread, time::{Duration, Instant}};
 
@@ -23,7 +25,7 @@ use smithay::{
     },
     delegate_compositor, delegate_data_device, delegate_layer_shell, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     desktop::{layer_map_for_output, LayerSurface as DesktopLayerSurface, Space, Window, WindowSurfaceType},
-    output::{Mode, Output, PhysicalProperties, Subpixel},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     input::{
         keyboard::{keysyms, FilterResult},
         pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent},
@@ -37,6 +39,8 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Serial, Transform, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
+        fractional_scale::{FractionalScaleManagerState,FractionalScaleHandler,with_fractional_scale},
+        viewporter::ViewporterState,
         compositor::{with_surface_tree_downward, CompositorClientState, CompositorHandler,
                      CompositorState, SurfaceAttributes, TraversalAction, with_states},
         selection::{data_device::{set_data_device_focus, ClientDndGrabHandler,
@@ -106,6 +110,9 @@ struct Melania {
     shell: XdgShellState,
     layer_shell: WlrLayerShellState,
     output: Output,
+    output_scale:f64,
+    _fractional_scale:FractionalScaleManagerState,
+    _viewporter:ViewporterState,
     shm: ShmState,
     input: SeatState<Self>,
     devices: DataDeviceState,
@@ -133,7 +140,47 @@ struct Melania {
     exit_requested: bool,
     /// True when client commits, input or mapped geometry may change pixels.
     visual_dirty: bool,
+    #[cfg(feature="xwayland")]
+    xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState,
+    #[cfg(feature="xwayland")]
+    xwm: Option<smithay::xwayland::X11Wm>,
+    #[cfg(feature="xwayland")]
+    x11_display: Option<u32>,
+    #[cfg(feature="xwayland")]
+    x11_loop: Option<calloop::LoopHandle<'static,Melania>>,
+    #[cfg(feature="xwayland")]
+    x11_clipboard_mimes: Vec<String>,
+    #[cfg(feature="xwayland")]
+    x11_left_button_held: bool,
 }
+
+fn window_root_surface(window:&Window)->Option<WlSurface> {
+    if let Some(top)=window.toplevel() {return Some(top.wl_surface().clone());}
+    #[cfg(feature="xwayland")]
+    if let Some(x11)=window.x11_surface() {return x11.wl_surface();}
+    None
+}
+
+/// Startup-only override in Wayland's 120ths. Do not silently clamp a
+/// malformed preference or advertise a scale the renderer won't use.
+fn parse_nested_scale(value:Option<&str>)->Result<f64,&'static str> {
+    let Some(value)=value else{return Ok(1.0);};
+    let units=value.parse::<u32>().map_err(|_|"invalid MELANIA_NESTED_SCALE_120")?;
+    if !(120..=480).contains(&units) {return Err("nested scale must be 120..=480");}
+    Ok(f64::from(units)/120.0)
+}
+fn physical_origin(x:i32,y:i32,scale:f64)->(i32,i32) {
+    ((f64::from(x)*scale).round() as i32,(f64::from(y)*scale).round() as i32)
+}
+
+impl FractionalScaleHandler for Melania {
+    fn new_fractional_scale(&mut self,surface:WlSurface) {
+        with_states(&surface,|states|with_fractional_scale(states,|data|
+            data.set_preferred_scale(self.output_scale)));
+    }
+}
+smithay::delegate_fractional_scale!(Melania);
+smithay::delegate_viewporter!(Melania);
 
 impl BufferHandler for Melania {
     fn buffer_destroyed(&mut self, _: &wl_buffer::WlBuffer) {}
@@ -141,7 +188,15 @@ impl BufferHandler for Melania {
 impl CompositorHandler for Melania {
     fn compositor_state(&mut self) -> &mut CompositorState { &mut self.compositor }
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        #[cfg(feature="xwayland")]
+        if let Some(data)=client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            return &data.compositor_state;
+        }
         &client.get_data::<ClientState>().expect("known client").compositor
+    }
+    fn new_surface(&mut self,surface:&WlSurface) {
+        with_states(surface,|states|with_fractional_scale(states,|data|
+            data.set_preferred_scale(self.output_scale)));
     }
     fn commit(&mut self, surface: &WlSurface) {
         self.visual_dirty=true;
@@ -151,7 +206,7 @@ impl CompositorHandler for Melania {
             eprintln!("MELANIA_WL_COMMIT toplevel {:?}", surface.id());
         }
         for window in self.space.elements() {
-            if window.toplevel().is_some_and(|top| top.wl_surface() == surface) {
+            if window_root_surface(window).as_ref()==Some(surface) {
                 window.on_commit();
             }
         }
@@ -282,6 +337,8 @@ impl SeatHandler for Melania {
     type TouchFocus = WlSurface;
     fn seat_state(&mut self) -> &mut SeatState<Self> { &mut self.input }
     fn focus_changed(&mut self, seat: &Seat<Self>, focus: Option<&WlSurface>) {
+        #[cfg(feature="xwayland")]
+        self.sync_x11_focus(focus);
         // Necessary for clipboard and wl_data_device DnD focus negotiation.
         let client = focus.and_then(|surface| self.seat_client(surface));
         set_data_device_focus(&self.display, seat, client);
@@ -317,9 +374,9 @@ impl Melania {
         }
         // Space::elements() is back-to-front, just as in the render loop.
         let next = self.space.elements().rev().find_map(|element| {
-            let surface = element.toplevel()?.wl_surface();
+            let surface = window_root_surface(element)?;
             self.managed.iter()
-                .find(|window| window.surface == *surface && !window.minimized
+                .find(|window| window.surface == surface && !window.minimized
                     && self.workspaces.is_visible(window.id))
                 .map(|window| (window.id, window.surface.clone()))
         });
@@ -485,9 +542,26 @@ impl Melania {
         let rect = active.model.updated((location.x, location.y));
         let operation = active.model.operation;
         let surface = active.surface.clone();
-        let window = self.space.elements().find(|w| w.toplevel().is_some_and(
-            |top| *top.wl_surface() == surface)).cloned();
+        let window = self.space.elements().find(|w|
+            window_root_surface(w).as_ref()==Some(&surface)).cloned();
         let Some(window) = window else { self.interaction = None; return; };
+        #[cfg(feature="xwayland")]
+        if let Some(x11)=window.x11_surface() {
+            if !self.x11_left_button_held {
+                self.interaction=None;
+                return;
+            }
+            let geo=Rectangle::from_loc_and_size(
+                (rect.x.clamp(-16384,16384),rect.y.clamp(-16384,16384)),
+                (rect.width.clamp(1,8192) as i32,rect.height.clamp(1,8192) as i32));
+            if let Err(error)=x11.configure(geo) {
+                eprintln!("Melania X11 interactive configure: {error}");
+                self.interaction=None;
+            }
+            // ConfigureNotify updates the real X11 position. Do not move
+            // the scene to geometry the X server has not accepted yet.
+            return;
+        }
         self.space.map_element(window.clone(), (rect.x, rect.y), false);
         if matches!(operation, Operation::Resize(_)) {
             if let Some(top) = window.toplevel() {
@@ -510,7 +584,8 @@ impl Melania {
                         let area = ShellRect::new(usable.loc.x, usable.loc.y,
                             usable.size.w.max(1) as u32,usable.size.h.max(1) as u32);
                         let full = ShellRect::new(0, 0,
-                            mode.size.w.max(1) as u32,mode.size.h.max(1) as u32);
+                            (f64::from(mode.size.w)/self.output_scale).round().max(1.0) as u32,
+                            (f64::from(mode.size.h)/self.output_scale).round().max(1.0) as u32);
                         let position = self.seat.get_pointer().expect("pointer").current_location();
                         if let Some(zone) = detect_snap(position.x as i32,position.y as i32,full,18) {
                             let target = snap_geometry(zone,area);
@@ -611,8 +686,8 @@ impl Melania {
         // If the previous focus is gone, select a surviving mapped window.
         // Never select a hidden/minimized client or the desktop layer.
         let next = remembered.or_else(|| self.space.elements().rev().find_map(|element| {
-            let surface = element.toplevel()?.wl_surface();
-            self.managed.iter().find(|w| w.surface == *surface && !w.minimized
+            let surface = window_root_surface(element)?;
+            self.managed.iter().find(|w| w.surface == surface && !w.minimized
                 && self.workspaces.is_visible(w.id))
                 .map(|w| (w.id, w.surface.clone(), w.window.clone()))
         }));
@@ -689,6 +764,10 @@ impl Melania {
                     })
                     .unwrap_or((None, None))
             });
+            #[cfg(feature="xwayland")]
+            let (title,app_id)=w.window.x11_surface()
+                .map(|x11|(Some(x11.title()),Some(x11.class())))
+                .unwrap_or((title,app_id));
             WindowInfo {
                 id: w.id,
                 title: title.filter(|s| !s.is_empty()).unwrap_or_else(||format!("Finestra {}",w.id)).chars().take(96).collect(),
@@ -764,6 +843,10 @@ impl Melania {
             }
             ControlCommand::Close(_) => {
                 if let Some(top) = self.managed[index].window.toplevel() { top.send_close(); }
+                #[cfg(feature="xwayland")]
+                if let Some(x11)=self.managed[index].window.x11_surface() {
+                    if let Err(error)=x11.close() {eprintln!("Melania X11 close: {error}");}
+                }
             }
             ControlCommand::List | ControlCommand::Status | ControlCommand::Workspace(_) | ControlCommand::Send(_,_) | ControlCommand::Preview(_) | ControlCommand::Quit => unreachable!(),
         }
@@ -776,6 +859,16 @@ delegate_output!(Melania);
 
 impl SelectionHandler for Melania {
     type SelectionUserData = ();
+    #[cfg(feature="xwayland")]
+    fn new_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,
+        source:Option<smithay::wayland::selection::SelectionSource>,_:Seat<Self>) {
+        self.publish_wayland_clipboard(ty,source);
+    }
+    #[cfg(feature="xwayland")]
+    fn send_selection(&mut self,ty:smithay::wayland::selection::SelectionTarget,
+        mime_type:String,fd:OwnedFd,_:Seat<Self>,_:&()) {
+        self.read_x11_clipboard(ty,mime_type,fd);
+    }
 }
 impl DataDeviceHandler for Melania {
     fn data_device_state(&self) -> &DataDeviceState { &self.devices }
@@ -867,7 +960,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let _output_global = output.create_global::<Melania>(&handle);
     let initial_mode = Mode { size: backend.window_size(), refresh: 60_000 };
-    output.change_current_state(Some(initial_mode), Some(Transform::Flipped180), None,
+    let output_scale=match std::env::var("MELANIA_NESTED_SCALE_120") {
+        Ok(value)=>parse_nested_scale(Some(&value))?,
+        Err(std::env::VarError::NotPresent)=>match melania_config::load_nested_scale120() {
+            Ok(units)=>f64::from(units)/120.0,
+            Err(error)=>{
+                eprintln!("Melania nested output scale preference ignored: {error}");
+                1.0
+            }
+        },
+        Err(error)=>return Err(error.into()),
+    };
+    println!("MELANIA_NESTED_OUTPUT_SCALE_120={}",(output_scale*120.0).round() as u32);
+    output.change_current_state(Some(initial_mode), Some(Transform::Flipped180), Some(Scale::Fractional(output_scale)),
                                 Some((0, 0).into()));
     output.set_preferred(initial_mode);
     // Preference changes take effect after restarting the nested session.
@@ -878,6 +983,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         shell: XdgShellState::new::<Melania>(&handle),
         layer_shell: WlrLayerShellState::new::<Melania>(&handle),
         output: output.clone(),
+        output_scale,
+        _fractional_scale:FractionalScaleManagerState::new::<Melania>(&handle),
+        _viewporter:ViewporterState::new::<Melania>(&handle),
         shm: ShmState::new::<Melania>(&handle, vec![]),
         input: seats,
         devices: DataDeviceState::new::<Melania>(&handle),
@@ -898,7 +1006,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         active_window: None,
         exit_requested: false,
         visual_dirty: true,
+        #[cfg(feature="xwayland")]
+        xwayland_shell: smithay::wayland::xwayland_shell::XWaylandShellState::new::<Melania>(&handle),
+        #[cfg(feature="xwayland")]
+        xwm: None,
+        #[cfg(feature="xwayland")]
+        x11_display: None,
+        #[cfg(feature="xwayland")]
+        x11_loop: None,
+        #[cfg(feature="xwayland")]
+        x11_clipboard_mimes: Vec::new(),
+        #[cfg(feature="xwayland")]
+        x11_left_button_held: false,
     };
+    #[cfg(feature="xwayland")]
+    let mut x11_events=xwayland_bridge::start(&handle)?;
     state.space.map_output(&output, (0, 0));
     let listener = ListeningSocket::bind_auto("melania", 1..=32)?;
     let socket: OsString = listener.socket_name().expect("named socket").to_owned();
@@ -1065,7 +1187,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 InputEvent::PointerMotionAbsolute { event, .. } => {
-                    let point = event.position_transformed((backend.window_size().w, backend.window_size().h).into());
+                    let physical = event.position_transformed((backend.window_size().w, backend.window_size().h).into());
+                    let point=Point::from((physical.x/state.output_scale,physical.y/state.output_scale));
                     state.update_interaction(point);
                     let under = if state.interaction.is_some() { None } else { state.surface_at(point) };
                     let pointer = state.seat.get_pointer().expect("pointer");
@@ -1101,16 +1224,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                 InputEvent::PointerButton { event, .. } => {
                     let pointer = state.seat.get_pointer().expect("pointer");
                     let serial = SERIAL_COUNTER.next_serial();
+                    #[cfg(feature="xwayland")]
+                    if event.button_code()==0x110 {
+                        state.x11_left_button_held=event.state()==ButtonState::Pressed;
+                    }
                     if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
                         // The serial must originate from the same surface the
                         // client subsequently requests to move/resize.
                         let target=state.surface_at(pointer.current_location());
                         // A click on a popup, panel or desktop background must
                         // NEVER authorize an xdg_toplevel move below that layer.
-                        state.last_press = target.as_ref().and_then(|(surface, _)| {
-                            state.managed.iter().find(|w|w.surface==*surface)
-                                .map(|w| PressRecord {serial,surface:surface.clone()})
-                        });
+                        state.last_press = if event.button_code()==0x110 {
+                            target.as_ref().and_then(|(surface, _)| {
+                                state.managed.iter().find(|w|w.surface==*surface && !w.minimized &&
+                                    state.workspaces.is_visible(w.id))
+                                    .map(|_| PressRecord {serial,surface:surface.clone()})
+                            })
+                        } else {None};
                         if let Some((surface, _)) = target {
                             if let Some(w) = state.managed.iter().find(|w| w.surface == surface) {
                                 state.active_window = Some(w.id);
@@ -1145,7 +1275,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         button: event.button_code(), state: event.state(), serial, time: event.time_msec(),
                     });
                     pointer.frame(&mut state);
-                    if event.state() == ButtonState::Released {
+                    if event.state() == ButtonState::Released && event.button_code()==0x110 {
                         state.finish_interaction();
                     }
                 }
@@ -1189,6 +1319,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             !pending_previews.is_empty(),last_present.elapsed());
         let size = backend.window_size();
         let damage = Rectangle::from_size(size);
+        let mut scaled_window_rendered=false;
         if render_needed {
             state.visual_dirty=false;
             last_present=Instant::now();
@@ -1205,7 +1336,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     for layer in map.layers_on(kind) {
                         if let Some(geo)=map.layer_geometry(layer) {
                             elements.extend(render_elements_from_surface_tree(renderer,layer.wl_surface(),
-                                (geo.loc.x,geo.loc.y),1.0,1.0,Kind::Unspecified));
+                                physical_origin(geo.loc.x,geo.loc.y,output_scale),output_scale,1.0,Kind::Unspecified));
                         }
                     }
                 }
@@ -1213,18 +1344,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             let top_render_elements = elements.len();
             elements.extend(state.space.elements().rev().filter_map(|window| {
                 let origin=state.space.element_location(window)?;
-                Some((window.toplevel()?.wl_surface().clone(),origin))
+                Some((window_root_surface(window)?,origin))
             }).flat_map(|(surface,origin)| {
-                render_elements_from_surface_tree(renderer,&surface,(origin.x,origin.y),1.0,1.0,Kind::Unspecified)
+                render_elements_from_surface_tree(renderer,&surface,physical_origin(origin.x,origin.y,output_scale),output_scale,1.0,Kind::Unspecified)
             }));
             let xdg_render_elements = elements.len() - top_render_elements;
+            scaled_window_rendered=output_scale>1.0 && xdg_render_elements>0;
             {
                 let map=layer_map_for_output(&output);
                 for kind in [WlrLayer::Bottom,WlrLayer::Background] {
                     for layer in map.layers_on(kind) {
                         if let Some(geo)=map.layer_geometry(layer) {
                             elements.extend(render_elements_from_surface_tree(renderer,layer.wl_surface(),
-                                (geo.loc.x,geo.loc.y),1.0,1.0,Kind::Unspecified));
+                                physical_origin(geo.loc.x,geo.loc.y,output_scale),output_scale,1.0,Kind::Unspecified));
                         }
                     }
                 }
@@ -1247,7 +1379,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
             frame.clear(Color32F::new(0.035, 0.08, 0.18, 1.0), &[damage])?;
-            draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
+            draw_render_elements(&mut frame, output_scale, &elements, &[damage])?;
             frame.finish()?;
             if shell_drawn_this_frame {
                 shell_frame_painted = true;
@@ -1314,10 +1446,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else if profile_frames {
             sampled_skips+=1;
         }
+        // A newly rendered frame must be accepted by the host swap before
+        // callbacks for that render can be sent. Idle pacing remains
+        // independent of swaps. This is nested, not a physical KMS ACK.
+        if render_needed {
+            backend.submit(Some(&[damage]))?;
+            if debug_render && scaled_window_rendered {
+                eprintln!("MELANIA_NESTED_SCALED_WINDOW_SUBMITTED scale={}",
+                    (output_scale*120.0).round() as u32);
+            }
+        }
         // Frame callbacks must still advance while a scene is unchanged:
         // clients can use them to schedule their next animated buffer.
         for top in state.shell.toplevel_surfaces() {
             frame_done(top.wl_surface(), begin.elapsed().as_millis() as u32);
+        }
+        #[cfg(feature="xwayland")]
+        for window in state.space.elements() {
+            if let Some(surface)=window.x11_surface().and_then(|x11|x11.wl_surface()) {
+                frame_done(&surface,begin.elapsed().as_millis() as u32);
+            }
         }
         for layer in layer_map_for_output(&output).layers() {
             frame_done(layer.wl_surface(), begin.elapsed().as_millis() as u32);
@@ -1328,9 +1476,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         if state.exit_requested { break; }
         display.dispatch_clients(&mut state)?;
+        #[cfg(feature="xwayland")]
+        if let Some(events)=x11_events.as_mut() {
+            events.dispatch(Some(Duration::ZERO),&mut state)?;
+        }
         state.refresh_start_focus();
         display.flush_clients()?;
-        if render_needed {backend.submit(Some(&[damage]))?;}
         // Like Cinnamon's session phases, release ordinary applications only
         // after the panel/desktop phase. Spread cold GTK process startup over
         // successive frames instead of competing for one llvmpipe CPU burst.
@@ -1444,5 +1595,20 @@ mod frame_pacing_tests {
     fn commits_and_private_preview_requests_force_immediate_render() {
         assert!(should_render_scene(true,false,Duration::ZERO));
         assert!(should_render_scene(false,true,Duration::ZERO));
+    }
+}
+
+#[cfg(test)]
+mod nested_scale_tests {
+    use super::*;
+    #[test]
+    fn scale_validation_and_pixel_origins() {
+        assert_eq!(parse_nested_scale(None),Ok(1.0));
+        assert_eq!(parse_nested_scale(Some("150")),Ok(1.25));
+        assert_eq!(parse_nested_scale(Some("180")),Ok(1.5));
+        assert_eq!(physical_origin(20,-12,1.5),(30,-18));
+        assert!(parse_nested_scale(Some("119")).is_err());
+        assert!(parse_nested_scale(Some("481")).is_err());
+        assert!(parse_nested_scale(Some("invalid")).is_err());
     }
 }

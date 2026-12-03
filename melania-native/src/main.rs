@@ -664,7 +664,28 @@ fn experimental_drm(render_offscreen: bool, output_sized: bool) -> Result<(),Box
                                      route.width,route.height);
                         }
                         match melania_native::native_output_probe_plan::plan_active_output_probes(&topology) {
-                            Ok(probes)=>Some((topology,timings,probes)),
+                            Ok(probes)=>{
+                                // The layout is a compositor-owned proposal,
+                                // not the GETCRTC framebuffer offsets. Read
+                                // actual connector IDs and mode dimensions
+                                // into separate full-repaint queues.
+                                match melania_native::native_output_probe_plan::
+                                    plan_extended_output_damage(&topology) {
+                                    Ok(damage)=>{
+                                        for rect in damage.layout().outputs() {
+                                            println!("MELANIA_NATIVE_EXTENDED_LAYOUT_PROPOSAL connector={} x={} y={} {}x{} pending_full={}",
+                                                rect.id,rect.x,rect.y,rect.width,rect.height,
+                                                damage.pending(rect.id).is_some_and(|frame|frame.full));
+                                        }
+                                        println!("MELANIA_NATIVE_EXTENDED_LAYOUT_APPLIED=false");
+                                        Some((topology,timings,probes))
+                                    },
+                                    Err(error)=>{
+                                        eprintln!("MELANIA_NATIVE_EXTENDED_LAYOUT_REFUSED: {error}");
+                                        None
+                                    },
+                                }
+                            },
                             Err(error)=>{
                                 eprintln!("MELANIA_NATIVE_ACTIVE_DRM_PROBE_PLAN_REFUSED: {error}");
                                 None
@@ -912,6 +933,108 @@ fn experimental_gbm_kms_scanout() -> Result<(),Box<dyn Error>> {
     Ok(())
 }
 
+/// Real multi-CRTC GPU probe, never used by the default/native login path.
+/// Pump libseat and udev throughout the short-lived experiment; once any
+/// loss occurs this epoch is permanently revoked, even if libseat resumes.
+fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
+    assert_dedicated_console();
+    assert_qemu_test_guest();
+    if env::var("MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
+        blocked("explicit MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU required");
+    }
+    let (mut session,notifier)=LibSeatSession::new()?;
+    let udev=UdevBackend::new(session.seat())?;
+    let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
+        udev.device_list().map(|(id,path)|(id as u64,path.to_path_buf())));
+    let path=watch.single_primary_card().map_err(|error|
+        format!("multi-output primary DRM discovery: {error:?}"))?.to_path_buf();
+    let cycles=match env::var("MELANIA_NATIVE_VM_MULTI_OUTPUT_REACQUIRE").as_deref() {
+        Err(env::VarError::NotPresent)=>1,
+        Ok("YES_DISPOSABLE_QEMU")=>2,
+        _=>return Err("invalid multi-output reacquire opt-in".into()),
+    };
+    let mut valid=session.is_active();
+    let mut events=calloop::EventLoop::<bool>::try_new()?;
+    events.handle().insert_source(notifier,|event,_,valid|{
+        if matches!(event,SessionEvent::PauseSession) {*valid=false;}
+    })?;
+    events.handle().insert_source(udev,|_event,_,valid|*valid=false)?;
+    events.dispatch(Some(Duration::ZERO),&mut valid)?;
+    if !valid || !session.is_active() {
+        return Err("multi-output probe requires active stable libseat epoch".into());
+    }
+    let mut original_node=None;
+    let mut original_topology:Option<(
+        melania_native::native_output_topology::NativeOutputTopology,
+        Vec<melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+    )>=None;
+    let mut retained_scene=melania_native::retained_gpu_layout::RecoverableLogicalScene::default();
+    for cycle in 1..=cycles {
+        events.dispatch(Some(Duration::ZERO),&mut valid)?;
+        if !valid || !session.is_active() {
+            return Err("multi-output acquisition revoked before fresh DRM open".into());
+        }
+        let fd=session.open(&path,OFlags::RDWR|OFlags::CLOEXEC|OFlags::NOCTTY|OFlags::NONBLOCK)?;
+        let work=(||->Result<(),Box<dyn Error>> {
+            let node=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &path,&fd,original_node)?;
+            original_node=Some(node);
+            // Capture the kernel baseline from this freshly acquired FD;
+            // do not carry a framebuffer, event router or GBM object over
+            // from the previous acquisition.
+            let card=DrmDeviceFd::new(DeviceFd::from(fd.try_clone()?));
+            let (routes,timings)=melania_native::native_output_topology::
+                inspect_stable_active_outputs_with_timings(&card)?;
+            if let Some((before,before_timings))=&original_topology {
+                melania_native::native_output_topology::verify_unchanged_scanout_epoch(
+                    before,before_timings,&routes,&timings)?;
+            } else {
+                original_topology=Some((routes.clone(),timings.clone()));
+            }
+            drop(card);
+            melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(fd.try_clone()?,&mut retained_scene,||{
+                events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
+                if !valid || !session.is_active() {
+                    valid=false;
+                    return Err("multi-output libseat/udev epoch revoked".into());
+                }
+                if let Err(error)=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                    &path,&fd,Some(node)) {
+                    valid=false;
+                    return Err(error.to_string());
+                }
+                Ok(())
+            })?;
+            events.dispatch(Some(Duration::ZERO),&mut valid)?;
+            if !valid || !session.is_active() {
+                return Err("multi-output seat lost after GPU rollback".into());
+            }
+            let card=DrmDeviceFd::new(DeviceFd::from(fd.try_clone()?));
+            let (restored,restored_timings)=melania_native::native_output_topology::
+                inspect_stable_active_outputs_with_timings(&card)?;
+            melania_native::native_output_topology::verify_unchanged_scanout_epoch(
+                &routes,&timings,&restored,&restored_timings)?;
+            melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &path,&fd,Some(node))?;
+            Ok(())
+        })();
+        // Always release the original libseat-owned descriptor, even
+        // after a failed allocation, scanout, or baseline verification.
+        let released=session.close(fd);
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_LIBSEAT_RELEASED={}",released.is_ok());
+        released?;
+        work?;
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_ACQUISITION_VERIFIED={cycle}");
+    }
+    if cycles==2 {
+        // This is a real FD/GBM recreation test, NOT a VT pause or resume.
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_QEMU_REACQUIRE_PASS=true");
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_ACTUAL_VT_RESUME_VERIFIED=false");
+    }
+    println!("NATIVE_SESSION_READY=false");
+    Ok(())
+}
+
 /// One short-lived atomic TEST_ONLY and offscreen GLES frame on QEMU/vkms.
 /// No frame is submitted to a scanout plane, even if all checks pass.
 fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
@@ -1005,6 +1128,39 @@ fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
         });
         match result {
             Ok(report)=>{
+                // TEST_ONLY may run with all CRTCs disabled by Smithay.
+                // Compare the full read-only atomic baseline, which also
+                // represents disconnected/disabled outputs, not the
+                // active-scanout-only inventory required for real flips.
+                let before=melania_native::kms_restore::capture_read_only(device.device_fd())?;
+                let before_resources=melania_native::kms_resources::capture_read_only(
+                    device.device_fd(),&before)?;
+                melania_native::native_gbm_scanout::verify_recovered_scene_offscreen(
+                    device.device_fd().clone(),|| {
+                        event_loop.dispatch(Some(Duration::ZERO),&mut state)
+                            .map_err(|error|error.to_string())?;
+                        if !session.is_active() || epoch.verify(&state).is_err() {
+                            return Err("QEMU recovery proof invalidated by seat or GPU change".into());
+                        }
+                        Ok(())
+                    })?;
+                melania_native::native_gbm_scanout::verify_gpu_recovery_backing_offscreen(
+                    device.device_fd().clone(),|| {
+                        event_loop.dispatch(Some(Duration::ZERO),&mut state)
+                            .map_err(|error|error.to_string())?;
+                        if !session.is_active() || epoch.verify(&state).is_err() {
+                            return Err("QEMU DMA-BUF recovery proof invalidated by seat or GPU change".into());
+                        }
+                        Ok(())
+                    })?;
+                let after=melania_native::kms_restore::capture_read_only(device.device_fd())?;
+                let after_resources=melania_native::kms_resources::capture_read_only(
+                    device.device_fd(),&after)?;
+                if !after.unchanged_since(&before) ||
+                    !after_resources.unchanged_since(&before_resources) {
+                    return Err("offscreen EGL recovery changed the atomic KMS baseline".into());
+                }
+                println!("MELANIA_NATIVE_RECOVERED_SCENE_SCANOUT_UNCHANGED=true");
                 println!("Melania QEMU atomic TEST_ONLY passed: {} {}x{}, offscreen={} crtc_readable={} baseline_unchanged={} resource_blobs={} borrowed_fbs={} resources_unchanged={} restore_ready={} visible={} rollback_blockers={}",
                     report.connector,report.width,report.height,
                     report.buffer_rendered,report.crtc_state_readable,
@@ -1063,6 +1219,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        [flag] if flag=="--experimental-multi-output-gbm-kms" =>{
+            if let Err(error)=experimental_multi_output_gbm_kms_scanout() {
+                eprintln!("Melania VM multi-output scanout: {error}");
+                std::process::exit(1);
+            }
+        }
         [flag] if flag=="--experimental-gbm-kms-scanout" =>{
             if let Err(error)=experimental_gbm_kms_scanout() {
                 eprintln!("Melania VM GPU scanout: {error}");
@@ -1093,7 +1255,7 @@ fn main() {
             }
         }
         _ =>{
-            eprintln!("Usage: melania-native --capabilities | --experimental-seat | --experimental-vt-reacquire | --experimental-drm | --experimental-offscreen | --experimental-gbm-output | --experimental-gbm-kms-scanout | --experimental-kms-test");
+            eprintln!("Usage: melania-native --capabilities | --experimental-seat | --experimental-vt-reacquire | --experimental-drm | --experimental-offscreen | --experimental-gbm-output | --experimental-gbm-kms-scanout | --experimental-multi-output-gbm-kms | --experimental-kms-test");
             std::process::exit(2);
         }
     }

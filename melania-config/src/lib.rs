@@ -208,6 +208,56 @@ pub fn config_path() -> io::Result<PathBuf> {
 pub fn load() -> io::Result<Preferences> { Preferences::read_from(&config_path()?) }
 pub fn save(p: &Preferences) -> io::Result<()> { p.write_to(&config_path()?) }
 
+/// Nested output preference lives separately from the shell settings file:
+/// changing a stale appearance page cannot overwrite the selected scale.
+pub const NESTED_OUTPUT_SCALES: [u32;7] = [120,150,180,210,240,360,480];
+pub fn parse_output_scale120(value:&str)->Option<u32> {
+    value.trim().parse::<u32>().ok().filter(|n|(120..=480).contains(n))
+}
+fn nested_scale_path()->io::Result<PathBuf> {
+    Ok(config_path()?.with_file_name("nested-output-scale.conf"))
+}
+pub fn load_nested_scale120()->io::Result<u32> {
+    match fs::read_to_string(nested_scale_path()?) {
+        Ok(value)=>parse_output_scale120(&value).ok_or_else(||
+            io::Error::new(io::ErrorKind::InvalidData,"invalid nested output scale")),
+        Err(error) if error.kind()==io::ErrorKind::NotFound=>Ok(120),
+        Err(error)=>Err(error),
+    }
+}
+pub fn save_nested_scale120(units:u32)->io::Result<()> {
+    use std::io::Write;
+    if !(120..=480).contains(&units) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,"scale outside 120..=480"));
+    }
+    let path=nested_scale_path()?;
+    fs::create_dir_all(path.parent().expect("scale config parent"))?;
+    let temp=path.with_extension(format!("tmp.{}",std::process::id()));
+    let mut file=fs::OpenOptions::new().create_new(true).write(true).open(&temp)?;
+    let result=(||->io::Result<()> {
+        writeln!(file,"{units}")?;
+        file.sync_all()?;
+        fs::rename(&temp,&path)
+    })();
+    if result.is_err() {let _=fs::remove_file(&temp);}
+    result
+}
+#[cfg(test)]
+mod nested_output_scale_tests {
+    use super::*;
+    #[test]
+    fn bounded_fractional_preferences() {
+        for units in NESTED_OUTPUT_SCALES {
+            assert_eq!(parse_output_scale120(&units.to_string()),Some(units));
+        }
+        assert_eq!(parse_output_scale120(" 151\n"),Some(151));
+        for value in ["119","481","-1","1.5","bad",""] {
+            assert_eq!(parse_output_scale120(value),None);
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -67,3 +67,210 @@ mod tests{
         assert_eq!(s.physical_to_logical(f64::INFINITY),None);
     }
 }
+
+
+/// A physical connector mode and its separate desktop-global logical
+/// position. The logical size is rounded outward to whole Wayland units.
+/// The actual framebuffer extent is authoritative at the last pixel.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ScaledOutput {
+    pub id:u32,
+    pub logical_x:i32,
+    pub logical_y:i32,
+    pub physical_width:u32,
+    pub physical_height:u32,
+    pub scale:OutputScale120,
+}
+
+impl ScaledOutput {
+    pub fn logical_rect(self)->Option<crate::output_layout::DisplayRect> {
+        use crate::output_layout::{DisplayRect,MAX_SIDE};
+        if self.physical_width==0 || self.physical_height==0 ||
+            self.physical_width>MAX_SIDE || self.physical_height>MAX_SIDE {return None;}
+        let units=u64::from(self.scale.numerator());
+        let logical=|pixels:u32|u32::try_from((u64::from(pixels)*120).div_ceil(units)).ok();
+        let rect=DisplayRect{id:self.id,x:self.logical_x,y:self.logical_y,
+            width:logical(self.physical_width)?,height:logical(self.physical_height)?};
+        rect.valid().then_some(rect)
+    }
+
+    /// Convert a logical damage rectangle into an outward-rounded physical
+    /// output-local region. Floor the near edges and ceil the far edges:
+    /// adjacent logical damage rectangles may overlap by one physical pixel,
+    /// but must never leave a gap or extend outside the actual framebuffer.
+    /// Use the exact physical/logical extent ratio after rounding the
+    /// advertised logical size, matching a viewport stretched to that size.
+    pub fn physical_damage(self,x:i32,y:i32,width:u32,height:u32)
+        ->Option<crate::damage_regions::DamageRect> {
+        use crate::damage_regions::DamageRect;
+        if width==0 || height==0 {return None;}
+        let rect=self.logical_rect()?;
+        let ox=i64::from(rect.x);
+        let oy=i64::from(rect.y);
+        let left=i64::from(x).max(ox);
+        let top=i64::from(y).max(oy);
+        let right=(i64::from(x)+i64::from(width)).min(ox+i64::from(rect.width));
+        let bottom=(i64::from(y)+i64::from(height)).min(oy+i64::from(rect.height));
+        if left>=right || top>=bottom {return None;}
+        let floor=|v:i64,p:u32,l:u32|(v as u64*u64::from(p)/u64::from(l)) as u32;
+        let ceil=|v:i64,p:u32,l:u32|(v as u64*u64::from(p)).div_ceil(u64::from(l)) as u32;
+        let px=floor(left-ox,self.physical_width,rect.width);
+        let py=floor(top-oy,self.physical_height,rect.height);
+        let far_x=ceil(right-ox,self.physical_width,rect.width);
+        let far_y=ceil(bottom-oy,self.physical_height,rect.height);
+        Some(DamageRect{x:px,y:py,width:far_x-px,height:far_y-py})
+    }
+
+    pub fn physical_pointer(self,x:f64,y:f64)->Option<(f64,f64)> {
+        let rect=self.logical_rect()?;
+        if !rect.contains(x,y) {return None;}
+        let px=(x-f64::from(rect.x))*f64::from(self.physical_width)/f64::from(rect.width);
+        let py=(y-f64::from(rect.y))*f64::from(self.physical_height)/f64::from(rect.height);
+        // Rounding near the far edge must not address an out-of-range pixel.
+        Some((px.min(f64::from(self.physical_width)-1e-8),
+              py.min(f64::from(self.physical_height)-1e-8)))
+    }
+}
+
+/// A validated, atomically replaceable mixed-scale logical layout. DRM
+/// framebuffer offsets never enter this coordinate system. This is not
+/// fractional-scale Wayland protocol negotiation or a modeset.
+#[derive(Debug,Default)]
+pub struct ScaledDesktopLayout {
+    logical:crate::output_layout::OutputLayout,
+    outputs:Vec<ScaledOutput>,
+}
+impl ScaledDesktopLayout {
+    pub fn outputs(&self)->&[ScaledOutput] {&self.outputs}
+    pub fn logical(&self)->&crate::output_layout::OutputLayout {&self.logical}
+    pub fn reconfigure(&mut self,mut outputs:Vec<ScaledOutput>)
+        ->Result<bool,crate::output_layout::LayoutError> {
+        use crate::output_layout::{LayoutError,MAX_LAYOUT_OUTPUTS};
+        if outputs.len()>MAX_LAYOUT_OUTPUTS {return Err(LayoutError::CapacityExceeded);}
+        outputs.sort_unstable_by_key(|output|output.id);
+        let rects=outputs.iter().map(|output|output.logical_rect()
+            .ok_or(LayoutError::InvalidOutput)).collect::<Result<Vec<_>,_>>()?;
+        self.logical.reconfigure(rects)?;
+        let changed=self.outputs!=outputs;
+        self.outputs=outputs;
+        Ok(changed)
+    }
+    pub fn route_pointer(&self,x:f64,y:f64)->Option<(u32,f64,f64)> {
+        let (id,_,_)=self.logical.route(x,y)?;
+        let (px,py)=self.outputs.iter().find(|output|output.id==id)?.physical_pointer(x,y)?;
+        Some((id,px,py))
+    }
+    pub fn damage(&self,x:i32,y:i32,width:u32,height:u32)
+        ->Vec<(u32,crate::damage_regions::DamageRect)> {
+        self.outputs.iter().filter_map(|output|
+            output.physical_damage(x,y,width,height).map(|rect|(output.id,rect))).collect()
+    }
+}
+
+#[cfg(test)]
+mod mixed_scale_tests {
+    use super::*;
+    use crate::damage_regions::DamageRect;
+    fn output(id:u32,x:i32,w:u32,h:u32,scale:u32)->ScaledOutput {
+        ScaledOutput{id,logical_x:x,logical_y:0,physical_width:w,physical_height:h,
+            scale:OutputScale120::new(scale).unwrap()}
+    }
+
+    #[test]
+    fn mixed_scale_pointer_and_damage_cross_monitor_seam() {
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(vec![output(1,-1280,1280,800,120),output(2,0,1920,1080,180)]).unwrap();
+        assert_eq!(layout.route_pointer(-1.0,100.0),Some((1,1279.0,100.0)));
+        assert_eq!(layout.route_pointer(0.0,100.0),Some((2,0.0,150.0)));
+        assert_eq!(layout.route_pointer(200.0,200.0),Some((2,300.0,300.0)));
+        assert_eq!(layout.damage(-2,10,5,4),vec![
+            (1,DamageRect{x:1278,y:10,width:2,height:4}),
+            (2,DamageRect{x:0,y:15,width:5,height:6}),
+        ]);
+        assert_eq!(layout.route_pointer(1280.0,0.0),None);
+    }
+
+    #[test]
+    fn odd_physical_extent_rounds_damage_outward_without_gaps() {
+        let output=output(1,0,1366,768,150);
+        let rect=output.logical_rect().unwrap();
+        assert_eq!((rect.width,rect.height),(1093,615));
+        assert_eq!(output.physical_damage(0,0,rect.width,rect.height),
+            Some(DamageRect{x:0,y:0,width:1366,height:768}));
+        let a=output.physical_damage(0,0,100,1).unwrap();
+        let b=output.physical_damage(100,0,993,1).unwrap();
+        assert!(a.x+a.width>=b.x);
+        assert_eq!(b.x+b.width,1366);
+    }
+
+    #[test]
+    fn rejected_layout_preserves_previous_scale_and_geometry() {
+        let mut layout=ScaledDesktopLayout::default();
+        let first=output(1,0,1920,1080,180);
+        layout.reconfigure(vec![first]).unwrap();
+        assert!(layout.reconfigure(vec![first,output(2,100,1280,800,120)]).is_err());
+        assert_eq!(layout.outputs(),&[first]);
+        assert_eq!(layout.route_pointer(100.0,100.0),Some((1,150.0,150.0)));
+    }
+}
+
+
+/// One output-local draw of a desktop-global, logical window texture.
+/// Source coordinates are in texture pixels, destination in scanout pixels.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct TextureProjection {
+    pub source:[f64;4],
+    pub destination:crate::damage_regions::DamageRect,
+}
+
+impl ScaledOutput {
+    /// Clip in logical space first, then map the visible portion into the
+    /// source texture and outward-rounded physical output bounds.
+    /// Texture dimensions need not equal logical dimensions (HiDPI client).
+    pub fn project_texture(self,x:i32,y:i32,w:u32,h:u32,tw:u32,th:u32)
+        ->Option<TextureProjection> {
+        if w==0 || h==0 || tw==0 || th==0 {return None;}
+        let rect=self.logical_rect()?;
+        let left=i64::from(x).max(i64::from(rect.x));
+        let top=i64::from(y).max(i64::from(rect.y));
+        let right=(i64::from(x)+i64::from(w)).min(i64::from(rect.x)+i64::from(rect.width));
+        let bottom=(i64::from(y)+i64::from(h)).min(i64::from(rect.y)+i64::from(rect.height));
+        if left>=right || top>=bottom {return None;}
+        let sx=|v:i64| (v-i64::from(x)) as f64*f64::from(tw)/f64::from(w);
+        let sy=|v:i64| (v-i64::from(y)) as f64*f64::from(th)/f64::from(h);
+        Some(TextureProjection{
+            source:[sx(left),sy(top),sx(right)-sx(left),sy(bottom)-sy(top)],
+            destination:self.physical_damage(x,y,w,h)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod texture_projection_tests {
+    use super::*;
+    use crate::damage_regions::DamageRect;
+    #[test]
+    fn one_hidpi_texture_spans_two_differently_scaled_outputs() {
+        let a=ScaledOutput{id:1,logical_x:-1280,logical_y:0,
+            physical_width:1280,physical_height:800,scale:OutputScale120::new(120).unwrap()};
+        let b=ScaledOutput{id:2,logical_x:0,logical_y:0,
+            physical_width:1920,physical_height:1080,scale:OutputScale120::new(180).unwrap()};
+        let left=a.project_texture(-80,40,160,100,320,200).unwrap();
+        let right=b.project_texture(-80,40,160,100,320,200).unwrap();
+        assert_eq!(left.source,[0.0,0.0,160.0,200.0]);
+        assert_eq!(right.source,[160.0,0.0,160.0,200.0]);
+        assert_eq!(left.destination,DamageRect{x:1200,y:40,width:80,height:100});
+        assert_eq!(right.destination,DamageRect{x:0,y:60,width:120,height:150});
+        assert!(a.project_texture(0,0,10,10,20,20).is_none());
+        assert!(b.project_texture(0,0,0,10,20,20).is_none());
+    }
+    #[test]
+    fn negative_and_overflowing_window_origins_are_clipped_before_conversion() {
+        let output=ScaledOutput{id:1,logical_x:0,logical_y:0,
+            physical_width:100,physical_height:100,scale:OutputScale120::new(120).unwrap()};
+        let draw=output.project_texture(-25,-20,50,40,100,80).unwrap();
+        assert_eq!(draw.source,[50.0,40.0,50.0,40.0]);
+        assert_eq!(draw.destination,DamageRect{x:0,y:0,width:25,height:20});
+        assert!(output.project_texture(i32::MAX,0,u32::MAX,5,50,5).is_none());
+    }
+}

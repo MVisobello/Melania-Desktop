@@ -122,6 +122,8 @@ impl RetainedShmPixels {
     }
     pub fn is_opaque(&self)->bool {self.0.alpha==AlphaType::Opaque}
     pub fn bytes(&self)->&[u8] {&self.0.data}
+    /// Transfer the already copied client pixels without allocating another image.
+    pub fn into_owned_pixels(self)->OwnedClientPixels {self.0}
 }
 
 /// Invoke while Smithay holds the live wl_shm mapping. Geometry is the
