@@ -3590,8 +3590,20 @@ fn setup_melania_icon_theme() {
         }
     }
     if let Some(settings)=gtk::Settings::default() {
-        settings.set_property("gtk-icon-theme-name",
-            melania_config::resolved_icon_theme(&prefs));
+        let theme = melania_config::resolved_icon_theme(&prefs);
+        settings.set_property("gtk-icon-theme-name", theme.as_ref());
+    }
+    if std::env::var_os("MELANIA_SMOKE_FOLDER_COLORS").is_some() {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let icons = gtk::IconTheme::for_display(&display);
+            for name in ["folder", "folder-documents", "user-trash", "user-trash-full"] {
+                let icon = icons.lookup_icon(name, &[], 48, 1, gtk::TextDirection::None,
+                    gtk::IconLookupFlags::empty());
+                if let Some(path) = icon.file().and_then(|file| file.path()) {
+                    eprintln!("MELANIA_FILES_FOLDER_COLOR_LOOKUP {name} {}", path.display());
+                }
+            }
+        }
     }
 }
 

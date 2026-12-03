@@ -2384,7 +2384,7 @@ fn setup_melania_icon_theme() {
     let selected_theme=melania_config::resolved_icon_theme(&prefs);
     eprintln!("MELANIA_PANEL_ICON_THEME_SELECTED={selected_theme}");
     if let Some(settings)=gtk::Settings::default() {
-        settings.set_property("gtk-icon-theme-name",selected_theme);
+        settings.set_property("gtk-icon-theme-name",selected_theme.as_ref());
     }
     // GtkIconTheme::for_display() returns GTK4's managed display singleton.
     // Calling set_theme_name() on it emits a GTK-CRITICAL and is forbidden.

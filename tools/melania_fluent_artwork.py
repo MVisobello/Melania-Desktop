@@ -137,6 +137,28 @@ FOLDER_COLOR = {
     'public': ('#FFDA7D','#F3B93A','#D99B22'),
 }
 
+# Separate from the desktop accent. These choices only replace yellow
+# gradients on full-color folder illustrations in the Places context.
+FOLDER_PALETTES = {
+    'blue': ('Blu', ('#9DDEFF', '#51AEEF', '#247DC3')),
+    'green': ('Verde', ('#BBF0A5', '#71CB70', '#368E52')),
+    'violet': ('Viola', ('#DEC6FF', '#AD83F7', '#7553CA')),
+    'red': ('Rosso', ('#FFC1C6', '#F2717B', '#C54659')),
+    'orange': ('Arancione', ('#FFCF9B', '#F7934B', '#CC652F')),
+    'grey': ('Grigio', ('#DFE6EF', '#A9B6C7', '#75869A')),
+}
+YELLOW_FOLDER_RAMPS = (FOLDER_COLOR['folder'], FOLDER_COLOR['public'])
+
+
+def recolor_yellow_folder(svg, palette):
+    for ramp in YELLOW_FOLDER_RAMPS:
+        if all(f'stop-color="{color}"' in svg for color in ramp):
+            for source, target in zip(ramp, FOLDER_PALETTES[palette][1]):
+                svg = svg.replace(f'stop-color="{source}"', f'stop-color="{target}"')
+            return svg
+    return None
+
+
 def _folder(kind, compact):
     a,b,c=FOLDER_COLOR.get(kind,FOLDER_COLOR['folder'])
     defs=_grad('f',a,b,c)+_grad('tab',a,c)

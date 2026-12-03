@@ -5,6 +5,9 @@ on:
     paths:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
+      - scripts/smoke-folder-colors-wayland.sh
+      - tools/build_melania_fluent_themes.py
+      - melania-config/**
       - scripts/check-real-desktop-preview.py
       - tests/test_full_desktop_ci.py
       - melania-compositor/**
@@ -19,6 +22,9 @@ on:
     paths:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
+      - scripts/smoke-folder-colors-wayland.sh
+      - tools/build_melania_fluent_themes.py
+      - melania-config/**
       - scripts/check-real-desktop-preview.py
       - tests/test_full_desktop_ci.py
       - melania-compositor/**
@@ -69,6 +75,31 @@ jobs:
           done
           bash -n scripts/smoke-full-desktop-wayland.sh
           python3 -m unittest discover -s tests -p test_full_desktop_ci.py -v
+      - name: Verify the Aero default and independent palette on the actual desktop
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          set -euo pipefail
+          cargo test -p melania-config
+          python3 tools/build_melania_fluent_themes.py --output dist/melania-fluent-icons
+          for color in yellow green; do
+            xvfb-run -a -s '-screen 0 1280x800x24' \
+              dbus-run-session -- bash scripts/smoke-folder-colors-wayland.sh "$color"
+          done
+          python3 - <<'PYPIXELS'
+          from PIL import Image
+          from pathlib import Path
+          root = Path('reports/folder-colors')
+          def green(path):
+              im = Image.open(path).convert('RGB')
+              return sum(g > r+22 and g > b+22 and 95 < g < 240 for r,g,b in im.getdata())
+          y, g = (root / f'file-{c}.bmp' for c in ('yellow', 'green'))
+          assert green(g) > green(y) + 10, (green(y), green(g))
+          print('PASS: distinctly more green pixels inside the actual Files window')
+          PYPIXELS
+          # The step's scoped asset tree is not reused by the existing smoke.
+          mv dist/melania-fluent-icons "${RUNNER_TEMP}/folder-colors-fluent"
       - name: Full real nested desktop, actual window pixels, input and clean quit
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -83,8 +114,10 @@ jobs:
             2>&1 | tee reports/full-desktop-e2e.log
           grep -q 'PASS: desktop layer, panel, Files, Settings, workspace switch, screenshot and clean quit' \
             reports/full-desktop-e2e.log
+            reports/folder-colors/
           grep -q 'PASS: mandatory real nested screenshot and Start input evidence retained' \
             reports/full-desktop-e2e.log
+            reports/folder-colors/
           grep -q 'MELANIA_REAL_NESTED_DESKTOP_PREVIEW=PASS' reports/full-desktop-e2e.log
           test -s reports/nested-wayland-full-desktop.png
           test -s reports/nested-wayland-start-search.png
@@ -102,4 +135,5 @@ jobs:
             reports/melania-real-desktop-preview.json
             reports/wayland-full-*.log
             reports/full-desktop-e2e.log
+            reports/folder-colors/
           if-no-files-found: warn

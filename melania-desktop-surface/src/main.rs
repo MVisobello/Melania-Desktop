@@ -296,6 +296,11 @@ fn build(app: &Application) {
     gtk::glib::timeout_add_local(Duration::from_millis(700),move ||{
         if let Ok(next)=melania_config::load() {
             let mut prior=live_prefs.borrow_mut();
+            if prior.folder_color != next.folder_color || prior.icon_theme != next.icon_theme {
+                if let Some(settings) = gtk::Settings::default() {
+                    settings.set_property("gtk-icon-theme-name", melania_config::resolved_icon_theme(&next).as_ref());
+                }
+            }
             if prior.desktop_wallpaper!=next.desktop_wallpaper {
                 let selected=gio::File::for_path(wallpaper_path(&next));
                 live_picture.set_file(Some(&selected));
@@ -658,7 +663,7 @@ fn setup_melania_icon_theme() {
     }
     if let Some(settings)=gtk::Settings::default() {
         settings.set_property("gtk-icon-theme-name",
-            melania_config::resolved_icon_theme(&prefs));
+            melania_config::resolved_icon_theme(&prefs).as_ref());
     }
 }
 
