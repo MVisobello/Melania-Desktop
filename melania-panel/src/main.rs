@@ -815,8 +815,8 @@ fn start_window(app:&Application)->ApplicationWindow {
     let settings=Button::new();
     settings.add_css_class("melania-start-settings-button");
     settings.set_tooltip_text(Some("Impostazioni"));
-    let settings_icon=icon_with_fallback("org.melaniadesktop.Settings","preferences-system-symbolic");
-    settings_icon.set_pixel_size(24);
+    let settings_icon=Image::from_icon_name("preferences-system-symbolic");
+    settings_icon.set_pixel_size(26);
     settings.set_child(Some(&settings_icon));
     let settings_owner=w.downgrade();
     settings.connect_clicked(move |_|{
