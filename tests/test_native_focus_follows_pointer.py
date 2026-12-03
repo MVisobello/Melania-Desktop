@@ -63,7 +63,7 @@ class NativeFocusFollowsPointer(unittest.TestCase):
         device=BRIDGE[BRIDGE.index("InputEvent::DeviceRemoved"):
                       BRIDGE.index("InputEvent::Keyboard {event}")]
         revoker=BRIDGE[BRIDGE.index("fn revoke_wayland_input_for_lost_seat("):
-                       BRIDGE.index("/// Keep the original libseat-owned descriptor")]
+                       BRIDGE.index("/// Revalidate the live lease after calloop dispatch")]
         self.assertIn("state.pointer_buttons_held.clear();",device)
         self.assertIn("state.pointer_buttons_held.clear();",revoker)
         for start,end in (("SessionEvent::PauseSession=>{","SessionEvent::ActivateSession=>{"),

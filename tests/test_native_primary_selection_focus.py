@@ -48,7 +48,7 @@ class NativePrimarySelectionFocus(unittest.TestCase):
         # revoker called by VT pause, GPU loss AND failed libinput resume.
         # Check both callsite reachability and the full selection revocation.
         revoker = SOURCE[SOURCE.index("fn revoke_wayland_input_for_lost_seat("):
-                         SOURCE.index("/// Keep the original libseat-owned descriptor")]
+                         SOURCE.index("/// Revalidate the live lease after calloop dispatch")]
         for statement in (
             "set_primary_focus(&state.display_handle,&state.seat,None);",
             "clear_primary_selection(&state.display_handle,&state.seat);",
@@ -76,7 +76,7 @@ class NativePrimarySelectionFocus(unittest.TestCase):
         self.assertIn('pointer.motion(state,None,&MotionEvent{',focus)
         self.assertIn('pointer.frame(state);',focus)
         revoker=SOURCE[SOURCE.index("fn revoke_wayland_input_for_lost_seat("):
-                       SOURCE.index("/// Keep the original libseat-owned descriptor")]
+                       SOURCE.index("/// Revalidate the live lease after calloop dispatch")]
         self.assertIn("revoke_wayland_focus_for_lost_seat(state);",revoker)
         self.assertIn("clear_primary_selection(&state.display_handle,&state.seat);",revoker)
         self.assertLess(revoker.index("revoke_wayland_focus_for_lost_seat(state);"),

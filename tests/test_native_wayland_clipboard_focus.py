@@ -31,7 +31,7 @@ class NativeClipboardFocus(unittest.TestCase):
         udev=BRIDGE[BRIDGE.index("let reason=state.gpu_watch.observe(&change);"):
                     BRIDGE.index("let live_stream=std::env::var(")]
         revoker=BRIDGE[BRIDGE.index("fn revoke_wayland_input_for_lost_seat("):
-                       BRIDGE.index("/// Keep the original libseat-owned descriptor")]
+                       BRIDGE.index("/// Revalidate the live lease after calloop dispatch")]
         # Verify the real Smithay keyboard/pointer and clipboard release,
         # and that both hardware event handlers reach it before transport
         # teardown; the refactor must not weaken either fail-closed path.

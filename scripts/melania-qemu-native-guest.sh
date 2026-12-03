@@ -4,6 +4,18 @@
 set -euo pipefail
 report() { printf '%s\n' "$*"; }
 fatal() { report "MELANIA_QEMU_NATIVE_FAIL=$*"; exit 1; }
+# Accept clean exit only when the live-seat quiesce barrier, verified
+# rollback identity, device release and shutdown receipt are all ordered.
+verify_persistent_exit_order() {
+    awk '
+      /^MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true$/ && !q {q=NR}
+      /^MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true$/ && !r {r=NR}
+      /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ && !d {d=NR}
+      /^MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true$/ && !s {s=NR}
+      END {exit !(q && q < r && r < d && d < s)}
+    ' "$1" || fatal 'persistent_clean_shutdown_receipts_missing_or_out_of_order'
+}
+
 
 # Both the full suite and focused GPU diagnostic run *the same* acceptance
 # sequence, with real buffer imports, 12 kernel receipts and CRTC rollback.
@@ -497,12 +509,14 @@ for marker in \
   'MELANIA_NATIVE_GPU_ROLLING_SOURCE_BUNDLES_PEAK=3' \
   'MELANIA_NATIVE_GPU_ROLLING_IMPORTS_STAGED=48' \
   'MELANIA_NATIVE_GPU_ROLLING_IMPORTS_DRAINED=true' \
+  'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' \
   'MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_ROLLBACK_JOINED=true' \
   'MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true' \
   'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true' \
   'NATIVE_SESSION_READY=false'; do
   grep -Fqx "$marker" "$direct_persist_server_log" || fatal "persistent_direct_GPU_missing_$marker"
 done
+verify_persistent_exit_order "$direct_persist_server_log"
 for marker in \
   'MELANIA_QEMU_PERSISTENT_DIRECT_GPU_IDLE_AFTER_24=true' \
   'MELANIA_QEMU_PERSISTENT_DIRECT_GPU_RESUMED=true' \
@@ -826,12 +840,14 @@ for marker in \
   'MELANIA_NATIVE_GPU_ROLLING_SOURCE_BUNDLES_PEAK=3' \
   'MELANIA_NATIVE_GPU_ROLLING_IMPORTS_STAGED=36' \
   'MELANIA_NATIVE_GPU_ROLLING_IMPORTS_DRAINED=true' \
+  'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' \
   'MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_ROLLBACK_JOINED=true' \
   'MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true' \
   'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true' \
   'NATIVE_SESSION_READY=false'; do
   grep -Fqx "$marker" "$direct_persist_server_log" || fatal "persistent_direct_GPU_missing_$marker"
 done
+verify_persistent_exit_order "$direct_persist_server_log"
 for marker in \
   'MELANIA_QEMU_PERSISTENT_DIRECT_GPU_IDLE_AFTER_24=true' \
   'MELANIA_QEMU_PERSISTENT_DIRECT_GPU_RESUMED=true' \
@@ -960,12 +976,14 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   grep -Eq "^MELANIA_NATIVE_PERSISTENT_XDG_RESIZE_PRESENTED=[0-9]+ generation=[0-9]+ slot=1 serial=[0-9]+ transport=$transport x=120 y=90 w=400 h=254$" "$dir/server.log" ||
     fatal 'persistent_SHM_resize_missing_matching_KMS_result'
   for marker in \
+    'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' \
     'MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_ROLLBACK_JOINED=true' \
     'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' \
     'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true' \
     'NATIVE_SESSION_READY=false'; do
     grep -Fqx "$marker" "$dir/server.log" || fatal "persistent_SHM_resize_missing_$marker"
   done
+  verify_persistent_exit_order "$dir/server.log"
   report "MELANIA_QEMU_FOCUSED_PERSISTENT_${kind}_RESIZE_PASS=true"
 )
 
@@ -2496,6 +2514,7 @@ for marker in \
   'MELANIA_NATIVE_GBM_KMS_CONNECTOR_RESTORE=true' \
   'MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true' \
   'MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true' \
+  'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' \
   'MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true' \
   'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true' \
   'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' \
@@ -2505,6 +2524,7 @@ for marker in \
     fatal "persistent_GPU_Wayland_missing_${marker}"
   }
 done
+verify_persistent_exit_order "$persist_gpu_server_log"
 grep -q '^MELANIA_NATIVE_GPU_WAYLAND_CLIENT_IDLE_AFTER_24=true$' "$persist_gpu_client_log" ||
   fatal 'GPU_Wayland_client_never_entered_idle'
 grep -q '^MELANIA_NATIVE_GPU_WAYLAND_CLIENT_RESUMED_AFTER_IDLE=true$' "$persist_gpu_client_log" ||
@@ -3317,6 +3337,7 @@ for marker in \
   'MELANIA_RUST_KMS_CONNECTOR_RESTORE_VERIFIED=true' \
   'MELANIA_RUST_KMS_RESTORE_VERIFIED=true' \
   'MELANIA_NATIVE_LIBSEAT_DRM_ACQUIRED=true' \
+  'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' \
   'MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true' \
   'MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true' \
   'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true' \
@@ -3327,6 +3348,7 @@ for marker in \
     fatal "persistent_KMS_missing_${marker}"
   }
 done
+verify_persistent_exit_order "$persistent_server_log"
 grep -Eq '^MELANIA_RUST_PERSISTENT_KMS_STOPPED_FRAMES=[0-9]+$' "$persistent_server_log" ||
   fatal 'persistent_receiver_missing_orderly_EOF_count'
 grep -q '^MELANIA_NATIVE_CONTINUOUS_CLIENT_EXTENDED_FRAMES_PASS=24$' "$persistent_client_log" ||

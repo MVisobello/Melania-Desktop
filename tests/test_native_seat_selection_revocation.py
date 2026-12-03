@@ -29,7 +29,13 @@ class SeatSelectionRevocation(unittest.TestCase):
         self.assertGreaterEqual(
             BRIDGE.count("revoke_wayland_input_for_lost_seat(state);"), 3
         )
-        self.assertIn("revoke_wayland_input_for_lost_seat(&mut state);", BRIDGE)
+        identity = BRIDGE.split("fn verify_live_presentation(", 1)[1]
+        identity = identity.split("pub fn run()", 1)[0]
+        self.assertIn("if let Err(error) = owner.live_fd()", identity)
+        self.assertIn("revoke_wayland_input_for_lost_seat(state);", identity)
+        self.assertGreaterEqual(
+            BRIDGE.count("verify_live_presentation(&mut state, integrated_drm.as_ref())?;"), 2
+        )
 
     def test_focus_notifications_cannot_restore_revoked_offers(self):
         start = BRIDGE.index("fn focus_changed(&mut self,seat:&Seat<Self>")

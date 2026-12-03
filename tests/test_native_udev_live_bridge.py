@@ -35,7 +35,7 @@ class RealUdevKmsRevocation(unittest.TestCase):
         # The same real Rust cleanup must remove retained scene pixels and
         # interactive move/resize grabs before the KMS worker is dropped.
         revoker=BRIDGE[BRIDGE.index("fn revoke_wayland_input_for_lost_seat("):
-                       BRIDGE.index("/// Keep the original libseat-owned descriptor")]
+                       BRIDGE.index("/// Revalidate the live lease after calloop dispatch")]
         for term in ("dynamic_confirmed_frame=None","window_interaction.cancel()",
                      "state.grabbed_popup_roles.clear();",
                      "set_primary_focus(&state.display_handle,&state.seat,None);"):

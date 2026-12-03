@@ -238,9 +238,9 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_GPU_ROLLING_SOURCE_BUNDLES_PEAK=3",GUEST)
         self.assertIn("MELANIA_NATIVE_GPU_INDEPENDENT_NON_MASTER_IMPORTER=true",GUEST)
         importer=BRIDGE.split("let display=if independent_importer {",1)[1].split("} else {",1)[0]
-        self.assertIn("owner.verify_identity()?",importer)
+        self.assertIn("owner.live_fd()?",importer)
         self.assertIn("OFlags::NOFOLLOW",importer)
-        self.assertIn("Some(owner.drm_identity)",importer)
+        self.assertIn("Some(owner.identity())",importer)
         self.assertIn("qemu_is_drm_master(&gpu_fd) || !qemu_is_drm_master(master)",importer)
         self.assertIn("GbmDevice::new(DeviceFd::from(gpu_fd))",importer)
         self.assertNotIn("let card=DrmDeviceFd::new(",importer)

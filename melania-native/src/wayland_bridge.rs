@@ -74,6 +74,7 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel;
 use crate::{native_client_frame,qemu_continuous_receiver};
 use smithay::reexports::rustix::fs::OFlags;
 use std::os::fd::OwnedFd;
+use crate::seat_drm_lease::OwnedSeatCard;
 use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
@@ -4828,6 +4829,9 @@ fn bounded_v120(value:Option<f64>)->Option<i32> {
 }
 
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
+    // Continue dispatching seat/udev events during shutdown, not user input.
+    // No new WM action or pixel request may race the final KMS receipt.
+    if state.persistent_shutdown_requested {return;}
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
@@ -5612,41 +5616,25 @@ fn qemu_is_drm_master(fd:&OwnedFd)->bool {
     unsafe {drmIsMaster(fd.as_raw_fd())!=0}
 }
 
-/// Keep the original libseat-owned descriptor until the DRM worker exits.
-/// The seat's close() callback (not a bare close(2)) retires its device ID.
-struct OwnedSeatCard {
-    session:LibSeatSession,
-    fd:Option<OwnedFd>,
-    // The selected udev path and the libseat-owned FD must continue to
-    // refer to the SAME kernel DRM primary node throughout this KMS epoch.
-    // A reused /dev/dri/cardN pathname is never sufficient evidence.
-    drm_path:PathBuf,
-    drm_identity:melania_native::native_drm_node_identity::DrmNodeIdentity,
-}
-impl OwnedSeatCard {
-    fn verify_identity(&self)->Result<(),String> {
-        let fd=self.fd.as_ref()
-            .ok_or("libseat DRM descriptor already released")?;
-        melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-            &self.drm_path,fd,Some(self.drm_identity),
-        ).map(|_|()).map_err(|error|
-            format!("libseat KMS primary node identity invalidated: {error}")
-        )
+/// Revalidate the live lease after calloop dispatch and before consuming a
+/// kernel presentation receipt, including during signal-triggered teardown.
+fn verify_live_presentation(
+    state: &mut BridgeState,
+    owner: Option<&OwnedSeatCard>,
+) -> Result<(), Box<dyn Error>> {
+    if state.native_presentation_guard.permanently_revoked() {
+        return Err("native QEMU bridge stopped: libseat paused or DRM hotplug; safe revalidation unavailable".into());
     }
-
-    fn release(&mut self)->Result<(),String> {
-        if let Some(fd)=self.fd.take() {
-            self.session.close(fd)
-                .map_err(|error|format!("libseat failed to release DRM card: {error}"))
-        } else {Ok(())}
-    }
-}
-impl Drop for OwnedSeatCard {
-    fn drop(&mut self) {
-        if let Err(error)=self.release() {
-            eprintln!("MELANIA_NATIVE_LIBSEAT_DRM_RELEASE_ERROR={error}");
+    // udev may lag node replacement. Check both the actual FD and its path.
+    if let Some(owner) = owner {
+        if let Err(error) = owner.live_fd() {
+            state.native_presentation_guard.revoke();
+            revoke_wayland_input_for_lost_seat(state);
+            revoke_client_dmabuf_gpu(state);
+            return Err(format!("native KMS DRM identity revoked: {error}").into());
         }
     }
+    Ok(())
 }
 
 pub fn run() -> Result<(),Box<dyn Error>> {
@@ -6285,28 +6273,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // FD remains registered until the verified rollback/join succeeds.
         let card_path=selected_kms_card.as_deref()
             .ok_or("integrated KMS requires a seat-discovered DRM primary device")?;
-        let fd=session.open(
-            card_path,
-            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
-        )?;
-        // Bind the actual libseat-issued FD to the exact kernel character
-        // node, not just the udev pathname. A replaced device or unexpected
-        // render node must abort BEFORE creating the presenter or GBM buffers.
-        let drm_identity=match melania_native::native_drm_node_identity::
-            verify_libseat_drm_primary_card(card_path,&fd,None) {
-            Ok(identity)=>identity,
-            Err(error)=>{
-                session.close(fd)?;
-                return Err(format!("libseat KMS initial DRM node identity refused: {error}").into());
-            },
-        };
-        integrated_drm=Some(OwnedSeatCard{
-            session:session.clone(),fd:Some(fd),
-            drm_path:card_path.to_path_buf(),drm_identity,
-        });
+        integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
+        let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
         println!("MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true");
         println!("MELANIA_NATIVE_SEAT_DRM_CARD={}",card_path.display());
-        let presenter_fd=integrated_drm.as_ref().unwrap().fd.as_ref().unwrap().try_clone()?;
+        let presenter_fd=owner.duplicate_live_fd()?;
         if client_dmabuf_probe {
             // No bogus protocol advertisement: create the actual libseat-
             // owned GBM/EGL/GLES importer FIRST, filter the live GPU format/
@@ -6316,9 +6287,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             let display=if independent_importer {
                 // The existing guest-only/seat-active/integrated KMS guards
                 // are mandatory. The libseat card remains the sole KMS owner.
-                let owner=integrated_drm.as_ref().ok_or("missing KMS owner for GPU importer")?;
-                owner.verify_identity()?;
-                let master=owner.fd.as_ref().ok_or("missing live KMS descriptor")?;
+                let master=owner.live_fd()?;
                 if !qemu_is_drm_master(master) {
                     return Err("rolling GPU importer requires an existing libseat DRM master".into());
                 }
@@ -6326,7 +6295,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::NOFOLLOW,
                     smithay::reexports::rustix::fs::Mode::empty())?;
                 melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-                    card_path,&gpu_fd,Some(owner.drm_identity))?;
+                    card_path,&gpu_fd,Some(owner.identity()))?;
                 if qemu_is_drm_master(&gpu_fd) || !qemu_is_drm_master(master) {
                     return Err("independent rolling GPU importer must not own DRM master".into());
                 }
@@ -6341,7 +6310,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_GPU_INDEPENDENT_NON_MASTER_IMPORTER=true");
                 display
             } else {
-                let gpu_fd=integrated_drm.as_ref().unwrap().fd.as_ref().unwrap().try_clone()?;
+                let gpu_fd=owner.duplicate_live_fd()?;
                 let card=DrmDeviceFd::new(DeviceFd::from(gpu_fd));
                 let gbm=GbmDevice::new(card)?;
                 unsafe {EGLDisplay::new(gbm)}?
@@ -6356,7 +6325,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             state.client_dmabuf_renderer=Some(renderer);
             println!("MELANIA_NATIVE_QEMU_CLIENT_DMABUF_GPU_GLOBAL_READY=true");
             if explicit_sync_probe {
-                let sync_fd=integrated_drm.as_ref().unwrap().fd.as_ref().unwrap().try_clone()?;
+                let sync_fd=owner.duplicate_live_fd()?;
                 let sync_device=DrmDeviceFd::new(DeviceFd::from(sync_fd));
                 if !supports_syncobj_eventfd(&sync_device) {
                     return Err("explicit sync requires actual DRM syncobj eventfd support".into());
@@ -6521,24 +6490,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 eprintln!("MELANIA_NATIVE_X11_RESIZE_TIMEOUT=true");
             }
         }
-        // A real pause requires complete KMS/VT re-acquisition and rollback
-        // before resuming. The Stage89 VM bridge deliberately has no such
-        // operation: exit instead of accepting stale DRM ACKs or input.
-        if state.native_presentation_guard.permanently_revoked() {
-            return Err("native QEMU bridge stopped: libseat paused or DRM hotplug; safe revalidation unavailable".into());
-        }
-        // udev may lag a node replacement. Recheck the real FD AND the
-        // discovered path before processing new client commits or retiring
-        // any KMS ACK. On mismatch, force the normal presenter join/rollback
-        // and libseat.close cleanup; never promote stale Wayland callbacks.
-        if let Some(owner)=integrated_drm.as_ref() {
-            if let Err(error)=owner.verify_identity() {
-                state.native_presentation_guard.revoke();
-                revoke_wayland_input_for_lost_seat(&mut state);
-                revoke_client_dmabuf_gpu(&mut state);
-                return Err(format!("native KMS DRM identity revoked: {error}").into());
-            }
-        }
+        // On pause or identity loss, unwind rather than accept stale ACKs:
+        // the VM bridge still has no full DRM/GBM re-acquisition.
+        verify_live_presentation(&mut state, integrated_drm.as_ref())?;
         // Actual Unix socket acceptance is separate from the Wayland
         // registry roundtrip. Keep PID-gated IME diagnostics anchored to
         // kernel SO_PEERCRED, never an app-supplied name or declared PID.
@@ -6812,16 +6766,27 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // A timeout or transport failure exits via the ERROR cleanup branch.
         state.persistent_shutdown_requested=true;
         let drain_deadline=Instant::now()+Duration::from_secs(4);
-        while state.continuous_inflight.is_some() &&
-              Instant::now()<drain_deadline {
+        loop {
+            // A pause or hotplug may already be queued when SIGTERM arrives.
+            // Observe it before even a successfully queued ACK: otherwise
+            // an old VT epoch may retire a frame during shutdown. Do not
+            // accept or dispatch Wayland client work in this loop.
+            events.dispatch(Some(Duration::ZERO), &mut state)?;
+            verify_live_presentation(&mut state, integrated_drm.as_ref())?;
+            if state.continuous_inflight.is_none() {
+                break;
+            }
+            if Instant::now() >= drain_deadline {
+                state.native_presentation_guard.revoke();
+                return Err("persistent KMS failed to drain pending DRM flip before shutdown".into());
+            }
             state.poll_continuous_kms()?;
-            // Only after shutdown was requested: never block the live event loop.
-            std::thread::park_timeout(Duration::from_millis(10));
+            if state.continuous_inflight.is_some() {
+                // Only after shutdown: never block the live event loop.
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
         }
-        if state.continuous_inflight.is_some() {
-            state.native_presentation_guard.revoke();
-            return Err("persistent KMS failed to drain pending DRM flip before shutdown".into());
-        }
+        println!("MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true");
         // A successful drain proves the active source completed. Waiting
         // sources never entered GLES sampling, so they may be canceled
         // without manufacturing a presentation or frame callback.

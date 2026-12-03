@@ -41,6 +41,27 @@ class NativeVtTransportShutdown(unittest.TestCase):
         self.assertIn("state.lifecycle.on_session(SessionEvent::PauseSession);",recovery)
         self.assertIn("state.continuous_redraw.set_seat_active(false);",recovery)
 
+    def test_sigterm_pumps_real_seat_events_before_accepting_a_final_ack(self):
+        shutdown = BRIDGE.split("if persistent_kms && shutdown_flag.load(Ordering::Relaxed) {", 1)[1]
+        quiesce = shutdown.split("MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT", 1)[0]
+        self.assertNotIn("display.dispatch_clients", quiesce)
+        self.assertNotIn("listener.accept", quiesce)
+        ordered = (
+            "state.persistent_shutdown_requested=true;",
+            "events.dispatch(Some(Duration::ZERO), &mut state)?;",
+            "verify_live_presentation(&mut state, integrated_drm.as_ref())?;",
+            "if state.continuous_inflight.is_none()",
+            "state.poll_continuous_kms()?",
+        )
+        offsets = [quiesce.index(marker) for marker in ordered]
+        self.assertEqual(offsets, sorted(offsets))
+        lease = BRIDGE.split("fn verify_live_presentation(", 1)[1].split("pub fn run()", 1)[0]
+        self.assertIn("state.native_presentation_guard.permanently_revoked()", lease)
+        self.assertIn("owner.live_fd()", lease)
+        self.assertIn("revoke_client_dmabuf_gpu(state)", lease)
+        input_handler = BRIDGE.split("fn handle_input(", 1)[1].split("match event", 1)[0]
+        self.assertIn("if state.persistent_shutdown_requested {return;}", input_handler)
+
     def test_stopped_worker_has_no_live_socket_or_stale_callback(self):
         self.assertIn("impl Drop for ContinuousKmsWorker",WORKER)
         self.assertIn("self.shutdown.shutdown(Shutdown::Both)",WORKER)

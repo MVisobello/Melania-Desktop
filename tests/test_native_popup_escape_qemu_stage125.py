@@ -198,7 +198,7 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         # Follow the callsite and check the complete helper implementation,
         # rather than relying on duplicated inline revocation code.
         revoker=BRIDGE[BRIDGE.index("fn revoke_wayland_input_for_lost_seat("):
-                       BRIDGE.index("/// Keep the original libseat-owned descriptor")]
+                       BRIDGE.index("/// Revalidate the live lease after calloop dispatch")]
         for lifecycle in ("InputEvent::DeviceRemoved", "SessionEvent::PauseSession"):
             begin=BRIDGE.index(lifecycle)
             if lifecycle=="InputEvent::DeviceRemoved":
@@ -271,7 +271,7 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         self.assertLess(callback.index("udev_input_context.suspend();"),
                         callback.index('MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED='))
         revoker=BRIDGE[BRIDGE.index("fn revoke_wayland_input_for_lost_seat("):
-                       BRIDGE.index("/// Keep the original libseat-owned descriptor")]
+                       BRIDGE.index("/// Revalidate the live lease after calloop dispatch")]
         for token in ("revoke_wayland_focus_for_lost_seat(state);",
                       "set_data_device_focus(&state.display_handle,&state.seat,None);",
                       "set_primary_focus(&state.display_handle,&state.seat,None);",
@@ -285,6 +285,25 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
                       "state.keyboard_window_cycle.reset();",
                       "state.tab_keys.reset();"):
             self.assertIn(token,revoker)
+
+    def test_late_parent_ready_leaves_a_separate_bounded_proof_window(self):
+        fn=runpy.run_path(str(ROOT/"scripts/capture-qemu-real-xdg-popup.py"))["main"]
+        args=SimpleNamespace(serial=Path("/serial"),qmp=Path("/qmp"),
+                             popup=Path("/popup"),cleared=Path("/cleared"),timeout=2050)
+        markers, captures=Mock(),Mock()
+        fake_time=SimpleNamespace(monotonic=Mock(side_effect=[0,2049,2050,2052]))
+        with patch.dict(fn.__globals__,{
+            "time":fake_time,"wait_marker":markers,"qmp_mouse":Mock(),
+            "qmp_key":Mock(),"capture_until":captures,
+        }), patch("argparse.ArgumentParser.parse_args",return_value=args):
+            self.assertEqual(fn(),0)
+        self.assertEqual(markers.call_args_list[0].args[2],2050)
+        proof=markers.call_args_list[1:]
+        self.assertTrue(all(call.args[2]==2094 for call in proof))
+        self.assertTrue(any("POPUP_DONE" in call.args[1] for call in proof))
+        self.assertEqual([call.args[2] for call in captures.call_args_list],[True,False])
+        self.assertEqual([call.args[3] for call in captures.call_args_list],[2055,2057])
+        self.assertIn('--timeout 2050 > "$report/qmp-real-xdg-popup.log"',HOST)
 
     def test_failed_popup_input_proof_releases_held_devices(self):
         fn=runpy.run_path(str(ROOT/"scripts/capture-qemu-real-xdg-popup.py"))["main"]
