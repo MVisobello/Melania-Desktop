@@ -290,7 +290,7 @@ fn icon_row(text: &str, icon_name: &str, class: &str) -> Button {
     let caption = label(text, "melania-row-text");
     if is_category {
         caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        caption.set_max_width_chars(17);
+        caption.set_max_width_chars(23);
         button.set_tooltip_text(Some(text));
     }
     caption.set_hexpand(true);
@@ -503,18 +503,18 @@ fn start_profile_avatar()->gtk::Widget {
                 let picture=Picture::for_paintable(&texture);
                 picture.set_content_fit(gtk::ContentFit::Cover);
                 picture.set_can_shrink(true);
-                picture.set_size_request(44,44);
+                picture.set_size_request(48,48);
                 return picture.upcast();
             }
         }
     }
     let fallback=Image::from_icon_name("avatar-default-symbolic");
-    fallback.set_pixel_size(32);
+    fallback.set_pixel_size(34);
     fallback.upcast()
 }
 
 fn start_window(app:&Application)->ApplicationWindow {
-    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],486,478,0,"melania-start",0);
+    let w=make_surface(app,Layer::Overlay,&[Edge::Left,Edge::Bottom],486,480,0,"melania-start",0);
     w.set_margin(Edge::Left,START_LEFT_MARGIN);
     w.set_margin(Edge::Bottom,6);
     w.add_css_class("melania-start-surface");
@@ -524,14 +524,19 @@ fn start_window(app:&Application)->ApplicationWindow {
     root.add_css_class("melania-panel");
     root.add_css_class("melania-start-panel");
     root.add_css_class("melania-launcher");
-    root.set_margin_top(28);
+    root.set_margin_top(30);
     let prefs=melania_config::load().unwrap_or_default();
     if prefs.high_contrast {root.add_css_class("high-contrast");}
     let light_controls=prefs.appearance_theme()=="light";
     let query=Entry::builder().placeholder_text("Cerca app, cartelle o impostazioni…").build();
     query.add_css_class("melania-entry");
-    query.set_margin_end(68);
-    query.set_hexpand(true);
+    // Keep search slightly over half the launcher width. The profile tile
+    // uses the remaining header space, without widening the menu itself.
+    query.set_halign(gtk::Align::Start);
+    query.set_hexpand(false);
+    query.set_width_chars(20);
+    query.set_max_width_chars(26);
+    query.set_size_request(278,-1);
     query.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("system-search-symbolic"));
     root.append(&query);
     let mapped_search=query.clone();
@@ -860,8 +865,8 @@ fn start_window(app:&Application)->ApplicationWindow {
     account.add_css_class("melania-start-profile");
     account.set_halign(gtk::Align::End);
     account.set_valign(gtk::Align::Start);
-    account.set_margin_end(18);
-    account.set_size_request(56,56);
+    account.set_margin_end(26);
+    account.set_size_request(60,60);
     account.set_tooltip_text(Some("Impostazioni utente"));
     account.set_child(Some(&start_profile_avatar()));
     let owner=w.downgrade();
