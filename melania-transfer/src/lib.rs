@@ -14,13 +14,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-/// Validate all sources/destinations before touching user data.
-/// `destination` must already exist and be a directory.
-pub fn plan_copy(sources: &[PathBuf], destination: &Path) -> io::Result<TransferPlan> {
+fn validate_copy_sources(sources: &[PathBuf], destination: &Path) -> io::Result<TransferPlan> {
     if sources.is_empty() { return Err(invalid("Nessun file da trasferire")); }
     if !destination.is_dir() { return Err(invalid("La destinazione non è una cartella")); }
     let dest_real = destination.canonicalize()?;
-    let mut target_set = HashSet::new();
     let mut entries = Vec::with_capacity(sources.len());
 
     for source in sources {
@@ -40,15 +37,83 @@ pub fn plan_copy(sources: &[PathBuf], destination: &Path) -> io::Result<Transfer
         if target == *source || dest_real.join(name) == real_source {
             return Err(invalid("Origine e destinazione coincidono"));
         }
-        if fs::symlink_metadata(&target).is_ok() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("Esiste già: {}", target.display())));
-        }
-        if !target_set.insert(target.clone()) {
-            return Err(invalid("Due origini producono lo stesso nome nella destinazione"));
-        }
         entries.push((source.clone(), target));
     }
     Ok(TransferPlan { entries })
+}
+
+fn occupied(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Default is still all-or-nothing with no overwrites.
+pub fn plan_copy(sources: &[PathBuf], destination: &Path) -> io::Result<TransferPlan> {
+    let plan=validate_copy_sources(sources,destination)?;
+    let mut seen=HashSet::new();
+    for (_,target) in &plan.entries {
+        if occupied(target)? {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists,format!("Esiste già: {}",target.display())));
+        }
+        if !seen.insert(target) {
+            return Err(invalid("Due origini producono lo stesso nome nella destinazione"));
+        }
+    }
+    Ok(plan)
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum CopyConflictPolicy { Skip, KeepBoth }
+
+fn copy_conflicts(plan: &TransferPlan) -> io::Result<Vec<PathBuf>> {
+    let mut seen=HashSet::new();
+    let mut conflicts=Vec::new();
+    for (_,target) in &plan.entries {
+        let repeated=!seen.insert(target);
+        if repeated || occupied(target)? { conflicts.push(target.clone()); }
+    }
+    Ok(conflicts)
+}
+
+fn alternate_copy_path(target: &Path, blocked: &HashSet<PathBuf>) -> io::Result<PathBuf> {
+    let stem=target.file_stem().ok_or_else(||invalid("Nome di destinazione non valido"))?;
+    for index in 1..=999 {
+        // Preserve the actual filename bytes and extension; do not reconstruct
+        // a real path from its lossy GTK/UTF-8 display string.
+        let mut name=stem.to_owned();
+        name.push(format!(" (copia {index})"));
+        if let Some(ext)=target.extension() {name.push(".");name.push(ext);}
+        let next=target.with_file_name(name);
+        if !blocked.contains(&next) && !occupied(&next)? {return Ok(next);}
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists,"Nessun nome libero per la copia"))
+}
+
+fn resolve_copy_conflicts(plan: TransferPlan, policy: CopyConflictPolicy) -> io::Result<(TransferPlan,usize)> {
+    // Reserve all original names so an alternate can never take the name
+    // of an unrelated source appearing later in the same selection.
+    let mut blocked:HashSet<_>=plan.entries.iter().map(|(_,target)|target.clone()).collect();
+    let mut used=HashSet::new();
+    let mut entries=Vec::new();
+    let mut skipped=0;
+    for (source,target) in plan.entries {
+        if used.insert(target.clone()) && !occupied(&target)? {
+            entries.push((source,target));
+            continue;
+        }
+        match policy {
+            CopyConflictPolicy::Skip=>skipped+=1,
+            CopyConflictPolicy::KeepBoth=>{
+                let other=alternate_copy_path(&target,&blocked)?;
+                blocked.insert(other.clone());
+                entries.push((source,other));
+            }
+        }
+    }
+    Ok((TransferPlan { entries },skipped))
 }
 
 fn copy_tree(source: &Path, target: &Path, created_root: &mut bool) -> io::Result<()> {
