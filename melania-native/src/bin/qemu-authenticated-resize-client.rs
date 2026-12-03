@@ -1,12 +1,26 @@
 //! Disposable QEMU-only client: libinput press -> xdg_toplevel.resize ->
-//! client-owned wl_shm -> verified Wayland frame callback after GPU/KMS.
-use std::{error::Error,fs::OpenOptions,io::Write,os::fd::AsFd,time::{Duration,Instant}};
+//! client-owned wl_shm or optional GBM DMA-BUF -> Wayland callback after KMS.
+use std::{error::Error,fs::OpenOptions,io::Write,os::fd::{AsFd,OwnedFd},time::{Duration,Instant}};
 use wayland_client::{
     Connection,Dispatch,QueueHandle,WEnum,
     protocol::{wl_registry,wl_compositor,wl_surface,wl_shm,wl_shm_pool,
               wl_buffer,wl_callback,wl_seat,wl_pointer},
 };
 use wayland_protocols::xdg::shell::client::{xdg_wm_base,xdg_surface,xdg_toplevel};
+
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_dmabuf_v1,zwp_linux_buffer_params_v1,
+};
+use smithay::{
+    backend::{
+        allocator::{gbm::{GbmDevice,GbmAllocator,GbmBufferFlags},
+            dmabuf::DmabufAllocator,Allocator,Fourcc,Modifier},
+        drm::DrmDeviceFd,
+        egl::{EGLContext,EGLDisplay},
+        renderer::{gles::GlesRenderer,Bind,Color32F,Frame,Renderer},
+    },
+    utils::{DeviceFd,Rectangle,Transform},
+};
 
 const W:usize=360;
 const H:usize=224;
@@ -31,6 +45,8 @@ struct State {
     buffer_released:bool,
     callbacks:u32,
     persistent:bool,
+    dmabuf:Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+    dmabuf_argb_linear:bool,
 }
 impl Dispatch<wl_registry::WlRegistry,()> for State {
     fn event(s:&mut Self,r:&wl_registry::WlRegistry,event:wl_registry::Event,
@@ -41,11 +57,26 @@ impl Dispatch<wl_registry::WlRegistry,()> for State {
                 "wl_shm"=>s.shm=Some(r.bind(name,version.min(1),q,())),
                 "wl_seat"=>s.seat=Some(r.bind(name,version.min(7),q,())),
                 "xdg_wm_base"=>s.wm=Some(r.bind(name,version.min(3),q,())),
+                "zwp_linux_dmabuf_v1" if version>=3 &&
+                    std::env::var_os("MELANIA_QEMU_PERSISTENT_DMA_RESIZE_TARGET").is_some() =>
+                    s.dmabuf=Some(r.bind(name,3,q,())),
                 _=>{}
             }
         }
     }
 }
+impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,()> for State {
+    fn event(s:&mut Self,_:&zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+             event:zwp_linux_dmabuf_v1::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+        if let zwp_linux_dmabuf_v1::Event::Modifier{format,modifier_hi,modifier_lo}=event {
+            let modifier=(u64::from(modifier_hi)<<32)|u64::from(modifier_lo);
+            if format==Fourcc::Argb8888 as u32 && modifier==u64::from(Modifier::Linear) {
+                s.dmabuf_argb_linear=true;
+            }
+        }
+    }
+}
+wayland_client::delegate_noop!(State: ignore zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
 impl Dispatch<wl_seat::WlSeat,()> for State {
     fn event(_: &mut Self,_:&wl_seat::WlSeat,_:wl_seat::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>){}
@@ -179,10 +210,65 @@ fn paint_frame(
     std::io::stdout().flush()?;
     Ok(())
 }
-fn persistent_shm_resize(
+fn paint_dmabuf_frame(
+    surface:&wl_surface::WlSurface, queue:&mut wayland_client::EventQueue<State>,
+    state:&mut State,size:(usize,usize),index:u32,
+)->Result<()> {
+    let (w,h)=(size.0 as i32,size.1 as i32);
+    if !(96..=1280).contains(&w) || !(72..=800).contains(&h) {
+        return Err("invalid compositor-requested DMA-BUF resize geometry".into());
+    }
+    let dmabuf=state.dmabuf.clone().ok_or("Wayland DMA-BUF global unavailable")?;
+    if !state.dmabuf_argb_linear {
+        return Err("Wayland compositor did not advertise ARGB8888 + LINEAR".into());
+    }
+    let card=OpenOptions::new().read(true).write(true).open("/dev/dri/card0")?;
+    let gbm=GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(card))))?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING));
+    let display=unsafe {EGLDisplay::new(gbm)}?;
+    let context=EGLContext::new(&display)?;
+    let mut renderer=unsafe {GlesRenderer::new(context)}?;
+    let format=Fourcc::Argb8888;
+    let modifier:u64=Modifier::Linear.into();
+    let mut image=allocator.create_buffer(w as u32,h as u32,format,&[Modifier::Linear])?;
+    {
+        let mut target=renderer.bind(&mut image)?;
+        let mut frame=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
+        let (r,g,b)=if index==1 {(180.0,44.0,62.0)} else {(46.0,175.0,219.0)};
+        frame.clear(Color32F::new(r/255.0,g/255.0,b/255.0,1.0),&[Rectangle::from_size((w,h).into())])?;
+        frame.finish()?.wait()?;
+    }
+    let q=queue.handle();
+    let params=dmabuf.create_params(&q,());
+    let mut planes=0;
+    for ((fd,offset),stride) in image.handles().zip(image.offsets()).zip(image.strides()) {
+        params.add(fd,planes,offset,stride,(modifier>>32) as u32,modifier as u32);
+        planes+=1;
+    }
+    if planes!=1 {return Err("unexpected DMA-BUF resize plane count".into());}
+    let buffer=params.create_immed(w,h,format as u32,zwp_linux_buffer_params_v1::Flags::empty(),&q,());
+    state.buffer_released=false;
+    let _callback=surface.frame(&q,());
+    surface.attach(Some(&buffer),0,0);
+    surface.damage_buffer(0,0,w,h);
+    surface.commit();
+    let deadline=Instant::now()+Duration::from_secs(32);
+    while !state.buffer_released || state.callbacks<index {
+        if Instant::now()>=deadline {return Err("no KMS callback/release for DMA-BUF resize".into());}
+        queue.roundtrip(state)?;
+    }
+    if state.callbacks!=index {return Err("duplicate DMA-BUF resize callback".into());}
+    buffer.destroy();
+    params.destroy();
+    println!("MELANIA_NATIVE_AUTH_RESIZE_FRAME{index}_ACK=true");
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
+fn persistent_resize(
     surface:&wl_surface::WlSurface,shm:&wl_shm::WlShm,
     queue:&mut wayland_client::EventQueue<State>,state:&mut State,
-    target:(usize,usize),
+    target:(usize,usize),dma:bool,
 )->Result<()> {
     // A real tablet may deliver X and Y in separate input events. The
     // compositor serializes each configure until its matching KMS receipt;
@@ -192,7 +278,7 @@ fn persistent_shm_resize(
     let mut index=1;
     while !state.released || !state.final_acked || last!=target {
         if Instant::now()>=deadline {
-            return Err("persistent SHM resize did not reach target geometry and release".into());
+            return Err("persistent resize did not reach target geometry and release".into());
         }
         queue.roundtrip(state)?;
         if state.resized_acked {
@@ -201,12 +287,14 @@ fn persistent_shm_resize(
             if size!=last {
                 index+=1;
                 if index>8 {return Err("unexpected number of persistent resize frames".into());}
-                paint_frame(surface,shm,queue,state,size,index)?;
+                if dma {paint_dmabuf_frame(surface,queue,state,size,index)?;}
+                else {paint_frame(surface,shm,queue,state,size,index)?;}
                 last=size;
             }
         }
     }
-    println!("MELANIA_QEMU_PERSISTENT_SHM_RESIZE_CLIENT_PASS=true width={} height={}",last.0,last.1);
+    let transport=if dma {"DMA"} else {"SHM"};
+    println!("MELANIA_QEMU_PERSISTENT_{transport}_RESIZE_CLIENT_PASS=true width={} height={}",last.0,last.1);
     std::io::stdout().flush()?;
     Ok(())
 }
@@ -238,16 +326,22 @@ fn main()->Result<()> {
         if state.initial_configure {break;}
     }
     if !state.initial_configure {return Err("initial xdg configure missing".into());}
-    let persistent_target=std::env::var("MELANIA_QEMU_PERSISTENT_SHM_RESIZE_TARGET");
-    if let Ok(ref value)=persistent_target {
-        let (w,h)=value.split_once('x').ok_or("expected persistent SHM target WIDTHxHEIGHT")?;
+    let shm_target=std::env::var("MELANIA_QEMU_PERSISTENT_SHM_RESIZE_TARGET").ok();
+    let dma_target=std::env::var("MELANIA_QEMU_PERSISTENT_DMA_RESIZE_TARGET").ok();
+    if shm_target.is_some() && dma_target.is_some() {
+        return Err("choose one persistent resize transport".into());
+    }
+    let dma=dma_target.is_some();
+    if let Some(value)=shm_target.or(dma_target) {
+        let (w,h)=value.split_once('x').ok_or("expected persistent resize target WIDTHxHEIGHT")?;
         let target=(w.parse::<usize>()?,h.parse::<usize>()?);
         if target.0<=W || target.1<=H || target.0>1280 || target.1>800 {
-            return Err("persistent SHM target must grow both axes and fit the output".into());
+            return Err("persistent target must grow both axes and fit the output".into());
         }
         state.persistent=true;
-        paint_frame(&surface,&shm,&mut queue,&mut state,(W,H),1)?;
-        persistent_shm_resize(&surface,&shm,&mut queue,&mut state,target)?;
+        if dma {paint_dmabuf_frame(&surface,&mut queue,&mut state,(W,H),1)?;}
+        else {paint_frame(&surface,&shm,&mut queue,&mut state,(W,H),1)?;}
+        persistent_resize(&surface,&shm,&mut queue,&mut state,target,dma)?;
         top.destroy();
         role.destroy();
         surface.destroy();
