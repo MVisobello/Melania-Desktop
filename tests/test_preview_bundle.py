@@ -102,7 +102,7 @@ class PortablePreviewBundle(unittest.TestCase):
         self.assertIn('std::env::var_os("MELANIA_BUNDLE_DATA_DIR")', cfg)
         self.assertIn('dir.join("Melania-Preview/index.theme").is_file()', cfg)
         self.assertIn('"Melania-Preview"', cfg)
-        self.assertIn('else {"Adwaita"}', cfg)
+        self.assertIn('else {"Adwaita".into()}', cfg)
 
     def test_missing_binary_fails_without_creating_output(self):
         with tempfile.TemporaryDirectory(prefix="melania-bundle-fail-") as tmp:

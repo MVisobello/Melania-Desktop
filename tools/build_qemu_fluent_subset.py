@@ -59,7 +59,7 @@ def main() -> None:
     if not args.verify_only:
         if output.exists():
             raise FileExistsError(f"Refusing to overwrite existing QEMU theme tree: {output}")
-        build(output, selected_paths(), extra_sizes=False)
+        build(output, selected_paths(), extra_sizes=False, colors=False)
     verify(output)
 
 

@@ -24,8 +24,8 @@ ALIASES = {
     'public': 'folder-public folder-publicshare folder-shared',
     'recent': 'document-open-recent folder-recent user-recent recent',
     'favorites': 'user-bookmarks folder-bookmarks folder-favorites emblem-favorite starred',
-    'trash': 'user-trash user-trash-symbolic',
-    'trash-full': 'user-trash-full user-trash-full-symbolic',
+    'trash': 'user-trash user-trash-symbolic trash-empty',
+    'trash-full': 'user-trash-full user-trash-full-symbolic gnome-stock-trash-full xfce-trash-full',
     'computer': 'computer computer-desktop video-display display',
     'laptop': 'computer-laptop computer-notebook',
     'system-disk': 'drive-harddisk drive-harddisk-system drive-harddisk-root',
@@ -103,7 +103,7 @@ for key, names in ALIASES.items():
     for n in names.split():
         REVERSE.setdefault(n, key)
 # Deliberately resolve ambiguities in the proper freedesktop context below.
-FOLDER_TYPES = {'folder','folder-open','documents','downloads','pictures','music','videos','desktop','public'}
+FOLDER_TYPES = {'folder','folder-open','documents','downloads','pictures','music','videos','desktop','public','projects'}
 FILE_TYPES = {'pdf','text','word','sheet','slides','image-file','audio-file','video-file','zip','code'}
 UI_TYPES = {'back','forward','up','down','refresh','search','copy','cut','paste','delete','new','new-folder','save','open','print','list','grid','zoom-in','zoom-out','undo','redo','close','plus','minus','play','pause','stop','power','lock','logout'}
 
@@ -129,13 +129,36 @@ FOLDER_COLOR = {
     'folder': ('#FFDE82','#FFC83D','#E89E21'),
     'folder-open': ('#FFDE82','#FFC83D','#E89E21'),
     'documents': ('#C6D9E6','#889FB8','#607D99'),
-    'downloads': ('#75E7C6','#10AE91','#057E78'),
+    'downloads': ('#4A4D52','#272A2F','#111316'),
+    'projects': ('#CB94F4','#9B5CC6','#743B9E'),
     'pictures': ('#78DDFC','#20A0E4','#0873C1'),
     'music': ('#FFB16A','#EF7E6D','#C65C9C'),
     'videos': ('#CFA4FE','#9874E9','#6E56C0'),
     'desktop': ('#81DAF5','#22B6D3','#087EA8'),
     'public': ('#FFDA7D','#F3B93A','#D99B22'),
 }
+
+# Separate from the desktop accent. These choices only replace yellow
+# gradients on full-color folder illustrations in the Places context.
+FOLDER_PALETTES = {
+    'blue': ('Blu', ('#9DDEFF', '#51AEEF', '#247DC3')),
+    'green': ('Verde', ('#BBF0A5', '#71CB70', '#368E52')),
+    'violet': ('Viola', ('#DEC6FF', '#AD83F7', '#7553CA')),
+    'red': ('Rosso', ('#FFC1C6', '#F2717B', '#C54659')),
+    'orange': ('Arancione', ('#FFCF9B', '#F7934B', '#CC652F')),
+    'grey': ('Grigio', ('#DFE6EF', '#A9B6C7', '#75869A')),
+}
+YELLOW_FOLDER_RAMPS = (FOLDER_COLOR['folder'], FOLDER_COLOR['public'])
+
+
+def recolor_yellow_folder(svg, palette):
+    for ramp in YELLOW_FOLDER_RAMPS:
+        if all(f'stop-color="{color}"' in svg for color in ramp):
+            for source, target in zip(ramp, FOLDER_PALETTES[palette][1]):
+                svg = svg.replace(f'stop-color="{source}"', f'stop-color="{target}"')
+            return svg
+    return None
+
 
 def _folder(kind, compact):
     a,b,c=FOLDER_COLOR.get(kind,FOLDER_COLOR['folder'])
@@ -155,6 +178,11 @@ def _folder(kind, compact):
     glyphs={
       'documents':'<path d="M31 51h34M31 61h34M31 71h23"/>',
       'downloads':'<path d="M48 46v23m-11-11 11 11 11-11M34 75h28"/>',
+      # Three linked milestones, rather than a landscape recolor.
+      'projects':('<path d="M48 54v7M32 66v-5h32v5" stroke-width="4"/>'
+                  '<rect x="41" y="46" width="14" height="9" rx="2.3" fill="white" stroke="none"/>'
+                  '<rect x="25" y="66" width="14" height="9" rx="2.3" fill="white" stroke="none"/>'
+                  '<rect x="57" y="66" width="14" height="9" rx="2.3" fill="white" stroke="none"/>'),
       'pictures':'<path d="M25 71 40 53l11 12 9-10 13 16Z" fill="white" stroke="none"/><circle cx="65" cy="51" r="4" fill="white" stroke="none"/>',
       'music':'<path d="M44 67V46l21-4v20M44 51l21-4"/><ellipse cx="36" cy="68" rx="8" ry="5" fill="white" stroke="none"/><ellipse cx="57" cy="64" rx="8" ry="5" fill="white" stroke="none"/>',
       'videos':'<rect x="26" y="48" width="43" height="25" rx="3"/><path d="m43 53 14 8-14 8Z" fill="white" stroke="none"/>',
@@ -204,10 +232,62 @@ def _home():
         '<rect x="29" y="52" width="8" height="8" rx="1" fill="#73CBF1"/>')
     return _svg(body,defs)
 
+def _recycle_bin(full: bool, compact: bool) -> str:
+    """Open glass bin, with an original dimensional drawing for each state."""
+    defs=(
+        '<linearGradient id="glass" x1="0%" y1="30%" x2="95%" y2="100%">'
+        '<stop stop-color="#D8F4FC" stop-opacity=".85"/>'
+        '<stop offset=".35" stop-color="#9ED7EF" stop-opacity=".38"/>'
+        '<stop offset=".64" stop-color="#DEFBFF" stop-opacity=".48"/>'
+        '<stop offset="1" stop-color="#4F9AC5" stop-opacity=".73"/></linearGradient>'
+        + _grad('rim','#F0FCFF','#9CD5E9','#4E94B8')
+        + _grad('bottom','#95CFEB','#B0ECF8','#4F93BB')
+        + _grad('paper','#FFFFFF','#E9F7FD','#AAC9DB')
+        + _grad('mark','#5BD6FC','#267EB8','#135986')
+    )
+    outline='M20 31C20 24 32 19 48 19s28 5 28 12L69 77c-1 6-10 10-21 10s-20-4-21-10Z'
+    body=_shadow(48,88,25)+(
+        f'<path d="{outline}" fill="url(#glass)" stroke="#518AAC" stroke-width="2.1"/>'
+        '<ellipse cx="48" cy="31" rx="27" ry="11" fill="#287399" opacity=".29"/>'
+        '<ellipse cx="48" cy="77" rx="20" ry="8" fill="url(#bottom)" opacity=".8"/>'
+    )
+    rear_rim=('<path d="M20 30c2-7 15-12 28-12s26 5 28 12" fill="none" stroke="url(#rim)" stroke-width="1.8" opacity=".95"/>')
+    if full:
+        # The papers occlude the back edge of the opening. The front rim
+        # and transparent wall are drawn afterwards, over the papers.
+        body+=rear_rim
+        body+=(
+            '<path d="m25 33-1-12 8-11 13 3 6 14-9 10Z" fill="url(#paper)" stroke="#7BA5C1" stroke-width="1.5"/>'
+            '<path d="m46 32-2-15 9-9 15 3 5 17-11 11Z" fill="url(#paper)" stroke="#7BA5C1" stroke-width="1.5"/>'
+            '<path d="m37 43-5-14 8-12 14-3 9 10 5 16-15 7Z" fill="url(#paper)" stroke="#7BA5C1" stroke-width="1.5"/>'
+            '<path d="m40 17 6 8 8-11m-21 15 13-4 9 5 8-6m-36-3 7 3m20-13 5 6 9-6"'
+            ' fill="none" stroke="#88ACC6" stroke-width="1.4"/>'
+        )
+    else:
+        body+=('<path d="M25 29c5 7 15 9 23 9s18-2 23-9" fill="none" stroke="#C9F0FC" stroke-width="1.6" opacity=".78"/>')
+    # Front wall stays translucent: the empty base or the paper shows through.
+    body+=(
+        '<path d="M20 31c4 7 14 12 28 12s24-5 28-12l-7 46c-1 6-10 10-21 10s-20-4-21-10Z"'
+        ' fill="url(#glass)" stroke="#5998BA" stroke-width="1.5"/>'
+        '<path d="M21 32c3 7 14 12 27 12s24-5 27-12" fill="none" stroke="#F0FCFF" stroke-width="2.2" stroke-linecap="round"/>'
+        '<path d="M27 44l5 31M69 44l-5 31" fill="none" stroke="#F1FDFF" stroke-width="2" opacity=".8" stroke-linecap="round"/>'
+        '<path d="M29 79c5 4 12 6 19 6s14-2 19-6" fill="none" stroke="#D6F8FF" stroke-width="1.6"/>'
+    )
+    if not full:
+        body+=rear_rim
+    if not compact:
+        body+=('<path d="M34 47l3 28M42 46l1 32M55 46l-1 32M62 47l-3 28"'
+               ' fill="none" stroke="#5B9ABD" stroke-width="1" opacity=".52"/>')
+    # Three arrows are rotations of the same original segment.
+    arrow='<path d="M42 52q3-5 9-5h3v-4l8 7-8 7v-4h-3q-4 0-5 2Z" fill="url(#mark)"/>'
+    body+='<g transform="translate(49 62.5) scale(.90) translate(-49 -61)">'+''.join(f'<g transform="rotate({turn} 49 61)">{arrow}</g>' for turn in (0,120,240))+'</g>'
+    return _svg(body,defs)
+
 def _simple_shape(kind,compact):
+    if kind in ('trash','trash-full'):
+        return _recycle_bin(kind=='trash-full',compact)
     bg={
       'recent':('#9FCDF6','#3C8BCB'), 'favorites':('#88BFF8','#2C72D0'),
-      'trash':('#EDF7FB','#9ABACE'), 'trash-full':('#EDF7FB','#9ABACE'),
       'computer':('#78D4FF','#107ABF'), 'laptop':('#78D4FF','#107ABF'),
       'system-disk':('#E5EDF3','#8AABBF'), 'disk':('#E5EDF3','#8AABBF'),
       'usb':('#E9F3F8','#8AAABC'), 'network':('#84CFEF','#2588BE'),
@@ -220,11 +300,6 @@ def _simple_shape(kind,compact):
         body+='<circle cx="48" cy="47" r="32" fill="url(#a)"/><circle cx="48" cy="47" r="25" fill="#F6FBFF"/><path d="M48 27v21l14 10" fill="none" stroke="#368AC6" stroke-width="6" stroke-linecap="round"/>'
     elif kind=='favorites':
         body+='<path d="m48 12 12 25 27 4-20 19 5 27-24-12-24 12 5-27-20-19 27-4Z" fill="url(#a)"/>'
-    elif kind.startswith('trash'):
-        body+=('<path d="M28 34h40l-4 45q-16 6-32 0Z" fill="url(#a)" stroke="#8AA6BB" stroke-width="2"/>'
-              '<path d="M23 30h50v8H23Z" fill="#B9CEDC"/><path d="M38 23h20" stroke="#839BAC" stroke-width="6" stroke-linecap="round"/>'
-              '<path d="M40 47v23M49 47v23M58 47v23" stroke="#92AABB" stroke-width="3"/>')
-        if kind=='trash-full': body+='<path d="m35 44 8-8 11 9 7-5v16H35Z" fill="#F3F8FE" stroke="#B0C3D0" stroke-width="2"/>'
     elif kind in ('computer','laptop'):
         body+=('<rect x="13" y="18" width="70" height="51" rx="5" fill="#B3CBDC"/>'
                '<rect x="17" y="22" width="62" height="42" rx="2" fill="url(#screen)"/>'
@@ -301,15 +376,15 @@ def _app(kind, compact, name=None):
           '<path d="M59 41q-2 14-19 16-11 0-15-6Q30 31 49 32q10 0 10 9Z" fill="#D2F5F8"/>')
         return _svg(body,defs)
     if kind=='files':
-        body=(_shadow()+
-              '<rect x="16" y="17" width="64" height="62" rx="16" fill="#3598E2"/>'+
-              '<path d="M24 35h18l6 7h25v26q0 6-6 6H29q-6 0-6-6Z" fill="url(#a)"/>'+
-              '<path d="M26 42h45" stroke="#FFE6A0" stroke-width="2"/>')
-        return _svg(body,defs)
+        return _folder('folder',compact)
     if kind=='terminal':
-        return _svg(_shadow()+
-           '<rect x="15" y="15" width="66" height="65" rx="15" fill="url(#a)"/>'+
-           '<path d="m29 39 12 11-12 11M47 63h18" fill="none" stroke="#EAF5FF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>'
+        # The silhouette is a real wide terminal window, with a title strip,
+        # not a centered prompt on a generic square app tile.
+        return _svg(_shadow(48,77,32)+
+           '<rect x="10" y="21" width="76" height="54" rx="8" fill="url(#a)"/>'
+           '<path d="M11 33h74" stroke="#BAD5EA" stroke-width="2" opacity=".8"/>'
+           '<circle cx="19" cy="27" r="2" fill="#DCEEFF"/><circle cx="26" cy="27" r="2" fill="#A4C5DE"/>'
+           '<path d="m25 45 9 8-9 8m16 0h19" fill="none" stroke="#EAF5FF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>'
            ,defs)
     if kind=='mail':
         return _svg(_shadow()+
@@ -327,25 +402,56 @@ def _app(kind, compact, name=None):
         return _svg(_shadow()+f'<polygon points="{" ".join(points)}" fill="url(#a)"/>'+
                     '<circle cx="48" cy="48" r="17" fill="#E7F5FF"/>'+
                     '<circle cx="48" cy="48" r="9" fill="#5D9BC7"/>',defs)
-    glyphs={
-      'photos':'<path d="m21 66 18-25 17 18 9-11 14 18Z" fill="#FFFFFF" stroke="none"/><circle cx="65" cy="36" r="6" fill="#FFF3BA" stroke="none"/>',
-      'office':'<path d="M27 27h31v40H27Z"/><path d="M43 37h26v37H43Z"/><path d="M31 35h15M31 46h16M49 52h13M49 62h13"/>',
-      'graphics':'<path d="M23 65q15-45 33-38t17 23q-4 24-29 23Z"/><circle cx="46" cy="38" r="3" fill="#FFF" stroke="none"/><circle cx="60" cy="50" r="3" fill="#FFF" stroke="none"/>',
-      'calculator':'<rect x="26" y="17" width="44" height="62" rx="6"/><rect x="32" y="24" width="32" height="15" rx="3"/><path d="M36 50h7M57 50h7M36 63h7M57 63h7"/>',
-      'calendar':'<rect x="20" y="23" width="56" height="55" rx="7"/><path d="M21 40h54M34 18v13M62 18v13M34 50h8M52 50h9M34 62h8"/>',
-      'editor':'<rect x="26" y="18" width="44" height="62" rx="4"/><path d="M35 35h26M35 45h26M35 55h22M35 65h18"/>',
-      'help':'<circle cx="48" cy="48" r="29"/><path d="M39 37q1-10 12-10t11 10q-1 8-13 13v7M49 66v2"/>',
-      'archive':'<rect x="23" y="21" width="50" height="55" rx="5"/><path d="M44 25v44M40 29h8M40 38h8M40 47h8M40 56h8"/>',
-      'multimedia':'<path d="M29 25 70 48 29 71Z" fill="#FFFFFF" stroke="none"/>',
-      'games':'<path d="M27 42h43q10 0 12 14l2 12q0 10-10 6L59 64H36L21 74q-10 4-10-6l2-12q2-14 14-14Z"/><path d="M28 52h16M36 44v16"/><circle cx="61" cy="51" r="3"/><circle cx="71" cy="59" r="3"/>',
-      'development':'<path d="m38 30-17 18 17 18M58 30l17 18-17 18M55 24 41 74"/>',
-      'utilities':'<path d="M28 27 68 67M68 27 28 67"/><circle cx="28" cy="27" r="8"/><circle cx="68" cy="67" r="8"/>',
-      'science':'<path d="M37 19h22M43 19v26L27 73q-5 7 5 7h32q10 0 5-7L53 45V19M33 64h30"/>',
-      'system':'<circle cx="48" cy="48" r="28" stroke-dasharray="12 6"/><circle cx="48" cy="48" r="12"/>',
+    # Fill the object itself, never a generic backdrop tile. The physical
+    # outline of a photo, calculator or calendar remains part of its silhouette.
+    if kind=='system':
+        return _app('settings',compact)
+    w=6 if compact else 4.5
+    motifs={
+      'photos':(
+        '<rect x="11" y="18" width="74" height="59" rx="8" fill="url(#a)"/>',
+        '<path d="m19 68 20-26 15 18 10-13 13 21Z" fill="#E9FAFF" stroke="none"/>'
+        '<circle cx="65" cy="36" r="6" fill="#FFF1AA" stroke="none"/>'),
+      'graphics':(
+        '<path d="M47 13c24 0 42 13 42 31 0 9-6 15-15 15h-9q-9 0-7 9 2 14-13 14C23 82 8 68 8 49c0-22 16-36 39-36Z" fill="url(#a)"/>',
+        '<circle cx="25" cy="41" r="5" fill="#8CE6EE" stroke="none"/>'
+        '<circle cx="36" cy="27" r="5" fill="#FFF0A2" stroke="none"/>'
+        '<circle cx="55" cy="25" r="5" fill="#FFD4B4" stroke="none"/>'
+        '<circle cx="70" cy="35" r="5" fill="#E7DBFF" stroke="none"/>'),
+      'calculator':(
+        '<rect x="24" y="9" width="48" height="76" rx="9" fill="url(#a)"/>',
+        '<rect x="32" y="18" width="32" height="18" rx="3" fill="#E1F7FF" stroke="none"/>'
+        '<path d="M35 50h6m14 0h6M35 62h6m14 0h6M35 74h6m14 0h6"/>'),
+      'calendar':(
+        '<rect x="14" y="18" width="68" height="66" rx="9" fill="url(#a)"/>',
+        '<path d="M17 38h62" stroke="#E8F7FF" opacity=".8"/>'
+        '<path d="M33 12v18m30-18v18M33 50h8m13 0h8M33 63h8m13 0h8M33 75h8"/>'),
+      'editor':(
+        '<path d="M25 11h34l14 14v54q0 6-6 6H25q-5 0-5-5V17q0-6 5-6Z" fill="url(#a)"/>',
+        '<path d="M58 12v16h14M31 39h28M31 50h28M31 61h28M31 72h17"/>'),
+      'archive':(
+        '<path d="M22 13h39l14 14v51q0 7-7 7H22q-5 0-5-5V18q0-5 5-5Z" fill="url(#a)"/>',
+        '<path d="M60 14v15h13M42 20v47M44 28h7m-7 11h7m-7 11h7"/>'
+        '<rect x="37" y="64" width="11" height="10" rx="2"/>'),
+      'multimedia':('<path d="M28 20q-7-4-7 4v49q0 8 7 4l51-26q6-3 0-6Z" fill="url(#a)"/>',''),
+      'games':(
+        '<path d="M26 35h44q11 0 16 15l4 15q3 13-9 12L61 65H35L15 77Q3 78 6 65l4-15q5-15 16-15Z" fill="url(#a)"/>',
+        '<path d="M22 51h20m-10-10v20"/>'
+        '<circle cx="63" cy="48" r="3" fill="#E5F8FF" stroke="none"/>'
+        '<circle cx="73" cy="57" r="3" fill="#E5F8FF" stroke="none"/>'),
+      'science':(
+        '<path d="M34 14h28v8h-6v22l20 30q4 9-6 9H26q-10 0-6-9l20-30V22h-6Z" fill="url(#a)"/>',
+        '<path d="M28 66h40M36 58h9m8-12h5"/>'),
     }
-    body=_shadow()+ '<rect x="12" y="12" width="72" height="72" rx="19" fill="url(#a)"/>'
-    body += _paths(glyphs[kind],width=(6 if compact else 4.5))
-    return _svg(body,defs)
+    outlines={
+      'development':'<path d="m33 25-23 23 23 23m30-46 23 23-23 23M57 16 39 80"/>',
+      'utilities':'<path d="M23 18a18 18 0 0 0 19 27l28 28a8 8 0 1 0 11-11L53 34a18 18 0 0 0-27-19l12 12-10 10-12-12Z"/>',
+      'help':'<path d="M30 33c1-13 11-20 22-20 13 0 23 9 23 21 0 11-7 15-16 21-6 4-9 8-9 14M50 81v2"/>',
+    }
+    if kind in outlines:
+        return _svg(_paths(outlines[kind],'url(#a)',w+3),defs)
+    shape,glyph=motifs[kind]
+    return _svg(_shadow()+shape+(_paths(glyph,'#EFF9FF',w) if glyph else ''),defs)
 
 # Last-resort app monograms: recognisable and distinct instead of several
 # thousand identical generic "Utilities" tiles. No external brand assets.
@@ -360,14 +466,16 @@ def _fallback_app(name,compact):
              ('#B9E6A1','#70A757'),('#D3DBEC','#758BA6'),('#F4C2A4','#C76F5B'),
              ('#A4DAED','#327DAD'),('#D9C4F9','#8661B8'),('#F3DF99','#BA9949')]
     a,b=palette[digest[0]%len(palette)]
-    # A layer and a clean monogram, visually matching Windows 11 generic UWP apps.
+    # Compatibility aliases keep legible initials, but no colored casing.
+    # A light edge plus a dark keyline keeps the glyph legible on either theme.
     defs=_grad('g',a,b)
-    body=(_shadow()+
-          '<rect x="11" y="11" width="74" height="74" rx="19" fill="url(#g)"/>'+
-          '<path d="M17 26Q19 16 34 16h29" stroke="#FFFFFF" opacity=".24" stroke-width="3" fill="none"/>')
-    # Font is never embedded. On Linux the system can use its installed UI font.
-    body+=f'<text x="48" y="61" text-anchor="middle" font-family="DejaVu Sans,sans-serif" font-size="{34 if len(label)==1 else 29}" font-weight="bold" fill="#FFFFFF">{html.escape(label)}</text>'
+    size=46 if len(label)==1 else 39
+    body=f'<g font-family="DejaVu Sans,sans-serif" font-size="{size}" font-weight="bold" text-anchor="middle" stroke-linejoin="round">'
+    mark=f'<text x="48" y="64">{{}}</text>'
+    body+=f'<g fill="#F2F9FF" stroke="#F2F9FF" stroke-width="5">{mark.format(html.escape(label))}</g>'
+    body+=f'<g fill="url(#g)" stroke="#233D61" stroke-width="1">{mark.format(html.escape(label))}</g></g>'
     return _svg(body,defs)
+
 
 # True line-art system glyphs (no blue round background).
 ACTION_SHAPES={
@@ -506,11 +614,13 @@ def resolve(name: str, category: str) -> str | None:
     if category in ('apps','categories') and name in ('applications-graphics',):return 'photos'
     if category=='mimetypes' and name=='application-pdf':return 'pdf'
     if category=='places' and name in ('folder', 'folder-open'):return name
+    if category=='places' and name=='folder-projects':return 'projects'
     return REVERSE.get(name)
 
 def _symbolic(kind, variant):
     ink='#F4FAFF' if variant=='dark' else '#395674'
     glyphs={
+        'settings':'<path d="M40 11h16l3 11 8 4 11-4 9 14-8 9v8l8 9-9 14-11-4-8 4-3 10H40l-3-10-8-4-11 4-9-14 8-9v-8l-8-9 9-14 11 4 8-4Z"/><circle cx="48" cy="49" r="13"/>',
         'folder':'<path d="M12 34h26l9 9h36l-8 31H19Z"/>',
         'folder-open':'<path d="M12 34h26l9 9h36l-8 31H19Z"/>',
         'documents':'<path d="M20 26h27l8 8h23v40H20Z"/><path d="M33 49h30M33 60h26"/>',
@@ -521,7 +631,7 @@ def _symbolic(kind, variant):
         'desktop':'<rect x="17" y="21" width="62" height="47" rx="4"/><path d="M48 69v10M33 79h30"/>',
         'home':'<path d="M16 46 48 19l32 27M26 43v35h44V43M40 78V55h16v23"/>',
         'trash':'<path d="M31 34h35l-5 43H35ZM25 34h47M39 24h19M43 46v21M55 46v21"/>',
-        'trash-full':'<path d="M31 34h35l-5 43H35ZM25 34h47M39 24h19M43 46v21M55 46v21"/>',
+        'trash-full':'<path d="M31 34h35l-5 43H35ZM25 34h47M39 24h19M41 49l7-7 9 8v15H41Z"/>',
         'computer':'<rect x="17" y="22" width="63" height="43" rx="4"/><path d="M48 66v10M33 76h30"/>',
         'server':'<rect x="30" y="16" width="38" height="63" rx="5"/><path d="M37 38h23M37 57h23"/>',
         'network':'<rect x="13" y="22" width="40" height="33" rx="3"/><rect x="43" y="45" width="40" height="33" rx="3"/>',
@@ -554,7 +664,8 @@ def artwork(name: str,category: str,variant='light',size=96) -> str:
 CORE=[
  ('Cartella','folder','places'),('Aperta','folder-open','places'),
  ('Documenti','folder-documents','places'),('Download','folder-download','places'),
- ('Immagini','folder-pictures','places'),('Musica','folder-music','places'),
+ ('Immagini','folder-pictures','places'),('Progetti','folder-projects','places'),
+ ('Musica','folder-music','places'),
  ('Video','folder-videos','places'),('Desktop','folder-desktop','places'),
  ('Home','user-home','places'),('Pubblica','folder-publicshare','places'),
  ('Recenti','document-open-recent','actions'),('Preferiti','user-bookmarks','places'),

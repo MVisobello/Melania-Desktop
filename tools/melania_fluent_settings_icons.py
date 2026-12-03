@@ -32,7 +32,7 @@ NAMES = {
     "preferences-system-notifications": "notifications",
     "preferences-system-notifications-symbolic": "notifications",
     "applications-other": "apps", "application-x-executable": "apps",
-    "avatar-default": "account",
+    "avatar-default": "account", "avatar-default-symbolic": "account",
     "x-office-calendar": "calendar",
     "battery": "battery", "battery-full": "battery",
     "audio-card": "audio", "audio-volume-high": "audio",
@@ -102,16 +102,18 @@ def artwork(name: str, category: str, variant: str = "light", size: int = 96) ->
     if kind is None:
         return None
     first, last = COLORS[kind]
-    strokes = {"bluetooth", "audio", "locale", "accessibility", "info", "keyboard", "wifi"}
-    stroke = '#F8FBFF' if kind in strokes else '#FFFFFF'
     glyph = SHAPES[kind]
-    # Uniform colored surface with one clean white glyph, not app-name initials.
-    # Smaller icons stay vector and preserve crisp strokes.
-    background = f'<rect x="9" y="9" width="78" height="78" rx="20" fill="url(#tone)"/>'
-    graphic = f'<g fill="none" stroke="{stroke}" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round">{glyph}</g>'
-    # Replace all strokes by a complete readable motif; shapes are not fonts.
+    symbolic = name.endswith("-symbolic") or category == "panel"
+    stroke_width=7 if size <= 24 else 5.5
+    # Standalone vector silhouette. Symbolic controls use just one ink;
+    # regular artwork renders its color in the strokes, never on a plate.
+    if symbolic:
+        stroke="#F5FAFF" if variant=="dark" else "#345273"
+        return ('<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">'
+                f'<g fill="none" stroke="{stroke}" stroke-width="{stroke_width}" stroke-linecap="round" stroke-linejoin="round">{glyph}</g></svg>')
     return ('<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">'
-            '<defs><linearGradient id="tone" x1="0" x2=".7" y1="0" y2="1">'
+            '<defs><linearGradient id="tone" x1="0%" x2="70%" y1="0%" y2="100%" gradientUnits="userSpaceOnUse">'
             f'<stop stop-color="{first}"/><stop offset="1" stop-color="{last}"/>'
             '</linearGradient></defs>'
-            + background + graphic + '</svg>')
+            f'<g fill="none" stroke="#253A57" opacity=".45" stroke-width="{stroke_width+2}" stroke-linecap="round" stroke-linejoin="round">{glyph}</g>'
+            f'<g fill="none" stroke="url(#tone)" stroke-width="{stroke_width}" stroke-linecap="round" stroke-linejoin="round">{glyph}</g></svg>')

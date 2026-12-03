@@ -241,8 +241,16 @@ PYSHOT
 # Match installed artwork in the menu's content area and the populated bar.
 # Measuring contrast in fixed rectangles used to sample only the backdrop
 # when font metrics or grid vs. list layout moved the GTK icon widgets.
+theme_assets="$ROOT/branding/Melania/64x64/apps"
+theme_extension=png
+fluent_assets="$ROOT/dist/melania-fluent-icons/Melania-Fluent-Light/apps/scalable"
+if [[ -f "$ROOT/dist/melania-fluent-icons/Melania-Fluent-Light/index.theme" ]]; then
+  grep -Fxq 'MELANIA_PANEL_ICON_THEME_SELECTED=Melania-Fluent-Light' "$temp/session.log"
+  theme_assets="$fluent_assets"
+  theme_extension=svg
+fi
 python3 "$CHECKOUT/tools/check_labwc_icon_visibility.py" \
-  "$screenshot" "$ROOT/branding/Melania/64x64/apps"
+  "$screenshot" "$theme_assets" "$theme_extension"
 
 # Simulate a transient crash of ONLY the panel started by this isolated
 # Melania supervisor. The compositor, desktop and user applications must

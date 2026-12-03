@@ -39,3 +39,16 @@ The builder never reads the SVG/PNG content in a reference archive; it reads fil
 ## Included sizes
 
 SVG icons can be scaled to any size. For core icons the theme also provides explicit 16, 24, 32, 48, 64, 96, 128, and 256 pixel paths and a simplified small-size treatment. System symbolic icons are distinct in Light and Dark.
+## Colore delle cartelle
+
+In **Impostazioni → Aspetto → Pacchetto di icone → Colore delle cartelle**
+si sceglie separatamente Giallo, Blu, Verde, Viola, Rosso, Arancione o Grigio.
+La configurazione iniziale rimane Aero blu con cartelle gialle.
+La scelta si conserva cambiando tema del desktop o variante Fluent. Le app
+Melania già aperte possono richiedere la riapertura; la scrivania si aggiorna
+durante la sessione. I tre temi Aero di icone precedenti non vengono ricolorati.
+
+Le varianti sono temi freedesktop derivati e possono anche essere installate
+come set utente. Contengono soltanto i disegni di cartelle originariamente
+gialli (incluse quelle aperte e pubbliche). Le cartelle già colorate, le
+icone simboliche, le applicazioni e i due Cestini si ereditano senza modifiche.

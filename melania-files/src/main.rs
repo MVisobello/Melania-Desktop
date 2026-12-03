@@ -4,6 +4,10 @@ mod window_controls;
 mod gio_backend;
 mod gio_remote;
 mod gio_mount;
+mod sidebar_icons;
+mod toolbar_icons;
+use toolbar_icons::ToolbarIcon;
+use sidebar_icons::SidebarIcon;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use melania_transfer as transfer;
@@ -825,11 +829,12 @@ fn repaint_volumes(browser: &Browser) {
         let row=GtkBox::new(Orientation::Horizontal,5);
         let label=mount.name().to_string();
         if let Some(path)=root.path().filter(|p|p.is_dir()){
-            let open=navigation_button_with_icon(&label,path,browser,Some("drive-harddisk-symbolic"));
+            let open=navigation_button(&label,path,browser,SidebarIcon::Disk);
             open.set_hexpand(true);
             row.append(&open);
         } else {
-            let button=Button::with_label(&label);
+            let button = Button::new();
+            button.set_child(Some(&sidebar_row(&label, SidebarIcon::Remote)));
             button.set_hexpand(true);
             button.set_tooltip_text(Some(&root.uri()));
             let uri=root.uri().to_string();
@@ -1501,48 +1506,32 @@ fn navigate(browser: &Browser, target: PathBuf, keep_history: bool) {
     watch_directory(browser);
 }
 
-/// The GTK icon theme resolves these to Melania's compact 16–24 px
-/// vector navigation icons (with the distro icon theme as a fallback).
-fn navigation_icon_button(icon_name: &str, tooltip: &str) -> Button {
-    let button=Button::new();
+fn navigation_icon_button(icon: ToolbarIcon, title: &str, tooltip: &str) -> Button {
+    let button = icon.button(title, tooltip, false);
     button.add_css_class("files-nav-button");
-    let image=Image::from_icon_name(icon_name);
-    image.set_pixel_size(20);
-    button.set_child(Some(&image));
-    button.set_tooltip_text(Some(tooltip));
     button
 }
 
 /// Keep icons for primary commands and readable labels for menu items.
-fn file_command_button(title: &str, icon_name: &str, tooltip: &str, show_label: bool) -> Button {
-    let button=if show_label { Button::with_label(title) } else { Button::from_icon_name(icon_name) };
+fn file_command_button(title: &str, icon: ToolbarIcon, tooltip: &str, show_label: bool) -> Button {
+    let button = icon.button(title, tooltip, show_label);
     button.add_css_class("files-command");
-    if !show_label {button.add_css_class("files-command-icon");}
-    button.set_tooltip_text(Some(tooltip));
+    if !show_label { button.add_css_class("files-command-icon"); }
     button
 }
 
-fn navigation_button_with_icon(label: &str, target: PathBuf, browser: &Browser, forced_icon: Option<&str>) -> Button {
-    let button = Button::new();
+fn sidebar_row(label: &str, icon: SidebarIcon) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 9);
-    // Use the compact, purpose-built symbolic icons in Melania Files' sidebar.
-    // Detailed PNGs remain in the main file grid at larger sizes.
-    let icon_name = if label == "Home" { "user-home-symbolic" }
-        else if label == "Scrivania" { "user-desktop-symbolic" }
-        else if label.contains("Documenti") { "folder-documents-symbolic" }
-        else if label.contains("Immagini") { "folder-pictures-symbolic" }
-        else if label.contains("Download") { "folder-download-symbolic" }
-        else if label.contains("Musica") { "folder-music-symbolic" }
-        else if label.contains("Video") { "folder-videos-symbolic" }
-        else if label.contains("File system") { "drive-harddisk-symbolic" }
-        else { "user-bookmarks-symbolic" };
-    let icon = Image::from_icon_name(forced_icon.unwrap_or(icon_name));
-    icon.set_pixel_size(21);
-    row.append(&icon);
+    row.append(&icon.widget());
     let caption = Label::new(Some(label));
     caption.set_xalign(0.0);
     row.append(&caption);
-    button.set_child(Some(&row));
+    row
+}
+
+fn navigation_button(label: &str, target: PathBuf, browser: &Browser, icon: SidebarIcon) -> Button {
+    let button = Button::new();
+    button.set_child(Some(&sidebar_row(label, icon)));
     let state = browser.clone();
     let target_for_navigation = target.clone();
     button.connect_clicked(move |_| {
@@ -1550,10 +1539,6 @@ fn navigation_button_with_icon(label: &str, target: PathBuf, browser: &Browser, 
     });
     if target.is_dir() { attach_drop(&button, Some(target), browser.clone()); }
     button
-}
-
-fn navigation_button(label: &str, target: PathBuf, browser: &Browser) -> Button {
-    navigation_button_with_icon(label, target, browser, None)
 }
 
 fn repaint_favorites(browser: &Browser) {
@@ -1566,7 +1551,7 @@ fn repaint_favorites(browser: &Browser) {
     for path in browser.bookmarks.borrow().paths().iter() {
         if !path.is_dir() { continue; }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        container.append(&navigation_button_with_icon(&name, path.clone(), browser, Some("user-bookmarks-symbolic")));
+        container.append(&navigation_button(&name, path.clone(), browser, SidebarIcon::Bookmark));
     }
 }
 
@@ -1751,9 +1736,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let toolbar = GtkBox::new(Orientation::Horizontal, 6);
     toolbar.add_css_class("files-toolbar");toolbar.add_css_class("files-win11-navigation");
     // The application icon belongs to the top-level shell, not the location bar.
-    let back = navigation_icon_button("go-previous-symbolic", "Indietro (Alt+←)");
-    let forward = navigation_icon_button("go-next-symbolic", "Avanti (Alt+→)");
-    let up = navigation_icon_button("go-up-symbolic", "Cartella superiore (Alt+↑)");
+    let back = navigation_icon_button(ToolbarIcon::Back, "Indietro", "Indietro (Alt+←)");
+    let forward = navigation_icon_button(ToolbarIcon::Forward, "Avanti", "Avanti (Alt+→)");
+    let up = navigation_icon_button(ToolbarIcon::Up, "Cartella superiore", "Cartella superiore (Alt+↑)");
     let home_button=Button::with_label("Vai alla cartella personale");
     let refresh_button=Button::with_label("Aggiorna (F5)");
     toolbar.append(&back);
@@ -1762,7 +1747,6 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let location=Entry::builder().placeholder_text("Digita un percorso o un indirizzo").build();
     location.set_hexpand(true);
     location.set_width_chars(12);
-    location.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("folder-symbolic"));
     location.add_css_class("files-win11-address");
     let location_switch=gtk::Stack::new();
     location_switch.set_hexpand(true);
@@ -1771,7 +1755,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     location_button.add_css_class("files-location-display");
     location_button.set_tooltip_text(Some("Modifica il percorso (Ctrl+L)"));
     let location_row=GtkBox::new(Orientation::Horizontal,8);
-    location_row.append(&Image::from_icon_name("folder-symbolic"));
+    location_row.append(&ToolbarIcon::Folder.widget(17));
     let location_caption=Label::new(None);
     location_caption.set_xalign(0.0);
     location_caption.set_ellipsize(gtk::pango::EllipsizeMode::Start);
@@ -1780,7 +1764,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     location_row.append(&location_caption);
     location_button.set_child(Some(&location_row));
     location_switch.add_named(&location_button,Some("browse"));
-    location_switch.add_named(&location,Some("edit"));
+    location_switch.add_named(&ToolbarIcon::Folder.field(&location),Some("edit"));
     location_switch.set_visible_child_name("browse");
     let view=location_switch.clone();
     let entry=location.clone();
@@ -1790,10 +1774,9 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let search=Entry::builder().placeholder_text("Cerca nella cartella").build();
     search.set_width_chars(13);
     search.set_max_width_chars(17);
-    search.set_icon_from_icon_name(gtk::EntryIconPosition::Primary,Some("system-search-symbolic"));
     search.add_css_class("files-win11-search");
     search.set_tooltip_text(Some("Cerca nella cartella (Ctrl+F)"));
-    toolbar.append(&search);
+    toolbar.append(&ToolbarIcon::Search.field(&search));
     // Native counterparts of the executable UX Lab's view/inspector controls.
     // They are ordinary GTK widgets; no custom compositor support required.
     let list_view_toggle = gtk::ToggleButton::with_label("Elenco");
@@ -1837,7 +1820,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     new_menu.add_css_class("files-command");
     new_menu.set_tooltip_text(Some("Crea una cartella, un file vuoto o da modello"));
     let new_label = GtkBox::new(Orientation::Horizontal, 6);
-    new_label.append(&Image::from_icon_name("list-add-symbolic"));
+    new_label.append(&ToolbarIcon::Add.widget(19));
     new_label.append(&Label::new(Some("Nuovo")));
     new_menu.set_child(Some(&new_label));
     let new_choices = GtkBox::new(Orientation::Vertical, 6);
@@ -1851,7 +1834,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     sort_menu.add_css_class("files-command");
     sort_menu.set_tooltip_text(Some("Ordina i file"));
     sort_menu.add_css_class("files-command-icon");
-    sort_menu.set_icon_name("view-sort-ascending-symbolic");
+    ToolbarIcon::Sort.menu(&sort_menu, "Ordina");
     let sort_choices = GtkBox::new(Orientation::Vertical, 7);
     sort_choices.add_css_class("files-command-menu");
     let sort_popover = gtk::Popover::new();
@@ -1862,7 +1845,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     view_menu.add_css_class("files-command");
     view_menu.set_tooltip_text(Some("Visualizzazione e dettagli"));
     view_menu.add_css_class("files-command-icon");
-    view_menu.set_icon_name("view-list-symbolic");
+    ToolbarIcon::View.menu(&view_menu, "Visualizzazione");
     let view_choices = GtkBox::new(Orientation::Vertical, 7);
     view_choices.add_css_class("files-command-menu");
     let view_popover = gtk::Popover::new();
@@ -1873,7 +1856,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     more_menu.add_css_class("files-command");
     more_menu.set_tooltip_text(Some("Altre operazioni e strumenti"));
     more_menu.add_css_class("files-command-icon");
-    more_menu.set_icon_name("view-more-symbolic");
+    ToolbarIcon::More.menu(&more_menu, "Altre operazioni");
     let other_choices = GtkBox::new(Orientation::Vertical, 6);
     other_choices.add_css_class("files-command-menu");
     let other_popover = gtk::Popover::new();
@@ -2013,7 +1996,7 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     rename_menu.add_css_class("files-command");
     rename_menu.set_tooltip_text(Some("Rinomina (F2)"));
     rename_menu.add_css_class("files-command-icon");
-    rename_menu.set_icon_name("document-edit-symbolic");
+    ToolbarIcon::Rename.menu(&rename_menu, "Rinomina");
     let rename_choices = GtkBox::new(Orientation::Vertical, 6);
     rename_choices.add_css_class("files-command-menu");
     rename_choices.append(&Label::new(Some("Nuovo nome")));
@@ -2029,10 +2012,10 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     let rename_focus=rename_name.clone();
     rename_popover.connect_map(move |_|{rename_focus.grab_focus();});
 
-    let copy_button=file_command_button("Copia","edit-copy-symbolic","Copia la selezione (Ctrl+C)",false);
-    let cut_button=file_command_button("Taglia","edit-cut-symbolic","Taglia la selezione (Ctrl+X)",true);
-    let paste_button=file_command_button("Incolla","edit-paste-symbolic","Incolla nella cartella (Ctrl+V)",false);
-    let trash_button=file_command_button("Sposta nel Cestino","user-trash-symbolic","Eliminazione recuperabile (Canc)",true);
+    let copy_button=file_command_button("Copia",ToolbarIcon::Copy,"Copia la selezione (Ctrl+C)",false);
+    let cut_button=file_command_button("Taglia",ToolbarIcon::Cut,"Taglia la selezione (Ctrl+X)",true);
+    let paste_button=file_command_button("Incolla",ToolbarIcon::Paste,"Incolla nella cartella (Ctrl+V)",false);
+    let trash_button=file_command_button("Sposta nel Cestino",ToolbarIcon::Trash,"Eliminazione recuperabile (Canc)",true);
     trash_button.add_css_class("files-trash");
     actions.append(&copy_button);
     actions.append(&paste_button);
@@ -2180,25 +2163,20 @@ fn file_tab(start_dir: PathBuf, shared_pending: Rc<RefCell<Option<PendingTransfe
     template_popover.set_child(Some(&template_choices));
     template_menu.set_popover(Some(&template_popover));
     new_choices.append(&template_menu);
-    for (label, dir) in [
-        ("Home", home()),
-        ("Scrivania", xdg_user_directory("DESKTOP", "Desktop")),
-        ("Documenti", xdg_user_directory("DOCUMENTS", "Documents")),
-        ("Immagini", xdg_user_directory("PICTURES", "Pictures")),
-        ("Download", xdg_user_directory("DOWNLOAD", "Downloads")),
-        ("Musica", xdg_user_directory("MUSIC", "Music")),
-        ("Video", xdg_user_directory("VIDEOS", "Videos")),
-        ("File system", PathBuf::from("/")),
+    for (label, dir, icon) in [
+        ("Home", home(), SidebarIcon::Home),
+        ("Scrivania", xdg_user_directory("DESKTOP", "Desktop"), SidebarIcon::Desktop),
+        ("Documenti", xdg_user_directory("DOCUMENTS", "Documents"), SidebarIcon::Documents),
+        ("Immagini", xdg_user_directory("PICTURES", "Pictures"), SidebarIcon::Pictures),
+        ("Download", xdg_user_directory("DOWNLOAD", "Downloads"), SidebarIcon::Download),
+        ("Musica", xdg_user_directory("MUSIC", "Music"), SidebarIcon::Music),
+        ("Video", xdg_user_directory("VIDEOS", "Videos"), SidebarIcon::Video),
+        ("File system", PathBuf::from("/"), SidebarIcon::Disk),
     ] {
-        sidebar.append(&navigation_button(label, dir, &browser));
+        sidebar.append(&navigation_button(label, dir, &browser, icon));
     }
     let open_trash = Button::new();
-    let trash_row = GtkBox::new(Orientation::Horizontal,9);
-    let trash_icon = Image::from_icon_name("user-trash-symbolic");
-    trash_icon.set_pixel_size(22);
-    trash_row.append(&trash_icon);
-    trash_row.append(&Label::new(Some("Cestino")));
-    open_trash.set_child(Some(&trash_row));
+    open_trash.set_child(Some(&sidebar_row("Cestino", SidebarIcon::Trash)));
     open_trash.set_tooltip_text(Some("Visualizza e ripristina file direttamente dal Cestino GIO"));
     let trash_browser=browser.clone();
     open_trash.connect_clicked(move |_| open_trash_window(&trash_browser));
@@ -2942,7 +2920,7 @@ fn append_browser_tab(
     let text = Label::new(Some(title));
     text.set_tooltip_text(Some(&path.display().to_string()));
     let child = file_tab(path, pending, text.clone(), open_remote);
-    append_file_page(notebook,tab_strip,headers,window,text,child,"folder-symbolic",new_button,recently_closed,next_tab_location);
+    append_file_page(notebook,tab_strip,headers,window,text,child,new_button,recently_closed,next_tab_location);
 }
 fn append_remote_tab(
     notebook: &gtk::Notebook,
@@ -2957,7 +2935,7 @@ fn append_remote_tab(
     let title=Label::new(Some("Rete"));
     title.set_tooltip_text(Some(uri));
     let child=gio_remote::create(uri,title.clone());
-    append_file_page(notebook,tab_strip,headers,window,title,child,"folder-symbolic",new_button,recently_closed,next_tab_location);
+    append_file_page(notebook,tab_strip,headers,window,title,child,new_button,recently_closed,next_tab_location);
 }
 /// Shared Nautilus-style tab bar for local and GVfs pages. The GTK Notebook
 /// still owns actual pages, while the compact headerbar renders their handles.
@@ -2971,7 +2949,6 @@ fn append_file_page(
     window: &ApplicationWindow,
     text: Label,
     child: GtkBox,
-    icon_name: &str,
     new_button: &Button,
     recently_closed: &Rc<RefCell<Vec<ClosedFilesTab>>>,
     next_tab_location: &Rc<RefCell<Option<ClosedFilesTab>>>,
@@ -2984,8 +2961,7 @@ fn append_file_page(
     tab_button.add_css_class("files-top-tab-select");
     tab_button.set_hexpand(true);
     let tab_contents = GtkBox::new(Orientation::Horizontal, 7);
-    let icon = Image::from_icon_name(icon_name);
-    icon.set_pixel_size(16);
+    let icon = ToolbarIcon::Folder.widget(16);
     text.set_ellipsize(gtk::pango::EllipsizeMode::End);
     text.set_max_width_chars(17);
     text.set_hexpand(true);
@@ -3335,11 +3311,9 @@ fn create_files_window(app: &Application, explicitly_requested: Option<String>) 
     tab_rail.add_css_class("files-tab-rail");
     tab_rail.append(&tab_scroll);
     tab_rail.append(&add_button);
-    // A readable label avoids a missing-icon square on incomplete icon themes.
-    let network_button=Button::from_icon_name("network-workgroup-symbolic");
+    let network_button=ToolbarIcon::Network.button("Rete e server", "Rete e server SMB/SFTP/WebDAV (GVfs)", false);
     network_button.add_css_class("files-new-tab");
     network_button.add_css_class("files-network-tab");
-    network_button.set_tooltip_text(Some("Rete e server SMB/SFTP/WebDAV (GVfs)"));
     tab_rail.append(&network_button);
     aero_header.pack_start(&tab_rail);
     window.set_titlebar(Some(&aero_header));
@@ -3591,8 +3565,20 @@ fn setup_melania_icon_theme() {
         }
     }
     if let Some(settings)=gtk::Settings::default() {
-        settings.set_property("gtk-icon-theme-name",
-            melania_config::resolved_icon_theme(&prefs));
+        let theme = melania_config::resolved_icon_theme(&prefs);
+        settings.set_property("gtk-icon-theme-name", theme.as_ref());
+    }
+    if std::env::var_os("MELANIA_SMOKE_FOLDER_COLORS").is_some() {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let icons = gtk::IconTheme::for_display(&display);
+            for name in ["folder", "folder-documents", "folder-projects", "folder-download", "user-trash", "user-trash-full"] {
+                let icon = icons.lookup_icon(name, &[], 48, 1, gtk::TextDirection::None,
+                    gtk::IconLookupFlags::empty());
+                if let Some(path) = icon.file().and_then(|file| file.path()) {
+                    eprintln!("MELANIA_FILES_FOLDER_COLOR_LOOKUP {name} {}", path.display());
+                }
+            }
+        }
     }
 }
 

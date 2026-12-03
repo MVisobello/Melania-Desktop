@@ -6,6 +6,9 @@ on:
       - 'tools/melania_fluent_artwork.py'
       - 'tools/melania_office_artwork.py'
       - 'tools/melania_fluent_reference.py'
+      - 'tools/melania_fluent_settings_icons.py'
+      - 'tools/audit_melania_fluent_pixels.py'
+      - 'tests/test_melania_folder_colors.py'
       - 'tools/test_melania_fluent_reference.py'
       - 'tools/build_melania_fluent_themes.py'
       - 'tools/melania_shell_symbolic_icons.py'
@@ -21,6 +24,9 @@ on:
       - 'tools/melania_fluent_artwork.py'
       - 'tools/melania_office_artwork.py'
       - 'tools/melania_fluent_reference.py'
+      - 'tools/melania_fluent_settings_icons.py'
+      - 'tools/audit_melania_fluent_pixels.py'
+      - 'tests/test_melania_folder_colors.py'
       - 'tools/test_melania_fluent_reference.py'
       - 'tools/build_melania_fluent_themes.py'
       - 'tools/melania_shell_symbolic_icons.py'
@@ -55,6 +61,8 @@ jobs:
         run: python3 tools/test_melania_fluent_artwork.py
       - name: Verify Files and Settings remain colorful on the light Start surface
         run: python3 tools/test_melania_fluent_core_contrast.py
+      - name: Verify the independent folder palette and sparse inheritance
+        run: python3 tests/test_melania_folder_colors.py
       - name: Build all variants using the full identifier manifests
         run: |
           set -euo pipefail
@@ -66,8 +74,16 @@ jobs:
           assert report['verified'] is True
           assert report['paths_per_theme'] >= 20000
           assert len(report['themes']) == 3
+          assert len(report['folder_overlays']) == 18
           print(report)
           PY
+      - name: Render and audit every Fluent SVG asset at 24 and 96 pixels
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil python3-cairosvg fonts-dejavu-core
+          /usr/bin/python3 tools/audit_melania_fluent_pixels.py dist/melania-fluent-icons \
+            --report dist/melania-fluent-pixel-audit.json
       - name: Verify isolated installation and symlinks
         env:
           XDG_DATA_HOME: ${{ runner.temp }}/icons-user-data
@@ -83,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist/melania-fluent-icons
-          tar -cf ../Melania-Fluent-Themes.tar Melania-Fluent-Light Melania-Fluent-Dark Melania-Fluent-Light-on-Dark-Panel BUILD-REPORT.json
+          tar -cf ../Melania-Fluent-Themes.tar Melania-Fluent-* BUILD-REPORT.json
           cd ..
           xz -T2 -6 Melania-Fluent-Themes.tar
           ls -lh Melania-Fluent-Themes.tar.xz
@@ -93,4 +109,5 @@ jobs:
           path: |
             dist/Melania-Fluent-Themes.tar.xz
             dist/melania-fluent-icons/BUILD-REPORT.json
+            dist/melania-fluent-pixel-audit.json
           if-no-files-found: error

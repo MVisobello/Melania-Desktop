@@ -99,7 +99,7 @@ fn refresh_theme(window: &ApplicationWindow, root: &GtkBox, header: &HeaderBar, 
     if let Some(settings) = gtk::Settings::default() {
         settings.set_property("gtk-enable-animations", prefs.animations && !prefs.reduce_motion);
         settings.set_property("gtk-application-prefer-dark-theme", prefs.dark_mode);
-        settings.set_property("gtk-icon-theme-name", melania_config::resolved_icon_theme(prefs));
+        settings.set_property("gtk-icon-theme-name", melania_config::resolved_icon_theme(prefs).as_ref());
     }
     for name in ["melania-theme-light", "melania-theme-dark", "melania-theme-aero"] {
         window.remove_css_class(name);
@@ -268,9 +268,6 @@ fn build_ui(
         let mode = match picker.selected() { 0 => "light", 1 => "dark", 2 => "aero", _ => return };
         let p = match save_edit(&prefs_for_theme, |latest| {
             latest.set_appearance_theme(mode);
-            if latest.icon_theme.starts_with("Melania-Fluent-") {
-                latest.icon_theme = if mode == "dark" { "Melania-Fluent-Dark" } else { "Melania-Fluent-Light" }.into();
-            }
         }) {
             Ok(preferences) => preferences,
             Err(e) => { eprintln!("Melania Settings: tema non salvato: {e}"); return; }
@@ -305,21 +302,7 @@ fn build_ui(
         };
         if let Some(settings)=gtk::Settings::default() {
             settings.set_property("gtk-icon-theme-name",
-                melania_config::resolved_icon_theme(&preferences));
-        }
-    });
-    // Keep the visible icon-variant selector synchronized when switching
-    // Light/Dark/Aero, instead of leaving the old Fluent label on screen.
-    let icon_dropdown = icon_variants.clone();
-    let prefs_for_icon_sync = prefs.clone();
-    appearance_picker.connect_selected_notify(move |_| {
-        let index = {
-            let p = prefs_for_icon_sync.borrow();
-            melania_config::ICON_THEMES.iter()
-                .position(|name| *name == p.icon_theme).unwrap_or(0) as u32
-        };
-        if icon_dropdown.selected() != index {
-            icon_dropdown.set_selected(index);
+                melania_config::resolved_icon_theme(&preferences).as_ref());
         }
     });
     let icon_row = GtkBox::new(Orientation::Horizontal, 16);
@@ -331,6 +314,39 @@ fn build_ui(
     icon_row.append(&icon_summary);
     icon_row.append(&icon_variants);
     appearance.append(&icon_row);
+    let colors = melania_config::FolderColor::ALL;
+    let labels = colors.map(melania_config::FolderColor::label);
+    let folder_picker = gtk::DropDown::from_strings(&labels);
+    folder_picker.add_css_class("settings-folder-color-choice");
+    folder_picker.set_selected(colors.iter().position(|color| *color == prefs.borrow().folder_color)
+        .unwrap_or(0) as u32);
+    folder_picker.set_sensitive(melania_config::ICON_THEMES[..3].contains(&prefs.borrow().icon_theme.as_str()));
+    let prefs_for_folders = prefs.clone();
+    let apply_folders = apply_style.clone();
+    folder_picker.connect_selected_notify(move |picker| {
+        let Some(&color) = colors.get(picker.selected() as usize) else { return; };
+        match save_edit(&prefs_for_folders, |latest| latest.folder_color = color) {
+            Ok(preferences) => apply_folders(&preferences),
+            Err(error) => {
+                eprintln!("Impossibile salvare il colore delle cartelle: {error}");
+            }
+        }
+    });
+    let folder_picker_for_theme = folder_picker.clone();
+    let prefs_for_folder_sensitivity = prefs.clone();
+    icon_variants.connect_selected_notify(move |_| {
+        folder_picker_for_theme.set_sensitive(melania_config::ICON_THEMES[..3]
+            .contains(&prefs_for_folder_sensitivity.borrow().icon_theme.as_str()));
+    });
+    let folder_row = GtkBox::new(Orientation::Horizontal, 16);
+    folder_row.add_css_class("settings-card");
+    let folder_summary = GtkBox::new(Orientation::Vertical, 4);
+    folder_summary.set_hexpand(true);
+    folder_summary.append(&text("Colore delle cartelle", "settings-row-title"));
+    folder_summary.append(&text("Solo le cartelle gialle del tema Fluent cambiano. Riapri File per vedere il nuovo colore.", "settings-row-description"));
+    folder_row.append(&folder_summary);
+    folder_row.append(&folder_picker);
+    appearance.append(&folder_row);
     appearance.append(&section("Effetti visivi"));
     appearance.append(&text("Intensità vetro (trasparenza)", "settings-row-title"));
     appearance.append(&text("Trasparenza disponibile; sfocatura GPU nativa in sviluppo, sperimentale nel compositore nested.", "settings-row-description"));
@@ -657,7 +673,7 @@ fn setup_melania_icon_theme() {
     }
     if let Some(settings)=gtk::Settings::default() {
         settings.set_property("gtk-icon-theme-name",
-            melania_config::resolved_icon_theme(&prefs));
+            melania_config::resolved_icon_theme(&prefs).as_ref());
     }
 }
 

@@ -25,6 +25,7 @@ pub struct Preferences {
     pub high_contrast: bool,
     /// Icon family used by every Melania GTK process (never changes host GTK).
     pub icon_theme: String,
+    pub folder_color: FolderColor,
     /// Panel geometry; these preferences affect only the Melania layer shell.
     pub panel_height: u16,
     pub panel_position: String,
@@ -44,7 +45,7 @@ impl Default for Preferences {
         snap_windows: true, preview_windows: true,
         do_not_disturb: false, blur_strength: 70, workspace_count: 4,
         group_windows: false, reduce_motion: false, high_contrast: false,
-        icon_theme: "Melania-Fluent-Light".into(),
+        icon_theme: "Melania-Fluent-Light".into(), folder_color: FolderColor::Yellow,
         panel_height: 52, panel_position: "bottom".into(),
         panel_auto_hide: false, panel_centered_apps: false, show_battery_percentage: false, panel_opacity: 94,
         desktop_wallpaper: String::new(), desktop_wallpaper_fit: "cover".into(),
@@ -65,6 +66,48 @@ pub const ICON_THEMES: [&str; 6] = [
     "Melania-Fluent-Light", "Melania-Fluent-Dark", "Melania-Fluent-Light-on-Dark-Panel",
     "Melania-Light", "Melania-Dark", "Melania-Light-on-Dark-Panel"
 ];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FolderColor {
+    #[default]
+    Yellow,
+    Blue,
+    Green,
+    Violet,
+    Red,
+    Orange,
+    Grey,
+}
+
+impl FolderColor {
+    pub const ALL: [Self; 7] = [Self::Yellow, Self::Blue, Self::Green, Self::Violet,
+        Self::Red, Self::Orange, Self::Grey];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Yellow => "yellow", Self::Blue => "blue", Self::Green => "green",
+            Self::Violet => "violet", Self::Red => "red", Self::Orange => "orange",
+            Self::Grey => "grey",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Yellow => "Giallo (predefinito)", Self::Blue => "Blu", Self::Green => "Verde",
+            Self::Violet => "Viola", Self::Red => "Rosso", Self::Orange => "Arancione",
+            Self::Grey => "Grigio",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|shade| shade.id() == id)
+    }
+
+    fn overlay(self, theme: &str) -> Option<String> {
+        (self != Self::Yellow && ICON_THEMES[..3].contains(&theme))
+            .then(|| format!("{theme}-folders-{}", self.id()))
+    }
+}
+
 /// The bundled theme is added to GTK's per-process icon search paths.
 /// Installed user icon themes remain discoverable in ~/.local/share/icons.
 pub fn bundled_icon_paths() -> Vec<PathBuf> {
@@ -96,6 +139,9 @@ pub fn bundled_icon_paths() -> Vec<PathBuf> {
 }
 pub fn icon_theme_available(name: &str) -> bool {
     if !ICON_THEMES.contains(&name) {return false;}
+    installed_icon_theme(name)
+}
+fn installed_icon_theme(name: &str) -> bool {
     if bundled_icon_paths().iter().any(|p|p.join(name).join("index.theme").is_file()) {
         return true;
     }
@@ -104,8 +150,13 @@ pub fn icon_theme_available(name: &str) -> bool {
             .map(|h|PathBuf::from(h).join(".local/share")));
     user.is_some_and(|base|base.join("icons").join(name).join("index.theme").is_file())
 }
-pub fn resolved_icon_theme(prefs:&Preferences) -> &str {
-    if icon_theme_available(&prefs.icon_theme) {&prefs.icon_theme}
+pub fn resolved_icon_theme(prefs:&Preferences) -> std::borrow::Cow<'_, str> {
+    if icon_theme_available(&prefs.icon_theme) {
+        if let Some(overlay) = prefs.folder_color.overlay(&prefs.icon_theme) {
+            if installed_icon_theme(&overlay) { return overlay.into(); }
+        }
+        prefs.icon_theme.as_str().into()
+    }
     // Never silently fall back to the previous glossy Aero family when the
     // selected Fluent theme has not yet been installed. Adwaita is a coherent
     // standard GTK fallback; explicit legacy icon choices remain available.
@@ -113,9 +164,9 @@ pub fn resolved_icon_theme(prefs:&Preferences) -> &str {
         dir.join("Melania-Preview/index.theme").is_file()) {
         // The compiled artifact carries the original Start, Files, Settings
         // and tray icons. Use this *only* when a preferred full theme is absent.
-        "Melania-Preview"
+        "Melania-Preview".into()
     }
-    else {"Adwaita"}
+    else {"Adwaita".into()}
 }
 impl Preferences {
     /// The three mutually exclusive Melania interface themes. Legacy config
@@ -161,6 +212,7 @@ impl Preferences {
                 "reduce_motion" => if let Some(b) = as_bool() { prefs.reduce_motion = b },
                 "high_contrast" => if let Some(b) = as_bool() { prefs.high_contrast = b },
                 "icon_theme" if ICON_THEMES.contains(&v) => prefs.icon_theme = v.to_string(),
+                "folder_color" => if let Some(color) = FolderColor::from_id(v) { prefs.folder_color = color; },
                 "panel_height" => if let Ok(n)=v.parse::<u16>() {
                     if (52..=96).contains(&n){prefs.panel_height=n;}
                 },
@@ -185,10 +237,10 @@ impl Preferences {
         prefs
     }
     pub fn to_text(&self) -> String { format!(
-        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\n",
+        "# Melania Desktop preferences v1\ndark_mode={}\naero_glass={}\nanimations={}\nsnap_windows={}\npreview_windows={}\ndo_not_disturb={}\nblur_strength={}\nworkspace_count={}\ngroup_windows={}\nreduce_motion={}\nhigh_contrast={}\nicon_theme={}\nfolder_color={}\npanel_height={}\npanel_position={}\npanel_auto_hide={}\npanel_centered_apps={}\nshow_battery_percentage={}\npanel_opacity={}\ndesktop_wallpaper={}\ndesktop_wallpaper_fit={}\ndesktop_show_icons={}\n",
         self.dark_mode, self.aero_glass, self.animations, self.snap_windows,
         self.preview_windows, self.do_not_disturb, self.blur_strength, self.workspace_count,
-        self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme,
+        self.group_windows, self.reduce_motion, self.high_contrast, self.icon_theme, self.folder_color.id(),
         self.panel_height, self.panel_position, self.panel_auto_hide, self.panel_centered_apps,
         self.show_battery_percentage, self.panel_opacity,
         self.desktop_wallpaper, self.desktop_wallpaper_fit, self.desktop_show_icons)
@@ -401,5 +453,36 @@ mod tests {
         p.write_to(&path).unwrap();
         assert_eq!(Preferences::read_from(&path).unwrap(), p);
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod folder_color_tests {
+    use super::{FolderColor, Preferences};
+
+    #[test]
+    fn old_configs_keep_yellow_and_aero_is_default() {
+        let defaults = Preferences::from_text("");
+        assert_eq!(defaults.appearance_theme(), "aero");
+        assert_eq!(defaults.folder_color, FolderColor::Yellow);
+        assert_eq!(FolderColor::Yellow.overlay(&defaults.icon_theme), None);
+        assert_eq!(Preferences::from_text("folder_color=../../test").folder_color, FolderColor::Yellow);
+    }
+
+    #[test]
+    fn palette_survives_reload_and_appearance_changes() {
+        for color in FolderColor::ALL {
+            let mut prefs = Preferences::from_text(&format!("folder_color={}", color.id()));
+            for appearance in ["aero", "dark", "light"] {
+                assert!(prefs.set_appearance_theme(appearance));
+                let roundtrip = Preferences::from_text(&prefs.to_text());
+                assert_eq!(roundtrip.folder_color, color);
+                assert_eq!(roundtrip.appearance_theme(), appearance);
+                assert_eq!(roundtrip.icon_theme, "Melania-Fluent-Light");
+            }
+        }
+        assert_eq!(FolderColor::Green.overlay("Melania-Fluent-Dark").as_deref(),
+                   Some("Melania-Fluent-Dark-folders-green"));
+        assert_eq!(FolderColor::Green.overlay("Melania-Dark"), None);
     }
 }

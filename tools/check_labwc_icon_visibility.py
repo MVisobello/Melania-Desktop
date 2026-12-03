@@ -5,6 +5,7 @@ Font metrics (and Start's grid/list variants) move the icon centers. Search
 the menu body, not the footer or taskbar, for opaque pixels matching the actual
 bundled artwork at GTK icon sizes. Then independently verify Files in the bar.
 """
+import ctypes as C
 from pathlib import Path
 import sys
 
@@ -58,14 +59,50 @@ def find_icon(image, icon, area, sizes):
     return None
 
 
-def verify(image, assets):
+def load_artwork(path):
+    if path.suffix == ".png":
+        with Image.open(path) as image:
+            return image.convert("RGBA")
+    # Use the same SVG loader used by GTK instead of assuming that the
+    # product's Fluent SVG and the standalone preview PNG share their pixels.
+    pixbuf = C.CDLL("libgdk_pixbuf-2.0.so.0")
+    gobject = C.CDLL("libgobject-2.0.so.0")
+    load = pixbuf.gdk_pixbuf_new_from_file_at_scale
+    load.argtypes = [C.c_char_p, C.c_int, C.c_int, C.c_int, C.c_void_p]
+    load.restype = C.c_void_p
+    ptr = load(bytes(path), 96, 96, 1, None)
+    if not ptr:
+        raise ValueError(f"Unable to rasterize {path}")
+    unref = gobject.g_object_unref
+    unref.argtypes = [C.c_void_p]
+    unref.restype = None
+
+    def get(name, restype=C.c_int):
+        fn = getattr(pixbuf, "gdk_pixbuf_get_" + name)
+        fn.argtypes = [C.c_void_p]
+        fn.restype = restype
+        return fn(ptr)
+
+    try:
+        w, h, stride, channels = (get(k) for k in ("width", "height", "rowstride", "n_channels"))
+        assert channels in (3, 4), channels
+        data = C.string_at(get("pixels", C.c_void_p), stride * (h - 1) + w * channels)
+        mode = "RGBA" if channels == 4 else "RGB"
+        # The loader need not allocate padding after its last row.
+        data += bytes(stride - w * channels)
+        return Image.frombytes(mode, (w, h), data, "raw", mode, stride, 1).convert("RGBA")
+    finally:
+        unref(ptr)
+
+
+def verify(image, assets, extension="png"):
     # This isolated Xvfb test still uses a 1280x800 capture. labwc's output
     # may be smaller (e.g. 1024x768); keep search away from its blank margins.
     assert image.width >= 1024 and image.height >= 720, image.size
     body = (12, 322, 515, 645)
     bar = (48, 702, 512, 800)
     images = {
-        name: Image.open(assets / f"org.melaniadesktop.{name}.png").convert("RGBA")
+        name: load_artwork(assets / f"org.melaniadesktop.{name}.{extension}")
         for name in ("Files", "Settings")
     }
     files = find_icon(image, images["Files"], body, START_SIZES)
@@ -86,7 +123,7 @@ def verify(image, assets):
 
 if __name__ == "__main__":
     with Image.open(sys.argv[1]) as screenshot:
-        files, settings, running = verify(screenshot.convert("RGB"), Path(sys.argv[2]))
+        files, settings, running = verify(screenshot.convert("RGB"), Path(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "png")
     print(f"MELANIA_LABWC_START_FILES_ICON_MATCH={files}")
     print(f"MELANIA_LABWC_START_SETTINGS_ICON_MATCH={settings}")
     print(f"MELANIA_LABWC_RUNNING_FILES_ICON_MATCH={running}")

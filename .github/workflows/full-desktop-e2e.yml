@@ -5,6 +5,9 @@ on:
     paths:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
+      - scripts/smoke-folder-colors-wayland.sh
+      - tools/build_melania_fluent_themes.py
+      - melania-config/**
       - scripts/check-real-desktop-preview.py
       - tests/test_full_desktop_ci.py
       - melania-compositor/**
@@ -20,6 +23,9 @@ on:
     paths:
       - .github/workflows/full-desktop-e2e.yml
       - scripts/smoke-full-desktop-wayland.sh
+      - scripts/smoke-folder-colors-wayland.sh
+      - tools/build_melania_fluent_themes.py
+      - melania-config/**
       - scripts/check-real-desktop-preview.py
       - tests/test_full_desktop_ci.py
       - melania-compositor/**
@@ -51,8 +57,9 @@ jobs:
       - name: Install real X11/Wayland desktop testing libraries
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          apt_retry=(-o Acquire::Retries=2 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25)
+          sudo apt-get "${apt_retry[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_retry[@]}" install -y --no-install-recommends \
             build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev \
             libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
             libx11-dev libudev-dev libdbus-1-dev libinput-dev \
@@ -71,6 +78,33 @@ jobs:
           done
           bash -n scripts/smoke-full-desktop-wayland.sh
           python3 -m unittest discover -s tests -p test_full_desktop_ci.py -v
+      - name: Verify the Aero default and independent palette on the actual desktop
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          set -euo pipefail
+          cargo test -p melania-config
+          cargo test -p melania-files sidebar_icons::tests
+          cargo test -p melania-files toolbar_icons::tests
+          python3 tools/build_melania_fluent_themes.py --output dist/melania-fluent-icons
+          for color in yellow green; do
+            xvfb-run -a -s '-screen 0 1280x800x24' \
+              dbus-run-session -- bash scripts/smoke-folder-colors-wayland.sh "$color"
+          done
+          python3 - <<'PYPIXELS'
+          from PIL import Image
+          from pathlib import Path
+          root = Path('reports/folder-colors')
+          def green(path):
+              im = Image.open(path).convert('RGB')
+              return sum(g > r+22 and g > b+22 and 95 < g < 240 for r,g,b in im.getdata())
+          y, g = (root / f'file-{c}.bmp' for c in ('yellow', 'green'))
+          assert green(g) > green(y) + 10, (green(y), green(g))
+          print('PASS: distinctly more green pixels inside the actual Files window')
+          PYPIXELS
+          # The step's scoped asset tree is not reused by the existing smoke.
+          mv dist/melania-fluent-icons "${RUNNER_TEMP}/folder-colors-fluent"
       - name: Full real nested desktop, actual window pixels, input and clean quit
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -105,4 +139,5 @@ jobs:
             reports/melania-real-desktop-preview.json
             reports/wayland-full-*.log
             reports/full-desktop-e2e.log
+            reports/folder-colors/
           if-no-files-found: warn

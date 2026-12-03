@@ -18,7 +18,7 @@ class ExplorerChrome(unittest.TestCase):
 
     def test_path_has_short_reading_view_and_editable_full_path(self):
         for marker in ('location_switch.add_named(&location_button,Some("browse"))',
-                       'location_switch.add_named(&location,Some("edit"))',
+                       'location_switch.add_named(&ToolbarIcon::Folder.field(&location),Some("edit"))',
                        'location_caption.set_ellipsize(gtk::pango::EllipsizeMode::Start)',
                        'begin_location_edit(&location_edit,&do_location)',
                        'if key!=gdk::Key::Escape',
@@ -42,6 +42,15 @@ class ExplorerChrome(unittest.TestCase):
         self.assertNotIn("actions.append(&trash_button)",FILES)
         self.assertNotIn("toolbar.append(&refresh_button)",FILES)
         self.assertIn("files-command-icon",CSS)
+
+    def test_toolbar_draws_distinct_vector_icons_without_theme_lookup(self):
+        module = (ROOT / "melania-files/src/toolbar_icons.rs").read_text()
+        for name in ("Copy", "Cut", "Paste", "Rename", "Sort", "View", "More", "Search"):
+            self.assertIn(f"ToolbarIcon::{name}", FILES)
+            self.assertIn(f"Self::{name} =>", module)
+        self.assertIn('set_accessible_label(&button, label)', module)
+        self.assertIn("overlay.set_child(Some(entry))", module)
+        self.assertNotIn("Image::from_icon_name", module)
 
     def test_tabs_keep_existing_shared_window_actions(self):
         self.assertIn("files-win11-header",FILES)
