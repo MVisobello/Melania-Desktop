@@ -583,6 +583,7 @@ run_direct_shm_only_probe() (
   MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
   MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
   MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_READY_WAKE_QEMU=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
   MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
   MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
@@ -598,6 +599,8 @@ run_direct_shm_only_probe() (
     sleep .05
   done
   [[ -n "$socket" ]] || fatal 'direct_SHM_server_not_ready'
+  # Let the bridge enter its slow wait before connecting the real client.
+  sleep 1
   MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
   MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM WAYLAND_DISPLAY="$socket" \
     timeout --signal=TERM --kill-after=2s 70s "$client" > "$dir/client.log" 2>&1 ||
@@ -628,6 +631,8 @@ run_direct_shm_only_probe() (
     grep -Fqx 'MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true' "$dir/server.log" ||
     fatal 'direct_SHM_missing_GPU_pair_or_rollback'
+  grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
+    fatal 'direct_SHM_missing_real_socket_readiness'
   verify_persistent_exit_order "$dir/server.log"
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
 )
