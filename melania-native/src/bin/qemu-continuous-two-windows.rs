@@ -33,6 +33,7 @@ struct Client {
     saw_focus_a:bool,
     saw_alt_f4_close_a:bool,
     output_mode_received:bool,
+    dmabuf_advertised:bool,
     xdg_acked:bool,
     buffer_released:bool,
     frame_done_count:u32,
@@ -53,6 +54,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
                 "wl_output"=>state.output=Some(registry.bind(name,version.min(3),qh,())),
                 "wl_seat"=>state.seat=Some(registry.bind(name,version.min(7),qh,())),
+                "zwp_linux_dmabuf_v1"=>state.dmabuf_advertised=true,
                 _=>{}
             }
         }
@@ -239,6 +241,7 @@ fn main()->Result<(),Box<dyn Error>> {
     let qh=queue.handle();
     let _registry=connection.display().get_registry(&qh,());
     let mut state=Client::default();
+    let direct_shm_only=std::env::var("MELANIA_QEMU_EXPECT_SHM_ONLY_GPU").as_deref()==Ok("YES_QEMU_VM");
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     state.alt_tab_probe=std::env::var("MELANIA_QEMU_ALT_TAB_CLIENT")
@@ -260,6 +263,9 @@ fn main()->Result<(),Box<dyn Error>> {
         state.combined_probe;
     queue.roundtrip(&mut state)?;
     queue.roundtrip(&mut state)?;
+    if direct_shm_only && state.dmabuf_advertised {
+        return Err("SHM-only GPU session unexpectedly advertised DMA-BUF".into());
+    }
     if !state.output_mode_received {
         return Err("two-window continuous client did not see VM 1280x800 output".into());
     }
@@ -403,7 +409,7 @@ fn main()->Result<(),Box<dyn Error>> {
         // The same disposable VM runs Stage48 before Stage49. Use a distinct
         // source filename in the reopen scenario: create_new must not
         // overwrite earlier client-owned wl_shm fixtures.
-        let path=if vt_hold {
+        let path=if vt_hold || direct_shm_only {
             format!("/run/melania-native-qemu/dual-vt-client-{}-{index}.bgra",std::process::id())
         } else if state.combined_probe {
             format!("/run/melania-native-qemu/combined-tab-client-{index}.bgra")
@@ -426,7 +432,7 @@ fn main()->Result<(),Box<dyn Error>> {
             format!("/run/melania-native-qemu/continuous-two-client-{index}.bgra")
         };
         let mut file=OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
-        if vt_hold { std::fs::remove_file(&path)?; }
+        if vt_hold || direct_shm_only { std::fs::remove_file(&path)?; }
         file.write_all(&pixels)?;
         file.sync_all()?;
         let pool=shm.create_pool(file.as_fd(),pixels.len() as i32,&qh,());
@@ -667,6 +673,12 @@ fn main()->Result<(),Box<dyn Error>> {
         connection.flush()?;
         println!("MELANIA_NATIVE_MANAGED_MINIMIZE_CLIENT_KMS14_PASS=true");
         std::io::stdout().flush()?;
+    }
+    if direct_shm_only {
+        if state.dmabuf_advertised {
+            return Err("SHM-only GPU session advertised DMA-BUF during presentation".into());
+        }
+        println!("MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true");
     }
     println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_12_FRAMES_PASS=true");
     if managed_role_pixels {

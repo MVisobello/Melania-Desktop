@@ -81,3 +81,11 @@ path uses this plan, checks the exact rebuilt texture keys and revalidates
 kernel master and routing before replacing the renderer and layout. Its
 later scanout is a context-recreation check on the **same lease**, not direct
 retained-window replay across a VT switch.
+
+The independent `direct-shm-only` diagnostic isolates the next prerequisite.
+The compositor routes each XDG window's owned SHM upload through the retained
+GBM renderer without enabling the legacy client DMA-BUF mode. The Wayland
+client checks the registry throughout the run; the GBM worker also rejects
+DMA-BUF texture updates. The test requires the two fixture colors in the bound
+GBM target and real KMS, unique callbacks and verified release of each role slot
+at retirement. No VT switch is asserted by this diagnostic.
