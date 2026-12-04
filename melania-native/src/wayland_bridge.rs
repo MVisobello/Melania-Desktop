@@ -99,7 +99,7 @@ use melania_native::snap_shortcuts::{SnapKeyHandler,SnapKeyAction};
 use smithay::utils::Rectangle;
 use melania_native::keyboard_window_cycle::{KeyboardWindowCycle,ShortcutResult};
 use melania_native::focus_follows_pointer::{HoverFocusGate,should_focus_on_motion};
-use signal_hook::consts::signal::{SIGINT,SIGTERM};
+use signal_hook::consts::signal::{SIGINT,SIGTERM,SIGUSR1};
 
 /// Publish a QEMU-only post-DRM-ACK receipt atomically. The Wayland test
 /// client polls for the final path: writing there directly lets it observe an
@@ -166,7 +166,19 @@ impl ClientData for BridgeClientState {
     }
 }
 
+/// One prepared handoff only. An unsolicited pause or GPU change remains
+/// fatal; this does not enable native login or general-purpose VT recovery.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PreparedVt { Off, Armed, AwaitPause, Paused, Reacquire, FirstScanout, Complete, Failed }
+
+impl PreparedVt {
+    fn blocks_input(self)->bool {
+        !matches!(self, Self::Off | Self::Armed | Self::Complete)
+    }
+}
+
 struct BridgeState {
+    prepared_vt:PreparedVt,
     compositor: CompositorState,
     native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     native_xwm:Option<smithay::xwayland::X11Wm>,
@@ -4922,6 +4934,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Continue dispatching seat/udev events during shutdown, not user input.
     // No new WM action or pixel request may race the final KMS receipt.
     if state.persistent_stop_pending() {return;}
+    if state.prepared_vt.blocks_input() {return;}
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
@@ -5747,6 +5760,28 @@ fn verify_live_presentation(
     Ok(())
 }
 
+type VtRoute = (
+    melania_native::native_output_topology::NativeOutputTopology,
+    Vec<melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+);
+
+/// Borrow the registered FD without constructing a DrmDeviceFd wrapper,
+/// which can take/drop master. This route check never changes KMS state.
+fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
+    use std::os::fd::{AsFd,BorrowedFd};
+    struct Readback<'a>(&'a OwnedFd);
+    impl AsFd for Readback<'_> {
+        fn as_fd(&self)->BorrowedFd<'_> {self.0.as_fd()}
+    }
+    impl drm::Device for Readback<'_> {}
+    impl drm::control::Device for Readback<'_> {}
+    let fd=owner.live_fd()?;
+    if !qemu_is_drm_master(fd) {return Err("prepared VT requires live DRM master".into());}
+    let route=melania_native::native_output_topology::inspect_stable_active_outputs_with_timings(&Readback(fd))?;
+    route.0.single_active()?;
+    Ok(route)
+}
+
 /// Resources that belong to one rendering transport generation. Build them
 /// completely before installing any of them in the Wayland bridge.
 type EmbeddedKmsJoin = std::thread::JoinHandle<Result<(),String>>;
@@ -5793,6 +5828,11 @@ fn stage_embedded_kms(
 pub fn run() -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
+    let prepared_vt_enabled=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("bad isolated prepared VT opt-in".into()),
+    };
     let (mut session,notifier)=LibSeatSession::new()?;
     let seat_name=session.seat();
     // Like a production Smithay backend, monitor DRM devices through the
@@ -5892,6 +5932,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         continuous_worker:None,continuous_inflight:None,
         continuous_presentation_token:None,
         continuous_submission_failure:Default::default(),
+        prepared_vt:if prepared_vt_enabled {PreparedVt::Armed} else {PreparedVt::Off},
         native_presentation_guard:NativePresentationGuard::default(),
         continuous_client_ledger:if std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE")
             .as_deref()==Ok("YES_QEMU_VM") ||
@@ -6096,10 +6137,19 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // Clones share the SAME libinput context: the udev GPU-loss handler
     // must actually suspend it, not just ignore subsequent input events.
     let mut udev_input_context=context.clone();
+    let mut resume_input_context=context.clone();
     events.handle().insert_source(backend,|event,_,state|handle_input(state,event))?;
     events.handle().insert_source(notifier,move |event,_,state|{
         match event {
             SessionEvent::PauseSession=>{
+                state.prepared_vt=match state.prepared_vt {
+                    PreparedVt::Off=>PreparedVt::Off,
+                    PreparedVt::AwaitPause=>{
+                        println!("MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true");
+                        PreparedVt::Paused
+                    },
+                    _=>PreparedVt::Failed,
+                };
                 // Poison rendering BEFORE any Wayland focus/selection change.
                 state.native_presentation_guard.revoke();
                 revoke_client_dmabuf_gpu(state);
@@ -6119,7 +6169,17 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 context.suspend();
             },
             SessionEvent::ActivateSession=>{
-                // This QEMU bridge has NO complete DRM/GBM/VT re-acquisition.
+                if state.prepared_vt==PreparedVt::Paused {
+                    // Smithay has observed libseat enable. No input or client
+                    // work until reacquisition and a new kernel scanout.
+                    state.prepared_vt=PreparedVt::Reacquire;
+                    return;
+                }
+                if state.prepared_vt.blocks_input() {
+                    state.prepared_vt=PreparedVt::Failed;
+                    return;
+                }
+                // Outside the prepared CPU trial, this bridge has NO complete DRM/GBM/VT re-acquisition.
                 // libseat reactivation alone cannot restore keyboard focus,
                 // thaw libinput, or re-enable rendering after a revoked KMS
                 // epoch. Keep the whole session inactive until safe teardown.
@@ -6180,6 +6240,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let reason=state.gpu_watch.observe(&change);
         state.lifecycle.on_udev(event);
         if let Some(reason)=reason {
+            if state.prepared_vt!=PreparedVt::Off {
+                state.prepared_vt=PreparedVt::Failed;
+            }
             let canceled_drain=state.persistent_stop_pending() &&
                 state.continuous_inflight.is_some();
             // Revoke BEFORE KMS transport teardown. The outer error branch
@@ -6402,6 +6465,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     }
     // Never register native login or run outside the existing disposable
     // VM + dedicated VT guard in main.rs/receiver.
+    let prepare_vt=Arc::new(AtomicBool::new(false));
+    if prepared_vt_enabled {
+        if !persistent_kms || !integrated_kms || client_dmabuf_probe ||
+           std::env::var_os("MELANIA_NATIVE_GPU_WAYLAND_KMS").is_some() ||
+           direct_gpu || explicit_sync_probe || state.dynamic_window_mode ||
+           state.multi_window_mode || trusted_ime_pid.is_some() ||
+           std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some() ||
+           std::env::var_os("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").is_some() {
+            return Err("prepared VT proof needs an isolated single SHM persistent KMS client".into());
+        }
+        signal_hook::flag::register(SIGUSR1,Arc::clone(&prepare_vt))?;
+    }
     if persistent_kms {
         for signal in [SIGINT,SIGTERM] {
             signal_hook::flag::register(signal,shutdown_flag.clone())?;
@@ -6440,6 +6515,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // startup output must join the embedded presenter before libseat closes
     // the original DRM descriptor; not just errors in the dispatch loop.
     let run_result=(||->Result<(),Box<dyn Error>> {
+    let mut vt_baseline=None;
+    let mut vt_client=None;
+    let mut vt_deadline=None;
     if integrated_kms {
         if !session.is_active() || !state.lifecycle.seat_active() {
             return Err("cannot acquire QEMU DRM card from an inactive libseat session".into());
@@ -6452,6 +6530,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .ok_or("integrated KMS requires a seat-discovered DRM primary device")?;
         integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
+        if prepared_vt_enabled {
+            vt_baseline=Some((owner.identity(),read_vt_route(owner)?));
+        }
         println!("MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true");
         println!("MELANIA_NATIVE_SEAT_DRM_CARD={}",card_path.display());
         if client_dmabuf_probe {
@@ -6640,6 +6721,94 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // The drain re-dispatches seat/udev and validates the real lease
         // before consuming any ACK. Do not process new Wayland work first.
         if state.persistent_stop_pending() {break;}
+        if prepared_vt_enabled {
+            if state.prepared_vt==PreparedVt::Failed ||
+               vt_deadline.is_some_and(|deadline| Instant::now()>=deadline) {
+                return Err("prepared VT transition was revoked or timed out".into());
+            }
+            if prepare_vt.swap(false,Ordering::Relaxed) {
+                if state.prepared_vt!=PreparedVt::Armed ||
+                   state.continuous_frame_count!=1 || state.frame_callback_count!=1 ||
+                   state.continuous_inflight.is_some() ||
+                   state.continuous_client_ledger.waiting_len()!=0 ||
+                   state.multi_scene.window_count()!=1 ||
+                   state.known_window_surfaces.live_count()!=1 {
+                    return Err("prepared VT requires an idle client with a verified first SHM frame".into());
+                }
+                vt_client=Some(state.known_window_surfaces.get(1)
+                    .cloned().ok_or("prepared VT missing retained SHM surface")?);
+                integrated_drm.as_ref().ok_or("prepared VT missing old lease")?.live_fd()?;
+                state.prepared_vt=PreparedVt::AwaitPause;
+                state.native_presentation_guard.revoke();
+                revoke_wayland_input_for_lost_seat(&mut state);
+                state.render_scheduler.set_seat_active(false);
+                state.continuous_redraw.set_seat_active(false);
+                resume_input_context.suspend();
+                state.continuous_worker.take();
+                // Do this on the ORIGINAL active VT, before asking the
+                // kernel to switch and libseat to relinquish DRM master.
+                integrated_thread.take().ok_or("prepared VT missing old presenter")?.join()
+                    .map_err(|_|"prepared VT old presenter panicked")?
+                    .map_err(|error|format!("prepared VT rollback failed: {error}"))?;
+                let mut owner=integrated_drm.take().ok_or("prepared VT missing old lease after join")?;
+                let (_,route)=vt_baseline.as_ref().ok_or("prepared VT has no route baseline")?;
+                if read_vt_route(&owner)?!=*route {
+                    return Err("prepared VT old route did not fully roll back".into());
+                }
+                owner.release()?;
+                vt_deadline=Some(Instant::now()+Duration::from_secs(30));
+                println!("MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true");
+                std::io::stdout().flush()?;
+            }
+            if matches!(state.prepared_vt,PreparedVt::AwaitPause|PreparedVt::Paused) {
+                // Preserve role and connection objects, without accepting
+                // connections, reading commits or delivering anything.
+                continue;
+            }
+            if state.prepared_vt==PreparedVt::Reacquire {
+                let (identity,old)=vt_baseline.as_ref().ok_or("prepared VT has no route baseline")?;
+                if !session.is_active() || state.gpu_watch.revoked() {
+                    return Err("prepared VT activation lacks a live stable seat".into());
+                }
+                let path=selected_kms_card.as_deref().ok_or("prepared VT missing DRM path")?;
+                let owner=OwnedSeatCard::acquire(&mut session,path,Some(*identity))?;
+                let new=read_vt_route(&owner)?;
+                melania_native::native_output_probe_plan::verify_vt_output_restore(&old.0,&new.0)?;
+                melania_native::native_output_topology::verify_restored_output_timings(&old.1,&new.1)?;
+                let staged=stage_embedded_kms(&owner,false,&recovery)?;
+                state.continuous_worker=Some(staged.worker);
+                integrated_thread=Some(staged.presenter);
+                integrated_drm=Some(owner);
+                state.native_presentation_guard.arm_fresh_lease(true)
+                    .map_err(|_|"prepared VT cannot arm new presentation epoch")?;
+                state.lifecycle.on_session(SessionEvent::ActivateSession);
+                state.render_scheduler.set_seat_active(true);
+                state.continuous_redraw.set_seat_active(true);
+                state.prepared_vt=PreparedVt::FirstScanout;
+                println!("MELANIA_NATIVE_PREPARED_VT_FRESH_ROUTE_VERIFIED=true");
+                state.submit_continuous_frame()?;
+            }
+            if state.prepared_vt==PreparedVt::FirstScanout {
+                verify_live_presentation(&mut state,integrated_drm.as_ref())?;
+                state.poll_continuous_kms()?;
+                if state.continuous_inflight.is_none() {
+                    if state.continuous_frame_count!=2 || state.frame_callback_count!=1 ||
+                       state.continuous_redraw.presented_generation()!=Some(state.multi_scene.layout_generation()) ||
+                       state.known_window_surfaces.get(1)!=vt_client.as_ref() {
+                        return Err("prepared VT did not replay the same retained client through real KMS".into());
+                    }
+                    if resume_input_context.resume().is_err() {
+                        resume_input_context.suspend();
+                        return Err("prepared VT failed to resume libinput after fresh scanout".into());
+                    }
+                    state.prepared_vt=PreparedVt::Complete;
+                    vt_deadline=None;
+                    println!("MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true");
+                    std::io::stdout().flush()?;
+                }
+                continue;
+            }
+        }
         if state.native_x11_resize.as_ref().is_some_and(|(_,_,since)|since.elapsed()>=Duration::from_secs(3)) {
             if let Some((surface,_,_))=state.native_x11_resize.take() {
                 if let Some(slot)=state.known_window_surfaces.id_of(&surface) {
@@ -6975,6 +7144,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
     }
     if persistent_kms && shutdown_flag.load(Ordering::Relaxed) {
+        if state.prepared_vt.blocks_input() {
+            return Err("prepared VT aborted before fresh verified scanout".into());
+        }
         // Stop generating new KMS jobs, but allow an already-submitted frame
         // to finish its real CRTC/vblank receipt before closing the transport.
         // A timeout or transport failure exits via the ERROR cleanup branch.

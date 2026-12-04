@@ -5,7 +5,7 @@
 //! be active at queue time and at CRTC acknowledgement time.
 //!
 //! Deliberately fail-closed: after a pause, a later ActivateSession does not
-//! re-arm this guard. Re-arming requires a future, real re-acquisition and
+//! re-arm this guard. Re-arming requires a separate, real re-acquisition and
 //! revalidation of the DRM master, output configuration and framebuffer
 //! lifetime. This is NOT production KMS ownership or a native login session.
 
@@ -36,6 +36,19 @@ impl NativePresentationGuard {
             return Err(PresentationError::AlreadyStarted);
         }
         if !seat_active {return Err(PresentationError::SeatInactive);}
+        self.epoch=self.epoch.wrapping_add(1);
+        self.phase=PresentationPhase::Active;
+        Ok(())
+    }
+
+    /// Reopen only for a separately validated fresh KMS lease. The caller
+    /// must keep protocol and input admission closed through first scanout.
+    /// ActivateSession alone must never call this method.
+    pub fn arm_fresh_lease(&mut self, fresh_verified_lease:bool)->Result<(),PresentationError> {
+        if self.phase!=PresentationPhase::Revoked {
+            return Err(PresentationError::AlreadyStarted);
+        }
+        if !fresh_verified_lease {return Err(PresentationError::SeatInactive);}
         self.epoch=self.epoch.wrapping_add(1);
         self.phase=PresentationPhase::Active;
         Ok(())
@@ -107,6 +120,22 @@ mod tests {
         assert!(guard.permanently_revoked());
         assert!(guard.ticket(true).is_none());
         assert!(!guard.native_login_authorized());
+    }
+
+    #[test]
+    fn reopening_a_verified_lease_does_not_resurrect_stale_tickets() {
+        let mut guard=NativePresentationGuard::default();
+        assert_eq!(guard.arm_fresh_lease(true),Err(PresentationError::AlreadyStarted));
+        guard.arm_initial(true).unwrap();
+        let stale=guard.ticket(true).unwrap();
+        guard.revoke();
+        assert_eq!(guard.arm_fresh_lease(false),Err(PresentationError::SeatInactive));
+        assert!(guard.ticket(true).is_none());
+        guard.arm_fresh_lease(true).unwrap();
+        let fresh=guard.ticket(true).unwrap();
+        assert_ne!(stale,fresh);
+        assert!(guard.accepts(fresh,true));
+        assert!(!guard.accepts(stale,true));
     }
 
     #[test]
