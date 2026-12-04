@@ -1245,6 +1245,14 @@ fn qemu_gpu_scene_stream(
     let fb_a=framebuffer_from_dmabuf(&card,&gbm,&a,true,true)?;
     let fb_b=framebuffer_from_dmabuf(&card,&gbm,&b,true,true)?;
     let handles=[*fb_a.as_ref(),*fb_b.as_ref()];
+    if direct_shm_only && std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()
+        ==Ok("YES_DISPOSABLE_QEMU") {
+        // The isolated focused VM exercises the same atomic ioctl as the
+        // multi-CRTC path, but explicitly reports just one real output.
+        let tested=crate::native_atomic_output_test::test_active_targets(&card,
+            &[crate::native_atomic_output_test::ActiveTarget{route,owned_framebuffer:handles[0]}],||Ok(()))?;
+        println!("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs={tested}");
+    }
     let mut recovery_allocator=retain_dma_recovery.then(||
         DmabufAllocator(GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING)));
     let display=unsafe {EGLDisplay::new(gbm)}?;
@@ -2531,6 +2539,11 @@ pub fn qemu_multi_output_gpu_frames(
     let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     crate::native_output_topology::verify_unchanged_scanout_epoch(
         &topology,&timings,&current,&current_timings)?;
+    let trials=originals.iter().map(|(route,_,buffers)|
+        crate::native_atomic_output_test::ActiveTarget{route:*route,owned_framebuffer:buffers[0]}
+    ).collect::<Vec<_>>();
+    let tested=crate::native_atomic_output_test::test_active_targets(&card,&trials,&mut guard)?;
+    println!("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs={tested}");
     let mut flips=NativeMultiOutputFlips::capture(&card,&swapchains)?;
     // Exercise mixed DPI: logical positions follow scaled extents, not
     // GETCRTC framebuffer offsets. One patterned texture spans the seam.
