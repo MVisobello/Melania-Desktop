@@ -1286,6 +1286,7 @@ run_prepared_vt_probe() (
     /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=1$/ && gpu_count==2 {gpu_new_ack=NR}
     /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {gpu_restored=NR}
     /^MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true$/ {gpu_clean=NR}
+    /^MELANIA_NATIVE_FRESH_VT_LOCAL_DMABUF_IMPORT=true formats=[1-9][0-9]*$/ {fresh_import=NR; fresh_imports++}
     /^MELANIA_NATIVE_DUAL_IDLE_VT_RETAINED_XDG_ROLES=2$/ {roles=NR}
     END {
       positive=(mode=="prepared" && !s && !l && a<o && o<b && b<p && p<f)
@@ -1296,7 +1297,9 @@ run_prepared_vt_probe() (
                gpu_first<a && a<old_pair && old_pair<gpu_old_ack && gpu_old_ack<r &&
                r<s && s<gpu_lost && gpu_lost<l && l<f && l<gpu_ready && f<fresh_pair &&
                gpu_ready<fresh_pair && fresh_pair<gpu_new_ack && gpu_new_ack<c &&
-               c<v && v<roles && roles<post && post<gpu_restored && gpu_restored<gpu_clean)
+               c<v && v<roles && roles<post && post<gpu_restored && gpu_restored<gpu_clean &&
+               ((mode=="direct-shm-idle-loss" && fresh_imports==1 && c<fresh_import && fresh_import<v) ||
+                (mode=="gbm-shm-idle-loss" && !fresh_import)))
       if (mode=="dual-idle-loss")
         exit !(a && !b && !p && old_pairs==1 && fresh_pairs==1 && ack2==1 && ack3==1 &&
                a<old_pair && old_pair<r && r<s && s<l && l<f && f<fresh_pair &&

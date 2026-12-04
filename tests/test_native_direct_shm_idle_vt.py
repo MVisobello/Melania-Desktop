@@ -36,6 +36,19 @@ class DirectRetainedShmIdleVt(unittest.TestCase):
         self.assertIn("multi_gpu && !replayed && removed_slot.is_none()",render)
         self.assertIn("direct_frame && !replayed && client_shm.is_none()",render)
 
+    def test_local_import_only_after_fresh_scanout_and_before_input(self):
+        bridge=read("melania-native/src/wayland_bridge.rs")
+        fresh=bridge.split("if state.prepared_vt==PreparedVt::FirstScanout",1)[1]
+        self.assertLess(fresh.index("state.poll_continuous_kms()?"),fresh.index("stage_wayland_dmabuf_importer"))
+        self.assertLess(fresh.index("stage_wayland_dmabuf_importer"),fresh.index("resume_input_context.resume()"))
+        self.assertIn("stage_wayland_dmabuf_importer(owner,path,true,true)",fresh)
+        staged=bridge.split("fn stage_wayland_dmabuf_importer(",1)[1].split("fn verify_live_presentation(",1)[0]
+        self.assertIn("allocator.create_buffer(64,64,Fourcc::Xrgb8888",staged)
+        self.assertIn("import_client_dmabuf(&mut renderer,&fresh)",staged)
+        self.assertNotIn("create_global",staged)
+        fixture=read("scripts/melania-qemu-native-guest.sh")
+        self.assertIn("c<fresh_import && fresh_import<v",fixture)
+
     def test_renderer_only_allows_the_replay_as_first_fresh_transaction(self):
         gpu=read("melania-native/src/native_gbm_scanout.rs")
         self.assertIn("is_replay!=(expect_shm_replay && index==0)",gpu)

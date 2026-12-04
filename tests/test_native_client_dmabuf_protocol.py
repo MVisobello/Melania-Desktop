@@ -29,22 +29,20 @@ class QemuClientDmabufProtocol(unittest.TestCase):
         start=BRIDGE.index("let client_dmabuf_probe=")
         end=BRIDGE.index("let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false)?;", start)
         setup=BRIDGE[start:end]
-        for marker in (
-            'MELANIA_NATIVE_CLIENT_DMABUF',
-            '"YES_QEMU_VM"',
-            "!integrated_kms",
-            "let gpu_fd=owner.duplicate_live_fd()?",
-            "GbmDevice::new(card)?",
-            "EGLDisplay::new(gbm)",
-            "GlesRenderer::new(context)",
-            "native_client_dmabuf::client_import_formats(&renderer)",
-            "if formats.is_empty()",
-            "state.dmabuf.create_global::<BridgeState>(&handle,formats)",
-            "state.client_dmabuf_renderer=Some(renderer);",
-        ):
+        for marker in ('MELANIA_NATIVE_CLIENT_DMABUF', '"YES_QEMU_VM"', "!integrated_kms",
+                       "owner,card_path,independent_importer,false",
+                       "state.dmabuf.create_global::<BridgeState>(&handle,formats)",
+                       "state.client_dmabuf_renderer=Some(renderer);"):
             self.assertIn(marker,setup)
-        self.assertLess(setup.index("GlesRenderer::new(context)"),
+        self.assertLess(setup.index("stage_wayland_dmabuf_importer"),
                         setup.index("state.dmabuf.create_global::<BridgeState>"))
+        stage=BRIDGE.split("fn stage_wayland_dmabuf_importer(",1)[1].split("fn verify_live_presentation(",1)[0]
+        for marker in ("let gpu_fd=owner.duplicate_live_fd()?", "GbmDevice::new(card)?",
+                       "EGLDisplay::new(gbm)", "GlesRenderer::new(context)",
+                       "native_client_dmabuf::client_import_formats(&renderer)", "if formats.is_empty()",
+                       "verify_drm_master(owner.live_fd()?.as_fd())"):
+            self.assertIn(marker,stage)
+        self.assertNotIn("create_global",stage)
         self.assertIn("NATIVE_SESSION_READY=false", MAIN)
         self.assertNotIn("NATIVE_SESSION_READY=true", setup)
 
