@@ -84,9 +84,78 @@ impl NativePresentationGuard {
     pub fn native_login_authorized(&self)->bool {false}
 }
 
+/// An epoch stamp belongs to the Wayland buffer resource, not to the
+/// cached EGL texture (which may have been retired on wl_buffer.release).
+/// Keys must be backend object identities, not reusable wire object ids.
+pub struct DmabufEpochs<K>(std::collections::HashMap<K,PresentationToken>);
+
+impl<K> Default for DmabufEpochs<K> {
+    fn default()->Self {Self(std::collections::HashMap::new())}
+}
+
+impl<K:Eq+std::hash::Hash> DmabufEpochs<K> {
+    const MAX_LIVE_BUFFERS:usize=256;
+
+    pub fn has_capacity(&self)->bool {self.0.len()<Self::MAX_LIVE_BUFFERS}
+
+    pub fn remember(&mut self,object:K,epoch:PresentationToken)->bool {
+        if !self.has_capacity() {return false;}
+        match self.0.entry(object) {
+            std::collections::hash_map::Entry::Vacant(slot)=>{slot.insert(epoch);true},
+            std::collections::hash_map::Entry::Occupied(_)=>false,
+        }
+    }
+
+    pub fn admits(&self,object:&K,epoch:Option<PresentationToken>)->bool {
+        epoch.is_some_and(|epoch| self.0.get(object)==Some(&epoch))
+    }
+
+    pub fn forget(&mut self,object:&K) {self.0.remove(object);}
+    pub fn revoke(&mut self) {self.0.clear();}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dmabuf_resource_remains_current_after_render_but_not_across_lease() {
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        let initial=guard.ticket(true).unwrap();
+        let mut resources=DmabufEpochs::default();
+        assert!(resources.remember(45u32,initial));
+        assert!(resources.admits(&45,guard.ticket(true)));
+        assert!(!resources.admits(&45,guard.ticket(false)));
+        assert!(!resources.remember(45,initial));
+        guard.revoke();
+        assert!(!resources.admits(&45,guard.ticket(true)));
+        guard.arm_fresh_lease(true).unwrap();
+        assert!(!resources.admits(&45,guard.ticket(true)));
+        resources.revoke();
+        let fresh=guard.ticket(true).unwrap();
+        assert!(resources.remember(46,fresh));
+        assert!(!resources.admits(&45,Some(fresh)));
+        assert!(resources.admits(&46,Some(fresh)));
+        resources.forget(&46);
+        assert!(!resources.admits(&46,Some(fresh)));
+    }
+
+    #[test]
+    fn dmabuf_resource_ids_are_bounded_independently_of_texture_cache() {
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        let token=guard.ticket(true).unwrap();
+        let mut resources=DmabufEpochs::default();
+        for object in 0..DmabufEpochs::<usize>::MAX_LIVE_BUFFERS {
+            assert!(resources.remember(object,token));
+        }
+        assert!(!resources.has_capacity());
+        assert!(!resources.remember(512,token));
+        resources.forget(&0);
+        assert!(resources.remember(512,token));
+        assert!(resources.admits(&512,Some(token)));
+    }
 
     #[test]
     fn cold_seat_and_inactive_seat_never_present() {

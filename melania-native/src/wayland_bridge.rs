@@ -37,7 +37,7 @@ use smithay::{
     reexports::{
         input::{self as libinput, DeviceCapability, Libinput},
         wayland_server::{
-            backend::{ClientData,ClientId,DisconnectReason},
+            backend::{ClientData,ClientId,DisconnectReason,ObjectId},
             protocol::{wl_buffer,wl_surface::WlSurface,wl_seat,wl_output::WlOutput},
             Client, Display, DisplayHandle, Resource, ListeningSocket,
         },
@@ -194,6 +194,8 @@ struct BridgeState {
     // No linux-dmabuf global exists unless the isolated QEMU bridge has
     // independently acquired a real, active libseat-owned GBM/EGL renderer.
     dmabuf:DmabufState,
+    client_dmabuf_global:Option<DmabufGlobal>,
+    client_dmabuf_epochs:melania_native::native_presentation_guard::DmabufEpochs<ObjectId>,
     explicit_syncobj:Option<DrmSyncobjState>,
     explicit_acquires:Vec<(Client,WaylandAcquireGate,Instant)>,
     explicit_release:Option<(wl_buffer::WlBuffer,DrmSyncPoint)>,
@@ -593,6 +595,9 @@ impl BridgeState {
                     self.direct_gpu_shm_inflight=Some(buffer.clone());
                     (DirectGpuUpdate::Shm(source),width,height)
                 } else {
+                    if !self.client_dmabuf_epochs.admits(&buffer.id(),Some(presentation_token)) {
+                        return Err("queued GPU buffer belongs to a revoked or unknown lease".into());
+                    }
                     let dmabuf=smithay::wayland::dmabuf::get_dmabuf(&buffer)
                         .map_err(|_|"queued GPU client has no DMA-BUF")?.clone();
                     if !self.client_dmabuf_imports.iter().any(|(known,_)|known==&buffer) {
@@ -3131,6 +3136,14 @@ impl BridgeState {
 /// No old EGL import may outlive VT pause or GPU hotplug, even if a Wayland
 /// client never explicitly destroys its protocol buffer.
 fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
+    if let Some(global)=state.client_dmabuf_global.take() {
+        // Disable first so registries stop advertising the revoked importer.
+        // Leave the disabled entry to the display's teardown: existing
+        // dmabuf/params objects can still issue requests, but their old
+        // global handle must never authorize imports into another renderer.
+        state.dmabuf.disable_global::<BridgeState>(&state.display_handle,&global);
+        println!("MELANIA_NATIVE_CLIENT_DMABUF_GPU_GLOBAL_REVOKED=true");
+    }
     state.native_x11_resize=None;
     state.native_x11_mode_pending=None;
     state.native_x11_mode_inflight=None;
@@ -3150,12 +3163,14 @@ fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
         let global=syncobj.into_global();
         state.display_handle.remove_global::<BridgeState>(global);
     }
+    state.client_dmabuf_epochs.revoke();
     state.client_dmabuf_imports.clear();
     state.client_dmabuf_renderer.take();
 }
 
 impl BufferHandler for BridgeState {
     fn buffer_destroyed(&mut self,buffer:&wl_buffer::WlBuffer) {
+        self.client_dmabuf_epochs.forget(&buffer.id());
         self.direct_gpu_clients.cancel_destroyed_resource(buffer);
         self.direct_gpu_shm_waiting.retain(|(known,_)|known!=buffer);
         self.client_dmabuf_imports.retain(|(known,_)|known!=buffer);
@@ -3165,13 +3180,17 @@ impl DmabufHandler for BridgeState {
     fn dmabuf_state(&mut self)->&mut DmabufState {&mut self.dmabuf}
 
     fn dmabuf_imported(
-        &mut self,_global:&DmabufGlobal,dmabuf:Dmabuf,notifier:ImportNotifier
+        &mut self,global:&DmabufGlobal,dmabuf:Dmabuf,notifier:ImportNotifier
     ) {
         // A client requesting a wl_buffer is NOT permission to render or
         // release it. Only the real live EGL device of this libseat epoch
         // can import a texture. No source-buffer/KMS frame callback here.
-        if !self.lifecycle.seat_active() ||
-           self.native_presentation_guard.ticket(true).is_none() ||
+        let Some(epoch)=self.native_presentation_guard.ticket(self.lifecycle.seat_active()) else {
+            notifier.failed();
+            return;
+        };
+        if self.client_dmabuf_global.as_ref()!=Some(global) ||
+           !self.client_dmabuf_epochs.has_capacity() ||
            self.client_dmabuf_imports.len()>=melania_native::native_client_dmabuf::MAX_CLIENT_IMPORTS {
             notifier.failed();
             return;
@@ -3185,6 +3204,12 @@ impl DmabufHandler for BridgeState {
                 // Only acknowledge buffer CREATION after an actual GLES
                 // import. This does NOT imply scanout, frame or release.
                 if let Ok(buffer)=notifier.successful::<BridgeState>() {
+                    // This is synchronous Wayland dispatch: the capacity
+                    // check above cannot race another create or revoke.
+                    if !self.client_dmabuf_epochs.remember(buffer.id(),epoch) {
+                        eprintln!("MELANIA_NATIVE_DMABUF_RESOURCE_EPOCH_REFUSED=true");
+                        return;
+                    }
                     self.client_dmabuf_imports.push((buffer,texture));
                     println!("MELANIA_NATIVE_CLIENT_DMABUF_GPU_TEXTURE_IMPORTED=true");
                 }
@@ -3208,22 +3233,25 @@ impl DrmSyncobjHandler for BridgeState {
 impl BridgeState {
     fn explicit_pre_commit(&mut self,surface:&WlSurface) {
         if self.explicit_syncobj.is_none() {return;}
-        let (acquire,has_release,has_dmabuf)=with_states(surface,|states|{
+        let (acquire,has_release,dmabuf_id)=with_states(surface,|states|{
             let (acquire,has_release)={
                 let mut cached=states.cached_state.get::<DrmSyncobjCachedState>();
                 let pending=cached.pending();
                 (pending.acquire_point.clone(),pending.release_point.is_some())
             };
             let mut attrs=states.cached_state.get::<SurfaceAttributes>();
-            let dmabuf=matches!(attrs.pending().buffer.as_ref(),
+            let dmabuf_id=match attrs.pending().buffer.as_ref() {
                 Some(BufferAssignment::NewBuffer(buffer))
-                    if smithay::wayland::dmabuf::get_dmabuf(buffer).is_ok());
-            (acquire,has_release,dmabuf)
+                    if smithay::wayland::dmabuf::get_dmabuf(buffer).is_ok()=>Some(buffer.id()),
+                _=>None,
+            };
+            (acquire,has_release,dmabuf_id)
         });
-        if acquire.is_none() && !has_release && !has_dmabuf {return;}
+        if acquire.is_none() && !has_release && dmabuf_id.is_none() {return;}
         let installed=(||->Result<(),String>{
             let point=acquire.ok_or("explicit GPU attach missing acquire point")?;
-            if !has_release || !has_dmabuf {
+            let buffer_id=dmabuf_id.ok_or("explicit sync requires a real DMA-BUF")?;
+            if !has_release {
                 return Err("explicit sync requires both points and a real DMA-BUF".into());
             }
             // Isolated finite probe only: one pending GPU commit.
@@ -3233,6 +3261,9 @@ impl BridgeState {
             }
             let token=self.native_presentation_guard.ticket(self.lifecycle.seat_active())
                 .ok_or("explicit acquire on inactive seat")?;
+            if !self.client_dmabuf_epochs.admits(&buffer_id,Some(token)) {
+                return Err("explicit acquire references a revoked DMA-BUF resource".into());
+            }
             let client=surface.client().ok_or("explicit acquire has no Wayland client")?;
             let gate=WaylandAcquireGate::install(surface,point,token)?;
             self.explicit_acquires.push((client,gate,Instant::now()));
@@ -3649,6 +3680,16 @@ impl CompositorHandler for BridgeState {
                 // successful EGL DMA-BUF *creation* is not yet a kernel
                 // presentation: refuse it without a fake frame receipt.
                 let dma_buffer=smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok();
+                if dma_buffer && !self.client_dmabuf_epochs.admits(&buffer.id(),
+                    self.native_presentation_guard.ticket(self.lifecycle.seat_active())) {
+                    // Decline stale Wayland resources even when a new EGL
+                    // importer exists. Never send frame.done or signal a
+                    // new-epoch explicit fence for this buffer.
+                    self.client_dmabuf_imports.retain(|(known,_)|known!=&buffer);
+                    if !self.direct_gpu_clients.contains_resource(&buffer) {buffer.release();}
+                    eprintln!("MELANIA_NATIVE_DMABUF_STALE_RESOURCE_REFUSED=true");
+                    return;
+                }
                 if self.explicit_syncobj.is_some() && dma_buffer {
                     // Take committed points; later cache merges or surface
                     // destruction must not signal a live renderer receipt.
@@ -5958,6 +5999,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         native_x11_mode_pending:None,native_x11_mode_inflight:None,
         shm:ShmState::new::<BridgeState>(&handle,vec![]),
         dmabuf:DmabufState::new(),
+        client_dmabuf_global:None,
+        client_dmabuf_epochs:Default::default(),
         explicit_syncobj:None,explicit_acquires:Vec::new(),explicit_release:None,
         explicit_sync_error:None,explicit_release_count:0,
         client_dmabuf_renderer:None,
@@ -6698,8 +6741,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if formats.is_empty() {
                 return Err("real libseat GPU advertises no supported packed-RGB DMA-BUF import formats".into());
             }
-            state.dmabuf.create_global::<BridgeState>(&handle,formats);
             state.client_dmabuf_renderer=Some(renderer);
+            state.client_dmabuf_global=Some(state.dmabuf.create_global::<BridgeState>(&handle,formats));
             println!("MELANIA_NATIVE_QEMU_CLIENT_DMABUF_GPU_GLOBAL_READY=true");
             if explicit_sync_probe {
                 let sync_fd=owner.duplicate_live_fd()?;
