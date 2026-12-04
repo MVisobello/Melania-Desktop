@@ -1252,6 +1252,24 @@ fn qemu_gpu_scene_stream(
         let tested=crate::native_atomic_output_test::test_active_targets(&card,
             &[crate::native_atomic_output_test::ActiveTarget{route,owned_framebuffer:handles[0]}],||Ok(()))?;
         println!("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs={tested}");
+        // Run a distinct advertised mode on a temporary mode-sized BO.
+        // After TEST_ONLY the actual session still starts on its old mode.
+        let info=card.get_connector(connector,false)?;
+        let proposed=info.modes().iter().filter_map(|mode|{
+            let key=crate::outputs::exact_mode_key(mode)?;
+            (crate::kms_test::acceptable_test_mode(key.width,key.height) &&
+                (key.width,key.height)!=(W as u16,H as u16)).then_some((*mode,key))
+        }).min_by_key(|(_,key)|(key.width.abs_diff(1024),key.height.abs_diff(768),key.refresh_millihz))
+            .ok_or("focused atomic mode test needs a different advertised resolution")?;
+        let (mode,key)=proposed;
+        let trial=allocator.create_buffer(u32::from(key.width),u32::from(key.height),
+            Fourcc::Argb8888,&[Modifier::Linear])?;
+        let trial_fb=framebuffer_from_dmabuf(&card,&gbm,&trial,true,true)?;
+        let tested=crate::native_atomic_output_test::test_proposed_modes(&card,
+            &[crate::native_atomic_output_test::ActiveTarget{route,owned_framebuffer:*trial_fb.as_ref()}],
+            &[(connector,mode)],||Ok(()))?;
+        println!("MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs={tested} before={}x{} trial={}x{} refresh_millihz={}",
+            W,H,key.width,key.height,key.refresh_millihz);
     }
     let mut recovery_allocator=retain_dma_recovery.then(||
         DmabufAllocator(GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING)));

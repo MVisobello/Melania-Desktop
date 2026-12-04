@@ -635,6 +635,9 @@ run_direct_shm_only_probe() (
     fatal 'direct_SHM_missing_exact_kernel_mode'
   grep -Fqx 'MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs=1' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_atomic_target_test'
+  grep -Eq '^MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs=1 before=1280x800 trial=[1-9][0-9]*x[1-9][0-9]* refresh_millihz=[1-9][0-9]*$' "$dir/server.log" ||
+    fatal 'direct_SHM_missing_distinct_atomic_mode_test'
+
 
   grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_socket_readiness'
