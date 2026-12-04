@@ -5783,6 +5783,64 @@ fn qemu_is_drm_master(fd:&OwnedFd)->bool {
     unsafe {drmIsMaster(fd.as_raw_fd())!=0}
 }
 
+/// Build an unpublished importer against one verified active device.
+/// This function never publishes a Wayland global. Recovery must first
+/// prove the fresh presenter on the kernel route, then choose its own
+/// protocol policy. The local probe allocates a NEW buffer and keeps
+/// neither the buffer nor its EGL texture across the next epoch.
+fn stage_wayland_dmabuf_importer(
+    owner:&OwnedSeatCard,card_path:&Path,independent:bool,verify_new_import:bool,
+)->Result<(GlesRenderer,Vec<smithay::backend::allocator::Format>),Box<dyn Error>> {
+    use smithay::backend::{
+        allocator::{Allocator,Fourcc,Modifier,
+            dmabuf::DmabufAllocator,gbm::{GbmAllocator,GbmBufferFlags}},
+        renderer::Texture,
+    };
+    use std::os::fd::AsFd;
+    if verify_new_import && !independent {
+        return Err("fresh import proof requires an independent non-master DRM file".into());
+    }
+    let master=owner.live_fd()?;
+    melania_native::native_drm_master::verify_drm_master(master.as_fd())?;
+    let (display,probe_allocator)=if independent {
+        let gpu_fd=smithay::reexports::rustix::fs::open(card_path,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+            smithay::reexports::rustix::fs::Mode::empty())?;
+        melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+            card_path,&gpu_fd,Some(owner.identity()))?;
+        if qemu_is_drm_master(&gpu_fd) {
+            return Err("independent GPU importer must not own DRM master".into());
+        }
+        // Plain DeviceFd: DrmDeviceFd::new could attempt SET_MASTER.
+        let gbm=GbmDevice::new(DeviceFd::from(gpu_fd))?;
+        let allocator=verify_new_import.then(||DmabufAllocator(
+            GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING)));
+        let display=unsafe {EGLDisplay::new(gbm)}?;
+        println!("MELANIA_NATIVE_GPU_INDEPENDENT_NON_MASTER_IMPORTER=true");
+        (display,allocator)
+    } else {
+        let gpu_fd=owner.duplicate_live_fd()?;
+        let card=DrmDeviceFd::new(DeviceFd::from(gpu_fd));
+        let gbm=GbmDevice::new(card)?;
+        (unsafe {EGLDisplay::new(gbm)}?,None)
+    };
+    let context=EGLContext::new(&display)?;
+    let mut renderer=unsafe {GlesRenderer::new(context)}?;
+    let formats=melania_native::native_client_dmabuf::client_import_formats(&renderer);
+    if formats.is_empty() {
+        return Err("real libseat GPU advertises no supported packed-RGB DMA-BUF import formats".into());
+    }
+    if let Some(mut allocator)=probe_allocator {
+        let fresh=allocator.create_buffer(64,64,Fourcc::Xrgb8888,&[Modifier::Linear])?;
+        let texture=melania_native::native_client_dmabuf::import_client_dmabuf(&mut renderer,&fresh)?;
+        if texture.width()!=64 || texture.height()!=64 {
+            return Err("fresh DMA-BUF EGL import returned different dimensions".into());
+        }
+    }
+    melania_native::native_drm_master::verify_drm_master(owner.live_fd()?.as_fd())?;
+    Ok((renderer,formats))
+}
+
 /// Revalidate the live lease after calloop dispatch and before consuming a
 /// kernel presentation receipt, including during signal-triggered teardown.
 fn verify_live_presentation(
@@ -6704,43 +6762,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             // modifier table, and only then publish the Wayland global.
             let independent_importer=direct_gpu &&
                 std::env::var("MELANIA_NATIVE_GPU_ROLLING_RETIRE").as_deref()==Ok("YES_QEMU_VM");
-            let display=if independent_importer {
-                // The existing guest-only/seat-active/integrated KMS guards
-                // are mandatory. The libseat card remains the sole KMS owner.
-                let master=owner.live_fd()?;
-                if !qemu_is_drm_master(master) {
-                    return Err("rolling GPU importer requires an existing libseat DRM master".into());
-                }
-                let gpu_fd=smithay::reexports::rustix::fs::open(card_path,
-                    OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-                    smithay::reexports::rustix::fs::Mode::empty())?;
-                melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-                    card_path,&gpu_fd,Some(owner.identity()))?;
-                if qemu_is_drm_master(&gpu_fd) || !qemu_is_drm_master(master) {
-                    return Err("independent rolling GPU importer must not own DRM master".into());
-                }
-                // Plain DeviceFd: DrmDeviceFd::new would attempt SET_MASTER.
-                // Only the independently owned GBM/EGL importer retains this
-                // fd; existing epoch-revocation drops it before seat release.
-                let gbm=GbmDevice::new(DeviceFd::from(gpu_fd))?;
-                let display=unsafe {EGLDisplay::new(gbm)}?;
-                if !qemu_is_drm_master(master) {
-                    return Err("rolling GPU importer changed DRM master".into());
-                }
-                println!("MELANIA_NATIVE_GPU_INDEPENDENT_NON_MASTER_IMPORTER=true");
-                display
-            } else {
-                let gpu_fd=owner.duplicate_live_fd()?;
-                let card=DrmDeviceFd::new(DeviceFd::from(gpu_fd));
-                let gbm=GbmDevice::new(card)?;
-                unsafe {EGLDisplay::new(gbm)}?
-            };
-            let context=EGLContext::new(&display)?;
-            let renderer=unsafe {GlesRenderer::new(context)}?;
-            let formats=melania_native::native_client_dmabuf::client_import_formats(&renderer);
-            if formats.is_empty() {
-                return Err("real libseat GPU advertises no supported packed-RGB DMA-BUF import formats".into());
-            }
+            let (renderer,formats)=stage_wayland_dmabuf_importer(
+                owner,card_path,independent_importer,false)?;
             state.client_dmabuf_renderer=Some(renderer);
             state.client_dmabuf_global=Some(state.dmabuf.create_global::<BridgeState>(&handle,formats));
             println!("MELANIA_NATIVE_QEMU_CLIENT_DMABUF_GPU_GLOBAL_READY=true");
@@ -7058,6 +7081,20 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                        state.continuous_redraw.presented_generation()!=Some(state.multi_scene.layout_generation()) ||
                        vt_live_shm_roles(&state,retained_slots,direct_shm_vt)?!=vt_clients {
                         return Err("prepared VT did not replay the same retained client through real KMS".into());
+                    }
+                    if direct_shm_vt {
+                        // This remains a SHM-only Wayland protocol probe.
+                        // Verify the fresh import path after the real KMS
+                        // receipt, without publishing any DMA-BUF global.
+                        let owner=integrated_drm.as_ref().ok_or("missing fresh VT DRM lease")?;
+                        let path=selected_kms_card.as_deref().ok_or("missing fresh VT DRM node")?;
+                        let (importer,formats)=stage_wayland_dmabuf_importer(owner,path,true,true)?;
+                        drop(importer);
+                        verify_live_presentation(&mut state,integrated_drm.as_ref())?;
+                        if state.client_dmabuf_global.is_some() || state.client_dmabuf_renderer.is_some() {
+                            return Err("SHM-only VT importer probe must not publish DMA-BUF".into());
+                        }
+                        println!("MELANIA_NATIVE_FRESH_VT_LOCAL_DMABUF_IMPORT=true formats={}",formats.len());
                     }
                     if resume_input_context.resume().is_err() {
                         resume_input_context.suspend();

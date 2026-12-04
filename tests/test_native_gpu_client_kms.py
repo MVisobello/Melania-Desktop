@@ -237,11 +237,14 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("rolling_deferred=next_deferred",loop[confirm:ack])
         self.assertIn("MELANIA_NATIVE_GPU_ROLLING_SOURCE_BUNDLES_PEAK=3",GUEST)
         self.assertIn("MELANIA_NATIVE_GPU_INDEPENDENT_NON_MASTER_IMPORTER=true",GUEST)
-        importer=BRIDGE.split("let display=if independent_importer {",1)[1].split("} else {",1)[0]
-        self.assertIn("owner.live_fd()?",importer)
+        stage=BRIDGE.split("fn stage_wayland_dmabuf_importer(",1)[1].split("fn verify_live_presentation(",1)[0]
+        importer=stage.split("let (display,probe_allocator)=if independent {",1)[1].split("} else {",1)[0]
+        self.assertIn("let master=owner.live_fd()?",stage)
+        self.assertIn("verify_drm_master(master.as_fd())",stage)
+        self.assertIn("verify_drm_master(owner.live_fd()?.as_fd())",stage)
         self.assertIn("OFlags::NOFOLLOW",importer)
         self.assertIn("Some(owner.identity())",importer)
-        self.assertIn("qemu_is_drm_master(&gpu_fd) || !qemu_is_drm_master(master)",importer)
+        self.assertIn("if qemu_is_drm_master(&gpu_fd)",importer)
         self.assertIn("GbmDevice::new(DeviceFd::from(gpu_fd))",importer)
         self.assertNotIn("let card=DrmDeviceFd::new(",importer)
         self.assertIn("MELANIA_NATIVE_GPU_INDEPENDENT_NON_MASTER_IMPORTER=true",importer)
