@@ -34,8 +34,16 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_RESIZE_VERIFIED=$index",case)
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_SHRINK_CLEARED=$index",case)
         self.assertIn("--retained-gpu-only",HOST)
-        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt]",CI)
+        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot]",CI)
         self.assertIn("fail-fast: false",CI)
+
+    def test_alternate_boot_retains_real_client_and_kernel_acceptance(self):
+        self.assertIn("virtio-vga,xres=1024,yres=768",HOST)
+        self.assertIn("MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768",HOST)
+        self.assertIn("run_direct_shm_only_probe 1024x768",GUEST)
+        self.assertIn("MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768",GUEST)
+        self.assertIn("direct_SHM_missing_kernel_receipt_",GUEST)
+        self.assertIn("direct_SHM_missing_distinct_atomic_mode_test",GUEST)
 
     def test_persistent_resize_proves_guest_and_host_independently(self):
         case=GUEST.split("run_persistent_resize_probe() (",1)[1].split("\n)",1)[0]

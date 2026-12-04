@@ -30,7 +30,7 @@ class NativeAtomicOutputTest(unittest.TestCase):
                        "destroy_property_blob", 'b"SRC_W".as_slice(),u64::from(w)<<16',
                        'b"CRTC_W".as_slice(),u64::from(w)', 'find_property(card,plane,b"rotation")'):
             self.assertIn(marker, PREFLIGHT)
-        self.assertIn("(key.width,key.height)!=(W as u16,H as u16)", GBM)
+        self.assertIn("(key.width,key.height)!=(output_w as u16,output_h as u16)", GBM)
         self.assertIn("MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS", GUEST)
 
     def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):

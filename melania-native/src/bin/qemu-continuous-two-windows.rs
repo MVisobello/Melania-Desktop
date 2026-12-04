@@ -34,6 +34,7 @@ struct Client {
     saw_alt_f4_close_a:bool,
     output_mode_received:bool,
     current_refresh_millihz:Option<i32>,
+    alternate_output:bool,
     dmabuf_advertised:bool,
     xdg_acked:bool,
     buffer_released:bool,
@@ -173,7 +174,8 @@ impl Dispatch<wl_output::WlOutput,()> for Client {
     fn event(state:&mut Self,_:&wl_output::WlOutput,event:wl_output::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
         if let wl_output::Event::Mode{flags,width,height,refresh}=event {
-            if width==1280 && height==800 && refresh>0 {
+            let expected=if state.alternate_output {(1024,768)} else {(1280,800)};
+            if (width,height)==expected && refresh>0 {
                 state.output_mode_received=true;
                 if matches!(flags,wayland_client::WEnum::Value(value)
                     if value.contains(wl_output::Mode::Current)) {
@@ -247,6 +249,11 @@ fn main()->Result<(),Box<dyn Error>> {
     let _registry=connection.display().get_registry(&qh,());
     let mut state=Client::default();
     let direct_shm_only=std::env::var("MELANIA_QEMU_EXPECT_SHM_ONLY_GPU").as_deref()==Ok("YES_QEMU_VM");
+    state.alternate_output=match std::env::var("MELANIA_QEMU_EXPECT_ALT_SHM_MODE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("1024x768") if direct_shm_only=>true,
+        _=>return Err("unexpected alternate SHM fixture".into()),
+    };
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     state.alt_tab_probe=std::env::var("MELANIA_QEMU_ALT_TAB_CLIENT")
@@ -272,9 +279,10 @@ fn main()->Result<(),Box<dyn Error>> {
         return Err("SHM-only GPU session unexpectedly advertised DMA-BUF".into());
     }
     if !state.output_mode_received {
-        return Err("two-window continuous client did not see VM 1280x800 output".into());
+        return Err("two-window continuous client did not see the expected VM output dimensions".into());
     }
     if direct_shm_only {
+        if state.alternate_output {println!("MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768");}
         println!("MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ={}",
             state.current_refresh_millihz.ok_or("SHM-only client never received current wl_output mode")?);
     }

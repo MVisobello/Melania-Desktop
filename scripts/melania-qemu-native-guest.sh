@@ -569,6 +569,15 @@ run_direct_shm_only_probe() (
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'direct_SHM_binaries_missing'
   local dir server_pid='' socket='' slot i window
+  local expected_size="${1:-1280x800}"
+  local -a server_environment=() client_environment=()
+  case "$expected_size" in
+    1280x800) ;;
+    1024x768)
+      server_environment+=(MELANIA_NATIVE_DIRECT_SHM_ALT_MODE=1024x768_DISPOSABLE_QEMU)
+      client_environment+=(MELANIA_QEMU_EXPECT_ALT_SHM_MODE=1024x768) ;;
+    *) fatal 'unexpected_direct_SHM_boot_fixture' ;;
+  esac
   dir="$(mktemp -d -t melania-direct-shm-XXXXXX)"
   cleanup_direct_shm() {
     [[ -z "$server_pid" ]] || kill -TERM "$server_pid" 2>/dev/null || true
@@ -590,7 +599,7 @@ run_direct_shm_only_probe() (
   MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
-    "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+    env "${server_environment[@]}" "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
   server_pid=$!
   for _ in $(seq 1 300); do
     socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n 1)"
@@ -603,7 +612,7 @@ run_direct_shm_only_probe() (
   sleep 1
   MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
   MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM WAYLAND_DISPLAY="$socket" \
-    timeout --signal=TERM --kill-after=2s 70s "$client" > "$dir/client.log" 2>&1 ||
+    env "${client_environment[@]}" timeout --signal=TERM --kill-after=2s 70s "$client" > "$dir/client.log" 2>&1 ||
     fatal 'direct_SHM_Wayland_client_failed'
   for _ in $(seq 1 300); do
     [[ "$(grep -c '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=' "$dir/server.log" || true)" == 2 ]] && break
@@ -631,24 +640,29 @@ run_direct_shm_only_probe() (
     grep -Fqx 'MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true' "$dir/server.log" ||
     fatal 'direct_SHM_missing_GPU_pair_or_rollback'
-  grep -Eq '^MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE connector=[1-9][0-9]* size=1280x800 refresh_millihz=[1-9][0-9]*$' "$dir/server.log" ||
+  grep -Eq "^MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE connector=[1-9][0-9]* size=$expected_size refresh_millihz=[1-9][0-9]*$" "$dir/server.log" ||
     fatal 'direct_SHM_missing_exact_kernel_mode'
   local refresh
   refresh="$(sed -n 's/^MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE .* refresh_millihz=//p' "$dir/server.log")"
   [[ "$refresh" =~ ^[1-9][0-9]*$ ]] &&
-    grep -Fqx "MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING=1280x800 refresh_millihz=$refresh" "$dir/server.log" &&
+    grep -Fqx "MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING=$expected_size refresh_millihz=$refresh" "$dir/server.log" &&
     grep -Fqx "MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ=$refresh" "$dir/client.log" ||
     fatal 'direct_SHM_current_Wayland_mode_does_not_match_exact_DRM_refresh'
   report "MELANIA_QEMU_DIRECT_SHM_WL_OUTPUT_DRM_REFRESH_MATCH=$refresh"
   grep -Fqx 'MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs=1' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_atomic_target_test'
-  grep -Eq '^MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs=1 before=1280x800 trial=[1-9][0-9]*x[1-9][0-9]* refresh_millihz=[1-9][0-9]*$' "$dir/server.log" ||
+  grep -Eq "^MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs=1 before=$expected_size trial=[1-9][0-9]*x[1-9][0-9]* refresh_millihz=[1-9][0-9]*$" "$dir/server.log" ||
     fatal 'direct_SHM_missing_distinct_atomic_mode_test'
 
 
   grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_socket_readiness'
   verify_persistent_exit_order "$dir/server.log"
+  if [[ "$expected_size" == 1024x768 ]]; then
+    grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||
+      fatal 'alternate_boot_size_not_observed_by_wayland_client'
+    report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768'
+  fi
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
 )
 
@@ -1441,7 +1455,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
-      "${1:-}" == --direct-shm-idle-vt-only ]]; then
+      "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1457,6 +1471,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   elif [[ "$1" == --idle-vt-only ]]; then
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
+  elif [[ "$1" == --direct-shm-alt-boot ]]; then
+    run_direct_shm_only_probe 1024x768
   elif [[ "$1" == --direct-shm-only ]]; then
     run_direct_shm_only_probe
     mode_preview_log="$(mktemp)"
