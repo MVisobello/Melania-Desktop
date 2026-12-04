@@ -631,6 +631,8 @@ run_direct_shm_only_probe() (
     grep -Fqx 'MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true' "$dir/server.log" ||
     fatal 'direct_SHM_missing_GPU_pair_or_rollback'
+  grep -Eq '^MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE connector=[1-9][0-9]* size=1280x800 refresh_millihz=[1-9][0-9]*$' "$dir/server.log" ||
+    fatal 'direct_SHM_missing_exact_kernel_mode'
   grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_socket_readiness'
   verify_persistent_exit_order "$dir/server.log"

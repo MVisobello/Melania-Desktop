@@ -1,7 +1,7 @@
 //! Non-destructive DRM/KMS output discovery, stage 3 of the native compositor.
 //! Only read-only resource_handles/get_connector; no set_crtc, surfaces,
 //! buffers, device reset or modesets.
-use drm::control::{connector, Device as ControlDevice};
+use drm::control::{connector, Device as ControlDevice, Mode, ModeFlags};
 use smithay::backend::drm::DrmDeviceFd;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,12 +47,75 @@ pub fn recommended_mode_for_budget(
     }).max_by_key(|mode|mode.score()).cloned()
 }
 
+/// Resolution and computed refresh, not DRM's rounded integer vrefresh.
+/// Keep the underlying Mode in the inventory: two distinct timings can
+/// still round to the same millihertz label and must not be interchanged.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub struct ExactModeKey {
+    pub width:u16,
+    pub height:u16,
+    pub refresh_millihz:u32,
+}
+
+fn refresh_millihz(clock_khz:u32,htotal:u16,vtotal:u16,vscan:u16,
+    interlace:bool,double_scan:bool)->Option<u32> {
+    if clock_khz==0 || htotal==0 || vtotal==0 {return None;}
+    // kHz of pixel clock -> mHz of vertical fields/frames, with the
+    // same timing factors used by DRM. Round only once, at 1 mHz.
+    let numerator=u64::from(clock_khz)*1_000_000*if interlace {2} else {1};
+    let denominator=u64::from(htotal)*u64::from(vtotal)*u64::from(vscan.max(1))*
+        if double_scan {2} else {1};
+    u32::try_from((numerator+denominator/2)/denominator).ok().filter(|rate|*rate>0)
+}
+
+pub fn exact_mode_key(mode:&Mode)->Option<ExactModeKey> {
+    let (width,height)=mode.size();
+    let (_,_,htotal)=mode.hsync();
+    let (_,_,vtotal)=mode.vsync();
+    if width==0 || height==0 || htotal<width || vtotal<height {return None;}
+    let flags=mode.flags();
+    let refresh_millihz=refresh_millihz(mode.clock(),htotal,vtotal,mode.vscan(),
+        flags.contains(ModeFlags::INTERLACE),flags.contains(ModeFlags::DBLSCAN))?;
+    Some(ExactModeKey{width,height,refresh_millihz})
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ExactMode {
+    pub key:ExactModeKey,
+    pub kernel_mode:Mode,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ExactModeError {NotAdvertised,AmbiguousTiming}
+
+fn select_unambiguous<T:Copy+Eq>(
+    entries:impl IntoIterator<Item=(ExactModeKey,T)>,key:ExactModeKey,
+)->Result<T,ExactModeError> {
+    let mut existing=None;
+    for (_,mode) in entries.into_iter().filter(|(candidate,_)|*candidate==key) {
+        if existing.is_some_and(|old|old!=mode) {return Err(ExactModeError::AmbiguousTiming);}
+        existing=Some(mode);
+    }
+    existing.ok_or(ExactModeError::NotAdvertised)
+}
+
+impl ConnectorSnapshot {
+    /// Select only a timing explicitly advertised by this connector, not
+    /// a same-size or nearest-rate guess. A selection does not authorize
+    /// scanout: encoder/planes and atomic TEST_ONLY still have to pass.
+    pub fn select_exact_mode(&self,key:ExactModeKey)->Result<Mode,ExactModeError> {
+        if !self.connected {return Err(ExactModeError::NotAdvertised);}
+        select_unambiguous(self.exact_modes.iter().map(|mode|(mode.key,mode.kernel_mode)),key)
+    }
+}
+
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ConnectorSnapshot {
     pub name: String,
     pub connected: bool,
     pub physical_size_mm: Option<(u32,u32)>,
     pub advertised_modes: Vec<DisplayMode>,
+    pub exact_modes:Vec<ExactMode>,
     pub recommendation: Option<DisplayMode>,
 }
 impl ConnectorSnapshot {
@@ -76,9 +139,16 @@ fn to_snapshot(info:&connector::Info) -> ConnectorSnapshot {
     advertised_modes.sort_unstable_by_key(|m|(m.width,m.height,m.refresh_hz));
     advertised_modes.dedup();
     let recommendation=recommended_mode(&advertised_modes);
+    // Keep distinct full timings even if the display labels coincide.
+    let mut exact_modes=if connected {
+        info.modes().iter().filter_map(|mode|Some(ExactMode{
+            key:exact_mode_key(mode)?,kernel_mode:*mode,
+        })).collect::<Vec<_>>()
+    } else {Vec::new()};
+    exact_modes.sort_by_key(|mode|mode.key);
     ConnectorSnapshot {name,connected,
         physical_size_mm:info.size(),
-        advertised_modes,recommendation}
+        advertised_modes,exact_modes,recommendation}
 }
 
 /// Read every connector from the DRM fd acquired through libseat. One
@@ -103,6 +173,27 @@ mod tests {
     fn mode(width:u32,height:u32,refresh_hz:u32)->DisplayMode {
         DisplayMode{width,height,refresh_hz}
     }
+    #[test]
+    fn exact_refresh_distinguishes_fractional_rates_and_scan_factors() {
+        assert_eq!(refresh_millihz(148500,2200,1125,1,false,false),Some(60000));
+        assert_eq!(refresh_millihz(148352,2200,1125,0,false,false),Some(59940));
+        assert_eq!(refresh_millihz(74250,2200,1125,1,true,false),Some(60000));
+        assert_eq!(refresh_millihz(148500,2200,1125,1,false,true),Some(30000));
+        assert_eq!(refresh_millihz(148500,2200,1125,2,false,false),Some(30000));
+        assert_eq!(refresh_millihz(148500,0,1125,1,false,false),None);
+        assert_eq!(refresh_millihz(u32::MAX,1,1,1,true,false),None);
+    }
+    #[test]
+    fn exact_requests_never_substitute_rounded_or_ambiguous_timings() {
+        let sixty=ExactModeKey{width:1920,height:1080,refresh_millihz:60000};
+        let fractional=ExactModeKey{refresh_millihz:59940,..sixty};
+        let different=ExactModeKey{width:1280,..sixty};
+        assert_eq!(select_unambiguous([(sixty,1),(fractional,2)],fractional),Ok(2));
+        assert_eq!(select_unambiguous([(sixty,1),(sixty,1)],sixty),Ok(1));
+        assert_eq!(select_unambiguous([(sixty,1),(sixty,2)],sixty),Err(ExactModeError::AmbiguousTiming));
+        assert_eq!(select_unambiguous([(sixty,1),(fractional,2)],different),Err(ExactModeError::NotAdvertised));
+    }
+
     #[test]
     fn pick_largest_resolution_then_refresh_without_mutating_modes() {
         let modes=[mode(1920,1080,60),mode(2560,1440,60),
@@ -129,7 +220,7 @@ mod tests {
         assert_eq!(recommended_mode(&[mode(0,1080,60),mode(800,0,60),mode(640,480,0)]),None);
         let unplugged=ConnectorSnapshot {
             name:"HDMI-A-1".into(),connected:false,physical_size_mm:None,
-            advertised_modes:vec![mode(1920,1080,60)],
+            advertised_modes:vec![mode(1920,1080,60)],exact_modes:Vec::new(),
             recommendation:Some(mode(1920,1080,60)),
         };
         assert!(!unplugged.viable());
@@ -139,7 +230,7 @@ mod tests {
         let connected=ConnectorSnapshot {
             name:"DP-1".into(),connected:true,
             physical_size_mm:Some((600,340)),
-            advertised_modes:vec![mode(2560,1440,60)],
+            advertised_modes:vec![mode(2560,1440,60)],exact_modes:Vec::new(),
             recommendation:Some(mode(2560,1440,60)),
         };
         assert!(connected.viable());

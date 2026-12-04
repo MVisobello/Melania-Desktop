@@ -1229,6 +1229,9 @@ fn qemu_gpu_scene_stream(
        original.framebuffer()!=Some(route.original_fb) {
         return Err("Wayland GPU CRTC baseline framebuffer/mode changed".into());
     }
+    let exact=crate::outputs::exact_mode_key(&mode).ok_or("Wayland GPU CRTC has invalid exact timing")?;
+    println!("MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE connector={} size={}x{} refresh_millihz={}",
+        u32::from(connector),exact.width,exact.height,exact.refresh_millihz);
     crate::renderer::validate_gbm_output_dimensions(W as u32,H as u32,2)?;
 
     let gbm=GbmDevice::new(card.clone())?;
@@ -2504,6 +2507,10 @@ pub fn qemu_multi_output_gpu_frames(
             original.mode()!=Some(timing.mode) || original.position()!=timing.position {
             return Err("multi-output original CRTC changed during allocation".into());
         }
+        let exact=crate::outputs::exact_mode_key(&timing.mode)
+            .ok_or("multi-output CRTC has invalid exact timing")?;
+        println!("MELANIA_NATIVE_MULTI_OUTPUT_EXACT_MODE connector={} size={}x{} refresh_millihz={}",
+            u32::from(route.connector),exact.width,exact.height,exact.refresh_millihz);
         let a=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
             Fourcc::Argb8888,&[Modifier::Linear])?;
         let b=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
