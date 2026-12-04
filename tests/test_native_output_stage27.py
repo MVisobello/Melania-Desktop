@@ -26,8 +26,8 @@ class NativeOutputStage27(unittest.TestCase):
             "delegate_output!(BridgeState)",
             'Output::new("MELANIA-QEMU-1"',
             "output.create_global::<BridgeState>",
-            "output.change_current_state(Some(virtual_mode)",
-            "output.set_preferred(virtual_mode)",
+            "output.change_current_state(Some(advertised_mode)",
+            "output.set_preferred(advertised_mode)",
             "MELANIA_NATIVE_WL_OUTPUT_ADVERTISED=1280x800",
             "MELANIA_NATIVE_WAYLAND_RENDER_READY=false",
             "MELANIA_NATIVE_LIVE_KMS_RENDERING=false",
@@ -52,6 +52,17 @@ class NativeOutputStage27(unittest.TestCase):
         ):
             self.assertIn(fragment, HOST)
         self.assertIn("MELANIA_QEMU_NATIVE_WL_OUTPUT_PASS=true", GUEST)
+
+    def test_real_direct_shm_client_sees_the_exact_kernel_refresh(self):
+        full=(ROOT / "melania-native/src/bin/qemu-continuous-two-windows.rs").read_text()
+        focused=(ROOT / "scripts/run-qemu-direct-gpu-focused.sh").read_text()
+        self.assertIn("exact_mode_key(&timing.mode)", SERVER)
+        self.assertIn("refresh:i32::try_from(key.refresh_millihz)?", SERVER)
+        self.assertLess(SERVER.index("MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING"),
+                        SERVER.index("state.output.create_global::<BridgeState>"))
+        self.assertIn("value.contains(wl_output::Mode::Current)", full)
+        self.assertIn("MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ=$refresh", GUEST)
+        self.assertIn("MELANIA_QEMU_DIRECT_SHM_WL_OUTPUT_DRM_REFRESH_MATCH=", focused)
 
     def test_real_ui_artifacts_are_not_generated_ui(self):
         self.assertIn("scripts/check-real-desktop-preview.py", NESTED)

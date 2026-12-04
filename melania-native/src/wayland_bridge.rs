@@ -6026,13 +6026,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         size:(0,0).into(),subpixel:Subpixel::Unknown,
         make:"Melania".into(),model:"Virtual display (QEMU only)".into(),
     });
-    // Protocol-advertised virtual output, not proof of a live KMS renderer.
-    // Mode matches the VM-only 1280x800 scanout snapshot tested in Stage 26.
-    let virtual_mode=Mode{size:(1280,800).into(),refresh:60_000};
-    output.create_global::<BridgeState>(&handle);
-    output.change_current_state(Some(virtual_mode),Some(Transform::Normal),
-                                None,Some((0,0).into()));
-    output.set_preferred(virtual_mode);
+    // Protocol-only probes keep the historical emulated mode. An actual
+    // direct SHM GPU session will fill this from the same real libseat
+    // descriptor as its KMS presenter before any client can connect.
+    let mut advertised_mode=Mode{size:(1280,800).into(),refresh:60_000};
     let mut seats=SeatState::new();
     let mut seat=seats.new_wl_seat(&handle,"melania-native-seat0");
     seat.add_keyboard(Default::default(),250,40)?;
@@ -6751,8 +6748,26 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .ok_or("integrated KMS requires a seat-discovered DRM primary device")?;
         integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
-        if prepared_vt_enabled {
-            vt_baseline=Some((owner.identity(),read_vt_route(owner)?));
+        if prepared_vt_enabled || direct_shm_only {
+            let route=read_vt_route(owner)?;
+            if direct_shm_only {
+                let active=route.0.single_active()?;
+                let timing=route.1.iter().find(|mode|mode.crtc==active.crtc)
+                    .ok_or("Wayland output has no verified live DRM timing")?;
+                let key=melania_native::outputs::exact_mode_key(&timing.mode)
+                    .ok_or("Wayland output has invalid live DRM timing")?;
+                // This path still draws into a fixed-size experimental
+                // scene. Reject an incompatible size instead of publishing
+                // a mode that cannot be rendered by the existing worker.
+                if (key.width,key.height)!=(1280,800) || timing.position!=(0,0) {
+                    return Err("direct SHM experimental output size or viewport is unsupported".into());
+                }
+                advertised_mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
+                    refresh:i32::try_from(key.refresh_millihz)?};
+                println!("MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING={}x{} refresh_millihz={}",
+                    key.width,key.height,key.refresh_millihz);
+            }
+            if prepared_vt_enabled {vt_baseline=Some((owner.identity(),route));}
         }
         println!("MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true");
         println!("MELANIA_NATIVE_SEAT_DRM_CARD={}",card_path.display());
@@ -6784,6 +6799,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_LIBSEAT_DRM_ACQUIRED=true");
         println!("MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true");
     }
+    // Create the global only after its current/preferred mode is known.
+    // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
+    state.output.change_current_state(Some(advertised_mode),Some(Transform::Normal),
+        None,Some((0,0).into()));
+    state.output.set_preferred(advertised_mode);
+    state.output.create_global::<BridgeState>(&handle);
     if std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") {
         if !persistent_direct || !state.persistent_gpu_resize() ||
             state.explicit_syncobj.is_some() || state.layer_pixels_mode {

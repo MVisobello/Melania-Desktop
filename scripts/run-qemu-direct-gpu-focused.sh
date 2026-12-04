@@ -185,6 +185,7 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
   fi
 done
 if [[ "$guest_arg" == --direct-shm-only ]]; then
+  grep -Eq '^MELANIA_QEMU_DIRECT_SHM_WL_OUTPUT_DRM_REFRESH_MATCH=[1-9][0-9]*$' "$normalized"
   grep -qxF 'MELANIA_QEMU_FOCUSED_MODE_PREVIEW_CHOICES_PASS=true' "$normalized"
   grep -qxF 'MELANIA_QEMU_MODE_PREVIEW_IPC_CHOICE=KEEP stale_rejected=true reconnected=true' "$normalized"
   grep -qxF 'MELANIA_QEMU_MODE_PREVIEW_IPC_CHOICE=REVERT stale_rejected=true reconnected=true' "$normalized"
