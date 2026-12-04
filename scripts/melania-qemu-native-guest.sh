@@ -658,6 +658,10 @@ run_direct_shm_only_probe() (
   grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_socket_readiness'
   verify_persistent_exit_order "$dir/server.log"
+  if [[ "$expected_size" == 1280x800 ]]; then
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2' "$dir/server.log")" == 1 ]] ||
+      fatal 'direct_SHM_missing_retained_mode_frame_test'
+  fi
   if [[ "$expected_size" == 1024x768 ]]; then
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||
       fatal 'alternate_boot_size_not_observed_by_wayland_client'
