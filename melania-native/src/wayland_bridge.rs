@@ -238,6 +238,7 @@ struct BridgeState {
     // real SIGINT/SIGTERM, then drain ACKs and restore the owned CRTC.
     persistent_kms_mode:bool,
     persistent_shutdown_requested:bool,
+    persistent_shutdown_signal:Arc<AtomicBool>,
     continuous_worker:Option<ContinuousKmsWorker>,
     // Keep one pending wl_shm buffer per real client surface, not globally.
     continuous_inflight:Option<(PlannedSceneFrame,Vec<(WlSurface,wl_buffer::WlBuffer)>)>,
@@ -480,9 +481,16 @@ impl BridgeState {
         result
     }
 
+    // calloop can deliver input after the signal handler fires but before
+    // the outer loop enters its drain. Use the same latch at work admission.
+    // Once a job has been admitted, drain still requires its real KMS ACK.
+    fn persistent_stop_pending(&self)->bool {
+        self.persistent_shutdown_requested || self.persistent_shutdown_signal.load(Ordering::Relaxed)
+    }
+
     fn try_submit_continuous_frame(&mut self)->Result<(),Box<dyn Error>> {
         if !self.continuous_kms_mode || self.continuous_inflight.is_some()
-            || self.persistent_shutdown_requested {
+            || self.persistent_stop_pending() {
             return Ok(());
         }
         // A fresh frame must originate from the currently active libseat
@@ -4913,7 +4921,7 @@ fn bounded_v120(value:Option<f64>)->Option<i32> {
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Continue dispatching seat/udev events during shutdown, not user input.
     // No new WM action or pixel request may race the final KMS receipt.
-    if state.persistent_shutdown_requested {return;}
+    if state.persistent_stop_pending() {return;}
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
@@ -5783,6 +5791,7 @@ fn stage_embedded_kms(
 }
 
 pub fn run() -> Result<(),Box<dyn Error>> {
+    let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
     let (mut session,notifier)=LibSeatSession::new()?;
     let seat_name=session.seat();
@@ -5879,6 +5888,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         persistent_kms_mode:std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         persistent_shutdown_requested:false,
+        persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
         continuous_presentation_token:None,
         continuous_submission_failure:Default::default(),
@@ -6170,7 +6180,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let reason=state.gpu_watch.observe(&change);
         state.lifecycle.on_udev(event);
         if let Some(reason)=reason {
-            let canceled_drain=state.persistent_shutdown_requested &&
+            let canceled_drain=state.persistent_stop_pending() &&
                 state.continuous_inflight.is_some();
             // Revoke BEFORE KMS transport teardown. The outer error branch
             // joins the presenter, attempts CRTC rollback and calls libseat
@@ -6392,7 +6402,6 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     }
     // Never register native login or run outside the existing disposable
     // VM + dedicated VT guard in main.rs/receiver.
-    let shutdown_flag=Arc::new(AtomicBool::new(false));
     if persistent_kms {
         for signal in [SIGINT,SIGTERM] {
             signal_hook::flag::register(signal,shutdown_flag.clone())?;
@@ -6628,6 +6637,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         events.dispatch(Some(Duration::from_millis(12)),&mut state)?;
         state.continuous_submission_failure.check()?;
+        // The drain re-dispatches seat/udev and validates the real lease
+        // before consuming any ACK. Do not process new Wayland work first.
+        if state.persistent_stop_pending() {break;}
         if state.native_x11_resize.as_ref().is_some_and(|(_,_,since)|since.elapsed()>=Duration::from_secs(3)) {
             if let Some((surface,_,_))=state.native_x11_resize.take() {
                 if let Some(slot)=state.known_window_surfaces.id_of(&surface) {
@@ -6696,6 +6708,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         display.dispatch_clients(&mut state)?;
         state.continuous_submission_failure.check()?;
+        if state.persistent_stop_pending() {break;}
         if trusted_lock_pid.is_some(){
             if state.lock_wire_error{return Err("invalid lock wire request or buffer".into());}
             if state.lock_wire_pending.is_some()&&state.lock_wire_requested_at.is_some_and(|t|t.elapsed()>=Duration::from_secs(8)){
@@ -6741,6 +6754,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // Even a missing worker must not hide an error raised in an IPC,
         // input, or delayed explicit-acquire commit callback.
         state.continuous_submission_failure.check()?;
+        if state.persistent_stop_pending() {break;}
         if state.async_kms_mode && state.async_stream.is_some() {
             state.poll_async_kms()?;
         }
