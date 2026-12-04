@@ -18,3 +18,12 @@ An unprepared pause, a relevant GPU uevent, missing output, timeout or
 failed rollback still closes the trial. This is not arbitrary VT/GPU
 recovery, hardware coverage, a multi-monitor session, or a supported login
 backend. It does not change the Labwc fallback or native readiness marker.
+
+The separate experimental idle-loss case omits the prepare signal. It
+requires the original presenter to report kernel DRM-master loss, not
+successful rollback and not an unrelated renderer or I/O error. After
+the old descriptor is released, it requires the original framebuffer
+as well as the original full route before the new presenter starts.
+It is exercised in a dedicated focused VM, separately from prepared
+switching. Loss with an in-flight frame and physical/production use are
+still outside this contract.

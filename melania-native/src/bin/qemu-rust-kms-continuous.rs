@@ -139,21 +139,34 @@ impl Card {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CpuMasterRevoked;
+
+impl std::fmt::Display for CpuMasterRevoked {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("native CPU KMS DRM master no longer held")
+    }
+}
+
+impl Error for CpuMasterRevoked {}
+
 fn verify_master_probe_result(result:libc::c_int)->Result<(),Box<dyn Error>> {
     if result == -libc::EINVAL {return Ok(());}
     if result == -libc::EACCES {
-        return Err("native CPU KMS DRM master no longer held".into());
+        return Err(CpuMasterRevoked.into());
     }
     Err(format!("native CPU KMS DRM master query failed: {result}").into())
 }
 
 #[cfg(test)]
 mod master_probe_tests {
-    use super::verify_master_probe_result;
+    use super::{verify_master_probe_result,CpuMasterRevoked};
 
     #[test]
     fn only_reserved_token_rejection_proves_master() {
         assert!(verify_master_probe_result(-libc::EINVAL).is_ok());
+        assert!(verify_master_probe_result(-libc::EACCES).unwrap_err().is::<CpuMasterRevoked>());
+        assert!(!verify_master_probe_result(-libc::ENODEV).unwrap_err().is::<CpuMasterRevoked>());
         for unusable in [-libc::EACCES,-libc::ENODEV,-libc::ENOTTY,-libc::EIO,-libc::EBADF,0] {
             assert!(verify_master_probe_result(unusable).is_err());
         }
