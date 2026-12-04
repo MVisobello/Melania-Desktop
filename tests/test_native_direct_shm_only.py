@@ -18,7 +18,7 @@ class DirectRetainedShmOnly(unittest.TestCase):
         gpu = read("melania-native/src/native_gbm_scanout.rs")
         self.assertIn("DirectGpuUpdate::Buffer(buffer) if !direct_shm_only", gpu)
         self.assertIn("DirectGpuUpdate::Resize{buffer,rect} if !direct_shm_only", gpu)
-        rendering = gpu.split("if direct_shm_only && index==1 {", 1)[1]
+        rendering = gpu.split("if verify_shm_pair {", 1)[1]
         self.assertLess(rendering.index("sample_direct_gpu_pixel"), rendering.index("wait_for_scanout"))
         self.assertLess(rendering.index("wait_for_scanout"), rendering.index("MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE"))
 

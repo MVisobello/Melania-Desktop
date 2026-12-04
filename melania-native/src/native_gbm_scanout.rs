@@ -623,14 +623,14 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
 pub fn qemu_wayland_gpu_scene_stream(
     stream:UnixStream, card_fd:OwnedFd,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,None,None)
+    qemu_gpu_scene_stream(stream,card_fd,None,None,false)
 }
 
 pub fn qemu_direct_client_gpu_scene_stream(
     stream:UnixStream,card_fd:OwnedFd,
     gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),None)
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),None,false)
 }
 
 /// The session owns this backing across worker teardown; the worker never
@@ -639,8 +639,9 @@ pub fn qemu_direct_client_gpu_scene_stream_with_recovery(
     stream:UnixStream,card_fd:OwnedFd,
     gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
     recovery:crate::retained_gpu_layout::SharedShmRecovery,
+    expect_shm_replay:bool,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),Some(recovery))
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),Some(recovery),expect_shm_replay)
 }
 
 // Verify a few real rendered GBM pixels for the VM acceptance test only.
@@ -1105,6 +1106,7 @@ fn qemu_gpu_scene_stream(
     mut stream:UnixStream, card_fd:OwnedFd,
     direct:Option<std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>>,
     recovery:Option<crate::retained_gpu_layout::SharedShmRecovery>,
+    expect_shm_replay:bool,
 )->Result<(),Box<dyn Error>> {
     const W:usize=1280;
     const H:usize=800;
@@ -1137,6 +1139,10 @@ fn qemu_gpu_scene_stream(
         return Err("GBM VT replay only supports the copied SHM scene stream".into());
     }
     let direct_shm_only=crate::native_frame_budget::direct_shm_only_qemu_mode()?;
+    if expect_shm_replay && (!direct_shm_only ||
+       std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref()!=Ok("DIRECT_SHM_IDLE_LOSS_DISPOSABLE_QEMU")) {
+        return Err("retained SHM replay requires the isolated fresh VT presenter".into());
+    }
     if direct_shm_only && !direct_mode {
         return Err("retained SHM-only GPU mode needs its own typed channel".into());
     }
@@ -1429,6 +1435,7 @@ fn qemu_gpu_scene_stream(
             let mut client_shm=None;
             let mut updated_slot=None;
             let mut old_rect=None;
+            let mut shm_replay=None;
             let client_dmabuf=if direct_frame {
                 let channel_deadline=Instant::now().checked_add(Duration::from_secs(2))
                     .ok_or("direct GPU channel deadline overflow")?;
@@ -1441,14 +1448,23 @@ fn qemu_gpu_scene_stream(
                    planned.generation!=generation {
                     return Err("direct GPU buffer ticket mismatch".into());
                 }
-                if crate::window_placement::retained_gpu_position(slot).is_none() ||
-                    (!multi_gpu && slot!=1) {
-                    return Err("unexpected direct GPU surface slot".into());
-                }
-                updated_slot=Some(slot);
-                old_rect=retained_layout.geometry(slot);
                 use crate::continuous_kms_stream::DirectGpuUpdate;
+                let is_replay=matches!(&buffer,DirectGpuUpdate::ReplayConfirmedShm(_));
+                if is_replay!=(expect_shm_replay && index==0) ||
+                   (is_replay && (slot!=0 || !retained.is_empty())) ||
+                   (!is_replay && (crate::window_placement::retained_gpu_position(slot).is_none() ||
+                    (!multi_gpu && slot!=1))) {
+                    return Err("unexpected direct GPU role or replay outside the first fresh transaction".into());
+                }
+                if !is_replay {
+                    updated_slot=Some(slot);
+                    old_rect=retained_layout.geometry(slot);
+                }
                 match buffer {
+                    DirectGpuUpdate::ReplayConfirmedShm(plan)=>{
+                        shm_replay=Some(plan);
+                        None
+                    },
                     DirectGpuUpdate::Buffer(buffer) if !direct_shm_only=>Some((slot,buffer)),
                     DirectGpuUpdate::Shm(source) if mixed_shm=>{
                         client_shm=Some((slot,source));
@@ -1531,6 +1547,16 @@ fn qemu_gpu_scene_stream(
             // GPU context, revalidating its producer fence at sampling.
             // SHM-only frames retain the historical memory upload.
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} import",index+1);}
+            let replayed=shm_replay.is_some();
+            if let Some(plan)=shm_replay {
+                let (snapshot,layout)=plan.into_parts();
+                let textures=rebuild_logical_scene_textures(&mut renderer,&snapshot)?;
+                if textures.len()!=2 || layout.bottom_to_top().count()!=textures.len() {
+                    return Err("isolated VT replay requires two independently retained SHM textures".into());
+                }
+                retained_layout=layout;
+                retained=textures;
+            }
             let mut texture=if let Some((slot,buffer))=client_dmabuf.as_ref() {
                 use smithay::backend::allocator::Buffer;
                 let size=buffer.size();
@@ -1543,7 +1569,7 @@ fn qemu_gpu_scene_stream(
                     return Err("direct GPU client size/format mismatch".into());
                 }
                 Some(crate::native_client_dmabuf::import_client_dmabuf(&mut renderer,buffer)?)
-            } else if client_shm.is_some() || removed_slot.is_some() || moved_slot.is_some() || visibility_slot.is_some() || raised_slot.is_some() {
+            } else if replayed || client_shm.is_some() || removed_slot.is_some() || moved_slot.is_some() || visibility_slot.is_some() || raised_slot.is_some() {
                 None
             } else {
                 Some(renderer.import_memory(
@@ -1781,7 +1807,8 @@ fn qemu_gpu_scene_stream(
             } else if direct_frame {
                 verify_direct_client_gpu_pixels(&mut renderer,&bound,index)?;
             }
-            if direct_shm_only && index==1 {
+            let verify_shm_pair=direct_shm_only && (replayed || (!expect_shm_replay && index==1));
+            if verify_shm_pair {
                 // Both independent SHM textures must be present in the
                 // actual bound GBM framebuffer, not just in a CPU image.
                 let a=sample_direct_gpu_pixel(&mut renderer,340,232)?;
@@ -1951,8 +1978,12 @@ fn qemu_gpu_scene_stream(
             }
             println!("MELANIA_NATIVE_GPU_WAYLAND_ORIGINAL_ENCODER_FRAME_ACK={}",index+1);
             println!("MELANIA_NATIVE_GPU_WAYLAND_FRAME_VISIBLE={}",index+1);
-            if direct_shm_only && index==1 {
-                println!("MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true");
+            if verify_shm_pair {
+                if replayed {
+                    println!("MELANIA_NATIVE_DIRECT_SHM_VT_GPU_REPLAY_PAIR_VISIBLE=true");
+                } else {
+                    println!("MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true");
+                }
             }
             if index>0 {
                 println!("MELANIA_NATIVE_GPU_WAYLAND_FLIP_LEDGER={}",

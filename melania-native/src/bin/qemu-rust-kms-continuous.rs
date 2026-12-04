@@ -336,6 +336,7 @@ pub(crate) fn run_embedded_direct(
     stream:UnixStream,card:File,
     gpu:std::sync::mpsc::Receiver<melania_native::continuous_kms_stream::DirectGpuFrame>,
     recovery:melania_native::retained_gpu_layout::SharedShmRecovery,
+    expect_shm_replay:bool,
 )->Result<(),Box<dyn Error>> {
     guest_only()?;
     let direct_shm_only=melania_native::native_frame_budget::direct_shm_only_qemu_mode()?;
@@ -360,7 +361,7 @@ pub(crate) fn run_embedded_direct(
         return Err("direct GBM requires explicit isolated QEMU opt-in and exact mode frame target".into());
     }
     melania_native::native_gbm_scanout::qemu_direct_client_gpu_scene_stream_with_recovery(
-        stream,card.into(),gpu,recovery)
+        stream,card.into(),gpu,recovery,expect_shm_replay)
 }
 
 /// Hold the second real present receipt solely in the original CPU epoch

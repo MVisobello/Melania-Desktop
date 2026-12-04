@@ -106,13 +106,14 @@ fn validate_direct_shm_only_mode(mut flag:impl FnMut(&str)->Option<std::ffi::OsS
         "MELANIA_NATIVE_VM_REBUILD_SHM_CONTEXT",
         "MELANIA_NATIVE_VM_RETAIN_DMA_RECOVERY",
         "MELANIA_NATIVE_VM_REBUILD_MIXED_CONTEXT",
-        "MELANIA_NATIVE_PREPARED_VT",
         "MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE",
         "MELANIA_QEMU_GPU_AERO_BLUR",
         "MELANIA_QEMU_CONTINUOUS_FRAMES",
         "MELANIA_NATIVE_QEMU_FRAME_TARGET",
     ];
+    let vt=flag("MELANIA_NATIVE_PREPARED_VT");
     if mode.as_os_str()!=std::ffi::OsStr::new("YES_DISPOSABLE_QEMU") ||
+       (vt.is_some() && vt.as_deref()!=Some(std::ffi::OsStr::new("DIRECT_SHM_IDLE_LOSS_DISPOSABLE_QEMU"))) ||
        required.into_iter().any(|(key,value)|flag(key).as_deref()!=Some(std::ffi::OsStr::new(value))) ||
        incompatible.into_iter().any(|key|flag(key).is_some()) {
         return Err("retained SHM-only GPU mode requires isolated QEMU without DMA-BUF, VT or finite flags");
