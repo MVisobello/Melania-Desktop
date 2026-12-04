@@ -1,0 +1,306 @@
+//! Reversible multi-output mode change policy. The backend must supply
+//! actual atomic TEST_ONLY, modesets, verified CRTC receipts and plane
+//! rotation readback. This module owns the confirmation/rollback policy,
+//! not KMS resources, user authentication or a production settings endpoint.
+
+use crate::{
+    native_output_dispatch::MultiOutputFlipReceipt,
+    native_presentation_guard::PresentationToken,
+    output_layout::MAX_LAYOUT_OUTPUTS,
+};
+use std::time::{Duration, Instant};
+
+pub const MODE_CONFIRMATION_WINDOW:Duration=Duration::from_secs(50);
+const APPLY_WATCHDOG:Duration=Duration::from_secs(8);
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum OutputOrientation {Normal,Degrees90,Degrees180,Degrees270}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OutputMode<M> {
+    pub connector:u32,
+    pub crtc:u32,
+    /// Full native timing, not just the UI width, height or rounded Hz.
+    pub timing:M,
+    pub orientation:OutputOrientation,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PreviewState {
+    Applying,
+    AwaitingConfirmation(Instant),
+    RestoreRequired,
+    Restoring,
+    Kept,
+    Restored,
+    ReprobeRequired,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PreviewError {InvalidPlan,InvalidState,StaleRequest,UnverifiedReadback}
+
+/// Combine the active DRM lease with a connector/CRTC inventory revision.
+/// The backend must increment routing_revision on hotplug or reprobe which
+/// invalidates objects. The preview's own mode timing change is not a new
+/// object inventory, so it must not increment the revision by itself.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ModePreviewEpoch {
+    pub presentation:PresentationToken,
+    pub routing_revision:u64,
+}
+
+pub struct NativeModePreview<M> {
+    epoch:ModePreviewEpoch,
+    proposed_generation:u64,
+    restore_generation:Option<u64>,
+    before:Vec<OutputMode<M>>,
+    proposed:Vec<OutputMode<M>>,
+    seen:Vec<(u32,u32)>,
+    state:PreviewState,
+    watchdog:Instant,
+}
+
+fn inventory<M>(outputs:&[OutputMode<M>])->Option<Vec<(u32,u32)>> {
+    if outputs.is_empty() || outputs.len()>MAX_LAYOUT_OUTPUTS {return None;}
+    let mut keys=Vec::with_capacity(outputs.len());
+    for out in outputs {
+        if out.connector==0 || out.crtc==0 ||
+            keys.iter().any(|&(connector,crtc)|connector==out.connector || crtc==out.crtc) {
+            return None;
+        }
+        keys.push((out.connector,out.crtc));
+    }
+    keys.sort_unstable();
+    Some(keys)
+}
+
+impl<M:Eq> NativeModePreview<M> {
+    /// Start after the backend has prepared the complete, tested atomic
+    /// request, immediately before submitting it. Keep the original plans
+    /// alive until a verified reversion or successful confirmation.
+    pub fn new(epoch:ModePreviewEpoch,generation:u64,
+        mut before:Vec<OutputMode<M>>,mut proposed:Vec<OutputMode<M>>,now:Instant,
+    )->Result<Self,PreviewError> {
+        let routes=inventory(&before).ok_or(PreviewError::InvalidPlan)?;
+        if generation==0 || generation==u64::MAX || inventory(&proposed)!=Some(routes) {
+            return Err(PreviewError::InvalidPlan);
+        }
+        before.sort_unstable_by_key(|out|out.connector);
+        proposed.sort_unstable_by_key(|out|out.connector);
+        if before==proposed {return Err(PreviewError::InvalidPlan);}
+        let watchdog=now.checked_add(APPLY_WATCHDOG).ok_or(PreviewError::InvalidPlan)?;
+        Ok(Self{epoch,proposed_generation:generation,restore_generation:None,
+            before,proposed,seen:Vec::new(),state:PreviewState::Applying,watchdog})
+    }
+
+    /// Drive from the compositor's monotonic timer even if no user or
+    /// Wayland input arrives. A revoked VT/topology requires fresh probing:
+    /// restoring old CRTC/plane state on an unrelated lease is forbidden.
+    pub fn tick(&mut self,active:Option<ModePreviewEpoch>,now:Instant)->PreviewState {
+        if matches!(self.state,PreviewState::Kept|PreviewState::Restored|PreviewState::ReprobeRequired) {
+            return self.state;
+        }
+        if active!=Some(self.epoch) {
+            self.state=PreviewState::ReprobeRequired;
+        } else {
+            self.state=match self.state {
+                PreviewState::Applying if now>=self.watchdog=>PreviewState::RestoreRequired,
+                PreviewState::AwaitingConfirmation(deadline) if now>=deadline=>PreviewState::RestoreRequired,
+                PreviewState::Restoring if now>=self.watchdog=>PreviewState::ReprobeRequired,
+                state=>state,
+            };
+        }
+        self.state
+    }
+
+    /// Accept only a receipt the native dispatcher has verified against
+    /// the live kernel CRTC. Unlike ordinary frame coverage, a successor
+    /// generation cannot substitute for this exact mode change.
+    pub fn observe(&mut self,receipt:&MultiOutputFlipReceipt,active:Option<ModePreviewEpoch>,
+        now:Instant,
+    )->bool {
+        let (generation,expected)=match self.tick(active,now) {
+            PreviewState::Applying=>(self.proposed_generation,&self.proposed),
+            PreviewState::Restoring=>(self.restore_generation.unwrap(),&self.before),
+            _=>return false,
+        };
+        let route=(u32::from(receipt.connector),u32::from(receipt.crtc));
+        if receipt.generation!=generation || self.seen.contains(&route) ||
+            !expected.iter().any(|out|(out.connector,out.crtc)==route) {
+            return false;
+        }
+        self.seen.push(route);
+        true
+    }
+
+    /// Read all modes and plane orientations back from the same live epoch.
+    /// No dialog is shown for a partial receipt set or mismatched timing.
+    pub fn verify_scanout(&mut self,mut readback:Vec<OutputMode<M>>,
+        active:Option<ModePreviewEpoch>,now:Instant,
+    )->Result<PreviewState,PreviewError> {
+        let state=self.tick(active,now);
+        let expected=match state {
+            PreviewState::Applying=>&self.proposed,
+            PreviewState::Restoring=>&self.before,
+            _=>return Err(PreviewError::InvalidState),
+        };
+        if self.seen.len()!=expected.len() {return Err(PreviewError::UnverifiedReadback);}
+        readback.sort_unstable_by_key(|out|out.connector);
+        if &readback!=expected {
+            self.state=if state==PreviewState::Applying && inventory(&readback)==inventory(expected) {
+                PreviewState::RestoreRequired
+            } else {PreviewState::ReprobeRequired};
+            return Err(PreviewError::UnverifiedReadback);
+        }
+        self.state=match state {
+            PreviewState::Applying=>PreviewState::AwaitingConfirmation(
+                now.checked_add(MODE_CONFIRMATION_WINDOW).ok_or(PreviewError::InvalidState)?),
+            _=>PreviewState::Restored,
+        };
+        Ok(self.state)
+    }
+
+    pub fn confirm(&mut self,generation:u64,active:Option<ModePreviewEpoch>,now:Instant)
+        ->Result<(),PreviewError> {
+        let state=self.tick(active,now);
+        if generation!=self.proposed_generation {return Err(PreviewError::StaleRequest);}
+        if !matches!(state,PreviewState::AwaitingConfirmation(_)) {
+            return Err(PreviewError::InvalidState);
+        }
+        self.state=PreviewState::Kept;
+        Ok(())
+    }
+
+    pub fn request_revert(&mut self,generation:u64,active:Option<ModePreviewEpoch>,now:Instant)
+        ->Result<(),PreviewError> {
+        let state=self.tick(active,now);
+        if generation!=self.proposed_generation {return Err(PreviewError::StaleRequest);}
+        if !matches!(state,PreviewState::Applying|PreviewState::AwaitingConfirmation(_)|PreviewState::RestoreRequired) {
+            return Err(PreviewError::InvalidState);
+        }
+        self.state=PreviewState::RestoreRequired;
+        Ok(())
+    }
+
+    /// Obtain the original complete settings exactly once for a fresh
+    /// rollback request. The caller still needs a new TEST_ONLY and must
+    /// prove rollback through the same receipt and readback path.
+    pub fn begin_restore(&mut self,generation:u64,active:Option<ModePreviewEpoch>,now:Instant)
+        ->Result<&[OutputMode<M>],PreviewError> {
+        if self.tick(active,now)!=PreviewState::RestoreRequired {return Err(PreviewError::InvalidState);}
+        if generation<=self.proposed_generation {return Err(PreviewError::StaleRequest);}
+        self.watchdog=now.checked_add(APPLY_WATCHDOG).ok_or(PreviewError::InvalidState)?;
+        self.restore_generation=Some(generation);
+        self.seen.clear();
+        self.state=PreviewState::Restoring;
+        Ok(&self.before)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_presentation_guard::NativePresentationGuard;
+
+    fn guard()->(NativePresentationGuard,ModePreviewEpoch) {
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        let lease=ModePreviewEpoch{presentation:guard.ticket(true).unwrap(),routing_revision:1};
+        (guard,lease)
+    }
+    fn plan()->(Vec<OutputMode<u32>>,Vec<OutputMode<u32>>) {
+        let before=vec![
+            OutputMode{connector:1,crtc:11,timing:59940,orientation:OutputOrientation::Normal},
+            OutputMode{connector:2,crtc:12,timing:144000,orientation:OutputOrientation::Normal},
+        ];
+        let mut new=before.clone();
+        new[0].timing=60000;
+        new[1].orientation=OutputOrientation::Degrees90;
+        (before,new)
+    }
+    fn ack(connector:u32,crtc:u32,generation:u64)->MultiOutputFlipReceipt {
+        MultiOutputFlipReceipt{connector:drm::control::from_u32(connector).unwrap(),
+            crtc:drm::control::from_u32(crtc).unwrap(),
+            framebuffer:drm::control::from_u32(21).unwrap(),generation,vblank:1}
+    }
+
+    #[test]
+    fn fifty_seconds_start_only_after_exact_receipts_and_readback() {
+        let (_,lease)=guard();
+        let (before,new)=plan();
+        let start=Instant::now();
+        let mut p=NativeModePreview::new(lease,7,before.clone(),new.clone(),start).unwrap();
+        assert!(!p.observe(&ack(1,11,8),Some(lease),start));
+        assert!(!p.observe(&ack(2,11,7),Some(lease),start));
+        assert!(p.observe(&ack(1,11,7),Some(lease),start));
+        assert!(!p.observe(&ack(1,11,7),Some(lease),start));
+        assert_eq!(p.verify_scanout(new.clone(),Some(lease),start),Err(PreviewError::UnverifiedReadback));
+        let shown=start+Duration::from_secs(3);
+        assert!(p.observe(&ack(2,12,7),Some(lease),shown));
+        let deadline=shown+Duration::from_secs(50);
+        assert_eq!(p.verify_scanout(new,Some(lease),shown),Ok(PreviewState::AwaitingConfirmation(deadline)));
+        assert_eq!(p.confirm(6,Some(lease),shown),Err(PreviewError::StaleRequest));
+        assert_eq!(p.tick(Some(lease),deadline-Duration::from_millis(1)),PreviewState::AwaitingConfirmation(deadline));
+        assert_eq!(p.confirm(7,Some(lease),deadline),Err(PreviewError::InvalidState));
+        assert_eq!(p.begin_restore(7,Some(lease),deadline),Err(PreviewError::StaleRequest));
+        assert_eq!(p.begin_restore(9,Some(lease),deadline).unwrap(),before.as_slice());
+        assert!(!p.observe(&ack(1,11,7),Some(lease),deadline));
+        assert!(p.observe(&ack(1,11,9),Some(lease),deadline));
+        assert!(p.observe(&ack(2,12,9),Some(lease),deadline));
+        assert_eq!(p.verify_scanout(before,Some(lease),deadline),Ok(PreviewState::Restored));
+    }
+
+    #[test]
+    fn broken_or_revoked_lease_never_forces_a_stale_rollback() {
+        let (mut owner,lease)=guard();
+        let (before,new)=plan();
+        let start=Instant::now();
+        let mut p=NativeModePreview::new(lease,7,before,new,start).unwrap();
+        p.request_revert(7,Some(lease),start).unwrap();
+        owner.revoke();
+        owner.arm_fresh_lease(true).unwrap();
+        let fresh=ModePreviewEpoch{presentation:owner.ticket(true).unwrap(),..lease};
+        assert_eq!(p.tick(Some(fresh),start),PreviewState::ReprobeRequired);
+        assert_eq!(p.begin_restore(9,Some(fresh),start),Err(PreviewError::InvalidState));
+    }
+
+    #[test]
+    fn hung_apply_or_partial_rollback_does_not_count_as_success() {
+        let (_,lease)=guard();
+        let (before,new)=plan();
+        let start=Instant::now();
+        let mut p=NativeModePreview::new(lease,7,before,new,start).unwrap();
+        let timeout=start+APPLY_WATCHDOG;
+        assert_eq!(p.tick(Some(lease),timeout),PreviewState::RestoreRequired);
+        p.begin_restore(8,Some(lease),timeout).unwrap();
+        assert!(p.observe(&ack(1,11,8),Some(lease),timeout));
+        assert_eq!(p.tick(Some(lease),timeout+APPLY_WATCHDOG),PreviewState::ReprobeRequired);
+    }
+
+    #[test]
+    fn connector_inventory_change_cancels_confirmation_even_on_same_lease() {
+        let (_,lease)=guard();
+        let (before,new)=plan();
+        let start=Instant::now();
+        let mut p=NativeModePreview::new(lease,7,before,new.clone(),start).unwrap();
+        assert!(p.observe(&ack(1,11,7),Some(lease),start));
+        assert!(p.observe(&ack(2,12,7),Some(lease),start));
+        p.verify_scanout(new,Some(lease),start).unwrap();
+        let changed=ModePreviewEpoch{routing_revision:2,..lease};
+        assert_eq!(p.confirm(7,Some(changed),start),Err(PreviewError::InvalidState));
+        assert_eq!(p.tick(Some(changed),start),PreviewState::ReprobeRequired);
+    }
+
+    #[test]
+    fn confirmed_settings_survive_the_old_timeout() {
+        let (_,lease)=guard();
+        let (before,new)=plan();
+        let start=Instant::now();
+        let mut p=NativeModePreview::new(lease,7,before,new.clone(),start).unwrap();
+        assert!(p.observe(&ack(1,11,7),Some(lease),start));
+        assert!(p.observe(&ack(2,12,7),Some(lease),start));
+        p.verify_scanout(new,Some(lease),start).unwrap();
+        p.confirm(7,Some(lease),start).unwrap();
+        assert_eq!(p.tick(None,start+MODE_CONFIRMATION_WINDOW),PreviewState::Kept);
+    }
+}
