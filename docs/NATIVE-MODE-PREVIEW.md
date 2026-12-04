@@ -34,5 +34,9 @@ The focused guest measures the actual elapsed time. A second disposable
 probe sends Keep from a separate guest process and verifies the selected
 scanout remains past its original deadline. A third sends Revert and
 requires a new kernel receipt for the original timing before the deadline.
-Signals are a guest-only test transport, not a Settings API. These tests
-do not certify rotation, multi-monitor operation or physical GPU behavior.
+The guest uses a private, same-UID socket with one bounded command per
+connection. Two independent STATUS connections must report the same
+generation and a decreasing time; commands targeting the wrong generation
+are refused. The socket is available only through the dedicated guest
+diagnostic, not the running Settings application. These tests do not certify
+rotation, multi-monitor operation or physical GPU behavior.

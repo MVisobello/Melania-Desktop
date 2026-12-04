@@ -47,7 +47,9 @@ impl Peer {
     }
 
     /// Return false only when the connection has finished or failed.
-    fn advance(&mut self, now: Instant, command: &mut impl FnMut(Command) -> String) -> bool {
+    fn advance<C>(&mut self, now: Instant, parse:&impl Fn(&str)->Option<C>,
+        invalid:&impl Fn()->String,command:&mut impl FnMut(C)->String,
+    )->bool {
         if now.duration_since(self.connected) >= PEER_TIMEOUT {
             // A stalled peer cannot retain an FD indefinitely or keep the
             // compositor waiting for an EOF that will never arrive.
@@ -59,16 +61,14 @@ impl Peer {
                 match self.stream.read(&mut bytes) {
                     Ok(0) => {
                         let parsed = std::str::from_utf8(&self.received)
-                            .ok().and_then(Command::parse);
-                        let response = parsed.map(&mut *command).unwrap_or_else(|| {
-                            melania_control::respond_error("Comando IPC incompleto o non valido")
-                        });
+                            .ok().and_then(parse);
+                        let response = parsed.map(&mut *command).unwrap_or_else(invalid);
                         self.respond(response);
                         break;
                     }
                     Ok(count) => {
                         if self.received.len().saturating_add(count) > MAX_COMMAND {
-                            self.respond(melania_control::respond_error("Comando IPC troppo lungo"));
+                            self.respond(invalid());
                             break;
                         }
                         self.received.extend_from_slice(&bytes[..count]);
@@ -112,13 +112,23 @@ impl NativeControlPoller {
     pub fn pump(
         &mut self,
         listener: &UnixListener,
-        mut command: impl FnMut(Command) -> String,
+        command: impl FnMut(Command) -> String,
     ) -> io::Result<()> {
+        self.pump_typed(listener,Command::parse,
+            ||melania_control::respond_error("Comando IPC incompleto o non valido"),
+            |_|true,command)
+    }
+
+    pub(crate) fn pump_typed<C>(
+        &mut self,listener:&UnixListener,parse:impl Fn(&str)->Option<C>,
+        invalid:impl Fn()->String,peer_allowed:impl Fn(&UnixStream)->bool,
+        mut command:impl FnMut(C)->String,
+    )->io::Result<()> {
         for _ in 0..ACCEPT_BUDGET {
             match listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(true)?;
-                    if self.peers.len() < MAX_PEERS {
+                    if self.peers.len() < MAX_PEERS && peer_allowed(&stream) {
                         self.peers.push(Peer::new(stream));
                     } else {
                         let _ = stream.shutdown(Shutdown::Both);
@@ -130,7 +140,7 @@ impl NativeControlPoller {
             }
         }
         let now = Instant::now();
-        self.peers.retain_mut(|peer| peer.advance(now, &mut command));
+        self.peers.retain_mut(|peer| peer.advance(now,&parse,&invalid,&mut command));
         Ok(())
     }
 }
