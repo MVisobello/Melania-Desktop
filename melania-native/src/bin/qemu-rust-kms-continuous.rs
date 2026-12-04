@@ -412,7 +412,27 @@ pub(crate) fn run_embedded_direct(
         stream,card.into(),gpu,recovery)
 }
 
-fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
+/// Hold the second real present receipt solely in the original CPU epoch
+/// of the disposable kernel VT test. The rebuilt presenter never holds it.
+pub(crate) fn run_embedded_vt_ack_barrier(
+    stream:UnixStream,card:File,
+)->Result<(),Box<dyn Error>> {
+    guest_only()?;
+    if std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref()!=Ok("PENDING_LOSS_DISPOSABLE_QEMU") ||
+       std::env::var("MELANIA_NATIVE_IN_PROCESS_KMS").as_deref()!=Ok("YES_QEMU_VM") ||
+       std::env::var("MELANIA_NATIVE_PERSISTENT_KMS").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
+        return Err("VT pending-ACK barrier requires isolated persistent CPU KMS".into());
+    }
+    run_stream_with_vt_ack_barrier(stream,card,true)
+}
+
+fn run_stream(stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
+    run_stream_with_vt_ack_barrier(stream,card_file,false)
+}
+
+fn run_stream_with_vt_ack_barrier(
+    mut stream:UnixStream,card_file:File,hold_second_vt_ack:bool,
+)->Result<(),Box<dyn Error>> {
     // The persistent Smithay owner is damage-driven. A compositor that is
     // idle for 12 seconds is still healthy: only a clean transport EOF from
     // signal shutdown may terminate this receiver. The finite QEMU legacy
@@ -909,6 +929,20 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
                     if real_gtk_start && index==2 {5500} else {2500}
                    } else {350}
             ));
+            if hold_second_vt_ack && index==1 {
+                // Both the kernel flip event and the new live FB_ID were
+                // verified above. Do not send the old MLA1 or grant a client
+                // callback. The real libseat disable must close this stream.
+                println!("MELANIA_RUST_PENDING_VT_ACK_HELD=true");
+                std::io::stdout().flush()?;
+                stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+                let mut unexpected=[0u8;1];
+                if stream.read(&mut unexpected)?!=0 {
+                    return Err("received new work while holding the old VT ACK".into());
+                }
+                println!("MELANIA_RUST_PENDING_VT_ACK_CANCELED=true");
+                break;
+            }
             if hold_for_drm_change {
                 println!("MELANIA_RUST_KMS_REVOCATION_ACK_HELD=true");
                 std::io::stdout().flush()?;

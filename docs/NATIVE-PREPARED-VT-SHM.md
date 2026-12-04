@@ -27,3 +27,11 @@ as well as the original full route before the new presenter starts.
 It is exercised in a dedicated focused VM, separately from prepared
 switching. Loss with an in-flight frame and physical/production use are
 still outside this contract.
+
+The separate pending-loss trial switches VT after the second real
+kernel page flip, but before its presentation receipt reaches Smithay.
+Only the copied SHM client buffer/role is retained; the original ticket
+and receipt are discarded. The returning client gets one callback for
+that commit, only after the new presenter has replayed and confirmed the
+scene on a new lease. This is a bounded test for an outstanding Wayland
+presentation transaction, not arbitrary asynchronous DRM event recovery.
