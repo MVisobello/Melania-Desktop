@@ -166,10 +166,10 @@ impl ClientData for BridgeClientState {
     }
 }
 
-/// One prepared handoff only. An unsolicited pause or GPU change remains
-/// fatal; this does not enable native login or general-purpose VT recovery.
+/// One isolated handoff only. Outside the idle-revocation experiment an
+/// unsolicited pause is fatal; any GPU change remains fatal; this does not enable native login or general-purpose VT recovery.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum PreparedVt { Off, Armed, AwaitPause, Paused, Reacquire, FirstScanout, Complete, Failed }
+enum PreparedVt { Off, Armed, IdleRevoked, AwaitPause, Paused, Reacquire, FirstScanout, Complete, Failed }
 
 impl PreparedVt {
     fn blocks_input(self)->bool {
@@ -5784,7 +5784,29 @@ fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
 
 /// Resources that belong to one rendering transport generation. Build them
 /// completely before installing any of them in the Wayland bridge.
-type EmbeddedKmsJoin = std::thread::JoinHandle<Result<(),String>>;
+#[derive(Debug)]
+enum EmbeddedKmsFailure { CpuMasterRevoked, Other(String) }
+
+impl EmbeddedKmsFailure {
+    fn from_error(error:Box<dyn Error>)->Self {
+        if error.is::<qemu_continuous_receiver::CpuMasterRevoked>() {
+            Self::CpuMasterRevoked
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+}
+
+impl std::fmt::Display for EmbeddedKmsFailure {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        match self {
+            Self::CpuMasterRevoked=>f.write_str("native CPU KMS DRM master revoked"),
+            Self::Other(error)=>f.write_str(error),
+        }
+    }
+}
+
+type EmbeddedKmsJoin = std::thread::JoinHandle<Result<(),EmbeddedKmsFailure>>;
 struct StagedEmbeddedKms {
     worker: ContinuousKmsWorker,
     presenter: EmbeddedKmsJoin,
@@ -5812,14 +5834,14 @@ fn stage_embedded_kms(
         let worker_recovery=recovery.clone();
         let presenter=thread.spawn(move || {
             qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery)
-                .map_err(|error|error.to_string())
+                .map_err(EmbeddedKmsFailure::from_error)
         })?;
         Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)})
     } else {
         let worker=ContinuousKmsWorker::spawn(sender)?;
         let presenter=thread.spawn(move || {
             qemu_continuous_receiver::run_embedded(receiver,card)
-                .map_err(|error|error.to_string())
+                .map_err(EmbeddedKmsFailure::from_error)
         })?;
         Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:None})
     }
@@ -5828,10 +5850,11 @@ fn stage_embedded_kms(
 pub fn run() -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
-    let prepared_vt_enabled=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
-        Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU")=>true,
-        _=>return Err("bad isolated prepared VT opt-in".into()),
+    let (prepared_vt_enabled,idle_vt_loss)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>(false,false),
+        Ok("YES_DISPOSABLE_QEMU")=>(true,false),
+        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true),
+        _=>return Err("bad isolated VT opt-in".into()),
     };
     let (mut session,notifier)=LibSeatSession::new()?;
     let seat_name=session.seat();
@@ -6147,6 +6170,16 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     PreparedVt::AwaitPause=>{
                         println!("MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true");
                         PreparedVt::Paused
+                    },
+                    // This is a separate guest-only runtime path. Any
+                    // in-flight client frame or topology change fails closed.
+                    PreparedVt::Armed if idle_vt_loss &&
+                        state.continuous_inflight.is_none() &&
+                        state.continuous_client_ledger.waiting_len()==0 &&
+                        state.continuous_frame_count==1 && state.frame_callback_count==1=>
+                    {
+                        println!("MELANIA_NATIVE_IDLE_VT_PAUSE_OBSERVED=true");
+                        PreparedVt::IdleRevoked
                     },
                     _=>PreparedVt::Failed,
                 };
@@ -6475,7 +6508,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
            std::env::var_os("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").is_some() {
             return Err("prepared VT proof needs an isolated single SHM persistent KMS client".into());
         }
-        signal_hook::flag::register(SIGUSR1,Arc::clone(&prepare_vt))?;
+        if !idle_vt_loss {
+            signal_hook::flag::register(SIGUSR1,Arc::clone(&prepare_vt))?;
+        }
     }
     if persistent_kms {
         for signal in [SIGINT,SIGTERM] {
@@ -6760,6 +6795,33 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true");
                 std::io::stdout().flush()?;
             }
+            if state.prepared_vt==PreparedVt::IdleRevoked {
+                if session.is_active() || state.gpu_watch.revoked() ||
+                   state.multi_scene.window_count()!=1 ||
+                   state.known_window_surfaces.live_count()!=1 {
+                    return Err("idle VT pause did not preserve a quiescent SHM client and stable node".into());
+                }
+                vt_client=Some(state.known_window_surfaces.get(1)
+                    .cloned().ok_or("idle VT missing retained SHM surface")?);
+                // The PauseSession callback stopped reads and invalidated
+                // tickets. libseat has already acknowledged the VT disable,
+                // so the old thread must explicitly report loss of master
+                // rather than write or claim a successful rollback.
+                let retired=integrated_thread.take().ok_or("idle VT missing old presenter")?.join()
+                    .map_err(|_|"idle VT old presenter panicked")?;
+                match retired {
+                    Err(EmbeddedKmsFailure::CpuMasterRevoked)=>{},
+                    Err(error)=>return Err(format!("idle VT refused unexpected presenter error: {error}").into()),
+                    Ok(())=>return Err("idle VT old presenter did not attest loss of DRM master".into()),
+                }
+                let mut owner=integrated_drm.take().ok_or("idle VT missing old lease after join")?;
+                owner.verify_identity()?;
+                owner.release()?;
+                state.prepared_vt=PreparedVt::Paused;
+                vt_deadline=Some(Instant::now()+Duration::from_secs(30));
+                println!("MELANIA_NATIVE_IDLE_VT_LOST_MASTER_AND_RELEASED=true");
+                std::io::stdout().flush()?;
+            }
             if matches!(state.prepared_vt,PreparedVt::AwaitPause|PreparedVt::Paused) {
                 // Preserve role and connection objects, without accepting
                 // connections, reading commits or delivering anything.
@@ -6773,6 +6835,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 let path=selected_kms_card.as_deref().ok_or("prepared VT missing DRM path")?;
                 let owner=OwnedSeatCard::acquire(&mut session,path,Some(*identity))?;
                 let new=read_vt_route(&owner)?;
+                // Without active-lease rollback, require the kernel to have
+                // restored the original framebuffer itself. Never adopt an
+                // externally replaced FB as our new rollback baseline.
+                if idle_vt_loss && new!=*old {
+                    return Err("idle VT fresh lease did not find the original kernel framebuffer and route".into());
+                }
                 melania_native::native_output_probe_plan::verify_vt_output_restore(&old.0,&new.0)?;
                 melania_native::native_output_topology::verify_restored_output_timings(&old.1,&new.1)?;
                 let staged=stage_embedded_kms(&owner,false,&recovery)?;

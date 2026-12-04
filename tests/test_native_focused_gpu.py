@@ -34,7 +34,7 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_RESIZE_VERIFIED=$index",case)
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_SHRINK_CLEARED=$index",case)
         self.assertIn("--retained-gpu-only",HOST)
-        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, prepared-vt]",CI)
+        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, prepared-vt, idle-vt]",CI)
         self.assertIn("fail-fast: false",CI)
 
     def test_persistent_resize_proves_guest_and_host_independently(self):
