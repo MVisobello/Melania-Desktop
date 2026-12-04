@@ -1013,6 +1013,7 @@ run_prepared_vt_probe() (
   local vt_mode="${1:-prepared}" opt_in
   local client_opt_in=YES_DISPOSABLE_QEMU
   local -a scene_env=()
+  local pair='MELANIA_RUST_DUAL_IDLE_VT_SHM_PAIR'
   case "$vt_mode" in
     prepared) opt_in=YES_DISPOSABLE_QEMU ;;
     idle-loss) opt_in=IDLE_LOSS_DISPOSABLE_QEMU ;;
@@ -1020,6 +1021,12 @@ run_prepared_vt_probe() (
       opt_in=DUAL_IDLE_LOSS_DISPOSABLE_QEMU
       client_opt_in=$opt_in
       scene_env=(MELANIA_NATIVE_TWO_WINDOWS=YES_QEMU_VM MELANIA_NATIVE_CONTINUOUS_TWO_WINDOWS=YES_QEMU_VM) ;;
+    gbm-shm-idle-loss)
+      opt_in=GBM_SHM_IDLE_LOSS_DISPOSABLE_QEMU
+      client_opt_in=DUAL_IDLE_LOSS_DISPOSABLE_QEMU
+      pair='MELANIA_NATIVE_GBM_SHM_VT_PAIR'
+      scene_env=(MELANIA_NATIVE_TWO_WINDOWS=YES_QEMU_VM MELANIA_NATIVE_CONTINUOUS_TWO_WINDOWS=YES_QEMU_VM
+        MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU) ;;
     pending-loss)
       opt_in=PENDING_LOSS_DISPOSABLE_QEMU
       client_opt_in=$opt_in ;;
@@ -1027,7 +1034,7 @@ run_prepared_vt_probe() (
   esac
   local continuous_server=/mnt/melania-native/melania-native
   local continuous_client=/mnt/melania-native/melania-continuous-client
-  if [[ "$vt_mode" == dual-idle-loss ]]; then
+  if [[ "$vt_mode" == dual-idle-loss || "$vt_mode" == gbm-shm-idle-loss ]]; then
     continuous_client=/mnt/melania-native/melania-two-continuous-client
   fi
   [[ -x "$continuous_server" && -x "$continuous_client" ]] ||
@@ -1079,10 +1086,10 @@ run_prepared_vt_probe() (
   WAYLAND_DISPLAY="$socket" \
     timeout --signal=TERM --kill-after=2s 70s "$continuous_client" > "$dir/client.log" 2>&1 &
   client_pid=$!
-  if [[ "$vt_mode" == dual-idle-loss ]]; then
+  if [[ "$vt_mode" == dual-idle-loss || "$vt_mode" == gbm-shm-idle-loss ]]; then
     await_prepared client '^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=2 window=B$' ||
       fatal 'dual_idle_vt_initial_two_client_callbacks_missing'
-    await_prepared server '^MELANIA_RUST_DUAL_IDLE_VT_SHM_PAIR=2$' ||
+    await_prepared server "^${pair}=2$" ||
       fatal 'dual_idle_vt_initial_pair_not_on_scanout'
     if grep -Fqx 'MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=3 window=A' "$dir/client.log"; then
       fatal 'dual_idle_vt_client_not_quiescent'
@@ -1121,10 +1128,10 @@ run_prepared_vt_probe() (
   left_vt=0
   await_prepared server '^MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true$' ||
     fatal 'prepared_vt_retained_scene_did_not_reach_new_crtc'
-  if [[ "$vt_mode" == dual-idle-loss ]]; then
+  if [[ "$vt_mode" == dual-idle-loss || "$vt_mode" == gbm-shm-idle-loss ]]; then
     await_prepared server '^MELANIA_NATIVE_DUAL_IDLE_VT_RETAINED_XDG_ROLES=2$' ||
       fatal 'dual_idle_vt_retained_roles_missing'
-    grep -Fqx 'MELANIA_RUST_DUAL_IDLE_VT_SHM_PAIR=1' "$dir/server.log" ||
+    grep -Fqx "${pair}=1" "$dir/server.log" ||
       fatal 'dual_idle_vt_retained_pair_not_in_first_fresh_scanout'
   elif [[ "$vt_mode" == pending-loss ]]; then
     await_prepared client '^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=2$' ||
@@ -1133,7 +1140,7 @@ run_prepared_vt_probe() (
   : > "$gate"
   wait "$client_pid" || fatal 'prepared_vt_original_wayland_client_disconnected'
   client_pid=''
-  if [[ "$vt_mode" == dual-idle-loss ]]; then
+  if [[ "$vt_mode" == dual-idle-loss || "$vt_mode" == gbm-shm-idle-loss ]]; then
     for i in $(seq 1 12); do
       window=A
       (( i%2==1 )) || window=B
@@ -1168,13 +1175,25 @@ run_prepared_vt_probe() (
     /^MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true$/ {v=NR}
     /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=3 / {c=NR; ack3++}
     /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=4 / {post=NR}
-    /^MELANIA_RUST_DUAL_IDLE_VT_SHM_PAIR=2$/ {old_pair=NR; old_pairs++}
-    /^MELANIA_RUST_DUAL_IDLE_VT_SHM_PAIR=1$/ {fresh_pair=NR; fresh_pairs++}
+    /^MELANIA_(RUST_DUAL_IDLE_VT_SHM|NATIVE_GBM_SHM_VT)_PAIR=2$/ {old_pair=NR; old_pairs++}
+    /^MELANIA_(RUST_DUAL_IDLE_VT_SHM|NATIVE_GBM_SHM_VT)_PAIR=1$/ {fresh_pair=NR; fresh_pairs++}
+    /^MELANIA_NATIVE_GPU_WAYLAND_KMS_READY=true$/ {if (!gpu_first) gpu_first=NR; gpu_ready=NR; gpu_count++}
+    /^MELANIA_NATIVE_GBM_SHM_VT_LOST_MASTER_AND_RELEASED=true$/ {gpu_lost=NR}
+    /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ && !gpu_old_ack {gpu_old_ack=NR}
+    /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=1$/ && gpu_count==2 {gpu_new_ack=NR}
+    /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {gpu_restored=NR}
+    /^MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true$/ {gpu_clean=NR}
     /^MELANIA_NATIVE_DUAL_IDLE_VT_RETAINED_XDG_ROLES=2$/ {roles=NR}
     END {
       positive=(mode=="prepared" && !s && !l && a<o && o<b && b<p && p<f)
       lost=(mode=="idle-loss" && !b && !p && a<s && s<l && l<f && c<o)
       pending=(mode=="pending-loss" && !b && !p && !s && !l && a<k && k<h && h<t && t<x && x<d && d<f && c<o)
+      if (mode=="gbm-shm-idle-loss")
+        exit !(a && !b && !p && gpu_count==2 && old_pairs==1 && fresh_pairs==1 && ack2==1 && ack3==1 &&
+               gpu_first<a && a<old_pair && old_pair<gpu_old_ack && gpu_old_ack<r &&
+               r<s && s<gpu_lost && gpu_lost<l && l<f && l<gpu_ready && f<fresh_pair &&
+               gpu_ready<fresh_pair && fresh_pair<gpu_new_ack && gpu_new_ack<c &&
+               c<v && v<roles && roles<post && post<gpu_restored && gpu_restored<gpu_clean)
       if (mode=="dual-idle-loss")
         exit !(a && !b && !p && old_pairs==1 && fresh_pairs==1 && ack2==1 && ack3==1 &&
                a<old_pair && old_pair<r && r<s && s<l && l<f && f<fresh_pair &&
@@ -1184,6 +1203,8 @@ run_prepared_vt_probe() (
   ' "$dir/server.log" || fatal 'VT_kernel_and_client_receipts_out_of_order'
   if [[ "$vt_mode" == prepared ]]; then
     report 'MELANIA_QEMU_PREPARED_VT_SHM_ROUNDTRIP_PASS=true'
+  elif [[ "$vt_mode" == gbm-shm-idle-loss ]]; then
+    report 'MELANIA_QEMU_GBM_SHM_IDLE_VT_ROUNDTRIP_PASS=true'
   elif [[ "$vt_mode" == dual-idle-loss ]]; then
     report 'MELANIA_QEMU_DUAL_IDLE_VT_SHM_ROUNDTRIP_PASS=true'
   elif [[ "$vt_mode" == pending-loss ]]; then
@@ -1214,7 +1235,8 @@ file "$binary" || true
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
-      "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ]]; then
+      "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
+      "${1:-}" == --gbm-shm-idle-vt-only ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1230,6 +1252,9 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   elif [[ "$1" == --idle-vt-only ]]; then
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
+  elif [[ "$1" == --gbm-shm-idle-vt-only ]]; then
+    run_prepared_vt_probe gbm-shm-idle-loss
+    report 'MELANIA_QEMU_FOCUSED_GBM_SHM_IDLE_VT_PASS=true'
   elif [[ "$1" == --dual-idle-vt-only ]]; then
     run_prepared_vt_probe dual-idle-loss
     report 'MELANIA_QEMU_FOCUSED_DUAL_IDLE_VT_PASS=true'

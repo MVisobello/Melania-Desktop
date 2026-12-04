@@ -1130,6 +1130,12 @@ fn qemu_gpu_scene_stream(
     }
     let persistent=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND")
         .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let gbm_shm_vt=std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref()
+        ==Ok("GBM_SHM_IDLE_LOSS_DISPOSABLE_QEMU");
+    if gbm_shm_vt && (!persistent || direct_mode ||
+       std::env::var_os("MELANIA_QEMU_GPU_AERO_BLUR").is_some()) {
+        return Err("GBM VT replay only supports the copied SHM scene stream".into());
+    }
     let persistent_direct=crate::native_frame_budget::persistent_direct_gpu_mode_matches(
         std::env::var("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU").ok().as_deref(),
         std::env::var("MELANIA_NATIVE_PERSISTENT_KMS").ok().as_deref(),
@@ -1770,6 +1776,23 @@ fn qemu_gpu_scene_stream(
             } else if direct_frame {
                 verify_direct_client_gpu_pixels(&mut renderer,&bound,index)?;
             }
+            let mut retained_pair_visible=false;
+            if gbm_shm_vt {
+                let left=(340,232);
+                let right=(830,302);
+                let offset=|(x,y):(i32,i32)|((y as usize)*W+x as usize)*4;
+                let (l,r)=(offset(left),offset(right));
+                if pixels[l..l+3]==[68,71,47] && pixels[r..r+3]==[111,102,64] {
+                    // Verify the actual rendered GBM target, not merely the
+                    // two source samples in the incoming copied scene.
+                    let rgb_a=sample_direct_gpu_pixel(&mut renderer,left.0,left.1)?;
+                    let rgb_b=sample_direct_gpu_pixel(&mut renderer,right.0,right.1)?;
+                    if rgb_a!=[47,71,68] || rgb_b!=[64,102,111] {
+                        return Err(format!("GBM two-window VT readback mismatch: {rgb_a:?} {rgb_b:?}").into());
+                    }
+                    retained_pair_visible=true;
+                }
+            }
             drop(bound);
             // Capture only the slot before moving the DMA-BUF into the
             // import lifetime ledger; do not clone or extend its lifetime.
@@ -2047,6 +2070,9 @@ fn qemu_gpu_scene_stream(
             if !persistent && index+1==total {
                 // Finite mode must restore before its last client ACK.
                 rollback.restore()?;
+            }
+            if retained_pair_visible {
+                println!("MELANIA_NATIVE_GBM_SHM_VT_PAIR={}",index+1);
             }
             rollback.require_persistent_master()?;
             let mut ack=[0u8;29];

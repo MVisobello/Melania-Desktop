@@ -60,3 +60,15 @@ guarded VT recovery path. A foreign route while master is still held, or a
 device/descriptor failure such as ENODEV, still fails closed and cannot
 authorize replay. Persistent GBM now also checks master before modesets, flip
 retries, acknowledgement and rollback; this does not enable GBM VT replay.
+
+### Idle switch with a newly created GBM/EGL renderer
+
+The separate `gbm-shm-idle-vt` disposable-VM case exercises the same two
+copied SHM toplevels, with a CPU-composited snapshot uploaded to a real GBM/EGL
+scanout renderer on each lease. Only CPU pixels and live Wayland roles survive
+the pause. Before the bridge resumes input, a new EGL renderer and new GBM
+framebuffer must show both fixture colors in the bound GPU target and confirm
+the new live kernel route; the old renderer must have left with typed DRM
+master revocation. Both windows then continue submitting frames on the same
+Wayland connection. This does not cover imported client DMA-BUF, direct GPU
+retained-window replay, multiple outputs, or any native login path.
