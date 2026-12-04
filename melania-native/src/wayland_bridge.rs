@@ -1306,7 +1306,7 @@ impl BridgeState {
             let (target,restore,maximized)=match mode {
                 Some(mode)=>{
                     let zone=match mode {EdgeDrop::Maximize=>None,EdgeDrop::Snap(zone)=>Some(zone)};
-                    let Some(target)=melania_native::retained_gpu_layout::gpu_managed_target(zone) else{return;};
+                    let Some(target)=self.direct_gpu_layout.managed_target(zone) else{return;};
                     (target,Some(self.gpu_restore_rects.get(&slot).copied().unwrap_or(current)),matches!(mode,EdgeDrop::Maximize))
                 },
                 None=>{
@@ -1323,7 +1323,7 @@ impl BridgeState {
         let (target,maximized)=match mode {
             Some(mode)=>{
                 let zone=match mode {EdgeDrop::Maximize=>None,EdgeDrop::Snap(zone)=>Some(zone)};
-                let Some(target)=melania_native::retained_gpu_layout::gpu_managed_target(zone) else{return;};
+                let Some(target)=self.direct_gpu_layout.managed_target(zone) else{return;};
                 if current==target {return;}
                 self.gpu_restore_rects.entry(slot).or_insert(current);
                 (target,matches!(mode,EdgeDrop::Maximize))
@@ -6764,6 +6764,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 }
                 advertised_mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
                     refresh:i32::try_from(key.refresh_millihz)?};
+                state.direct_gpu_layout=RetainedGpuLayout::with_viewport(
+                    melania_native::retained_gpu_layout::GpuViewport::new(i32::from(key.width),i32::from(key.height))?);
                 println!("MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING={}x{} refresh_millihz={}",
                     key.width,key.height,key.refresh_millihz);
             }
