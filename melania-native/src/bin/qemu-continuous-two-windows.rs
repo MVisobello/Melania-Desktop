@@ -33,6 +33,7 @@ struct Client {
     saw_focus_a:bool,
     saw_alt_f4_close_a:bool,
     output_mode_received:bool,
+    current_refresh_millihz:Option<i32>,
     dmabuf_advertised:bool,
     xdg_acked:bool,
     buffer_released:bool,
@@ -171,9 +172,13 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
 impl Dispatch<wl_output::WlOutput,()> for Client {
     fn event(state:&mut Self,_:&wl_output::WlOutput,event:wl_output::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
-        if let wl_output::Event::Mode{width,height,refresh,..}=event {
+        if let wl_output::Event::Mode{flags,width,height,refresh}=event {
             if width==1280 && height==800 && refresh>0 {
                 state.output_mode_received=true;
+                if matches!(flags,wayland_client::WEnum::Value(value)
+                    if value.contains(wl_output::Mode::Current)) {
+                    state.current_refresh_millihz=Some(refresh);
+                }
             }
         }
     }
@@ -268,6 +273,10 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     if !state.output_mode_received {
         return Err("two-window continuous client did not see VM 1280x800 output".into());
+    }
+    if direct_shm_only {
+        println!("MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ={}",
+            state.current_refresh_millihz.ok_or("SHM-only client never received current wl_output mode")?);
     }
     let _keyboard=if state.alt_tab_probe || state.tab_probe || state.hover_focus_probe {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?

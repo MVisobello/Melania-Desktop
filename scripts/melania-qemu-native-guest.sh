@@ -633,6 +633,13 @@ run_direct_shm_only_probe() (
     fatal 'direct_SHM_missing_GPU_pair_or_rollback'
   grep -Eq '^MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE connector=[1-9][0-9]* size=1280x800 refresh_millihz=[1-9][0-9]*$' "$dir/server.log" ||
     fatal 'direct_SHM_missing_exact_kernel_mode'
+  local refresh
+  refresh="$(sed -n 's/^MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE .* refresh_millihz=//p' "$dir/server.log")"
+  [[ "$refresh" =~ ^[1-9][0-9]*$ ]] &&
+    grep -Fqx "MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING=1280x800 refresh_millihz=$refresh" "$dir/server.log" &&
+    grep -Fqx "MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ=$refresh" "$dir/client.log" ||
+    fatal 'direct_SHM_current_Wayland_mode_does_not_match_exact_DRM_refresh'
+  report "MELANIA_QEMU_DIRECT_SHM_WL_OUTPUT_DRM_REFRESH_MATCH=$refresh"
   grep -Fqx 'MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs=1' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_atomic_target_test'
   grep -Eq '^MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs=1 before=1280x800 trial=[1-9][0-9]*x[1-9][0-9]* refresh_millihz=[1-9][0-9]*$' "$dir/server.log" ||
