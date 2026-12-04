@@ -1975,10 +1975,11 @@ fn qemu_gpu_scene_stream(
                     let cache=confirmed_shm.as_ref().ok_or("missing session recovery store")?
                         .lock().map_err(|_|"SHM recovery backing poisoned")?;
                     if cache.unbacked().is_empty() {
-                        Some(cache.replay_snapshot(&retained_layout)?)
+                        Some(cache.prepare_renderer_replay(&retained_layout)?)
                     } else {None}
                 };
-                if let Some(snapshot)=snapshot {
+                if let Some(replay)=snapshot {
+                    let (snapshot,replacement_layout)=replay.into_parts();
                     use smithay::backend::renderer::gles::Capability;
                     // Independent EGL context, no sharing of old textures.
                     let context=EGLContext::new(&display)?;
@@ -1986,22 +1987,32 @@ fn qemu_gpu_scene_stream(
                     caps.retain(|cap|*cap!=Capability::ExportFence);
                     let mut replacement=unsafe {GlesRenderer::with_capabilities(context,caps)}?;
                     let rebuilt=rebuild_logical_scene_textures(&mut replacement,&snapshot)?;
-                    if rebuilt.len()!=retained.len() {
+                    if rebuilt.keys().ne(retained.keys()) {
                         return Err("SHM context rebuild changed window inventory".into());
                     }
-                    // Old texture objects must be dropped before the old
-                    // renderer; no live framebuffer or client import is freed.
+                    // Prove the same live epoch before publishing replacement
+                    // objects. A failed master query or changed kernel route
+                    // poisons rollback, including a failure while reading it.
+                    let live=crate::native_drm_master::guard_drm_route(
+                        Some(card.as_fd()),
+                        || matches!(crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                            &card,crtc,connector,original_encoder,framebuffer,
+                            (W as u16,H as u16),mode,original.position()), Ok(true)),
+                        "DRM ownership lost during SHM context rebuild",
+                    );
+                    if let Err(error)=live {
+                        event_router.revoke();
+                        rollback.ownership_lost=true;
+                        return Err(error.into());
+                    }
+                    // Drop old textures before their renderer. Publish the
+                    // complete fresh scene together, not a partially restored
+                    // layout or an old texture with a newly reused slot.
                     retained.clear();
                     renderer=replacement;
                     retained=rebuilt;
+                    retained_layout=replacement_layout;
                     for damage in &mut gpu_damage {damage.invalidate_all();}
-                    if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
-                        &card,crtc,connector,original_encoder,framebuffer,
-                        (W as u16,H as u16),mode,original.position())? {
-                        event_router.revoke();
-                        rollback.ownership_lost=true;
-                        return Err("DRM ownership lost during SHM context rebuild".into());
-                    }
                     shm_context_rebuilt_at=Some(index);
                     println!("MELANIA_NATIVE_SHM_EGL_CONTEXT_REBUILT frame={} windows={}",index+1,retained.len());
                 }
@@ -2222,7 +2233,9 @@ pub fn rebuild_logical_scene_textures(
         if (texture.width() as usize,texture.height() as usize)!=(pixels.width,pixels.height) {
             return Err("recovered window texture dimensions changed".into());
         }
-        textures.insert(window.id,texture);
+        if textures.insert(window.id,texture).is_some() {
+            return Err("duplicate slot while rebuilding logical scene".into());
+        }
     }
     Ok(textures)
 }

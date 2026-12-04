@@ -72,3 +72,12 @@ the new live kernel route; the old renderer must have left with typed DRM
 master revocation. Both windows then continue submitting frames on the same
 Wayland connection. This does not cover imported client DMA-BUF, direct GPU
 retained-window replay, multiple outputs, or any native login path.
+
+For the direct retained-window renderer, the verified, all-SHM recovery cache
+can now stage a fresh layout and a set of immutable source pixels together.
+It refuses a missing or DMA-BUF-only source, a changed stack or visibility,
+or geometry that would need clamping. The real QEMU SHM context-recreation
+path uses this plan, checks the exact rebuilt texture keys and revalidates
+kernel master and routing before replacing the renderer and layout. Its
+later scanout is a context-recreation check on the **same lease**, not direct
+retained-window replay across a VT switch.
