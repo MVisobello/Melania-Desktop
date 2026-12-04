@@ -1367,6 +1367,14 @@ fn qemu_gpu_scene_stream(
     }
     let direct_shm_only=crate::native_frame_budget::direct_shm_only_qemu_mode()?;
     let (boot_w,boot_h)=crate::native_frame_budget::qemu_gpu_boot_size(direct_shm_only)?;
+    let retained_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if std::env::var_os("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP").is_some() &&
+        (!retained_roundtrip || !persistent || !direct_shm_only || (boot_w,boot_h)!=(1280,800) ||
+         expect_shm_replay ||
+         std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
+        return Err("retained roundtrip requires the standard isolated direct SHM guest".into());
+    }
     let (output_w,output_h)=(usize::from(boot_w),usize::from(boot_h));
     if expect_shm_replay && (!direct_shm_only ||
        std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref()!=Ok("DIRECT_SHM_IDLE_LOSS_DISPOSABLE_QEMU")) {
@@ -2239,7 +2247,7 @@ fn qemu_gpu_scene_stream(
                 std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
                 qemu_test_retained_mode_frame(&card,&mut renderer,
                     confirmed_shm.as_ref().ok_or("missing confirmed SHM staging cache")?,
-                    &retained_layout,&retained,framebuffer,
+                    &retained_layout,&retained,framebuffer,retained_roundtrip,
                     ||rollback.require_persistent_master().map_err(|error|error.to_string()))?;
             }
             if retain_dma_recovery {
@@ -2522,13 +2530,14 @@ fn qemu_gpu_scene_stream(
 /// QEMU-only preflight on the active Wayland presenter's DRM descriptor.
 /// Draw a fully confirmed retained scene at another advertised resolution
 /// and TEST_ONLY its non-front BO while keeping the current scanout intact.
-/// No Wayland mode, retirement, callback, or display confirmation changes.
+/// The separately gated round trip restores the exact active front before
+/// releasing the original frame acknowledgement or advancing the renderer.
 fn qemu_test_retained_mode_frame(
     card:&DrmDeviceFd,renderer:&mut GlesRenderer,
     cache:&crate::retained_gpu_layout::SharedShmRecovery,
     live:&crate::retained_gpu_layout::RetainedGpuLayout,
     retained:&std::collections::BTreeMap<u64,smithay::backend::renderer::gles::GlesTexture>,
-    front:framebuffer::Handle,mut guard:impl FnMut()->Result<(),String>,
+    front:framebuffer::Handle,roundtrip:bool,mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
         native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch},
@@ -2605,6 +2614,78 @@ fn qemu_test_retained_mode_frame(
         &[(route.connector,mode)],&mut guard)?;
     if count!=1 {return Err("retained mode TEST_ONLY did not verify one real output".into());}
     println!("MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2");
+    if roundtrip {
+        // Both actual framebuffers remain owned: the caller keeps the old
+        // live swapchain pair, and this scope pins the staged GBM BO and FB.
+        qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,framebuffer,mode,&mut guard)?;
+    }
+    Ok(())
+}
+
+/// An opt-in hardware boundary proof, not a confirmation UI or an output
+/// configuration protocol. The Wayland event loop keeps the same clients,
+/// but the presenter serializes the two atomic commits before its next ACK.
+fn qemu_roundtrip_retained_mode_frame(
+    card:&DrmDeviceFd,before:crate::native_output_topology::ActiveOutputRoute,
+    before_mode:drm::control::Mode,candidate:framebuffer::Handle,candidate_mode:drm::control::Mode,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
+        native_mode_preview::OutputOrientation,
+        native_output_topology::inspect_stable_active_outputs_with_timings};
+    let read_live=|expected_fb,expected_mode| {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (topology,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        let route=topology.single_active()?;
+        if route.connector!=before.connector || route.crtc!=before.crtc ||
+            route.original_encoder!=before.original_encoder || route.original_fb!=expected_fb ||
+            timings[0].mode!=expected_mode || timings[0].position!=(0,0) ||
+            atomic::read_orientation(card,route)?!=OutputOrientation::Normal {
+            return Err("retained modeset scanout no longer matches pinned connector/CRTC/encoder/mode/FB".into());
+        }
+        Ok::<_,Box<dyn Error>>(route)
+    };
+    guard()?;
+    read_live(before.original_fb,before_mode)?;
+    // Require exact original timing to be advertised before risking any
+    // change: the restoration uses the same atomic TEST_ONLY+event path.
+    if !card.get_connector(before.connector,false)?.modes().contains(&before_mode) ||
+        candidate==before.original_fb || before_mode.size()==candidate_mode.size() {
+        return Err("retained modeset lacks real distinct candidate and original timings".into());
+    }
+    let work=(||->Result<(),Box<dyn Error>> {
+        let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:before,owned_framebuffer:candidate},
+            candidate_mode,&mut guard)?;
+        guard()?;
+        let active=read_live(candidate,candidate_mode)?;
+        println!("MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb={} vblank={vblank}",u32::from(candidate));
+        let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:active,owned_framebuffer:before.original_fb},
+            before_mode,&mut guard)?;
+        guard()?;
+        read_live(before.original_fb,before_mode)?;
+        println!("MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb={} vblank={vblank}",u32::from(before.original_fb));
+        Ok(())
+    })();
+    if let Err(error)=work {
+        // A successful kernel ioctl followed by a lost event still changes
+        // scanout. Never report success; restore only from exact owned state
+        // and keep both BOs pinned through this guarded cleanup.
+        let cleanup=(||->Result<(),Box<dyn Error>> {
+            guard()?;
+            if read_live(before.original_fb,before_mode).is_ok() {return Ok(());}
+            read_live(candidate,candidate_mode)?;
+            guard()?;
+            card.set_crtc(before.crtc,Some(before.original_fb),(0,0),&[before.connector],Some(before_mode))?;
+            guard()?;
+            read_live(before.original_fb,before_mode)?;
+            Ok(())
+        })();
+        return match cleanup {
+            Ok(())=>Err(error),
+            Err(cleanup)=>Err(format!("{error}; retained modeset cleanup refused or failed: {cleanup}").into()),
+        };
+    }
+    println!("MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true");
     Ok(())
 }
 

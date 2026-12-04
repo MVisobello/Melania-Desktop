@@ -572,7 +572,8 @@ run_direct_shm_only_probe() (
   local expected_size="${1:-1280x800}"
   local -a server_environment=() client_environment=()
   case "$expected_size" in
-    1280x800) ;;
+    1280x800)
+      server_environment+=(MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU) ;;
     1024x768)
       server_environment+=(MELANIA_NATIVE_DIRECT_SHM_ALT_MODE=1024x768_DISPOSABLE_QEMU)
       client_environment+=(MELANIA_QEMU_EXPECT_ALT_SHM_MODE=1024x768) ;;
@@ -661,6 +662,15 @@ run_direct_shm_only_probe() (
   if [[ "$expected_size" == 1280x800 ]]; then
     [[ "$(grep -Fxc 'MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2' "$dir/server.log")" == 1 ]] ||
       fatal 'direct_SHM_missing_retained_mode_frame_test'
+    awk '
+      /^MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=/ {test=NR}
+      /^MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {apply=NR; applied=$2; a++}
+      /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
+      /^MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true$/ {pass=NR; p++}
+      /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ {ack=NR; f++}
+      END {exit !(test && a==1 && r==1 && p==1 && f==1 && applied!=restored &&
+                  test<apply && apply<restore && restore<pass && pass<ack)}
+    ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
   fi
   if [[ "$expected_size" == 1024x768 ]]; then
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||

@@ -93,8 +93,8 @@ pub fn test_proposed_modes(
     Ok(test_targets(card,targets,desired,false,guard)?.0)
 }
 
-/// Used only by the standalone, libseat/udev-gated disposable QEMU
-/// transaction. TEST_ONLY and the commit share the same request and owned
+/// Used only by libseat/udev-gated disposable QEMU transactions.
+/// TEST_ONLY and the commit share the same request and owned
 /// mode blob. The event proves presentation only after live readback.
 pub(crate) fn apply_qemu_mode(
     card:&DrmDeviceFd,target:ActiveTarget,mode:Mode,guard:impl FnMut()->Result<(),String>,
