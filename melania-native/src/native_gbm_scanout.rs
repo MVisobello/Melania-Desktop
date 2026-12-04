@@ -1572,7 +1572,8 @@ fn qemu_gpu_scene_stream(
         // At most the registry's bounded number of independently retained
         // texture allocations. IDs do not shift when another surface commits.
         let mut retained=std::collections::BTreeMap::<u64,smithay::backend::renderer::gles::GlesTexture>::new();
-        let mut retained_layout=crate::retained_gpu_layout::RetainedGpuLayout::default();
+        let mut retained_layout=crate::retained_gpu_layout::RetainedGpuLayout::with_viewport(
+            crate::retained_gpu_layout::GpuViewport::new(i32::from(mode.size().0),i32::from(mode.size().1))?);
         // Keep recoverable SHM sources only in the explicit mixed scene
         // experiment. Do not retain old pixels for DMA-BUF-only windows.
         let confirmed_shm=mixed_shm.then(||recovery.unwrap_or_default());

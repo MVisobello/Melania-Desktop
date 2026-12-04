@@ -1,5 +1,5 @@
 //! Retained GPU scene geometry, separate from the underlying GPU texture.
-//! Coordinates are physical pixels in the isolated 1280x800 output.
+//! Coordinates are physical pixels within a validated KMS viewport.
 //! Slot IDs come from the Wayland registry, not the client.
 use std::collections::{BTreeMap,BTreeSet};
 use crate::window_placement::{retained_gpu_position, MAX_PLACED_WINDOWS};
@@ -8,11 +8,39 @@ use crate::window_interaction::{ResizeDirection,WindowRect};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct GpuRect { pub x:i32, pub y:i32, pub width:i32, pub height:i32 }
 
-impl GpuRect {
-    fn fit(x:i32,y:i32,width:i32,height:i32)->Option<Self> {
-        if !(1..=1268).contains(&width) || !(1..=788).contains(&height) {return None;}
-        Some(Self{x:x.clamp(6,1274-width),y:y.clamp(6,794-height),width,height})
+const DECORATION_MARGIN:i32=6;
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct GpuViewport { width:i32,height:i32 }
+impl Default for GpuViewport {
+    fn default()->Self {Self{width:1280,height:800}}
+}
+impl GpuViewport {
+    pub fn new(width:i32,height:i32)->Result<Self,&'static str> {
+        if !(108..=16384).contains(&width) || !(84..=16384).contains(&height) {
+            return Err("unsupported retained GPU viewport size");
+        }
+        Ok(Self{width,height})
     }
+    fn fit(self,x:i32,y:i32,width:i32,height:i32)->Option<GpuRect> {
+        let inset=DECORATION_MARGIN;
+        if !(1..=self.width-2*inset).contains(&width) ||
+            !(1..=self.height-2*inset).contains(&height) {return None;}
+        Some(GpuRect{x:x.clamp(inset,self.width-inset-width),
+            y:y.clamp(inset,self.height-inset-height),width,height})
+    }
+    fn managed_target(self,zone:Option<crate::snap_layout::SnapZone>)->Option<GpuRect> {
+        let inset=DECORATION_MARGIN;
+        let work=WindowRect{x:inset,y:inset,width:self.width-2*inset,height:self.height-2*inset};
+        let rect=match zone {
+            Some(zone)=>crate::snap_layout::snap_rect(zone,work,self.width,self.height)?,
+            None=>work,
+        };
+        self.fit(rect.x,rect.y,rect.width,rect.height)
+    }
+}
+
+impl GpuRect {
     fn contains(self,x:f64,y:f64)->bool {
         x>=f64::from(self.x) && y>=f64::from(self.y) &&
         x<f64::from(self.x+self.width) && y<f64::from(self.y+self.height)
@@ -22,28 +50,45 @@ impl GpuRect {
 /// Use the same snap policy as the software compositor; never ask clients
 /// to allocate a buffer larger than the retained GPU scene permits.
 pub fn gpu_managed_target(zone:Option<crate::snap_layout::SnapZone>)->Option<GpuRect> {
-    let work=WindowRect{x:6,y:6,width:1268,height:788};
-    let rect=match zone {
-        Some(zone)=>crate::snap_layout::snap_rect(zone,work,1280,800)?,
-        None=>work,
-    };
-    GpuRect::fit(rect.x,rect.y,rect.width,rect.height)
+    GpuViewport::default().managed_target(zone)
 }
 
-#[derive(Debug,Default)]
+#[derive(Debug,Default,Clone)]
 pub struct RetainedGpuLayout {
+    viewport:GpuViewport,
     rects:BTreeMap<u64,GpuRect>,
     hidden:BTreeSet<u64>,
     // Bottom to top. Buffer replacement never changes this order.
     stack:Vec<u64>,
 }
 impl RetainedGpuLayout {
+    pub fn with_viewport(viewport:GpuViewport)->Self {Self{viewport,..Self::default()}}
+    pub fn viewport(&self)->GpuViewport {self.viewport}
+
+    pub fn managed_target(&self,zone:Option<crate::snap_layout::SnapZone>)->Option<GpuRect> {
+        self.viewport.managed_target(zone)
+    }
+
+    /// Build a separate layout for a candidate KMS viewport. Origins can
+    /// move, but no retained buffer is resized, cropped, or substituted.
+    /// If one live (including hidden) buffer cannot fit, the candidate
+    /// fails without mutating the active layout or its exact rollback copy.
+    pub fn stage_viewport(&self,viewport:GpuViewport)->Result<Self,&'static str> {
+        let mut candidate=self.clone();
+        candidate.viewport=viewport;
+        for rect in candidate.rects.values_mut() {
+            *rect=viewport.fit(rect.x,rect.y,rect.width,rect.height)
+                .ok_or("candidate GPU viewport cannot fit all retained buffers")?;
+        }
+        Ok(candidate)
+    }
+
     pub fn update_buffer(&mut self,slot:u64,width:i32,height:i32)->Result<GpuRect,&'static str> {
         if !(1..=MAX_PLACED_WINDOWS).contains(&slot) {return Err("invalid GPU surface slot");}
         let prior=self.rects.get(&slot).copied();
         let (x,y)=prior.map(|r|(r.x,r.y)).or_else(||retained_gpu_position(slot))
             .ok_or("missing GPU initial placement")?;
-        let rect=GpuRect::fit(x,y,width,height).ok_or("invalid GPU buffer geometry")?;
+        let rect=self.viewport.fit(x,y,width,height).ok_or("invalid GPU buffer geometry")?;
         if prior.is_none() {
             // Preserve the established stable slot ordering for newly
             // mapped clients, without changing the order of existing ones.
@@ -55,7 +100,7 @@ impl RetainedGpuLayout {
     pub fn geometry(&self,slot:u64)->Option<GpuRect> {self.rects.get(&slot).copied()}
     pub fn move_to(&mut self,slot:u64,x:i32,y:i32)->Result<bool,&'static str> {
         let old=self.geometry(slot).ok_or("unknown GPU surface")?;
-        let next=GpuRect::fit(x,y,old.width,old.height).ok_or("invalid GPU move")?;
+        let next=self.viewport.fit(x,y,old.width,old.height).ok_or("invalid GPU move")?;
         if old==next {return Ok(false);}
         self.rects.insert(slot,next);
         Ok(true)
@@ -67,24 +112,26 @@ impl RetainedGpuLayout {
         ->Option<GpuRect> {
         if self.is_visible(slot)!=Some(true) {return None;}
         let old=self.geometry(slot)?;
+        let right_edge=self.viewport.width-DECORATION_MARGIN;
+        let bottom_edge=self.viewport.height-DECORATION_MARGIN;
         let (mut left,mut top)=(old.x,old.y);
         let (mut right,mut bottom)=(old.x+old.width,old.y+old.height);
         if direction.left() {
             if right-96<6 {return None;}
             left=requested.x.clamp(6,right-96);
         } else if direction.right() {
-            if left+96>1274 {return None;}
-            right=requested.x.checked_add(requested.width)?.clamp(left+96,1274);
+            if left+96>right_edge {return None;}
+            right=requested.x.checked_add(requested.width)?.clamp(left+96,right_edge);
         }
         if direction.top() {
             if bottom-72<6 {return None;}
             top=requested.y.clamp(6,bottom-72);
         } else if direction.bottom() {
-            if top+72>794 {return None;}
-            bottom=requested.y.checked_add(requested.height)?.clamp(top+72,794);
+            if top+72>bottom_edge {return None;}
+            bottom=requested.y.checked_add(requested.height)?.clamp(top+72,bottom_edge);
         }
         let next=GpuRect{x:left,y:top,width:right-left,height:bottom-top};
-        (next!=old && GpuRect::fit(next.x,next.y,next.width,next.height)==Some(next))
+        (next!=old && self.viewport.fit(next.x,next.y,next.width,next.height)==Some(next))
             .then_some(next)
     }
 
@@ -94,7 +141,7 @@ impl RetainedGpuLayout {
     pub fn commit_resize(&mut self,slot:u64,target:GpuRect,width:i32,height:i32)
         ->Result<(),&'static str> {
         if self.is_visible(slot)!=Some(true) || (target.width,target.height)!=(width,height) ||
-            width<96 || height<72 || GpuRect::fit(target.x,target.y,width,height)!=Some(target) {
+            width<96 || height<72 || self.viewport.fit(target.x,target.y,width,height)!=Some(target) {
             return Err("invalid configured GPU resize");
         }
         self.rects.insert(slot,target);
@@ -139,6 +186,27 @@ impl RetainedGpuLayout {
 mod tests {
     use super::*;
     #[test]
+    fn smaller_viewport_stages_origins_without_replacing_active_or_hidden_buffers() {
+        let mut live=RetainedGpuLayout::default();
+        live.update_buffer(1,360,240).unwrap();
+        live.update_buffer(2,450,300).unwrap();
+        live.move_to(1,1200,750).unwrap();
+        live.move_to(2,500,700).unwrap();
+        live.set_visible(2,false).unwrap();
+        let rollback:Vec<_>=live.bottom_to_top().collect();
+        let small=GpuViewport::new(1024,768).unwrap();
+        let next=live.stage_viewport(small).unwrap();
+        assert_eq!(next.geometry(1),Some(GpuRect{x:658,y:522,width:360,height:240}));
+        assert_eq!(next.is_visible(2),Some(false));
+        assert_eq!(next.bottom_to_top().map(|(slot,_)|slot).collect::<Vec<_>>(),vec![1,2]);
+        assert_eq!(next.managed_target(None).unwrap().width,1012);
+        assert!(live.bottom_to_top().eq(rollback));
+        // A hidden buffer still needs an exact rollback-safe backing.
+        assert!(live.stage_viewport(GpuViewport::new(440,768).unwrap()).is_err());
+        assert_eq!(live.geometry(2).unwrap().width,450);
+    }
+
+    #[test]
     fn managed_targets_fit_gpu_bounds_and_restore_original_geometry() {
         use crate::snap_layout::SnapZone::*;
         let mut scene=RetainedGpuLayout::default();
@@ -148,7 +216,7 @@ mod tests {
         for zone in [LeftHalf,RightHalf,TopLeft,TopRight,BottomLeft,BottomRight,
                      LeftThird,MiddleThird,RightThird] {
             let target=gpu_managed_target(Some(zone)).unwrap();
-            assert_eq!(GpuRect::fit(target.x,target.y,target.width,target.height),Some(target));
+            assert_eq!(GpuViewport::default().fit(target.x,target.y,target.width,target.height),Some(target));
             assert!(scene.commit_resize(1,target,target.width-1,target.height).is_err());
             scene.commit_resize(1,target,target.width,target.height).unwrap();
             assert_eq!(scene.geometry(1),Some(target));
@@ -486,7 +554,7 @@ impl ConfirmedShmRecovery {
     pub fn prepare_renderer_replay(&self,live:&RetainedGpuLayout)
         ->Result<ConfirmedShmReplay,&'static str> {
         let snapshot=self.replay_snapshot(live)?;
-        let mut layout=RetainedGpuLayout::default();
+        let mut layout=RetainedGpuLayout::with_viewport(live.viewport());
         for window in snapshot.windows() {
             if layout.geometry(window.id).is_some() {
                 return Err("duplicate slot in confirmed SHM replay");
