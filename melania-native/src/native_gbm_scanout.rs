@@ -2643,7 +2643,11 @@ fn qemu_test_retained_mode_frame(
         // the second candidate flip and guarded failure cleanup.
         let (next_bo,next_fb)=continued.as_mut().ok_or("missing second candidate BO")?;
         let receipt=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,
-            [framebuffer,*next_fb.as_ref()],mode,*epoch,receipts,||draw(next_bo),&mut guard)?;
+            [framebuffer,*next_fb.as_ref()],mode,*epoch,receipts,|slot|match slot {
+                0=>draw(&mut candidate_bo),
+                1=>draw(next_bo),
+                _=>Err("invalid candidate paint slot".into()),
+            },&mut guard)?;
         receipts.try_send(crate::native_mode_preview::ModeTransitionNotice::Restored(receipt))
             .map_err(|_|"retained mode receipt channel closed or full")?;
     }
@@ -2658,11 +2662,11 @@ fn qemu_roundtrip_retained_mode_frame(
     before_mode:drm::control::Mode,candidates:[framebuffer::Handle;2],candidate_mode:drm::control::Mode,
     epoch:crate::native_presentation_guard::PresentationToken,
     notices:&std::sync::mpsc::SyncSender<crate::native_mode_preview::ModeTransitionNotice<drm::control::Mode>>,
-    render_non_front:impl FnOnce()->Result<(),Box<dyn Error>>,
+    mut render_non_front:impl FnMut(usize)->Result<(),Box<dyn Error>>,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<crate::native_mode_preview::ModeRoundtripReceipt<drm::control::Mode>,Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
-        native_mode_preview::{ModeReadback,ModeRoundtripReceipt,ModeTransitionNotice,OutputOrientation},
+        native_mode_preview::{candidate_back_slot,ModeReadback,ModeRoundtripReceipt,ModeTransitionNotice,OutputOrientation},
         native_output_topology::inspect_stable_active_outputs_with_timings};
     let read_live=|expected_fb,expected_mode| {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -2706,7 +2710,10 @@ fn qemu_roundtrip_retained_mode_frame(
         // (including finish and both window pixel checks) after modesetting,
         // not a page flip of a second image drawn at the old mode.
         guard()?;
-        render_non_front()?;
+        let slot=candidate_back_slot(&candidates,&active.original_fb)
+            .ok_or("no owned candidate back slot")?;
+        if candidates[slot]!=next {return Err("unexpected first candidate back slot".into());}
+        render_non_front(slot)?;
         guard()?;
         read_live(candidate,candidate_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_RENDERED_WHILE_ACTIVE fb={} front={}",
@@ -2749,14 +2756,34 @@ fn qemu_roundtrip_retained_mode_frame(
             }
         }
         println!("MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz={}",expected_key.refresh_millihz);
-        let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:continued,owned_framebuffer:before.original_fb},
+        // The client has seen this output mode. Render again into the
+        // buffer that is now off screen and rotate the pair under the same
+        // DRM lease. This still uses the retained client textures.
+        guard()?;
+        let live=read_live(next,candidate_mode)?;
+        let slot=candidate_back_slot(&candidates,&live.original_fb)
+            .ok_or("no owned repeat candidate back slot")?;
+        let repaint=candidates[slot];
+        render_non_front(slot)?;
+        guard()?;
+        read_live(next,candidate_mode)?;
+        println!("MELANIA_NATIVE_RETAINED_MODE_REPEAT_RENDER fb={} front={}",
+            u32::from(repaint),u32::from(next));
+        card.page_flip(live.crtc,repaint,PageFlipFlags::EVENT,None)?;
+        router.arm_flip(live.crtc)?;
+        let vblank=crate::native_drm_flip::wait_for_kms_page_flip_routed(
+            card,live.crtc,Duration::from_secs(3),&mut router)?;
+        guard()?;
+        let repainted=read_live(repaint,candidate_mode)?;
+        println!("MELANIA_NATIVE_RETAINED_MODE_REPEAT_PRESENT fb={} vblank={vblank}",u32::from(repaint));
+        let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:repainted,owned_framebuffer:before.original_fb},
             before_mode,&mut guard)?;
         guard()?;
         let restored=read_live(before.original_fb,before_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb={} vblank={vblank}",u32::from(before.original_fb));
         Ok(ModeRoundtripReceipt{epoch,before:snapshot(before,before_mode),
             applied:snapshot(active,candidate_mode),continued:snapshot(continued,candidate_mode),
-            restored:snapshot(restored,before_mode)})
+            repainted:snapshot(repainted,candidate_mode),restored:snapshot(restored,before_mode)})
     })();
     if let Err(error)=work {
         // A successful kernel ioctl followed by a lost event still changes
