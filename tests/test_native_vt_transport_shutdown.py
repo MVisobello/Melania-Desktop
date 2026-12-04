@@ -60,7 +60,24 @@ class NativeVtTransportShutdown(unittest.TestCase):
         self.assertIn("owner.live_fd()", lease)
         self.assertIn("revoke_client_dmabuf_gpu(state)", lease)
         input_handler = BRIDGE.split("fn handle_input(", 1)[1].split("match event", 1)[0]
-        self.assertIn("if state.persistent_shutdown_requested {return;}", input_handler)
+        self.assertIn("if state.persistent_stop_pending() {return;}", input_handler)
+
+    def test_signal_closes_work_admission_before_the_outer_drain_phase(self):
+        stop = BRIDGE.split("fn persistent_stop_pending(", 1)[1].split(
+            "fn try_submit_continuous_frame(", 1)[0]
+        self.assertIn("self.persistent_shutdown_signal.load", stop)
+        self.assertIn("persistent_shutdown_signal:Arc::clone(&shutdown_flag)", BRIDGE)
+        self.assertIn("signal_hook::flag::register(signal,shutdown_flag.clone())", BRIDGE)
+        submit = BRIDGE.split("fn try_submit_continuous_frame(", 1)[1].split(
+            "fn poll_continuous_kms(", 1)[0]
+        self.assertLess(submit.index("self.persistent_stop_pending()"),
+                        submit.index("self.continuous_redraw.next_frame()"))
+        dispatch = BRIDGE.split("events.dispatch(Some(Duration::from_millis(12)),&mut state)?;", 1)[1]
+        self.assertLess(dispatch.index("if state.persistent_stop_pending() {break;}"),
+                        dispatch.index("listener.accept()?"))
+        clients = dispatch.split("display.dispatch_clients(&mut state)?;", 1)[1]
+        self.assertLess(clients.index("if state.persistent_stop_pending() {break;}"),
+                        clients.index("state.poll_explicit_acquires()?"))
 
     def test_stopped_worker_has_no_live_socket_or_stale_callback(self):
         self.assertIn("impl Drop for ContinuousKmsWorker",WORKER)
