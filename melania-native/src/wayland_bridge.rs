@@ -5677,21 +5677,22 @@ fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
     impl drm::Device for Readback<'_> {}
     impl drm::control::Device for Readback<'_> {}
     let fd=owner.live_fd()?;
-    if !qemu_is_drm_master(fd) {return Err("prepared VT requires live DRM master".into());}
+    melania_native::native_drm_master::verify_drm_master(fd.as_fd())?;
     let route=melania_native::native_output_topology::inspect_stable_active_outputs_with_timings(&Readback(fd))?;
     route.0.single_active()?;
+    melania_native::native_drm_master::verify_drm_master(fd.as_fd())?;
     Ok(route)
 }
 
 /// Resources that belong to one rendering transport generation. Build them
 /// completely before installing any of them in the Wayland bridge.
 #[derive(Debug)]
-enum EmbeddedKmsFailure { CpuMasterRevoked, Other(String) }
+enum EmbeddedKmsFailure { DrmMasterRevoked, Other(String) }
 
 impl EmbeddedKmsFailure {
     fn from_error(error:Box<dyn Error>)->Self {
-        if error.is::<qemu_continuous_receiver::CpuMasterRevoked>() {
-            Self::CpuMasterRevoked
+        if melania_native::native_drm_master::drm_master_revoked(error.as_ref()) {
+            Self::DrmMasterRevoked
         } else {
             Self::Other(error.to_string())
         }
@@ -5701,7 +5702,7 @@ impl EmbeddedKmsFailure {
 impl std::fmt::Display for EmbeddedKmsFailure {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
         match self {
-            Self::CpuMasterRevoked=>f.write_str("native CPU KMS DRM master revoked"),
+            Self::DrmMasterRevoked=>f.write_str("native KMS DRM master revoked"),
             Self::Other(error)=>f.write_str(error),
         }
     }
@@ -6719,7 +6720,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 let retired=integrated_thread.take().ok_or("idle VT missing old presenter")?.join()
                     .map_err(|_|"idle VT old presenter panicked")?;
                 match retired {
-                    Err(EmbeddedKmsFailure::CpuMasterRevoked)=>{},
+                    Err(EmbeddedKmsFailure::DrmMasterRevoked)=>{},
                     Err(error)=>return Err(format!("idle VT refused unexpected presenter error: {error}").into()),
                     Ok(())=>return Err("idle VT old presenter did not attest loss of DRM master".into()),
                 }

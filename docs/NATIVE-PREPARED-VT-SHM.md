@@ -49,3 +49,14 @@ two distinctive client pixels in the submitted scanout image, along with kernel
 framebuffer/route evidence, before and after the switch. This does not claim
 physical hardware, concurrent Wayland clients, dynamic layouts, GPU buffers,
 multiple outputs or any session login support.
+
+### DRM master versus stale route readback
+
+A connector/encoder/FB_ID readback is not DRM master proof. The idle socket
+guard uses the same kernel master query on both sides of the route check for
+persistent CPU and GBM paths. When seatd revokes master during that read, the
+typed kernel verdict survives the socket reader and can enter the separately
+guarded VT recovery path. A foreign route while master is still held, or a
+device/descriptor failure such as ENODEV, still fails closed and cannot
+authorize replay. Persistent GBM now also checks master before modesets, flip
+retries, acknowledgement and rollback; this does not enable GBM VT replay.
