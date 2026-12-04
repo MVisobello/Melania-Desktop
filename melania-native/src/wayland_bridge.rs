@@ -168,7 +168,7 @@ impl ClientData for BridgeClientState {
 /// One isolated handoff only. Outside the idle-revocation experiment an
 /// unsolicited pause is fatal; any GPU change remains fatal; this does not enable native login or general-purpose VT recovery.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum PreparedVt { Off, Armed, IdleRevoked, AwaitPause, Paused, Reacquire, FirstScanout, Complete, Failed }
+enum PreparedVt { Off, Armed, IdleRevoked, PendingRevoked, AwaitPause, Paused, Reacquire, FirstScanout, Complete, Failed }
 
 impl PreparedVt {
     fn blocks_input(self)->bool {
@@ -178,6 +178,9 @@ impl PreparedVt {
 
 struct BridgeState {
     prepared_vt:PreparedVt,
+    // Preserve only copied SHM client ownership, never a DRM/scheduler
+    // ticket. This is replayed after check of the entirely fresh route.
+    vt_pending_shm:Option<(WlSurface,wl_buffer::WlBuffer)>,
     compositor: CompositorState,
     native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     native_xwm:Option<smithay::xwayland::X11Wm>,
@@ -5719,10 +5722,11 @@ fn stage_embedded_kms(
     owner:&OwnedSeatCard,
     direct_gpu:bool,
     recovery:&melania_native::retained_gpu_layout::SharedShmRecovery,
+    hold_second_vt_ack:bool,
 )->Result<StagedEmbeddedKms,Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let (sender,receiver)=UnixStream::pair()?;
-    sender.set_read_timeout(Some(Duration::from_secs(8)))?;
+    sender.set_read_timeout(Some(Duration::from_secs(if hold_second_vt_ack {16} else {8})))?;
     sender.set_write_timeout(Some(Duration::from_secs(7)))?;
     let thread=std::thread::Builder::new().name("melania-kms-presenter".into());
     let card=std::fs::File::from(presenter_fd);
@@ -5738,8 +5742,12 @@ fn stage_embedded_kms(
     } else {
         let worker=ContinuousKmsWorker::spawn(sender)?;
         let presenter=thread.spawn(move || {
-            qemu_continuous_receiver::run_embedded(receiver,card)
-                .map_err(EmbeddedKmsFailure::from_error)
+            let result=if hold_second_vt_ack {
+                qemu_continuous_receiver::run_embedded_vt_ack_barrier(receiver,card)
+            } else {
+                qemu_continuous_receiver::run_embedded(receiver,card)
+            };
+            result.map_err(EmbeddedKmsFailure::from_error)
         })?;
         Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:None})
     }
@@ -5748,10 +5756,11 @@ fn stage_embedded_kms(
 pub fn run() -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
-    let (prepared_vt_enabled,idle_vt_loss)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
-        Err(std::env::VarError::NotPresent)=>(false,false),
-        Ok("YES_DISPOSABLE_QEMU")=>(true,false),
-        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true),
+    let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>(false,false,false),
+        Ok("YES_DISPOSABLE_QEMU")=>(true,false,false),
+        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false),
+        Ok("PENDING_LOSS_DISPOSABLE_QEMU")=>(true,false,true),
         _=>return Err("bad isolated VT opt-in".into()),
     };
     let (mut session,notifier)=LibSeatSession::new()?;
@@ -5840,6 +5849,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         continuous_presentation_token:None,
         continuous_submission_failure:Default::default(),
         prepared_vt:if prepared_vt_enabled {PreparedVt::Armed} else {PreparedVt::Off},
+        vt_pending_shm:None,
         native_presentation_guard:NativePresentationGuard::default(),
         continuous_client_ledger:if std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE")
             .as_deref()==Ok("YES_QEMU_VM") ||
@@ -6060,6 +6070,17 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     {
                         println!("MELANIA_NATIVE_IDLE_VT_PAUSE_OBSERVED=true");
                         PreparedVt::IdleRevoked
+                    },
+                    PreparedVt::Armed if pending_vt_loss &&
+                        state.continuous_client_ledger.waiting_len()==0 &&
+                        state.continuous_frame_count==1 && state.frame_callback_count==1 &&
+                        state.continuous_inflight.as_ref().is_some_and(|(_,clients)|
+                            clients.len()==1 && state.known_window_surfaces.get(1)==Some(&clients[0].0))=>
+                    {
+                        let (_,mut clients)=state.continuous_inflight.take().expect("checked one pending SHM client");
+                        state.vt_pending_shm=clients.pop();
+                        println!("MELANIA_NATIVE_PENDING_VT_PAUSE_OBSERVED=true");
+                        PreparedVt::PendingRevoked
                     },
                     _=>PreparedVt::Failed,
                 };
@@ -6388,7 +6409,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
            std::env::var_os("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").is_some() {
             return Err("prepared VT proof needs an isolated single SHM persistent KMS client".into());
         }
-        if !idle_vt_loss {
+        if !idle_vt_loss && !pending_vt_loss {
             signal_hook::flag::register(SIGUSR1,Arc::clone(&prepare_vt))?;
         }
     }
@@ -6506,7 +6527,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WAYLAND_EXPLICIT_SYNC_GLOBAL_READY=true");
             }
         }
-        let staged=stage_embedded_kms(owner,direct_gpu,&recovery)?;
+        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss)?;
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
         integrated_thread=Some(staged.presenter);
@@ -6667,7 +6688,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true");
                 std::io::stdout().flush()?;
             }
-            if state.prepared_vt==PreparedVt::IdleRevoked {
+            if state.prepared_vt==PreparedVt::IdleRevoked ||
+               state.prepared_vt==PreparedVt::PendingRevoked {
                 if session.is_active() || state.gpu_watch.revoked() ||
                    state.multi_scene.window_count()!=1 ||
                    state.known_window_surfaces.live_count()!=1 {
@@ -6691,7 +6713,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 owner.release()?;
                 state.prepared_vt=PreparedVt::Paused;
                 vt_deadline=Some(Instant::now()+Duration::from_secs(30));
-                println!("MELANIA_NATIVE_IDLE_VT_LOST_MASTER_AND_RELEASED=true");
+                if pending_vt_loss {
+                    println!("MELANIA_NATIVE_PENDING_VT_LOST_MASTER_AND_RELEASED=true");
+                } else {
+                    println!("MELANIA_NATIVE_IDLE_VT_LOST_MASTER_AND_RELEASED=true");
+                }
                 std::io::stdout().flush()?;
             }
             if matches!(state.prepared_vt,PreparedVt::AwaitPause|PreparedVt::Paused) {
@@ -6710,12 +6736,21 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 // Without active-lease rollback, require the kernel to have
                 // restored the original framebuffer itself. Never adopt an
                 // externally replaced FB as our new rollback baseline.
-                if idle_vt_loss && new!=*old {
+                if (idle_vt_loss || pending_vt_loss) && new!=*old {
                     return Err("idle VT fresh lease did not find the original kernel framebuffer and route".into());
                 }
                 melania_native::native_output_probe_plan::verify_vt_output_restore(&old.0,&new.0)?;
                 melania_native::native_output_topology::verify_restored_output_timings(&old.1,&new.1)?;
-                let staged=stage_embedded_kms(&owner,false,&recovery)?;
+                if pending_vt_loss {
+                    let (surface,buffer)=state.vt_pending_shm.take()
+                        .ok_or("pending VT lost the original client buffer")?;
+                    if Some(&surface)!=vt_client.as_ref() ||
+                       smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok() ||
+                       !matches!(state.continuous_client_ledger.stage(surface,buffer),Ok(None)) {
+                        return Err("pending VT client buffer cannot be safely resubmitted".into());
+                    }
+                }
+                let staged=stage_embedded_kms(&owner,false,&recovery,false)?;
                 state.continuous_worker=Some(staged.worker);
                 integrated_thread=Some(staged.presenter);
                 integrated_drm=Some(owner);
@@ -6732,7 +6767,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 verify_live_presentation(&mut state,integrated_drm.as_ref())?;
                 state.poll_continuous_kms()?;
                 if state.continuous_inflight.is_none() {
-                    if state.continuous_frame_count!=2 || state.frame_callback_count!=1 ||
+                    let expected_callbacks=if pending_vt_loss {2} else {1};
+                    if state.continuous_frame_count!=2 || state.frame_callback_count!=expected_callbacks ||
                        state.continuous_redraw.presented_generation()!=Some(state.multi_scene.layout_generation()) ||
                        state.known_window_surfaces.get(1)!=vt_client.as_ref() {
                         return Err("prepared VT did not replay the same retained client through real KMS".into());
@@ -6744,6 +6780,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     state.prepared_vt=PreparedVt::Complete;
                     vt_deadline=None;
                     println!("MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true");
+                    // Flush the replayed callback only after checking the
+                    // fresh kernel receipt and the correct live client.
+                    display.flush_clients()?;
                     std::io::stdout().flush()?;
                 }
                 continue;

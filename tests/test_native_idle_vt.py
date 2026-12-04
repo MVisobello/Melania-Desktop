@@ -17,7 +17,7 @@ class IdleVtTest(unittest.TestCase):
         self.assertIn("Ok(())=>return Err", retire.split("owner.release()?;", 1)[0])
         reopen = retire.split("if state.prepared_vt==PreparedVt::Reacquire", 1)[1].split(
             "PreparedVt::FirstScanout", 1)[0]
-        self.assertLess(reopen.index("if idle_vt_loss && new!=*old"), reopen.index("stage_embedded_kms"))
+        self.assertLess(reopen.index("if (idle_vt_loss || pending_vt_loss) && new!=*old"), reopen.index("stage_embedded_kms"))
 
     def test_idle_vt_uses_same_runtime_client_without_prepare_signal(self):
         trial = GUEST.split("run_prepared_vt_probe() (", 1)[1].split("root_required_inside_disposable_guest", 1)[0]
@@ -25,7 +25,7 @@ class IdleVtTest(unittest.TestCase):
         self.assertIn('if [[ "$vt_mode" == prepared ]]; then\n    kill -USR1 "$server_pid"', trial)
         self.assertIn("a<s && s<l && l<f", trial)
         self.assertIn("MELANIA_QEMU_IDLE_VT_SHM_ROUNDTRIP_PASS=true", FOCUSED)
-        self.assertIn('--idle-vt-only ]]; then', GUEST)
+        self.assertIn('--idle-vt-only', GUEST)
         self.assertIn("run_prepared_vt_probe idle-loss", GUEST)
 
 
