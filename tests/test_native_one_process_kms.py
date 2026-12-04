@@ -46,10 +46,10 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertIn("owner.duplicate_live_fd()?",startup)
         self.assertIn('std::thread::Builder::new()',startup)
         self.assertNotIn('std::thread::spawn(',startup)
-        for branch in startup.split("} else {"):
+        for branch in startup.split("\n    } else {", 1):
             self.assertLess(branch.index("let worker=ContinuousKmsWorker::spawn"),
                             branch.index("let presenter=thread.spawn"))
-        call=BRIDGE.index("let staged=stage_embedded_kms(owner,direct_gpu,&recovery)?;")
+        call=BRIDGE.index("let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss)?;")
         self.assertLess(call,BRIDGE.index("state.continuous_worker=Some(staged.worker)",call))
         self.assertLess(call,BRIDGE.index("state.direct_gpu_sender=staged.gpu_sender",call))
         self.assertLess(call,BRIDGE.index("integrated_thread=Some(staged.presenter)",call))

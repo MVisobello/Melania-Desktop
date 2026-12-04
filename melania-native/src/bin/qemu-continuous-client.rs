@@ -991,11 +991,12 @@ fn main()->Result<(),Box<dyn Error>> {
     let total=frame_budget(
         std::env::var("MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES").ok().as_deref(),12
     )? as u32;
-    let prepared_vt=match std::env::var("MELANIA_QEMU_PREPARED_VT_CLIENT").as_deref() {
-        Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if total==12 &&
-            std::env::var_os("MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF").is_none()=>true,
-        _=>return Err("prepared VT client proof requires bounded twelve-frame SHM mode".into()),
+    let vt_pause_after=match std::env::var("MELANIA_QEMU_PREPARED_VT_CLIENT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok(mode @ ("YES_DISPOSABLE_QEMU"|"PENDING_LOSS_DISPOSABLE_QEMU")) if total==12 &&
+            std::env::var_os("MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF").is_none()=>
+            Some(if mode=="PENDING_LOSS_DISPOSABLE_QEMU" {2} else {1}),
+        _=>return Err("VT client proof requires bounded twelve-frame SHM mode".into()),
     };
     // Only the Stage110 disposable-QEMU proof deliberately suspends client
     // commits and resumes afterwards. No callback may be synthesized in the
@@ -1065,7 +1066,7 @@ fn main()->Result<(),Box<dyn Error>> {
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,W as i32,H as i32);
         surface.commit();
-        let deadline=Instant::now()+Duration::from_secs(10);
+        let deadline=Instant::now()+Duration::from_secs(if vt_pause_after==Some(2) && index==2 {45} else {10});
         while !state.buffer_released || state.frame_done_count<index {
             queue.roundtrip(&mut state)?;
             if Instant::now()>=deadline {
@@ -1083,7 +1084,7 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
-        if prepared_vt && index==1 {
+        if vt_pause_after==Some(index) {
             // Keep the SAME connection, wl_surface and xdg role across the
             // complete real kernel VT trip. Do not send a new client commit
             // until the retained first frame has been scanned out again.

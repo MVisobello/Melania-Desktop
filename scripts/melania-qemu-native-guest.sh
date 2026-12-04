@@ -1011,9 +1011,13 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
 # idle-loss variant exercises real libseat disable with no prepare signal.
 run_prepared_vt_probe() (
   local vt_mode="${1:-prepared}" opt_in
+  local client_opt_in=YES_DISPOSABLE_QEMU
   case "$vt_mode" in
     prepared) opt_in=YES_DISPOSABLE_QEMU ;;
     idle-loss) opt_in=IDLE_LOSS_DISPOSABLE_QEMU ;;
+    pending-loss)
+      opt_in=PENDING_LOSS_DISPOSABLE_QEMU
+      client_opt_in=$opt_in ;;
     *) fatal 'unknown_QEMU_VT_case' ;;
   esac
   local continuous_server=/mnt/melania-native/melania-native
@@ -1062,7 +1066,7 @@ run_prepared_vt_probe() (
   socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n 1)"
   MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
   MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES=12 \
-  MELANIA_QEMU_PREPARED_VT_CLIENT=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_PREPARED_VT_CLIENT="$client_opt_in" \
   WAYLAND_DISPLAY="$socket" \
     timeout --signal=TERM --kill-after=2s 70s "$continuous_client" > "$dir/client.log" 2>&1 &
   client_pid=$!
@@ -1072,12 +1076,21 @@ run_prepared_vt_probe() (
     kill -USR1 "$server_pid"
     await_prepared server '^MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true$' ||
       fatal 'prepared_vt_rollback_did_not_finish_on_original_vt'
+  elif [[ "$vt_mode" == pending-loss ]]; then
+    await_prepared server '^MELANIA_RUST_PENDING_VT_ACK_HELD=true$' ||
+      fatal 'pending_vt_missing_old_irrevocable_kernel_scanout'
+    if grep -Fqx 'MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=2' "$dir/client.log"; then
+      fatal 'pending_vt_old_client_callback_not_held'
+    fi
   fi
   left_vt=1
   switch_prepared_vt 2 || fatal 'prepared_vt_kernel_switch_away_failed'
   if [[ "$vt_mode" == prepared ]]; then
     await_prepared server '^MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true$' ||
       fatal 'prepared_vt_no_libseat_disable'
+  elif [[ "$vt_mode" == pending-loss ]]; then
+    await_prepared server '^MELANIA_NATIVE_PENDING_VT_LOST_MASTER_AND_RELEASED=true$' ||
+      fatal 'pending_vt_no_real_master_loss_and_release'
   else
     await_prepared server '^MELANIA_NATIVE_IDLE_VT_LOST_MASTER_AND_RELEASED=true$' ||
       fatal 'idle_vt_no_real_master_loss_and_release'
@@ -1089,6 +1102,10 @@ run_prepared_vt_probe() (
   left_vt=0
   await_prepared server '^MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true$' ||
     fatal 'prepared_vt_retained_scene_did_not_reach_new_crtc'
+  if [[ "$vt_mode" == pending-loss ]]; then
+    await_prepared client '^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=2$' ||
+      fatal 'pending_vt_client_callback_not_replayed_after_fresh_scanout'
+  fi
   : > "$gate"
   wait "$client_pid" || fatal 'prepared_vt_original_wayland_client_disconnected'
   client_pid=''
@@ -1105,19 +1122,27 @@ run_prepared_vt_probe() (
     /^MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true$/ {p=NR}
     /^MELANIA_NATIVE_IDLE_VT_PAUSE_OBSERVED=true$/ {s=NR}
     /^MELANIA_NATIVE_IDLE_VT_LOST_MASTER_AND_RELEASED=true$/ {l=NR}
+    /^MELANIA_RUST_KMS_VBLANK_EVENT_ACK=2$/ && !k {k=NR}
+    /^MELANIA_RUST_PENDING_VT_ACK_HELD=true$/ {h=NR}
+    /^MELANIA_RUST_PENDING_VT_ACK_CANCELED=true$/ {x=NR}
+    /^MELANIA_NATIVE_PENDING_VT_PAUSE_OBSERVED=true$/ {t=NR}
+    /^MELANIA_NATIVE_PENDING_VT_LOST_MASTER_AND_RELEASED=true$/ {d=NR}
     /^MELANIA_RUST_KMS_RESTORE_VERIFIED=true$/ && !o {o=NR}
     /^MELANIA_NATIVE_PREPARED_VT_FRESH_ROUTE_VERIFIED=true$/ {f=NR}
-    /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 / {r=NR}
+    /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 / {r=NR; ack2++}
     /^MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true$/ {v=NR}
     /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=3 / {c=NR}
     END {
       positive=(mode=="prepared" && !s && !l && a<o && o<b && b<p && p<f)
       lost=(mode=="idle-loss" && !b && !p && a<s && s<l && l<f && c<o)
-      exit !(a && (positive || lost) && f<r && r<v && v<c)
+      pending=(mode=="pending-loss" && !b && !p && !s && !l && a<k && k<h && h<t && t<x && x<d && d<f && c<o)
+      exit !(a && (positive || lost || pending) && ack2==1 && f<r && r<v && v<c)
     }
   ' "$dir/server.log" || fatal 'VT_kernel_and_client_receipts_out_of_order'
   if [[ "$vt_mode" == prepared ]]; then
     report 'MELANIA_QEMU_PREPARED_VT_SHM_ROUNDTRIP_PASS=true'
+  elif [[ "$vt_mode" == pending-loss ]]; then
+    report 'MELANIA_QEMU_PENDING_VT_SHM_ROUNDTRIP_PASS=true'
   else
     report 'MELANIA_QEMU_IDLE_VT_SHM_ROUNDTRIP_PASS=true'
   fi
@@ -1143,7 +1168,8 @@ file "$binary" || true
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
-      "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ]]; then
+      "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
+      "${1:-}" == --pending-vt-only ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1159,6 +1185,9 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   elif [[ "$1" == --idle-vt-only ]]; then
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
+  elif [[ "$1" == --pending-vt-only ]]; then
+    run_prepared_vt_probe pending-loss
+    report 'MELANIA_QEMU_FOCUSED_PENDING_VT_PASS=true'
   elif [[ "$1" == --persistent-shm-resize-only ]]; then
     run_persistent_resize_probe shm
   elif [[ "$1" == --persistent-dma-resize-only ]]; then
