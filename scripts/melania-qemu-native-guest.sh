@@ -645,6 +645,58 @@ run_direct_shm_only_probe() (
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
 )
 
+# Deliver a deliberate choice from another process, only after the
+# candidate is actually presented. The real timeout remains independent.
+run_direct_mode_preview_choice() (
+  local signal="$1" dir launcher='' target='' result=0
+  dir="$(mktemp -d -t melania-mode-preview-XXXXXX)"
+  trap 'cat "$dir/result" 2>/dev/null || true; if [[ -n "$launcher" ]]; then kill -TERM "$launcher" 2>/dev/null || true; fi; rm -rf "$dir"' EXIT
+  MELANIA_NATIVE_VM_MODE_PREVIEW=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_MODE_PREVIEW_CONTROL=YES_DISPOSABLE_QEMU \
+    timeout --signal=TERM --kill-after=3s 76s bash -c '
+      printf "%s\n" "$$" > "$1"
+      exec /mnt/melania-native/melania-native --experimental-qemu-mode-preview
+    ' melania-mode-preview "$dir/target" < /dev/tty1 > "$dir/result" 2>&1 &
+  launcher=$!
+  for _ in $(seq 1 300); do
+    if grep -q '^MELANIA_NATIVE_QEMU_MODE_PREVIEW_VISIBLE=' "$dir/result"; then
+      read -r target < "$dir/target"
+      break
+    fi
+    kill -0 "$launcher" 2>/dev/null || break
+    sleep .05
+  done
+  [[ "$target" =~ ^[1-9][0-9]*$ ]] &&
+    [[ "$(readlink "/proc/$target/exe")" == /mnt/melania-native/melania-native ]] ||
+    fatal 'mode_preview_control_target_not_presenting'
+  kill -s "$signal" "$target" || fatal 'mode_preview_control_delivery_failed'
+  wait "$launcher" || result=$?
+  launcher=''
+  ((result==0)) || fatal "mode_preview_choice_exit_${result}"
+  grep -Fqx 'MELANIA_NATIVE_QEMU_MODE_PREVIEW_CONSOLE_RESTORED=true' "$dir/result" ||
+    fatal 'mode_preview_choice_console_not_restored'
+  ! grep -q '^MELANIA_NATIVE_QEMU_MODE_PREVIEW_TIMEOUT_RESTORED=' "$dir/result" ||
+    fatal 'mode_preview_decision_ignored'
+  if [[ "$signal" == USR1 ]]; then
+    awk '
+      /^MELANIA_NATIVE_QEMU_MODE_PREVIEW_VISIBLE=/ { split($1,p,"=") }
+      /^MELANIA_NATIVE_QEMU_MODE_PREVIEW_KEEP_ACCEPTED_MS=/ {
+        split($1,k,"="); if (k[2] ~ /^[0-9]+$/ && k[2]<50000) confirmed++
+      }
+      /^MELANIA_NATIVE_QEMU_MODE_PREVIEW_KEEP_VERIFIED=/ {
+        split($1,m,"="); split($2,t,"=")
+        if (m[2]==p[2] && m[2]!="1280x800" && t[2] ~ /^[0-9]+$/ && t[2]>=50000 && t[2]<58000) kept++
+      }
+      END { exit(confirmed!=1 || kept!=1) }
+    ' "$dir/result" || fatal 'mode_preview_did_not_keep_beyond_deadline'
+  else
+    awk '/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_MANUAL_RESTORED=/ {
+      split($1,m,"="); split($2,t,"=")
+      if (m[2]=="1280x800" && t[2] ~ /^[0-9]+$/ && t[2]<50000) reverted++
+    } END { exit(reverted!=1) }' "$dir/result" || fatal 'mode_preview_did_not_revert_before_deadline'
+  fi
+)
+
 run_shm_context_recovery_probe() {
 # Twelve real SHM frames across four XDG roles on the same connection.
 # Require an actual later KMS receipt after EGL context recreation.
@@ -1389,6 +1441,9 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       fatal 'mode_preview_console_not_restored'
     rm -f "$mode_preview_log"
     report 'MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true'
+    run_direct_mode_preview_choice USR1
+    run_direct_mode_preview_choice USR2
+    report 'MELANIA_QEMU_FOCUSED_MODE_PREVIEW_CHOICES_PASS=true'
   elif [[ "$1" == --direct-shm-idle-vt-only ]]; then
     run_prepared_vt_probe direct-shm-idle-loss
     report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_IDLE_VT_PASS=true'

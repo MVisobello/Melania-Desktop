@@ -380,11 +380,44 @@ pub fn qemu_lock_blackout_proof(card_fd:OwnedFd)->Result<(),Box<dyn Error>>{
     qemu_gpu_frames(card_fd,4,true)
 }
 
+/// Only installed by the dedicated QEMU command, after all VM/TTY
+/// gates. Signal delivery uses the OS process permission checks.
+pub struct QemuPreviewControls {
+    keep:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    revert:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    keep_id:signal_hook::SigId,
+    revert_id:signal_hook::SigId,
+}
+
+impl QemuPreviewControls {
+    pub fn register()->Result<Self,std::io::Error> {
+        use signal_hook::{consts::signal::{SIGUSR1,SIGUSR2},flag,low_level::unregister};
+        let keep=std::sync::Arc::default();
+        let revert=std::sync::Arc::default();
+        let keep_id=flag::register(SIGUSR1,std::sync::Arc::clone(&keep))?;
+        let revert_id=flag::register(SIGUSR2,std::sync::Arc::clone(&revert))
+            .inspect_err(|_|{unregister(keep_id);})?;
+        Ok(Self{keep,revert,keep_id,revert_id})
+    }
+
+    fn take(&self)->(bool,bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.keep.swap(false,SeqCst),self.revert.swap(false,SeqCst))
+    }
+}
+
+impl Drop for QemuPreviewControls {
+    fn drop(&mut self) {
+        signal_hook::low_level::unregister(self.keep_id);
+        signal_hook::low_level::unregister(self.revert_id);
+    }
+}
+
 /// Exercise a real modeset and a 50-second timeout without a Wayland
 /// session, on one disposable QEMU CRTC. Both compositor framebuffers
 /// remain owned until the original console scanout has been verified.
 pub fn qemu_timed_mode_preview(
-    fd:OwnedFd,mut guard:impl FnMut()->Result<(),String>,
+    fd:OwnedFd,controls:Option<&QemuPreviewControls>,mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use crate::{
         native_atomic_output_test::{self as atomic,ActiveTarget},
@@ -481,22 +514,53 @@ pub fn qemu_timed_mode_preview(
             .map_err(|e|format!("QEMU preview candidate readback: {e:?}"))? else {
             return Err("candidate display did not start the confirmation clock".into());
         };
+        // A pre-presentation signal cannot operate on this preview.
+        if let Some(controls)=controls {controls.take();}
         println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_VISIBLE={}x{} timeout_seconds=50",
             candidate.size().0,candidate.size().1);
+        let mut requested_revert=false;
         // Keep pumping session and device state. Sleep only until the next
         // safety check or exact deadline; a new lease cannot restore this one.
         while preview.tick(epoch,Instant::now())==PreviewState::AwaitingConfirmation(deadline) {
             guard()?;
             read_live(candidate,new_fb)?;
+            let now=Instant::now();
+            let (keep,revert)=controls.map_or((false,false),QemuPreviewControls::take);
+            if now<deadline && revert {
+                // A delivered revert is safer than keep if both are pending.
+                preview.request_revert(1,epoch,now).map_err(|e|format!("QEMU preview revert: {e:?}"))?;
+                requested_revert=true;
+                break;
+            }
+            if now<deadline && keep {
+                preview.confirm(1,epoch,now).map_err(|e|format!("QEMU preview keep: {e:?}"))?;
+                println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_KEEP_ACCEPTED_MS={}",
+                    now.duration_since(shown_at).as_millis());
+                // Cross the real original deadline with the SAME live FB
+                // and timing so a stray real rollback cannot pass.
+                while Instant::now()<deadline {
+                    guard()?;
+                    read_live(candidate,new_fb)?;
+                    thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+                }
+                guard()?;
+                read_live(candidate,new_fb)?;
+                if preview.tick(epoch,Instant::now())!=PreviewState::Kept {
+                    return Err("QEMU preview lost the confirmed mode at the deadline".into());
+                }
+                println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_KEEP_VERIFIED={}x{} elapsed_ms={}",
+                    candidate.size().0,candidate.size().1,shown_at.elapsed().as_millis());
+                return Ok(());
+            }
             thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
         }
         guard()?;
         let (current,_)=read_live(candidate,new_fb)?;
         let expired=Instant::now();
-        if expired<deadline {
+        if !requested_revert && expired<deadline {
             return Err("QEMU preview tried to revert before the real deadline".into());
         }
-        preview.begin_restore(2,epoch,expired).map_err(|e|format!("QEMU preview timeout: {e:?}"))?;
+        preview.begin_restore(2,epoch,expired).map_err(|e|format!("QEMU preview rollback: {e:?}"))?;
         let vblank=atomic::apply_qemu_mode(&card,ActiveTarget{route:current,owned_framebuffer:old_fb},
             original,&mut guard)?;
         let (restored,readback)=read_live(original,old_fb)?;
@@ -506,7 +570,8 @@ pub fn qemu_timed_mode_preview(
             preview.verify_scanout(vec![readback],epoch,at)!=Ok(PreviewState::Restored) {
             return Err("QEMU preview did not verify the real rollback".into());
         }
-        println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_TIMEOUT_RESTORED={}x{} elapsed_ms={}",
+        let event=if requested_revert {"MANUAL_RESTORED"} else {"TIMEOUT_RESTORED"};
+        println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_{event}={}x{} elapsed_ms={}",
             original.size().0,original.size().1,at.duration_since(shown_at).as_millis());
         Ok(())
     })();

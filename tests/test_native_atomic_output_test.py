@@ -37,8 +37,21 @@ class NativeAtomicOutputTest(unittest.TestCase):
         preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]
         self.assertLess(preview.index("atomic::apply_qemu_mode"), preview.index("let shown_at="))
         self.assertLess(preview.index("preview.observe("), preview.index("preview.verify_scanout("))
-        self.assertLess(preview.index("if expired<deadline"), preview.index("preview.begin_restore("))
+        self.assertLess(preview.index("if !requested_revert && expired<deadline"), preview.index("preview.begin_restore("))
         self.assertEqual(preview.count("atomic::apply_qemu_mode"), 2)
         self.assertIn("Ok(PreviewState::Restored)", preview)
         self.assertIn("elapsed[2]>=50000", GUEST)
         self.assertIn("MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true", GUEST)
+
+
+    def test_guest_choices_preserve_real_deadline_and_verify_rollback(self):
+        preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]
+        self.assertLess(preview.index("QemuPreviewControls::take"),
+                        preview.index("if now<deadline && revert"))
+        self.assertLess(preview.index("if now<deadline && revert"), preview.index("if now<deadline && keep"))
+        self.assertIn("preview.confirm(1,epoch,now)", preview)
+        self.assertIn("while Instant::now()<deadline", preview)
+        self.assertIn("t[2]>=50000", GUEST)
+        self.assertIn("t[2]<50000", GUEST)
+        self.assertIn("run_direct_mode_preview_choice USR1", GUEST)
+        self.assertIn("run_direct_mode_preview_choice USR2", GUEST)
