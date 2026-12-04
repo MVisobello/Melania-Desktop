@@ -64,6 +64,19 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("test<apply && apply<flip && flip<restore && restore<pass && pass<ack", GUEST)
         self.assertIn("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU", GUEST)
 
+    def test_candidate_second_slot_draw_occurs_during_new_scanout(self):
+        step = GBM.split("fn qemu_roundtrip_retained_mode_frame(", 1)[1].split(
+            "/// Render retained, desktop-global logical textures", 1)[0]
+        apply = step.index("let active=read_live(candidate,candidate_mode)?")
+        draw = step.index("render_non_front()?;")
+        stable = step.index("read_live(candidate,candidate_mode)?", draw)
+        flip = step.index("card.page_flip(active.crtc,next,PageFlipFlags::EVENT,None)?")
+        self.assertLess(apply, draw)
+        self.assertLess(draw, stable)
+        self.assertLess(stable, flip)
+        self.assertIn("||draw(next_bo)", GBM)
+        self.assertIn("apply<draw && draw<flip && drawn==flipped && front==applied", GUEST)
+
     def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):
         preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]
         self.assertLess(preview.index("atomic::apply_qemu_mode"), preview.index("let shown_at="))
