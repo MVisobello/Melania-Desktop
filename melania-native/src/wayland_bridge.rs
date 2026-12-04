@@ -6447,7 +6447,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let integrated_kms=std::env::var("MELANIA_NATIVE_IN_PROCESS_KMS")
         .as_deref()==Ok("YES_QEMU_VM");
     let persistent_kms=state.persistent_kms_mode;
-    let persistent_direct=native_frame_budget::persistent_direct_gpu_mode_matches(
+    let direct_shm_only=native_frame_budget::direct_shm_only_qemu_mode()?;
+    if direct_shm_only && (state.dynamic_window_mode || state.multi_window_mode ||
+        state.managed_xdg_mode || state.gtk_layer_mode || state.layer_pixels_mode ||
+        trusted_ime_pid.is_some() || std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some()) {
+        return Err("retained SHM-only GPU proof requires plain XDG roots".into());
+    }
+    let persistent_direct=direct_shm_only || native_frame_budget::persistent_direct_gpu_mode_matches(
         std::env::var("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU").ok().as_deref(),
         std::env::var("MELANIA_NATIVE_PERSISTENT_KMS").ok().as_deref(),
         std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND").ok().as_deref(),
@@ -6499,7 +6505,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     ) {
         return Err("QEMU client DMA-BUF KMS requires the exact single-output 12-frame isolated experiment".into());
     }
-    let direct_gpu=std::env::var("MELANIA_NATIVE_DIRECT_CLIENT_GBM")
+    let direct_gpu=direct_shm_only || std::env::var("MELANIA_NATIVE_DIRECT_CLIENT_GBM")
         .as_deref()==Ok("YES_QEMU_VM");
     if std::env::var_os("MELANIA_NATIVE_DIRECT_CLIENT_GBM").is_some() &&
        (!direct_gpu || !gpu_client_kms ||
@@ -6569,6 +6575,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         println!("MELANIA_NATIVE_PERSISTENT_KMS_STARTED=true");
         if persistent_direct {println!("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_STARTED=true");}
+        if direct_shm_only {println!("MELANIA_NATIVE_DIRECT_SHM_ONLY_STARTED=true");}
     }
     if integrated_kms && (
         !state.continuous_kms_mode || !state.live_stream ||

@@ -562,6 +562,76 @@ cat "$direct_persist_server_log" "$direct_persist_client_log"
 rm -f "$direct_persist_server_log" "$direct_persist_client_log"
 }
 
+# Two real SHM windows, no DMA-BUF protocol or imports. Independently
+# sample both renderer-owned textures on an actual GBM/KMS presentation.
+run_direct_shm_only_probe() (
+  local server=/mnt/melania-native/melania-native
+  local client=/mnt/melania-native/melania-two-continuous-client
+  [[ -x "$server" && -x "$client" ]] || fatal 'direct_SHM_binaries_missing'
+  local dir server_pid='' socket='' slot i window
+  dir="$(mktemp -d -t melania-direct-shm-XXXXXX)"
+  cleanup_direct_shm() {
+    [[ -z "$server_pid" ]] || kill -TERM "$server_pid" 2>/dev/null || true
+    cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true
+    rm -rf "$dir"
+  }
+  trap cleanup_direct_shm EXIT
+  MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
+  MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+  MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
+  MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+  MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
+  MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+    "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+  server_pid=$!
+  for _ in $(seq 1 300); do
+    socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n 1)"
+    [[ -n "$socket" ]] && break
+    kill -0 "$server_pid" 2>/dev/null || break
+    sleep .05
+  done
+  [[ -n "$socket" ]] || fatal 'direct_SHM_server_not_ready'
+  MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+  MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM WAYLAND_DISPLAY="$socket" \
+    timeout --signal=TERM --kill-after=2s 70s "$client" > "$dir/client.log" 2>&1 ||
+    fatal 'direct_SHM_Wayland_client_failed'
+  for _ in $(seq 1 300); do
+    [[ "$(grep -c '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=' "$dir/server.log" || true)" == 2 ]] && break
+    kill -0 "$server_pid" 2>/dev/null || break
+    sleep .05
+  done
+  kill -TERM "$server_pid"
+  wait "$server_pid" || fatal 'direct_SHM_rollback_failed'
+  server_pid=''
+  for i in $(seq 1 12); do
+    window=A
+    (( i%2==1 )) || window=B
+    [[ "$(grep -Fxc "MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=$i window=$window" "$dir/client.log")" == 1 ]] ||
+      fatal "direct_SHM_missing_unique_callback_$i"
+    grep -Fqx "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=$i" "$dir/server.log" ||
+      fatal "direct_SHM_missing_kernel_receipt_$i"
+  done
+  for slot in 1 2; do
+    grep -Fqx "MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=$slot" "$dir/server.log" ||
+      fatal "direct_SHM_missing_role_removal_$slot"
+  done
+  grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true' "$dir/client.log" ||
+    fatal 'direct_SHM_client_did_not_verify_global_absence'
+  grep -Fqx 'MELANIA_NATIVE_DIRECT_SHM_ONLY_STARTED=true' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true' "$dir/server.log" ||
+    fatal 'direct_SHM_missing_GPU_pair_or_rollback'
+  verify_persistent_exit_order "$dir/server.log"
+  report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
+)
+
 run_shm_context_recovery_probe() {
 # Twelve real SHM frames across four XDG roles on the same connection.
 # Require an actual later KMS receipt after EGL context recreation.
@@ -1236,7 +1306,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
-      "${1:-}" == --gbm-shm-idle-vt-only ]]; then
+      "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1252,6 +1322,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   elif [[ "$1" == --idle-vt-only ]]; then
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
+  elif [[ "$1" == --direct-shm-only ]]; then
+    run_direct_shm_only_probe
   elif [[ "$1" == --gbm-shm-idle-vt-only ]]; then
     run_prepared_vt_probe gbm-shm-idle-loss
     report 'MELANIA_QEMU_FOCUSED_GBM_SHM_IDLE_VT_PASS=true'

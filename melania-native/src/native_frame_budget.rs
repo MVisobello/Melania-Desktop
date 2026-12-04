@@ -78,6 +78,48 @@ pub fn persistent_direct_gpu_mode_matches(
     frames.is_none() && target.is_none() && rolling==Some("YES_QEMU_VM")
 }
 
+/// Scoped renderer admission for copied SHM over the retained GPU channel,
+/// independent of the legacy client DMA-BUF experimental mode.
+pub fn direct_shm_only_qemu_mode()->Result<bool,&'static str> {
+    validate_direct_shm_only_mode(|key|std::env::var_os(key))
+}
+
+fn validate_direct_shm_only_mode(mut flag:impl FnMut(&str)->Option<std::ffi::OsString>)->Result<bool,&'static str> {
+    let Some(mode)=flag("MELANIA_NATIVE_DIRECT_SHM_ONLY") else {return Ok(false);};
+    let required=[
+        ("MELANIA_NATIVE_IN_PROCESS_KMS","YES_QEMU_VM"),
+        ("MELANIA_NATIVE_GPU_WAYLAND_KMS","YES_DISPOSABLE_QEMU"),
+        ("MELANIA_NATIVE_PERSISTENT_KMS","YES_DISPOSABLE_QEMU"),
+        ("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND","YES_DISPOSABLE_QEMU"),
+        ("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW","YES_QEMU_VM"),
+        ("MELANIA_NATIVE_RETAINED_SHM_GPU","YES_QEMU_VM"),
+    ];
+    let incompatible=[
+        "MELANIA_NATIVE_PERSISTENT_DIRECT_GPU",
+        "MELANIA_NATIVE_DIRECT_CLIENT_GBM",
+        "MELANIA_NATIVE_CLIENT_DMABUF",
+        "MELANIA_NATIVE_CLIENT_DMABUF_KMS",
+        "MELANIA_NATIVE_CLIENT_DMABUF_DOUBLE_GPU",
+        "MELANIA_NATIVE_EXPLICIT_SYNC",
+        "MELANIA_NATIVE_DIRECT_GPU_MOVE",
+        "MELANIA_NATIVE_GPU_ROLLING_RETIRE",
+        "MELANIA_NATIVE_VM_REBUILD_SHM_CONTEXT",
+        "MELANIA_NATIVE_VM_RETAIN_DMA_RECOVERY",
+        "MELANIA_NATIVE_VM_REBUILD_MIXED_CONTEXT",
+        "MELANIA_NATIVE_PREPARED_VT",
+        "MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE",
+        "MELANIA_QEMU_GPU_AERO_BLUR",
+        "MELANIA_QEMU_CONTINUOUS_FRAMES",
+        "MELANIA_NATIVE_QEMU_FRAME_TARGET",
+    ];
+    if mode.as_os_str()!=std::ffi::OsStr::new("YES_DISPOSABLE_QEMU") ||
+       required.into_iter().any(|(key,value)|flag(key).as_deref()!=Some(std::ffi::OsStr::new(value))) ||
+       incompatible.into_iter().any(|key|flag(key).is_some()) {
+        return Err("retained SHM-only GPU mode requires isolated QEMU without DMA-BUF, VT or finite flags");
+    }
+    Ok(true)
+}
+
 pub fn direct_gpu_move_budget_matches(multi:Option<&str>,motion:Option<&str>,frames:Option<&str>)->bool {
     match motion {None=>direct_gpu_frame_budget_matches(multi,frames),
         Some("YES_QEMU_VM")=>multi==Some("YES_QEMU_VM") && frames==Some("14"),
@@ -136,6 +178,27 @@ mod tests {
             assert!(!check(finite));
         }
     }
+    #[test]
+    fn retained_shm_only_has_no_client_dma_or_legacy_direct_flag() {
+        let options=std::collections::BTreeMap::from([
+            ("MELANIA_NATIVE_DIRECT_SHM_ONLY","YES_DISPOSABLE_QEMU"),
+            ("MELANIA_NATIVE_IN_PROCESS_KMS","YES_QEMU_VM"),
+            ("MELANIA_NATIVE_GPU_WAYLAND_KMS","YES_DISPOSABLE_QEMU"),
+            ("MELANIA_NATIVE_PERSISTENT_KMS","YES_DISPOSABLE_QEMU"),
+            ("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND","YES_DISPOSABLE_QEMU"),
+            ("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW","YES_QEMU_VM"),
+            ("MELANIA_NATIVE_RETAINED_SHM_GPU","YES_QEMU_VM"),
+        ]);
+        assert_eq!(validate_direct_shm_only_mode(|_|None),Ok(false));
+        assert_eq!(validate_direct_shm_only_mode(|key|options.get(key).map(|v|(*v).into())),Ok(true));
+        for forbidden in ["MELANIA_NATIVE_CLIENT_DMABUF","MELANIA_NATIVE_CLIENT_DMABUF_KMS",
+            "MELANIA_NATIVE_DIRECT_CLIENT_GBM","MELANIA_NATIVE_PREPARED_VT","MELANIA_QEMU_CONTINUOUS_FRAMES"] {
+            assert!(validate_direct_shm_only_mode(|key|if key==forbidden {
+                Some("".into())
+            } else {options.get(key).map(|v|(*v).into())}).is_err());
+        }
+    }
+
     #[test]
     fn drag_budget_requires_exact_retained_opt_in() {
         assert!(direct_gpu_move_budget_matches(Some("YES_QEMU_VM"),Some("STACK_QEMU_VM"),Some("19")));

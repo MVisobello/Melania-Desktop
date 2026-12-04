@@ -1136,7 +1136,11 @@ fn qemu_gpu_scene_stream(
        std::env::var_os("MELANIA_QEMU_GPU_AERO_BLUR").is_some()) {
         return Err("GBM VT replay only supports the copied SHM scene stream".into());
     }
-    let persistent_direct=crate::native_frame_budget::persistent_direct_gpu_mode_matches(
+    let direct_shm_only=crate::native_frame_budget::direct_shm_only_qemu_mode()?;
+    if direct_shm_only && !direct_mode {
+        return Err("retained SHM-only GPU mode needs its own typed channel".into());
+    }
+    let persistent_direct=direct_shm_only || crate::native_frame_budget::persistent_direct_gpu_mode_matches(
         std::env::var("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU").ok().as_deref(),
         std::env::var("MELANIA_NATIVE_PERSISTENT_KMS").ok().as_deref(),
         std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND").ok().as_deref(),
@@ -1445,7 +1449,7 @@ fn qemu_gpu_scene_stream(
                 old_rect=retained_layout.geometry(slot);
                 use crate::continuous_kms_stream::DirectGpuUpdate;
                 match buffer {
-                    DirectGpuUpdate::Buffer(buffer)=>Some((slot,buffer)),
+                    DirectGpuUpdate::Buffer(buffer) if !direct_shm_only=>Some((slot,buffer)),
                     DirectGpuUpdate::Shm(source) if mixed_shm=>{
                         client_shm=Some((slot,source));
                         None
@@ -1458,7 +1462,8 @@ fn qemu_gpu_scene_stream(
                         client_shm=Some((slot,source));
                         None
                     },
-                    DirectGpuUpdate::Resize{buffer,rect} if persistent_direct || (resize_gpu && (index==19 || (live_resize && index==20)))=>{
+                    DirectGpuUpdate::Resize{buffer,rect} if !direct_shm_only &&
+                        (persistent_direct || (resize_gpu && (index==19 || (live_resize && index==20))))=>{
                         if !retained.contains_key(&slot) || retained_layout.is_visible(slot)!=Some(true) {
                             return Err("GPU resize references missing or hidden surface".into());
                         }
@@ -1776,6 +1781,15 @@ fn qemu_gpu_scene_stream(
             } else if direct_frame {
                 verify_direct_client_gpu_pixels(&mut renderer,&bound,index)?;
             }
+            if direct_shm_only && index==1 {
+                // Both independent SHM textures must be present in the
+                // actual bound GBM framebuffer, not just in a CPU image.
+                let a=sample_direct_gpu_pixel(&mut renderer,340,232)?;
+                let b=sample_direct_gpu_pixel(&mut renderer,830,302)?;
+                if a!=[47,71,68] || b!=[64,102,111] {
+                    return Err(format!("retained SHM target missing two windows: {a:?} {b:?}").into());
+                }
+            }
             let mut retained_pair_visible=false;
             if gbm_shm_vt {
                 let left=(340,232);
@@ -1937,6 +1951,9 @@ fn qemu_gpu_scene_stream(
             }
             println!("MELANIA_NATIVE_GPU_WAYLAND_ORIGINAL_ENCODER_FRAME_ACK={}",index+1);
             println!("MELANIA_NATIVE_GPU_WAYLAND_FRAME_VISIBLE={}",index+1);
+            if direct_shm_only && index==1 {
+                println!("MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true");
+            }
             if index>0 {
                 println!("MELANIA_NATIVE_GPU_WAYLAND_FLIP_LEDGER={}",
                          flip_ledger.completed_count());

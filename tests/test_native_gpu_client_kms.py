@@ -396,7 +396,7 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertNotIn("complete_presented_frame(",shutdown)
 
     def test_persistent_direct_real_client_acceptance_is_separately_gated(self):
-        self.assertIn("persistent_direct=native_frame_budget::persistent_direct_gpu_mode_matches(",BRIDGE)
+        self.assertIn("persistent_direct=direct_shm_only || native_frame_budget::persistent_direct_gpu_mode_matches(",BRIDGE)
         self.assertIn("persistent direct GPU requires isolated QEMU retained DMA-BUF session",BRIDGE)
         self.assertIn("let gpu_frames=gpu_fixture_frame_count(persistent_gpu,recovery_shm,recovery_mixed,gpu_frames);",CLIENT)
         self.assertIn("let expected=gpu_fixture_frame_count(true,recovery_shm,recovery_mixed,12);",CLIENT)
