@@ -1337,8 +1337,6 @@ fn qemu_gpu_scene_stream(
     recovery:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     expect_shm_replay:bool,
 )->Result<(),Box<dyn Error>> {
-    const W:usize=1280;
-    const H:usize=800;
     let direct_mode=direct.is_some();
     let multi_gpu=std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW")
         .as_deref()==Ok("YES_QEMU_VM");
@@ -1368,6 +1366,8 @@ fn qemu_gpu_scene_stream(
         return Err("GBM VT replay only supports the copied SHM scene stream".into());
     }
     let direct_shm_only=crate::native_frame_budget::direct_shm_only_qemu_mode()?;
+    let (boot_w,boot_h)=crate::native_frame_budget::qemu_gpu_boot_size(direct_shm_only)?;
+    let (output_w,output_h)=(usize::from(boot_w),usize::from(boot_h));
     if expect_shm_replay && (!direct_shm_only ||
        std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref()!=Ok("DIRECT_SHM_IDLE_LOSS_DISPOSABLE_QEMU")) {
         return Err("retained SHM replay requires the isolated fresh VT presenter".into());
@@ -1454,22 +1454,22 @@ fn qemu_gpu_scene_stream(
     }
     let original=card.get_crtc(crtc)?;
     let mode=original.mode().ok_or("Wayland GPU CRTC has no active mode")?;
-    if mode.size()!=(W as u16,H as u16) ||
+    if mode.size()!=(boot_w,boot_h) ||
        original.framebuffer()!=Some(route.original_fb) {
         return Err("Wayland GPU CRTC baseline framebuffer/mode changed".into());
     }
     let exact=crate::outputs::exact_mode_key(&mode).ok_or("Wayland GPU CRTC has invalid exact timing")?;
     println!("MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE connector={} size={}x{} refresh_millihz={}",
         u32::from(connector),exact.width,exact.height,exact.refresh_millihz);
-    crate::renderer::validate_gbm_output_dimensions(W as u32,H as u32,2)?;
+    crate::renderer::validate_gbm_output_dimensions(output_w as u32,output_h as u32,2)?;
 
     let gbm=GbmDevice::new(card.clone())?;
     let mut allocator=DmabufAllocator(GbmAllocator::new(
         gbm.clone(),GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
     ));
-    let mut a=allocator.create_buffer(W as u32,H as u32,
+    let mut a=allocator.create_buffer(output_w as u32,output_h as u32,
         Fourcc::Argb8888,&[Modifier::Linear])?;
-    let mut b=allocator.create_buffer(W as u32,H as u32,
+    let mut b=allocator.create_buffer(output_w as u32,output_h as u32,
         Fourcc::Argb8888,&[Modifier::Linear])?;
     let fb_a=framebuffer_from_dmabuf(&card,&gbm,&a,true,true)?;
     let fb_b=framebuffer_from_dmabuf(&card,&gbm,&b,true,true)?;
@@ -1487,7 +1487,7 @@ fn qemu_gpu_scene_stream(
         let proposed=info.modes().iter().filter_map(|mode|{
             let key=crate::outputs::exact_mode_key(mode)?;
             (crate::kms_test::acceptable_test_mode(key.width,key.height) &&
-                (key.width,key.height)!=(W as u16,H as u16)).then_some((*mode,key))
+                (key.width,key.height)!=(output_w as u16,output_h as u16)).then_some((*mode,key))
         }).min_by_key(|(_,key)|(key.width.abs_diff(1024),key.height.abs_diff(768),key.refresh_millihz))
             .ok_or("focused atomic mode test needs a different advertised resolution")?;
         let (mode,key)=proposed;
@@ -1498,7 +1498,7 @@ fn qemu_gpu_scene_stream(
             &[crate::native_atomic_output_test::ActiveTarget{route,owned_framebuffer:*trial_fb.as_ref()}],
             &[(connector,mode)],||Ok(()))?;
         println!("MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs={tested} before={}x{} trial={}x{} refresh_millihz={}",
-            W,H,key.width,key.height,key.refresh_millihz);
+            output_w,output_h,key.width,key.height,key.refresh_millihz);
     }
     let mut recovery_allocator=retain_dma_recovery.then(||
         DmabufAllocator(GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING)));
@@ -1566,8 +1566,8 @@ fn qemu_gpu_scene_stream(
         // presenter lifetime. Neither a client commit nor a KMS flip may
         // allocate another 4 MiB scene Vec. The previous buffer is marked
         // confirmed ONLY after the kernel scanout check and successful ACK.
-        let mut pixels=vec![0u8;W*H*4];
-        let mut prior_pixels=vec![0u8;W*H*4];
+        let mut pixels=vec![0u8;output_w*output_h*4];
+        let mut prior_pixels=vec![0u8;output_w*output_h*4];
         let mut have_prior_pixels=false;
         // At most the registry's bounded number of independently retained
         // texture allocations. IDs do not shift when another surface commits.
@@ -1614,15 +1614,15 @@ fn qemu_gpu_scene_stream(
             use smithay::backend::renderer::Offscreen;
             use smithay::backend::renderer::gles::GlesTexture;
             let small:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,
-                ((W/4) as i32,(H/4) as i32).into())?;
+                ((output_w/4) as i32,(output_h/4) as i32).into())?;
             let full:GlesTexture=renderer.create_buffer(Fourcc::Abgr8888,
-                (W as i32,H as i32).into())?;
+                (output_w as i32,output_h as i32).into())?;
             Some((small,full))
         } else {None};
         let mut gpu_damage=[
-            crate::damage_regions::DamageRegions::new(W as u32,H as u32)
+            crate::damage_regions::DamageRegions::new(output_w as u32,output_h as u32)
                 .map_err(|_|"invalid GPU damage dimensions")?,
-            crate::damage_regions::DamageRegions::new(W as u32,H as u32)
+            crate::damage_regions::DamageRegions::new(output_w as u32,output_h as u32)
                 .map_err(|_|"invalid GPU damage dimensions")?,
         ];
         for damage in &mut gpu_damage { damage.invalidate_all(); }
@@ -1650,7 +1650,7 @@ fn qemu_gpu_scene_stream(
                     persistent.then(||card.as_fd()),
                     || matches!(crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                     &card,crtc,connector,original_encoder,expected_read_fb,
-                    (W as u16,H as u16),
+                    (output_w as u16,output_h as u16),
                 mode,original.position()), Ok(true)),
                     "Persistent GBM output lost original DRM scanout during frame reception",
                 );
@@ -1685,7 +1685,7 @@ fn qemu_gpu_scene_stream(
             let sequence=u64::from_le_bytes(header[12..20].try_into()?);
             let generation=u64::from_le_bytes(header[20..28].try_into()?);
             let length=u32::from_le_bytes(header[28..32].try_into()?) as usize;
-            if length!=(if direct_frame {0} else {W*H*4}) || sequence==0 {
+            if length!=(if direct_frame {0} else {output_w*output_h*4}) || sequence==0 {
                 return Err("GPU Wayland scene has invalid frame buffer dimensions".into());
             }
             let identity=crate::native_frame_order::FrameIdentity::new(
@@ -1847,7 +1847,7 @@ fn qemu_gpu_scene_stream(
                 None
             } else {
                 Some(renderer.import_memory(
-                    &pixels,Fourcc::Xrgb8888,(W as i32,H as i32).into(),false,
+                    &pixels,Fourcc::Xrgb8888,(output_w as i32,output_h as i32).into(),false,
                 )?)
             };
             let mut opaque_snapshot=if direct_frame && client_dmabuf.as_ref().is_some_and(|(_,buffer)|{
@@ -1920,12 +1920,12 @@ fn qemu_gpu_scene_stream(
             let mut bound=renderer.bind(target)?;
             if let Some((small,full))=blur_targets.as_mut() {
                 render_aero_blurred_scene(&mut renderer,&mut bound,small,full,
-                    &retained_layout,&retained,(W as i32,H as i32))?;
+                    &retained_layout,&retained,(output_w as i32,output_h as i32))?;
                 println!("MELANIA_NATIVE_AERO_BACKDROP_BLUR_GPU={}",index+1);
             }
             let mut frame=renderer.render(&mut bound,
-                (W as i32,H as i32).into(),Transform::Normal)?;
-            let output_rect=Rectangle::from_size((W as i32,H as i32).into());
+                (output_w as i32,output_h as i32).into(),Transform::Normal)?;
+            let output_rect=Rectangle::from_size((output_w as i32,output_h as i32).into());
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} draw",index+1);}
             if aero_blur {
                 // The separate multi-pass renderer has already drawn the
@@ -2036,7 +2036,7 @@ fn qemu_gpu_scene_stream(
                 // Opaque XRGB is copied by framebuffer blit after clear;
                 // do not run the llvmpipe texture shader that crashed.
             } else {
-                let src=Rectangle::from_size((W as f64,H as f64).into());
+                let src=Rectangle::from_size((output_w as f64,output_h as f64).into());
                 frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[output_rect])?;
                 frame.render_texture_from_to(
                     texture.as_ref().ok_or("missing CPU upload texture")?,src,output_rect,&[output_rect],&[],
@@ -2095,7 +2095,7 @@ fn qemu_gpu_scene_stream(
             if gbm_shm_vt {
                 let left=(340,232);
                 let right=(830,302);
-                let offset=|(x,y):(i32,i32)|((y as usize)*W+x as usize)*4;
+                let offset=|(x,y):(i32,i32)|((y as usize)*output_w+x as usize)*4;
                 let (l,r)=(offset(left),offset(right));
                 if pixels[l..l+3]==[68,71,47] && pixels[r..r+3]==[111,102,64] {
                     // Verify the actual rendered GBM target, not merely the
@@ -2137,7 +2137,7 @@ fn qemu_gpu_scene_stream(
             let previous_fb=if index==0 {route.original_fb}
                 else {handles[(index-1) as usize%2]};
             let owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
-                &card,crtc,connector,original_encoder,previous_fb,(W as u16,H as u16),
+                &card,crtc,connector,original_encoder,previous_fb,(output_w as u16,output_h as u16),
             mode,original.position()).map_err(|error| {
                 event_router.revoke();
                 rollback.ownership_lost=true;
@@ -2164,7 +2164,7 @@ fn qemu_gpu_scene_stream(
                     // the actual kernel route before each subsequent retry.
                     let retry_owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                         &card,crtc,connector,original_encoder,previous_fb,
-                        (W as u16,H as u16),
+                        (output_w as u16,output_h as u16),
                     mode,original.position()).map_err(|error|{
                         event_router.revoke();
                         rollback.ownership_lost=true;
@@ -2198,7 +2198,7 @@ fn qemu_gpu_scene_stream(
             // framebuffer was routed to this physical CRTC/connector.
             wait_for_scanout(&card,crtc,connector,framebuffer)?;
             let ack_owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
-                &card,crtc,connector,original_encoder,framebuffer,(W as u16,H as u16),
+                &card,crtc,connector,original_encoder,framebuffer,(output_w as u16,output_h as u16),
             mode,original.position()).map_err(|error|{
                 event_router.revoke();
                 rollback.ownership_lost=true;
@@ -2319,7 +2319,7 @@ fn qemu_gpu_scene_stream(
                         Some(card.as_fd()),
                         || matches!(crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                             &card,crtc,connector,original_encoder,framebuffer,
-                            (W as u16,H as u16),mode,original.position()), Ok(true)),
+                            (output_w as u16,output_h as u16),mode,original.position()), Ok(true)),
                         "DRM ownership lost during SHM context rebuild",
                     );
                     if let Err(error)=live {
@@ -2378,7 +2378,7 @@ fn qemu_gpu_scene_stream(
                 // Validate ownership both before and after the context swap.
                 let owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                     &card,crtc,connector,original_encoder,framebuffer,
-                    (W as u16,H as u16),mode,original.position());
+                    (output_w as u16,output_h as u16),mode,original.position());
                 if !matches!(owned,Ok(true)) {
                     event_router.revoke();
                     rollback.ownership_lost=true;
@@ -2390,7 +2390,7 @@ fn qemu_gpu_scene_stream(
                 for damage in &mut gpu_damage {damage.invalidate_all();}
                 let owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                     &card,crtc,connector,original_encoder,framebuffer,
-                    (W as u16,H as u16),mode,original.position());
+                    (output_w as u16,output_h as u16),mode,original.position());
                 if !matches!(owned,Ok(true)) {
                     event_router.revoke();
                     rollback.ownership_lost=true;
@@ -2414,9 +2414,12 @@ fn qemu_gpu_scene_stream(
             ack[12..20].copy_from_slice(&sequence.to_le_bytes());
             ack[20..28].copy_from_slice(&generation.to_le_bytes());
             ack[28]=0;
+            // The kernel receipt has already been verified above. Record it
+            // before sending the packet: the Wayland thread may consume the
+            // complete packet and log its receipt before write_all returns.
+            println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
             stream.write_all(&ack)?;
             stream.flush()?;
-            println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
             // The frame before recreation was drawn by the OLD renderer.
             // Only a later verified page flip can certify the new context.
             if shm_context_rebuilt_at.is_some_and(|rebuilt_at|index>rebuilt_at) {

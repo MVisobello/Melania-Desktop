@@ -14,10 +14,10 @@ class NativeReusedGpuStaging111(unittest.TestCase):
         loop=code.index("loop {",start)
         setup=code[start:loop]
         render=code[loop:code.index("let restored=rollback.restore();",loop)]
-        self.assertIn("let mut pixels=vec![0u8;W*H*4];",setup)
-        self.assertIn("let mut prior_pixels=vec![0u8;W*H*4];",setup)
+        self.assertIn("let mut pixels=vec![0u8;output_w*output_h*4];",setup)
+        self.assertIn("let mut prior_pixels=vec![0u8;output_w*output_h*4];",setup)
         self.assertIn("let mut have_prior_pixels=false;",setup)
-        self.assertNotIn("vec![0u8;W*H*4]",render)
+        self.assertNotIn("vec![0u8;output_w*output_h*4]",render)
         self.assertNotIn("prior_pixels=Some(pixels)",render)
         self.assertRegex(render, r"read_finite_exact_guarded\(\s*&mut stream,&mut pixels,\s*"
                          r'finite_deadline\.ok_or\("finite GPU pixel deadline missing"\)\?,\s*&mut verify_read_drm,')

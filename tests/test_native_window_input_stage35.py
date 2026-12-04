@@ -35,7 +35,7 @@ class NativeWindowInputStage35(unittest.TestCase):
         self.assertIn("self.known_window_surfaces.get(key)?.clone()",BRIDGE)
         self.assertIn("known_window_surfaces:WindowSlots<WlSurface>",BRIDGE)
         self.assertIn("self.multi_scene.position(key)",BRIDGE)
-        self.assertIn("event.position_transformed((1280,800).into())",BRIDGE)
+        self.assertIn("event.position_transformed(size.into())",BRIDGE)
         self.assertIn("let target=state.pointer_target(point)",BRIDGE)
         self.assertIn("event.state()==ButtonState::Pressed",BRIDGE)
         self.assertIn("state.multi_scene.raise(id)",BRIDGE)

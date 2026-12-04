@@ -121,6 +121,32 @@ fn validate_direct_shm_only_mode(mut flag:impl FnMut(&str)->Option<std::ffi::OsS
     Ok(true)
 }
 
+/// The second boot fixture is deliberately only available to the isolated
+/// direct SHM proof. This returns the expected size but never programs it.
+pub fn qemu_gpu_boot_size(direct_shm_only:bool)->Result<(u16,u16),&'static str> {
+    let flag=std::env::var("MELANIA_NATIVE_DIRECT_SHM_ALT_MODE");
+    qemu_gpu_boot_size_for(direct_shm_only,flag.as_deref(),
+        std::env::var_os("MELANIA_NATIVE_PREPARED_VT").is_some())
+}
+
+fn qemu_gpu_boot_size_for(direct_shm_only:bool,flag:Result<&str,&std::env::VarError>,vt:bool)
+    ->Result<(u16,u16),&'static str> {
+    match flag {
+        Err(std::env::VarError::NotPresent)=>Ok((1280,800)),
+        Ok("1024x768_DISPOSABLE_QEMU") if direct_shm_only && !vt=>Ok((1024,768)),
+        _=>Err("alternate GPU boot mode requires isolated direct SHM without VT"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alternate_gpu_boot_is_bounded_and_excludes_vt_and_other_backends() {
+    assert_eq!(qemu_gpu_boot_size_for(false,Err(&std::env::VarError::NotPresent),false),Ok((1280,800)));
+    assert_eq!(qemu_gpu_boot_size_for(true,Ok("1024x768_DISPOSABLE_QEMU"),false),Ok((1024,768)));
+    assert!(qemu_gpu_boot_size_for(false,Ok("1024x768_DISPOSABLE_QEMU"),false).is_err());
+    assert!(qemu_gpu_boot_size_for(true,Ok("1024x768_DISPOSABLE_QEMU"),true).is_err());
+}
+
 pub fn direct_gpu_move_budget_matches(multi:Option<&str>,motion:Option<&str>,frames:Option<&str>)->bool {
     match motion {None=>direct_gpu_frame_budget_matches(multi,frames),
         Some("YES_QEMU_VM")=>multi==Some("YES_QEMU_VM") && frames==Some("14"),

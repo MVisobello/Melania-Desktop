@@ -30,7 +30,7 @@ class NativeAtomicOutputTest(unittest.TestCase):
                        "destroy_property_blob", 'b"SRC_W".as_slice(),u64::from(w)<<16',
                        'b"CRTC_W".as_slice(),u64::from(w)', 'find_property(card,plane,b"rotation")'):
             self.assertIn(marker, PREFLIGHT)
-        self.assertIn("(key.width,key.height)!=(W as u16,H as u16)", GBM)
+        self.assertIn("(key.width,key.height)!=(output_w as u16,output_h as u16)", GBM)
         self.assertIn("MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS", GUEST)
 
     def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):
@@ -43,6 +43,21 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("elapsed[2]>=50000", GUEST)
         self.assertIn("MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true", GUEST)
 
+
+    def test_verified_kernel_receipt_log_precedes_release_of_wayland_packet(self):
+        packet = GBM.split('ack[..4].copy_from_slice(b"MLA1");', 1)[1]
+        packet = packet.split('mixed_context_rebuilt_at.is_some_and', 1)[0]
+        self.assertLess(packet.index('MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK'),
+                        packet.index('stream.write_all(&ack)?'))
+        self.assertLess(packet.index('stream.write_all(&ack)?'),
+                        packet.index('stream.flush()?'))
+
+    def test_mode_preview_outer_budget_keeps_all_guest_receipts(self):
+        focused = (ROOT / "scripts/run-qemu-direct-gpu-focused.sh").read_text()
+        standard = focused.split("  direct-shm-only)", 1)[1].split("  direct-shm-alt-boot)", 1)[0]
+        self.assertIn("vm_timeout=1200", standard)
+        self.assertIn("MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true", standard)
+        self.assertIn("MELANIA_QEMU_NATIVE_GUEST_EXIT=0", focused)
 
     def test_guest_choices_preserve_real_deadline_and_verify_rollback(self):
         preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]

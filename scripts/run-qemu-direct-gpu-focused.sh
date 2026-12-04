@@ -44,9 +44,16 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_IDLE_VT_PASS=true ;;
   direct-shm-only)
     guest_arg=--direct-shm-only
-    vm_timeout=850
+    # Provisioning plus standalone Timeout/Keep each waits a real 50s
+    # display deadline; keep the outer VM budget separate from that policy.
+    vm_timeout=1200
     proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
     focused=MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true ;;
+  direct-shm-alt-boot)
+    guest_arg=--direct-shm-alt-boot
+    vm_timeout=850
+    proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
+    focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768 ;;
   gbm-shm-idle-vt)
     guest_arg=--gbm-shm-idle-vt-only
     vm_timeout=850
@@ -72,7 +79,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
+if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -152,11 +159,15 @@ elif [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persis
     > "$observer_log" 2>&1 &
   drag_pid=$!
 fi
+display_device=(-vga virtio)
+if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
+  display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
+fi
 set +e
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none -vga virtio -serial "file:$serial" -monitor none -no-reboot \
+  -display none "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/melania-qmp.sock,server=on,wait=off" \
   -device qemu-xhci,id=melania-usb \
   -device usb-kbd,bus=melania-usb.0 -device usb-tablet,bus=melania-usb.0 \

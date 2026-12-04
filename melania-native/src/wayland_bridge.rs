@@ -5427,7 +5427,9 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 return;
             }
             let point=if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {
-                event.position_transformed((1280,800).into())
+                let size=state.output.current_mode().map(|mode|(mode.size.w,mode.size.h))
+                    .unwrap_or((1280,800));
+                event.position_transformed(size.into())
             } else {
                 event.position_transformed((640,480).into())
             };
@@ -6571,6 +6573,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         .as_deref()==Ok("YES_QEMU_VM");
     let persistent_kms=state.persistent_kms_mode;
     let direct_shm_only=native_frame_budget::direct_shm_only_qemu_mode()?;
+    let boot_output_size=native_frame_budget::qemu_gpu_boot_size(direct_shm_only)?;
     if direct_shm_only && (state.dynamic_window_mode || state.multi_window_mode ||
         state.managed_xdg_mode || state.gtk_layer_mode || state.layer_pixels_mode ||
         trusted_ime_pid.is_some() || std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some()) {
@@ -6756,10 +6759,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     .ok_or("Wayland output has no verified live DRM timing")?;
                 let key=melania_native::outputs::exact_mode_key(&timing.mode)
                     .ok_or("Wayland output has invalid live DRM timing")?;
-                // This path still draws into a fixed-size experimental
-                // scene. Reject an incompatible size instead of publishing
-                // a mode that cannot be rendered by the existing worker.
-                if (key.width,key.height)!=(1280,800) || timing.position!=(0,0) {
+                // The exact fixture boot size must already be active in
+                // the kernel. Do not select or advertise an unproven mode.
+                if (key.width,key.height)!=boot_output_size || timing.position!=(0,0) {
                     return Err("direct SHM experimental output size or viewport is unsupported".into());
                 }
                 advertised_mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
@@ -6874,7 +6876,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let socket=listener.socket_name().ok_or("Missing native Wayland socket name")?;
     println!("MELANIA_NATIVE_WAYLAND_SOCKET_READY={}",socket.to_string_lossy());
     println!("MELANIA_NATIVE_WAYLAND_RENDER_READY=false");
-    println!("MELANIA_NATIVE_WL_OUTPUT_ADVERTISED=1280x800");
+    if boot_output_size==(1280,800) {
+        println!("MELANIA_NATIVE_WL_OUTPUT_ADVERTISED=1280x800");
+    } else {
+        println!("MELANIA_NATIVE_WL_OUTPUT_ADVERTISED={}x{}",boot_output_size.0,boot_output_size.1);
+    }
     std::io::stdout().flush()?;
     // Only a disposable QEMU VM may select shell protocol handshake mode.
     // The parent process enforces the opt-in, DMI and Linux VT gates.
