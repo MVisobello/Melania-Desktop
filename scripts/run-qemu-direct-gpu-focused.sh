@@ -198,6 +198,7 @@ done
 if [[ "$guest_arg" == --direct-shm-only ]]; then
   grep -qxF 'MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2' "$normalized"
   grep -qxF 'MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true' "$normalized"
+  grep -qxF 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$normalized"
   grep -Eq '^MELANIA_QEMU_DIRECT_SHM_WL_OUTPUT_DRM_REFRESH_MATCH=[1-9][0-9]*$' "$normalized"
   grep -qxF 'MELANIA_QEMU_FOCUSED_MODE_PREVIEW_CHOICES_PASS=true' "$normalized"
   grep -qxF 'MELANIA_QEMU_MODE_PREVIEW_IPC_CHOICE=KEEP stale_rejected=true reconnected=true' "$normalized"
