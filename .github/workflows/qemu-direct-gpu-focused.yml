@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, prepared-vt, idle-vt, pending-vt]
+        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, prepared-vt, idle-vt, pending-vt, dual-idle-vt]
     runs-on: ubuntu-24.04
     # Includes image download, compilation, package provisioning and the
     # bounded 1200-second retained/persistent/mixed guest sequence.
@@ -40,7 +40,7 @@ jobs:
             libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev \
             libdrm-dev libgbm-dev libinput-dev qemu-system-x86 \
             qemu-utils cloud-image-utils genisoimage curl
-          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-authenticated-resize-client
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-authenticated-resize-client --bin qemu-continuous-two-windows
       - name: Run the selected real GPU acceptance case
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU

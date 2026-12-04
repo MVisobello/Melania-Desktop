@@ -300,6 +300,12 @@ fn main()->Result<(),Box<dyn Error>> {
     // Each client owns an independent wl_shm buffer and wl_surface.
     let dynamic=std::env::var("MELANIA_QEMU_CONTINUOUS_DYNAMIC_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
+    let vt_hold=match std::env::var("MELANIA_QEMU_PREPARED_VT_CLIENT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU") if !dynamic && !managed_role_pixels &&
+            !state.tab_probe && !state.alt_tab_probe && !state.hover_focus_probe=>true,
+        _=>return Err("two-window VT client requires the fixed copied-SHM layout".into()),
+    };
     if dynamic {
         println!("MELANIA_NATIVE_CONTINUOUS_DYNAMIC_SIZES=320x192;220x180");
         println!("MELANIA_NATIVE_CONTINUOUS_DYNAMIC_SHRINK=400x240->320x192;280x200->220x180");
@@ -397,7 +403,9 @@ fn main()->Result<(),Box<dyn Error>> {
         // The same disposable VM runs Stage48 before Stage49. Use a distinct
         // source filename in the reopen scenario: create_new must not
         // overwrite earlier client-owned wl_shm fixtures.
-        let path=if state.combined_probe {
+        let path=if vt_hold {
+            format!("/run/melania-native-qemu/dual-vt-client-{}-{index}.bgra",std::process::id())
+        } else if state.combined_probe {
             format!("/run/melania-native-qemu/combined-tab-client-{index}.bgra")
         } else if state.tab_probe {
             format!("/run/melania-native-qemu/tab-stack-client-{index}.bgra")
@@ -417,7 +425,8 @@ fn main()->Result<(),Box<dyn Error>> {
         } else {
             format!("/run/melania-native-qemu/continuous-two-client-{index}.bgra")
         };
-        let mut file=OpenOptions::new().create_new(true).read(true).write(true).open(path)?;
+        let mut file=OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
+        if vt_hold { std::fs::remove_file(&path)?; }
         file.write_all(&pixels)?;
         file.sync_all()?;
         let pool=shm.create_pool(file.as_fd(),pixels.len() as i32,&qh,());
@@ -453,6 +462,18 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
+        if vt_hold && index==2 {
+            // Keep both xdg_toplevels alive and do not send a third commit
+            // until the exact retained scene has reached the fresh CRTC.
+            let gate=std::path::Path::new("/run/melania-native-qemu/prepared-vt-continue");
+            let deadline=Instant::now()+Duration::from_secs(40);
+            while !gate.is_file() {
+                if Instant::now()>=deadline {
+                    return Err("two-window VT replay did not release the commit barrier".into());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
     // Dedicated tab-stack QEMU scenario keeps both *real* XDG clients
     // mapped after 12 kernel-confirmed frames. It terminates only when a

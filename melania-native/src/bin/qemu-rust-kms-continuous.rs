@@ -836,6 +836,18 @@ fn run_stream_with_vt_ack_barrier(
             )? {
                 return Err("QEMU continuous KMS scanout lost connector/CRTC route".into());
             }
+            // Independently sample both copied wl_shm windows after the
+            // kernel flip. A missing, exchanged or cleared image cannot
+            // satisfy the guest's old-pair / fresh-pair receipt checks.
+            let dual_vt=std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref()
+                ==Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU");
+            if dual_vt {
+                let left=((120+112)*W+(160+180))*4;
+                let right=((190+112)*W+(650+180))*4;
+                if pixels[left..left+3]==[68,71,47] && pixels[right..right+3]==[111,102,64] {
+                    println!("MELANIA_RUST_DUAL_IDLE_VT_SHM_PAIR={}",index+1);
+                }
+            }
             // The original encoder identity must survive the KMS flip,
             // not merely the eventual restoration at compositor shutdown.
             // Never send a Wayland callback if another encoder took over.

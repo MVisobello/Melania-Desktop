@@ -5753,16 +5753,33 @@ fn stage_embedded_kms(
     }
 }
 
+// Retain resource identity and order, not a count that could silently
+// admit a substitute role. Only this bounded copied-SHM scene is eligible.
+fn vt_live_shm_roles(state:&BridgeState,count:u64)->Result<Vec<WlSurface>,Box<dyn Error>> {
+    if state.multi_scene.window_count()!=count as usize ||
+       state.known_window_surfaces.live_count()!=count as usize {
+        return Err("VT retained scene/role count changed".into());
+    }
+    (1..=count).map(|id| {
+        let surface=state.known_window_surfaces.get(id)
+            .filter(|surface| surface.is_alive() && state.multi_scene.position(id).is_some())
+            .ok_or("VT lost a live mapped SHM role")?;
+        Ok(surface.clone())
+    }).collect()
+}
+
 pub fn run() -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
-    let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
-        Err(std::env::VarError::NotPresent)=>(false,false,false),
-        Ok("YES_DISPOSABLE_QEMU")=>(true,false,false),
-        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false),
-        Ok("PENDING_LOSS_DISPOSABLE_QEMU")=>(true,false,true),
+    let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss,dual_idle_vt)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>(false,false,false,false),
+        Ok("YES_DISPOSABLE_QEMU")=>(true,false,false,false),
+        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,false),
+        Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true),
+        Ok("PENDING_LOSS_DISPOSABLE_QEMU")=>(true,false,true,false),
         _=>return Err("bad isolated VT opt-in".into()),
     };
+    let retained_slots=if dual_idle_vt {2} else {1};
     let (mut session,notifier)=LibSeatSession::new()?;
     let seat_name=session.seat();
     // Like a production Smithay backend, monitor DRM devices through the
@@ -6066,7 +6083,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     PreparedVt::Armed if idle_vt_loss &&
                         state.continuous_inflight.is_none() &&
                         state.continuous_client_ledger.waiting_len()==0 &&
-                        state.continuous_frame_count==1 && state.frame_callback_count==1=>
+                        state.continuous_frame_count==retained_slots &&
+                        u64::from(state.frame_callback_count)==retained_slots=>
                     {
                         println!("MELANIA_NATIVE_IDLE_VT_PAUSE_OBSERVED=true");
                         PreparedVt::IdleRevoked
@@ -6404,10 +6422,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if !persistent_kms || !integrated_kms || client_dmabuf_probe ||
            std::env::var_os("MELANIA_NATIVE_GPU_WAYLAND_KMS").is_some() ||
            direct_gpu || explicit_sync_probe || state.dynamic_window_mode ||
-           state.multi_window_mode || trusted_ime_pid.is_some() ||
+           state.multi_window_mode!=dual_idle_vt ||
+           trusted_ime_pid.is_some() ||
            std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some() ||
            std::env::var_os("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").is_some() {
-            return Err("prepared VT proof needs an isolated single SHM persistent KMS client".into());
+            return Err("VT proof needs a matching isolated SHM persistent KMS scene".into());
         }
         if !idle_vt_loss && !pending_vt_loss {
             signal_hook::flag::register(SIGUSR1,Arc::clone(&prepare_vt))?;
@@ -6452,7 +6471,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // the original DRM descriptor; not just errors in the dispatch loop.
     let run_result=(||->Result<(),Box<dyn Error>> {
     let mut vt_baseline=None;
-    let mut vt_client=None;
+    let mut vt_clients=Vec::new();
     let mut vt_deadline=None;
     if integrated_kms {
         if !session.is_active() || !state.lifecycle.seat_active() {
@@ -6663,8 +6682,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                    state.known_window_surfaces.live_count()!=1 {
                     return Err("prepared VT requires an idle client with a verified first SHM frame".into());
                 }
-                vt_client=Some(state.known_window_surfaces.get(1)
-                    .cloned().ok_or("prepared VT missing retained SHM surface")?);
+                vt_clients=vt_live_shm_roles(&state,retained_slots)?;
                 integrated_drm.as_ref().ok_or("prepared VT missing old lease")?.live_fd()?;
                 state.prepared_vt=PreparedVt::AwaitPause;
                 state.native_presentation_guard.revoke();
@@ -6690,13 +6708,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             }
             if state.prepared_vt==PreparedVt::IdleRevoked ||
                state.prepared_vt==PreparedVt::PendingRevoked {
-                if session.is_active() || state.gpu_watch.revoked() ||
-                   state.multi_scene.window_count()!=1 ||
-                   state.known_window_surfaces.live_count()!=1 {
+                if session.is_active() || state.gpu_watch.revoked() {
                     return Err("idle VT pause did not preserve a quiescent SHM client and stable node".into());
                 }
-                vt_client=Some(state.known_window_surfaces.get(1)
-                    .cloned().ok_or("idle VT missing retained SHM surface")?);
+                vt_clients=vt_live_shm_roles(&state,retained_slots)?;
                 // The PauseSession callback stopped reads and invalidated
                 // tickets. libseat has already acknowledged the VT disable,
                 // so the old thread must explicitly report loss of master
@@ -6741,10 +6756,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 }
                 melania_native::native_output_probe_plan::verify_vt_output_restore(&old.0,&new.0)?;
                 melania_native::native_output_topology::verify_restored_output_timings(&old.1,&new.1)?;
+                if vt_live_shm_roles(&state,retained_slots)?!=vt_clients {
+                    return Err("VT retained roles changed before opening the new presenter".into());
+                }
                 if pending_vt_loss {
                     let (surface,buffer)=state.vt_pending_shm.take()
                         .ok_or("pending VT lost the original client buffer")?;
-                    if Some(&surface)!=vt_client.as_ref() ||
+                    if Some(&surface)!=vt_clients.first() ||
                        smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok() ||
                        !matches!(state.continuous_client_ledger.stage(surface,buffer),Ok(None)) {
                         return Err("pending VT client buffer cannot be safely resubmitted".into());
@@ -6767,10 +6785,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 verify_live_presentation(&mut state,integrated_drm.as_ref())?;
                 state.poll_continuous_kms()?;
                 if state.continuous_inflight.is_none() {
-                    let expected_callbacks=if pending_vt_loss {2} else {1};
-                    if state.continuous_frame_count!=2 || state.frame_callback_count!=expected_callbacks ||
+                    let expected_callbacks=retained_slots+u64::from(pending_vt_loss);
+                    if state.continuous_frame_count!=retained_slots+1 ||
+                       u64::from(state.frame_callback_count)!=expected_callbacks ||
                        state.continuous_redraw.presented_generation()!=Some(state.multi_scene.layout_generation()) ||
-                       state.known_window_surfaces.get(1)!=vt_client.as_ref() {
+                       vt_live_shm_roles(&state,retained_slots)?!=vt_clients {
                         return Err("prepared VT did not replay the same retained client through real KMS".into());
                     }
                     if resume_input_context.resume().is_err() {
@@ -6780,6 +6799,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     state.prepared_vt=PreparedVt::Complete;
                     vt_deadline=None;
                     println!("MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true");
+                    if dual_idle_vt { println!("MELANIA_NATIVE_DUAL_IDLE_VT_RETAINED_XDG_ROLES=2"); }
                     // Flush the replayed callback only after checking the
                     // fresh kernel receipt and the correct live client.
                     display.flush_clients()?;
