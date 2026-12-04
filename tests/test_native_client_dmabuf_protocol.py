@@ -59,6 +59,16 @@ class QemuClientDmabufProtocol(unittest.TestCase):
         self.assertLess(callback.index("self.client_dmabuf_global.as_ref()!=Some(global)"),
                         callback.index("import_client_dmabuf(renderer,&dmabuf)"))
 
+    def test_resource_epoch_survives_texture_retirement_but_not_lease_revocation(self):
+        self.assertIn("client_dmabuf_epochs:melania_native::native_presentation_guard::DmabufEpochs<ObjectId>",BRIDGE)
+        self.assertIn("client_dmabuf_epochs.remember(buffer.id(),epoch)",BRIDGE)
+        self.assertIn("client_dmabuf_epochs.forget(&buffer.id())",BRIDGE)
+        self.assertIn("client_dmabuf_epochs.revoke()",BRIDGE)
+        self.assertIn("client_dmabuf_epochs.admits(&buffer.id(),Some(presentation_token))",BRIDGE)
+        commit=BRIDGE.split("let dma_buffer=smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok();",1)[1]
+        self.assertLess(commit.index("client_dmabuf_epochs.admits"),commit.index("import_client_dmabuf"))
+        self.assertLess(commit.index("client_dmabuf_epochs.admits"),commit.index("self.explicit_release=Some"))
+
     def test_gpu_import_is_real_untrusted_fd_with_bounded_memory(self):
         for marker in (
             "MAX_CLIENT_BUFFER_BYTES:usize=16*1024*1024",
@@ -123,7 +133,7 @@ class QemuClientDmabufProtocol(unittest.TestCase):
         start=BRIDGE.index("impl DmabufHandler for BridgeState")
         end=BRIDGE.index("impl BridgeState {\n    fn retire_native_window(",start)
         importer=BRIDGE[start:end]
-        self.assertIn("self.native_presentation_guard.ticket(true).is_none()", importer)
+        self.assertIn("self.native_presentation_guard.ticket(self.lifecycle.seat_active())", importer)
         self.assertIn("self.lifecycle.seat_active()", importer)
         self.assertIn("self.client_dmabuf_imports.push((buffer,texture));",importer)
         for forbidden in (
