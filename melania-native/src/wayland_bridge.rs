@@ -6798,6 +6798,33 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     } else {None};
     let mut control_poller=NativeControlPoller::new();
     let listener=ListeningSocket::bind_auto("melania-native-seat",1..=8)?;
+    let idle_wake_probe=std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()
+        ==Ok("YES_DISPOSABLE_QEMU");
+    if std::env::var_os("MELANIA_NATIVE_READY_WAKE_QEMU").is_some() &&
+        (!idle_wake_probe || !persistent_kms || !direct_shm_only || prepared_vt_enabled ||
+            control_listener.is_some() || frame_listener.is_some()) {
+        return Err("readiness wake requires the isolated direct SHM session without VT or control IPC".into());
+    }
+    let readiness=std::rc::Rc::new(std::cell::Cell::new([0u64;2]));
+    if idle_wake_probe {
+        use calloop::{generic::Generic,Interest,Mode,PostAction};
+        use std::os::fd::AsFd;
+        // Only wake the loop. Do not dispatch Wayland requests in these
+        // callbacks: libseat/udev revocation must still be processed first.
+        for (index,fd) in [listener.as_fd(),display.as_fd()].into_iter().enumerate() {
+            let hits=readiness.clone();
+            events.handle().insert_source(
+                Generic::new(fd.try_clone_to_owned()?,Interest::READ,Mode::Edge),
+                move |_,_,_| {
+                    let mut counts=hits.get();
+                    counts[index]=counts[index].saturating_add(1);
+                    hits.set(counts);
+                    Ok(PostAction::Continue)
+                },
+            )?;
+        }
+    }
+    let mut idle_waits=0u64;
     let socket=listener.socket_name().ok_or("Missing native Wayland socket name")?;
     println!("MELANIA_NATIVE_WAYLAND_SOCKET_READY={}",socket.to_string_lossy());
     println!("MELANIA_NATIVE_WAYLAND_RENDER_READY=false");
@@ -6879,7 +6906,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 }
             }
         }
-        events.dispatch(Some(Duration::from_millis(12)),&mut state)?;
+        // Worker replies still use the fast poll while a frame is in
+        // flight. At rest, real listening/Wayland FD readiness wakes us;
+        // keep a bounded fallback for ownership checks and the signal latch.
+        let idle_wait=idle_wake_probe && state.continuous_inflight.is_none() &&
+            state.direct_gpu_pending.is_none() && state.direct_gpu_clients.is_idle() &&
+            state.direct_gpu_removal_queue.is_empty() &&
+            state.direct_gpu_removal_inflight.is_none() && state.explicit_acquires.is_empty();
+        let wait=if idle_wait {
+            idle_waits=idle_waits.saturating_add(1);
+            Duration::from_millis(250)
+        } else {Duration::from_millis(12)};
+        events.dispatch(Some(wait),&mut state)?;
         state.continuous_submission_failure.check()?;
         // The drain re-dispatches seat/udev and validates the real lease
         // before consuming any ACK. Do not process new Wayland work first.
@@ -7402,6 +7440,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 // Only after shutdown: never block the live event loop.
                 std::thread::park_timeout(Duration::from_millis(10));
             }
+        }
+        if idle_wake_probe {
+            let [listener_edges,client_edges]=readiness.get();
+            println!("MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits={idle_waits} listener={listener_edges} client={client_edges}");
         }
         println!("MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true");
         // A successful drain proves the active source completed. Waiting
