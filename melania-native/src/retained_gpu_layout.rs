@@ -521,6 +521,21 @@ impl ConfirmedShmReplay {
     }
 }
 
+/// Paired first frames for a one-output mode preview. The candidate only
+/// translates window origins; the exact previous frame remains pinned for
+/// rollback. This does not publish output geometry, release client buffers,
+/// or authorize a DRM commit. The compositor must validate the live roles,
+/// take a new presentation lease proof, and wait for actual KMS readback.
+pub struct ConfirmedShmModeScenes {
+    before:ConfirmedShmReplay,
+    candidate:ConfirmedShmReplay,
+}
+impl ConfirmedShmModeScenes {
+    pub fn into_parts(self)->(ConfirmedShmReplay,ConfirmedShmReplay) {
+        (self.before,self.candidate)
+    }
+}
+
 impl ConfirmedShmRecovery {
     pub fn scene(&self)->&RecoverableLogicalScene {&self.scene}
     pub fn unbacked(&self)->&BTreeSet<u64> {&self.unbacked}
@@ -589,6 +604,35 @@ impl ConfirmedShmRecovery {
             return Err("stale confirmed SHM replay plan");
         }
         Ok(())
+    }
+
+    /// Prepare reversible geometry from a fully confirmed SHM scene.
+    /// No pixel data is copied; both layouts retain the same immutable
+    /// sources, including hidden windows. Do not start a preview if an
+    /// independently backed GPU buffer or an oversized window is present.
+    pub fn prepare_mode_scenes(&self,live:&RetainedGpuLayout,viewport:GpuViewport)
+        ->Result<ConfirmedShmModeScenes,&'static str> {
+        let before=self.prepare_renderer_replay(live)?;
+        let layout=before.layout.stage_viewport(viewport)?;
+        let mut snapshot=before.snapshot.clone();
+        for window in &mut snapshot.windows {
+            window.rect=layout.geometry(window.id).ok_or("missing staged preview role")?;
+        }
+        Ok(ConfirmedShmModeScenes{before,candidate:ConfirmedShmReplay{snapshot,layout}})
+    }
+
+    /// Recheck immediately before the first modeset. The same geometry
+    /// with newer pixels, a different viewport, or a stale visibility or
+    /// stack order invalidates the plan. Callers must also recheck role
+    /// identity and serialize it against pending client presentations.
+    pub fn validate_mode_scenes(&self,live:&RetainedGpuLayout,plan:&ConfirmedShmModeScenes)
+        ->Result<(),&'static str> {
+        let before=&plan.before.layout;
+        if live.viewport()!=before.viewport() || live.bottom_to_top().ne(before.bottom_to_top()) ||
+            live.bottom_to_top().any(|(slot,_)|live.is_visible(slot)!=before.is_visible(slot)) {
+            return Err("live layout changed after mode preview was staged");
+        }
+        self.validate_renderer_replay(&plan.before)
     }
 
     /// Verify the exact partition of the current scene into SHM and
@@ -741,6 +785,65 @@ mod confirmed_shm_tests {
         cache.validate_renderer_replay(&cache.prepare_renderer_replay(&layout).unwrap()).unwrap();
         cache.confirm_dmabuf(1,&layout).unwrap();
         assert!(cache.validate_renderer_replay(&plan).is_err());
+    }
+
+    #[test]
+    fn mode_preview_pins_both_geometries_and_shares_owned_pixels() {
+        let mut live=RetainedGpuLayout::default();
+        let mut cache=ConfirmedShmRecovery::default();
+        for slot in [1u64,5] {
+            live.update_buffer(slot,2,2).unwrap();
+            let bytes=[slot as u8;16];
+            let source=crate::owned_shm::copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+                BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+            cache.confirm_shm(slot,&live,source).unwrap();
+        }
+        live.move_to(5,1250,785).unwrap();
+        live.raise(1).unwrap();
+        live.set_visible(5,false).unwrap();
+        cache.sync_layout(&live).unwrap();
+        let viewport=GpuViewport::new(1024,768).unwrap();
+        let plan=cache.prepare_mode_scenes(&live,viewport).unwrap();
+        cache.validate_mode_scenes(&live,&plan).unwrap();
+        let (before,candidate)=plan.into_parts();
+        let (rollback,original)=before.into_parts();
+        let (preview,reflow)=candidate.into_parts();
+        assert_eq!(original.geometry(5),Some(GpuRect{x:1250,y:785,width:2,height:2}));
+        assert_eq!(reflow.geometry(5),Some(GpuRect{x:1016,y:760,width:2,height:2}));
+        assert_eq!(reflow.viewport(),viewport);
+        assert_eq!(reflow.is_visible(5),Some(false));
+        assert_eq!(preview.windows().iter().map(|w|w.id).collect::<Vec<_>>(),[5,1]);
+        for id in [1,5] {
+            assert!(std::ptr::eq(rollback.get(id).unwrap().pixels(),preview.get(id).unwrap().pixels()));
+            assert_eq!(preview.get(id).unwrap().rect,reflow.geometry(id).unwrap());
+            assert_eq!(rollback.get(id).unwrap().rect,live.geometry(id).unwrap());
+        }
+        assert_eq!(preview.used_bytes(),rollback.used_bytes());
+    }
+
+    #[test]
+    fn mode_preview_rejects_stale_backing_or_geometry_and_missing_contents() {
+        let mut live=RetainedGpuLayout::default();
+        live.update_buffer(1,2,2).unwrap();
+        let mut cache=ConfirmedShmRecovery::default();
+        let source=|value| {
+            let bytes=[value;16];
+            crate::owned_shm::copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+                BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap()
+        };
+        let viewport=GpuViewport::new(1024,768).unwrap();
+        assert!(cache.prepare_mode_scenes(&live,viewport).is_err());
+        cache.confirm_shm(1,&live,source(12)).unwrap();
+        let plan=cache.prepare_mode_scenes(&live,viewport).unwrap();
+        let other_viewport=live.stage_viewport(GpuViewport::new(1280,900).unwrap()).unwrap();
+        assert!(cache.validate_mode_scenes(&other_viewport,&plan).is_err());
+        cache.confirm_shm(1,&live,source(13)).unwrap();
+        assert!(cache.validate_mode_scenes(&live,&plan).is_err());
+        let next=cache.prepare_mode_scenes(&live,viewport).unwrap();
+        live.set_visible(1,false).unwrap();
+        assert!(cache.validate_mode_scenes(&live,&next).is_err());
+        cache.confirm_dmabuf(1,&live).unwrap();
+        assert!(cache.prepare_mode_scenes(&live,viewport).is_err());
     }
 
     #[test]
