@@ -12,7 +12,7 @@ use drm::{
 use std::{
     error::Error,
     fs::{self,File,OpenOptions},
-    os::fd::{AsFd,BorrowedFd},
+    os::fd::{AsFd,AsRawFd,BorrowedFd},
     os::unix::net::UnixStream,
     io::{Read,Write},
     path::Path,
@@ -123,6 +123,43 @@ impl AsFd for Card {
 impl drm::Device for Card {}
 impl ControlDevice for Card {}
 
+impl Card {
+    /// Kernel ownership is independent of route readbacks: GETCRTC can
+    /// still show an old matching FB after seatd revoked DRM master.
+    fn verify_master(&self)->Result<(),Box<dyn Error>> {
+        #[link(name="drm")]
+        unsafe extern "C" {fn drmAuthMagic(fd:libc::c_int,magic:libc::c_uint)->libc::c_int;}
+        // Linux allocates authentication tokens starting at one. AuthMagic
+        // is gated by DRM_MASTER and zero cannot authenticate a client.
+        // Unlike libdrm drmIsMaster(), do not count ENODEV, EIO etc. as
+        // affirmative ownership just because they differ from EACCES.
+        // SAFETY: this live File owns the FD for the entire call.
+        let result=unsafe {drmAuthMagic(self.as_fd().as_raw_fd(),0)};
+        verify_master_probe_result(result)
+    }
+}
+
+fn verify_master_probe_result(result:libc::c_int)->Result<(),Box<dyn Error>> {
+    if result == -libc::EINVAL {return Ok(());}
+    if result == -libc::EACCES {
+        return Err("native CPU KMS DRM master no longer held".into());
+    }
+    Err(format!("native CPU KMS DRM master query failed: {result}").into())
+}
+
+#[cfg(test)]
+mod master_probe_tests {
+    use super::verify_master_probe_result;
+
+    #[test]
+    fn only_reserved_token_rejection_proves_master() {
+        assert!(verify_master_probe_result(-libc::EINVAL).is_ok());
+        for unusable in [-libc::EACCES,-libc::ENODEV,-libc::ENOTTY,-libc::EIO,-libc::EBADF,0] {
+            assert!(verify_master_probe_result(unusable).is_err());
+        }
+    }
+}
+
 fn guest_only()->Result<(),Box<dyn Error>> {
     let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
     let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
@@ -179,9 +216,22 @@ struct Restore<'a> {
     submitted:bool,
     restored:bool,
     ownership_lost:bool,
+    persistent_master_fence:bool,
     owned_fbs:[framebuffer::Handle;2],
 }
 impl Restore<'_> {
+    /// Fence only the libseat-owned persistent path here. Finite legacy
+    /// receivers retain their historical diagnostic contract.
+    fn require_persistent_master(&mut self)->Result<(),Box<dyn Error>> {
+        if self.persistent_master_fence {
+            if let Err(error)=self.card.verify_master() {
+                self.ownership_lost=true;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn restore(&mut self)->Result<(),Box<dyn Error>> {
         if self.ownership_lost {
             return Err("DRM ownership lost: refusing stale CRTC rollback".into());
@@ -190,6 +240,7 @@ impl Restore<'_> {
             self.restored=true;
             return Ok(());
         }
+        self.require_persistent_master()?;
         let old=self.original;
         // Do not overwrite a foreign scanout acquired since the last ACK.
         // An unreadable DRM resource is a lost ownership proof. Mark the
@@ -210,6 +261,7 @@ impl Restore<'_> {
         // A failed restoring modeset can have partially affected kernel state.
         // Never let Drop issue the same ioctl again without fresh ownership
         // acquisition: the original route may have been taken over.
+        self.require_persistent_master()?;
         self.card.set_crtc(old.handle(),old.framebuffer(),old.position(),
                            &[self.connector],old.mode()).map_err(|error|{
             self.ownership_lost=true;
@@ -376,6 +428,7 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
     // Embedded mode passes the FD opened via the same live libseat session.
     // The legacy independent receiver still opens its own VM-only descriptor.
     let card=Card(card_file);
+    if idle_persistent {card.verify_master()?;}
     let resources=card.resource_handles()?;
     if resources.crtcs().len()!=1 || resources.connectors().is_empty() ||
        resources.connectors().len()>8 {
@@ -412,7 +465,8 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
     let fb1=card.add_framebuffer(&db1,24,32)?;
     let fb2=card.add_framebuffer(&db2,24,32)?;
     let mut rollback=Restore{
-        card:&card,original,connector:connected[0],original_encoder,submitted:false,restored:false,ownership_lost:false,owned_fbs:[fb1,fb2]
+        card:&card,original,connector:connected[0],original_encoder,submitted:false,restored:false,ownership_lost:false,
+        persistent_master_fence:idle_persistent,owned_fbs:[fb1,fb2]
     };
     // Retain two complete CPU scene buffers for the entire KMS presenter
     // lifetime, including persistent Wayland sessions. The transport reads
@@ -677,6 +731,7 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
             if index==0 {
                 // Treat any attempt to change scanout as requiring rollback:
                 // even a failed ioctl must not bypass the recovery guard.
+                rollback.require_persistent_master()?;
                 rollback.submitted=true;
                 card.set_crtc(crtc_handle,Some(framebuffer),
                     original.position(),&connected,Some(mode))?;
@@ -709,6 +764,7 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
                         rollback.ownership_lost=true;
                         return Err("CPU KMS page-flip retry lost original DRM ownership".into());
                     }
+                    rollback.require_persistent_master()?;
                     match card.page_flip(crtc_handle,framebuffer,PageFlipFlags::EVENT,None) {
                         Ok(())=>{
                             event_router.arm_flip(crtc_handle)?;
@@ -852,6 +908,9 @@ fn run_stream(mut stream:UnixStream,card_file:File)->Result<(),Box<dyn Error>> {
                 break; // The existing restore/destroy path below still runs.
             }
             if total==Some(index+1) {rollback.restore()?;}
+            // A capture delay or client synchronization can outlive
+            // the seat; do not emit an IPC ACK from a non-master FD.
+            rollback.require_persistent_master()?;
             let mut ack=[0u8;29];
             ack[..4].copy_from_slice(b"MLA1");
             ack[4..12].copy_from_slice(&epoch.to_le_bytes());
