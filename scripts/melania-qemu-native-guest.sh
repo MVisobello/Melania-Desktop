@@ -1005,6 +1005,100 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   report "MELANIA_QEMU_FOCUSED_PERSISTENT_${kind}_RESIZE_PASS=true"
 )
 
+# Stage105c: prepare on the active VT, then genuinely switch away/back
+# while keeping the same SHM client and its xdg_toplevel alive. This does
+# not certify teardown safety for an unsolicited VT or GPU removal.
+run_prepared_vt_probe() (
+  local continuous_server=/mnt/melania-native/melania-native
+  local continuous_client=/mnt/melania-native/melania-continuous-client
+  [[ -x "$continuous_server" && -x "$continuous_client" ]] ||
+    fatal 'prepared_vt_real_binaries_missing'
+  dir="$(mktemp -d -t melania-kms-vt-XXXXXX)"
+  server_pid='' client_pid='' left_vt=0
+  gate=/run/melania-native-qemu/prepared-vt-continue
+  switch_prepared_vt() {
+    timeout --signal=TERM --kill-after=2s 8s python3 \
+      /mnt/melania-native/melania-vt-guest.py --prepared-test-switch "$1"
+  }
+  cleanup_prepared_vt() {
+    if (( left_vt )); then switch_prepared_vt 1 || true; fi
+    for pid in "$client_pid" "$server_pid"; do
+      [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
+    done
+    cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true
+    rm -f "$gate"
+    rm -rf "$dir"
+  }
+  trap cleanup_prepared_vt EXIT
+  rm -f "$gate"
+  await_prepared() {
+    for attempt in $(seq 1 400); do
+      grep -Eq "$2" "$dir/$1.log" && return 0
+      kill -0 "$server_pid" 2>/dev/null || return 1
+      sleep .025
+    done
+    return 1
+  }
+  MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
+  MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+  MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
+  MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PREPARED_VT=YES_DISPOSABLE_QEMU \
+    "$continuous_server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+  server_pid=$!
+  await_prepared server '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=.+$' ||
+    fatal 'prepared_vt_server_not_ready'
+  socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n 1)"
+  MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
+  MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES=12 \
+  MELANIA_QEMU_PREPARED_VT_CLIENT=YES_DISPOSABLE_QEMU \
+  WAYLAND_DISPLAY="$socket" \
+    timeout --signal=TERM --kill-after=2s 70s "$continuous_client" > "$dir/client.log" 2>&1 &
+  client_pid=$!
+  await_prepared client '^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=1$' ||
+    fatal 'prepared_vt_missing_initial_client_scanout'
+  kill -USR1 "$server_pid"
+  await_prepared server '^MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true$' ||
+    fatal 'prepared_vt_rollback_did_not_finish_on_original_vt'
+  left_vt=1
+  switch_prepared_vt 2 || fatal 'prepared_vt_kernel_switch_away_failed'
+  await_prepared server '^MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true$' ||
+    fatal 'prepared_vt_no_libseat_disable'
+  if grep -Fqx 'MELANIA_NATIVE_PREPARED_VT_FRESH_ROUTE_VERIFIED=true' "$dir/server.log"; then
+    fatal 'prepared_vt_reacquired_before_switch_back'
+  fi
+  switch_prepared_vt 1 || fatal 'prepared_vt_kernel_switch_back_failed'
+  left_vt=0
+  await_prepared server '^MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true$' ||
+    fatal 'prepared_vt_retained_scene_did_not_reach_new_crtc'
+  : > "$gate"
+  wait "$client_pid" || fatal 'prepared_vt_original_wayland_client_disconnected'
+  client_pid=''
+  grep -Fqx 'MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=2' "$dir/client.log" &&
+    grep -Fqx 'MELANIA_NATIVE_CONTINUOUS_CLIENT_12_FRAMES_PASS=true' "$dir/client.log" ||
+    fatal 'prepared_vt_missing_post_switch_client_frame_done'
+  kill -TERM "$server_pid"
+  wait "$server_pid" || fatal 'prepared_vt_final_rollback_failed'
+  server_pid=''
+  verify_persistent_exit_order "$dir/server.log"
+  awk '
+    /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=1 / {a=NR}
+    /^MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true$/ {b=NR}
+    /^MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true$/ {p=NR}
+    /^MELANIA_NATIVE_PREPARED_VT_FRESH_ROUTE_VERIFIED=true$/ {f=NR}
+    /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 / {r=NR}
+    /^MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true$/ {v=NR}
+    /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=3 / {c=NR}
+    END {exit !(a && a<b && b<p && p<f && f<r && r<v && v<c)}
+  ' "$dir/server.log" || fatal 'prepared_vt_kernel_and_client_receipts_out_of_order'
+  report 'MELANIA_QEMU_PREPARED_VT_SHM_ROUNDTRIP_PASS=true'
+)
+
+
 [[ "$(id -u)" == "0" ]] || fatal 'root_required_inside_disposable_guest'
 vendor="$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)"
 model="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
@@ -1023,7 +1117,8 @@ file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
-      "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ]]; then
+      "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
+      "${1:-}" == --prepared-vt-only ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1033,7 +1128,10 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   export MELANIA_EXPERIMENTAL_SEAT=1
   export MELANIA_KMS_TEST_ONLY=YES_QEMU_VM
   unset DISPLAY WAYLAND_DISPLAY
-  if [[ "$1" == --persistent-shm-resize-only ]]; then
+  if [[ "$1" == --prepared-vt-only ]]; then
+    run_prepared_vt_probe
+    report 'MELANIA_QEMU_FOCUSED_PREPARED_VT_PASS=true'
+  elif [[ "$1" == --persistent-shm-resize-only ]]; then
     run_persistent_resize_probe shm
   elif [[ "$1" == --persistent-dma-resize-only ]]; then
     run_persistent_resize_probe dmabuf
@@ -3467,6 +3565,8 @@ report 'MELANIA_NATIVE_SESSION_READY=false'
     fatal 'revocation_drain_receipts_missing_or_out_of_order'
 )
 report 'MELANIA_QEMU_PERSISTENT_KMS_DRM_CHANGE_DRAIN_PASS=true'
+
+run_prepared_vt_probe
 
 # Stage48: two INDEPENDENT xdg_toplevel surfaces alternate twelve real
 # wl_shm commits. Every one requires real KMS FB_ID, frame.done and release.

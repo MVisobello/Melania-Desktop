@@ -191,6 +191,14 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "--native-reacquire":
             native_vt_roundtrip(sys.argv[2])
+        elif len(sys.argv) == 3 and sys.argv[1] == "--prepared-test-switch":
+            if not dmi_is_qemu() or os.geteuid() != 0 or sys.argv[2] not in ("1", "2"):
+                raise RuntimeError("prepared switch requires disposable root QEMU and VT1/VT2")
+            fd = os.open("/dev/tty0", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                switch_vt(fd, int(sys.argv[2]))
+            finally:
+                os.close(fd)
         elif len(sys.argv) == 1:
             main()
         else:
