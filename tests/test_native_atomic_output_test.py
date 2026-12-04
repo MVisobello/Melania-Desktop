@@ -20,3 +20,11 @@ class NativeAtomicOutputTest(unittest.TestCase):
         multi = GBM.split("pub fn qemu_multi_output_gpu_frames(", 1)[1]
         self.assertLess(multi.index("test_active_targets"), multi.index("NativeMultiOutputFlips::capture"))
         self.assertIn("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs=1", GUEST)
+
+    def test_candidate_owns_blob_and_tests_distinct_resolution_without_modeset(self):
+        for marker in ("info.modes().contains(mode)", "blobs.create(mode)?", "blobs.close()?",
+                       "destroy_property_blob", 'b"SRC_W".as_slice(),u64::from(w)<<16',
+                       'b"CRTC_W".as_slice(),u64::from(w)', 'find_property(card,plane,b"rotation")'):
+            self.assertIn(marker, PREFLIGHT)
+        self.assertIn("(key.width,key.height)!=(W as u16,H as u16)", GBM)
+        self.assertIn("MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS", GUEST)
