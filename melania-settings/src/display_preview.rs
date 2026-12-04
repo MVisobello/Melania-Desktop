@@ -135,7 +135,8 @@ fn append_mode_preview_with(
         // A STATUS read may be in flight, but never let two decisions race.
         keep.set_sensitive(visible.is_some() && !state.pending);
         revert.set_sensitive(visible.is_some() && !state.pending);
-        if page.is_mapped() && state.next_poll.is_none_or(|next|now>=next) {
+        if state.next_poll.is_none() ||
+            (page.is_mapped() && state.next_poll.is_some_and(|next|now>=next)) {
             enqueue(&tx,&mut state,ModeCommand::Status,now);
         }
         glib::ControlFlow::Continue
@@ -170,15 +171,15 @@ mod tests {
         None
     }
 
-    fn spin_until(mut predicate:impl FnMut()->bool) {
+    fn spin_until(stage:&str,mut predicate:impl FnMut()->bool) {
         let main=glib::MainContext::default();
         let end=Instant::now()+Duration::from_secs(6);
         while Instant::now()<end {
-            while main.iteration(false) {}
+            for _ in 0..32 {if !main.iteration(false) {break;}}
             if predicate(){return;}
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(predicate(),"GTK preview did not reach expected state");
+        assert!(predicate(),"GTK preview did not reach expected state: {stage}");
     }
 
     #[test]
@@ -190,7 +191,9 @@ mod tests {
         let backend=active.clone();
         let (seen_tx,seen_rx)=mpsc::channel();
         let window=gtk::Window::new();
+        window.set_default_size(420,220);
         let page=GtkBox::new(Orientation::Vertical,0);
+        page.append(&Label::new(Some("Schermo")));
         window.set_child(Some(&page));
         append_mode_preview_with(&page,PathBuf::from("/placeholder"),move |_,cmd|{
             let generation=backend.load(SeqCst);
@@ -209,14 +212,15 @@ mod tests {
         let keep=find_button(&page_widget,"Mantieni").unwrap();
         let revert=find_button(&page_widget,"Ripristina").unwrap();
         window.present();
-        spin_until(||keep.is_mapped()&&keep.is_sensitive());
+        spin_until("map Settings page",||page.is_mapped());
+        spin_until("show generation 3 Keep button",||keep.is_mapped()&&keep.is_sensitive());
         keep.emit_clicked();
-        spin_until(||!keep.is_mapped());
+        spin_until("hide generation 3 after Keep",||!keep.is_mapped());
         assert_eq!(seen_rx.try_recv().unwrap(),ModeCommand::Keep(3));
         active.store(4,SeqCst);
-        spin_until(||revert.is_mapped()&&revert.is_sensitive());
+        spin_until("show generation 4 Revert button",||revert.is_mapped()&&revert.is_sensitive());
         revert.emit_clicked();
-        spin_until(||!revert.is_mapped());
+        spin_until("hide generation 4 after Revert",||!revert.is_mapped());
         assert_eq!(seen_rx.try_recv().unwrap(),ModeCommand::Revert(4));
         window.close();
     }
