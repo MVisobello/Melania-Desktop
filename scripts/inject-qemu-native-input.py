@@ -54,7 +54,24 @@ def main()->int:
             ]
             send_qmp(args.qmp,events)
             print("MELANIA_QEMU_NATIVE_USB_INPUT_INJECTED=true",flush=True)
-            return 0
+            # The ordinary client reports real keyboard/pointer leave and
+            # failed refocus after a new surface commit. Only then inject.
+            isolation_deadline=min(deadline,time.monotonic()+15)
+            while time.monotonic()<isolation_deadline:
+                current=args.serial.read_text(errors="replace")
+                if "MELANIA_NATIVE_LOCK_INPUT_CLIENT_READY=true" in current:
+                    send_qmp(args.qmp,[
+                        command("key",{"down":True,"key":{"type":"qcode","data":"b"}}),
+                        command("key",{"down":False,"key":{"type":"qcode","data":"b"}}),
+                        command("btn",{"down":True,"button":"left"}),
+                        command("btn",{"down":False,"button":"left"}),
+                    ])
+                    print("MELANIA_QEMU_NATIVE_LOCK_INPUT_INJECTED=true",flush=True)
+                    return 0
+                if "MELANIA_QEMU_NATIVE_GUEST_EXIT=" in current:
+                    raise RuntimeError("guest exited before isolation probe")
+                time.sleep(.1)
+            raise TimeoutError("real lock-input client did not report focus revocation")
         if "MELANIA_QEMU_NATIVE_GUEST_EXIT=" in lines:
             raise RuntimeError("guest exited before native Wayland input probe")
         time.sleep(.25)

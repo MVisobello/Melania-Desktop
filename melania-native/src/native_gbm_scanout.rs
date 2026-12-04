@@ -359,7 +359,7 @@ fn wait_for_scanout(
 /// The same actual KMS path also supports a longer, explicitly QEMU-only
 /// GPU-backed render loop, reusing both real DMA-BUF allocations.
 pub fn qemu_two_gpu_frames(card_fd:OwnedFd) -> Result<(),Box<dyn Error>> {
-    qemu_gpu_frames(card_fd,2)
+    qemu_gpu_frames(card_fd,2,false)
 }
 
 /// Drive multiple real GLES render + CRTC pageflips on two retained DMA-BUFs.
@@ -370,13 +370,20 @@ pub fn qemu_stress_gpu_frames(card_fd:OwnedFd,frames:u32)
     if frames!=24 {
         return Err("GBM stress run requires the isolated 24-frame QEMU contract".into());
     }
-    qemu_gpu_frames(card_fd,frames)
+    qemu_gpu_frames(card_fd,frames,false)
 }
 
-fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32)
+/// Isolated native security milestone: paint both swapchain buffers with
+/// distinct non-black fixtures, then clear and verify EACH buffer before its
+/// KMS submission. This is not a session lock or an authentication mechanism.
+pub fn qemu_lock_blackout_proof(card_fd:OwnedFd)->Result<(),Box<dyn Error>>{
+    qemu_gpu_frames(card_fd,4,true)
+}
+
+fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     ->Result<(),Box<dyn Error>>
 {
-    if !(2..=24).contains(&total_frames) {
+    if !(2..=24).contains(&total_frames) || (blackout_proof&&total_frames!=4) {
         return Err("GBM KMS frame count exceeds isolated QEMU limits".into());
     }
     let card=DrmDeviceFd::new(DeviceFd::from(card_fd));
@@ -441,6 +448,12 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32)
     let mut rollback=Restore {
         card:&card, original, connector, original_encoder, submitted:false, restored:false, ownership_lost:false,persistent_master_fence:false,owned_fbs:handles,
     };
+    // The test owns a single real route. Multi-output coverage uses the same
+    // ledger, but this probe does not claim that multiple CRTCs were tested.
+    let mut coverage=if blackout_proof{
+        Some(crate::session_lock::BlackoutCoverage::new(1,&[crtc])
+            .ok_or("invalid blackout output inventory")?)
+    }else{None};
     let work=(||->Result<(),Box<dyn Error>> {
         for index in 0..total_frames {
             // Never render into the currently visible buffer: the preceding
@@ -452,7 +465,12 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32)
                 &mut framebuffer,(i32::from(w),i32::from(h)).into(),
                 Transform::Normal,
             )?;
-            let color=if index%2==0 {
+            let blackout=blackout_proof&&index>=2;
+            let ticket=if blackout{
+                Some(coverage.as_mut().ok_or("missing blackout coverage")?
+                    .queue(crtc,u64::from(index)+1).ok_or("blackout ticket rejected")?)
+            }else{None};
+            let color=if blackout {Color32F::new(0.0,0.0,0.0,1.0)} else if index%2==0 {
                 Color32F::new(0.07,0.28,0.67,1.0)
             } else {
                 Color32F::new(0.20,0.65,0.23,1.0)
@@ -461,6 +479,13 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32)
                 (i32::from(w),i32::from(h)).into(),
             )])?;
             frame.finish()?.wait()?;
+            if blackout_proof{
+                // Readback is limited to the disposable test, never a
+                // production render/capture path. Test ALL pixels, not
+                // merely a center/corner that could miss stale content.
+                verify_blackout_pixels(&mut renderer,i32::from(w),i32::from(h),blackout)?;
+                println!("MELANIA_NATIVE_LOCK_PROOF_GPU_PIXELS={} buffer={} black={blackout}",index+1,index%2);
+            }
             drop(framebuffer);
 
             let prior_fb=if index==0 {route.original_fb}
@@ -549,17 +574,31 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32)
                          flip_ledger.completed_count());
             }
             println!("MELANIA_NATIVE_GBM_KMS_GPU_FRAME_VISIBLE={}",index+1);
+            if let Some(ticket)=ticket{
+                let ledger=coverage.as_mut().ok_or("missing blackout coverage")?;
+                if !ledger.confirm_verified(ticket)||!ledger.complete(){
+                    return Err("verified blackout receipt did not cover the acquired output".into());
+                }
+                println!("MELANIA_NATIVE_LOCK_PROOF_BLACK_SCANOUT_ACK={} buffer={}",index+1,index%2);
+            }
             // Keep a visible interval for an isolated future QMP pixel check.
-            thread::sleep(Duration::from_millis(if total_frames==2 {450}else{75}));
+            thread::sleep(Duration::from_millis(if blackout_proof||total_frames==2 {450}else{75}));
         }
         Ok(())
     })();
     // IMPORTANT: restoration must precede dropping the GBM DMA-BUFs and
     // GbmFramebuffer kernel FB_ID handles, also when work failed.
+    if work.is_err(){if let Some(ledger)=coverage.as_mut(){ledger.revoke();}}
     let restore=rollback.restore();
     work?;
     restore?;
-    if total_frames==2 {
+    if blackout_proof{
+        if !coverage.as_ref().is_some_and(|ledger|ledger.complete()){
+            return Err("blackout coverage not confirmed".into());
+        }
+        // Only after verified scanout of both cleared buffers AND restoration.
+        println!("MELANIA_NATIVE_LOCK_BLACKOUT_PROBE_PASS=true");
+    }else if total_frames==2 {
         println!("MELANIA_NATIVE_GBM_KMS_TWO_GPU_FRAMES_PASS=true");
     } else {
         println!("MELANIA_NATIVE_GBM_KMS_REUSED_DMA_BUFS=2");
@@ -640,6 +679,76 @@ fn sample_direct_gpu_pixel(renderer:&mut GlesRenderer,x:i32,y:i32)
         Ok(rgba)
     })??;
     Ok([pixel[0],pixel[1],pixel[2]])
+}
+
+/// Test-only, synchronous readback of bounded horizontal strips. Restore
+/// pixel-pack state on every return, including a rejected pixel. No PBO
+/// survives into the next swapchain frame. This does not read client data
+/// or provide pixels to the renderer; the test uses synthetic solid colors.
+fn verify_blackout_pixels(renderer:&mut GlesRenderer,width:i32,height:i32,black:bool)
+    ->Result<(),Box<dyn Error>>
+{
+    use smithay::backend::renderer::gles::ffi;
+    if !(1..=16384).contains(&width)||!(1..=16384).contains(&height){
+        return Err("blackout proof dimensions out of bounds".into());
+    }
+    renderer.with_context(|gl|->Result<(),String>{
+        let mut fbo=0;let mut pack=0;let mut read=0;
+        let mut alignment=0;let mut row_length=0;let mut skip_rows=0;let mut skip_pixels=0;
+        unsafe{
+            gl.GetIntegerv(ffi::READ_FRAMEBUFFER_BINDING,&mut fbo);
+            if fbo==0||gl.CheckFramebufferStatus(ffi::READ_FRAMEBUFFER)!=ffi::FRAMEBUFFER_COMPLETE{
+                return Err("blackout proof has no complete bound framebuffer".into());
+            }
+            gl.GetIntegerv(ffi::PIXEL_PACK_BUFFER_BINDING,&mut pack);
+            gl.GetIntegerv(ffi::READ_BUFFER,&mut read);
+            gl.GetIntegerv(ffi::PACK_ALIGNMENT,&mut alignment);
+            gl.GetIntegerv(ffi::PACK_ROW_LENGTH,&mut row_length);
+            gl.GetIntegerv(ffi::PACK_SKIP_ROWS,&mut skip_rows);
+            gl.GetIntegerv(ffi::PACK_SKIP_PIXELS,&mut skip_pixels);
+            gl.BindBuffer(ffi::PIXEL_PACK_BUFFER,0);
+            gl.ReadBuffer(ffi::COLOR_ATTACHMENT0);
+            gl.PixelStorei(ffi::PACK_ALIGNMENT,1);
+            gl.PixelStorei(ffi::PACK_ROW_LENGTH,0);
+            gl.PixelStorei(ffi::PACK_SKIP_ROWS,0);
+            gl.PixelStorei(ffi::PACK_SKIP_PIXELS,0);
+        }
+        let mut bytes=vec![0u8;width as usize*16*4];
+        let result=(||->Result<(),String>{
+            for y in (0..height).step_by(16){
+                let rows=(height-y).min(16);
+                let used=width as usize*rows as usize*4;
+                // Nonzero sentinel prevents accidentally accepting an
+                // untouched destination buffer as a successful clear.
+                bytes[..used].fill(0xa5);
+                unsafe{
+                    gl.ReadPixels(0,y,width,rows,ffi::RGBA,ffi::UNSIGNED_BYTE,bytes.as_mut_ptr().cast());
+                    let error=gl.GetError();
+                    if error!=ffi::NO_ERROR{return Err(format!("blackout readback GL error {error:#x}"));}
+                }
+                if !bytes[..used].chunks_exact(4).all(|p|{
+                    p[3]==255&&if black{p[..3]==[0,0,0]}else{
+                        // Both initial fixture colors have distinct nonzero
+                        // components; verify all pixels were actually painted.
+                        p[0]>0&&p[1]>0&&p[2]>0
+                    }
+                }){
+                    return Err(format!("blackout proof pixel mismatch at strip y={y} black={black}"));
+                }
+            }
+            Ok(())
+        })();
+        unsafe{
+            gl.PixelStorei(ffi::PACK_ALIGNMENT,alignment);
+            gl.PixelStorei(ffi::PACK_ROW_LENGTH,row_length);
+            gl.PixelStorei(ffi::PACK_SKIP_ROWS,skip_rows);
+            gl.PixelStorei(ffi::PACK_SKIP_PIXELS,skip_pixels);
+            gl.ReadBuffer(read as u32);
+            gl.BindBuffer(ffi::PIXEL_PACK_BUFFER,pack as u32);
+        }
+        result
+    })??;
+    Ok(())
 }
 
 // Normalize the opaque client EGL image into a compositor-owned RGBA
