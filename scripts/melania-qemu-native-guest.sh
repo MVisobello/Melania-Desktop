@@ -1371,6 +1371,24 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
   elif [[ "$1" == --direct-shm-only ]]; then
     run_direct_shm_only_probe
+    mode_preview_log="$(mktemp)"
+    mode_preview_exit=0
+    MELANIA_NATIVE_VM_MODE_PREVIEW=YES_DISPOSABLE_QEMU \
+      timeout --signal=TERM --kill-after=3s 76s /mnt/melania-native/melania-native \
+      --experimental-qemu-mode-preview < /dev/tty1 > "$mode_preview_log" 2>&1 || mode_preview_exit=$?
+    cat "$mode_preview_log"
+    ((mode_preview_exit==0)) || fatal "mode_preview_exit_${mode_preview_exit}"
+    grep -Eq '^MELANIA_NATIVE_QEMU_MODE_PREVIEW_VISIBLE=[1-9][0-9]*x[1-9][0-9]* timeout_seconds=50$' "$mode_preview_log" ||
+      fatal 'mode_preview_candidate_not_presented'
+    awk '/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_TIMEOUT_RESTORED=/ {
+      split($1, mode, "="); split($2, elapsed, "=")
+      if (mode[2]=="1280x800" && elapsed[2] ~ /^[0-9]+$/ && elapsed[2]>=50000 && elapsed[2]<58000) restored++
+    } END { exit(restored!=1) }' "$mode_preview_log" ||
+      fatal 'mode_preview_missing_verified_50s_rollback'
+    grep -Fqx 'MELANIA_NATIVE_QEMU_MODE_PREVIEW_CONSOLE_RESTORED=true' "$mode_preview_log" ||
+      fatal 'mode_preview_console_not_restored'
+    rm -f "$mode_preview_log"
+    report 'MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true'
   elif [[ "$1" == --direct-shm-idle-vt-only ]]; then
     run_prepared_vt_probe direct-shm-idle-loss
     report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_IDLE_VT_PASS=true'

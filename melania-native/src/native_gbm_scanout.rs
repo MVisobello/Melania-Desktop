@@ -380,6 +380,158 @@ pub fn qemu_lock_blackout_proof(card_fd:OwnedFd)->Result<(),Box<dyn Error>>{
     qemu_gpu_frames(card_fd,4,true)
 }
 
+/// Exercise a real modeset and a 50-second timeout without a Wayland
+/// session, on one disposable QEMU CRTC. Both compositor framebuffers
+/// remain owned until the original console scanout has been verified.
+pub fn qemu_timed_mode_preview(
+    fd:OwnedFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::{
+        native_atomic_output_test::{self as atomic,ActiveTarget},
+        native_mode_preview::{ModePreviewEpoch,NativeModePreview,OutputMode,OutputOrientation,PreviewState},
+        native_output_dispatch::MultiOutputFlipReceipt,
+        native_output_topology::inspect_stable_active_outputs_with_timings,
+        native_presentation_guard::NativePresentationGuard,
+    };
+    let card=DrmDeviceFd::new(DeviceFd::from(fd));
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let (topology,timings)=inspect_stable_active_outputs_with_timings(&card)?;
+    let console=topology.single_active()?;
+    let original=timings[0].mode;
+    if timings[0].position!=(0,0) {
+        return Err("QEMU preview requires a zero-offset console".into());
+    }
+    let connector=card.get_connector(console.connector,false)?;
+    // Refuse to start a preview which cannot go through the same full
+    // kernel TEST_ONLY validation on the way back.
+    if !connector.modes().contains(&original) {
+        return Err("QEMU console mode is not exactly advertised for rollback".into());
+    }
+    let candidate=connector.modes().iter().filter_map(|mode|{
+        let key=crate::outputs::exact_mode_key(mode)?;
+        (mode.size()!=original.size() && crate::kms_test::acceptable_test_mode(key.width,key.height))
+            .then_some((*mode,key))
+    }).min_by_key(|(_,key)|(key.width.abs_diff(1024),key.height.abs_diff(768),key.refresh_millihz))
+        .ok_or("QEMU preview requires an alternate advertised resolution")?.0;
+
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(
+        gbm.clone(),GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT));
+    let display=unsafe {EGLDisplay::new(gbm.clone())}?;
+    let context=EGLContext::new(&display)?;
+    let mut renderer=unsafe {GlesRenderer::new(context)}?;
+    let mut allocate=|mode:drm::control::Mode,color:Color32F| {
+        let (w,h)=mode.size();
+        crate::renderer::validate_gbm_output_dimensions(u32::from(w),u32::from(h),2)?;
+        let mut buffer=allocator.create_buffer(u32::from(w),u32::from(h),
+            Fourcc::Argb8888,&[Modifier::Linear])?;
+        let fb=framebuffer_from_dmabuf(&card,&gbm,&buffer,true,true)?;
+        {
+            let size=(i32::from(w),i32::from(h));
+            let mut bound=renderer.bind(&mut buffer)?;
+            let mut frame=renderer.render(&mut bound,size.into(),Transform::Normal)?;
+            frame.clear(color,&[Rectangle::from_size(size.into())])?;
+            frame.finish()?.wait()?;
+        }
+        Ok::<_,Box<dyn Error>>((buffer,fb))
+    };
+    let (_old_bo,old_fb_owner)=allocate(original,Color32F::new(0.06,0.22,0.45,1.0))?;
+    let (_new_bo,new_fb_owner)=allocate(candidate,Color32F::new(0.09,0.36,0.22,1.0))?;
+    let (old_fb,new_fb)=(*old_fb_owner.as_ref(),*new_fb_owner.as_ref());
+    let read_live=|expected_mode,expected_fb| {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (live,modes)=inspect_stable_active_outputs_with_timings(&card)?;
+        let route=live.single_active()?;
+        if route.connector!=console.connector || route.crtc!=console.crtc ||
+            route.original_encoder!=console.original_encoder || route.original_fb!=expected_fb ||
+            modes[0].mode!=expected_mode || modes[0].position!=(0,0) {
+            return Err("QEMU mode preview scanout does not match the owned route, timing and framebuffer".into());
+        }
+        let orientation=atomic::read_orientation(&card,route)?;
+        if orientation!=OutputOrientation::Normal {
+            return Err("QEMU preview requires an unrotated primary plane".into());
+        }
+        Ok::<_,Box<dyn Error>>((route,OutputMode{connector:u32::from(route.connector),
+            crtc:u32::from(route.crtc),timing:modes[0].mode,orientation}))
+    };
+
+    let work=(||->Result<(),Box<dyn Error>> {
+        atomic::test_active_targets(&card,&[ActiveTarget{route:console,owned_framebuffer:old_fb}],&mut guard)?;
+        guard()?;
+        read_live(original,console.original_fb)?;
+        card.set_crtc(console.crtc,Some(old_fb),(0,0),&[console.connector],Some(original))?;
+        let (baseline,before)=read_live(original,old_fb)?;
+        let proposed=OutputMode{timing:candidate,..before.clone()};
+        let mut lease=NativePresentationGuard::default();
+        lease.arm_initial(true).map_err(|e|format!("QEMU preview epoch: {e:?}"))?;
+        let epoch=Some(ModePreviewEpoch{presentation:lease.ticket(true).ok_or("preview lacks DRM epoch")?,
+            routing_revision:1});
+        let mut preview=NativeModePreview::new(epoch.unwrap(),1,vec![before],vec![proposed],Instant::now())
+            .map_err(|e|format!("invalid QEMU preview plan: {e:?}"))?;
+        let vblank=atomic::apply_qemu_mode(&card,ActiveTarget{route:baseline,owned_framebuffer:new_fb},
+            candidate,&mut guard)?;
+        let (active,shown)=read_live(candidate,new_fb)?;
+        let shown_at=Instant::now();
+        if !preview.observe(&MultiOutputFlipReceipt{connector:active.connector,crtc:active.crtc,
+            framebuffer:new_fb,generation:1,vblank},epoch,shown_at) {
+            return Err("QEMU preview rejected the actual candidate receipt".into());
+        }
+        let PreviewState::AwaitingConfirmation(deadline)=preview.verify_scanout(vec![shown],epoch,shown_at)
+            .map_err(|e|format!("QEMU preview candidate readback: {e:?}"))? else {
+            return Err("candidate display did not start the confirmation clock".into());
+        };
+        println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_VISIBLE={}x{} timeout_seconds=50",
+            candidate.size().0,candidate.size().1);
+        // Keep pumping session and device state. Sleep only until the next
+        // safety check or exact deadline; a new lease cannot restore this one.
+        while preview.tick(epoch,Instant::now())==PreviewState::AwaitingConfirmation(deadline) {
+            guard()?;
+            read_live(candidate,new_fb)?;
+            thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+        }
+        guard()?;
+        let (current,_)=read_live(candidate,new_fb)?;
+        let expired=Instant::now();
+        if expired<deadline {
+            return Err("QEMU preview tried to revert before the real deadline".into());
+        }
+        preview.begin_restore(2,epoch,expired).map_err(|e|format!("QEMU preview timeout: {e:?}"))?;
+        let vblank=atomic::apply_qemu_mode(&card,ActiveTarget{route:current,owned_framebuffer:old_fb},
+            original,&mut guard)?;
+        let (restored,readback)=read_live(original,old_fb)?;
+        let at=Instant::now();
+        if !preview.observe(&MultiOutputFlipReceipt{connector:restored.connector,crtc:restored.crtc,
+            framebuffer:old_fb,generation:2,vblank},epoch,at) ||
+            preview.verify_scanout(vec![readback],epoch,at)!=Ok(PreviewState::Restored) {
+            return Err("QEMU preview did not verify the real rollback".into());
+        }
+        println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_TIMEOUT_RESTORED={}x{} elapsed_ms={}",
+            original.size().0,original.size().1,at.duration_since(shown_at).as_millis());
+        Ok(())
+    })();
+    // Independent console cleanup, including errors after a successful
+    // ioctl but before its event. Never overwrite an unknown route or
+    // attempt rollback through a revoked seat/udev epoch.
+    let cleanup=(||->Result<(),Box<dyn Error>> {
+        guard()?;
+        if read_live(original,console.original_fb).is_ok() {return Ok(());}
+        if read_live(original,old_fb).is_err() && read_live(candidate,new_fb).is_err() {
+            return Err("refusing QEMU console rollback from unknown scanout".into());
+        }
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        card.set_crtc(console.crtc,Some(console.original_fb),(0,0),&[console.connector],Some(original))?;
+        guard()?;
+        read_live(original,console.original_fb)?;
+        Ok(())
+    })();
+    cleanup.map_err(|error|format!("QEMU preview cleanup failed ({error}); preview result: {work:?}"))?;
+    work?;
+    println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_CONSOLE_RESTORED=true");
+    Ok(())
+}
+
 fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     ->Result<(),Box<dyn Error>>
 {

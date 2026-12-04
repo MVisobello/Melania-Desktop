@@ -15,7 +15,11 @@ class NativeAtomicOutputTest(unittest.TestCase):
                        "AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET",
                        "verify_unchanged_scanout_epoch", "unchanged_since(&baseline)"):
             self.assertIn(marker, PREFLIGHT)
-        self.assertEqual(PREFLIGHT.count("card.atomic_commit("), 1)
+        test = PREFLIGHT.index("card.atomic_commit(AtomicCommitFlags::TEST_ONLY")
+        apply = PREFLIGHT.index("card.atomic_commit(AtomicCommitFlags::PAGE_FLIP_EVENT")
+        self.assertLess(test, PREFLIGHT.index("verify_unchanged_scanout_epoch", test))
+        self.assertLess(PREFLIGHT.index("verify_unchanged_scanout_epoch", test), apply)
+        self.assertEqual(PREFLIGHT.count("card.atomic_commit("), 2)
         self.assertNotIn(".set_crtc(", PREFLIGHT)
         multi = GBM.split("pub fn qemu_multi_output_gpu_frames(", 1)[1]
         self.assertLess(multi.index("test_active_targets"), multi.index("NativeMultiOutputFlips::capture"))
@@ -28,3 +32,13 @@ class NativeAtomicOutputTest(unittest.TestCase):
             self.assertIn(marker, PREFLIGHT)
         self.assertIn("(key.width,key.height)!=(W as u16,H as u16)", GBM)
         self.assertIn("MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS", GUEST)
+
+    def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):
+        preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]
+        self.assertLess(preview.index("atomic::apply_qemu_mode"), preview.index("let shown_at="))
+        self.assertLess(preview.index("preview.observe("), preview.index("preview.verify_scanout("))
+        self.assertLess(preview.index("if expired<deadline"), preview.index("preview.begin_restore("))
+        self.assertEqual(preview.count("atomic::apply_qemu_mode"), 2)
+        self.assertIn("Ok(PreviewState::Restored)", preview)
+        self.assertIn("elapsed[2]>=50000", GUEST)
+        self.assertIn("MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true", GUEST)
