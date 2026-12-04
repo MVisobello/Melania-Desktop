@@ -5772,12 +5772,13 @@ fn vt_live_shm_roles(state:&BridgeState,count:u64)->Result<Vec<WlSurface>,Box<dy
 pub fn run() -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
-    let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss,dual_idle_vt)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
-        Err(std::env::VarError::NotPresent)=>(false,false,false,false),
-        Ok("YES_DISPOSABLE_QEMU")=>(true,false,false,false),
-        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,false),
-        Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true),
-        Ok("PENDING_LOSS_DISPOSABLE_QEMU")=>(true,false,true,false),
+    let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss,dual_idle_vt,gbm_shm_vt)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>(false,false,false,false,false),
+        Ok("YES_DISPOSABLE_QEMU")=>(true,false,false,false,false),
+        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,false,false),
+        Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true,false),
+        Ok("GBM_SHM_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true,true),
+        Ok("PENDING_LOSS_DISPOSABLE_QEMU")=>(true,false,true,false,false),
         _=>return Err("bad isolated VT opt-in".into()),
     };
     let retained_slots=if dual_idle_vt {2} else {1};
@@ -6420,8 +6421,17 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // VM + dedicated VT guard in main.rs/receiver.
     let prepare_vt=Arc::new(AtomicBool::new(false));
     if prepared_vt_enabled {
-        if !persistent_kms || !integrated_kms || client_dmabuf_probe ||
-           std::env::var_os("MELANIA_NATIVE_GPU_WAYLAND_KMS").is_some() ||
+        let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
+        let persistent_gpu=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND");
+        let selected_backend=if gbm_shm_vt {
+            gpu_opt_in.as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            persistent_gpu.as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var_os("MELANIA_QEMU_GPU_AERO_BLUR").is_none()
+        } else {
+            matches!(gpu_opt_in, Err(std::env::VarError::NotPresent)) &&
+            matches!(persistent_gpu, Err(std::env::VarError::NotPresent))
+        };
+        if !selected_backend || !persistent_kms || !integrated_kms || client_dmabuf_probe ||
            direct_gpu || explicit_sync_probe || state.dynamic_window_mode ||
            state.multi_window_mode!=dual_idle_vt ||
            trusted_ime_pid.is_some() ||
@@ -6729,6 +6739,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 owner.release()?;
                 state.prepared_vt=PreparedVt::Paused;
                 vt_deadline=Some(Instant::now()+Duration::from_secs(30));
+                if gbm_shm_vt {
+                    println!("MELANIA_NATIVE_GBM_SHM_VT_LOST_MASTER_AND_RELEASED=true");
+                }
                 if pending_vt_loss {
                     println!("MELANIA_NATIVE_PENDING_VT_LOST_MASTER_AND_RELEASED=true");
                 } else {
