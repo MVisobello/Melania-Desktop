@@ -2235,6 +2235,13 @@ fn qemu_gpu_scene_stream(
                 println!("MELANIA_NATIVE_CONFIRMED_SHM_BACKING frame={} windows={} unbacked={} bytes={}",
                     index+1,cache.scene().windows().len(),cache.unbacked().len(),cache.scene().used_bytes());
             }
+            if verify_shm_pair && !replayed && (boot_w,boot_h)==(1280,800) &&
+                std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+                qemu_test_retained_mode_frame(&card,&mut renderer,
+                    confirmed_shm.as_ref().ok_or("missing confirmed SHM staging cache")?,
+                    &retained_layout,&retained,framebuffer,
+                    ||rollback.require_persistent_master().map_err(|error|error.to_string()))?;
+            }
             if retain_dma_recovery {
                 if let Some((slot,backing,bytes))=staged_dma.take() {
                     confirmed_dma.insert(slot,(backing,bytes));
@@ -2511,6 +2518,95 @@ fn qemu_gpu_scene_stream(
     Ok(())
 }
 
+
+/// QEMU-only preflight on the active Wayland presenter's DRM descriptor.
+/// Draw a fully confirmed retained scene at another advertised resolution
+/// and TEST_ONLY its non-front BO while keeping the current scanout intact.
+/// No Wayland mode, retirement, callback, or display confirmation changes.
+fn qemu_test_retained_mode_frame(
+    card:&DrmDeviceFd,renderer:&mut GlesRenderer,
+    cache:&crate::retained_gpu_layout::SharedShmRecovery,
+    live:&crate::retained_gpu_layout::RetainedGpuLayout,
+    retained:&std::collections::BTreeMap<u64,smithay::backend::renderer::gles::GlesTexture>,
+    front:framebuffer::Handle,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
+        native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch},
+        retained_gpu_layout::GpuViewport};
+    use smithay::backend::renderer::Texture;
+    guard()?;
+    let (outputs,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    let route=outputs.single_active()?;
+    if route.original_fb!=front || (route.width,route.height)!=(1280,800) ||
+        modes[0].position!=(0,0) {
+        return Err("retained mode TEST_ONLY requires the verified live front".into());
+    }
+    let connector=card.get_connector(route.connector,false)?;
+    let (mode,key)=connector.modes().iter().filter_map(|mode|{
+        let key=crate::outputs::exact_mode_key(mode)?;
+        ((key.width,key.height)==(1024,768)).then_some((*mode,key))
+    }).min_by_key(|(_,key)|key.refresh_millihz)
+        .ok_or("retained mode TEST_ONLY requires real 1024x768 timing")?;
+    let (w,h)=(i32::from(key.width),i32::from(key.height));
+    let lease=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
+    let plan=lease.prepare_mode_scenes(live,GpuViewport::new(w,h)?)?;
+    lease.validate_mode_scenes(live,&plan)?;
+    // No access to mutable Wayland state while rendering or waiting on DRM.
+    drop(lease);
+    let (_rollback,staged)=plan.into_parts();
+    let (scene,layout)=staged.into_parts();
+    if scene.windows().len()!=2 || retained.len()!=2 {
+        return Err("retained mode TEST_ONLY expected the two real SHM windows".into());
+    }
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(
+        gbm.clone(),GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT));
+    crate::renderer::validate_gbm_output_dimensions(w as u32,h as u32,1)?;
+    let mut buffer=allocator.create_buffer(w as u32,h as u32,Fourcc::Argb8888,&[Modifier::Linear])?;
+    let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+    let framebuffer=*fb.as_ref();
+    {
+        let mut target=renderer.bind(&mut buffer)?;
+        let mut frame=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
+        let bg=Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0);
+        frame.clear(bg,&[Rectangle::from_size((w,h).into())])?;
+        for window in scene.windows() {
+            if !window.visible {continue;}
+            let image=retained.get(&window.id).ok_or("missing retained staged texture")?;
+            let (x,y,w,h)=(window.rect.x,window.rect.y,window.rect.width,window.rect.height);
+            if (image.width() as i32,image.height() as i32)!=(w,h) {
+                return Err("retained staged texture dimensions changed".into());
+            }
+            let border=[
+                Rectangle::from_loc_and_size((x-6,y-6),(w+12,6)),
+                Rectangle::from_loc_and_size((x-6,y+h),(w+12,6)),
+                Rectangle::from_loc_and_size((x-6,y),(6,h)),
+                Rectangle::from_loc_and_size((x+w,y),(6,h)),
+            ];
+            frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border)?;
+            frame.render_texture_from_to(image,
+                Rectangle::from_size((f64::from(w),f64::from(h)).into()),
+                Rectangle::from_loc_and_size((x,y),(w,h)),
+                &[Rectangle::from_size((w,h).into())],&[],Transform::Normal,1.0,None,&[])?;
+        }
+        frame.finish()?.wait()?;
+        for (slot,expected) in [(1,[47,71,68]),(2,[64,102,111])] {
+            let rect=layout.geometry(slot).ok_or("missing staged diagnostic window")?;
+            if layout.is_visible(slot)!=Some(true) || rect.width<=180 || rect.height<=112 ||
+                sample_direct_gpu_pixel(renderer,rect.x+180,rect.y+112)?!=expected {
+                return Err("staged GBM mode frame lost one of the real SHM windows".into());
+            }
+        }
+    }
+    guard()?;
+    let (unchanged,readback)=inspect_stable_active_outputs_with_timings(card)?;
+    verify_unchanged_scanout_epoch(&outputs,&modes,&unchanged,&readback)?;
+    let count=atomic::test_proposed_modes(card,&[ActiveTarget{route,owned_framebuffer:framebuffer}],
+        &[(route.connector,mode)],&mut guard)?;
+    if count!=1 {return Err("retained mode TEST_ONLY did not verify one real output".into());}
+    println!("MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2");
+    Ok(())
+}
 
 /// Render retained, desktop-global logical textures onto an independent
 /// output. Texture order is back-to-front, and projection clips the source

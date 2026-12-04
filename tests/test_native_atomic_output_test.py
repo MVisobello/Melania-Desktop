@@ -33,6 +33,18 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("(key.width,key.height)!=(output_w as u16,output_h as u16)", GBM)
         self.assertIn("MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS", GUEST)
 
+    def test_live_retained_frame_preflight_does_not_modeset(self):
+        stage = GBM.split("fn qemu_test_retained_mode_frame(", 1)[1].split(
+            "/// Render retained, desktop-global logical textures", 1)[0]
+        self.assertIn("route.original_fb!=front", stage)
+        self.assertIn("lease.prepare_mode_scenes", stage)
+        self.assertLess(stage.index("drop(lease)"), stage.index("renderer.bind"))
+        self.assertLess(stage.index("frame.finish()?.wait()?"), stage.index("sample_direct_gpu_pixel"))
+        self.assertLess(stage.index("sample_direct_gpu_pixel"), stage.index("atomic::test_proposed_modes"))
+        for forbidden in ("atomic::apply_qemu_mode", ".page_flip(", ".set_crtc("):
+            self.assertNotIn(forbidden, stage)
+        self.assertIn("MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2", GUEST)
+
     def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):
         preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]
         self.assertLess(preview.index("atomic::apply_qemu_mode"), preview.index("let shown_at="))
