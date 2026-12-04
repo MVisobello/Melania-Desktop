@@ -12,7 +12,7 @@ use drm::{
 use std::{
     error::Error,
     fs::{self,File,OpenOptions},
-    os::fd::{AsFd,AsRawFd,BorrowedFd},
+    os::fd::{AsFd,BorrowedFd},
     os::unix::net::UnixStream,
     io::{Read,Write},
     path::Path,
@@ -123,56 +123,6 @@ impl AsFd for Card {
 impl drm::Device for Card {}
 impl ControlDevice for Card {}
 
-impl Card {
-    /// Kernel ownership is independent of route readbacks: GETCRTC can
-    /// still show an old matching FB after seatd revoked DRM master.
-    fn verify_master(&self)->Result<(),Box<dyn Error>> {
-        #[link(name="drm")]
-        unsafe extern "C" {fn drmAuthMagic(fd:libc::c_int,magic:libc::c_uint)->libc::c_int;}
-        // Linux allocates authentication tokens starting at one. AuthMagic
-        // is gated by DRM_MASTER and zero cannot authenticate a client.
-        // Unlike libdrm drmIsMaster(), do not count ENODEV, EIO etc. as
-        // affirmative ownership just because they differ from EACCES.
-        // SAFETY: this live File owns the FD for the entire call.
-        let result=unsafe {drmAuthMagic(self.as_fd().as_raw_fd(),0)};
-        verify_master_probe_result(result)
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct CpuMasterRevoked;
-
-impl std::fmt::Display for CpuMasterRevoked {
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
-        f.write_str("native CPU KMS DRM master no longer held")
-    }
-}
-
-impl Error for CpuMasterRevoked {}
-
-fn verify_master_probe_result(result:libc::c_int)->Result<(),Box<dyn Error>> {
-    if result == -libc::EINVAL {return Ok(());}
-    if result == -libc::EACCES {
-        return Err(CpuMasterRevoked.into());
-    }
-    Err(format!("native CPU KMS DRM master query failed: {result}").into())
-}
-
-#[cfg(test)]
-mod master_probe_tests {
-    use super::{verify_master_probe_result,CpuMasterRevoked};
-
-    #[test]
-    fn only_reserved_token_rejection_proves_master() {
-        assert!(verify_master_probe_result(-libc::EINVAL).is_ok());
-        assert!(verify_master_probe_result(-libc::EACCES).unwrap_err().is::<CpuMasterRevoked>());
-        assert!(!verify_master_probe_result(-libc::ENODEV).unwrap_err().is::<CpuMasterRevoked>());
-        for unusable in [-libc::EACCES,-libc::ENODEV,-libc::ENOTTY,-libc::EIO,-libc::EBADF,0] {
-            assert!(verify_master_probe_result(unusable).is_err());
-        }
-    }
-}
-
 fn guest_only()->Result<(),Box<dyn Error>> {
     let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
     let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
@@ -237,9 +187,9 @@ impl Restore<'_> {
     /// receivers retain their historical diagnostic contract.
     fn require_persistent_master(&mut self)->Result<(),Box<dyn Error>> {
         if self.persistent_master_fence {
-            if let Err(error)=self.card.verify_master() {
+            if let Err(error)=melania_native::native_drm_master::verify_drm_master(self.card.as_fd()) {
                 self.ownership_lost=true;
-                return Err(error);
+                return Err(error.into());
             }
         }
         Ok(())
@@ -461,7 +411,7 @@ fn run_stream_with_vt_ack_barrier(
     // Embedded mode passes the FD opened via the same live libseat session.
     // The legacy independent receiver still opens its own VM-only descriptor.
     let card=Card(card_file);
-    if idle_persistent {card.verify_master()?;}
+    if idle_persistent {melania_native::native_drm_master::verify_drm_master(card.as_fd())?;}
     let resources=card.resource_handles()?;
     if resources.crtcs().len()!=1 || resources.connectors().is_empty() ||
        resources.connectors().len()>8 {
@@ -588,21 +538,19 @@ fn run_stream_with_vt_ack_barrier(
             let expected_read_fb=if index==0 {route.original_fb}
                 else if index%2==0 {fb2} else {fb1};
             let mut verify_read_drm=||{
-                let owned=melania_native::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                let result=melania_native::native_drm_master::guard_drm_route(
+                    idle_persistent.then(||card.as_fd()),
+                    || matches!(melania_native::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                     &card,crtc_handle,connected[0],original_encoder,
                     expected_read_fb,(W as u16,H as u16),
-                mode,original.position());
-                match owned {
-                    Ok(true)=>Ok(()),
-                    Ok(false) | Err(_) => {
-                        event_router.revoke();
-                        rollback.ownership_lost=true;
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "Persistent CPU output lost original DRM scanout during frame reception",
-                        ))
-                    }
+                mode,original.position()), Ok(true)),
+                    "Persistent CPU output lost original DRM scanout during frame reception",
+                );
+                if result.is_err() {
+                    event_router.revoke();
+                    rollback.ownership_lost=true;
                 }
+                result
             };
             let pending_read=if persistent {
                 let Some(read)=melania_native::native_persistent_frame_receive::
@@ -835,6 +783,18 @@ fn run_stream_with_vt_ack_barrier(
                 &card,crtc_handle,connected[0],framebuffer,
             )? {
                 return Err("QEMU continuous KMS scanout lost connector/CRTC route".into());
+            }
+            // Independently sample both copied wl_shm windows after the
+            // kernel flip. A missing, exchanged or cleared image cannot
+            // satisfy the guest's old-pair / fresh-pair receipt checks.
+            let dual_vt=std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref()
+                ==Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU");
+            if dual_vt {
+                let left=((120+112)*W+(160+180))*4;
+                let right=((190+112)*W+(650+180))*4;
+                if pixels[left..left+3]==[68,71,47] && pixels[right..right+3]==[111,102,64] {
+                    println!("MELANIA_RUST_DUAL_IDLE_VT_SHM_PAIR={}",index+1);
+                }
             }
             // The original encoder identity must survive the KMS flip,
             // not merely the eventual restoration at compositor shutdown.

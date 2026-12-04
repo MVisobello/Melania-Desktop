@@ -22,7 +22,7 @@ use smithay::backend::{
 };
 use smithay::utils::{DeviceFd, Rectangle, Transform};
 use std::{
-    error::Error, io::Write, os::{fd::OwnedFd,unix::net::UnixStream},
+    error::Error, io::Write, os::{fd::{AsFd,OwnedFd},unix::net::UnixStream},
     thread, time::{Duration, Instant},
 };
 
@@ -261,10 +261,21 @@ struct Restore<'a> {
     submitted: bool,
     restored: bool,
     ownership_lost: bool,
+    persistent_master_fence: bool,
     owned_fbs:[framebuffer::Handle;2],
 }
 
 impl Restore<'_> {
+    fn require_persistent_master(&mut self)->Result<(),Box<dyn Error>> {
+        if self.persistent_master_fence {
+            if let Err(error)=crate::native_drm_master::verify_drm_master(self.card.as_fd()) {
+                self.ownership_lost=true;
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
     fn restore(&mut self) -> Result<(),Box<dyn Error>> {
         if self.ownership_lost {
             return Err("DRM ownership lost: refusing stale CRTC rollback".into());
@@ -273,6 +284,7 @@ impl Restore<'_> {
             self.restored=true;
             return Ok(());
         }
+        self.require_persistent_master()?;
         let old=self.original;
         // Do not overwrite a foreign scanout acquired since the last ACK.
         // An unreadable DRM resource is a lost ownership proof. Mark the
@@ -293,6 +305,7 @@ impl Restore<'_> {
         // A failed restoring modeset can have partially affected kernel state.
         // Never let Drop issue the same ioctl again without fresh ownership
         // acquisition: the original route may have been taken over.
+        self.require_persistent_master()?;
         self.card.set_crtc(old.handle(),old.framebuffer(),old.position(),
             &[self.connector],old.mode()).map_err(|error|{
             self.ownership_lost=true;
@@ -433,7 +446,7 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     let mut event_router=crate::native_drm_flip::DrmFlipEventRouter::default();
     event_router.bind_active_crtcs(&[crtc])?;
     let mut rollback=Restore {
-        card:&card, original, connector, original_encoder, submitted:false, restored:false, ownership_lost:false,owned_fbs:handles,
+        card:&card, original, connector, original_encoder, submitted:false, restored:false, ownership_lost:false,persistent_master_fence:false,owned_fbs:handles,
     };
     // The test owns a single real route. Multi-output coverage uses the same
     // ledger, but this probe does not claim that multiple CRTCs were tested.
@@ -1174,7 +1187,9 @@ fn qemu_gpu_scene_stream(
         Some(Duration::from_secs(12))
     })?;
     stream.set_write_timeout(Some(Duration::from_secs(7)))?;
+    if persistent {crate::native_drm_master::verify_drm_master(card_fd.as_fd())?;}
     let card=DrmDeviceFd::new(DeviceFd::from(card_fd));
+    if persistent {crate::native_drm_master::verify_drm_master(card.as_fd())?;}
     let topology=crate::native_output_topology::inspect_stable_active_outputs(&card)?;
     let route=topology.single_active()?;
     let crtc=route.crtc;
@@ -1237,7 +1252,7 @@ fn qemu_gpu_scene_stream(
     let mut event_router=crate::native_drm_flip::DrmFlipEventRouter::default();
     event_router.bind_active_crtcs(&[crtc])?;
     let mut rollback=Restore {
-        card:&card,original,connector,original_encoder,submitted:false,restored:false,ownership_lost:false,owned_fbs:handles,
+        card:&card,original,connector,original_encoder,submitted:false,restored:false,ownership_lost:false,persistent_master_fence:persistent,owned_fbs:handles,
     };
     println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_READY=true");
     println!("MELANIA_NATIVE_GPU_WAYLAND_DRM_TOPOLOGY_OUTPUTS={}",
@@ -1349,21 +1364,19 @@ fn qemu_gpu_scene_stream(
             let expected_read_fb=if index==0 {route.original_fb}
                 else {handles[((index-1)%2) as usize]};
             let mut verify_read_drm=||{
-                let owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                let result=crate::native_drm_master::guard_drm_route(
+                    persistent.then(||card.as_fd()),
+                    || matches!(crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                     &card,crtc,connector,original_encoder,expected_read_fb,
                     (W as u16,H as u16),
-                mode,original.position());
-                match owned {
-                    Ok(true)=>Ok(()),
-                    Ok(false) | Err(_) => {
-                        event_router.revoke();
-                        rollback.ownership_lost=true;
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "Persistent GBM output lost original DRM scanout during frame reception",
-                        ))
-                    }
+                mode,original.position()), Ok(true)),
+                    "Persistent GBM output lost original DRM scanout during frame reception",
+                );
+                if result.is_err() {
+                    event_router.revoke();
+                    rollback.ownership_lost=true;
                 }
+                result
             };
             let pending_read=if persistent {
                 let Some(read)=crate::native_persistent_frame_receive::
@@ -1799,6 +1812,7 @@ fn qemu_gpu_scene_stream(
             }
             let framebuffer=handles[index as usize%2];
             if index==0 {
+                rollback.require_persistent_master()?;
                 rollback.submitted=true;
                 card.set_crtc(crtc,Some(framebuffer),original.position(),
                               &[connector],Some(mode))?;
@@ -1823,6 +1837,7 @@ fn qemu_gpu_scene_stream(
                         rollback.ownership_lost=true;
                         return Err("GPU Wayland page-flip retry lost original DRM ownership".into());
                     }
+                    rollback.require_persistent_master()?;
                     match card.page_flip(crtc,framebuffer,PageFlipFlags::EVENT,None) {
                         Ok(())=>{
                             event_router.arm_flip(crtc)?;
@@ -1856,6 +1871,7 @@ fn qemu_gpu_scene_stream(
                 rollback.ownership_lost=true;
                 return Err("GPU Wayland original encoder changed before client ACK".into());
             }
+            rollback.require_persistent_master()?;
             if partial_gpu {
                 let damage=&mut gpu_damage[buffer_index];
                 println!("MELANIA_NATIVE_GPU_PARTIAL_DAMAGE frame={} full={} rects={}",
@@ -2032,6 +2048,7 @@ fn qemu_gpu_scene_stream(
                 // Finite mode must restore before its last client ACK.
                 rollback.restore()?;
             }
+            rollback.require_persistent_master()?;
             let mut ack=[0u8;29];
             ack[..4].copy_from_slice(b"MLA1");
             ack[4..12].copy_from_slice(&epoch.to_le_bytes());
@@ -2465,7 +2482,7 @@ pub fn qemu_multi_output_gpu_frames(
         else {vec![saved_x,seam+10,seam+80]};
     let mut rollback=originals.into_iter().map(|(route,original,ids)|Restore{
         card:&card,original,connector:route.connector,original_encoder:route.original_encoder,
-        owned_fbs:ids,submitted:false,restored:false,ownership_lost:false,
+        owned_fbs:ids,submitted:false,restored:false,ownership_lost:false,persistent_master_fence:false,
     }).collect::<Vec<_>>();
     let work=(||->Result<(),Box<dyn Error>> {
         let mut previous:Option<i32>=None;

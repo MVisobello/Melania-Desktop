@@ -8,7 +8,7 @@ CPU = (ROOT / "melania-native/src/bin/qemu-rust-kms-continuous.rs").read_text()
 class NativeCpuMasterFence(unittest.TestCase):
     def test_persistent_start_verifies_master_before_allocations(self):
         startup = CPU.split("let card=Card(card_file);", 1)[1]
-        self.assertLess(startup.index("if idle_persistent {card.verify_master()?;}"),
+        self.assertLess(startup.index("if idle_persistent {melania_native::native_drm_master::verify_drm_master(card.as_fd())?;}"),
                         startup.index("card.create_dumb_buffer"))
 
     def test_every_persistent_modeset_flip_and_ack_has_a_master_fence(self):
