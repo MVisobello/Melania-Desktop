@@ -901,6 +901,12 @@ fn frame_done(surface: &WlSurface, elapsed_ms: u32) {
     );
 }
 
+/// Children inherit this log as well. Formatting straight to stderr can
+/// interleave a timestamp or program name with another process's record.
+fn emit_startup_record(record:String) {
+    let _=std::io::Write::write_all(&mut std::io::stderr().lock(),record.as_bytes());
+}
+
 /// Launch clients in the private nested session only, never the host.
 fn spawn_nested_client(program: OsString, socket: &OsStr, control_path: &Path) -> io::Result<(OsString, Child)> {
     let child = Command::new(&program).env("WAYLAND_DISPLAY", socket)
@@ -911,9 +917,8 @@ fn spawn_nested_client(program: OsString, socket: &OsStr, control_path: &Path) -
         .env("GDK_BACKEND", "wayland").spawn()?;
     // Format the entire marker before writing: GTK clients share this log,
     // so fragmented formatting writes can interleave with Wayland diagnostics.
-    let marker=format!("MELANIA_CLIENT_STARTED program={} pid={}\n",
-        program.to_string_lossy(), child.id());
-    let _=std::io::Write::write_all(&mut std::io::stderr(),marker.as_bytes());
+    emit_startup_record(format!("MELANIA_CLIENT_STARTED program={} pid={}\n",
+        program.to_string_lossy(), child.id()));
     Ok((program, child))
 }
 
@@ -1423,9 +1428,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             frame.finish()?;
             if shell_drawn_this_frame {
                 shell_frame_painted = true;
-                eprintln!("MELANIA_BOOT_SHELL_FRAME_MS={} background={} panel={}",
+                emit_startup_record(format!("MELANIA_BOOT_SHELL_FRAME_MS={} background={} panel={}\n",
                     startup_begin.elapsed().as_millis(),
-                    background_render_elements,top_render_elements);
+                    background_render_elements,top_render_elements));
             }
             // Per-window offscreen capture. Never read composed desktop pixels.
             let mut captures_this_frame=0u8;
@@ -1529,14 +1534,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             (shell_frame_painted || startup_begin.elapsed()>=Duration::from_secs(6)) {
             if next_application_start.is_none() {
                 let fallback=!shell_frame_painted;
-                eprintln!("MELANIA_BOOT_APPLICATIONS_RELEASED_MS={} fallback={fallback}",
-                    startup_begin.elapsed().as_millis());
+                emit_startup_record(format!("MELANIA_BOOT_APPLICATIONS_RELEASED_MS={} fallback={fallback}\n",
+                    startup_begin.elapsed().as_millis()));
                 next_application_start=Some(Instant::now());
             }
             if next_application_start.is_some_and(|at|Instant::now()>=at) {
                 let program=applications.pop_front().expect("nonempty startup queue");
-                eprintln!("MELANIA_BOOT_APP_STARTED_MS={} program={}",
-                    startup_begin.elapsed().as_millis(),program.to_string_lossy());
+                emit_startup_record(format!("MELANIA_BOOT_APP_STARTED_MS={} program={}\n",
+                    startup_begin.elapsed().as_millis(),program.to_string_lossy()));
                 children.push(spawn_nested_client(program,&socket,&control_path)?);
                 next_application_start=Some(Instant::now()+Duration::from_millis(180));
             }
