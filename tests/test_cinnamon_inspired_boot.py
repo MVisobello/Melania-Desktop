@@ -34,6 +34,10 @@ class PhasedSessionAndStartTests(unittest.TestCase):
         self.assertIn('VecDeque<OsString>',COMPOSITOR)
         self.assertIn('next_application_start:Option<Instant>=None;',COMPOSITOR)
         self.assertIn('MELANIA_BOOT_APP_STARTED_MS=',COMPOSITOR)
+        for marker in ("MELANIA_BOOT_APP_STARTED_MS", "MELANIA_BOOT_APPLICATIONS_RELEASED_MS",
+                       "MELANIA_BOOT_SHELL_FRAME_MS", "MELANIA_CLIENT_STARTED"):
+            self.assertIn(f'emit_startup_record(format!("{marker}', COMPOSITOR)
+            self.assertNotIn(f'eprintln!("{marker}', COMPOSITOR)
         self.assertIn('applications.pop_front()',COMPOSITOR)
         self.assertIn('Duration::from_millis(180)',COMPOSITOR)
         self.assertIn('if stage_shell {',COMPOSITOR)

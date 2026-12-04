@@ -84,6 +84,10 @@ jobs:
           cargo test -p melania-files --bin melania-files 2>&1 | tee gtk-files-tests.log
       - name: Test safe Rust XDG autostart reader and GIO launcher
         run: cargo test -p melania-settings --bin melania-autostart
+      - name: Test GTK display preview controls without changing the host display
+        run: |
+          cargo test -p melania-settings --bin melania-settings display_preview::
+          GTK_A11Y=none GSK_RENDERER=cairo xvfb-run -a cargo test -p melania-settings --bin melania-settings gtk_preview_buttons_send_the_current_generation -- --ignored --test-threads=1
       - name: Capture native GTK Settings with classic window controls
         run: |
           set -euo pipefail

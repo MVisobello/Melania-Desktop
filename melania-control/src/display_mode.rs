@@ -62,6 +62,44 @@ impl ModeReply {
     }
 }
 
+/// Explicit endpoint exported by the compositor to its own Settings app.
+pub const MODE_SOCKET_ENV:&str="MELANIA_DISPLAY_PREVIEW_SOCKET";
+
+/// One bounded request on a fresh same-session socket. Caller should run
+/// this away from the UI thread, with at most one outstanding connection.
+pub fn request(path:&std::path::Path,command:ModeCommand)->std::io::Result<ModeReply> {
+    let runtime=std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(||
+        std::io::Error::other("missing display preview runtime directory"))?;
+    request_at(std::path::Path::new(&runtime),path,command)
+}
+
+fn request_at(runtime:&std::path::Path,path:&std::path::Path,command:ModeCommand)
+    ->std::io::Result<ModeReply> {
+    use std::{io::{self,Read,Write},net::Shutdown,os::unix::{fs::{FileTypeExt,MetadataExt,PermissionsExt},
+        net::UnixStream},time::Duration};
+    let err=||io::Error::other("invalid display preview endpoint");
+    let name=path.file_name().and_then(|name|name.to_str()).ok_or_else(err)?;
+    let pid=name.strip_prefix("melania-").and_then(|name|name.strip_suffix("-display-preview.sock"))
+        .filter(|s|!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit())).ok_or_else(err)?;
+    if pid=="0" || !path.is_absolute() || path.parent()!=Some(runtime) {return Err(err());}
+    let dir=std::fs::symlink_metadata(runtime)?;
+    let socket=std::fs::symlink_metadata(path)?;
+    if !dir.file_type().is_dir() || dir.permissions().mode()&0o777!=0o700 ||
+        !socket.file_type().is_socket() || socket.uid()!=dir.uid() || socket.permissions().mode()&0o777!=0o600 {
+        return Err(err());
+    }
+    let mut stream=UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(command.wire().as_bytes())?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut bytes=Vec::new();
+    stream.take((crate::MAX_COMMAND+1) as u64).read_to_end(&mut bytes)?;
+    let reply=std::str::from_utf8(&bytes).ok().and_then(ModeReply::parse)
+        .ok_or_else(||io::Error::other("invalid display preview reply"))?;
+    Ok(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +120,27 @@ mod tests {
         for invalid in ["MODE PREVIEW 0 1\n","MODE PREVIEW 3 0\n","MODE PREVIEW 3 50001\n","MODE OK\nTRAIL\n"] {
             assert_eq!(ModeReply::parse(invalid),None);
         }
+    }
+    #[test]
+    fn client_requires_a_private_session_socket_and_one_complete_reply() {
+        use std::{fs,io::{Read,Write},os::unix::{fs::PermissionsExt,net::UnixListener}};
+        let dir=std::env::temp_dir().join(format!("melania-mode-client-{}",std::process::id()));
+        fs::DirBuilder::new().create(&dir).unwrap();
+        fs::set_permissions(&dir,fs::Permissions::from_mode(0o700)).unwrap();
+        let path=dir.join("melania-420-display-preview.sock");
+        let listener=UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(request_at(&dir,&path,ModeCommand::Keep(5)).is_err());
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o600)).unwrap();
+        let worker=std::thread::spawn(move || {
+            let (mut client,_)=listener.accept().unwrap();
+            let mut input=String::new();
+            client.read_to_string(&mut input).unwrap();
+            assert_eq!(input,"MODE KEEP 5\n");
+            client.write_all(b"MODE OK\n").unwrap();
+        });
+        assert_eq!(request_at(&dir,&path,ModeCommand::Keep(5)).unwrap(),ModeReply::Accepted);
+        worker.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }

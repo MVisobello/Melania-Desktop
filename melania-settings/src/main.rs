@@ -4,6 +4,7 @@ mod lazy_pages;
 mod settings_async;
 mod connectivity_controls;
 mod display_controls;
+mod display_preview;
 mod xfce_catalog;
 mod xfce_defaults;
 mod xfce_autostart;
