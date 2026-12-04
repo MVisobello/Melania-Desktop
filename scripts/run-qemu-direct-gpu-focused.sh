@@ -44,7 +44,9 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_IDLE_VT_PASS=true ;;
   direct-shm-only)
     guest_arg=--direct-shm-only
-    vm_timeout=850
+    # Provisioning plus standalone Timeout/Keep each waits a real 50s
+    # display deadline; keep the outer VM budget separate from that policy.
+    vm_timeout=1200
     proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
     focused=MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true ;;
   direct-shm-alt-boot)

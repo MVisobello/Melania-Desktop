@@ -2414,9 +2414,12 @@ fn qemu_gpu_scene_stream(
             ack[12..20].copy_from_slice(&sequence.to_le_bytes());
             ack[20..28].copy_from_slice(&generation.to_le_bytes());
             ack[28]=0;
+            // The kernel receipt has already been verified above. Record it
+            // before sending the packet: the Wayland thread may consume the
+            // complete packet and log its receipt before write_all returns.
+            println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
             stream.write_all(&ack)?;
             stream.flush()?;
-            println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
             // The frame before recreation was drawn by the OLD renderer.
             // Only a later verified page flip can certify the new context.
             if shm_context_rebuilt_at.is_some_and(|rebuilt_at|index>rebuilt_at) {
