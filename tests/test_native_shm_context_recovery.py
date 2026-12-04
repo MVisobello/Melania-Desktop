@@ -27,12 +27,15 @@ class ShmContextRecovery(unittest.TestCase):
         body=GPU[rebuild:end]
         for marker in ('rolling_imports.len()==0','rolling_deferred.is_none()',
                        'direct_import_lifetime.is_empty()','normalized_gpu_sources.is_empty()',
-                       'cache.replay_snapshot(&retained_layout)?',
+                       'cache.prepare_renderer_replay(&retained_layout)?',
                        'EGLContext::new(&display)?','rebuild_logical_scene_textures',
                        'retained.clear();','renderer=replacement;',
                        'damage.invalidate_all()','verify_original_encoder_frame_at_baseline'):
             self.assertIn(marker,body)
         self.assertLess(body.index('retained.clear();'),body.index('renderer=replacement;'))
+        self.assertLess(body.index('guard_drm_route('),body.index('retained.clear();'))
+        self.assertIn('rebuilt.keys().ne(retained.keys())',body)
+        self.assertIn('retained_layout=replacement_layout;',body)
 
     def test_only_later_verified_frame_counts(self):
         start=GPU.index('shm_context_rebuilt_at=Some(index);')

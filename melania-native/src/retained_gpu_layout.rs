@@ -437,6 +437,22 @@ pub struct ConfirmedShmRecovery {
 /// possession of this cache alone is not a scanout or buffer-release permit.
 pub type SharedShmRecovery=std::sync::Arc<std::sync::Mutex<ConfirmedShmRecovery>>;
 
+/// An independently staged renderer scene: exact geometry, visibility and
+/// stacking plus immutable owned SHM pixels. Neither the old GPU layout nor
+/// its EGL objects are needed to consume this plan. A plan does not grant
+/// presentation authority; the bridge still has to revalidate its live roles,
+/// device lease and first KMS receipt.
+pub struct ConfirmedShmReplay {
+    snapshot:RecoverableLogicalScene,
+    layout:RetainedGpuLayout,
+}
+
+impl ConfirmedShmReplay {
+    pub fn into_parts(self)->(RecoverableLogicalScene,RetainedGpuLayout) {
+        (self.snapshot,self.layout)
+    }
+}
+
 impl ConfirmedShmRecovery {
     pub fn scene(&self)->&RecoverableLogicalScene {&self.scene}
     pub fn unbacked(&self)->&BTreeSet<u64> {&self.unbacked}
@@ -463,6 +479,33 @@ impl ConfirmedShmRecovery {
         if live.next().is_some() {return Err("recovery omitted a live window");}
         Ok(self.scene.clone())
     }
+    /// Stage a new layout from the verified snapshot; no stale hidden/stack
+    /// entries from the old renderer can leak into the replacement. Treat
+    /// clamping or geometry substitution as failure, not a way to make a
+    /// corrupted snapshot renderable.
+    pub fn prepare_renderer_replay(&self,live:&RetainedGpuLayout)
+        ->Result<ConfirmedShmReplay,&'static str> {
+        let snapshot=self.replay_snapshot(live)?;
+        let mut layout=RetainedGpuLayout::default();
+        for window in snapshot.windows() {
+            if layout.geometry(window.id).is_some() {
+                return Err("duplicate slot in confirmed SHM replay");
+            }
+            let rect=window.rect;
+            layout.update_buffer(window.id,rect.width,rect.height)?;
+            layout.move_to(window.id,rect.x,rect.y)?;
+            layout.set_visible(window.id,window.visible)?;
+            if layout.geometry(window.id)!=Some(rect) {
+                return Err("confirmed SHM replay would change window geometry");
+            }
+        }
+        if layout.bottom_to_top().ne(live.bottom_to_top()) ||
+           layout.bottom_to_top().any(|(slot,_)|layout.is_visible(slot)!=live.is_visible(slot)) {
+            return Err("confirmed SHM replay inventory differs from the original");
+        }
+        Ok(ConfirmedShmReplay{snapshot,layout})
+    }
+
     /// Verify the exact partition of the current scene into SHM and
     /// independently backed GPU windows. The GPU caller must additionally
     /// check the actual allocation formats/dimensions and DRM epoch.
@@ -560,6 +603,40 @@ mod confirmed_shm_tests {
         assert!(cache.scene().windows().is_empty());
         assert_eq!(cache.scene().used_bytes(),0);
     }
+    #[test]
+    fn stage_a_fresh_layout_with_hidden_moved_and_noncontiguous_roles() {
+        let mut live=RetainedGpuLayout::default();
+        let mut cache=ConfirmedShmRecovery::default();
+        for slot in [1u64,5,7] {
+            live.update_buffer(slot,2,2).unwrap();
+            let bytes=[slot as u8;16];
+            let source=crate::owned_shm::copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+                BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+            cache.confirm_shm(slot,&live,source).unwrap();
+        }
+        live.move_to(1,604,380).unwrap();
+        live.raise(1).unwrap();
+        live.set_visible(5,false).unwrap();
+        // Confirming pixels does not authorize an unsynchronized new layout.
+        assert!(cache.prepare_renderer_replay(&live).is_err());
+        cache.sync_layout(&live).unwrap();
+        let plan=cache.prepare_renderer_replay(&live).unwrap();
+        let (snapshot,rebuilt)=plan.into_parts();
+        assert_eq!(rebuilt.bottom_to_top().map(|(slot,_)|slot).collect::<Vec<_>>(),[5,7,1]);
+        assert_eq!(rebuilt.is_visible(5),Some(false));
+        assert_eq!(rebuilt.geometry(1),live.geometry(1));
+        assert_eq!(rebuilt.hit_test(604.0,380.0),Some(1));
+        for id in [1u64,5,7] {
+            assert!(std::ptr::eq(snapshot.get(id).unwrap().pixels(),
+                cache.scene().get(id).unwrap().pixels()));
+        }
+        cache.confirm_dmabuf(7,&live).unwrap();
+        assert!(cache.prepare_renderer_replay(&live).is_err());
+        cache.forget(7);
+        // No backing marker left, but the live role still has no owned pixels.
+        assert!(cache.prepare_renderer_replay(&live).is_err());
+    }
+
     #[test]
     fn confirmed_shm_to_dmabuf_transition_never_restores_stale_pixels() {
         let mut layout=RetainedGpuLayout::default();
