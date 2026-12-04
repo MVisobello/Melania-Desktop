@@ -4,6 +4,8 @@
 //! user's private XDG_RUNTIME_DIR, with permissions 0600.
 use std::{fmt, io::{self, BufRead, BufReader, Read, Write}, os::unix::net::UnixStream, path::Path, time::Duration};
 
+pub mod display_mode;
+
 pub const SOCKET_ENV: &str = "MELANIA_CONTROL_SOCKET";
 /// Separate per-session, user-only datagram endpoint used exclusively for
 /// compositor-to-panel Start toggles. It shares the compositor's PID-qualified

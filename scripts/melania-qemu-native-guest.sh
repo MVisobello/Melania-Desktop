@@ -645,31 +645,60 @@ run_direct_shm_only_probe() (
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
 )
 
-# Deliver a deliberate choice from another process, only after the
-# candidate is actually presented. The real timeout remains independent.
+# Verify independent Settings-style connections and stale-generation
+# rejection against the dedicated private compositor preview socket.
 run_direct_mode_preview_choice() (
-  local signal="$1" dir launcher='' target='' result=0
+  local signal="$1" dir launcher='' endpoint='' result=0
   dir="$(mktemp -d -t melania-mode-preview-XXXXXX)"
   trap 'cat "$dir/result" 2>/dev/null || true; if [[ -n "$launcher" ]]; then kill -TERM "$launcher" 2>/dev/null || true; fi; rm -rf "$dir"' EXIT
   MELANIA_NATIVE_VM_MODE_PREVIEW=YES_DISPOSABLE_QEMU \
-  MELANIA_NATIVE_VM_MODE_PREVIEW_CONTROL=YES_DISPOSABLE_QEMU \
-    timeout --signal=TERM --kill-after=3s 76s bash -c '
-      printf "%s\n" "$$" > "$1"
-      exec /mnt/melania-native/melania-native --experimental-qemu-mode-preview
-    ' melania-mode-preview "$dir/target" < /dev/tty1 > "$dir/result" 2>&1 &
+  MELANIA_NATIVE_VM_MODE_PREVIEW_IPC=YES_DISPOSABLE_QEMU \
+    timeout --signal=TERM --kill-after=3s 76s /mnt/melania-native/melania-native \
+      --experimental-qemu-mode-preview < /dev/tty1 > "$dir/result" 2>&1 &
   launcher=$!
   for _ in $(seq 1 300); do
-    if grep -q '^MELANIA_NATIVE_QEMU_MODE_PREVIEW_VISIBLE=' "$dir/result"; then
-      read -r target < "$dir/target"
-      break
-    fi
+    endpoint="$(sed -n 's/^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=//p' "$dir/result" | head -n 1)"
+    [[ -n "$endpoint" ]] && break
     kill -0 "$launcher" 2>/dev/null || break
     sleep .05
   done
-  [[ "$target" =~ ^[1-9][0-9]*$ ]] &&
-    [[ "$(readlink "/proc/$target/exe")" == /mnt/melania-native/melania-native ]] ||
+  [[ "$endpoint" == "$XDG_RUNTIME_DIR"/melania-*-display-preview.sock && -S "$endpoint" ]] ||
     fatal 'mode_preview_control_target_not_presenting'
-  kill -s "$signal" "$target" || fatal 'mode_preview_control_delivery_failed'
+  python3 - "$endpoint" "$signal" <<'PY_GUEST' || fatal 'mode_preview_IPC_client_failed'
+import os
+import socket
+import stat
+import sys
+path, signal = sys.argv[1:]
+assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+def request(text):
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(4)
+        peer.connect(path)
+        peer.sendall(text.encode("ascii"))
+        peer.shutdown(socket.SHUT_WR)
+        with peer.makefile("rb") as stream:
+            return stream.read(65)
+
+def status():
+    tag, state, generation, left = request("MODE STATUS\n").split()
+    assert (tag, state) == (b"MODE", b"PREVIEW")
+    assert 0 < int(left) <= 50000
+    return int(generation), int(left)
+
+generation, first = status()
+assert request(f"MODE KEEP {generation+1}\n") == b"MODE REJECTED\n"
+assert request(f"MODE REVERT {generation+1}\n") == b"MODE REJECTED\n"
+current, later = status()
+assert current == generation and 0 < later < first, (current, later, first)
+choice = "KEEP" if signal == "USR1" else "REVERT"
+assert request(f"MODE {choice} {generation}\n") == b"MODE OK\n"
+if choice == "KEEP":
+    assert request("MODE STATUS\n") == b"MODE IDLE\n"
+    assert request(f"MODE REVERT {generation}\n") == b"MODE REJECTED\n"
+print(f"MELANIA_QEMU_MODE_PREVIEW_IPC_CHOICE={choice} stale_rejected=true reconnected=true")
+PY_GUEST
   wait "$launcher" || result=$?
   launcher=''
   ((result==0)) || fatal "mode_preview_choice_exit_${result}"

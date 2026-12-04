@@ -1006,6 +1006,12 @@ fn experimental_qemu_mode_preview()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU")=>Some(melania_native::native_gbm_scanout::QemuPreviewControls::register()?),
         _=>return Err("invalid isolated QEMU preview control opt-in".into()),
     };
+    let mut preview_socket=match env::var("MELANIA_NATIVE_VM_MODE_PREVIEW_IPC").as_deref() {
+        Err(env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if controls.is_none()=>
+            Some(melania_native::native_mode_preview_ipc::QemuPreviewSocket::open()?),
+        _=>return Err("invalid or conflicting isolated QEMU preview IPC opt-in".into()),
+    };
     let (mut session,notifier)=LibSeatSession::new()?;
     let udev=UdevBackend::new(session.seat())?;
     let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
@@ -1025,7 +1031,7 @@ fn experimental_qemu_mode_preview()->Result<(),Box<dyn Error>> {
     let fd=session.open(&path,OFlags::RDWR|OFlags::CLOEXEC|OFlags::NOCTTY|OFlags::NONBLOCK)?;
     let result=(||->Result<(),Box<dyn Error>> {
         let node=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(&path,&fd,None)?;
-        melania_native::native_gbm_scanout::qemu_timed_mode_preview(fd.try_clone()?,controls.as_ref(),||{
+        melania_native::native_gbm_scanout::qemu_timed_mode_preview(fd.try_clone()?,controls.as_ref(),preview_socket.as_mut(),||{
             events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
             if !valid || !session.is_active() {
                 valid=false;

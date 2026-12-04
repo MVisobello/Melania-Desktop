@@ -417,7 +417,9 @@ impl Drop for QemuPreviewControls {
 /// session, on one disposable QEMU CRTC. Both compositor framebuffers
 /// remain owned until the original console scanout has been verified.
 pub fn qemu_timed_mode_preview(
-    fd:OwnedFd,controls:Option<&QemuPreviewControls>,mut guard:impl FnMut()->Result<(),String>,
+    fd:OwnedFd,controls:Option<&QemuPreviewControls>,
+    mut socket:Option<&mut crate::native_mode_preview_ipc::QemuPreviewSocket>,
+    mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use crate::{
         native_atomic_output_test::{self as atomic,ActiveTarget},
@@ -518,13 +520,18 @@ pub fn qemu_timed_mode_preview(
         if let Some(controls)=controls {controls.take();}
         println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_VISIBLE={}x{} timeout_seconds=50",
             candidate.size().0,candidate.size().1);
+        if let Some(server)=socket.as_deref() {server.announce();}
         let mut requested_revert=false;
         // Keep pumping session and device state. Sleep only until the next
         // safety check or exact deadline; a new lease cannot restore this one.
         while preview.tick(epoch,Instant::now())==PreviewState::AwaitingConfirmation(deadline) {
             guard()?;
             read_live(candidate,new_fb)?;
+            if let Some(server)=socket.as_deref_mut() {
+                server.pump(&mut preview,epoch,&mut requested_revert)?;
+            }
             let now=Instant::now();
+            if requested_revert {break;}
             let (keep,revert)=controls.map_or((false,false),QemuPreviewControls::take);
             if now<deadline && revert {
                 // A delivered revert is safer than keep if both are pending.
@@ -534,6 +541,8 @@ pub fn qemu_timed_mode_preview(
             }
             if now<deadline && keep {
                 preview.confirm(1,epoch,now).map_err(|e|format!("QEMU preview keep: {e:?}"))?;
+            }
+            if preview.tick(epoch,now)==PreviewState::Kept {
                 println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_KEEP_ACCEPTED_MS={}",
                     now.duration_since(shown_at).as_millis());
                 // Cross the real original deadline with the SAME live FB
@@ -541,6 +550,9 @@ pub fn qemu_timed_mode_preview(
                 while Instant::now()<deadline {
                     guard()?;
                     read_live(candidate,new_fb)?;
+                    if let Some(server)=socket.as_deref_mut() {
+                        server.pump(&mut preview,epoch,&mut requested_revert)?;
+                    }
                     thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
                 }
                 guard()?;

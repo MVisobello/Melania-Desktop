@@ -160,6 +160,17 @@ impl<M:Eq> NativeModePreview<M> {
         Ok(self.state)
     }
 
+    /// Reconnecting callers may read the one real preview generation and
+    /// remaining time without acquiring ownership or extending the timer.
+    pub fn confirmation_window(&mut self,active:Option<ModePreviewEpoch>,now:Instant)
+        ->Option<(u64,Duration)> {
+        match self.tick(active,now) {
+            PreviewState::AwaitingConfirmation(deadline)=>
+                Some((self.proposed_generation,deadline.saturating_duration_since(now))),
+            _=>None,
+        }
+    }
+
     pub fn confirm(&mut self,generation:u64,active:Option<ModePreviewEpoch>,now:Instant)
         ->Result<(),PreviewError> {
         let state=self.tick(active,now);
@@ -241,6 +252,9 @@ mod tests {
         assert_eq!(p.verify_scanout(new,Some(lease),shown),Ok(PreviewState::AwaitingConfirmation(deadline)));
         assert_eq!(p.confirm(6,Some(lease),shown),Err(PreviewError::StaleRequest));
         assert_eq!(p.tick(Some(lease),deadline-Duration::from_millis(1)),PreviewState::AwaitingConfirmation(deadline));
+        assert_eq!(p.confirmation_window(Some(lease),deadline-Duration::from_millis(1)),
+            Some((7,Duration::from_millis(1))));
+        assert_eq!(p.confirmation_window(Some(lease),deadline),None);
         assert_eq!(p.confirm(7,Some(lease),deadline),Err(PreviewError::InvalidState));
         assert_eq!(p.begin_restore(7,Some(lease),deadline),Err(PreviewError::StaleRequest));
         assert_eq!(p.begin_restore(9,Some(lease),deadline).unwrap(),before.as_slice());
