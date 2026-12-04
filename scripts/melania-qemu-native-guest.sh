@@ -580,6 +580,10 @@ run_direct_shm_only_probe() (
     *) fatal 'unexpected_direct_SHM_boot_fixture' ;;
   esac
   dir="$(mktemp -d -t melania-direct-shm-XXXXXX)"
+  if [[ "$expected_size" == 1280x800 ]]; then
+    server_environment+=("MELANIA_QEMU_LIVE_MODE_OBSERVED_SOCKET=$dir/mode-seen")
+    client_environment+=("MELANIA_QEMU_LIVE_MODE_OBSERVED_SOCKET=$dir/mode-seen")
+  fi
   cleanup_direct_shm() {
     [[ -z "$server_pid" ]] || kill -TERM "$server_pid" 2>/dev/null || true
     cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true
@@ -666,15 +670,23 @@ run_direct_shm_only_probe() (
       /^MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=/ {test=NR}
       /^MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {apply=NR; applied=$2; a++}
       /^MELANIA_NATIVE_RETAINED_MODE_CONTINUED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {flip=NR; flipped=$2; d++}
+      /^MELANIA_NATIVE_WAYLAND_LIVE_MODE=1024x768 refresh_millihz=[1-9][0-9]*$/ {pub=NR}
+      /^MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz=[1-9][0-9]*$/ {seen=NR}
       /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
       /^MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true$/ {pass=NR; p++}
       /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ {ack=NR; f++}
       END {exit !(test && a==1 && d==1 && r==1 && p==1 && f==1 &&
                   applied!=restored && applied!=flipped && flipped!=restored &&
-                  test<apply && apply<flip && flip<restore && restore<pass && pass<ack)}
+                  test<apply && apply<flip && flip<restore && restore<pass && pass<ack &&
+                  flip<pub && pub<seen && seen<restore)}
     ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
     [[ "$(grep -Fxc 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$dir/server.log")" == 1 ]] ||
       fatal 'direct_SHM_missing_validated_mode_receipt_in_bridge'
+    local live_refresh
+    live_refresh="$(sed -n 's/^MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz=//p' "$dir/server.log")"
+    grep -Fqx "MELANIA_QEMU_WL_OUTPUT_LIVE_CANDIDATE=1024x768 refresh_millihz=$live_refresh" "$dir/client.log" &&
+    grep -Fqx "MELANIA_QEMU_WL_OUTPUT_LIVE_RESTORED=1280x800 refresh_millihz=$refresh" "$dir/client.log" ||
+      fatal 'direct_SHM_live_wl_output_modes_not_observed'
   fi
   if [[ "$expected_size" == 1024x768 ]]; then
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||

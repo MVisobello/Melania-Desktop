@@ -245,8 +245,12 @@ impl<M:Eq> ModeRoundtripReceipt<M> {
 }
 /// Worker-only channel for the disposable embedded roundtrip. Nothing
 /// received through this channel can acknowledge/release a Wayland frame.
+pub enum ModeTransitionNotice<M> {
+    Candidate{epoch:PresentationToken,before:ModeReadback<M>,visible:ModeReadback<M>},
+    Restored(ModeRoundtripReceipt<M>),
+}
 pub type QemuModeReceiptSender=(PresentationToken,
-    std::sync::mpsc::SyncSender<ModeRoundtripReceipt<drm::control::Mode>>);
+    std::sync::mpsc::SyncSender<ModeTransitionNotice<drm::control::Mode>>);
 
 #[cfg(test)]
 mod tests {

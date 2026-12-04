@@ -51,6 +51,15 @@ class NativeHoverFocusQemuStage130(unittest.TestCase):
             "NATIVE_SESSION_READY=false",
         ):
             self.assertIn(marker,GUEST)
+    def test_hover_observer_outlives_the_slow_full_guest_boot(self):
+        import re
+        invocation=HOST.split('python3 "$root/scripts/inject-qemu-hover-focus.py"',1)[1]
+        invocation=invocation.split('hover_focus_input_pid=$!',1)[0]
+        seconds=int(re.search(r"--timeout ([0-9]+)",invocation).group(1))
+        self.assertGreaterEqual(seconds,1680)
+        self.assertLess(seconds,2050)
+        self.assertIn("Duration::from_secs(90)",CLIENT)
+
     def test_host_requires_real_qmp_proof(self):
         for marker in (
             "scripts/inject-qemu-hover-focus.py",

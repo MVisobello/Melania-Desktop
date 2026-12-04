@@ -34,6 +34,10 @@ struct Client {
     saw_alt_f4_close_a:bool,
     output_mode_received:bool,
     current_refresh_millihz:Option<i32>,
+    live_mode_socket:Option<std::path::PathBuf>,
+    live_mode_current:Option<(i32,i32,i32)>,
+    live_mode_phase:u8,
+    live_mode_error:bool,
     alternate_output:bool,
     dmabuf_advertised:bool,
     xdg_acked:bool,
@@ -173,15 +177,37 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
 impl Dispatch<wl_output::WlOutput,()> for Client {
     fn event(state:&mut Self,_:&wl_output::WlOutput,event:wl_output::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
-        if let wl_output::Event::Mode{flags,width,height,refresh}=event {
-            let expected=if state.alternate_output {(1024,768)} else {(1280,800)};
-            if (width,height)==expected && refresh>0 {
-                state.output_mode_received=true;
-                if matches!(flags,wayland_client::WEnum::Value(value)
-                    if value.contains(wl_output::Mode::Current)) {
-                    state.current_refresh_millihz=Some(refresh);
+        match event {
+            wl_output::Event::Mode{flags,width,height,refresh} if refresh>0=>{
+                let expected=if state.alternate_output {(1024,768)} else {(1280,800)};
+                let current=matches!(flags,wayland_client::WEnum::Value(value)
+                    if value.contains(wl_output::Mode::Current));
+                if (width,height)==expected {
+                    state.output_mode_received=true;
+                    if current {state.current_refresh_millihz=Some(refresh);}
+                }
+                if current {state.live_mode_current=Some((width,height,refresh));}
+            }
+            wl_output::Event::Done=>{
+                let Some(path)=state.live_mode_socket.as_ref() else {return;};
+                match state.live_mode_current.take() {
+                    Some((1024,768,refresh)) if state.live_mode_phase==0=>{
+                        let sent=std::os::unix::net::UnixDatagram::unbound()
+                            .and_then(|socket|socket.send_to(&refresh.to_le_bytes(),path));
+                        if !matches!(sent,Ok(4)) {state.live_mode_error=true;}
+                        state.live_mode_phase=1;
+                        println!("MELANIA_QEMU_WL_OUTPUT_LIVE_CANDIDATE=1024x768 refresh_millihz={refresh}");
+                    }
+                    Some((1280,800,refresh)) if state.live_mode_phase==1=>{
+                        state.live_mode_phase=2;
+                        println!("MELANIA_QEMU_WL_OUTPUT_LIVE_RESTORED=1280x800 refresh_millihz={refresh}");
+                    }
+                    Some((1280,800,_)) if state.live_mode_phase==0=>{},
+                    None=>{},
+                    _=>state.live_mode_error=true,
                 }
             }
+            _=>{},
         }
     }
 }
@@ -254,6 +280,10 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("1024x768") if direct_shm_only=>true,
         _=>return Err("unexpected alternate SHM fixture".into()),
     };
+    if let Some(path)=std::env::var_os("MELANIA_QEMU_LIVE_MODE_OBSERVED_SOCKET") {
+        if !direct_shm_only || state.alternate_output {return Err("invalid live output observer fixture".into());}
+        state.live_mode_socket=Some(path.into());
+    }
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     state.alt_tab_probe=std::env::var("MELANIA_QEMU_ALT_TAB_CLIENT")
@@ -474,6 +504,10 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if state.frame_done_count!=index {
             return Err("duplicate or premature Wayland callback in two-window mode".into());
+        }
+        if state.live_mode_socket.is_some() &&
+            (state.live_mode_error || (index==2 && state.live_mode_phase!=2)) {
+            return Err("live Wayland mode did not complete before frame 2".into());
         }
         println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED={index} window={}",
                  if index%2==1 {"A"} else {"B"});

@@ -279,9 +279,12 @@ python3 "$root/scripts/inject-qemu-alt-tab.py" \
   --output "$report/alt-tab-frame13.ppm" --timeout 1350 \
   > "$report/qmp-alt-tab.log" 2>&1 &
 alt_tab_input_pid=$!
+# Hover runs after the full tab-stack stage. Slow TCG guests can finish
+# both real Wayland frames after the historical 1350-second observer exit.
+# Keep the watcher alive while leaving the guest/QMP checks and VM cap intact.
 python3 "$root/scripts/inject-qemu-hover-focus.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/hover-focus-frame12.ppm" --timeout 1350 \
+  --output "$report/hover-focus-frame12.ppm" --timeout 1900 \
   > "$report/qmp-hover-focus.log" 2>&1 &
 hover_focus_input_pid=$!
 python3 "$root/scripts/inject-qemu-native-tab-stacks.py" \
