@@ -72,7 +72,7 @@ class NativeVtTransportShutdown(unittest.TestCase):
             "fn poll_continuous_kms(", 1)[0]
         self.assertLess(submit.index("self.persistent_stop_pending()"),
                         submit.index("self.continuous_redraw.next_frame()"))
-        dispatch = BRIDGE.split("events.dispatch(Some(Duration::from_millis(12)),&mut state)?;", 1)[1]
+        dispatch = BRIDGE.split("events.dispatch(Some(wait),&mut state)?;", 1)[1]
         self.assertLess(dispatch.index("if state.persistent_stop_pending() {break;}"),
                         dispatch.index("listener.accept()?"))
         clients = dispatch.split("display.dispatch_clients(&mut state)?;", 1)[1]
