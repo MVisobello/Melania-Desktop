@@ -5836,6 +5836,7 @@ fn stage_embedded_kms(
     direct_gpu:bool,
     recovery:&melania_native::retained_gpu_layout::SharedShmRecovery,
     hold_second_vt_ack:bool,
+    expect_shm_replay:bool,
 )->Result<StagedEmbeddedKms,Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let (sender,receiver)=UnixStream::pair()?;
@@ -5848,7 +5849,7 @@ fn stage_embedded_kms(
         let worker=ContinuousKmsWorker::spawn_direct(sender)?;
         let worker_recovery=recovery.clone();
         let presenter=thread.spawn(move || {
-            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery)
+            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay)
                 .map_err(EmbeddedKmsFailure::from_error)
         })?;
         Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)})
@@ -5868,7 +5869,24 @@ fn stage_embedded_kms(
 
 // Retain resource identity and order, not a count that could silently
 // admit a substitute role. Only this bounded copied-SHM scene is eligible.
-fn vt_live_shm_roles(state:&BridgeState,count:u64)->Result<Vec<WlSurface>,Box<dyn Error>> {
+fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,WlSurface)>,Box<dyn Error>> {
+    if direct {
+        if state.direct_gpu_layout.bottom_to_top().count()!=count as usize ||
+           state.known_window_surfaces.live_count()!=count as usize ||
+           state.known_window_surfaces.retiring_count()!=0 ||
+           state.direct_gpu_slots.len()!=count as usize {
+            return Err("direct SHM VT retained scene/role inventory changed".into());
+        }
+        // Preserve the actual resources in stack order, not merely the
+        // reusable slot numbers. Before and after fresh KMS these must match.
+        return state.direct_gpu_layout.bottom_to_top().map(|(slot,_)|{
+            let surface=state.known_window_surfaces.get(slot)
+                .filter(|surface| surface.is_alive() && state.native_gpu_root(surface) &&
+                    state.direct_gpu_slots.contains(&slot))
+                .ok_or("direct SHM VT lost a live mapped XDG role")?;
+            Ok((slot,surface.clone()))
+        }).collect();
+    }
     if state.multi_scene.window_count()!=count as usize ||
        state.known_window_surfaces.live_count()!=count as usize {
         return Err("VT retained scene/role count changed".into());
@@ -5877,20 +5895,21 @@ fn vt_live_shm_roles(state:&BridgeState,count:u64)->Result<Vec<WlSurface>,Box<dy
         let surface=state.known_window_surfaces.get(id)
             .filter(|surface| surface.is_alive() && state.multi_scene.position(id).is_some())
             .ok_or("VT lost a live mapped SHM role")?;
-        Ok(surface.clone())
+        Ok((id,surface.clone()))
     }).collect()
 }
 
 pub fn run() -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
-    let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss,dual_idle_vt,gbm_shm_vt)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
-        Err(std::env::VarError::NotPresent)=>(false,false,false,false,false),
-        Ok("YES_DISPOSABLE_QEMU")=>(true,false,false,false,false),
-        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,false,false),
-        Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true,false),
-        Ok("GBM_SHM_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true,true),
-        Ok("PENDING_LOSS_DISPOSABLE_QEMU")=>(true,false,true,false,false),
+    let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss,dual_idle_vt,gbm_shm_vt,direct_shm_vt)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>(false,false,false,false,false,false),
+        Ok("YES_DISPOSABLE_QEMU")=>(true,false,false,false,false,false),
+        Ok("IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,false,false,false),
+        Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true,false,false),
+        Ok("GBM_SHM_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true,true,false),
+        Ok("DIRECT_SHM_IDLE_LOSS_DISPOSABLE_QEMU")=>(true,true,false,true,false,true),
+        Ok("PENDING_LOSS_DISPOSABLE_QEMU")=>(true,false,true,false,false,false),
         _=>return Err("bad isolated VT opt-in".into()),
     };
     let retained_slots=if dual_idle_vt {2} else {1};
@@ -6216,6 +6235,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     PreparedVt::Armed if idle_vt_loss &&
                         state.continuous_inflight.is_none() &&
                         state.continuous_client_ledger.waiting_len()==0 &&
+                        (!direct_shm_vt || (state.direct_gpu_clients.is_idle() &&
+                            state.direct_gpu_pending.is_none() && state.direct_gpu_shm_waiting.is_empty() &&
+                            state.direct_gpu_shm_inflight.is_none() && state.direct_gpu_removal_queue.is_empty() &&
+                            state.direct_gpu_removal_inflight.is_none() &&
+                            state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
+                            state.direct_gpu_visibility_inflight.is_none())) &&
                         state.continuous_frame_count==retained_slots &&
                         u64::from(state.frame_callback_count)==retained_slots=>
                     {
@@ -6560,7 +6585,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     if prepared_vt_enabled {
         let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
         let persistent_gpu=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND");
-        let selected_backend=if gbm_shm_vt {
+        let selected_backend=if gbm_shm_vt || direct_shm_vt {
             gpu_opt_in.as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             persistent_gpu.as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var_os("MELANIA_QEMU_GPU_AERO_BLUR").is_none()
@@ -6569,8 +6594,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             matches!(persistent_gpu, Err(std::env::VarError::NotPresent))
         };
         if !selected_backend || !persistent_kms || !integrated_kms || client_dmabuf_probe ||
-           direct_gpu || explicit_sync_probe || state.dynamic_window_mode ||
-           state.multi_window_mode!=dual_idle_vt ||
+           direct_gpu!=direct_shm_vt || (direct_shm_vt && !direct_shm_only) ||
+           explicit_sync_probe || state.dynamic_window_mode ||
+           state.multi_window_mode!=(dual_idle_vt && !direct_shm_vt) ||
            trusted_ime_pid.is_some() ||
            std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some() ||
            std::env::var_os("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").is_some() {
@@ -6621,6 +6647,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let run_result=(||->Result<(),Box<dyn Error>> {
     let mut vt_baseline=None;
     let mut vt_clients=Vec::new();
+    let mut vt_direct_plan=None;
     let mut vt_deadline=None;
     if integrated_kms {
         if !session.is_active() || !state.lifecycle.seat_active() {
@@ -6695,7 +6722,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WAYLAND_EXPLICIT_SYNC_GLOBAL_READY=true");
             }
         }
-        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss)?;
+        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false)?;
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
         integrated_thread=Some(staged.presenter);
@@ -6839,7 +6866,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                    state.known_window_surfaces.live_count()!=1 {
                     return Err("prepared VT requires an idle client with a verified first SHM frame".into());
                 }
-                vt_clients=vt_live_shm_roles(&state,retained_slots)?;
+                vt_clients=vt_live_shm_roles(&state,retained_slots,false)?;
                 integrated_drm.as_ref().ok_or("prepared VT missing old lease")?.live_fd()?;
                 state.prepared_vt=PreparedVt::AwaitPause;
                 state.native_presentation_guard.revoke();
@@ -6868,7 +6895,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 if session.is_active() || state.gpu_watch.revoked() {
                     return Err("idle VT pause did not preserve a quiescent SHM client and stable node".into());
                 }
-                vt_clients=vt_live_shm_roles(&state,retained_slots)?;
+                vt_clients=vt_live_shm_roles(&state,retained_slots,direct_shm_vt)?;
                 // The PauseSession callback stopped reads and invalidated
                 // tickets. libseat has already acknowledged the VT disable,
                 // so the old thread must explicitly report loss of master
@@ -6883,6 +6910,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 let mut owner=integrated_drm.take().ok_or("idle VT missing old lease after join")?;
                 owner.verify_identity()?;
                 owner.release()?;
+                if direct_shm_vt {
+                    let cache=recovery.lock().map_err(|_|"SHM VT recovery backing poisoned")?;
+                    vt_direct_plan=Some(cache.prepare_renderer_replay(&state.direct_gpu_layout)?);
+                    println!("MELANIA_NATIVE_DIRECT_SHM_VT_LOST_MASTER_AND_RETAINED_PLAN=true");
+                }
                 state.prepared_vt=PreparedVt::Paused;
                 vt_deadline=Some(Instant::now()+Duration::from_secs(30));
                 if gbm_shm_vt {
@@ -6916,20 +6948,21 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 }
                 melania_native::native_output_probe_plan::verify_vt_output_restore(&old.0,&new.0)?;
                 melania_native::native_output_topology::verify_restored_output_timings(&old.1,&new.1)?;
-                if vt_live_shm_roles(&state,retained_slots)?!=vt_clients {
+                if vt_live_shm_roles(&state,retained_slots,direct_shm_vt)?!=vt_clients {
                     return Err("VT retained roles changed before opening the new presenter".into());
                 }
                 if pending_vt_loss {
                     let (surface,buffer)=state.vt_pending_shm.take()
                         .ok_or("pending VT lost the original client buffer")?;
-                    if Some(&surface)!=vt_clients.first() ||
+                    if Some(&surface)!=vt_clients.first().map(|(_,role)|role) ||
                        smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok() ||
                        !matches!(state.continuous_client_ledger.stage(surface,buffer),Ok(None)) {
                         return Err("pending VT client buffer cannot be safely resubmitted".into());
                     }
                 }
-                let staged=stage_embedded_kms(&owner,false,&recovery,false)?;
+                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt)?;
                 state.continuous_worker=Some(staged.worker);
+                state.direct_gpu_sender=staged.gpu_sender;
                 integrated_thread=Some(staged.presenter);
                 integrated_drm=Some(owner);
                 state.native_presentation_guard.arm_fresh_lease(true)
@@ -6937,6 +6970,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 state.lifecycle.on_session(SessionEvent::ActivateSession);
                 state.render_scheduler.set_seat_active(true);
                 state.continuous_redraw.set_seat_active(true);
+                if direct_shm_vt {
+                    let replay=vt_direct_plan.take().ok_or("missing confirmed direct SHM VT scene")?;
+                    state.direct_gpu_pending=Some((0,DirectGpuUpdate::ReplayConfirmedShm(replay)));
+                }
                 state.prepared_vt=PreparedVt::FirstScanout;
                 println!("MELANIA_NATIVE_PREPARED_VT_FRESH_ROUTE_VERIFIED=true");
                 state.submit_continuous_frame()?;
@@ -6949,7 +6986,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     if state.continuous_frame_count!=retained_slots+1 ||
                        u64::from(state.frame_callback_count)!=expected_callbacks ||
                        state.continuous_redraw.presented_generation()!=Some(state.multi_scene.layout_generation()) ||
-                       vt_live_shm_roles(&state,retained_slots)?!=vt_clients {
+                       vt_live_shm_roles(&state,retained_slots,direct_shm_vt)?!=vt_clients {
                         return Err("prepared VT did not replay the same retained client through real KMS".into());
                     }
                     if resume_input_context.resume().is_err() {

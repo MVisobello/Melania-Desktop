@@ -506,6 +506,23 @@ impl ConfirmedShmRecovery {
         Ok(ConfirmedShmReplay{snapshot,layout})
     }
 
+    /// A replay handed to a replacement worker must still refer to the
+    /// exact immutable confirmed pixels, not just matching slot geometry.
+    /// This also rejects a plan prepared before a same-size buffer update.
+    pub fn validate_renderer_replay(&self,plan:&ConfirmedShmReplay)
+        ->Result<(),&'static str> {
+        let confirmed=self.replay_snapshot(&plan.layout)?;
+        let planned=plan.snapshot.windows();
+        if confirmed.windows().len()!=planned.len() ||
+           confirmed.windows().iter().zip(planned.iter()).any(|(live,staged)|{
+               live.id!=staged.id || live.rect!=staged.rect || live.visible!=staged.visible ||
+                   !std::ptr::eq(live.pixels(),staged.pixels())
+           }) {
+            return Err("stale confirmed SHM replay plan");
+        }
+        Ok(())
+    }
+
     /// Verify the exact partition of the current scene into SHM and
     /// independently backed GPU windows. The GPU caller must additionally
     /// check the actual allocation formats/dimensions and DRM epoch.
@@ -621,6 +638,7 @@ mod confirmed_shm_tests {
         assert!(cache.prepare_renderer_replay(&live).is_err());
         cache.sync_layout(&live).unwrap();
         let plan=cache.prepare_renderer_replay(&live).unwrap();
+        cache.validate_renderer_replay(&plan).unwrap();
         let (snapshot,rebuilt)=plan.into_parts();
         assert_eq!(rebuilt.bottom_to_top().map(|(slot,_)|slot).collect::<Vec<_>>(),[5,7,1]);
         assert_eq!(rebuilt.is_visible(5),Some(false));
@@ -635,6 +653,26 @@ mod confirmed_shm_tests {
         cache.forget(7);
         // No backing marker left, but the live role still has no owned pixels.
         assert!(cache.prepare_renderer_replay(&live).is_err());
+    }
+
+    #[test]
+    fn replay_rejects_replaced_pixels_in_the_same_geometry() {
+        let mut layout=RetainedGpuLayout::default();
+        layout.update_buffer(1,2,2).unwrap();
+        let mut cache=ConfirmedShmRecovery::default();
+        let source=|value| {
+            let bytes=[value;16];
+            crate::owned_shm::copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+                BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap()
+        };
+        cache.confirm_shm(1,&layout,source(23)).unwrap();
+        let plan=cache.prepare_renderer_replay(&layout).unwrap();
+        cache.validate_renderer_replay(&plan).unwrap();
+        cache.confirm_shm(1,&layout,source(37)).unwrap();
+        assert_eq!(cache.validate_renderer_replay(&plan),Err("stale confirmed SHM replay plan"));
+        cache.validate_renderer_replay(&cache.prepare_renderer_replay(&layout).unwrap()).unwrap();
+        cache.confirm_dmabuf(1,&layout).unwrap();
+        assert!(cache.validate_renderer_replay(&plan).is_err());
     }
 
     #[test]
