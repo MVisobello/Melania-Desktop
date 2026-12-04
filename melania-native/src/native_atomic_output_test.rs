@@ -2,7 +2,8 @@
 //! request. Preserve the existing connector bindings; when requested,
 //! attach temporary blobs for exact, advertised candidate modes and test
 //! complete unrotated plane geometry with caller-owned trial framebuffers.
-//! This never applies a mode, releases a client buffer, or tests rollback.
+//! The only applying entry point is the isolated QEMU mode preview;
+//! ordinary preflight paths never apply a mode or release a client buffer.
 
 use std::{collections::BTreeSet,error::Error,os::fd::AsFd};
 use drm::{ClientCapability,Device as _,control::{
@@ -79,7 +80,7 @@ impl Drop for TrialModeBlobs<'_> {
 pub fn test_active_targets(
     card:&DrmDeviceFd,targets:&[ActiveTarget],guard:impl FnMut()->Result<(),String>,
 )->Result<usize,Box<dyn Error>> {
-    test_targets(card,targets,&[],guard)
+    Ok(test_targets(card,targets,&[],false,guard)?.0)
 }
 
 /// A subset of active connectors may request a different resolution or
@@ -89,13 +90,54 @@ pub fn test_proposed_modes(
     guard:impl FnMut()->Result<(),String>,
 )->Result<usize,Box<dyn Error>> {
     if desired.is_empty() {return Err("no proposed DRM output modes".into());}
-    test_targets(card,targets,desired,guard)
+    Ok(test_targets(card,targets,desired,false,guard)?.0)
+}
+
+/// Used only by the standalone, libseat/udev-gated disposable QEMU
+/// transaction. TEST_ONLY and the commit share the same request and owned
+/// mode blob. The event proves presentation only after live readback.
+pub(crate) fn apply_qemu_mode(
+    card:&DrmDeviceFd,target:ActiveTarget,mode:Mode,guard:impl FnMut()->Result<(),String>,
+)->Result<u32,Box<dyn Error>> {
+    let desired=[(target.route.connector,mode)];
+    test_targets(card,&[target],&desired,true,guard)?.1
+        .ok_or_else(||"missing atomic modeset vblank".into())
+}
+
+pub(crate) fn read_orientation(
+    card:&DrmDeviceFd,route:ActiveOutputRoute,
+)->Result<crate::native_mode_preview::OutputOrientation,Box<dyn Error>> {
+    use crate::native_mode_preview::OutputOrientation::*;
+    let plane=primary_plane(card,route,&card.plane_handles()?)?;
+    match find_property(card,plane,b"rotation")?.map_or(1,|(_,value)|value) {
+        1=>Ok(Normal),2=>Ok(Degrees90),4=>Ok(Degrees180),8=>Ok(Degrees270),
+        _=>Err("unsupported primary plane rotation/reflection state".into()),
+    }
+}
+
+fn primary_plane(
+    card:&DrmDeviceFd,route:ActiveOutputRoute,planes:&[drm::control::plane::Handle],
+)->Result<drm::control::plane::Handle,Box<dyn Error>> {
+    if planes.is_empty() || planes.len()>MAX_PLANES {
+        return Err("invalid DRM plane inventory for atomic output test".into());
+    }
+    let mut primary=None;
+    for &plane in planes {
+        let state=card.get_plane(plane)?;
+        if state.crtc()!=Some(route.crtc) ||
+            state.framebuffer()!=Some(route.original_fb) {continue;}
+        if get_property(card,plane,b"type")?.1!=PlaneType::Primary as u64 {continue;}
+        if primary.replace(plane).is_some() {
+            return Err("multiple primary planes matched one output".into());
+        }
+    }
+    primary.ok_or_else(||"no active matching primary plane for atomic framebuffer test".into())
 }
 
 fn test_targets(
     card:&DrmDeviceFd,targets:&[ActiveTarget],desired:&[(connector::Handle,Mode)],
-    mut guard:impl FnMut()->Result<(),String>,
-)->Result<usize,Box<dyn Error>> {
+    apply:bool,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(usize,Option<u32>),Box<dyn Error>> {
     guard()?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     // This changes the descriptor's supported ioctl API, not output state.
@@ -146,17 +188,7 @@ fn test_targets(
         if mode_blob==0 || active!=1 {
             return Err("atomic test cannot reuse a missing or inactive mode".into());
         }
-        let mut primary=None;
-        for &plane in &planes {
-            let state=card.get_plane(plane)?;
-            if state.crtc()!=Some(route.crtc) ||
-                state.framebuffer()!=Some(route.original_fb) {continue;}
-            if get_property(card,plane,b"type")?.1!=PlaneType::Primary as u64 {continue;}
-            if primary.replace(plane).is_some() {
-                return Err("multiple primary planes matched one output".into());
-            }
-        }
-        let plane=primary.ok_or("no active matching primary plane for atomic framebuffer test")?;
+        let plane=primary_plane(card,route,&planes)?;
         let (fb_prop,front)=get_property(card,plane,b"FB_ID")?;
         if front!=u64::from(u32::from(route.original_fb)) {
             return Err("primary plane changed framebuffer before test".into());
@@ -195,8 +227,7 @@ fn test_targets(
     guard()?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     // One kernel request for all CRTCs, never per-output commits.
-    card.atomic_commit(AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,request)?;
-    blobs.close()?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,request.clone())?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     guard()?;
     let (after,after_modes)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
@@ -206,5 +237,19 @@ fn test_targets(
     }
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     guard()?;
-    Ok(targets.len())
+    let vblank=if apply {
+        let [target]=targets else {return Err("QEMU preview requires one real CRTC".into());};
+        let crtc=target.route.crtc;
+        let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
+        router.bind_active_crtcs(&[crtc])?;
+        card.atomic_commit(AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::ALLOW_MODESET,request)?;
+        router.arm_flip(crtc)?;
+        let frame=crate::native_drm_flip::wait_for_kms_page_flip_routed(
+            card,crtc,std::time::Duration::from_secs(3),&mut router)?;
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Some(frame)
+    } else {None};
+    blobs.close()?;
+    Ok((targets.len(),vblank))
 }

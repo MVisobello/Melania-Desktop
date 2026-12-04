@@ -46,7 +46,7 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     guest_arg=--direct-shm-only
     vm_timeout=850
     proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
-    focused=$proof ;;
+    focused=MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true ;;
   gbm-shm-idle-vt)
     guest_arg=--gbm-shm-idle-vt-only
     vm_timeout=850

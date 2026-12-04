@@ -991,6 +991,53 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
     Ok(())
 }
 
+/// Standalone real modeset/timeout, with the same fail-closed dedicated
+/// QEMU and libseat gates as the other native GPU diagnostics.
+fn experimental_qemu_mode_preview()->Result<(),Box<dyn Error>> {
+    assert_dedicated_console();
+    assert_qemu_test_guest();
+    if env::var("MELANIA_NATIVE_VM_MODE_PREVIEW").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
+        blocked("explicit MELANIA_NATIVE_VM_MODE_PREVIEW=YES_DISPOSABLE_QEMU required");
+    }
+    let (mut session,notifier)=LibSeatSession::new()?;
+    let udev=UdevBackend::new(session.seat())?;
+    let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
+        udev.device_list().map(|(id,path)|(id as u64,path.to_path_buf())));
+    let path=watch.single_primary_card().map_err(|error|
+        format!("mode preview primary DRM discovery: {error:?}"))?.to_path_buf();
+    let mut valid=session.is_active();
+    let mut events=calloop::EventLoop::<bool>::try_new()?;
+    events.handle().insert_source(notifier,|event,_,valid|{
+        if matches!(event,SessionEvent::PauseSession) {*valid=false;}
+    })?;
+    events.handle().insert_source(udev,|_event,_,valid|*valid=false)?;
+    events.dispatch(Some(Duration::ZERO),&mut valid)?;
+    if !valid || !session.is_active() {
+        return Err("mode preview requires an active stable libseat epoch".into());
+    }
+    let fd=session.open(&path,OFlags::RDWR|OFlags::CLOEXEC|OFlags::NOCTTY|OFlags::NONBLOCK)?;
+    let result=(||->Result<(),Box<dyn Error>> {
+        let node=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(&path,&fd,None)?;
+        melania_native::native_gbm_scanout::qemu_timed_mode_preview(fd.try_clone()?,||{
+            events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
+            if !valid || !session.is_active() {
+                valid=false;
+                return Err("mode preview libseat/udev epoch revoked".into());
+            }
+            if let Err(error)=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &path,&fd,Some(node)) {
+                valid=false;
+                return Err(error.to_string());
+            }
+            Ok(())
+        })
+    })();
+    session.close(fd)?;
+    result?;
+    println!("NATIVE_SESSION_READY=false");
+    Ok(())
+}
+
 /// One short-lived atomic TEST_ONLY and offscreen GLES frame on QEMU/vkms.
 /// No frame is submitted to a scanout plane, even if all checks pass.
 fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
@@ -1172,6 +1219,12 @@ fn main() {
         [flag] if flag=="--experimental-offscreen" =>{
             if let Err(error)=experimental_drm(true,false){
                 eprintln!("Melania native stage6 offscreen: {error}");
+                std::process::exit(1);
+            }
+        }
+        [flag] if flag=="--experimental-qemu-mode-preview" =>{
+            if let Err(error)=experimental_qemu_mode_preview() {
+                eprintln!("Melania VM mode preview: {error}");
                 std::process::exit(1);
             }
         }

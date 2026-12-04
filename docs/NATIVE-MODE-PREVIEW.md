@@ -20,3 +20,16 @@ refresh and orientation changes over the complete set of affected CRTCs.
 
 The policy has no display-settings UI or actual modeset hook yet. Passing its
 unit tests does not certify resolution changes or rotation on real hardware.
+
+### Disposable KMS acceptance probe
+
+`--experimental-qemu-mode-preview` is gated to a dedicated disposable QEMU
+console and one stable, unrotated output. It pins two GPU-rendered,
+mode-sized framebuffers, tests the full atomic request, presents a different
+advertised size, and starts the 50-second monotonic window only after the
+matching DRM event and full timing/FB/route readback. It then tests and
+presents the original mode, requiring a new DRM event and readback, and
+restores the original console before releasing the libseat descriptor.
+The focused guest measures the actual elapsed time. This does not expose
+a Settings dialog, prove an interactive Keep action, rotate outputs, or
+cover multi-monitor and physical GPU behavior.
