@@ -1007,8 +1007,15 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
 
 # Stage105c: prepare on the active VT, then genuinely switch away/back
 # while keeping the same SHM client and its xdg_toplevel alive. This does
-# not certify teardown safety for an unsolicited VT or GPU removal.
+# not certify GPU removal or arbitrary in-flight VT loss. The separate
+# idle-loss variant exercises real libseat disable with no prepare signal.
 run_prepared_vt_probe() (
+  local vt_mode="${1:-prepared}" opt_in
+  case "$vt_mode" in
+    prepared) opt_in=YES_DISPOSABLE_QEMU ;;
+    idle-loss) opt_in=IDLE_LOSS_DISPOSABLE_QEMU ;;
+    *) fatal 'unknown_QEMU_VT_case' ;;
+  esac
   local continuous_server=/mnt/melania-native/melania-native
   local continuous_client=/mnt/melania-native/melania-continuous-client
   [[ -x "$continuous_server" && -x "$continuous_client" ]] ||
@@ -1047,7 +1054,7 @@ run_prepared_vt_probe() (
   MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
   MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
-  MELANIA_NATIVE_PREPARED_VT=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PREPARED_VT="$opt_in" \
     "$continuous_server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
   server_pid=$!
   await_prepared server '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=.+$' ||
@@ -1061,13 +1068,20 @@ run_prepared_vt_probe() (
   client_pid=$!
   await_prepared client '^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=1$' ||
     fatal 'prepared_vt_missing_initial_client_scanout'
-  kill -USR1 "$server_pid"
-  await_prepared server '^MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true$' ||
-    fatal 'prepared_vt_rollback_did_not_finish_on_original_vt'
+  if [[ "$vt_mode" == prepared ]]; then
+    kill -USR1 "$server_pid"
+    await_prepared server '^MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true$' ||
+      fatal 'prepared_vt_rollback_did_not_finish_on_original_vt'
+  fi
   left_vt=1
   switch_prepared_vt 2 || fatal 'prepared_vt_kernel_switch_away_failed'
-  await_prepared server '^MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true$' ||
-    fatal 'prepared_vt_no_libseat_disable'
+  if [[ "$vt_mode" == prepared ]]; then
+    await_prepared server '^MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true$' ||
+      fatal 'prepared_vt_no_libseat_disable'
+  else
+    await_prepared server '^MELANIA_NATIVE_IDLE_VT_LOST_MASTER_AND_RELEASED=true$' ||
+      fatal 'idle_vt_no_real_master_loss_and_release'
+  fi
   if grep -Fqx 'MELANIA_NATIVE_PREPARED_VT_FRESH_ROUTE_VERIFIED=true' "$dir/server.log"; then
     fatal 'prepared_vt_reacquired_before_switch_back'
   fi
@@ -1085,17 +1099,28 @@ run_prepared_vt_probe() (
   wait "$server_pid" || fatal 'prepared_vt_final_rollback_failed'
   server_pid=''
   verify_persistent_exit_order "$dir/server.log"
-  awk '
+  awk -v mode="$vt_mode" '
     /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=1 / {a=NR}
     /^MELANIA_NATIVE_PREPARED_VT_ROLLBACK_RELEASED=true$/ {b=NR}
     /^MELANIA_NATIVE_PREPARED_VT_PAUSE_OBSERVED=true$/ {p=NR}
+    /^MELANIA_NATIVE_IDLE_VT_PAUSE_OBSERVED=true$/ {s=NR}
+    /^MELANIA_NATIVE_IDLE_VT_LOST_MASTER_AND_RELEASED=true$/ {l=NR}
+    /^MELANIA_RUST_KMS_RESTORE_VERIFIED=true$/ && !o {o=NR}
     /^MELANIA_NATIVE_PREPARED_VT_FRESH_ROUTE_VERIFIED=true$/ {f=NR}
     /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 / {r=NR}
     /^MELANIA_NATIVE_PREPARED_VT_RETAINED_SCANOUT=true$/ {v=NR}
     /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=3 / {c=NR}
-    END {exit !(a && a<b && b<p && p<f && f<r && r<v && v<c)}
-  ' "$dir/server.log" || fatal 'prepared_vt_kernel_and_client_receipts_out_of_order'
-  report 'MELANIA_QEMU_PREPARED_VT_SHM_ROUNDTRIP_PASS=true'
+    END {
+      positive=(mode=="prepared" && !s && !l && a<o && o<b && b<p && p<f)
+      lost=(mode=="idle-loss" && !b && !p && a<s && s<l && l<f && c<o)
+      exit !(a && (positive || lost) && f<r && r<v && v<c)
+    }
+  ' "$dir/server.log" || fatal 'VT_kernel_and_client_receipts_out_of_order'
+  if [[ "$vt_mode" == prepared ]]; then
+    report 'MELANIA_QEMU_PREPARED_VT_SHM_ROUNDTRIP_PASS=true'
+  else
+    report 'MELANIA_QEMU_IDLE_VT_SHM_ROUNDTRIP_PASS=true'
+  fi
 )
 
 
@@ -1118,7 +1143,7 @@ file "$binary" || true
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
-      "${1:-}" == --prepared-vt-only ]]; then
+      "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1131,6 +1156,9 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   if [[ "$1" == --prepared-vt-only ]]; then
     run_prepared_vt_probe
     report 'MELANIA_QEMU_FOCUSED_PREPARED_VT_PASS=true'
+  elif [[ "$1" == --idle-vt-only ]]; then
+    run_prepared_vt_probe idle-loss
+    report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
   elif [[ "$1" == --persistent-shm-resize-only ]]; then
     run_persistent_resize_probe shm
   elif [[ "$1" == --persistent-dma-resize-only ]]; then
