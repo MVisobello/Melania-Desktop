@@ -249,6 +249,7 @@ struct BridgeState {
     // real SIGINT/SIGTERM, then drain ACKs and restore the owned CRTC.
     persistent_kms_mode:bool,
     persistent_shutdown_requested:bool,
+    persistent_shutdown_signal:Arc<AtomicBool>,
     continuous_worker:Option<ContinuousKmsWorker>,
     // Keep one pending wl_shm buffer per real client surface, not globally.
     continuous_inflight:Option<(PlannedSceneFrame,Vec<(WlSurface,wl_buffer::WlBuffer)>)>,
@@ -481,9 +482,16 @@ impl BridgeState {
         result
     }
 
+    // calloop can deliver input after the signal handler fires but before
+    // the outer loop enters its drain. Use the same latch at work admission.
+    // Once a job has been admitted, drain still requires its real KMS ACK.
+    fn persistent_stop_pending(&self)->bool {
+        self.persistent_shutdown_requested || self.persistent_shutdown_signal.load(Ordering::Relaxed)
+    }
+
     fn try_submit_continuous_frame(&mut self)->Result<(),Box<dyn Error>> {
         if !self.continuous_kms_mode || self.continuous_inflight.is_some()
-            || self.persistent_shutdown_requested {
+            || self.persistent_stop_pending() {
             return Ok(());
         }
         // A fresh frame must originate from the currently active libseat
@@ -4843,7 +4851,7 @@ fn bounded_v120(value:Option<f64>)->Option<i32> {
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Continue dispatching seat/udev events during shutdown, not user input.
     // No new WM action or pixel request may race the final KMS receipt.
-    if state.persistent_shutdown_requested {return;}
+    if state.persistent_stop_pending() {return;}
     if state.prepared_vt.blocks_input() {return;}
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
@@ -5716,6 +5724,7 @@ fn stage_embedded_kms(
 }
 
 pub fn run() -> Result<(),Box<dyn Error>> {
+    let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
     let prepared_vt_enabled=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -5803,6 +5812,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         persistent_kms_mode:std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         persistent_shutdown_requested:false,
+        persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
         continuous_presentation_token:None,
         continuous_submission_failure:Default::default(),
@@ -6113,7 +6123,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if state.prepared_vt!=PreparedVt::Off {
                 state.prepared_vt=PreparedVt::Failed;
             }
-            let canceled_drain=state.persistent_shutdown_requested &&
+            let canceled_drain=state.persistent_stop_pending() &&
                 state.continuous_inflight.is_some();
             // Revoke BEFORE KMS transport teardown. The outer error branch
             // joins the presenter, attempts CRTC rollback and calls libseat
@@ -6335,7 +6345,6 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     }
     // Never register native login or run outside the existing disposable
     // VM + dedicated VT guard in main.rs/receiver.
-    let shutdown_flag=Arc::new(AtomicBool::new(false));
     let prepare_vt=Arc::new(AtomicBool::new(false));
     if prepared_vt_enabled {
         if !persistent_kms || !integrated_kms || client_dmabuf_probe ||
@@ -6581,11 +6590,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         events.dispatch(Some(Duration::from_millis(12)),&mut state)?;
         state.continuous_submission_failure.check()?;
+        // The drain re-dispatches seat/udev and validates the real lease
+        // before consuming any ACK. Do not process new Wayland work first.
+        if state.persistent_stop_pending() {break;}
         if prepared_vt_enabled {
-            if shutdown_flag.load(Ordering::Relaxed) {
-                if state.prepared_vt.blocks_input() {return Err("prepared VT interrupted".into());}
-                break;
-            }
             if state.prepared_vt==PreparedVt::Failed ||
                vt_deadline.is_some_and(|deadline| Instant::now()>=deadline) {
                 return Err("prepared VT transition was revoked or timed out".into());
@@ -6736,6 +6744,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         display.dispatch_clients(&mut state)?;
         state.continuous_submission_failure.check()?;
+        if state.persistent_stop_pending() {break;}
         state.poll_explicit_acquires()?;
         // The old USB keyboard/pointer smoke exit predicate does not apply to
         // this real IME probe. Wait for the single kernel-authenticated IME
@@ -6769,6 +6778,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // Even a missing worker must not hide an error raised in an IPC,
         // input, or delayed explicit-acquire commit callback.
         state.continuous_submission_failure.check()?;
+        if state.persistent_stop_pending() {break;}
         if state.async_kms_mode && state.async_stream.is_some() {
             state.poll_async_kms()?;
         }

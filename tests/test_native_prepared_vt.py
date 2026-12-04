@@ -28,6 +28,14 @@ class NativePreparedVtTest(unittest.TestCase):
                 'wait "$client_pid"', "CONTINUOUS_CLIENT_ACKED=2")
         self.assertIn("MELANIA_QEMU_PREPARED_VT_SHM_ROUNDTRIP_PASS", HOST)
 
+    def test_guest_client_uses_supported_budget_and_same_case_in_both_runs(self):
+        fixture = GUEST.split("run_prepared_vt_probe() (", 1)[1].split(
+            "MELANIA_QEMU_PREPARED_VT_SHM_ROUNDTRIP_PASS=true", 1)[0]
+        self.assertIn("MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES=12", fixture)
+        self.assertNotRegex(fixture, r"CONTINUOUS_CLIENT_FRAMES=2\b")
+        self.assertIn('if [[ "$1" == --prepared-vt-only ]]; then\n    run_prepared_vt_probe', GUEST)
+        self.assertIn("\nrun_prepared_vt_probe\n\n# Stage48", GUEST)
+
     def test_fresh_scanout_is_required_before_input_thaw(self):
         ordered(BRIDGE.split("if state.prepared_vt==PreparedVt::Reacquire", 1)[1],
                 "OwnedSeatCard::acquire", "read_vt_route(&owner)",

@@ -27,6 +27,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_FOCUSED_PERSISTENT_DMA_RESIZE_PASS=true
     focused=$proof ;;
+  prepared-vt)
+    guest_arg=--prepared-vt-only
+    vm_timeout=850
+    proof=MELANIA_QEMU_PREPARED_VT_SHM_ROUNDTRIP_PASS=true
+    focused=MELANIA_QEMU_FOCUSED_PREPARED_VT_PASS=true ;;
   *) echo 'Unknown focused GPU mode' >&2; exit 78 ;;
 esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,6 +39,9 @@ native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
 payload=("melania-native=$native" "melania-continuous-client=$client")
+if [[ "$guest_arg" == --prepared-vt-only ]]; then
+  payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
+fi
 if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persistent-dma-resize-only ]]; then
   resize_client="$root/target/debug/qemu-authenticated-resize-client"
   [[ -x "$resize_client" ]] || { echo 'Build authenticated resize client first' >&2; exit 78; }
