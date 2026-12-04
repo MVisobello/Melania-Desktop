@@ -194,6 +194,7 @@ struct BridgeState {
     // No linux-dmabuf global exists unless the isolated QEMU bridge has
     // independently acquired a real, active libseat-owned GBM/EGL renderer.
     dmabuf:DmabufState,
+    client_dmabuf_global:Option<DmabufGlobal>,
     explicit_syncobj:Option<DrmSyncobjState>,
     explicit_acquires:Vec<(Client,WaylandAcquireGate,Instant)>,
     explicit_release:Option<(wl_buffer::WlBuffer,DrmSyncPoint)>,
@@ -3131,6 +3132,14 @@ impl BridgeState {
 /// No old EGL import may outlive VT pause or GPU hotplug, even if a Wayland
 /// client never explicitly destroys its protocol buffer.
 fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
+    if let Some(global)=state.client_dmabuf_global.take() {
+        // Disable first so registries stop advertising the revoked importer.
+        // Leave the disabled entry to the display's teardown: existing
+        // dmabuf/params objects can still issue requests, but their old
+        // global handle must never authorize imports into another renderer.
+        state.dmabuf.disable_global::<BridgeState>(&state.display_handle,&global);
+        println!("MELANIA_NATIVE_CLIENT_DMABUF_GPU_GLOBAL_REVOKED=true");
+    }
     state.native_x11_resize=None;
     state.native_x11_mode_pending=None;
     state.native_x11_mode_inflight=None;
@@ -3165,12 +3174,13 @@ impl DmabufHandler for BridgeState {
     fn dmabuf_state(&mut self)->&mut DmabufState {&mut self.dmabuf}
 
     fn dmabuf_imported(
-        &mut self,_global:&DmabufGlobal,dmabuf:Dmabuf,notifier:ImportNotifier
+        &mut self,global:&DmabufGlobal,dmabuf:Dmabuf,notifier:ImportNotifier
     ) {
         // A client requesting a wl_buffer is NOT permission to render or
         // release it. Only the real live EGL device of this libseat epoch
         // can import a texture. No source-buffer/KMS frame callback here.
-        if !self.lifecycle.seat_active() ||
+        if self.client_dmabuf_global.as_ref()!=Some(global) ||
+           !self.lifecycle.seat_active() ||
            self.native_presentation_guard.ticket(true).is_none() ||
            self.client_dmabuf_imports.len()>=melania_native::native_client_dmabuf::MAX_CLIENT_IMPORTS {
             notifier.failed();
@@ -5958,6 +5968,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         native_x11_mode_pending:None,native_x11_mode_inflight:None,
         shm:ShmState::new::<BridgeState>(&handle,vec![]),
         dmabuf:DmabufState::new(),
+        client_dmabuf_global:None,
         explicit_syncobj:None,explicit_acquires:Vec::new(),explicit_release:None,
         explicit_sync_error:None,explicit_release_count:0,
         client_dmabuf_renderer:None,
@@ -6698,8 +6709,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if formats.is_empty() {
                 return Err("real libseat GPU advertises no supported packed-RGB DMA-BUF import formats".into());
             }
-            state.dmabuf.create_global::<BridgeState>(&handle,formats);
             state.client_dmabuf_renderer=Some(renderer);
+            state.client_dmabuf_global=Some(state.dmabuf.create_global::<BridgeState>(&handle,formats));
             println!("MELANIA_NATIVE_QEMU_CLIENT_DMABUF_GPU_GLOBAL_READY=true");
             if explicit_sync_probe {
                 let sync_fd=owner.duplicate_live_fd()?;
