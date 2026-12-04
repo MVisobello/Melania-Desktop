@@ -35,7 +35,7 @@ class NativeAtomicOutputTest(unittest.TestCase):
 
     def test_live_retained_frame_preflight_does_not_modeset(self):
         stage = GBM.split("fn qemu_test_retained_mode_frame(", 1)[1].split(
-            "/// Render retained, desktop-global logical textures", 1)[0]
+            "fn qemu_roundtrip_retained_mode_frame(", 1)[0]
         self.assertIn("route.original_fb!=front", stage)
         self.assertIn("lease.prepare_mode_scenes", stage)
         self.assertLess(stage.index("drop(lease)"), stage.index("renderer.bind"))
@@ -44,6 +44,21 @@ class NativeAtomicOutputTest(unittest.TestCase):
         for forbidden in ("atomic::apply_qemu_mode", ".page_flip(", ".set_crtc("):
             self.assertNotIn(forbidden, stage)
         self.assertIn("MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2", GUEST)
+
+    def test_embedded_roundtrip_checks_both_real_receipts_before_wayland_ack(self):
+        step = GBM.split("fn qemu_roundtrip_retained_mode_frame(", 1)[1].split(
+            "/// Render retained, desktop-global logical textures", 1)[0]
+        self.assertEqual(step.count("atomic::apply_qemu_mode("), 2)
+        for marker in ("route.original_encoder!=before.original_encoder", "route.original_fb!=expected_fb",
+                       "timings[0].mode!=expected_mode", "atomic::read_orientation(card,route)",
+                       "return match cleanup"):
+            self.assertIn(marker, step)
+        apply = step.index("atomic::apply_qemu_mode(")
+        restore = step.index("atomic::apply_qemu_mode(", apply + 1)
+        self.assertLess(apply, step.index("let active=read_live(candidate,candidate_mode)?", apply))
+        self.assertLess(restore, step.index("read_live(before.original_fb,before_mode)?", restore))
+        self.assertIn("test<apply && apply<restore && restore<pass && pass<ack", GUEST)
+        self.assertIn("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU", GUEST)
 
     def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):
         preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]
