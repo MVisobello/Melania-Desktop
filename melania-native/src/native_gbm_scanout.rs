@@ -2583,11 +2583,19 @@ fn qemu_test_retained_mode_frame(
     if original_bytes.checked_add(candidate_bytes).is_none_or(|bytes|bytes>96*1024*1024) {
         return Err("retained mode roundtrip exceeds combined scanout budget".into());
     }
-    let mut prepare=||->Result<_,Box<dyn Error>> {
-        let mut buffer=allocator.create_buffer(w as u32,h as u32,Fourcc::Argb8888,&[Modifier::Linear])?;
+    let mut allocate=||->Result<_,Box<dyn Error>> {
+        let buffer=allocator.create_buffer(w as u32,h as u32,Fourcc::Argb8888,&[Modifier::Linear])?;
         let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+        Ok((buffer,fb))
+    };
+    let (mut candidate_bo,candidate_fb)=allocate()?;
+    // Pin the pair of candidate BO identities now, but render the second
+    // slot only after the kernel confirms the first slot is scanning out
+    // in the new mode. The same renderer and retained scene remain live.
+    let mut continued=if mode_receipts.is_some() {Some(allocate()?)} else {None};
+    let mut draw=|buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf|->Result<(),Box<dyn Error>> {
         {
-            let mut target=renderer.bind(&mut buffer)?;
+            let mut target=renderer.bind(buffer)?;
             let mut frame=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
             let bg=Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0);
             frame.clear(bg,&[Rectangle::from_size((w,h).into())])?;
@@ -2619,12 +2627,9 @@ fn qemu_test_retained_mode_frame(
                 }
             }
         }
-        Ok((buffer,fb))
+        Ok(())
     };
-    let (_candidate_bo,candidate_fb)=prepare()?;
-    // The existing two old-mode BOs stay pinned for exact restoration.
-    // Allocate a second complete candidate frame only in the roundtrip.
-    let continued=if mode_receipts.is_some() {Some(prepare()?)} else {None};
+    draw(&mut candidate_bo)?;
     let framebuffer=*candidate_fb.as_ref();
     guard()?;
     let (unchanged,readback)=inspect_stable_active_outputs_with_timings(card)?;
@@ -2636,9 +2641,9 @@ fn qemu_test_retained_mode_frame(
     if let Some((epoch,receipts))=mode_receipts {
         // Both swapchains remain pinned through this scope, even during
         // the second candidate flip and guarded failure cleanup.
-        let (_,next_fb)=continued.as_ref().ok_or("missing second candidate BO")?;
+        let (next_bo,next_fb)=continued.as_mut().ok_or("missing second candidate BO")?;
         let receipt=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,
-            [framebuffer,*next_fb.as_ref()],mode,*epoch,receipts,&mut guard)?;
+            [framebuffer,*next_fb.as_ref()],mode,*epoch,receipts,||draw(next_bo),&mut guard)?;
         receipts.try_send(crate::native_mode_preview::ModeTransitionNotice::Restored(receipt))
             .map_err(|_|"retained mode receipt channel closed or full")?;
     }
@@ -2653,6 +2658,7 @@ fn qemu_roundtrip_retained_mode_frame(
     before_mode:drm::control::Mode,candidates:[framebuffer::Handle;2],candidate_mode:drm::control::Mode,
     epoch:crate::native_presentation_guard::PresentationToken,
     notices:&std::sync::mpsc::SyncSender<crate::native_mode_preview::ModeTransitionNotice<drm::control::Mode>>,
+    render_non_front:impl FnOnce()->Result<(),Box<dyn Error>>,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<crate::native_mode_preview::ModeRoundtripReceipt<drm::control::Mode>,Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
@@ -2696,6 +2702,15 @@ fn qemu_roundtrip_retained_mode_frame(
         guard()?;
         let active=read_live(candidate,candidate_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb={} vblank={vblank}",u32::from(candidate));
+        // The second slot is still off screen. This is a new GPU render
+        // (including finish and both window pixel checks) after modesetting,
+        // not a page flip of a second image drawn at the old mode.
+        guard()?;
+        render_non_front()?;
+        guard()?;
+        read_live(candidate,candidate_mode)?;
+        println!("MELANIA_NATIVE_RETAINED_MODE_RENDERED_WHILE_ACTIVE fb={} front={}",
+            u32::from(next),u32::from(candidate));
         // Prove the new mode can advance its own swapchain, not merely
         // hold the original atomic modeset framebuffer on screen.
         let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();

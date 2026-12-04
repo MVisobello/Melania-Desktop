@@ -669,13 +669,15 @@ run_direct_shm_only_probe() (
     awk '
       /^MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=/ {test=NR}
       /^MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {apply=NR; applied=$2; a++}
+      /^MELANIA_NATIVE_RETAINED_MODE_RENDERED_WHILE_ACTIVE fb=[1-9][0-9]* front=[1-9][0-9]*$/ {draw=NR; drawn=$2; front=$3; sub(/^front=/,"fb=",front); g++}
       /^MELANIA_NATIVE_RETAINED_MODE_CONTINUED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {flip=NR; flipped=$2; d++}
       /^MELANIA_NATIVE_WAYLAND_LIVE_MODE=1024x768 refresh_millihz=[1-9][0-9]*$/ {pub=NR}
       /^MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz=[1-9][0-9]*$/ {seen=NR}
       /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
       /^MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true$/ {pass=NR; p++}
       /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ {ack=NR; f++}
-      END {exit !(test && a==1 && d==1 && r==1 && p==1 && f==1 &&
+      END {exit !(test && a==1 && d==1 && r==1 && p==1 && f==1 && g==1 &&
+                  apply<draw && draw<flip && drawn==flipped && front==applied &&
                   applied!=restored && applied!=flipped && flipped!=restored &&
                   test<apply && apply<flip && flip<restore && restore<pass && pass<ack &&
                   flip<pub && pub<seen && seen<restore)}
