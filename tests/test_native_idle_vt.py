@@ -13,7 +13,7 @@ class IdleVtTest(unittest.TestCase):
         self.assertIn("state.continuous_inflight.is_none()", transition.split("PreparedVt::IdleRevoked", 1)[0])
         self.assertIn("state.continuous_client_ledger.waiting_len()==0", transition.split("PreparedVt::IdleRevoked", 1)[0])
         retire = BRIDGE.split("if state.prepared_vt==PreparedVt::IdleRevoked", 1)[1]
-        self.assertLess(retire.index("Err(EmbeddedKmsFailure::CpuMasterRevoked)"), retire.index("owner.release()?;"))
+        self.assertLess(retire.index("Err(EmbeddedKmsFailure::DrmMasterRevoked)"), retire.index("owner.release()?;"))
         self.assertIn("Ok(())=>return Err", retire.split("owner.release()?;", 1)[0])
         reopen = retire.split("if state.prepared_vt==PreparedVt::Reacquire", 1)[1].split(
             "PreparedVt::FirstScanout", 1)[0]
