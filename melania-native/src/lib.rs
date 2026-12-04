@@ -58,6 +58,7 @@ pub mod native_drm_master;
 pub mod native_gpu_watch;
 pub mod native_output_dispatch;
 pub mod native_mode_preview;
+pub mod native_atomic_output_test;
 pub mod native_kms_scanout;
 pub mod native_drm_flip;
 pub mod native_output_topology;
