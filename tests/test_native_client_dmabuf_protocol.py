@@ -48,6 +48,17 @@ class QemuClientDmabufProtocol(unittest.TestCase):
         self.assertIn("NATIVE_SESSION_READY=false", MAIN)
         self.assertNotIn("NATIVE_SESSION_READY=true", setup)
 
+    def test_revocation_disables_the_advertisement_and_rejects_old_params(self):
+        revoke=BRIDGE.split("fn revoke_client_dmabuf_gpu(",1)[1].split("impl BufferHandler",1)[0]
+        self.assertLess(revoke.index("state.client_dmabuf_global.take()"),
+                        revoke.index("state.dmabuf.disable_global::<BridgeState>"))
+        self.assertLess(revoke.index("state.dmabuf.disable_global::<BridgeState>"),
+                        revoke.index("state.client_dmabuf_renderer.take()"))
+        self.assertNotIn("destroy_global",revoke)
+        callback=BRIDGE.split("fn dmabuf_imported(",1)[1].split("impl DrmSyncobjHandler",1)[0]
+        self.assertLess(callback.index("self.client_dmabuf_global.as_ref()!=Some(global)"),
+                        callback.index("import_client_dmabuf(renderer,&dmabuf)"))
+
     def test_gpu_import_is_real_untrusted_fd_with_bounded_memory(self):
         for marker in (
             "MAX_CLIENT_BUFFER_BYTES:usize=16*1024*1024",
