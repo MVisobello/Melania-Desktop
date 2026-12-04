@@ -2638,8 +2638,9 @@ fn qemu_test_retained_mode_frame(
         // the second candidate flip and guarded failure cleanup.
         let (_,next_fb)=continued.as_ref().ok_or("missing second candidate BO")?;
         let receipt=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,
-            [framebuffer,*next_fb.as_ref()],mode,*epoch,&mut guard)?;
-        receipts.try_send(receipt).map_err(|_|"retained mode receipt channel closed or full")?;
+            [framebuffer,*next_fb.as_ref()],mode,*epoch,receipts,&mut guard)?;
+        receipts.try_send(crate::native_mode_preview::ModeTransitionNotice::Restored(receipt))
+            .map_err(|_|"retained mode receipt channel closed or full")?;
     }
     Ok(())
 }
@@ -2651,10 +2652,11 @@ fn qemu_roundtrip_retained_mode_frame(
     card:&DrmDeviceFd,before:crate::native_output_topology::ActiveOutputRoute,
     before_mode:drm::control::Mode,candidates:[framebuffer::Handle;2],candidate_mode:drm::control::Mode,
     epoch:crate::native_presentation_guard::PresentationToken,
+    notices:&std::sync::mpsc::SyncSender<crate::native_mode_preview::ModeTransitionNotice<drm::control::Mode>>,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<crate::native_mode_preview::ModeRoundtripReceipt<drm::control::Mode>,Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
-        native_mode_preview::{ModeReadback,ModeRoundtripReceipt,OutputOrientation},
+        native_mode_preview::{ModeReadback,ModeRoundtripReceipt,ModeTransitionNotice,OutputOrientation},
         native_output_topology::inspect_stable_active_outputs_with_timings};
     let read_live=|expected_fb,expected_mode| {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -2678,6 +2680,12 @@ fn qemu_roundtrip_retained_mode_frame(
         before_mode.size()==candidate_mode.size() {
         return Err("retained modeset lacks real distinct candidate and original timings".into());
     }
+    let observe_path=std::env::var_os("MELANIA_QEMU_LIVE_MODE_OBSERVED_SOCKET")
+        .ok_or("missing QEMU live mode observation socket path")?;
+    let observer=std::os::unix::net::UnixDatagram::bind(observe_path)?;
+    observer.set_read_timeout(Some(Duration::from_millis(32)))?;
+    let expected_key=crate::outputs::exact_mode_key(&candidate_mode)
+        .ok_or("invalid exact candidate mode timing")?;
     let snapshot=|route:crate::native_output_topology::ActiveOutputRoute,timing| ModeReadback{
         route:[u32::from(route.connector),u32::from(route.crtc),u32::from(route.original_encoder)],
         framebuffer:u32::from(route.original_fb),timing,orientation:OutputOrientation::Normal,
@@ -2700,6 +2708,32 @@ fn qemu_roundtrip_retained_mode_frame(
         guard()?;
         let continued=read_live(next,candidate_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_CONTINUED=1024x768 fb={} vblank={vblank}",u32::from(next));
+        notices.try_send(ModeTransitionNotice::Candidate{epoch,before:snapshot(before,before_mode),
+            visible:snapshot(continued,candidate_mode)})
+            .map_err(|_|"missing separate candidate mode channel")?;
+        // A private, one-use socket in the disposable fixture lets the
+        // real Wayland client confirm it received wl_output.done while
+        // the candidate FB is still on the same live CRTC. Not a user
+        // request or permission to keep the mode.
+        let deadline=Instant::now()+Duration::from_secs(3);
+        loop {
+            guard()?;
+            read_live(next,candidate_mode)?;
+            if Instant::now()>=deadline {return Err("Wayland client did not observe the live candidate".into());}
+            let mut observed=[0u8;5];
+            match observer.recv(&mut observed) {
+                Ok(4) if observed[..4]==expected_key.refresh_millihz.to_le_bytes()=>{
+                    guard()?;
+                    read_live(next,candidate_mode)?;
+                    break;
+                }
+                Ok(_)=>return Err("unexpected QEMU live mode client observation".into()),
+                Err(error) if matches!(error.kind(),std::io::ErrorKind::WouldBlock|
+                    std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted)=>{},
+                Err(error)=>return Err(error.into()),
+            }
+        }
+        println!("MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz={}",expected_key.refresh_millihz);
         let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:continued,owned_framebuffer:before.original_fb},
             before_mode,&mut guard)?;
         guard()?;

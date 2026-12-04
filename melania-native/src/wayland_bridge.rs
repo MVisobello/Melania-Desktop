@@ -6741,6 +6741,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut vt_direct_plan=None;
     let mut vt_deadline=None;
     let mut mode_roundtrip_rx=None;
+    let mut published_mode_candidate=None;
+    let mut restored_mode_seen=false;
     let mode_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
         .as_deref()==Ok("YES_DISPOSABLE_QEMU");
     if mode_roundtrip && (!integrated_kms || !direct_shm_only || prepared_vt_enabled) {
@@ -7275,21 +7277,54 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.async_kms_mode && state.async_stream.is_some() {
             state.poll_async_kms()?;
         }
-        if state.continuous_kms_mode && state.continuous_worker.is_some() {
-            state.poll_continuous_kms()?;
-        }
-        if state.continuous_frame_count>=2 {
-            if let Some((rx,route,initial_timing))=mode_roundtrip_rx.take() {
-                let receipt=rx.try_recv().map_err(|_|"missing separate retained mode receipt before flush")?;
-                let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
-                let applied=melania_native::outputs::exact_mode_key(&receipt.applied.timing)
-                    .ok_or("invalid retained mode receipt timing")?;
-                if !receipt.matches_session(epoch,route,&initial_timing) ||
-                    (applied.width,applied.height)!=(1024,768) {
-                    return Err("stale or inexact retained mode receipt".into());
+        if let Some((rx,route,initial_timing))=mode_roundtrip_rx.as_ref() {
+            use melania_native::native_mode_preview::{ModeTransitionNotice,OutputOrientation};
+            use std::sync::mpsc::TryRecvError;
+            let ticket=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
+            match rx.try_recv() {
+                Ok(ModeTransitionNotice::Candidate{epoch,before,visible})=>{
+                    let key=melania_native::outputs::exact_mode_key(&visible.timing)
+                        .ok_or("invalid live candidate receipt timing")?;
+                    if restored_mode_seen || published_mode_candidate.is_some() ||
+                        ticket!=Some(epoch) || before.route!=*route || visible.route!=*route ||
+                        before.timing!=*initial_timing || visible.orientation!=OutputOrientation::Normal ||
+                        before.orientation!=OutputOrientation::Normal ||
+                        before.framebuffer==0 || visible.framebuffer==0 || before.framebuffer==visible.framebuffer ||
+                        (key.width,key.height)!=(1024,768) {
+                        return Err("stale or inexact live candidate receipt".into());
+                    }
+                    // Experiment shows wl_output while the DRM mode really
+                    // is active. Worker still holds the ordinary frame 2
+                    // ACK; interactive layout changes are a separate step.
+                    state.output.change_current_state(Some(Mode{
+                        size:(i32::from(key.width),i32::from(key.height)).into(),
+                        refresh:i32::try_from(key.refresh_millihz)?,
+                    }),None,None,None);
+                    published_mode_candidate=Some(visible);
+                    println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE=1024x768 refresh_millihz={}",key.refresh_millihz);
                 }
-                println!("MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true");
+                Ok(ModeTransitionNotice::Restored(receipt))=>{
+                    if restored_mode_seen || published_mode_candidate!=Some(receipt.continued) ||
+                        !receipt.matches_session(ticket,*route,initial_timing) {
+                        return Err("stale or inexact retained mode restoration receipt".into());
+                    }
+                    state.output.change_current_state(Some(advertised_mode),None,None,None);
+                    restored_mode_seen=true;
+                    println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE_RESTORED=1280x800 refresh_millihz={}",advertised_mode.refresh);
+                    println!("MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true");
+                }
+                Err(TryRecvError::Empty)=>{},
+                Err(TryRecvError::Disconnected) if restored_mode_seen=>{},
+                Err(TryRecvError::Disconnected)=>return Err("lost retained mode receipt channel".into()),
             }
+        }
+        // In the explicit fixture the render worker waits for the real
+        // client to observe the candidate during frame 2. Queue the verified
+        // restored wl_output before allowing that frame callback to be sent.
+        let waiting_for_mode_restore=mode_roundtrip &&
+            state.continuous_frame_count==1 && !restored_mode_seen;
+        if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
+            state.poll_continuous_kms()?;
         }
         display.flush_clients()?;
         if state.continuous_kms_mode && !persistent_kms &&
