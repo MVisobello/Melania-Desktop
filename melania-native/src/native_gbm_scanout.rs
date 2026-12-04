@@ -2576,43 +2576,56 @@ fn qemu_test_retained_mode_frame(
     let gbm=GbmDevice::new(card.clone())?;
     let mut allocator=DmabufAllocator(GbmAllocator::new(
         gbm.clone(),GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT));
-    crate::renderer::validate_gbm_output_dimensions(w as u32,h as u32,1)?;
-    let mut buffer=allocator.create_buffer(w as u32,h as u32,Fourcc::Argb8888,&[Modifier::Linear])?;
-    let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
-    let framebuffer=*fb.as_ref();
-    {
-        let mut target=renderer.bind(&mut buffer)?;
-        let mut frame=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
-        let bg=Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0);
-        frame.clear(bg,&[Rectangle::from_size((w,h).into())])?;
-        for window in scene.windows() {
-            if !window.visible {continue;}
-            let image=retained.get(&window.id).ok_or("missing retained staged texture")?;
-            let (x,y,w,h)=(window.rect.x,window.rect.y,window.rect.width,window.rect.height);
-            if (image.width() as i32,image.height() as i32)!=(w,h) {
-                return Err("retained staged texture dimensions changed".into());
-            }
-            let border=[
-                Rectangle::from_loc_and_size((x-6,y-6),(w+12,6)),
-                Rectangle::from_loc_and_size((x-6,y+h),(w+12,6)),
-                Rectangle::from_loc_and_size((x-6,y),(6,h)),
-                Rectangle::from_loc_and_size((x+w,y),(6,h)),
-            ];
-            frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border)?;
-            frame.render_texture_from_to(image,
-                Rectangle::from_size((f64::from(w),f64::from(h)).into()),
-                Rectangle::from_loc_and_size((x,y),(w,h)),
-                &[Rectangle::from_size((w,h).into())],&[],Transform::Normal,1.0,None,&[])?;
-        }
-        frame.finish()?.wait()?;
-        for (slot,expected) in [(1,[47,71,68]),(2,[64,102,111])] {
-            let rect=layout.geometry(slot).ok_or("missing staged diagnostic window")?;
-            if layout.is_visible(slot)!=Some(true) || rect.width<=180 || rect.height<=112 ||
-                sample_direct_gpu_pixel(renderer,rect.x+180,rect.y+112)?!=expected {
-                return Err("staged GBM mode frame lost one of the real SHM windows".into());
-            }
-        }
+    let candidate_bytes=crate::renderer::validate_gbm_output_dimensions(w as u32,h as u32,
+        if mode_receipts.is_some() {2} else {1})?;
+    let original_bytes=crate::renderer::validate_gbm_output_dimensions(
+        u32::from(route.width),u32::from(route.height),2)?;
+    if original_bytes.checked_add(candidate_bytes).is_none_or(|bytes|bytes>96*1024*1024) {
+        return Err("retained mode roundtrip exceeds combined scanout budget".into());
     }
+    let mut prepare=||->Result<_,Box<dyn Error>> {
+        let mut buffer=allocator.create_buffer(w as u32,h as u32,Fourcc::Argb8888,&[Modifier::Linear])?;
+        let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+        {
+            let mut target=renderer.bind(&mut buffer)?;
+            let mut frame=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
+            let bg=Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0);
+            frame.clear(bg,&[Rectangle::from_size((w,h).into())])?;
+            for window in scene.windows() {
+                if !window.visible {continue;}
+                let image=retained.get(&window.id).ok_or("missing retained staged texture")?;
+                let (x,y,w,h)=(window.rect.x,window.rect.y,window.rect.width,window.rect.height);
+                if (image.width() as i32,image.height() as i32)!=(w,h) {
+                    return Err("retained staged texture dimensions changed".into());
+                }
+                let border=[
+                    Rectangle::from_loc_and_size((x-6,y-6),(w+12,6)),
+                    Rectangle::from_loc_and_size((x-6,y+h),(w+12,6)),
+                    Rectangle::from_loc_and_size((x-6,y),(6,h)),
+                    Rectangle::from_loc_and_size((x+w,y),(6,h)),
+                ];
+                frame.clear(Color32F::new(65.0/255.0,171.0/255.0,216.0/255.0,1.0),&border)?;
+                frame.render_texture_from_to(image,
+                    Rectangle::from_size((f64::from(w),f64::from(h)).into()),
+                    Rectangle::from_loc_and_size((x,y),(w,h)),
+                    &[Rectangle::from_size((w,h).into())],&[],Transform::Normal,1.0,None,&[])?;
+            }
+            frame.finish()?.wait()?;
+            for (slot,expected) in [(1,[47,71,68]),(2,[64,102,111])] {
+                let rect=layout.geometry(slot).ok_or("missing staged diagnostic window")?;
+                if layout.is_visible(slot)!=Some(true) || rect.width<=180 || rect.height<=112 ||
+                    sample_direct_gpu_pixel(renderer,rect.x+180,rect.y+112)?!=expected {
+                    return Err("staged GBM mode frame lost one of the real SHM windows".into());
+                }
+            }
+        }
+        Ok((buffer,fb))
+    };
+    let (_candidate_bo,candidate_fb)=prepare()?;
+    // The existing two old-mode BOs stay pinned for exact restoration.
+    // Allocate a second complete candidate frame only in the roundtrip.
+    let continued=if mode_receipts.is_some() {Some(prepare()?)} else {None};
+    let framebuffer=*candidate_fb.as_ref();
     guard()?;
     let (unchanged,readback)=inspect_stable_active_outputs_with_timings(card)?;
     verify_unchanged_scanout_epoch(&outputs,&modes,&unchanged,&readback)?;
@@ -2621,9 +2634,11 @@ fn qemu_test_retained_mode_frame(
     if count!=1 {return Err("retained mode TEST_ONLY did not verify one real output".into());}
     println!("MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2");
     if let Some((epoch,receipts))=mode_receipts {
-        // Both actual framebuffers remain owned: the caller keeps the old
-        // live swapchain pair, and this scope pins the staged GBM BO and FB.
-        let receipt=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,framebuffer,mode,*epoch,&mut guard)?;
+        // Both swapchains remain pinned through this scope, even during
+        // the second candidate flip and guarded failure cleanup.
+        let (_,next_fb)=continued.as_ref().ok_or("missing second candidate BO")?;
+        let receipt=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,
+            [framebuffer,*next_fb.as_ref()],mode,*epoch,&mut guard)?;
         receipts.try_send(receipt).map_err(|_|"retained mode receipt channel closed or full")?;
     }
     Ok(())
@@ -2634,7 +2649,7 @@ fn qemu_test_retained_mode_frame(
 /// but the presenter serializes the two atomic commits before its next ACK.
 fn qemu_roundtrip_retained_mode_frame(
     card:&DrmDeviceFd,before:crate::native_output_topology::ActiveOutputRoute,
-    before_mode:drm::control::Mode,candidate:framebuffer::Handle,candidate_mode:drm::control::Mode,
+    before_mode:drm::control::Mode,candidates:[framebuffer::Handle;2],candidate_mode:drm::control::Mode,
     epoch:crate::native_presentation_guard::PresentationToken,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<crate::native_mode_preview::ModeRoundtripReceipt<drm::control::Mode>,Box<dyn Error>> {
@@ -2655,10 +2670,12 @@ fn qemu_roundtrip_retained_mode_frame(
     };
     guard()?;
     read_live(before.original_fb,before_mode)?;
+    let [candidate,next]=candidates;
     // Require exact original timing to be advertised before risking any
     // change: the restoration uses the same atomic TEST_ONLY+event path.
     if !card.get_connector(before.connector,false)?.modes().contains(&before_mode) ||
-        candidate==before.original_fb || before_mode.size()==candidate_mode.size() {
+        candidates.contains(&before.original_fb) || candidate==next ||
+        before_mode.size()==candidate_mode.size() {
         return Err("retained modeset lacks real distinct candidate and original timings".into());
     }
     let snapshot=|route:crate::native_output_topology::ActiveOutputRoute,timing| ModeReadback{
@@ -2671,13 +2688,26 @@ fn qemu_roundtrip_retained_mode_frame(
         guard()?;
         let active=read_live(candidate,candidate_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb={} vblank={vblank}",u32::from(candidate));
-        let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:active,owned_framebuffer:before.original_fb},
+        // Prove the new mode can advance its own swapchain, not merely
+        // hold the original atomic modeset framebuffer on screen.
+        let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
+        router.bind_active_crtcs(&[active.crtc])?;
+        guard()?;
+        card.page_flip(active.crtc,next,PageFlipFlags::EVENT,None)?;
+        router.arm_flip(active.crtc)?;
+        let vblank=crate::native_drm_flip::wait_for_kms_page_flip_routed(
+            card,active.crtc,Duration::from_secs(3),&mut router)?;
+        guard()?;
+        let continued=read_live(next,candidate_mode)?;
+        println!("MELANIA_NATIVE_RETAINED_MODE_CONTINUED=1024x768 fb={} vblank={vblank}",u32::from(next));
+        let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:continued,owned_framebuffer:before.original_fb},
             before_mode,&mut guard)?;
         guard()?;
         let restored=read_live(before.original_fb,before_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb={} vblank={vblank}",u32::from(before.original_fb));
         Ok(ModeRoundtripReceipt{epoch,before:snapshot(before,before_mode),
-            applied:snapshot(active,candidate_mode),restored:snapshot(restored,before_mode)})
+            applied:snapshot(active,candidate_mode),continued:snapshot(continued,candidate_mode),
+            restored:snapshot(restored,before_mode)})
     })();
     if let Err(error)=work {
         // A successful kernel ioctl followed by a lost event still changes
@@ -2686,7 +2716,7 @@ fn qemu_roundtrip_retained_mode_frame(
         let cleanup=(||->Result<(),Box<dyn Error>> {
             guard()?;
             if read_live(before.original_fb,before_mode).is_ok() {return Ok(());}
-            read_live(candidate,candidate_mode)?;
+            if read_live(candidate,candidate_mode).is_err() {read_live(next,candidate_mode)?;}
             guard()?;
             card.set_crtc(before.crtc,Some(before.original_fb),(0,0),&[before.connector],Some(before_mode))?;
             guard()?;
