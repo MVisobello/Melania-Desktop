@@ -57,7 +57,11 @@ class NativeAtomicOutputTest(unittest.TestCase):
         restore = step.index("atomic::apply_qemu_mode(", apply + 1)
         self.assertLess(apply, step.index("let active=read_live(candidate,candidate_mode)?", apply))
         self.assertLess(restore, step.index("read_live(before.original_fb,before_mode)?", restore))
-        self.assertIn("test<apply && apply<restore && restore<pass && pass<ack", GUEST)
+        flip = step.index("card.page_flip(active.crtc,next,PageFlipFlags::EVENT,None)?")
+        self.assertLess(apply, flip)
+        self.assertLess(flip, step.index("wait_for_kms_page_flip_routed", flip))
+        self.assertLess(step.index("read_live(next,candidate_mode)?", flip), restore)
+        self.assertIn("test<apply && apply<flip && flip<restore && restore<pass && pass<ack", GUEST)
         self.assertIn("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU", GUEST)
 
     def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):

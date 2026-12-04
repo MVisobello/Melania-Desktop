@@ -665,11 +665,13 @@ run_direct_shm_only_probe() (
     awk '
       /^MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=/ {test=NR}
       /^MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {apply=NR; applied=$2; a++}
+      /^MELANIA_NATIVE_RETAINED_MODE_CONTINUED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {flip=NR; flipped=$2; d++}
       /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
       /^MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true$/ {pass=NR; p++}
       /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ {ack=NR; f++}
-      END {exit !(test && a==1 && r==1 && p==1 && f==1 && applied!=restored &&
-                  test<apply && apply<restore && restore<pass && pass<ack)}
+      END {exit !(test && a==1 && d==1 && r==1 && p==1 && f==1 &&
+                  applied!=restored && applied!=flipped && flipped!=restored &&
+                  test<apply && apply<flip && flip<restore && restore<pass && pass<ack)}
     ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
     [[ "$(grep -Fxc 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$dir/server.log")" == 1 ]] ||
       fatal 'direct_SHM_missing_validated_mode_receipt_in_bridge'

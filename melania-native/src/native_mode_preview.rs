@@ -222,6 +222,7 @@ pub struct ModeRoundtripReceipt<M> {
     pub epoch:PresentationToken,
     pub before:ModeReadback<M>,
     pub applied:ModeReadback<M>,
+    pub continued:ModeReadback<M>,
     pub restored:ModeReadback<M>,
 }
 impl<M:Eq> ModeRoundtripReceipt<M> {
@@ -235,7 +236,11 @@ impl<M:Eq> ModeRoundtripReceipt<M> {
             self.before.framebuffer!=0 && self.applied.framebuffer!=0 &&
             self.before.framebuffer!=self.applied.framebuffer &&
             &self.before.timing==initial_timing && self.applied.timing!=self.before.timing &&
-            self.before.orientation==self.applied.orientation && self.restored==self.before
+            self.before.orientation==self.applied.orientation &&
+            self.continued.route==route && self.continued.orientation==self.applied.orientation &&
+            self.continued.timing==self.applied.timing && self.continued.framebuffer!=0 &&
+            self.continued.framebuffer!=self.applied.framebuffer &&
+            self.continued.framebuffer!=self.before.framebuffer && self.restored==self.before
     }
 }
 /// Worker-only channel for the disposable embedded roundtrip. Nothing
@@ -254,7 +259,8 @@ mod tests {
         let before=ModeReadback{route:[12,19,23],framebuffer:32,timing:1,
             orientation:OutputOrientation::Normal};
         let mut receipt=ModeRoundtripReceipt{epoch:lease.presentation,before,
-            applied:ModeReadback{framebuffer:33,timing:2,..before},restored:before};
+            applied:ModeReadback{framebuffer:33,timing:2,..before},
+            continued:ModeReadback{framebuffer:34,timing:2,..before},restored:before};
         assert!(receipt.matches_session(owner.ticket(true),[12,19,23],&1));
         assert!(!receipt.matches_session(owner.ticket(false),[12,19,23],&1));
         assert!(!receipt.matches_session(owner.ticket(true),[12,19,24],&1));
@@ -265,6 +271,12 @@ mod tests {
         receipt.applied.framebuffer=32;
         assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
         receipt.applied.framebuffer=33;
+        receipt.continued.framebuffer=33;
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        receipt.continued.framebuffer=34;
+        receipt.continued.timing=1;
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        receipt.continued.timing=2;
         owner.revoke();
         owner.arm_fresh_lease(true).unwrap();
         assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
