@@ -25,6 +25,17 @@ class DirectRetainedShmIdleVt(unittest.TestCase):
         self.assertLess(activate.index("arm_fresh_lease"),activate.index("ReplayConfirmedShm(replay)"))
         self.assertLess(activate.index("vt_live_shm_roles"),activate.index("stage_embedded_kms"))
 
+    def test_fresh_worker_validates_backing_and_never_uses_client_import_path(self):
+        gpu=read("melania-native/src/native_gbm_scanout.rs")
+        start=gpu.split("match confirmed_shm.as_ref()",1)[1].split("// QEMU-only opt-in.",1)[0]
+        self.assertIn("if expect_shm_replay",start)
+        self.assertIn("count!=2 || !cache.unbacked().is_empty()",start)
+        self.assertIn("else if count!=0 || !cache.unbacked().is_empty()",start)
+        render=gpu.split("if let Some(plan)=shm_replay",1)[1]
+        self.assertLess(render.index("validate_renderer_replay(&plan)"),render.index("rebuild_logical_scene_textures"))
+        self.assertIn("multi_gpu && !replayed && removed_slot.is_none()",render)
+        self.assertIn("direct_frame && !replayed && client_shm.is_none()",render)
+
     def test_renderer_only_allows_the_replay_as_first_fresh_transaction(self):
         gpu=read("melania-native/src/native_gbm_scanout.rs")
         self.assertIn("is_replay!=(expect_shm_replay && index==0)",gpu)

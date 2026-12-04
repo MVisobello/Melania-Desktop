@@ -1324,13 +1324,20 @@ fn qemu_gpu_scene_stream(
         let mut confirmed_dma=std::collections::BTreeMap::<u64,(
             smithay::backend::allocator::dmabuf::Dmabuf,usize)>::new();
         const DMA_RECOVERY_BUDGET:usize=64*1024*1024;
-        if let Some(cache)=confirmed_shm.as_ref() {
-            let cache=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
-            // This worker starts from an empty scene. Until replay is wired,
-            // refuse to overwrite a previous worker's confirmed inventory.
-            if !cache.scene().windows().is_empty() || !cache.unbacked().is_empty() {
-                return Err("nonempty session backing requires explicit verified scene replay".into());
-            }
+        match confirmed_shm.as_ref() {
+            Some(cache)=>{
+                let cache=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
+                let count=cache.scene().windows().len();
+                if expect_shm_replay {
+                    if count!=2 || !cache.unbacked().is_empty() {
+                        return Err("fresh VT presenter requires two fully confirmed SHM windows".into());
+                    }
+                } else if count!=0 || !cache.unbacked().is_empty() {
+                    return Err("nonempty session backing requires explicit verified scene replay".into());
+                }
+            },
+            None if expect_shm_replay=>return Err("fresh VT presenter lacks session SHM backing".into()),
+            None=>{},
         }
         // QEMU-only opt-in. Track damage separately for both retained BOs:
         // the next back buffer may be two scene updates behind the front.
@@ -1549,6 +1556,14 @@ fn qemu_gpu_scene_stream(
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} import",index+1);}
             let replayed=shm_replay.is_some();
             if let Some(plan)=shm_replay {
+                // Check the plan against this session's cache before any GPU
+                // upload; the bridge keeps Wayland dispatch stopped until
+                // the fresh kernel receipt, so no client commit can race it.
+                {
+                    let cache=confirmed_shm.as_ref().ok_or("missing replay backing")?
+                        .lock().map_err(|_|"SHM recovery backing poisoned")?;
+                    cache.validate_renderer_replay(&plan)?;
+                }
                 let (snapshot,layout)=plan.into_parts();
                 let textures=rebuild_logical_scene_textures(&mut renderer,&snapshot)?;
                 if textures.len()!=2 || layout.bottom_to_top().count()!=textures.len() {
@@ -1598,7 +1613,7 @@ fn qemu_gpu_scene_stream(
                 }
                 retained.insert(*slot,image);
                 println!("MELANIA_NATIVE_RETAINED_SHM_GPU_UPLOAD={} slot={slot}",index+1);
-            } else if multi_gpu && removed_slot.is_none() && moved_slot.is_none() && visibility_slot.is_none() && raised_slot.is_none() {
+            } else if multi_gpu && !replayed && removed_slot.is_none() && moved_slot.is_none() && visibility_slot.is_none() && raised_slot.is_none() {
                 use smithay::backend::allocator::Buffer;
                 let (slot,buffer)=client_dmabuf.as_ref().ok_or("missing retained GPU source")?;
                 let opaque=buffer.format().code==Fourcc::Xrgb8888;
@@ -1838,7 +1853,7 @@ fn qemu_gpu_scene_stream(
             // Capture only the slot before moving the DMA-BUF into the
             // import lifetime ledger; do not clone or extend its lifetime.
             let confirmed_dmabuf_slot=client_dmabuf.as_ref().map(|(slot,_)|*slot);
-            if direct_frame && client_shm.is_none() && removed_slot.is_none() && moved_slot.is_none() && visibility_slot.is_none() && raised_slot.is_none() {
+            if direct_frame && !replayed && client_shm.is_none() && removed_slot.is_none() && moved_slot.is_none() && visibility_slot.is_none() && raised_slot.is_none() {
                 let (_,buffer)=client_dmabuf.ok_or("direct client import disappeared")?;
                 let texture=texture.ok_or("direct client texture disappeared")?;
                 if rolling_retire {
