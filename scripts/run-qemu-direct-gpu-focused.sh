@@ -37,6 +37,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_IDLE_VT_SHM_ROUNDTRIP_PASS=true
     focused=MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true ;;
+  dual-idle-vt)
+    guest_arg=--dual-idle-vt-only
+    vm_timeout=850
+    proof=MELANIA_QEMU_DUAL_IDLE_VT_SHM_ROUNDTRIP_PASS=true
+    focused=MELANIA_QEMU_FOCUSED_DUAL_IDLE_VT_PASS=true ;;
   pending-vt)
     guest_arg=--pending-vt-only
     vm_timeout=850
@@ -49,8 +54,13 @@ native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
 payload=("melania-native=$native" "melania-continuous-client=$client")
-if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only ]]; then
+if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
+fi
+if [[ "$guest_arg" == --dual-idle-vt-only ]]; then
+  two_client="$root/target/debug/qemu-continuous-two-windows"
+  [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
+  payload+=("melania-two-continuous-client=$two_client")
 fi
 if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persistent-dma-resize-only ]]; then
   resize_client="$root/target/debug/qemu-authenticated-resize-client"

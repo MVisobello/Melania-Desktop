@@ -35,3 +35,17 @@ and receipt are discarded. The returning client gets one callback for
 that commit, only after the new presenter has replayed and confirmed the
 scene on a new lease. This is a bounded test for an outstanding Wayland
 presentation transaction, not arbitrary asynchronous DRM event recovery.
+
+### Idle switch with two retained toplevels
+
+The separate `dual-idle-vt` focused case holds two distinct XDG toplevels from
+the same real Wayland connection after their first copied SHM commits. There is
+no prepare signal or further commit while the VT switches. The compositor must
+preserve both original surface resources and a settled scene; it may only resume
+input after a newly acquired CPU KMS presenter confirms the retained scene.
+The same client then submits updates on both surfaces, with one callback per
+commit and no extra callback for the retained repaint. The receiver checks the
+two distinctive client pixels in the submitted scanout image, along with kernel
+framebuffer/route evidence, before and after the switch. This does not claim
+physical hardware, concurrent Wayland clients, dynamic layouts, GPU buffers,
+multiple outputs or any session login support.

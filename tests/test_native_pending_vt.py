@@ -27,7 +27,7 @@ class PendingVtTest(unittest.TestCase):
             "if state.native_x11_resize", 1)[0]
         ordered = ["new!=*old", "vt_pending_shm.take()", "continuous_client_ledger.stage",
                    "stage_embedded_kms(&owner,false,&recovery,false)", "arm_fresh_lease",
-                   "state.poll_continuous_kms()", "state.frame_callback_count!=expected_callbacks",
+                   "state.poll_continuous_kms()", "u64::from(state.frame_callback_count)!=expected_callbacks",
                    "display.flush_clients()?"]
         offsets = [replay.index(marker) for marker in ordered]
         self.assertEqual(offsets, sorted(offsets))
