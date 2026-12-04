@@ -600,6 +600,11 @@ fn experimental_drm(render_offscreen: bool, output_sized: bool) -> Result<(),Box
                             println!("MELANIA_NATIVE_ACTIVE_DRM_ROUTE connector={:?} crtc={:?} original_fb={:?} size={}x{} (NOT MODIFIED)",
                                      route.connector,route.crtc,route.original_fb,
                                      route.width,route.height);
+                            if let Some(mode)=timings.iter().find(|mode|mode.crtc==route.crtc)
+                                .and_then(|timing|melania_native::outputs::exact_mode_key(&timing.mode)) {
+                                println!("MELANIA_NATIVE_ACTIVE_DRM_EXACT_MODE connector={} size={}x{} refresh_millihz={} (READ_ONLY)",
+                                         u32::from(route.connector),mode.width,mode.height,mode.refresh_millihz);
+                            }
                         }
                         match melania_native::native_output_probe_plan::plan_active_output_probes(&topology) {
                             Ok(probes)=>{
@@ -695,6 +700,16 @@ fn experimental_drm(render_offscreen: bool, output_sized: bool) -> Result<(),Box
                                 .unwrap_or_else(||"none".into());
                             println!("Melania connector {}: connected={} modes={} candidate={} (NOT applied)",
                                 conn.name,conn.connected,conn.advertised_modes.len(),suggested);
+                            // The older integer-Hz recommendation remains
+                            // diagnostic only; keep independent exact tables
+                            // for any future mode request/TEST_ONLY operation.
+                            let keys=conn.exact_modes.iter().map(|mode|mode.key)
+                                .collect::<std::collections::BTreeSet<_>>();
+                            for key in keys {
+                                let unique=conn.select_exact_mode(key).is_ok();
+                                println!("MELANIA_NATIVE_ADVERTISED_DRM_EXACT_MODE connector={} size={}x{} refresh_millihz={} unique_timing={} (READ_ONLY)",
+                                         conn.name,key.width,key.height,key.refresh_millihz,unique);
+                            }
                         }
                     }
                     Err(error)=>eprintln!("Melania DRM inventory {}: {error}",path.display()),
