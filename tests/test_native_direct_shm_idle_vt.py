@@ -1,0 +1,47 @@
+from pathlib import Path
+import unittest
+
+ROOT=Path(__file__).resolve().parents[1]
+def read(path):
+    return (ROOT/path).read_text()
+
+class DirectRetainedShmIdleVt(unittest.TestCase):
+    def test_idle_only_and_actual_live_slot_bindings(self):
+        bridge=read("melania-native/src/wayland_bridge.rs")
+        transition=bridge.split("PreparedVt::Armed if idle_vt_loss",1)[1].split("PreparedVt::IdleRevoked",1)[0]
+        self.assertIn("state.direct_gpu_clients.is_idle()",transition)
+        self.assertIn("state.direct_gpu_removal_queue.is_empty()",transition)
+        roles=bridge.split("fn vt_live_shm_roles(",1)[1].split("pub fn run()",1)[0]
+        self.assertIn("Ok((slot,surface.clone()))",roles)
+        self.assertIn("surface.is_alive() && state.native_gpu_root(surface)",roles)
+
+    def test_replay_plan_only_after_worker_exit_and_release(self):
+        bridge=read("melania-native/src/wayland_bridge.rs")
+        revoke=bridge.split("if state.prepared_vt==PreparedVt::IdleRevoked",1)[1].split(
+            "if state.prepared_vt==PreparedVt::Reacquire",1)[0]
+        self.assertLess(revoke.index("join()"),revoke.index("owner.release()?"))
+        self.assertLess(revoke.index("owner.release()?"),revoke.index("prepare_renderer_replay("))
+        activate=bridge.split("if state.prepared_vt==PreparedVt::Reacquire",1)[1]
+        self.assertLess(activate.index("arm_fresh_lease"),activate.index("ReplayConfirmedShm(replay)"))
+        self.assertLess(activate.index("vt_live_shm_roles"),activate.index("stage_embedded_kms"))
+
+    def test_fresh_worker_validates_backing_and_never_uses_client_import_path(self):
+        gpu=read("melania-native/src/native_gbm_scanout.rs")
+        start=gpu.split("match confirmed_shm.as_ref()",1)[1].split("// QEMU-only opt-in.",1)[0]
+        self.assertIn("if expect_shm_replay",start)
+        self.assertIn("count!=2 || !cache.unbacked().is_empty()",start)
+        self.assertIn("else if count!=0 || !cache.unbacked().is_empty()",start)
+        render=gpu.split("if let Some(plan)=shm_replay",1)[1]
+        self.assertLess(render.index("validate_renderer_replay(&plan)"),render.index("rebuild_logical_scene_textures"))
+        self.assertIn("multi_gpu && !replayed && removed_slot.is_none()",render)
+        self.assertIn("direct_frame && !replayed && client_shm.is_none()",render)
+
+    def test_renderer_only_allows_the_replay_as_first_fresh_transaction(self):
+        gpu=read("melania-native/src/native_gbm_scanout.rs")
+        self.assertIn("is_replay!=(expect_shm_replay && index==0)",gpu)
+        self.assertIn("slot!=0 || !retained.is_empty()",gpu)
+        self.assertIn("let textures=rebuild_logical_scene_textures(&mut renderer,&snapshot)?;",gpu)
+        fixture=read("scripts/melania-qemu-native-guest.sh")
+        self.assertIn("l<gpu_ready && f<fresh_pair",fixture)
+        self.assertIn("fresh_pair<gpu_new_ack && gpu_new_ack<c",fixture)
+        self.assertIn("MELANIA_QEMU_FOCUSED_DIRECT_SHM_IDLE_VT_PASS=true",fixture)

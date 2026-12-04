@@ -11,7 +11,7 @@ GUEST = (ROOT / "scripts/melania-qemu-native-guest.sh").read_text()
 class NativeDualIdleVt(unittest.TestCase):
     def test_bridge_validates_equal_live_roles_before_new_presenter_and_before_input(self):
         reopen = BRIDGE.split("if state.prepared_vt==PreparedVt::Reacquire", 1)[1]
-        roles = "vt_live_shm_roles(&state,retained_slots)?!=vt_clients"
+        roles = "vt_live_shm_roles(&state,retained_slots,direct_shm_vt)?!=vt_clients"
         self.assertLess(reopen.index(roles), reopen.index("stage_embedded_kms"))
         self.assertLess(reopen.index("state.poll_continuous_kms()"), reopen.rindex(roles))
         self.assertLess(reopen.rindex(roles), reopen.index("resume_input_context.resume()"))

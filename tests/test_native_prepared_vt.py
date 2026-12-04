@@ -42,7 +42,7 @@ class NativePreparedVtTest(unittest.TestCase):
                 "verify_restored_output_timings", "stage_embedded_kms",
                 "arm_fresh_lease", "state.submit_continuous_frame()",
                 "verify_live_presentation", "state.poll_continuous_kms()",
-                "u64::from(state.frame_callback_count)!=expected_callbacks", "vt_live_shm_roles(&state,retained_slots)?!=vt_clients",
+                "u64::from(state.frame_callback_count)!=expected_callbacks", "vt_live_shm_roles(&state,retained_slots,direct_shm_vt)?!=vt_clients",
                 "resume_input_context.resume()", "PreparedVt::Complete")
         self.assertIn("if state.prepared_vt.blocks_input() {return;}", BRIDGE)
         self.assertIn("while !gate.is_file()", CLIENT)

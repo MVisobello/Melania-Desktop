@@ -27,7 +27,7 @@ class QemuClientDmabufProtocol(unittest.TestCase):
         ):
             self.assertIn(marker, LIB + BRIDGE)
         start=BRIDGE.index("let client_dmabuf_probe=")
-        end=BRIDGE.index("let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss)?;", start)
+        end=BRIDGE.index("let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false)?;", start)
         setup=BRIDGE[start:end]
         for marker in (
             'MELANIA_NATIVE_CLIENT_DMABUF',

@@ -89,3 +89,14 @@ client checks the registry throughout the run; the GBM worker also rejects
 DMA-BUF texture updates. The test requires the two fixture colors in the bound
 GBM target and real KMS, unique callbacks and verified release of each role slot
 at retirement. No VT switch is asserted by this diagnostic.
+
+The separate `direct-shm-idle-vt` case uses the persistent direct renderer
+between two real, otherwise idle, VT epochs. The bridge records the actual
+slot and XDG surface identity, drains no stale job, joins the revoked
+presenter, releases the old device and prepares the complete confirmed SHM
+scene. It queues that plan as one compositor-only transaction on the fresh
+epoch; there is no client DMA-BUF, old texture or old receipt to restore. The
+new GBM target has to show both independent textures before first input,
+and both old toplevels must continue with unique callbacks and a clean exit.
+This still does not test active, DMA-BUF-backed, multi-output or physical VT
+recovery.

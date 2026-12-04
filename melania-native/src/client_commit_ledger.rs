@@ -130,6 +130,7 @@ impl<K:PartialEq,V:PartialEq> GpuClientQueue<K,V> {
         self.waiting.drain(..).map(|(_,resource)|resource).collect()
     }
     pub fn has_active(&self)->bool {self.active.is_some()}
+    pub fn is_idle(&self)->bool {self.active.is_none() && self.waiting.is_empty()}
     /// Epoch revocation is not a successful presentation or release.
     pub fn revoke(&mut self){self.waiting.clear(); self.active=None;}
 }

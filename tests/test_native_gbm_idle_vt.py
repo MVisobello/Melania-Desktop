@@ -8,10 +8,10 @@ def read(path):
 class GbmShmIdleVt(unittest.TestCase):
     def test_isolated_variant_cannot_replay_client_dma_or_dynamic_layout(self):
         bridge = read("melania-native/src/wayland_bridge.rs")
-        mode = bridge.split("let selected_backend=if gbm_shm_vt", 1)[1]
+        mode = bridge.split("let selected_backend=if gbm_shm_vt || direct_shm_vt", 1)[1]
         mode = mode.split("signal_hook::flag::register(SIGUSR1", 1)[0]
         self.assertIn("|| client_dmabuf_probe", mode)
-        self.assertIn("direct_gpu || explicit_sync_probe || state.dynamic_window_mode", mode)
+        self.assertIn("explicit_sync_probe || state.dynamic_window_mode", mode)
         self.assertIn("persistent_gpu.as_deref()==Ok", mode)
 
     def test_vt_guest_requires_new_context_real_pixels_receipt_and_final_rollback(self):
