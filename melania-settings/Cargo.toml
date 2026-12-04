@@ -12,3 +12,4 @@ path = "src/autostart_main.rs"
 gtk = { package = "gtk4", version = "0.11" }
 gio-unix = "0.22"
 melania-config = { path = "../melania-config", features = ["gtk-font"] }
+melania-control = { path = "../melania-control" }

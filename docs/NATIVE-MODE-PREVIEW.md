@@ -18,7 +18,11 @@ refresh and orientation changes over the complete set of affected CRTCs.
    under the new owner rather than submitting a cached modeset to a reused
    CRTC. A failed rollback is also a reprobe, not a successful restoration.
 
-The running desktop session does not expose a display-settings UI or modeset hook yet. Passing its
+The Settings page includes the confirmation card only when explicitly passed
+the compositor's per-session `MELANIA_DISPLAY_PREVIEW_SOCKET`. It reads the
+current transaction from the compositor, never restarts its timer, and does
+not apply a display mode directly. The running desktop session does not
+publish this endpoint or support initiating an actual modeset yet. Passing its
 unit tests does not certify resolution changes or rotation on real hardware.
 
 ### Disposable KMS acceptance probe

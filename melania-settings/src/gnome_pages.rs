@@ -406,6 +406,7 @@ pub fn build_page(stack:&Stack, key:&str)->Option<GtkBox> {
         display.append(&info_row("video-display", "Schermi rilevati",
             &format!("{monitor_count} monitor rilevati da GTK nella sessione corrente.")));
         crate::display_controls::append_nested_scale(&display);
+        crate::display_preview::append_mode_preview(&display);
         display.append(&info_row("dialog-information", "Risoluzione e disposizione",
             "La configurazione delle modalità fisiche e di più monitor non è ancora disponibile in Melania. La scala salvata non modifica il sistema ospitante."));
         group(&display, "Rotazione dello schermo");
