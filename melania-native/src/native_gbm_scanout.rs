@@ -852,14 +852,14 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
 pub fn qemu_wayland_gpu_scene_stream(
     stream:UnixStream, card_fd:OwnedFd,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,None,None,false)
+    qemu_gpu_scene_stream(stream,card_fd,None,None,false,None)
 }
 
 pub fn qemu_direct_client_gpu_scene_stream(
     stream:UnixStream,card_fd:OwnedFd,
     gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),None,false)
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),None,false,None)
 }
 
 /// The session owns this backing across worker teardown; the worker never
@@ -869,8 +869,9 @@ pub fn qemu_direct_client_gpu_scene_stream_with_recovery(
     gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
     recovery:crate::retained_gpu_layout::SharedShmRecovery,
     expect_shm_replay:bool,
+    mode_receipts:Option<crate::native_mode_preview::QemuModeReceiptSender>,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),Some(recovery),expect_shm_replay)
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),Some(recovery),expect_shm_replay,mode_receipts)
 }
 
 // Verify a few real rendered GBM pixels for the VM acceptance test only.
@@ -1336,6 +1337,7 @@ fn qemu_gpu_scene_stream(
     direct:Option<std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>>,
     recovery:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     expect_shm_replay:bool,
+    mode_receipts:Option<crate::native_mode_preview::QemuModeReceiptSender>,
 )->Result<(),Box<dyn Error>> {
     let direct_mode=direct.is_some();
     let multi_gpu=std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW")
@@ -1374,6 +1376,9 @@ fn qemu_gpu_scene_stream(
          expect_shm_replay ||
          std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("retained roundtrip requires the standard isolated direct SHM guest".into());
+    }
+    if retained_roundtrip!=mode_receipts.is_some() {
+        return Err("retained roundtrip requires a dedicated current-session receipt channel".into());
     }
     let (output_w,output_h)=(usize::from(boot_w),usize::from(boot_h));
     if expect_shm_replay && (!direct_shm_only ||
@@ -2247,7 +2252,7 @@ fn qemu_gpu_scene_stream(
                 std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
                 qemu_test_retained_mode_frame(&card,&mut renderer,
                     confirmed_shm.as_ref().ok_or("missing confirmed SHM staging cache")?,
-                    &retained_layout,&retained,framebuffer,retained_roundtrip,
+                    &retained_layout,&retained,framebuffer,mode_receipts.as_ref(),
                     ||rollback.require_persistent_master().map_err(|error|error.to_string()))?;
             }
             if retain_dma_recovery {
@@ -2537,7 +2542,8 @@ fn qemu_test_retained_mode_frame(
     cache:&crate::retained_gpu_layout::SharedShmRecovery,
     live:&crate::retained_gpu_layout::RetainedGpuLayout,
     retained:&std::collections::BTreeMap<u64,smithay::backend::renderer::gles::GlesTexture>,
-    front:framebuffer::Handle,roundtrip:bool,mut guard:impl FnMut()->Result<(),String>,
+    front:framebuffer::Handle,mode_receipts:Option<&crate::native_mode_preview::QemuModeReceiptSender>,
+    mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
         native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch},
@@ -2614,10 +2620,11 @@ fn qemu_test_retained_mode_frame(
         &[(route.connector,mode)],&mut guard)?;
     if count!=1 {return Err("retained mode TEST_ONLY did not verify one real output".into());}
     println!("MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2");
-    if roundtrip {
+    if let Some((epoch,receipts))=mode_receipts {
         // Both actual framebuffers remain owned: the caller keeps the old
         // live swapchain pair, and this scope pins the staged GBM BO and FB.
-        qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,framebuffer,mode,&mut guard)?;
+        let receipt=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,framebuffer,mode,*epoch,&mut guard)?;
+        receipts.try_send(receipt).map_err(|_|"retained mode receipt channel closed or full")?;
     }
     Ok(())
 }
@@ -2628,10 +2635,11 @@ fn qemu_test_retained_mode_frame(
 fn qemu_roundtrip_retained_mode_frame(
     card:&DrmDeviceFd,before:crate::native_output_topology::ActiveOutputRoute,
     before_mode:drm::control::Mode,candidate:framebuffer::Handle,candidate_mode:drm::control::Mode,
+    epoch:crate::native_presentation_guard::PresentationToken,
     mut guard:impl FnMut()->Result<(),String>,
-)->Result<(),Box<dyn Error>> {
+)->Result<crate::native_mode_preview::ModeRoundtripReceipt<drm::control::Mode>,Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
-        native_mode_preview::OutputOrientation,
+        native_mode_preview::{ModeReadback,ModeRoundtripReceipt,OutputOrientation},
         native_output_topology::inspect_stable_active_outputs_with_timings};
     let read_live=|expected_fb,expected_mode| {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -2653,7 +2661,11 @@ fn qemu_roundtrip_retained_mode_frame(
         candidate==before.original_fb || before_mode.size()==candidate_mode.size() {
         return Err("retained modeset lacks real distinct candidate and original timings".into());
     }
-    let work=(||->Result<(),Box<dyn Error>> {
+    let snapshot=|route:crate::native_output_topology::ActiveOutputRoute,timing| ModeReadback{
+        route:[u32::from(route.connector),u32::from(route.crtc),u32::from(route.original_encoder)],
+        framebuffer:u32::from(route.original_fb),timing,orientation:OutputOrientation::Normal,
+    };
+    let work=(||->Result<_,Box<dyn Error>> {
         let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:before,owned_framebuffer:candidate},
             candidate_mode,&mut guard)?;
         guard()?;
@@ -2662,9 +2674,10 @@ fn qemu_roundtrip_retained_mode_frame(
         let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:active,owned_framebuffer:before.original_fb},
             before_mode,&mut guard)?;
         guard()?;
-        read_live(before.original_fb,before_mode)?;
+        let restored=read_live(before.original_fb,before_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb={} vblank={vblank}",u32::from(before.original_fb));
-        Ok(())
+        Ok(ModeRoundtripReceipt{epoch,before:snapshot(before,before_mode),
+            applied:snapshot(active,candidate_mode),restored:snapshot(restored,before_mode)})
     })();
     if let Err(error)=work {
         // A successful kernel ioctl followed by a lost event still changes
@@ -2685,8 +2698,9 @@ fn qemu_roundtrip_retained_mode_frame(
             Err(cleanup)=>Err(format!("{error}; retained modeset cleanup refused or failed: {cleanup}").into()),
         };
     }
+    let receipt=work?;
     println!("MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true");
-    Ok(())
+    Ok(receipt)
 }
 
 /// Render retained, desktop-global logical textures onto an independent

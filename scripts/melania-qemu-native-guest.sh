@@ -671,6 +671,8 @@ run_direct_shm_only_probe() (
       END {exit !(test && a==1 && r==1 && p==1 && f==1 && applied!=restored &&
                   test<apply && apply<restore && restore<pass && pass<ack)}
     ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$dir/server.log")" == 1 ]] ||
+      fatal 'direct_SHM_missing_validated_mode_receipt_in_bridge'
   fi
   if [[ "$expected_size" == 1024x768 ]]; then
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||

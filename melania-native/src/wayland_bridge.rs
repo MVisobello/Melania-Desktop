@@ -5928,6 +5928,7 @@ fn stage_embedded_kms(
     recovery:&melania_native::retained_gpu_layout::SharedShmRecovery,
     hold_second_vt_ack:bool,
     expect_shm_replay:bool,
+    mode_receipts:Option<melania_native::native_mode_preview::QemuModeReceiptSender>,
 )->Result<StagedEmbeddedKms,Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let (sender,receiver)=UnixStream::pair()?;
@@ -5940,7 +5941,7 @@ fn stage_embedded_kms(
         let worker=ContinuousKmsWorker::spawn_direct(sender)?;
         let worker_recovery=recovery.clone();
         let presenter=thread.spawn(move || {
-            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay)
+            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay,mode_receipts)
                 .map_err(EmbeddedKmsFailure::from_error)
         })?;
         Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)})
@@ -6739,6 +6740,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut vt_clients=Vec::new();
     let mut vt_direct_plan=None;
     let mut vt_deadline=None;
+    let mut mode_roundtrip_rx=None;
+    let mode_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if mode_roundtrip && (!integrated_kms || !direct_shm_only || prepared_vt_enabled) {
+        return Err("retained mode receipt requires the isolated direct SHM presenter".into());
+    }
     if integrated_kms {
         if !session.is_active() || !state.lifecycle.seat_active() {
             return Err("cannot acquire QEMU DRM card from an inactive libseat session".into());
@@ -6751,6 +6758,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .ok_or("integrated KMS requires a seat-discovered DRM primary device")?;
         integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
+        let mut mode_receipts=None;
         if prepared_vt_enabled || direct_shm_only {
             let route=read_vt_route(owner)?;
             if direct_shm_only {
@@ -6763,6 +6771,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 // the kernel. Do not select or advertise an unproven mode.
                 if (key.width,key.height)!=boot_output_size || timing.position!=(0,0) {
                     return Err("direct SHM experimental output size or viewport is unsupported".into());
+                }
+                if mode_roundtrip {
+                    let token=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                        .ok_or("missing live presentation token for retained mode receipt")?;
+                    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+                    mode_receipts=Some((token,tx));
+                    mode_roundtrip_rx=Some((rx,[u32::from(active.connector),u32::from(active.crtc),
+                        u32::from(active.original_encoder)],timing.mode));
                 }
                 advertised_mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
                     refresh:i32::try_from(key.refresh_millihz)?};
@@ -6796,7 +6812,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WAYLAND_EXPLICIT_SYNC_GLOBAL_READY=true");
             }
         }
-        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false)?;
+        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts)?;
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
         integrated_thread=Some(staged.presenter);
@@ -7082,7 +7098,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         return Err("pending VT client buffer cannot be safely resubmitted".into());
                     }
                 }
-                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt)?;
+                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None)?;
                 state.continuous_worker=Some(staged.worker);
                 state.direct_gpu_sender=staged.gpu_sender;
                 integrated_thread=Some(staged.presenter);
@@ -7261,6 +7277,19 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         if state.continuous_kms_mode && state.continuous_worker.is_some() {
             state.poll_continuous_kms()?;
+        }
+        if state.continuous_frame_count>=2 {
+            if let Some((rx,route,initial_timing))=mode_roundtrip_rx.take() {
+                let receipt=rx.try_recv().map_err(|_|"missing separate retained mode receipt before flush")?;
+                let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
+                let applied=melania_native::outputs::exact_mode_key(&receipt.applied.timing)
+                    .ok_or("invalid retained mode receipt timing")?;
+                if !receipt.matches_session(epoch,route,&initial_timing) ||
+                    (applied.width,applied.height)!=(1024,768) {
+                    return Err("stale or inexact retained mode receipt".into());
+                }
+                println!("MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true");
+            }
         }
         display.flush_clients()?;
         if state.continuous_kms_mode && !persistent_kms &&

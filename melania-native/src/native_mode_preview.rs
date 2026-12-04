@@ -208,10 +208,67 @@ impl<M:Eq> NativeModePreview<M> {
     }
 }
 
+/// A mode receipt is deliberately separate from a Wayland frame ACK.
+/// Kernel event counters may be zero on VirtIO; the DRM worker must have
+/// matched each event to its own submission, then verified this full state.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ModeReadback<M> {
+    pub route:[u32;3], // connector, CRTC, encoder
+    pub framebuffer:u32,
+    pub timing:M,
+    pub orientation:OutputOrientation,
+}
+pub struct ModeRoundtripReceipt<M> {
+    pub epoch:PresentationToken,
+    pub before:ModeReadback<M>,
+    pub applied:ModeReadback<M>,
+    pub restored:ModeReadback<M>,
+}
+impl<M:Eq> ModeRoundtripReceipt<M> {
+    /// Used once by the compositor side after the worker completed both
+    /// DRM events. The boot inventory pins full timing and route but NOT
+    /// the console FB: that is replaced by the verified live swapchain.
+    pub fn matches_session(&self,epoch:Option<PresentationToken>,route:[u32;3],
+        initial_timing:&M)->bool {
+        epoch==Some(self.epoch) && route.iter().all(|id|*id!=0) &&
+            self.before.route==route && self.applied.route==route &&
+            self.before.framebuffer!=0 && self.applied.framebuffer!=0 &&
+            self.before.framebuffer!=self.applied.framebuffer &&
+            &self.before.timing==initial_timing && self.applied.timing!=self.before.timing &&
+            self.before.orientation==self.applied.orientation && self.restored==self.before
+    }
+}
+/// Worker-only channel for the disposable embedded roundtrip. Nothing
+/// received through this channel can acknowledge/release a Wayland frame.
+pub type QemuModeReceiptSender=(PresentationToken,
+    std::sync::mpsc::SyncSender<ModeRoundtripReceipt<drm::control::Mode>>);
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::native_presentation_guard::NativePresentationGuard;
+
+    #[test]
+    fn roundtrip_receipt_rejects_stale_lease_or_inexact_restoration() {
+        let (mut owner,lease)=guard();
+        let before=ModeReadback{route:[12,19,23],framebuffer:32,timing:1,
+            orientation:OutputOrientation::Normal};
+        let mut receipt=ModeRoundtripReceipt{epoch:lease.presentation,before,
+            applied:ModeReadback{framebuffer:33,timing:2,..before},restored:before};
+        assert!(receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        assert!(!receipt.matches_session(owner.ticket(false),[12,19,23],&1));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,24],&1));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&2));
+        receipt.restored.framebuffer=99;
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        receipt.restored=before;
+        receipt.applied.framebuffer=32;
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        receipt.applied.framebuffer=33;
+        owner.revoke();
+        owner.arm_fresh_lease(true).unwrap();
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+    }
 
     fn guard()->(NativePresentationGuard,ModePreviewEpoch) {
         let mut guard=NativePresentationGuard::default();
