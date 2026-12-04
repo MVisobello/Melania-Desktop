@@ -18,7 +18,7 @@ refresh and orientation changes over the complete set of affected CRTCs.
    under the new owner rather than submitting a cached modeset to a reused
    CRTC. A failed rollback is also a reprobe, not a successful restoration.
 
-The policy has no display-settings UI or actual modeset hook yet. Passing its
+The running desktop session does not expose a display-settings UI or modeset hook yet. Passing its
 unit tests does not certify resolution changes or rotation on real hardware.
 
 ### Disposable KMS acceptance probe
@@ -30,6 +30,9 @@ advertised size, and starts the 50-second monotonic window only after the
 matching DRM event and full timing/FB/route readback. It then tests and
 presents the original mode, requiring a new DRM event and readback, and
 restores the original console before releasing the libseat descriptor.
-The focused guest measures the actual elapsed time. This does not expose
-a Settings dialog, prove an interactive Keep action, rotate outputs, or
-cover multi-monitor and physical GPU behavior.
+The focused guest measures the actual elapsed time. A second disposable
+probe sends Keep from a separate guest process and verifies the selected
+scanout remains past its original deadline. A third sends Revert and
+requires a new kernel receipt for the original timing before the deadline.
+Signals are a guest-only test transport, not a Settings API. These tests
+do not certify rotation, multi-monitor operation or physical GPU behavior.

@@ -999,6 +999,13 @@ fn experimental_qemu_mode_preview()->Result<(),Box<dyn Error>> {
     if env::var("MELANIA_NATIVE_VM_MODE_PREVIEW").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
         blocked("explicit MELANIA_NATIVE_VM_MODE_PREVIEW=YES_DISPOSABLE_QEMU required");
     }
+    // Signals are solely a bounded guest test transport. No signal-based
+    // Settings endpoint is installed or exposed by the Wayland session.
+    let controls=match env::var("MELANIA_NATIVE_VM_MODE_PREVIEW_CONTROL").as_deref() {
+        Err(env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU")=>Some(melania_native::native_gbm_scanout::QemuPreviewControls::register()?),
+        _=>return Err("invalid isolated QEMU preview control opt-in".into()),
+    };
     let (mut session,notifier)=LibSeatSession::new()?;
     let udev=UdevBackend::new(session.seat())?;
     let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
@@ -1018,7 +1025,7 @@ fn experimental_qemu_mode_preview()->Result<(),Box<dyn Error>> {
     let fd=session.open(&path,OFlags::RDWR|OFlags::CLOEXEC|OFlags::NOCTTY|OFlags::NONBLOCK)?;
     let result=(||->Result<(),Box<dyn Error>> {
         let node=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(&path,&fd,None)?;
-        melania_native::native_gbm_scanout::qemu_timed_mode_preview(fd.try_clone()?,||{
+        melania_native::native_gbm_scanout::qemu_timed_mode_preview(fd.try_clone()?,controls.as_ref(),||{
             events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
             if !valid || !session.is_active() {
                 valid=false;
