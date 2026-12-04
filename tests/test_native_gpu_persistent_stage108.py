@@ -54,7 +54,8 @@ class ReusableGpuNativeStage108(unittest.TestCase):
     def test_twenty_four_actual_gpu_frames_reuse_two_dma_buffers(self):
         self.assertIn("pub fn qemu_stress_gpu_frames(card_fd:OwnedFd,frames:u32)",KMS)
         self.assertIn("if frames!=24",KMS)
-        self.assertIn("fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32)",KMS)
+        self.assertIn("qemu_gpu_frames(card_fd,frames,false)",KMS)
+        self.assertIn("fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)",KMS)
         self.assertIn("for index in 0..total_frames",KMS)
         self.assertIn("let buffer=if index%2==0 {&mut a} else {&mut b};",KMS)
         self.assertIn("frame.finish()?.wait()?",KMS)
@@ -68,7 +69,7 @@ class ReusableGpuNativeStage108(unittest.TestCase):
 
     def test_opt_in_and_old_two_frame_probe_are_preserved(self):
         self.assertIn("pub fn qemu_two_gpu_frames(card_fd:OwnedFd)",KMS)
-        self.assertIn("qemu_gpu_frames(card_fd,2)",KMS)
+        self.assertIn("qemu_gpu_frames(card_fd,2,false)",KMS)
         self.assertIn("MELANIA_NATIVE_GBM_KMS_TWO_GPU_FRAMES_PASS=true",KMS)
         start=MAIN.index("fn experimental_gbm_kms_scanout()")
         end=MAIN.index("/// One short-lived atomic TEST_ONLY",start)
