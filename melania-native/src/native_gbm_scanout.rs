@@ -26,6 +26,20 @@ use std::{
     thread, time::{Duration, Instant},
 };
 
+/// Exact output state captured on the original owned DRM lease.
+pub type QemuSleepRoute = (
+    crate::native_output_topology::NativeOutputTopology,
+    Vec<crate::native_output_topology::ActiveOutputTiming<control::Mode>>,
+);
+
+/// A one-shot receipt required only by the explicit QEMU system-sleep
+/// fixture. Readback is performed before the presenter's last DrmDeviceFd
+/// wrapper drops master, not merely while a duplicate FD remains open.
+pub struct QemuSleepRestoreProof {
+    pub original: QemuSleepRoute,
+    pub receipt: std::sync::mpsc::SyncSender<QemuSleepRoute>,
+}
+
 /// Upload a bounded, owned SHM source on the same GLES renderer used
 /// by the retained scene. This is a CPU-to-GPU upload, not DMA-BUF
 /// readback, and is NOT a presentation receipt or a frame callback.
@@ -852,14 +866,14 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
 pub fn qemu_wayland_gpu_scene_stream(
     stream:UnixStream, card_fd:OwnedFd,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,None,None,false,None)
+    qemu_gpu_scene_stream(stream,card_fd,None,None,false,None,None)
 }
 
 pub fn qemu_direct_client_gpu_scene_stream(
     stream:UnixStream,card_fd:OwnedFd,
     gpu:std::sync::mpsc::Receiver<crate::continuous_kms_stream::DirectGpuFrame>,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),None,false,None)
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),None,false,None,None)
 }
 
 /// The session owns this backing across worker teardown; the worker never
@@ -870,8 +884,9 @@ pub fn qemu_direct_client_gpu_scene_stream_with_recovery(
     recovery:crate::retained_gpu_layout::SharedShmRecovery,
     expect_shm_replay:bool,
     mode_receipts:Option<crate::native_mode_preview::QemuModeReceiptSender>,
+    sleep_restore:Option<QemuSleepRestoreProof>,
 )->Result<(),Box<dyn Error>> {
-    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),Some(recovery),expect_shm_replay,mode_receipts)
+    qemu_gpu_scene_stream(stream,card_fd,Some(gpu),Some(recovery),expect_shm_replay,mode_receipts,sleep_restore)
 }
 
 // Verify a few real rendered GBM pixels for the VM acceptance test only.
@@ -1338,6 +1353,7 @@ fn qemu_gpu_scene_stream(
     recovery:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     expect_shm_replay:bool,
     mode_receipts:Option<crate::native_mode_preview::QemuModeReceiptSender>,
+    sleep_restore:Option<QemuSleepRestoreProof>,
 )->Result<(),Box<dyn Error>> {
     let direct_mode=direct.is_some();
     let multi_gpu=std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW")
@@ -1448,6 +1464,16 @@ fn qemu_gpu_scene_stream(
     if persistent {crate::native_drm_master::verify_drm_master(card_fd.as_fd())?;}
     let card=DrmDeviceFd::new(DeviceFd::from(card_fd));
     if persistent {crate::native_drm_master::verify_drm_master(card.as_fd())?;}
+    if let Some(proof)=&sleep_restore {
+        if !persistent || !direct_shm_only {
+            return Err("system sleep route proof needs a persistent direct SHM presenter".into());
+        }
+        let current=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        if current!=proof.original {
+            return Err("system sleep route changed before the presenter started".into());
+        }
+    }
     let topology=crate::native_output_topology::inspect_stable_active_outputs(&card)?;
     let route=topology.single_active()?;
     let crtc=route.crtc;
@@ -2542,6 +2568,21 @@ fn qemu_gpu_scene_stream(
         drop(final_backings);
         if rolling_retire {println!("MELANIA_NATIVE_GPU_ROLLING_IMPORTS_DRAINED=true");}
         println!("MELANIA_NATIVE_DIRECT_GPU_RETIRED_AFTER_RESTORE=true");
+    }
+    if let Some(proof)=sleep_restore {
+        if !persistent || !direct_shm_only || frames_seen!=2 || !rollback.restored {
+            return Err("system sleep route proof needs a restored persistent two-frame SHM presenter".into());
+        }
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let observed=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+        observed.0.single_active()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        if observed!=proof.original {
+            return Err("pre-sleep KMS rollback did not restore the exact initial route".into());
+        }
+        proof.receipt.try_send(observed)
+            .map_err(|_|"could not return the master-fenced sleep route receipt")?;
+        println!("MELANIA_NATIVE_SLEEP_RESTORED_ROUTE_WITH_DRM_MASTER=true");
     }
     println!("MELANIA_NATIVE_GPU_WAYLAND_GBM_BUFFERS_REUSED=2");
     if persistent {

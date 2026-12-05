@@ -86,6 +86,10 @@ use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
 use melania_native::native_presentation_guard::{NativePresentationGuard,PresentationToken};
+use melania_native::native_sleep_dispatch::{spawn_system_sleep_dispatch,SleepDispatch};
+use melania_native::native_gbm_scanout::{QemuSleepRestoreProof,QemuSleepRoute};
+use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSleepGate};
+
 use melania_native::native_frame_budget;
 use melania_native::continuous_kms_stream::DirectGpuUpdate;
 use melania_native::retained_gpu_layout::{GpuRect,RetainedGpuLayout};
@@ -6267,6 +6271,7 @@ fn stage_embedded_kms(
     hold_second_vt_ack:bool,
     expect_shm_replay:bool,
     mode_receipts:Option<melania_native::native_mode_preview::QemuModeReceiptSender>,
+    sleep_restore:Option<QemuSleepRestoreProof>,
 )->Result<StagedEmbeddedKms,Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let (sender,receiver)=UnixStream::pair()?;
@@ -6279,7 +6284,7 @@ fn stage_embedded_kms(
         let worker=ContinuousKmsWorker::spawn_direct(sender)?;
         let worker_recovery=recovery.clone();
         let presenter=thread.spawn(move || {
-            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay,mode_receipts)
+            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay,mode_receipts,sleep_restore)
                 .map_err(EmbeddedKmsFailure::from_error)
         })?;
         Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)})
@@ -6327,6 +6332,19 @@ fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,
             .ok_or("VT lost a live mapped SHM role")?;
         Ok((id,surface.clone()))
     }).collect()
+}
+
+/// A diagnostic deliberately stops after a trusted wake. No ordinary
+/// input, old frame callback, new lease or scanout is allowed on resume.
+fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
+    state.continuous_frame_count==2 && state.frame_callback_count==2 &&
+    state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
+    state.continuous_client_ledger.waiting_len()==0 &&
+    state.direct_gpu_clients.is_idle() && state.direct_gpu_pending.is_none() &&
+    state.direct_gpu_shm_waiting.is_empty() && state.direct_gpu_shm_inflight.is_none() &&
+    state.direct_gpu_removal_queue.is_empty() && state.direct_gpu_removal_inflight.is_none() &&
+    state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
+    state.direct_gpu_visibility_inflight.is_none() && vt_live_shm_roles(state,2,true).is_ok()
 }
 
 pub fn run() -> Result<(),Box<dyn Error>> {
@@ -6917,6 +6935,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let persistent_kms=state.persistent_kms_mode;
     let direct_shm_only=native_frame_budget::direct_shm_only_qemu_mode()?;
     let boot_output_size=native_frame_budget::qemu_gpu_boot_size(direct_shm_only)?;
+    let qemu_system_sleep=match std::env::var("MELANIA_NATIVE_QEMU_SLEEP_QUIESCE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if integrated_kms && persistent_kms && direct_shm_only &&
+            !prepared_vt_enabled && boot_output_size==(1280,800)=>true,
+        _=>return Err("system sleep requires the isolated direct SHM guest".into()),
+    };
+
     if direct_shm_only && (state.dynamic_window_mode || state.multi_window_mode ||
         state.managed_xdg_mode || state.gtk_layer_mode || state.layer_pixels_mode ||
         trusted_ime_pid.is_some() || std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some()) {
@@ -7079,6 +7104,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // the original DRM descriptor; not just errors in the dispatch loop.
     let run_result=(||->Result<(),Box<dyn Error>> {
     let mut vt_baseline=None;
+    let mut sleep_restore_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
+    let mut sleep_gate=SystemSleepGate::default();
+    let mut sleep_armed=false;
+    let mut sleep_ready=false;
+    let mut sleep_epoch:Option<SleepEpoch>=None;
+    let sleep_inbox=std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+
     let mut vt_clients=Vec::new();
     let mut vt_direct_plan=None;
     let mut vt_deadline=None;
@@ -7091,6 +7123,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut restored_mode_seen=false;
     let mode_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
         .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if mode_roundtrip && qemu_system_sleep {
+        return Err("system sleep cannot overlap a mode preview".into());
+    }
     if mode_roundtrip && (!integrated_kms || !direct_shm_only || prepared_vt_enabled) {
         return Err("retained mode receipt requires the isolated direct SHM presenter".into());
     }
@@ -7116,6 +7151,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
         let mut mode_receipts=None;
+        let mut sleep_restore=None;
         if prepared_vt_enabled || direct_shm_only {
             let route=read_vt_route(owner)?;
             if direct_shm_only {
@@ -7147,6 +7183,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING={}x{} refresh_millihz={}",
                     key.width,key.height,key.refresh_millihz);
             }
+            if qemu_system_sleep {
+                let (receipt,rx)=std::sync::mpsc::sync_channel(1);
+                sleep_restore=Some(QemuSleepRestoreProof{original:route.clone(),receipt});
+                sleep_restore_rx=Some((route.clone(),rx));
+            }
             if prepared_vt_enabled {vt_baseline=Some((owner.identity(),route));}
         }
         println!("MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true");
@@ -7172,7 +7213,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WAYLAND_EXPLICIT_SYNC_GLOBAL_READY=true");
             }
         }
-        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts)?;
+        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore)?;
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
         integrated_thread=Some(staged.presenter);
@@ -7223,6 +7264,34 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         listener.set_nonblocking(true)?;
         println!("MELANIA_NATIVE_CONTROL_SOCKET_READY={}",path.display());
         Some((listener,cleanup))
+    } else {None};
+    let _sleep_lifetime=if qemu_system_sleep {
+        if control_listener.is_some() || frame_listener.is_some() {
+            return Err("system sleep fixture must not expose control or external KMS IPC".into());
+        }
+        let (lifetime,source)=spawn_system_sleep_dispatch()?;
+        let inbox=sleep_inbox.clone();
+        let mut sleep_input_context=resume_input_context.clone();
+        events.handle().insert_source(source,move |event,_,state|{
+            use calloop::channel::Event::{Closed,Msg};
+            // Revoke immediately in the reactor callback, before another
+            // source in the same dispatch can deliver ordinary input.
+            let old=if matches!(&event,Msg(SleepDispatch::Preparing(_)) |
+                Msg(SleepDispatch::Failed(_)) | Closed) {
+                let ticket=if qemu_sleep_idle_pair(state) {
+                    state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                } else {None};
+                state.native_presentation_guard.revoke();
+                state.lifecycle.on_session(SessionEvent::PauseSession);
+                state.render_scheduler.set_seat_active(false);
+                state.continuous_redraw.set_seat_active(false);
+                revoke_wayland_input_for_lost_seat(state);
+                sleep_input_context.suspend();
+                ticket
+            } else {None};
+            inbox.borrow_mut().push_back((event,old));
+        }).map_err(|_|"could not register QEMU sleep source")?;
+        Some(lifetime)
     } else {None};
     let mut control_poller=NativeControlPoller::new();
     let listener=ListeningSocket::bind_auto("melania-native-seat",1..=8)?;
@@ -7350,6 +7419,89 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             Duration::from_millis(250)
         } else {Duration::from_millis(12)};
         events.dispatch(Some(wait),&mut state)?;
+        if qemu_system_sleep {
+            use calloop::channel::Event::{Closed,Msg};
+            let mut queue=sleep_inbox.borrow_mut();
+            while let Some((notice,old))=queue.pop_front() {
+                match notice {
+                    Msg(SleepDispatch::Armed) if !sleep_armed=>{
+                        sleep_armed=true;
+                    }
+                    Msg(SleepDispatch::Preparing(prepare)) if sleep_ready && sleep_epoch.is_none()=>{
+                        let old=old.ok_or("sleep began without the verified idle SHM pair")?;
+                        let before=prepare.notice().clock.ok_or("missing preparation clock bracket")?;
+                        let epoch=sleep_gate.preparing(old,Some(before))
+                            .map_err(|e|format!("system sleep gate rejected preparation: {e:?}"))?;
+                        if !session.is_active() || state.gpu_watch.revoked() {
+                            return Err("system sleep fixture lost the live DRM seat".into());
+                        }
+                        // Stop the old transport first. Without a pending
+                        // flip, EOF forces the presenter to roll back.
+                        revoke_client_dmabuf_gpu(&mut state);
+                        state.continuous_worker.take();
+                        let until=prepare.deadline();
+                        let worker=integrated_thread.as_ref().ok_or("sleep missing GPU presenter")?;
+                        while !worker.is_finished() {
+                            if Instant::now()>=until {
+                                return Err("GPU presenter did not retire before the sleep deadline".into());
+                            }
+                            std::thread::park_timeout(Duration::from_millis(2));
+                        }
+                        integrated_thread.take().ok_or("sleep lost GPU presenter")?.join()
+                            .map_err(|_|"GPU presenter panicked before sleep")?
+                            .map_err(|e|format!("pre-sleep KMS rollback failed: {e}"))?;
+                        let mut owner=integrated_drm.take().ok_or("sleep missing DRM lease")?;
+                        // DrmDeviceFd's last Drop can release DRM master even
+                        // while libseat still owns its open FD. Consume the
+                        // worker's live checked receipt, never probe after drop.
+                        let (original,receipt)=sleep_restore_rx.take()
+                            .ok_or("sleep missing pre-release route receipt channel")?;
+                        if receipt.try_recv()?!=original {
+                            return Err("pre-sleep KMS rollback receipt differs from the original route".into());
+                        }
+                        owner.verify_identity()?;
+                        owner.release()?;
+                        if before.proven_gap_ns(SleepClockSample::read()?).is_some() {
+                            return Err("kernel slept before Melania finished retiring the old lease".into());
+                        }
+                        prepare.finish_quiescing().map_err(|e|e.to_string())?;
+                        sleep_epoch=Some(epoch);
+                        println!("MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true");
+                        std::io::stdout().flush()?;
+                    }
+                    Msg(SleepDispatch::Resumed(resume))=>{
+                        let epoch=sleep_epoch.ok_or("wake arrived before the old lease was retired")?;
+                        let ns=sleep_gate.resumed(epoch,resume.clock)
+                            .map_err(|e|format!("system sleep gate rejected wake: {e:?}"))?
+                            .filter(|ns|(1_000_000_000..30_000_000_000).contains(ns))
+                            .ok_or("no independently measured guest sleep after retirement")?;
+                        if sleep_gate.allows_ordinary_input() ||
+                            !state.native_presentation_guard.permanently_revoked() ||
+                            integrated_drm.is_some() || integrated_thread.is_some() {
+                            return Err("wake unexpectedly reopened the old graphics/input lease".into());
+                        }
+                        println!("MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS={ns}");
+                        println!("MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true");
+                        println!("NATIVE_SESSION_READY=false");
+                        std::io::stdout().flush()?;
+                        return Ok(());
+                    }
+                    Msg(SleepDispatch::Failed(error))=>return Err(format!("system sleep: {error}").into()),
+                    Closed=>return Err("system sleep authority closed before verified wake".into()),
+                    _=>return Err("unexpected system sleep fixture event".into()),
+                }
+            }
+            if sleep_epoch.is_some() {
+                // No Wayland admissions, dispatch, frame/IPC or input
+                // until a protected fresh lease exists (not in this PR).
+                continue;
+            }
+            if sleep_armed && !sleep_ready && qemu_sleep_idle_pair(&state) {
+                sleep_ready=true;
+                println!("MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true");
+                std::io::stdout().flush()?;
+            }
+        }
         state.continuous_submission_failure.check()?;
         // The drain re-dispatches seat/udev and validates the real lease
         // before consuming any ACK. Do not process new Wayland work first.
@@ -7462,7 +7614,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         return Err("pending VT client buffer cannot be safely resubmitted".into());
                     }
                 }
-                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None)?;
+                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None,None)?;
                 state.continuous_worker=Some(staged.worker);
                 state.direct_gpu_sender=staged.gpu_sender;
                 integrated_thread=Some(staged.presenter);
