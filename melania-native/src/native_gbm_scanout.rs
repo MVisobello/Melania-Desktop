@@ -3160,6 +3160,38 @@ pub fn verify_gpu_recovery_backing_offscreen(
 /// two genuinely active independent outputs; never simulate extra CRTCs.
 /// The caller pumps libseat/udev and verifies the device identity through
 /// guard before every submission, receipt and rollback.
+/// Exact color oracle for this synthetic scene. Avoid sampling filtering
+/// boundaries or deriving the expected pixels with the compositor projection.
+fn qemu_mixed_dpi_scanout_samples(
+    output:crate::output_scale::ScaledOutput,window_x:i32,seam:i32,
+)->Result<[(i32,i32,[u8;3]);4],&'static str> {
+    let a=[0xe0,0x80,0x20];
+    let b=[0x20,0x90,0xe0];
+    match (output.logical_x,output.scale.numerator()) {
+        (0,120) => {
+            let w=output.physical_width as i32;
+            let bg=[20,71,166];
+            let crosses=window_x==seam-80;
+            // Last visible slice consists of alternating 10px stripes.
+            Ok([(2,45,bg),(w-85,45,bg),(w-15,45,if crosses {a}else{bg}),
+                (w-2,45,if crosses {b}else{bg})])
+        },
+        (origin,180) if origin==seam => {
+            let bg=[46,166,64];
+            let y=68; // within the first window and above the overlapping one
+            match window_x-seam {
+                -80=>Ok([(4,y,a),(22,y,b),(115,y,b),(124,y,bg)]),
+                dx @ (10|80)=>{
+                    let left=dx*3/2;
+                    Ok([(left-4,y,bg),(left+6,y,a),(left+21,y,b),(left+244,y,bg)])
+                },
+                _=>Err("unexpected moving window x in mixed DPI scanout proof"),
+            }
+        },
+        _=>Err("unexpected mixed DPI scanout position or scale"),
+    }
+}
+
 pub fn qemu_multi_output_gpu_frames(
     card:DrmDeviceFd,
     scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
@@ -3239,9 +3271,9 @@ pub fn qemu_multi_output_gpu_frames(
     let recovering=scene.get(1).is_some();
     if !recovering {
         let mut pattern=Vec::with_capacity(320*200*4);
-        for y in 0..200 {
+        for _ in 0..200 {
             for x in 0..320 {
-                let bgra=if (x/20+y/20)%2==0 {[0x20,0x80,0xe0,0xff]}
+                let bgra=if (x/20)%2==0 {[0x20,0x80,0xe0,0xff]}
                     else {[0xe0,0x90,0x20,0xff]};
                 pattern.extend_from_slice(&bgra);
             }
@@ -3321,6 +3353,7 @@ pub fn qemu_multi_output_gpu_frames(
                 x:if window.id==1 {x}else{window.rect.x},y:window.rect.y,
                 width:window.rect.width as u32,height:window.rect.height as u32})
         }).collect::<Result<Vec<_>,_>>()?;
+        let mut verified_pixels=std::collections::BTreeMap::new();
         let count=flips.render_dirty_outputs(generation,Duration::from_secs(3),|rect,fb,_damage|{
             guard()?;
             let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
@@ -3334,10 +3367,22 @@ pub fn qemu_multi_output_gpu_frames(
                 frame.clear(color,&[Rectangle::from_size(size.into())])?;
                 draw_logical_output_scene(&mut frame,rect,&windows)?;
                 frame.finish()?.wait()?;
+                // This is the exact BO submitted below, not a stand-in
+                // offscreen target. The oracle is independent of projection.
+                let samples=qemu_mixed_dpi_scanout_samples(rect,x,seam)?;
+                for (px,py,wanted) in samples {
+                    let actual=sample_direct_gpu_pixel(&mut renderer,px,py)?;
+                    if !actual.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
+                        return Err(format!("scanout pixel mismatch connector={} generation={generation} framebuffer={fb:?} ({px},{py}): {actual:?} expected {wanted:?}",rect.id).into());
+                    }
+                }
                 Ok(())
             })();
             result.map_err(|error|error.to_string())?;
             guard()?;
+            if verified_pixels.insert(rect.id,(fb,rect.scale.numerator())).is_some() {
+                return Err("duplicate mixed DPI pixel proof for one output".into());
+            }
             // Arm rollback even if a subsequent ioctl fails. No unowned
             // framebuffer is ever dropped before restoration is attempted.
             let entry=rollback.iter_mut().find(|r|r.owned_fbs.contains(&fb))
@@ -3376,11 +3421,18 @@ pub fn qemu_multi_output_gpu_frames(
                 if presented_buffers.insert(id,receipt.framebuffer)==Some(receipt.framebuffer) {
                     return Err("multi-output renderer reused its visible front buffer".into());
                 }
+                let Some((verified_fb,scale))=verified_pixels.remove(&id) else {
+                    return Err("scanout receipt has no mixed DPI pixel proof".into());
+                };
+                if verified_fb!=receipt.framebuffer {
+                    return Err("mixed DPI checked framebuffer was not presented".into());
+                }
+                println!("MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector={id} scale120={scale} fb={verified_fb:?} generation={generation}");
                 println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_ACK connector={} crtc={:?} fb={:?} generation={}",
                     id,receipt.crtc,receipt.framebuffer,generation);
             }
         }
-        if completed!=expected || !barrier.ready() || !flips.pending_generations().is_empty() {
+        if !verified_pixels.is_empty() || completed!=expected || !barrier.ready() || !flips.pending_generations().is_empty() {
             return Err("multi-output generation not fully confirmed".into());
         }
         // No changes after the last ACK: no renderer callback or page flip.

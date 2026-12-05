@@ -1616,6 +1616,11 @@ run_dual_output_probe() (
     fatal 'dual_output_secondary_activation_or_restore_missing'
   grep -Fqx 'MELANIA_NATIVE_MULTI_OUTPUT_ACQUISITION_VERIFIED=2' "$log" ||
     fatal 'dual_output_second_rollback_missing'
+  # Two acquisitions: 2+2+1 and 2+2+2+1. Evidence is emitted only after
+  # the verified CRTC receipt matches the GBM BO sampled on that output.
+  [[ "$(grep -Ec '^MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector=[0-9]+ scale120=120 ' "$log")" == 5 &&
+     "$(grep -Ec '^MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector=[0-9]+ scale120=180 ' "$log")" == 7 ]] ||
+    fatal 'dual_output_scanout_pixel_evidence_missing'
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
   restored=1
   for _ in $(seq 1 100); do
