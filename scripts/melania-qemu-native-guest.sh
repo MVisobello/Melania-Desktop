@@ -1487,6 +1487,57 @@ run_prepared_vt_probe() (
 )
 
 
+# QEMU 8.2 only advertises output 0 by default on a headless virtio-gpu.
+# Force the test connector inside the disposable guest; the kernel and
+# compositor must still create two independent active CRTC routes.
+run_dual_output_probe() (
+  local first=/sys/class/drm/card0-Virtual-1
+  local second=/sys/class/drm/card0-Virtual-2
+  local log driver restored=0
+  driver="$(basename "$(readlink -f /sys/class/drm/card0/device/driver)")"
+  [[ "$driver" == virtio_gpu && -r "$first/enabled" && -w "$second/status" ]] ||
+    fatal 'dual_output_guest_virtio_connector_inventory_missing'
+  [[ "$(cat "$first/status")" == connected && "$(cat "$second/status")" == disconnected &&
+      "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'dual_output_guest_expected_one_head_baseline_missing'
+  log="$(mktemp -t melania-dual-output-XXXXXX)"
+  trap 'if ((restored==0)); then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
+  printf '%s\n' on > "$second/status" || fatal 'dual_output_virtual_connect_failed'
+  for _ in $(seq 1 100); do
+    [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/enabled")" == enabled ]] && break
+    sleep .1
+  done
+  if [[ "$(cat "$first/enabled")" != enabled || "$(cat "$second/enabled")" != enabled ]]; then
+    for path in "$first" "$second"; do
+      report "MELANIA_QEMU_DUAL_OUTPUT_SYSFS $(basename "$path") status=$(cat "$path/status") enabled=$(cat "$path/enabled")"
+    done
+    fatal 'dual_output_kernel_did_not_activate_two_heads'
+  fi
+  local status=0
+  MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_MULTI_OUTPUT_REACQUIRE=YES_DISPOSABLE_QEMU \
+    timeout --signal=TERM --kill-after=3s 30s "$binary" \
+      --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 || status=$?
+  cat "$log"
+  ((status==0)) || fatal "dual_output_gpu_probe_exit_$status"
+  [[ "$(grep -Fxc 'MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs=2' "$log")" == 2 &&
+     "$(grep -Fxc 'MELANIA_NATIVE_MULTI_OUTPUT_LIBSEAT_RELEASED=true' "$log")" == 2 ]] ||
+    fatal 'dual_output_two_confirmed_acquisitions_missing'
+  grep -Fqx 'MELANIA_NATIVE_MULTI_OUTPUT_ACQUISITION_VERIFIED=2' "$log" ||
+    fatal 'dual_output_second_rollback_missing'
+  printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
+  restored=1
+  for _ in $(seq 1 100); do
+    [[ "$(cat "$second/enabled")" == disabled ]] && break
+    sleep .1
+  done
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
+      "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'dual_output_one_head_baseline_not_restored'
+  report 'MELANIA_QEMU_FOCUSED_DUAL_OUTPUT_PASS=true'
+)
+
+
 [[ "$(id -u)" == "0" ]] || fatal 'root_required_inside_disposable_guest'
 vendor="$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)"
 model="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
@@ -1507,6 +1558,7 @@ file "$binary" || true
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
+      "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ]]; then
@@ -1525,6 +1577,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   elif [[ "$1" == --idle-vt-only ]]; then
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
+  elif [[ "$1" == --dual-output-only ]]; then
+    run_dual_output_probe
   elif [[ "$1" == --direct-shm-alt-boot ]]; then
     run_direct_shm_only_probe 1024x768
   elif [[ "$1" == --direct-shm-only ]]; then
