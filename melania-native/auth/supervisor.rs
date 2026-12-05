@@ -401,6 +401,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a disposable non-root system account and a pam_unix policy"]
+    fn real_unix_account_worker() {
+        use std::io::Read;
+        let path = PathBuf::from(std::env::var_os("MELANIA_PAM_FIXTURE_BINARY").unwrap());
+        assert!(path.is_absolute());
+
+        // The randomly generated test credential is inherited only on
+        // stdin, not in arguments, environment, assertions, or logs.
+        let mut secret = Vec::new();
+        std::io::stdin().take((MAX_PASSWORD + 1) as u64).read_to_end(&mut secret).unwrap();
+        let correct = Password::from_owned(secret.into_boxed_slice()).expect("fixture credential");
+        let wrong = Password::from_owned(b"not-the-random-test-credential".to_vec().into_boxed_slice()).unwrap();
+        let locked = std::env::var_os("MELANIA_EXPECT_LOCKED_ACCOUNT").is_some();
+        let mut auth = WakeAuthSupervisor::default();
+
+        for (password, expected) in [(wrong, false), (correct, !locked)] {
+            auth.start(scope(1), password, path.clone(), DEADLINE, false).unwrap();
+            let limit = Instant::now() + Duration::from_secs(10);
+            loop {
+                match auth.poll(scope(1)) {
+                    AttemptStatus::Waiting => {
+                        assert!(Instant::now() < limit, "PAM attempt did not finish");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    AttemptStatus::Verified(receipt) => {
+                        assert!(expected, "unexpected PAM admission");
+                        let gate = replay::ReplayGate::begin(&mut auth, receipt, current(), &outputs()).unwrap();
+                        check_both_heads(gate);
+                        break;
+                    }
+                    AttemptStatus::Denied => {
+                        assert!(!expected, "the account's configured credential was denied");
+                        break;
+                    }
+                    AttemptStatus::Idle => panic!("missing PAM attempt"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn failed_exec_and_child_denial_are_not_receipts() {
         let fixture = Fixture::new("/usr/bin/cat >/dev/null; exit 1");
         let mut auth = WakeAuthSupervisor::default();

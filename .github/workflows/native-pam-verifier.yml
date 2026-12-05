@@ -22,3 +22,18 @@ jobs:
           rustc --edition 2021 -D warnings --test melania-native/auth/supervisor.rs -o "$MELANIA_SUPERVISOR_TEST_BINARY"
           "$MELANIA_SUPERVISOR_TEST_BINARY"
           python3 melania-native/auth/test-pam-verifier.py
+  unix-account-fixture:
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 12
+    steps:
+      - name: Install build dependencies in the disposable container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git libpam0g-dev passwd python3 util-linux
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the disposable Linux account via pam_unix
+        env:
+          MELANIA_DISPOSABLE_PAM_UNIX: YES_CONTAINER
+        run: python3 melania-native/auth/test-pam-unix-account.py
