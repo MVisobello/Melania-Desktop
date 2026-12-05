@@ -34,3 +34,14 @@ until the KMS-side fixture confirms the expected front buffer and flip for
 every route. Wrong or foreign receipts and topology changes fail closed.
 Combined CI uses PAM and two synthetic output receipts. It is not a live
 KMS repaint or an end-to-end wake and unlock test.
+
+## Boundary for later integration
+
+The real launch path is pinned to the installed absolute helper. The
+supervisor rejects a helper or path component that is not root-owned, may
+be changed by group or other users, or is a symbolic link. The worker
+rejects set-ID execution and a missing private PAM service. A hanging or
+cancelled attempt is reaped off the compositor reactor; it does not free
+the one-attempt slot while its child may still be alive. These checks do
+not install the helper, authorize default PAM policy, or prove that a
+screen lock has safely presented on any output.

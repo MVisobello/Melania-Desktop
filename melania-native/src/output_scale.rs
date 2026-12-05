@@ -69,6 +69,29 @@ mod tests{
 }
 
 
+/// Convert a hit in an actually presented physical content rect to the
+/// associated viewport destination in surface-local Wayland units. This
+/// ratio includes physical rounding (e.g. 149 logical rows -> 224 px),
+/// which applying the nominal fractional scale alone would lose.
+pub fn surface_pointer_local(
+    point:(f64,f64),physical:(i32,i32,i32,i32),logical:(u32,u32),
+)->Option<(f64,f64)> {
+    use crate::output_layout::MAX_SIDE;
+    let (x,y,w,h)=physical;
+    let (lw,lh)=logical;
+    if w<=0 || h<=0 || w as u32>MAX_SIDE || h as u32>MAX_SIDE ||
+        lw==0 || lh==0 || lw>MAX_SIDE || lh>MAX_SIDE ||
+        !point.0.is_finite() || !point.1.is_finite() {return None;}
+    let dx=point.0-f64::from(x);
+    let dy=point.1-f64::from(y);
+    if dx<0.0 || dy<0.0 || dx>=f64::from(w) || dy>=f64::from(h) {return None;}
+    // Stay inside the half-open viewport even after wl_fixed quantization.
+    let axis=|value:f64,physical:i32,logical:u32| {
+        (value*f64::from(logical)/f64::from(physical)).min(f64::from(logical)-1.0/256.0)
+    };
+    Some((axis(dx,w,lw),axis(dy,h,lh)))
+}
+
 /// A physical connector mode and its separate desktop-global logical
 /// position. The logical size is rounded outward to whole Wayland units.
 /// The actual framebuffer extent is authoritative at the last pixel.
@@ -155,6 +178,38 @@ impl ScaledDesktopLayout {
         self.outputs=outputs;
         Ok(changed)
     }
+    /// Membership and preferred scale of a committed surface in logical
+    /// coordinates. A window spanning outputs enters all intersected heads,
+    /// but takes one buffer scale from its largest *logical* visible area.
+    /// Keep a still-intersecting previous preference on ties to avoid
+    /// rescaling during a stationary drag at the seam.
+    pub fn surface_output_assignment(
+        &self,x:i32,y:i32,width:u32,height:u32,previous:Option<u32>,
+    )->SurfaceOutputAssignment {
+        let mut assignment=SurfaceOutputAssignment::default();
+        if width==0 || height==0 {return assignment;}
+        let (x,y)=(i64::from(x),i64::from(y));
+        let (right,bottom)=(x+i64::from(width),y+i64::from(height));
+        let mut best=None;
+        for rect in self.logical.outputs() {
+            let (left,top)=(i64::from(rect.x),i64::from(rect.y));
+            let w=right.min(left+i64::from(rect.width))-x.max(left);
+            let h=bottom.min(top+i64::from(rect.height))-y.max(top);
+            if w<=0 || h<=0 {continue;}
+            let Some(output)=self.outputs.iter().find(|output|output.id==rect.id) else {continue;};
+            assignment.entered.push(rect.id);
+            // Without a previous preference, choose the lower ID on ties.
+            // Reconfiguring the same connectors in a different order does
+            // not reassign the surface or cause extra buffer allocations.
+            let score=(w*h,previous==Some(rect.id),std::cmp::Reverse(rect.id));
+            if best.is_none_or(|old|score>old) {
+                best=Some(score);
+                assignment.preferred=Some((rect.id,output.scale));
+            }
+        }
+        assignment
+    }
+
     pub fn route_pointer(&self,x:f64,y:f64)->Option<(u32,f64,f64)> {
         let (id,_,_)=self.logical.route(x,y)?;
         let (px,py)=self.outputs.iter().find(|output|output.id==id)?.physical_pointer(x,y)?;
@@ -167,6 +222,14 @@ impl ScaledDesktopLayout {
     }
 }
 
+/// Output identities and client buffer recommendation from one confirmed
+/// geometry. An empty set means hidden/offscreen/disconnected; a consumer
+/// leaves removed outputs and must not invent a fractional-scale event.
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct SurfaceOutputAssignment {
+    pub entered:Vec<u32>,
+    pub preferred:Option<(u32,OutputScale120)>,
+}
 #[cfg(test)]
 mod mixed_scale_tests {
     use super::*;
@@ -174,6 +237,20 @@ mod mixed_scale_tests {
     fn output(id:u32,x:i32,w:u32,h:u32,scale:u32)->ScaledOutput {
         ScaledOutput{id,logical_x:x,logical_y:0,physical_width:w,physical_height:h,
             scale:OutputScale120::new(scale).unwrap()}
+    }
+
+    #[test]
+    fn surface_pointer_uses_exact_rounded_viewport_ratio_not_nominal_scale() {
+        let viewport=(160,120,360,224);
+        assert_eq!(surface_pointer_local((250.0,176.0),viewport,(240,149)),Some((60.0,37.25)));
+        assert_eq!(surface_pointer_local((310.0,232.0),viewport,(240,149)),Some((100.0,74.5)));
+        let edge=surface_pointer_local((519.999,343.999),viewport,(240,149)).unwrap();
+        assert_eq!(edge,(240.0-1.0/256.0,149.0-1.0/256.0));
+        assert_eq!(surface_pointer_local((520.0,160.0),viewport,(240,149)),None);
+        assert_eq!(surface_pointer_local((160.0,344.0),viewport,(240,149)),None);
+        assert_eq!(surface_pointer_local((f64::NAN,130.0),viewport,(240,149)),None);
+        assert_eq!(surface_pointer_local((-10.0,-20.0),(-10,-20,1,1),(1,1)),Some((0.0,0.0)));
+        assert_eq!(surface_pointer_local((160.0,120.0),viewport,(0,149)),None);
     }
 
     #[test]
@@ -188,6 +265,49 @@ mod mixed_scale_tests {
             (2,DamageRect{x:0,y:15,width:5,height:6}),
         ]);
         assert_eq!(layout.route_pointer(1280.0,0.0),None);
+    }
+
+    #[test]
+    fn surface_membership_follows_committed_logical_geometry() {
+        let mut layout=ScaledDesktopLayout::default();
+        let a=output(7,-1280,1280,800,120);
+        let b=output(2,0,1920,1080,180);
+        layout.reconfigure(vec![a,b]).unwrap();
+        let crossed=layout.surface_output_assignment(-80,40,160,100,Some(a.id));
+        assert_eq!(crossed.entered,vec![2,7]);
+        assert_eq!(crossed.preferred,Some((a.id,a.scale))); // logical tie, not physical
+        let moved=layout.surface_output_assignment(0,40,160,100,Some(a.id));
+        assert_eq!(moved.entered,vec![b.id]);
+        assert_eq!(moved.preferred,Some((b.id,b.scale)));
+        let returned=layout.surface_output_assignment(-80,40,160,100,Some(b.id));
+        assert_eq!(returned.preferred,Some((b.id,b.scale)));
+        assert!(layout.surface_output_assignment(1280,40,160,100,Some(b.id)).entered.is_empty());
+    }
+
+    #[test]
+    fn scale_only_change_contributes_even_with_same_connector_and_logical_extent() {
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(vec![output(4,0,800,600,120)]).unwrap();
+        let before=layout.surface_output_assignment(100,50,201,101,None);
+        layout.reconfigure(vec![output(4,0,1200,900,180)]).unwrap();
+        let after=layout.surface_output_assignment(100,50,201,101,Some(4));
+        assert_eq!(before.entered,after.entered);
+        assert_ne!(before.preferred,after.preferred);
+        let preferred=after.preferred.unwrap().1;
+        assert_eq!(preferred.physical_extent(201),Some(302));
+        assert_eq!(preferred.physical_extent(101),Some(152));
+        layout.reconfigure(Vec::new()).unwrap();
+        let unplugged=layout.surface_output_assignment(100,50,201,101,Some(4));
+        assert_eq!(unplugged,SurfaceOutputAssignment::default());
+    }
+
+    #[test]
+    fn assigning_large_or_empty_surfaces_has_no_overflow_or_false_membership() {
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(vec![output(3,0,100,100,120)]).unwrap();
+        assert!(layout.surface_output_assignment(i32::MAX,0,u32::MAX,1,None).entered.is_empty());
+        assert!(layout.surface_output_assignment(0,0,0,100,None).entered.is_empty());
+        assert_eq!(layout.surface_output_assignment(i32::MIN,i32::MIN,u32::MAX,u32::MAX,None).entered,vec![3]);
     }
 
     #[test]
