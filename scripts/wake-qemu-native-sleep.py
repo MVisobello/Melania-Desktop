@@ -137,7 +137,9 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
     if barrier.parent != qmp_path.parent or not barrier.is_socket():
         raise RuntimeError("missing private protected capture barrier socket")
     for attempt in range(10):
-        qmp(qmp_path, "screendump", {"filename": str(output), "format": "ppm"})
+        qmp(qmp_path, "screendump", {
+            "filename": str(output), "format": "ppm", "device": "sleep-gpu", "head": 0,
+        })
         try:
             require_all_black_ppm(output.read_bytes())
             break

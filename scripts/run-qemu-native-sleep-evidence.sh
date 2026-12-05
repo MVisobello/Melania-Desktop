@@ -26,7 +26,10 @@ case "$source_mode" in
     [[ -x "$client" ]] || { echo "Build the real SHM client first" >&2; exit 78; }
     qmp_flags+=(--require-bridge)
     # Dedicated VM only: user-mode networking is needed for Ubuntu libs.
-    vm_options=(-vga virtio -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
+    # Do not route the S3 pixel proof through the legacy VGA wrapper.
+    # QEMU issue #2520 shows an inactive display after wake with -vga virtio.
+    vm_options=(-vga none -device virtio-gpu-pci,id=sleep-gpu,max_outputs=1
+                -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
     vm_timeout=960
     wake_timeout=900
     ;;
@@ -45,7 +48,11 @@ if [[ "$source_mode" == bridge ]]; then
   qmp_flags+=(--screen-socket "$screen_socket" --screen-report "$report")
 fi
 wake_pid=''
-trap '[[ -z "$wake_pid" ]] || kill -TERM "$wake_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+vm_pid=''
+trap 'for pid in "$wake_pid" "$vm_pid"; do
+        [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
+      done
+      rm -rf "$work"' EXIT
 cd "$work"
 base=https://cloud-images.ubuntu.com/noble/current
 name=noble-server-cloudimg-amd64.img
@@ -227,7 +234,6 @@ python3 "$root/scripts/wake-qemu-native-sleep.py" \
   --qmp "$work/wake-qmp.sock" --serial "$serial" --timeout "$wake_timeout" "${qmp_flags[@]}" \
   > "$report/qmp-wake.log" 2>&1 &
 wake_pid=$!
-status=0
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 2048 \
   -display none "${vm_options[@]}" -serial "file:$serial" -monitor none -no-reboot \
@@ -236,16 +242,38 @@ timeout --signal=TERM --kill-after=10s "${vm_timeout}s" qemu-system-x86_64 \
   -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
   -drive if=none,file=seed.iso,id=seed,format=raw,media=cdrom -device scsi-cd,drive=seed \
-  -drive if=none,file=payload.iso,id=payload,format=raw,media=cdrom -device scsi-cd,drive=payload || status=$?
+  -drive if=none,file=payload.iso,id=payload,format=raw,media=cdrom -device scsi-cd,drive=payload &
+vm_pid=$!
+# Reap both jobs. A failed observer must not leave the disposable VM
+# running until its global timeout, but its original error stays in the log.
+first=''
+first_status=0
+wait -n -p first "$wake_pid" "$vm_pid" || first_status=$?
+status=0
 wake_status=0
-if ((status!=0)); then kill -TERM "$wake_pid" 2>/dev/null || true; fi
-wait "$wake_pid" || wake_status=$?
+if [[ "${first:-}" == "$wake_pid" ]]; then
+  wake_pid=''
+  wake_status=$first_status
+  if ((wake_status!=0)); then kill -TERM "$vm_pid" 2>/dev/null || true; fi
+  wait "$vm_pid" || status=$?
+elif [[ "${first:-}" == "$vm_pid" ]]; then
+  vm_pid=''
+  status=$first_status
+  if ((status!=0)); then kill -TERM "$wake_pid" 2>/dev/null || true; fi
+  wait "$wake_pid" || wake_status=$?
+else
+  printf '%s\n' 'Could not identify completed QEMU sleep job' >&2
+  exit 1
+fi
 wake_pid=''
+vm_pid=''
 cat "$report/qmp-wake.log"
 sed 's/\r$//' "$serial" > "$report/serial.normalized.log"
 cat "$report/serial.normalized.log"
-((status==0)) || { printf 'Disposable QEMU exited %s\n' "$status" >&2; exit 1; }
-((wake_status==0)) || { printf 'QMP wake observer exited %s\n' "$wake_status" >&2; exit 1; }
+((wake_status==0 && status==0)) || {
+  printf 'QEMU sleep test failed (VM=%s, observer=%s)\n' "$status" "$wake_status" >&2
+  exit 1
+}
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_SUSPENDED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_POST_RESUME_TEARDOWN=true' "$report/qmp-wake.log"
