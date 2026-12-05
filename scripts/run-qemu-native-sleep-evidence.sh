@@ -9,6 +9,7 @@ if [[ "${MELANIA_QEMU_NATIVE_VM:-}" != YES_DISPOSABLE_QEMU ]]; then
 fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_mode="${MELANIA_QEMU_SLEEP_SOURCE:-kernel}"
+guest_image="${MELANIA_QEMU_SLEEP_IMAGE:-noble}"
 qmp_flags=()
 vm_options=(-vga none -net none)
 payload_files=()
@@ -54,12 +55,25 @@ trap 'for pid in "$wake_pid" "$vm_pid"; do
       done
       rm -rf "$work"' EXIT
 cd "$work"
-base=https://cloud-images.ubuntu.com/noble/current
-name=noble-server-cloudimg-amd64.img
-curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/SHA256SUMS" -o sums
+case "$guest_image" in
+  noble)
+    base=https://cloud-images.ubuntu.com/noble/current
+    name=noble-server-cloudimg-amd64.img
+    algorithm=sha256
+    ;;
+  forky)
+    [[ "$source_mode" == bridge ]] || { echo 'Forky comparison requires bridge mode' >&2; exit 78; }
+    base=https://cloud.debian.org/images/cloud/forky/daily/latest
+    name=debian-14-generic-amd64-daily.qcow2
+    algorithm=sha512
+    ;;
+  *) echo 'Unknown disposable guest image' >&2; exit 78 ;;
+esac
+curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/${algorithm^^}SUMS" -o sums
 curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/$name" -o "$name"
-awk -v name="$name" '$2==name || $2=="*"name {print $1"  "name; n++} END{exit n!=1}' sums > verify.sha256
-sha256sum -c verify.sha256
+awk -v name="$name" '$2==name || $2=="*"name {print $1"  "name; n++} END{exit n!=1}' sums > verified-image.digest
+"${algorithm}sum" -c verified-image.digest
+cp verified-image.digest "$report/image.digest"
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$name" overlay.qcow2
 qemu-img resize -q overlay.qcow2 +2G
 cat > guest.sh <<'GUEST'
@@ -77,6 +91,7 @@ grep -qw mem /sys/power/state && grep -qw deep /sys/power/mem_sleep || fail miss
 printf '%s\n' deep > /sys/power/mem_sleep || fail cannot_select_deep_suspend
 grep -Fq '[deep]' /sys/power/mem_sleep || fail wrong_system_sleep_mode
 boot_id="$(cat /proc/sys/kernel/random/boot_id)"
+log "MELANIA_QEMU_SYSTEM_SLEEP_KERNEL=$(uname -r)"
 work="$(mktemp -d -t melania-guest-sleep-XXXXXXXX)"
 observer=''
 client_pid=''
