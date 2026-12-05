@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - melania-native/src/native_system_sleep.rs
+      - melania-native/src/native_logind_sleep.rs
+      - melania-native/src/bin/melania-native-logind-sleep-evidence.rs
       - melania-native/src/bin/melania-native-sleep-evidence.rs
       - scripts/run-qemu-native-sleep-evidence.sh
       - scripts/wake-qemu-native-sleep.py
@@ -16,6 +18,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   system-sleep-clock:
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [kernel, logind]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -33,15 +39,17 @@ jobs:
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
           cargo test -p melania-native --lib native_system_sleep::tests
-          cargo build -p melania-native --bin melania-native-sleep-evidence
+          cargo build -p melania-native --bin melania-native-sleep-evidence \
+            --bin melania-native-logind-sleep-evidence
       - name: Require actual suspend-to-RAM and QMP wake inside disposable guest
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-system-sleep
+          MELANIA_QEMU_SLEEP_SOURCE: ${{ matrix.source }}
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-kernel-suspend-evidence
+          name: native-${{ matrix.source }}-suspend-evidence
           path: reports/qemu-system-sleep/
           if-no-files-found: warn

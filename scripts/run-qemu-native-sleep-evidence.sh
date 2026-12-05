@@ -8,9 +8,18 @@ if [[ "${MELANIA_QEMU_NATIVE_VM:-}" != YES_DISPOSABLE_QEMU ]]; then
   exit 78
 fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-binary="$root/target/debug/melania-native-sleep-evidence"
-[[ -x "$binary" ]] || { echo 'Build the native passive clock probe first' >&2; exit 78; }
-report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-system-sleep}"
+source_mode="${MELANIA_QEMU_SLEEP_SOURCE:-kernel}"
+qmp_flags=()
+case "$source_mode" in
+  kernel) binary="$root/target/debug/melania-native-sleep-evidence" ;;
+  logind)
+    binary="$root/target/debug/melania-native-logind-sleep-evidence"
+    qmp_flags+=(--require-logind)
+    ;;
+  *) echo "Invalid sleep source: $source_mode" >&2; exit 78 ;;
+esac
+[[ -x "$binary" ]] || { echo "Build the $source_mode sleep probe first" >&2; exit 78; }
+report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-system-sleep-$source_mode}"
 mkdir -p "$report"
 report="$(realpath "$report")"
 work="$(mktemp -d -t melania-qemu-sleep-XXXXXXXX)"
@@ -43,7 +52,9 @@ boot_id="$(cat /proc/sys/kernel/random/boot_id)"
 work="$(mktemp -d -t melania-guest-sleep-XXXXXXXX)"
 observer=''
 trap '[[ -z "$observer" ]] || kill -TERM "$observer" 2>/dev/null || true; rm -rf "$work"' EXIT
-/mnt/melania-native-sleep/probe 25 > "$work/clock.log" 2>&1 &
+source_mode="$(cat /mnt/melania-native-sleep/sleep-source)"
+case "$source_mode" in kernel|logind) ;; *) fail invalid_sleep_source ;; esac
+timeout --kill-after=2s 25s /mnt/melania-native-sleep/probe 25 > "$work/clock.log" 2>&1 &
 observer=$!
 for _ in $(seq 1 50); do
   grep -Fqx 'MELANIA_NATIVE_SLEEP_EVIDENCE_WATCHING=true' "$work/clock.log" && break
@@ -54,7 +65,12 @@ grep -Fqx 'MELANIA_NATIVE_SLEEP_EVIDENCE_WATCHING=true' "$work/clock.log" || fai
 log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
 # Kernel ACPI S3, not a VT change or a host VM freeze. The isolated
 # private QMP observer checks the "suspended" state before waking it.
-printf '%s\n' mem > /sys/power/state || fail guest_suspend_to_ram_failed
+if [[ "$source_mode" == logind ]]; then
+  busctl --system --timeout=10s call org.freedesktop.login1 /org/freedesktop/login1 \
+    org.freedesktop.login1.Manager Suspend b false || fail logind_suspend_request
+else
+  printf '%s\n' mem > /sys/power/state || fail guest_suspend_to_ram_failed
+fi
 status=0
 wait "$observer" || status=$?
 observer=''
@@ -73,7 +89,8 @@ log 'MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true'
 log 'MELANIA_NATIVE_SESSION_READY=false'
 GUEST
 cp "$binary" probe
-genisoimage -quiet -rock -V MELANIASLEEP -o payload.iso guest.sh probe
+printf '%s\n' "$source_mode" > sleep-source
+genisoimage -quiet -rock -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source
 cat > user-data <<'USER'
 #cloud-config
 runcmd:
@@ -86,7 +103,7 @@ cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
 : > "$serial"
 python3 "$root/scripts/wake-qemu-native-sleep.py" \
-  --qmp "$work/wake-qmp.sock" --serial "$serial" --timeout 465 \
+  --qmp "$work/wake-qmp.sock" --serial "$serial" --timeout 465 "${qmp_flags[@]}" \
   > "$report/qmp-wake.log" 2>&1 &
 wake_pid=$!
 status=0

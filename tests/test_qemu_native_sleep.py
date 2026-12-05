@@ -35,6 +35,18 @@ class GuestReceiptTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             wake.guest_receipt_complete([x.replace("4163219210", "999999999") for x in RECEIPT])
 
+    def test_logind_mode_requires_ordered_delay_and_signals(self):
+        logind = [
+            "MELANIA_NATIVE_LOGIND_DELAY_HELD=true",
+            "MELANIA_NATIVE_LOGIND_PREPARE=true",
+            "MELANIA_NATIVE_LOGIND_DELAY_RELEASED=true",
+            "MELANIA_NATIVE_LOGIND_RESUME=true",
+        ]
+        self.assertFalse(wake.guest_receipt_complete(RECEIPT, require_logind=True))
+        self.assertTrue(wake.guest_receipt_complete(RECEIPT[:1] + logind + RECEIPT[1:], True))
+        with self.assertRaises(RuntimeError):
+            wake.guest_receipt_complete(RECEIPT[:1] + list(reversed(logind)) + RECEIPT[1:], True)
+
     def test_rejects_repeated_reordered_and_failed_receipts(self):
         for lines in (
             RECEIPT + RECEIPT,
