@@ -45,6 +45,23 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("verify_lower(false)?", fixture[restore:])
         self.assertIn("MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU", GUEST)
 
+    def test_qemu_multi_output_keeps_one_drm_master_owner_and_real_readback(self):
+        main = (ROOT / "melania-native/src/main.rs").read_text()
+        probe = main.split("fn experimental_multi_output_gbm_kms_scanout(", 1)[1].split(
+            "\nfn ", 1
+        )[0]
+        self.assertEqual(probe.count("DrmDeviceFd::new("), 1)
+        self.assertIn("card.clone(),&mut retained_scene,guard", probe)
+        self.assertIn("NativeMultiOutputFlips::capture_qemu", GBM)
+        source = (ROOT / "melania-native/src/native_output_dispatch.rs").read_text()
+        self.assertIn("qemu_counter:false,revoked:false", source)
+        receive = source.split("fn receive_inner(", 1)[1].split("/// A scene receipt barrier", 1)[0]
+        self.assertLess(receive.index("self.router.take(route.crtc)"),
+                        receive.index("verify_original_encoder_frame_at_baseline"))
+        self.assertLess(receive.index("verify_original_encoder_frame_at_baseline"),
+                        receive.index("output.ledger.complete_vm_flip"))
+        self.assertIn("output.ledger.complete_flip(vblank)", receive)
+
     def test_candidate_owns_blob_and_tests_distinct_resolution_without_modeset(self):
         for marker in ("info.modes().contains(mode)", "blobs.create(mode)?", "blobs.close()?",
                        "destroy_property_blob", 'b"SRC_W".as_slice(),u64::from(w)<<16',

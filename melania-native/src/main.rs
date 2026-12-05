@@ -965,9 +965,12 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
                 }
                 Ok(())
             };
+            // Clone the Smithay owner, not its raw FD into a new owner:
+            // dropping an independent wrapper can call DROP_MASTER on
+            // this same DRM file and prevent the fixture's final detach.
             let mut render=|guard:&mut dyn FnMut()->Result<(),String>|
                 melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(
-                    fd.try_clone()?,&mut retained_scene,guard);
+                    card.clone(),&mut retained_scene,guard);
             if bootstrap_secondary {
                 melania_native::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,render)?;
             } else {
@@ -977,7 +980,6 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
             if !valid || !session.is_active() {
                 return Err("multi-output seat lost after GPU rollback".into());
             }
-            let card=DrmDeviceFd::new(DeviceFd::from(fd.try_clone()?));
             let (restored,restored_timings)=melania_native::native_output_topology::
                 inspect_stable_active_outputs_with_timings(&card)?;
             melania_native::native_output_topology::verify_unchanged_scanout_epoch(
