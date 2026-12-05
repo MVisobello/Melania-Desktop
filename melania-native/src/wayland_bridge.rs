@@ -7393,8 +7393,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             epoch,&state.native_presentation_guard,session.is_active(),output)
                             .map_err(|e|format!("wake fresh lease gate failed: {e:?}"))?;
                         println!("MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true");
-                        qemu_protect_after_system_sleep(owner.duplicate_live_fd()?,&fresh_route,|connector|{
-                            if !sleep_gate.confirmed_protected_output(epoch,protected_lease,u32::from(connector))
+                        qemu_protect_after_system_sleep(owner.duplicate_live_fd()?,&fresh_route,protected_lease,|receipt|{
+                            if !receipt.confirm(&mut sleep_gate)
                                 .map_err(|e|format!("wake protected output gate failed: {e:?}"))?
                             {
                                 return Err("wake protected frame did not cover all outputs".into());
@@ -7402,6 +7402,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             if sleep_gate.allows_ordinary_input() {
                                 return Err("a protected wake frame authorized ordinary input".into());
                             }
+                            println!("MELANIA_NATIVE_SLEEP_PROTECTED_RECEIPT_CONSUMED=true");
                             println!("MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true");
                             wait_for_qemu_sleep_capture()?;
                             Ok(())

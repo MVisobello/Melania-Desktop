@@ -66,6 +66,32 @@ impl SleepClockSample {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct SleepEpoch(u64);
 
+/// A single target supplied to the isolated, protected-only QEMU presenter.
+/// Neither a raw connector nor an old lease can stand in for it.
+pub struct QemuProtectedWakeTarget {
+    epoch: SleepEpoch,
+    lease: PresentationToken,
+    output: u32,
+}
+
+impl QemuProtectedWakeTarget {
+    pub(crate) fn connector(&self)->u32 {self.output}
+
+    /// Only the KMS-side verified receipt may consume this. Never use as
+    /// a way to issue an authentication-capable or normal presentation token.
+    pub(crate) fn complete_verified(
+        self,gate:&mut SystemSleepGate,observed_connector:u32,
+    )->Result<bool,SleepGateError> {
+        if self.output!=observed_connector {return Err(SleepGateError::UnexpectedOutput);}
+        if gate.epoch!=self.epoch {return Err(SleepGateError::StaleEpoch);}
+        if self.lease.normal_generation().is_some() ||
+           !matches!(gate.phase,Phase::NeedCoverage{layout:None,..}) {
+            return Err(SleepGateError::WrongPhase);
+        }
+        gate.confirmed_protected_output(self.epoch,self.lease,observed_connector)
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum SleepGateError {
     WrongPhase,
@@ -207,21 +233,22 @@ impl SystemSleepGate {
         Ok(())
     }
 
-    /// One-shot QEMU wake probe. The caller receives a token for the sleep
-    /// gate only, never a presentation guard for normal Wayland admission.
+    /// One-shot QEMU wake probe. This target can be handed to the protected
+    /// presenter only; it cannot re-arm normal Wayland admission.
     pub fn qemu_fresh_protected_lease(
         &mut self,epoch:SleepEpoch,revoked:&NativePresentationGuard,seat_active:bool,output:u32,
-    )->Result<PresentationToken,SleepGateError> {
+    )->Result<QemuProtectedWakeTarget,SleepGateError> {
         let local=revoked.qemu_protected_successor(seat_active)
             .map_err(|_|SleepGateError::StaleLease)?;
         self.fresh_lease(epoch,&local,seat_active,&[output])?;
-        local.ticket(seat_active).ok_or(SleepGateError::StaleLease)
+        let lease=local.ticket(seat_active).ok_or(SleepGateError::StaleLease)?;
+        Ok(QemuProtectedWakeTarget{epoch,lease,output})
     }
 
     /// Accept only a trusted, protected KMS receipt on the fresh route.
     /// Each currently active output must be independently covered. This
     /// does not accept a generic page-flip signal or a client buffer ACK.
-    pub fn confirmed_protected_output(
+    fn confirmed_protected_output(
         &mut self,epoch:SleepEpoch,lease:PresentationToken,connector:u32,
     )->Result<bool,SleepGateError> {
         if self.epoch!=epoch {return Err(SleepGateError::StaleEpoch);}
@@ -489,10 +516,38 @@ mod tests {
         let protected=owner.qemu_protected_successor(true).unwrap();
         assert_eq!(gate.fresh_replay_lease(epoch,&protected,true,NonZeroU64::MIN,&outputs()),
             Err(SleepGateError::StaleLease));
-        let lease=gate.qemu_fresh_protected_lease(epoch,&owner,true,19).unwrap();
-        assert_eq!(gate.confirmed_protected_output(epoch,lease,19),Ok(true));
+        let target=gate.qemu_fresh_protected_lease(epoch,&owner,true,19).unwrap();
+        assert_eq!(target.complete_verified(&mut gate,19),Ok(true));
         assert_eq!(gate.wake_auth_scope(&protected,true,NonZeroU64::MIN),Err(SleepGateError::WrongPhase));
         assert!(!gate.permits_replayed_input(&protected,true,NonZeroU64::MIN));
+    }
+
+    #[test]
+    fn protected_target_rejects_foreign_connectors_and_other_wakes() {
+        let (mut owner,old)=leased();
+        let mut gate=SystemSleepGate::default();
+        let epoch=gate.preparing(old,None).unwrap();
+        gate.resumed(epoch,None).unwrap();
+        owner.revoke();
+        let target=gate.qemu_fresh_protected_lease(epoch,&owner,true,19).unwrap();
+        assert_eq!(target.complete_verified(&mut gate,45),Err(SleepGateError::UnexpectedOutput));
+        assert!(!gate.allows_ordinary_input());
+
+        let (mut owner,old)=leased();
+        let mut gate=SystemSleepGate::default();
+        let epoch=gate.preparing(old,None).unwrap();
+        gate.resumed(epoch,None).unwrap();
+        owner.revoke();
+        let target=gate.qemu_fresh_protected_lease(epoch,&owner,true,19).unwrap();
+        let (mut other,other_old)=leased();
+        let mut foreign=SystemSleepGate::default();
+        let foreign_epoch=foreign.preparing(other_old,None).unwrap();
+        foreign.resumed(foreign_epoch,None).unwrap();
+        other.revoke();
+        let real=foreign.qemu_fresh_protected_lease(foreign_epoch,&other,true,19).unwrap();
+        assert_eq!(target.complete_verified(&mut foreign,19),Err(SleepGateError::StaleLease));
+        assert_eq!(real.complete_verified(&mut foreign,19),Ok(true));
+        assert!(!foreign.allows_ordinary_input());
     }
 
     #[test]
