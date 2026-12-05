@@ -1169,6 +1169,15 @@ fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
                         }
                         Ok(())
                     })?;
+                melania_native::native_gbm_scanout::verify_mixed_dpi_seam_offscreen(
+                    device.device_fd().clone(),|| {
+                        event_loop.dispatch(Some(Duration::ZERO),&mut state)
+                            .map_err(|error|error.to_string())?;
+                        if !session.is_active() || epoch.verify(&state).is_err() {
+                            return Err("QEMU mixed DPI proof invalidated by seat or GPU change".into());
+                        }
+                        Ok(())
+                    })?;
                 let after=melania_native::kms_restore::capture_read_only(device.device_fd())?;
                 let after_resources=melania_native::kms_resources::capture_read_only(
                     device.device_fd(),&after)?;

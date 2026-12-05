@@ -686,6 +686,7 @@ if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0
    ! grep -Eq '^MELANIA_NATIVE_INPUT_ENUMERATED keyboards=[1-9][0-9]* pointers=[1-9][0-9]* touch=[0-9]+ forwarded=false' "$serial" ||
    ! grep -q '^MELANIA_NATIVE_INPUT_WAYLAND_READY=false' "$serial" ||
    ! grep -q '^MELANIA_QEMU_NATIVE_LIBINPUT_SESSION_PASS=true' "$serial" ||
+   ! grep -q 'MELANIA_NATIVE_MIXED_DPI_OFFSCREEN_SEAM_PIXELS_PASS=true' "$serial" ||
    ! grep -q 'Melania QEMU atomic TEST_ONLY passed:' "$serial" ||
    ! grep -q 'baseline_unchanged=true' "$serial" ||
    ! grep -q 'resources_unchanged=true' "$serial" ||
