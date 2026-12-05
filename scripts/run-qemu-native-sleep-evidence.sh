@@ -13,6 +13,7 @@ guest_image="${MELANIA_QEMU_SLEEP_IMAGE:-noble}"
 qmp_flags=()
 vm_options=(-vga none -net none)
 payload_files=()
+vm_cpu=max
 vm_timeout=520
 wake_timeout=465
 case "$source_mode" in
@@ -66,6 +67,10 @@ case "$guest_image" in
     base=https://cloud.debian.org/images/cloud/forky/daily/latest
     name=debian-14-generic-amd64-daily.qcow2
     algorithm=sha512
+    # Debian's llvmpipe guest crashed at an AVX2 gather during the
+    # first GL finish, before S3. Vary only the emulated CPU feature
+    # for this comparison; keep llvmpipe, GBM, and every pixel gate.
+    vm_cpu=max,avx2=off
     # The BIOS boot froze at GRUB's "Loading Linux" before serial
     # userspace was reachable. Use the same image's UEFI boot path.
     [[ -r /usr/share/OVMF/OVMF_CODE_4M.fd && -r /usr/share/OVMF/OVMF_VARS_4M.fd ]] ||
@@ -81,6 +86,8 @@ curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/$name" -o "$name
 awk -v name="$name" '$2==name || $2=="*"name {print $1"  "name; n++} END{exit n!=1}' sums > verified-image.digest
 "${algorithm}sum" -c verified-image.digest
 cp verified-image.digest "$report/image.digest"
+printf 'guest=%s\ncpu=%s\n' "$guest_image" "$vm_cpu" > "$report/vm-config.txt"
+qemu-system-x86_64 --version >> "$report/vm-config.txt"
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$name" overlay.qcow2
 qemu-img resize -q overlay.qcow2 +2G
 cat > guest.sh <<'GUEST'
@@ -257,7 +264,7 @@ python3 "$root/scripts/wake-qemu-native-sleep.py" \
   > "$report/qmp-wake.log" 2>&1 &
 wake_pid=$!
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" qemu-system-x86_64 \
-  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 2048 \
+  -nodefaults -machine q35,accel=tcg -cpu "$vm_cpu" -smp 2 -m 2048 \
   -display none "${vm_options[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/wake-qmp.sock,server=on,wait=off" \
   -global ICH9-LPC.disable_s3=0 -rtc base=utc,clock=host \
