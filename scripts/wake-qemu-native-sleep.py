@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Wake only the private, explicitly opted-in QEMU ACPI S3 fixture."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import time
+from pathlib import Path
+
+
+def qmp(path: Path, request: str):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5)
+        conn.connect(str(path))
+        with conn.makefile("rwb", buffering=0) as wire:
+            if "QMP" not in json.loads(wire.readline()):
+                raise RuntimeError("no QEMU monitor greeting")
+            for command in ("qmp_capabilities", request):
+                wire.write((json.dumps({"execute": command}) + "\n").encode())
+                for _ in range(40):
+                    reply = json.loads(wire.readline())
+                    if "error" in reply:
+                        raise RuntimeError(f"QMP {command} rejected: {reply['error']}")
+                    if "return" in reply:
+                        break
+                else:
+                    raise RuntimeError(f"no QMP reply for {command}")
+            return reply["return"]
+
+
+def guest_receipt_complete(lines: list[str], require_logind: bool = False) -> bool:
+    """Require one ordered, complete guest receipt before stopping QEMU."""
+    if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
+           for line in lines):
+        raise RuntimeError("guest reported a suspend or kernel failure")
+    if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=")
+           and line != "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0" for line in lines):
+        raise RuntimeError("guest suspend probe exited unsuccessfully")
+    patterns = (
+        r"MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true",
+        *((
+            r"MELANIA_NATIVE_LOGIND_DELAY_HELD=true",
+            r"MELANIA_NATIVE_LOGIND_PREPARE=true",
+            r"MELANIA_NATIVE_LOGIND_DELAY_RELEASED=true",
+            r"MELANIA_NATIVE_LOGIND_RESUME=true",
+        ) if require_logind else ()),
+        r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",
+        r".*PM: suspend entry \(deep\)",
+        r".*PM: suspend exit",
+        r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
+        r"MELANIA_NATIVE_SESSION_READY=false",
+        r"MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
+    )
+    prior = -1
+    for pattern in patterns:
+        receipts = [(i, m) for i, line in enumerate(lines) if (m := re.fullmatch(pattern, line))]
+        if not receipts:
+            return False
+        if len(receipts) != 1 or receipts[0][0] <= prior:
+            raise RuntimeError("ambiguous or out-of-order guest suspend receipt")
+        prior, match = receipts[0]
+        if match.lastindex and not 1_000_000_000 <= int(match[1]) < 30_000_000_000:
+            raise RuntimeError("guest clock did not prove the expected sleep gap")
+    return True
+
+
+def wait_for_guest_receipt(path: Path, deadline: float, require_logind: bool) -> None:
+    while time.monotonic() < deadline:
+        serial = path.read_text(errors="replace")
+        # Never decide on a marker that is still being written.
+        lines = serial[:serial.rfind("\n") + 1].splitlines()
+        if guest_receipt_complete(lines, require_logind):
+            return
+        time.sleep(0.15)
+    raise TimeoutError("no complete guest suspend receipt after wake")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--qmp", type=Path, required=True)
+    parser.add_argument("--serial", type=Path, required=True)
+    parser.add_argument("--timeout", type=float, required=True)
+    parser.add_argument("--require-logind", action="store_true")
+    args = parser.parse_args()
+    if os.environ.get("MELANIA_QEMU_NATIVE_VM") != "YES_DISPOSABLE_QEMU":
+        parser.error("disposable QEMU opt-in required")
+    deadline = time.monotonic() + args.timeout
+    while not args.qmp.is_socket():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("private QEMU monitor did not appear")
+        time.sleep(0.10)
+    if args.qmp.parent.stat().st_mode & 0o077:
+        raise RuntimeError("QEMU monitor directory must be private")
+    machine = qmp(args.qmp, "query-current-machine")
+    if not isinstance(machine, dict) or machine.get("wakeup-suspend-support") is not True:
+        raise RuntimeError("QEMU did not advertise wakeup-suspend-support")
+
+    def state() -> str:
+        value = qmp(args.qmp, "query-status")
+        if not isinstance(value, dict) or not isinstance(value.get("status"), str):
+            raise RuntimeError("invalid QMP status")
+        return value["status"]
+
+    # Wait for the guest's opt-in and for the hypervisor to observe
+    # actual hardware suspend. Never substitute QMP stop/cont for that.
+    while time.monotonic() < deadline:
+        lines = args.serial.read_text(errors="replace").splitlines()
+        if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=", "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT="))
+               for line in lines):
+            raise RuntimeError("guest ended before confirmed ACPI S3")
+        if "MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true" in lines and state() == "suspended":
+            break
+        time.sleep(0.15)
+    else:
+        raise TimeoutError("QEMU did not enter confirmed ACPI S3")
+    print("MELANIA_QEMU_ACPI_S3_SUSPENDED=true", flush=True)
+    time.sleep(4.0)
+    if state() != "suspended":
+        raise RuntimeError("VM woke before the dedicated QMP wake command")
+    qmp(args.qmp, "system_wakeup")
+    resume_deadline = time.monotonic() + 10
+    while state() != "running":
+        if time.monotonic() >= resume_deadline:
+            raise TimeoutError("QEMU did not resume after wake request")
+        time.sleep(0.15)
+    print("MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true", flush=True)
+    wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind)
+    if state() != "running":
+        raise RuntimeError("guest no longer running after suspend receipt")
+    # ACPI S5 is a separate capability: this fixture measures S3 only.
+    # The disposable guest has flushed its writes and the complete receipt.
+    qmp(args.qmp, "quit")
+    print("MELANIA_QEMU_POST_RESUME_TEARDOWN=true", flush=True)
+
+
+if __name__ == "__main__":
+    main()
