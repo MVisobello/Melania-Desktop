@@ -66,6 +66,13 @@ case "$guest_image" in
     base=https://cloud.debian.org/images/cloud/forky/daily/latest
     name=debian-14-generic-amd64-daily.qcow2
     algorithm=sha512
+    # The BIOS boot froze at GRUB's "Loading Linux" before serial
+    # userspace was reachable. Use the same image's UEFI boot path.
+    [[ -r /usr/share/OVMF/OVMF_CODE_4M.fd && -r /usr/share/OVMF/OVMF_VARS_4M.fd ]] ||
+      { echo 'Debian guest requires the OVMF firmware files' >&2; exit 78; }
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/OVMF_VARS.fd"
+    vm_options+=(-drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd
+                 -drive "if=pflash,unit=1,format=raw,file=$work/OVMF_VARS.fd")
     ;;
   *) echo 'Unknown disposable guest image' >&2; exit 78 ;;
 esac

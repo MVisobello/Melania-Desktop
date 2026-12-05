@@ -206,6 +206,16 @@ def main() -> None:
             break
         time.sleep(0.15)
     else:
+        if args.require_bridge:
+            # This is troubleshooting evidence only; never confuse it
+            # with a post-resume protected screenshot or send the barrier.
+            try:
+                qmp(args.qmp, "screendump", {
+                    "filename": str(args.screen_report.resolve() / "before-suspend-failure.ppm"),
+                    "format": "ppm", "device": "sleep-gpu", "head": 0,
+                })
+            except (OSError, RuntimeError, ValueError) as error:
+                print(f"QMP pre-suspend diagnostic capture failed: {error}", flush=True)
         raise TimeoutError("QEMU did not enter confirmed ACPI S3")
     print("MELANIA_QEMU_ACPI_S3_SUSPENDED=true", flush=True)
     time.sleep(4.0)
