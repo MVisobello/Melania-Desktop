@@ -70,7 +70,7 @@ class NativeQemuResourceSample(unittest.TestCase):
     def test_workload_is_explicit_and_uses_same_stable_virtual_mode(self):
         host = (ROOT / "scripts/run-qemu-direct-gpu-focused.sh").read_text()
         guest = (ROOT / "scripts/melania-qemu-native-guest.sh").read_text()
-        self.assertIn('--direct-shm-resource-sample ]]; then\n  display_device=(-vga none '
+        self.assertIn('--direct-shm-readiness-ab ]]; then\n  display_device=(-vga none '
                       '-device virtio-vga,xres=1024,yres=768)', host)
         self.assertIn('run_direct_shm_only_probe 1024x768 1', guest)
         self.assertIn('run_direct_shm_only_probe 1024x768\n', guest)

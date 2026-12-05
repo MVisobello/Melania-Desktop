@@ -1,0 +1,56 @@
+"""The readiness comparison must not conflate GPU trace or fewer frames with a gain."""
+import importlib.util
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("resource_ab", ROOT / "scripts/summarize-qemu-resource-ab.py")
+M = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(M)
+
+NS = 1_000_000_000
+
+
+def rows():
+    rows = []
+    for i, strategy in enumerate(M.ORDER):
+        samples = {}
+        for state, offset in (("idle", 1), ("active", 8)):
+            start = (i * 20 + offset) * NS
+            samples[state] = {
+                "resources": {"pid": i + 101, "start_ns": start, "end_ns": start + 5 * NS,
+                              "workload": state, "clock": "CLOCK_MONOTONIC", "seconds": 5,
+                              "main_thread_voluntary_context_switches": 430 if strategy == "polling" else 23,
+                              "cpu_pct_of_one_core": 2.2, "memory_end": {"rss_kib": 1000, "pss_kib": None}},
+                "scene_presentations_ns": {"35": [start + 100_000_000 + n * 500_000_000 for n in range(10)]
+                                          if state == "active" else []}}
+        rows.append({"strategy": strategy, "samples": samples, "environment": "qemu", "seconds": 5,
+                     "resolution": [1024, 768], "target_millihz": 2000, "refresh_millihz": 74993})
+    return rows
+
+
+class NativeQemuReadinessComparison(unittest.TestCase):
+    def test_idle_wake_deltas_and_unavailable_metrics(self):
+        report = M.summarize(rows())
+        self.assertEqual(report["repetitions_per_strategy"], 3)
+        self.assertEqual(report["results"]["idle"]["main_thread_voluntary_context_switches"]["delta"], -407)
+        self.assertIsNone(report["results"]["idle"]["pss_kib_final"])
+        self.assertIsNone(report["gpu_utilization"])
+
+    def test_rejects_repeated_runs_or_changed_refresh(self):
+        data = rows()
+        data[1] = data[2]
+        with self.assertRaisesRegex(ValueError, "fresh compositor"):
+            M.summarize(data)
+        data = rows()
+        data[1]["refresh_millihz"] = 60004
+        with self.assertRaisesRegex(ValueError, "configuration changed"):
+            M.summarize(data)
+
+    def test_rejects_resource_gain_with_fewer_actual_frames(self):
+        data = rows()
+        for row in data:
+            if row["strategy"] == "readiness":
+                row["samples"]["active"]["scene_presentations_ns"]["35"].pop()
+        with self.assertRaisesRegex(ValueError, "changed actual frame delivery"):
+            M.summarize(data)

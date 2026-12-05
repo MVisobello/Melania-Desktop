@@ -36,6 +36,15 @@ def wait_ready(log):
     raise TimeoutError("two verified Wayland windows never reached the idle barrier")
 
 
+def voluntary_switches(proc):
+    for line in (proc / "status").read_text().splitlines():
+        # /proc/PID/status is the group leader: this counter is for
+        # the compositor main thread, not a sum across render workers.
+        if line.startswith("voluntary_ctxt_switches:"):
+            return int(line.split(":", 1)[1])
+    return None
+
+
 def sample(pid, client_log, release):
     m = collector()
     wait_ready(client_log)
@@ -47,6 +56,7 @@ def sample(pid, client_log, release):
         if baseline is not None and first[0] != baseline:
             raise ValueError("the compositor changed between sample windows")
         baseline = first[0]
+        switch_first = voluntary_switches(proc)
         if state == "active":
             # The client cannot start its timed workload until the active
             # counter snapshot has already been taken in the guest.
@@ -55,10 +65,14 @@ def sample(pid, client_log, release):
         time.sleep(WINDOW_SECONDS)
         end, last = m.snapshot(proc)
         seconds = (end - start) / NS
+        switch_last = voluntary_switches(proc)
+        voluntary = (None if switch_first is None or switch_last is None or switch_last < switch_first
+                     else switch_last - switch_first)
         if not WINDOW_SECONDS <= seconds <= WINDOW_SECONDS + 0.10:
             raise ValueError("the guest measurement window missed the fixed duration")
         data[state] = {"pid": pid, "workload": state, "clock": "CLOCK_MONOTONIC",
                        "start_ns": start, "end_ns": end,
+                       "main_thread_voluntary_context_switches": voluntary,
                        **m.result(first, last, seconds, os.sysconf("SC_CLK_TCK"))}
     return data
 
@@ -110,6 +124,8 @@ def main():
     validate = sub.add_parser("pair")
     validate.add_argument("data", type=Path)
     validate.add_argument("server_log", type=Path)
+    validate.add_argument("--strategy", choices=("polling", "readiness"), required=True)
+    validate.add_argument("--refresh-millihz", type=int, required=True)
     args = parser.parse_args()
     try:
         if args.action == "sample":
@@ -118,6 +134,10 @@ def main():
             report = sample(args.pid, args.client_log, args.release)
         else:
             report = pair(json.loads(args.data.read_text()), args.server_log.read_text(errors="replace"))
+            report["strategy"] = args.strategy
+            if args.refresh_millihz <= 0:
+                raise ValueError("invalid guest refresh")
+            report["refresh_millihz"] = args.refresh_millihz
     except (OSError, KeyError, ValueError, TimeoutError) as error:
         print(f"guest sample rejected: {error}", file=sys.stderr)
         return 1

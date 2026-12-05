@@ -571,11 +571,19 @@ run_direct_shm_only_probe() (
   local dir server_pid='' socket='' slot i window
   local expected_size="${1:-1280x800}"
   local resource_sample="${2:-0}" sample_pid='' last_frame=12
+  local wake_strategy="${3:-readiness}"
+  if [[ "$wake_strategy" != readiness ]]; then
+    [[ "$resource_sample" == 1 && "$wake_strategy" == polling ]] ||
+      fatal 'polling_only_allowed_for_the_guest_resource_experiment'
+  fi
   if [[ "$resource_sample" == 1 ]]; then
     [[ "$expected_size" == 1024x768 ]] || fatal 'resource_sampler_wrong_output_mode'
     last_frame=16
   fi
   local -a server_environment=() client_environment=()
+  if [[ "$wake_strategy" == readiness ]]; then
+    server_environment+=(MELANIA_NATIVE_READY_WAKE_QEMU=YES_DISPOSABLE_QEMU)
+  fi
   case "$expected_size" in
     1280x800)
       server_environment+=(MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU) ;;
@@ -607,7 +615,6 @@ run_direct_shm_only_probe() (
   MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
   MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
   MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU \
-  MELANIA_NATIVE_READY_WAKE_QEMU=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
   MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
   MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
@@ -681,8 +688,12 @@ run_direct_shm_only_probe() (
     fatal 'direct_SHM_missing_distinct_atomic_mode_test'
 
 
-  grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
-    fatal 'direct_SHM_missing_real_socket_readiness'
+  if [[ "$wake_strategy" == readiness ]]; then
+    grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
+      fatal 'direct_SHM_missing_real_socket_readiness'
+  elif grep -q '^MELANIA_NATIVE_READY_WAKE_SAMPLE ' "$dir/server.log"; then
+    fatal 'polling_guest_unexpectedly_used_readiness'
+  fi
   verify_persistent_exit_order "$dir/server.log"
   if [[ "$expected_size" == 1280x800 ]]; then
     [[ "$(grep -Fxc 'MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2' "$dir/server.log")" == 1 ]] ||
@@ -740,7 +751,8 @@ run_direct_shm_only_probe() (
         fatal 'native_resource_client_did_not_finish'
       local paired
       paired="$(python3 /mnt/melania-native/qemu-native-resource-sample.py pair \
-        "$dir/resources.json" "$dir/server.log")" || fatal 'native_resource_pacing_not_verified'
+        "$dir/resources.json" "$dir/server.log" --strategy "$wake_strategy" \
+        --refresh-millihz "$refresh")" || fatal 'native_resource_pacing_not_verified'
       report "MELANIA_QEMU_NATIVE_RESOURCE_SAMPLE=$paired"
       report 'MELANIA_QEMU_NATIVE_RESOURCE_SAMPLE_PASS=true'
     else
@@ -1705,7 +1717,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
-      "${1:-}" == --direct-shm-resource-sample ]]; then
+      "${1:-}" == --direct-shm-resource-sample || "${1:-}" == --direct-shm-readiness-ab ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1727,6 +1739,13 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_direct_shm_only_probe 1024x768
   elif [[ "$1" == --direct-shm-resource-sample ]]; then
     run_direct_shm_only_probe 1024x768 1
+  elif [[ "$1" == --direct-shm-readiness-ab ]]; then
+    for wake_variant in polling readiness readiness polling polling readiness; do
+      report "MELANIA_QEMU_RESOURCE_AB_RUN=$wake_variant"
+      run_direct_shm_only_probe 1024x768 1 "$wake_variant"
+    done
+    report 'MELANIA_QEMU_NATIVE_RESOURCE_AB_PASS=true'
+
   elif [[ "$1" == --direct-shm-only ]]; then
     run_direct_shm_only_probe
     mode_preview_log="$(mktemp)"
