@@ -1575,13 +1575,17 @@ fn qemu_gpu_scene_stream(
     let mut rolling_staged=0usize;
     let attempt=(||->Result<(),Box<dyn Error>> {
         let mut prior_identity:Option<crate::native_frame_order::FrameIdentity>=None;
-        // Retain two fixed-size CPU staging buffers for the entire GPU
-        // presenter lifetime. Neither a client commit nor a KMS flip may
-        // allocate another 4 MiB scene Vec. The previous buffer is marked
-        // confirmed ONLY after the kernel scanout check and successful ACK.
-        let mut pixels=vec![0u8;output_w*output_h*4];
-        let mut prior_pixels=vec![0u8;output_w*output_h*4];
+        // A retained direct-only stream carries typed texture updates,
+        // never full-output CPU payloads. Keep the two reused allocations
+        // only for protocols that may still deliver a CPU scene.
+        let direct_only=direct_mode && multi_gpu;
+        let cpu_frame_len=if direct_only {0} else {output_w*output_h*4};
+        let mut pixels=vec![0u8;cpu_frame_len];
+        let mut prior_pixels=vec![0u8;cpu_frame_len];
+        println!("MELANIA_NATIVE_GPU_TRANSPORT_CPU_SCRATCH_BYTES={}",
+            pixels.capacity()+prior_pixels.capacity());
         let mut have_prior_pixels=false;
+        let mut confirmed_front=route.original_fb;
         // At most the registry's bounded number of independently retained
         // texture allocations. IDs do not shift when another surface commits.
         let mut retained=std::collections::BTreeMap::<u64,smithay::backend::renderer::gles::GlesTexture>::new();
@@ -1656,8 +1660,16 @@ fn qemu_gpu_scene_stream(
             // The SAME real DRM ownership checker now protects the idle
             // socket, partial header and incomplete pixel buffer. A client
             // cannot hold a stolen GBM CRTC until the 30s scene deadline.
-            let expected_read_fb=if index==0 {route.original_fb}
-                else {handles[((index-1)%2) as usize]};
+            let expected_read_fb=confirmed_front;
+            let buffer_index=if index==0 {
+                if handles.contains(&expected_read_fb) {
+                    return Err("GPU boot front aliases its render pair".into());
+                }
+                0
+            } else {
+                crate::native_mode_preview::candidate_back_slot(&handles,&expected_read_fb)
+                    .ok_or("GPU readback front is not in the active render pair")?
+            };
             let mut verify_read_drm=||{
                 let result=crate::native_drm_master::guard_drm_route(
                     persistent.then(||card.as_fd()),
@@ -1689,7 +1701,7 @@ fn qemu_gpu_scene_stream(
                 )?;
                 None
             };
-            let direct_frame=direct_mode && (index<2 || multi_gpu);
+            let direct_frame=direct_only || (direct_mode && index<2);
             let expected_marker=if direct_frame {b"MLG1"} else {b"MLF1"};
             if &header[..4]!=expected_marker {
                 return Err("GPU Wayland frame header has wrong protocol version".into());
@@ -1698,7 +1710,7 @@ fn qemu_gpu_scene_stream(
             let sequence=u64::from_le_bytes(header[12..20].try_into()?);
             let generation=u64::from_le_bytes(header[20..28].try_into()?);
             let length=u32::from_le_bytes(header[28..32].try_into()?) as usize;
-            if length!=(if direct_frame {0} else {output_w*output_h*4}) || sequence==0 {
+            if length!=(if direct_frame {0} else {cpu_frame_len}) || sequence==0 {
                 return Err("GPU Wayland scene has invalid frame buffer dimensions".into());
             }
             let identity=crate::native_frame_order::FrameIdentity::new(
@@ -1859,6 +1871,7 @@ fn qemu_gpu_scene_stream(
             } else if replayed || client_shm.is_some() || removed_slot.is_some() || moved_slot.is_some() || visibility_slot.is_some() || raised_slot.is_some() {
                 None
             } else {
+                if direct_frame {return Err("GPU direct update has no retained scene source".into());}
                 Some(renderer.import_memory(
                     &pixels,Fourcc::Xrgb8888,(output_w as i32,output_h as i32).into(),false,
                 )?)
@@ -1920,7 +1933,6 @@ fn qemu_gpu_scene_stream(
                     retained.get(slot).ok_or("missing retained DMA texture")?,&mut backing)?;
                 staged_dma=Some((*slot,backing,bytes));
             }
-            let buffer_index=(index%2) as usize;
             if partial_gpu {
                 let new_rect=updated_slot.and_then(|slot|retained_layout.geometry(slot));
                 // Redraw both prior and current decorated extents, including
@@ -1929,7 +1941,7 @@ fn qemu_gpu_scene_stream(
             }
             let sampled_texture=opaque_snapshot.as_ref().or(texture.as_ref());
             if direct_frame {println!("MELANIA_NATIVE_DIRECT_GPU_STAGE={} bind",index+1);}
-            let target=if index%2==0 {&mut a} else {&mut b};
+            let target=if buffer_index==0 {&mut a} else {&mut b};
             let mut bound=renderer.bind(target)?;
             if let Some((small,full))=blur_targets.as_mut() {
                 render_aero_blurred_scene(&mut renderer,&mut bound,small,full,
@@ -2146,9 +2158,9 @@ fn qemu_gpu_scene_stream(
             }
 
             // A previously confirmed scanout may have been taken over
-            // between frames. Never render/submit into a lost DRM route.
-            let previous_fb=if index==0 {route.original_fb}
-                else {handles[(index-1) as usize%2]};
+            // between frames. Match the same pinned front used to choose
+            // the writable BO; do not infer ownership from frame parity.
+            let previous_fb=expected_read_fb;
             let owned=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                 &card,crtc,connector,original_encoder,previous_fb,(output_w as u16,output_h as u16),
             mode,original.position()).map_err(|error| {
@@ -2161,7 +2173,7 @@ fn qemu_gpu_scene_stream(
                 rollback.ownership_lost=true;
                 return Err("GPU Wayland lost DRM connector/CRTC/mode/FB ownership before submission".into());
             }
-            let framebuffer=handles[index as usize%2];
+            let framebuffer=handles[buffer_index];
             if index==0 {
                 rollback.require_persistent_master()?;
                 rollback.submitted=true;
@@ -2437,6 +2449,7 @@ fn qemu_gpu_scene_stream(
             // The kernel receipt has already been verified above. Record it
             // before sending the packet: the Wayland thread may consume the
             // complete packet and log its receipt before write_all returns.
+            confirmed_front=framebuffer;
             println!("MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK={}",index+1);
             stream.write_all(&ack)?;
             stream.flush()?;
