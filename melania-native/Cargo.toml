@@ -33,9 +33,10 @@ melania-control = { path = "../melania-control" }
 # VM-only clean signal shutdown of the experimental persistent seat + DRM owner.
 signal-hook = "0.3"
 
-# Read-only native sleep notification source; no sleep/inhibit calls here.
+# Native logind notifications and explicit sleep delay, never a suspend call.
 zbus = "5"
 futures-lite = "2"
+async-channel = "2"
 
 [dev-dependencies]
 async-io = "2"
