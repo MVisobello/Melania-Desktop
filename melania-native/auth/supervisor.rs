@@ -1,0 +1,321 @@
+//! Experimental isolated worker lifecycle. Nothing in the active Wayland
+//! bridge creates this supervisor or uses its receipt to resume a session.
+
+use std::{
+    fs, io::{self, Write}, net::Shutdown, num::NonZeroU64,
+    os::{fd::OwnedFd, unix::{fs::MetadataExt, net::UnixStream}},
+    path::{Path, PathBuf}, process::{Command, Stdio},
+    sync::{Arc, atomic::{AtomicBool, Ordering, compiler_fence}},
+    thread::{self, JoinHandle}, time::{Duration, Instant},
+};
+
+const VERIFIER: &str = "/usr/libexec/melania/pam-verifier";
+const DEADLINE: Duration = Duration::from_secs(8);
+const MAX_PASSWORD: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WakeScope {
+    pub sleep: NonZeroU64,
+    pub lock: NonZeroU64,
+    pub lease: NonZeroU64,
+}
+
+// The compositor owns this buffer. The caller must likewise clear any
+// original editor/input storage and must never log the password.
+pub struct Password(Box<[u8]>);
+
+impl Password {
+    pub fn from_owned(bytes: Box<[u8]>) -> Option<Self> {
+        let value = Self(bytes);
+        (!value.0.is_empty() && value.0.len() <= MAX_PASSWORD &&
+            !value.0.contains(&0)).then_some(value)
+    }
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            // SAFETY: this is a uniquely owned, live byte of the allocation.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+struct Pending {
+    serial: u64,
+    scope: WakeScope,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    worker: JoinHandle<bool>,
+}
+
+/// Deliberately non-cloneable and constructible only by the owning supervisor.
+pub struct Receipt {
+    supervisor: Arc<()>,
+    scope: WakeScope,
+    serial: u64,
+}
+
+pub enum AttemptStatus {
+    Idle,
+    Waiting,
+    Denied,
+    Verified(Receipt),
+}
+
+pub struct WakeAuthSupervisor {
+    owner: Arc<()>,
+    serial: u64,
+    pending: Option<Pending>,
+    issued: Option<(WakeScope, u64, Instant)>,
+}
+
+impl Default for WakeAuthSupervisor {
+    fn default() -> Self {
+        Self { owner: Arc::new(()), serial: 0, pending: None, issued: None }
+    }
+}
+
+impl WakeAuthSupervisor {
+    pub fn begin(&mut self, scope: WakeScope, password: Password) -> io::Result<()> {
+        self.start(scope, password, PathBuf::from(VERIFIER), DEADLINE, true)
+    }
+
+    fn start(
+        &mut self, scope: WakeScope, password: Password, path: PathBuf,
+        timeout: Duration, require_installed: bool,
+    ) -> io::Result<()> {
+        if self.pending.is_some() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        self.issued = None;
+        self.serial = self.serial.checked_add(1)
+            .ok_or_else(|| io::Error::other("authentication counter exhausted"))?;
+        let deadline = Instant::now().checked_add(timeout)
+            .ok_or_else(|| io::Error::other("invalid authentication deadline"))?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        let worker = thread::Builder::new().name("melania-wake-auth".into())
+            .spawn(move || {
+                (!require_installed || trusted_helper(&path)) &&
+                    run_worker(&path, password, deadline, &cancelled)
+            })?;
+        self.pending = Some(Pending { serial: self.serial, scope, deadline, cancel, worker });
+        Ok(())
+    }
+
+    // Revocation never waits for the worker and never frees the attempt slot
+    // while an old child could still be running.
+    pub fn revoke(&mut self) {
+        self.issued = None;
+        if let Some(attempt) = &self.pending {
+            attempt.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn poll(&mut self, scope: WakeScope) -> AttemptStatus {
+        let Some(attempt) = self.pending.as_ref() else { return AttemptStatus::Idle };
+        if scope != attempt.scope || Instant::now() >= attempt.deadline {
+            attempt.cancel.store(true, Ordering::Release);
+        }
+        if !attempt.worker.is_finished() {
+            return AttemptStatus::Waiting;
+        }
+        let attempt = self.pending.take().expect("checked pending worker");
+        let success = attempt.worker.join().unwrap_or(false);
+        if !success || attempt.cancel.load(Ordering::Acquire) ||
+            scope != attempt.scope || Instant::now() >= attempt.deadline {
+            return AttemptStatus::Denied;
+        }
+        self.issued = Some((scope, attempt.serial, attempt.deadline));
+        AttemptStatus::Verified(Receipt {
+            supervisor: self.owner.clone(), scope, serial: attempt.serial,
+        })
+    }
+
+    // This only permits starting authenticated scene replay. Ordinary input
+    // must still wait for verified current-generation scanout on all heads.
+    pub fn consume(&mut self, receipt: Receipt, current: WakeScope) -> bool {
+        if !Arc::ptr_eq(&receipt.supervisor, &self.owner) || receipt.scope != current {
+            return false;
+        }
+        let Some((scope, serial, deadline)) = self.issued else { return false };
+        if receipt.scope != scope || receipt.serial != serial {
+            return false;
+        }
+        self.issued = None;
+        Instant::now() < deadline
+    }
+}
+
+impl Drop for WakeAuthSupervisor {
+    fn drop(&mut self) { self.revoke(); }
+}
+
+fn trusted_helper(path: &Path) -> bool {
+    if path != Path::new(VERIFIER) { return false; }
+    for (index, part) in path.ancestors().enumerate() {
+        let Ok(m) = fs::symlink_metadata(part) else { return false };
+        let mode = m.mode();
+        if m.uid() != 0 || mode & 0o022 != 0 ||
+            (index == 0 && (!m.is_file() || mode & 0o111 == 0 || mode & 0o6000 != 0)) ||
+            (index > 0 && !m.is_dir()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &AtomicBool) -> bool {
+    let expired = || cancel.load(Ordering::Acquire) || Instant::now() >= deadline;
+    if expired() { return false; }
+    let Ok((mut parent, child_socket)) = UnixStream::pair() else { return false };
+    let child_fd: OwnedFd = child_socket.into();
+    let mut command = Command::new(path);
+    command.env_clear().current_dir("/")
+        .stdin(Stdio::from(child_fd)).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else { return false };
+    // Command still owns a duplicate child endpoint after spawn.
+    drop(command);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let delivered = !expired() && parent.set_write_timeout(Some(remaining)).is_ok() &&
+        parent.write_all(&(password.0.len() as u16).to_be_bytes()).is_ok() &&
+        parent.write_all(&password.0).is_ok() && parent.shutdown(Shutdown::Write).is_ok();
+    drop(password);
+    drop(parent);
+    if delivered {
+        while !expired() {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success() && !expired(),
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    }
+    // This is the private worker thread, never the compositor reactor.
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicU32};
+
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(script: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "melania-supervisor-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let script_path = path.join("check");
+            fs::write(&script_path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+            Self(path)
+        }
+
+        fn start(&self, auth: &mut WakeAuthSupervisor, scope: WakeScope, timeout: Duration) {
+            let password = Password::from_owned(b"abc".to_vec().into_boxed_slice()).unwrap();
+            auth.start(scope, password, self.0.join("check"), timeout, false).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn scope(lock: u64) -> WakeScope {
+        WakeScope {
+            sleep: NonZeroU64::MIN, lock: NonZeroU64::new(lock).unwrap(),
+            lease: NonZeroU64::MIN,
+        }
+    }
+
+    fn await_result(auth: &mut WakeAuthSupervisor, current: WakeScope) -> AttemptStatus {
+        let limit = Instant::now() + Duration::from_secs(3);
+        loop {
+            let result = auth.poll(current);
+            if !matches!(result, AttemptStatus::Waiting) { return result; }
+            assert!(Instant::now() < limit, "worker did not reap");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn exact_private_frame_and_child_status_bind_a_single_receipt() {
+        let fixture = Fixture::new(
+            r#"test "$(/usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \n')" = 0003616263"#);
+        let mut auth = WakeAuthSupervisor::default();
+        fixture.start(&mut auth, scope(1), Duration::from_secs(2));
+        let AttemptStatus::Verified(receipt) = await_result(&mut auth, scope(1)) else {
+            panic!("real child did not acknowledge the exact frame")
+        };
+        assert!(auth.consume(receipt, scope(1)));
+        assert!(matches!(auth.poll(scope(1)), AttemptStatus::Idle));
+    }
+
+    #[test]
+    fn a_new_lock_cannot_receive_an_old_success() {
+        let fixture = Fixture::new("/usr/bin/cat >/dev/null; exit 0");
+        let mut auth = WakeAuthSupervisor::default();
+        fixture.start(&mut auth, scope(1), Duration::from_secs(2));
+        assert!(matches!(await_result(&mut auth, scope(2)), AttemptStatus::Denied));
+    }
+
+    #[test]
+    fn expired_child_is_reaped_without_accepting_other_work_early() {
+        let fixture = Fixture::new("exec /bin/sleep 15");
+        let mut auth = WakeAuthSupervisor::default();
+        fixture.start(&mut auth, scope(1), Duration::from_millis(100));
+        let password = Password::from_owned(b"abc".to_vec().into_boxed_slice()).unwrap();
+        assert_eq!(auth.begin(scope(2), password).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(matches!(await_result(&mut auth, scope(1)), AttemptStatus::Denied));
+    }
+
+    #[test]
+    fn revoked_and_foreign_receipts_do_not_authorize_replay() {
+        let fixture = Fixture::new("/usr/bin/cat >/dev/null; exit 0");
+        let mut auth = WakeAuthSupervisor::default();
+        let mut other = WakeAuthSupervisor::default();
+        fixture.start(&mut auth, scope(1), Duration::from_secs(2));
+        let AttemptStatus::Verified(receipt) = await_result(&mut auth, scope(1)) else { panic!() };
+        assert!(!other.consume(receipt, scope(1)));
+        fixture.start(&mut auth, scope(1), Duration::from_secs(2));
+        let AttemptStatus::Verified(receipt) = await_result(&mut auth, scope(1)) else { panic!() };
+        auth.revoke();
+        assert!(!auth.consume(receipt, scope(1)));
+    }
+
+    #[test]
+    #[ignore = "requires the isolated libpam fixture built by the Python test"]
+    fn real_pam_worker_with_private_fixture() {
+        let path = PathBuf::from(std::env::var_os("MELANIA_PAM_FIXTURE_BINARY").unwrap());
+        assert!(path.is_absolute());
+        let mut auth = WakeAuthSupervisor::default();
+        for (bytes, expected) in [(b"incorrect".as_slice(), false), (b"melania-ci-only", true)] {
+            let password = Password::from_owned(bytes.to_vec().into_boxed_slice()).unwrap();
+            auth.start(scope(1), password, path.clone(), Duration::from_secs(3), false).unwrap();
+            match await_result(&mut auth, scope(1)) {
+                AttemptStatus::Verified(receipt) => assert!(expected && auth.consume(receipt, scope(1))),
+                AttemptStatus::Denied => assert!(!expected),
+                _ => panic!("worker produced no final result"),
+            }
+        }
+    }
+
+    #[test]
+    fn failed_exec_and_child_denial_are_not_receipts() {
+        let fixture = Fixture::new("/usr/bin/cat >/dev/null; exit 1");
+        let mut auth = WakeAuthSupervisor::default();
+        fixture.start(&mut auth, scope(1), Duration::from_secs(2));
+        assert!(matches!(await_result(&mut auth, scope(1)), AttemptStatus::Denied));
+        let password = Password::from_owned(b"abc".to_vec().into_boxed_slice()).unwrap();
+        auth.start(scope(1), password, fixture.0.join("nonexistent"), DEADLINE, false).unwrap();
+        assert!(matches!(await_result(&mut auth, scope(1)), AttemptStatus::Denied));
+    }
+}

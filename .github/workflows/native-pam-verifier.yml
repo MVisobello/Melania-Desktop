@@ -1,0 +1,24 @@
+name: Melania isolated PAM verifier
+on:
+  pull_request:
+    paths:
+      - melania-native/auth/**
+      - .github/workflows/native-pam-verifier.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verifier-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpam0g-dev
+      - name: Run as ordinary user against private PAM policy
+        run: |
+          test "$(id -u)" -ne 0
+          export MELANIA_SUPERVISOR_TEST_BINARY="$RUNNER_TEMP/melania-supervisor-test"
+          rustc --edition 2021 -D warnings --test melania-native/auth/supervisor.rs -o "$MELANIA_SUPERVISOR_TEST_BINARY"
+          "$MELANIA_SUPERVISOR_TEST_BINARY"
+          python3 melania-native/auth/test-pam-verifier.py
