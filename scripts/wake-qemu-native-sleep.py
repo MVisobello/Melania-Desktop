@@ -31,7 +31,9 @@ def qmp(path: Path, request: str):
             return reply["return"]
 
 
-def guest_receipt_complete(lines: list[str], require_logind: bool = False) -> bool:
+def guest_receipt_complete(
+    lines: list[str], require_logind: bool = False, require_bridge: bool = False,
+) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
            for line in lines):
@@ -47,9 +49,19 @@ def guest_receipt_complete(lines: list[str], require_logind: bool = False) -> bo
             r"MELANIA_NATIVE_LOGIND_DELAY_RELEASED=true",
             r"MELANIA_NATIVE_LOGIND_RESUME=true",
         ) if require_logind else ()),
-        r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",
+        *((
+            r"MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=1",
+            r"MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true",
+            r"MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2",
+            r"MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true",
+            r"MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true",
+            r"MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true",
+            r"MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=([0-9]+)",
+            r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
+        ) if require_bridge else (r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",)),
         r".*PM: suspend entry \(deep\)",
         r".*PM: suspend exit",
+        *((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge else ()),
         r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
         r"MELANIA_NATIVE_SESSION_READY=false",
         r"MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
@@ -67,12 +79,14 @@ def guest_receipt_complete(lines: list[str], require_logind: bool = False) -> bo
     return True
 
 
-def wait_for_guest_receipt(path: Path, deadline: float, require_logind: bool) -> None:
+def wait_for_guest_receipt(
+    path: Path, deadline: float, require_logind: bool, require_bridge: bool,
+) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
         # Never decide on a marker that is still being written.
         lines = serial[:serial.rfind("\n") + 1].splitlines()
-        if guest_receipt_complete(lines, require_logind):
+        if guest_receipt_complete(lines, require_logind, require_bridge):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -83,7 +97,9 @@ def main() -> None:
     parser.add_argument("--qmp", type=Path, required=True)
     parser.add_argument("--serial", type=Path, required=True)
     parser.add_argument("--timeout", type=float, required=True)
-    parser.add_argument("--require-logind", action="store_true")
+    proof = parser.add_mutually_exclusive_group()
+    proof.add_argument("--require-logind", action="store_true")
+    proof.add_argument("--require-bridge", action="store_true")
     args = parser.parse_args()
     if os.environ.get("MELANIA_QEMU_NATIVE_VM") != "YES_DISPOSABLE_QEMU":
         parser.error("disposable QEMU opt-in required")
@@ -127,7 +143,7 @@ def main() -> None:
             raise TimeoutError("QEMU did not resume after wake request")
         time.sleep(0.15)
     print("MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true", flush=True)
-    wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind)
+    wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind, args.require_bridge)
     if state() != "running":
         raise RuntimeError("guest no longer running after suspend receipt")
     # ACPI S5 is a separate capability: this fixture measures S3 only.
