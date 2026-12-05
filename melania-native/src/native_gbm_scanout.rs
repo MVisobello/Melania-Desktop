@@ -2593,7 +2593,9 @@ fn qemu_test_retained_mode_frame(
     // slot only after the kernel confirms the first slot is scanning out
     // in the new mode. The same renderer and retained scene remain live.
     let mut continued=if mode_receipts.is_some() {Some(allocate()?)} else {None};
-    let mut draw=|buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf|->Result<(),Box<dyn Error>> {
+    let mut draw=|buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+        fresh:Option<&crate::owned_shm::RetainedShmPixels>|->Result<(),Box<dyn Error>> {
+        let fresh_image=fresh.map(|source|upload_retained_shm_texture(renderer,source)).transpose()?;
         {
             let mut target=renderer.bind(buffer)?;
             let mut frame=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
@@ -2601,7 +2603,9 @@ fn qemu_test_retained_mode_frame(
             frame.clear(bg,&[Rectangle::from_size((w,h).into())])?;
             for window in scene.windows() {
                 if !window.visible {continue;}
-                let image=retained.get(&window.id).ok_or("missing retained staged texture")?;
+                let image=if window.id==2 {
+                    fresh_image.as_ref().or_else(||retained.get(&window.id))
+                } else {retained.get(&window.id)}.ok_or("missing retained staged texture")?;
                 let (x,y,w,h)=(window.rect.x,window.rect.y,window.rect.width,window.rect.height);
                 if (image.width() as i32,image.height() as i32)!=(w,h) {
                     return Err("retained staged texture dimensions changed".into());
@@ -2619,7 +2623,7 @@ fn qemu_test_retained_mode_frame(
                     &[Rectangle::from_size((w,h).into())],&[],Transform::Normal,1.0,None,&[])?;
             }
             frame.finish()?.wait()?;
-            for (slot,expected) in [(1,[47,71,68]),(2,[64,102,111])] {
+            for (slot,expected) in [(1,[47,71,68]),(2,if fresh_image.is_some() {[211,93,167]} else {[64,102,111]})] {
                 let rect=layout.geometry(slot).ok_or("missing staged diagnostic window")?;
                 if layout.is_visible(slot)!=Some(true) || rect.width<=180 || rect.height<=112 ||
                     sample_direct_gpu_pixel(renderer,rect.x+180,rect.y+112)?!=expected {
@@ -2629,7 +2633,7 @@ fn qemu_test_retained_mode_frame(
         }
         Ok(())
     };
-    draw(&mut candidate_bo)?;
+    draw(&mut candidate_bo,None)?;
     let framebuffer=*candidate_fb.as_ref();
     guard()?;
     let (unchanged,readback)=inspect_stable_active_outputs_with_timings(card)?;
@@ -2638,14 +2642,14 @@ fn qemu_test_retained_mode_frame(
         &[(route.connector,mode)],&mut guard)?;
     if count!=1 {return Err("retained mode TEST_ONLY did not verify one real output".into());}
     println!("MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2");
-    if let Some((epoch,receipts))=mode_receipts {
+    if let Some((epoch,receipts,client_updates))=mode_receipts {
         // Both swapchains remain pinned through this scope, even during
         // the second candidate flip and guarded failure cleanup.
         let (next_bo,next_fb)=continued.as_mut().ok_or("missing second candidate BO")?;
         let receipt=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,
-            [framebuffer,*next_fb.as_ref()],mode,*epoch,receipts,|slot|match slot {
-                0=>draw(&mut candidate_bo),
-                1=>draw(next_bo),
+            [framebuffer,*next_fb.as_ref()],mode,*epoch,receipts,client_updates,|slot,fresh|match slot {
+                0=>draw(&mut candidate_bo,fresh),
+                1=>draw(next_bo,fresh),
                 _=>Err("invalid candidate paint slot".into()),
             },&mut guard)?;
         receipts.try_send(crate::native_mode_preview::ModeTransitionNotice::Restored(receipt))
@@ -2662,7 +2666,8 @@ fn qemu_roundtrip_retained_mode_frame(
     before_mode:drm::control::Mode,candidates:[framebuffer::Handle;2],candidate_mode:drm::control::Mode,
     epoch:crate::native_presentation_guard::PresentationToken,
     notices:&std::sync::mpsc::SyncSender<crate::native_mode_preview::ModeTransitionNotice<drm::control::Mode>>,
-    mut render_non_front:impl FnMut(usize)->Result<(),Box<dyn Error>>,
+    client_updates:&std::sync::mpsc::Receiver<crate::native_mode_preview::QemuModeClientFrame>,
+    mut render_non_front:impl FnMut(usize,Option<&crate::owned_shm::RetainedShmPixels>)->Result<(),Box<dyn Error>>,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<crate::native_mode_preview::ModeRoundtripReceipt<drm::control::Mode>,Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
@@ -2690,10 +2695,6 @@ fn qemu_roundtrip_retained_mode_frame(
         before_mode.size()==candidate_mode.size() {
         return Err("retained modeset lacks real distinct candidate and original timings".into());
     }
-    let observe_path=std::env::var_os("MELANIA_QEMU_LIVE_MODE_OBSERVED_SOCKET")
-        .ok_or("missing QEMU live mode observation socket path")?;
-    let observer=std::os::unix::net::UnixDatagram::bind(observe_path)?;
-    observer.set_read_timeout(Some(Duration::from_millis(32)))?;
     let expected_key=crate::outputs::exact_mode_key(&candidate_mode)
         .ok_or("invalid exact candidate mode timing")?;
     let snapshot=|route:crate::native_output_topology::ActiveOutputRoute,timing| ModeReadback{
@@ -2713,7 +2714,7 @@ fn qemu_roundtrip_retained_mode_frame(
         let slot=candidate_back_slot(&candidates,&active.original_fb)
             .ok_or("no owned candidate back slot")?;
         if candidates[slot]!=next {return Err("unexpected first candidate back slot".into());}
-        render_non_front(slot)?;
+        render_non_front(slot,None)?;
         guard()?;
         read_live(candidate,candidate_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_RENDERED_WHILE_ACTIVE fb={} front={}",
@@ -2733,38 +2734,29 @@ fn qemu_roundtrip_retained_mode_frame(
         notices.try_send(ModeTransitionNotice::Candidate{epoch,before:snapshot(before,before_mode),
             visible:snapshot(continued,candidate_mode)})
             .map_err(|_|"missing separate candidate mode channel")?;
-        // A private, one-use socket in the disposable fixture lets the
-        // real Wayland client confirm it received wl_output.done while
-        // the candidate FB is still on the same live CRTC. Not a user
-        // request or permission to keep the mode.
-        let deadline=Instant::now()+Duration::from_secs(3);
-        loop {
-            guard()?;
-            read_live(next,candidate_mode)?;
-            if Instant::now()>=deadline {return Err("Wayland client did not observe the live candidate".into());}
-            let mut observed=[0u8;5];
-            match observer.recv(&mut observed) {
-                Ok(4) if observed[..4]==expected_key.refresh_millihz.to_le_bytes()=>{
-                    guard()?;
-                    read_live(next,candidate_mode)?;
-                    break;
-                }
-                Ok(_)=>return Err("unexpected QEMU live mode client observation".into()),
-                Err(error) if matches!(error.kind(),std::io::ErrorKind::WouldBlock|
-                    std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted)=>{},
-                Err(error)=>return Err(error.into()),
-            }
+        // A new wl_shm commit, not an out-of-band client signal, proves
+        // the connection responded to wl_output.done. This bounded lane
+        // transfers only owned pixels; the ordinary ACK stays gated.
+        let (client_epoch,fresh)=receive_gpu_update_guarded(client_updates,
+            Instant::now()+Duration::from_secs(5),||{
+                guard().map_err(std::io::Error::other)?;
+                read_live(next,candidate_mode)
+                    .map_err(|error|std::io::Error::other(error.to_string()))?;
+                Ok(())
+            })?;
+        if client_epoch!=epoch || !fresh.is_opaque() || fresh.dimensions()!=(360,224) {
+            return Err("unmatched live candidate client SHM copy".into());
         }
         println!("MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz={}",expected_key.refresh_millihz);
-        // The client has seen this output mode. Render again into the
-        // buffer that is now off screen and rotate the pair under the same
-        // DRM lease. This still uses the retained client textures.
+        // Keep the old pinned textures intact for rollback. Upload only
+        // this freshly copied B source when redrawing the candidate.
         guard()?;
         let live=read_live(next,candidate_mode)?;
         let slot=candidate_back_slot(&candidates,&live.original_fb)
             .ok_or("no owned repeat candidate back slot")?;
         let repaint=candidates[slot];
-        render_non_front(slot)?;
+        render_non_front(slot,Some(&fresh))?;
+        println!("MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_PIXELS_MATCH=true");
         guard()?;
         read_live(next,candidate_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_REPEAT_RENDER fb={} front={}",

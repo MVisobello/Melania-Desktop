@@ -210,6 +210,8 @@ struct BridgeState {
     direct_gpu_clients:GpuClientQueue<WlSurface,wl_buffer::WlBuffer>,
     // Only waiting SHM sources live here. Transfer ownership (not a copy)
     // to the typed presenter channel when the common queue activates.
+    candidate_copy:Option<(PresentationToken,std::sync::mpsc::SyncSender<
+        melania_native::native_mode_preview::QemuModeClientFrame>)>,
     direct_gpu_shm_waiting:Vec<(wl_buffer::WlBuffer,melania_native::owned_shm::RetainedShmPixels)>,
     direct_gpu_shm_inflight:Option<wl_buffer::WlBuffer>,
     direct_gpu_layout:RetainedGpuLayout,
@@ -3711,6 +3713,37 @@ impl CompositorHandler for BridgeState {
                 }
                 let gpu_client_kms=std::env::var("MELANIA_NATIVE_CLIENT_DMABUF_KMS")
                     .as_deref()==Ok("YES_QEMU_VM");
+                // In the disposable mode transaction only, admit one new
+                // real SHM commit from the same existing B surface after its
+                // candidate output event has been queued. Copy, then release
+                // the wl_buffer; the copy must never acknowledge a frame.
+                if self.candidate_copy.is_some() && self.known_window_surfaces.get(2)==Some(surface) {
+                    let (token,sender)=self.candidate_copy.take().expect("checked candidate sender");
+                    let admitted=!dma_buffer && self.continuous_frame_count==1 &&
+                        self.continuous_presentation_token==Some(token) &&
+                        self.native_presentation_guard.ticket(self.lifecycle.seat_active())==Some(token) &&
+                        !self.direct_gpu_clients.contains_resource(&buffer);
+                    if !admitted {
+                        if !self.direct_gpu_clients.contains_resource(&buffer) {buffer.release();}
+                        self.continuous_submission_failure.record("candidate update used a stale epoch or buffer".into());
+                        return;
+                    }
+                    let copied=with_buffer_contents(&buffer,|ptr,len,metadata|{
+                        melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,metadata)
+                    });
+                    buffer.release();
+                    match copied {
+                        Ok(Ok(source)) if source.is_opaque() && source.dimensions()==(360,224)=>{
+                            // Log the completed copy before making it available
+                            // to the worker, which may wake before try_send returns.
+                            println!("MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_COPIED=true");
+                            if sender.try_send((token,source)).is_ok() {return;}
+                        }
+                        _=>{},
+                    }
+                    self.continuous_submission_failure.record("candidate update missing validated SHM pixels".into());
+                    return;
+                }
                 if self.persistent_kms_mode && self.direct_gpu_sender.is_some() && !dma_buffer {
                     // Separate VM-only opt-in. Do not silently downgrade
                     // a required DMA-BUF proof or admit layer/popups here.
@@ -6063,7 +6096,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         explicit_sync_error:None,explicit_release_count:0,
         client_dmabuf_renderer:None,
         client_dmabuf_imports:Vec::new(),
-        direct_gpu_sender:None,direct_gpu_pending:None,
+        direct_gpu_sender:None,direct_gpu_pending:None,candidate_copy:None,
         direct_gpu_clients:Default::default(),
         direct_gpu_shm_waiting:Vec::new(),direct_gpu_shm_inflight:None,
         direct_gpu_slots:Default::default(),direct_gpu_removal_inflight:None,
@@ -6741,6 +6774,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut vt_direct_plan=None;
     let mut vt_deadline=None;
     let mut mode_roundtrip_rx=None;
+    let mut candidate_tx=None;
     let mut published_mode_candidate=None;
     let mut restored_mode_seen=false;
     let mode_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
@@ -6778,7 +6812,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     let token=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                         .ok_or("missing live presentation token for retained mode receipt")?;
                     let (tx,rx)=std::sync::mpsc::sync_channel(1);
-                    mode_receipts=Some((token,tx));
+                    let (copy_tx,copy_rx)=std::sync::mpsc::sync_channel(1);
+                    candidate_tx=Some(copy_tx);
+                    mode_receipts=Some((token,tx,copy_rx));
                     mode_roundtrip_rx=Some((rx,[u32::from(active.connector),u32::from(active.crtc),
                         u32::from(active.original_encoder)],timing.mode));
                 }
@@ -7300,11 +7336,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         size:(i32::from(key.width),i32::from(key.height)).into(),
                         refresh:i32::try_from(key.refresh_millihz)?,
                     }),None,None,None);
+                    state.candidate_copy=Some((epoch,candidate_tx.take()
+                        .ok_or("missing one-use candidate commit lane")?));
                     published_mode_candidate=Some(visible);
                     println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE=1024x768 refresh_millihz={}",key.refresh_millihz);
                 }
                 Ok(ModeTransitionNotice::Restored(receipt))=>{
-                    if restored_mode_seen || published_mode_candidate!=Some(receipt.continued) ||
+                    if restored_mode_seen || state.candidate_copy.is_some() ||
+                        published_mode_candidate!=Some(receipt.continued) ||
                         !receipt.matches_session(ticket,*route,initial_timing) {
                         return Err("stale or inexact retained mode restoration receipt".into());
                     }
