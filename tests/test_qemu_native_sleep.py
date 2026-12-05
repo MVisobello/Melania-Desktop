@@ -14,8 +14,8 @@ spec.loader.exec_module(wake)
 RECEIPT = [
     "MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true",
     "MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=4163219210",
-    "[  208.479016] PM: suspend entry (deep)",
-    "[  208.689440] PM: suspend exit",
+    "MELANIA_QEMU_KERNEL_PM_RECEIPT=[  208.479016] PM: suspend entry (deep)",
+    "MELANIA_QEMU_KERNEL_PM_RECEIPT=[  208.689440] PM: suspend exit",
     "MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
     "MELANIA_NATIVE_SESSION_READY=false",
     "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
@@ -34,6 +34,13 @@ class GuestReceiptTests(unittest.TestCase):
         ))
         with self.assertRaises(RuntimeError):
             wake.guest_receipt_complete([x.replace("4163219210", "999999999") for x in RECEIPT])
+
+    def test_live_kernel_trace_cannot_replace_or_duplicate_the_verified_readout(self):
+        live = [line.split("=", 1)[1] for line in RECEIPT[2:4]]
+        self.assertTrue(wake.guest_receipt_complete(RECEIPT[:1] + live + RECEIPT[1:]))
+        self.assertFalse(wake.guest_receipt_complete(RECEIPT[:1] + live + RECEIPT[1:2] + RECEIPT[4:]))
+        with self.assertRaises(RuntimeError):
+            wake.guest_receipt_complete(RECEIPT[:4] + RECEIPT[2:4] + RECEIPT[4:])
 
     def test_logind_mode_requires_ordered_delay_and_signals(self):
         logind = [

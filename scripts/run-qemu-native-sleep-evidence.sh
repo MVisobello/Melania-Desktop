@@ -226,10 +226,13 @@ fi
 ((status==0)) || fail "no_confirmed_sleep_gap_exit_$status"
 [[ "$(cat /proc/sys/kernel/random/boot_id)" == "$boot_id" ]] || fail guest_rebooted
 dmesg --color=never | grep -E 'PM: suspend (entry|exit)' > "$work/kernel-sleep.log" || fail power_log_missing
-cat "$work/kernel-sleep.log" > /dev/ttyS0
-awk '/PM: suspend entry \(deep\)/ {entered=NR}
-     /PM: suspend exit/ {if (entered && NR>entered) complete++}
-     END{exit complete!=1}' "$work/kernel-sleep.log" || fail no_matching_suspend_resume
+# Tag the actual post-wake dmesg readout. Live printk also emits the same
+# lines before ordinary userspace resumes; never mix the two sources.
+awk 'NR==1 && /PM: suspend entry \(deep\)$/ {entered=1}
+     NR==2 && /PM: suspend exit$/ {exited=1}
+     END{exit !(NR==2 && entered && exited)}' "$work/kernel-sleep.log" ||
+  fail no_matching_suspend_resume
+sed 's/^/MELANIA_QEMU_KERNEL_PM_RECEIPT=/' "$work/kernel-sleep.log" > /dev/ttyS0
 if [[ "$source_mode" == bridge ]]; then
   [[ "$(grep -Fxc 'MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=1 window=A' "$work/client.log")" == 1 &&
      "$(grep -Fxc 'MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=2 window=B' "$work/client.log")" == 1 ]] ||
