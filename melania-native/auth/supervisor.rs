@@ -9,6 +9,8 @@ use std::{
     thread::{self, JoinHandle}, time::{Duration, Instant},
 };
 
+pub mod replay;
+
 const VERIFIER: &str = "/usr/libexec/melania/pam-verifier";
 const DEADLINE: Duration = Duration::from_secs(8);
 const MAX_PASSWORD: usize = 512;
@@ -18,6 +20,7 @@ pub struct WakeScope {
     pub sleep: NonZeroU64,
     pub lock: NonZeroU64,
     pub lease: NonZeroU64,
+    pub topology: NonZeroU64,
 }
 
 // The compositor owns this buffer. The caller must likewise clear any
@@ -232,7 +235,7 @@ mod tests {
     fn scope(lock: u64) -> WakeScope {
         WakeScope {
             sleep: NonZeroU64::MIN, lock: NonZeroU64::new(lock).unwrap(),
-            lease: NonZeroU64::MIN,
+            lease: NonZeroU64::MIN, topology: NonZeroU64::MIN,
         }
     }
 
@@ -291,6 +294,91 @@ mod tests {
         assert!(!auth.consume(receipt, scope(1)));
     }
 
+    fn outputs() -> [replay::Route; 2] {
+        let route = |connector, crtc| replay::Route {
+            connector: std::num::NonZeroU32::new(connector).unwrap(),
+            crtc: std::num::NonZeroU32::new(crtc).unwrap(),
+            mode: NonZeroU64::MIN,
+        };
+        [route(15, 51), route(22, 52)]
+    }
+
+    fn current() -> replay::ReplayScope {
+        scope(1)
+    }
+
+    fn frame(route: replay::Route, buffer: u32) -> replay::Presentation {
+        replay::Presentation { route, front: std::num::NonZeroU32::new(buffer).unwrap(), flip: NonZeroU64::MIN }
+    }
+
+    fn fixture_replay() -> replay::ReplayGate {
+        let fixture = Fixture::new("/usr/bin/cat >/dev/null; exit 0");
+        let mut auth = WakeAuthSupervisor::default();
+        fixture.start(&mut auth, scope(1), Duration::from_secs(2));
+        let AttemptStatus::Verified(receipt) = await_result(&mut auth, scope(1)) else { panic!() };
+        replay::ReplayGate::begin(&mut auth, receipt, current(), &outputs()).unwrap()
+    }
+
+    fn check_both_heads(mut gate: replay::ReplayGate) {
+        let [a, b] = outputs();
+        assert!(!gate.input_ready(current()));
+        let front = frame(a, 81);
+        let token = gate.queue(current(), front).unwrap();
+        assert!(!gate.confirm(current(), token, front).unwrap());
+        assert!(!gate.input_ready(current()));
+        let front = frame(b, 82);
+        let token = gate.queue(current(), front).unwrap();
+        assert!(gate.confirm(current(), token, front).unwrap());
+        assert!(gate.input_ready(current()));
+        gate.invalidate();
+        assert!(!gate.input_ready(current()));
+    }
+
+    #[test]
+    fn authentication_is_not_enough_without_both_current_first_frames() {
+        check_both_heads(fixture_replay());
+    }
+
+    #[test]
+    fn incorrect_front_and_foreign_ticket_fail_closed() {
+        let mut gate = fixture_replay();
+        let route = outputs()[0];
+        let ticket = gate.queue(current(), frame(route, 81)).unwrap();
+        assert_eq!(gate.confirm(current(), ticket, frame(route, 82)),
+                   Err(replay::ReplayError::IncorrectAcknowledgement));
+        assert!(matches!(gate.queue(current(), frame(route, 81)), Err(replay::ReplayError::StaleOrExpired)));
+
+        let mut gate = fixture_replay();
+        let mut other = fixture_replay();
+        let front = frame(route, 81);
+        gate.queue(current(), front).unwrap();
+        let foreign = other.queue(current(), front).unwrap();
+        assert_eq!(gate.confirm(current(), foreign, front),
+                   Err(replay::ReplayError::IncorrectAcknowledgement));
+        assert!(!gate.input_ready(current()));
+    }
+
+    #[test]
+    fn topology_change_also_invalidates_the_authentication_before_first_frame() {
+        let fixture = Fixture::new("/usr/bin/cat >/dev/null; exit 0");
+        let mut auth = WakeAuthSupervisor::default();
+        fixture.start(&mut auth, scope(1), Duration::from_secs(2));
+        let AttemptStatus::Verified(receipt) = await_result(&mut auth, scope(1)) else { panic!() };
+        let changed = replay::ReplayScope { topology: NonZeroU64::new(2).unwrap(), ..current() };
+        assert!(matches!(replay::ReplayGate::begin(&mut auth, receipt, changed, &outputs()),
+                         Err(replay::ReplayError::AuthenticationDenied)));
+    }
+
+    #[test]
+    fn topology_change_revokes_pending_replay_even_when_the_old_head_returns() {
+        let mut gate = fixture_replay();
+        let front = frame(outputs()[0], 81);
+        let ticket = gate.queue(current(), front).unwrap();
+        let changed = replay::ReplayScope { topology: NonZeroU64::new(2).unwrap(), ..current() };
+        assert_eq!(gate.confirm(changed, ticket, front), Err(replay::ReplayError::StaleOrExpired));
+        assert!(!gate.input_ready(current()));
+    }
+
     #[test]
     #[ignore = "requires the isolated libpam fixture built by the Python test"]
     fn real_pam_worker_with_private_fixture() {
@@ -301,7 +389,11 @@ mod tests {
             let password = Password::from_owned(bytes.to_vec().into_boxed_slice()).unwrap();
             auth.start(scope(1), password, path.clone(), Duration::from_secs(3), false).unwrap();
             match await_result(&mut auth, scope(1)) {
-                AttemptStatus::Verified(receipt) => assert!(expected && auth.consume(receipt, scope(1))),
+                AttemptStatus::Verified(receipt) => {
+                    assert!(expected);
+                    let gate = replay::ReplayGate::begin(&mut auth, receipt, current(), &outputs()).unwrap();
+                    check_both_heads(gate);
+                }
                 AttemptStatus::Denied => assert!(!expected),
                 _ => panic!("worker produced no final result"),
             }
