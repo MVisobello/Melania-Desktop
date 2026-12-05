@@ -35,3 +35,21 @@ after actual verified protected scanout on every active output. Integrate
 an established PAM locker and test protocol-authorized unlock.
 
 Upstream API: https://docs.rs/smithay/0.7.0/smithay/wayland/session_lock/
+
+## Authentication is separate from the Wayland request
+
+A compositor-owned socket can identify its chosen locker connection, but
+cannot prove that PAM accepted the user's credentials. Upstream swaylock
+documents a signal-based unlock mechanism; the standard distro binary's
+Wayland request is therefore insufficient on its own. See
+[swaylock(1), Signals](https://github.com/swaywm/swaylock/blob/master/swaylock.1.scd).
+Until a trusted local authentication path exists, keep the desktop sealed
+and do not treat a Wayland request, ready notification, process exit,
+timeout, or logind notification as authentication.
+
+The wake gate no longer has a lease-only unlock method. Unit tests cover
+a second suspend while still locked: previous sleep and KMS receipts
+are rejected, every currently active output needs a new protected
+presentation, and normal input stays blocked. A future authenticated
+resume must verify the normal scene on every active output before opening
+ordinary input. This change contains no live PAM or desktop replay.
