@@ -155,6 +155,38 @@ impl ScaledDesktopLayout {
         self.outputs=outputs;
         Ok(changed)
     }
+    /// Membership and preferred scale of a committed surface in logical
+    /// coordinates. A window spanning outputs enters all intersected heads,
+    /// but takes one buffer scale from its largest *logical* visible area.
+    /// Keep a still-intersecting previous preference on ties to avoid
+    /// rescaling during a stationary drag at the seam.
+    pub fn surface_output_assignment(
+        &self,x:i32,y:i32,width:u32,height:u32,previous:Option<u32>,
+    )->SurfaceOutputAssignment {
+        let mut assignment=SurfaceOutputAssignment::default();
+        if width==0 || height==0 {return assignment;}
+        let (x,y)=(i64::from(x),i64::from(y));
+        let (right,bottom)=(x+i64::from(width),y+i64::from(height));
+        let mut best=None;
+        for rect in self.logical.outputs() {
+            let (left,top)=(i64::from(rect.x),i64::from(rect.y));
+            let w=right.min(left+i64::from(rect.width))-x.max(left);
+            let h=bottom.min(top+i64::from(rect.height))-y.max(top);
+            if w<=0 || h<=0 {continue;}
+            let Some(output)=self.outputs.iter().find(|output|output.id==rect.id) else {continue;};
+            assignment.entered.push(rect.id);
+            // Without a previous preference, choose the lower ID on ties.
+            // Reconfiguring the same connectors in a different order does
+            // not reassign the surface or cause extra buffer allocations.
+            let score=(w*h,previous==Some(rect.id),std::cmp::Reverse(rect.id));
+            if best.is_none_or(|old|score>old) {
+                best=Some(score);
+                assignment.preferred=Some((rect.id,output.scale));
+            }
+        }
+        assignment
+    }
+
     pub fn route_pointer(&self,x:f64,y:f64)->Option<(u32,f64,f64)> {
         let (id,_,_)=self.logical.route(x,y)?;
         let (px,py)=self.outputs.iter().find(|output|output.id==id)?.physical_pointer(x,y)?;
@@ -167,6 +199,14 @@ impl ScaledDesktopLayout {
     }
 }
 
+/// Output identities and client buffer recommendation from one confirmed
+/// geometry. An empty set means hidden/offscreen/disconnected; a consumer
+/// leaves removed outputs and must not invent a fractional-scale event.
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct SurfaceOutputAssignment {
+    pub entered:Vec<u32>,
+    pub preferred:Option<(u32,OutputScale120)>,
+}
 #[cfg(test)]
 mod mixed_scale_tests {
     use super::*;
@@ -188,6 +228,49 @@ mod mixed_scale_tests {
             (2,DamageRect{x:0,y:15,width:5,height:6}),
         ]);
         assert_eq!(layout.route_pointer(1280.0,0.0),None);
+    }
+
+    #[test]
+    fn surface_membership_follows_committed_logical_geometry() {
+        let mut layout=ScaledDesktopLayout::default();
+        let a=output(7,-1280,1280,800,120);
+        let b=output(2,0,1920,1080,180);
+        layout.reconfigure(vec![a,b]).unwrap();
+        let crossed=layout.surface_output_assignment(-80,40,160,100,Some(a.id));
+        assert_eq!(crossed.entered,vec![2,7]);
+        assert_eq!(crossed.preferred,Some((a.id,a.scale))); // logical tie, not physical
+        let moved=layout.surface_output_assignment(0,40,160,100,Some(a.id));
+        assert_eq!(moved.entered,vec![b.id]);
+        assert_eq!(moved.preferred,Some((b.id,b.scale)));
+        let returned=layout.surface_output_assignment(-80,40,160,100,Some(b.id));
+        assert_eq!(returned.preferred,Some((b.id,b.scale)));
+        assert!(layout.surface_output_assignment(1280,40,160,100,Some(b.id)).entered.is_empty());
+    }
+
+    #[test]
+    fn scale_only_change_contributes_even_with_same_connector_and_logical_extent() {
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(vec![output(4,0,800,600,120)]).unwrap();
+        let before=layout.surface_output_assignment(100,50,201,101,None);
+        layout.reconfigure(vec![output(4,0,1200,900,180)]).unwrap();
+        let after=layout.surface_output_assignment(100,50,201,101,Some(4));
+        assert_eq!(before.entered,after.entered);
+        assert_ne!(before.preferred,after.preferred);
+        let preferred=after.preferred.unwrap().1;
+        assert_eq!(preferred.physical_extent(201),Some(302));
+        assert_eq!(preferred.physical_extent(101),Some(152));
+        layout.reconfigure(Vec::new()).unwrap();
+        let unplugged=layout.surface_output_assignment(100,50,201,101,Some(4));
+        assert_eq!(unplugged,SurfaceOutputAssignment::default());
+    }
+
+    #[test]
+    fn assigning_large_or_empty_surfaces_has_no_overflow_or_false_membership() {
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(vec![output(3,0,100,100,120)]).unwrap();
+        assert!(layout.surface_output_assignment(i32::MAX,0,u32::MAX,1,None).entered.is_empty());
+        assert!(layout.surface_output_assignment(0,0,0,100,None).entered.is_empty());
+        assert_eq!(layout.surface_output_assignment(i32::MIN,i32::MIN,u32::MAX,u32::MAX,None).entered,vec![3]);
     }
 
     #[test]

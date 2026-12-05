@@ -1621,6 +1621,10 @@ run_dual_output_probe() (
   [[ "$(grep -Ec '^MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector=[0-9]+ scale120=120 ' "$log")" == 5 &&
      "$(grep -Ec '^MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector=[0-9]+ scale120=180 ' "$log")" == 7 ]] ||
     fatal 'dual_output_scanout_pixel_evidence_missing'
+  [[ "$(grep -Ec '^MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation=[0-9]+ head=[0-9]+ scale120=120 entered=2$' "$log")" == 1 &&
+     "$(grep -Ec '^MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation=[0-9]+ head=[0-9]+ scale120=180 entered=2$' "$log")" == 1 &&
+     "$(grep -Ec '^MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation=[0-9]+ head=[0-9]+ scale120=180 entered=1$' "$log")" == 5 ]] ||
+    fatal 'dual_output_confirmed_window_scale_assignment_missing'
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
   restored=1
   for _ in $(seq 1 100); do
