@@ -1597,19 +1597,13 @@ run_dual_output_probe() (
   log="$(mktemp -t melania-dual-output-XXXXXX)"
   trap 'if ((restored==0)); then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
   printf '%s\n' on > "$second/status" || fatal 'dual_output_virtual_connect_failed'
-  for _ in $(seq 1 100); do
-    [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/enabled")" == enabled ]] && break
-    sleep .1
-  done
-  if [[ "$(cat "$first/enabled")" != enabled || "$(cat "$second/enabled")" != enabled ]]; then
-    for path in "$first" "$second"; do
-      report "MELANIA_QEMU_DUAL_OUTPUT_SYSFS $(basename "$path") status=$(cat "$path/status") enabled=$(cat "$path/enabled")"
-    done
-    fatal 'dual_output_kernel_did_not_activate_two_heads'
-  fi
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
+      "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'dual_output_guest_connected_inactive_baseline_missing'
   local status=0
   MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_VM_MULTI_OUTPUT_REACQUIRE=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU \
     timeout --signal=TERM --kill-after=3s 30s "$binary" \
       --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 || status=$?
   cat "$log"
@@ -1617,6 +1611,9 @@ run_dual_output_probe() (
   [[ "$(grep -Fxc 'MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs=2' "$log")" == 2 &&
      "$(grep -Fxc 'MELANIA_NATIVE_MULTI_OUTPUT_LIBSEAT_RELEASED=true' "$log")" == 2 ]] ||
     fatal 'dual_output_two_confirmed_acquisitions_missing'
+  [[ "$(grep -Fxc 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_TEST_ONLY=true' "$log")" == 2 &&
+     "$(grep -Fxc 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$log")" == 2 ]] ||
+    fatal 'dual_output_secondary_activation_or_restore_missing'
   grep -Fqx 'MELANIA_NATIVE_MULTI_OUTPUT_ACQUISITION_VERIFIED=2' "$log" ||
     fatal 'dual_output_second_rollback_missing'
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'

@@ -253,3 +253,185 @@ fn test_targets(
     blobs.close()?;
     Ok((targets.len(),vblank))
 }
+
+/// Give the disposable two-scanout virtio guest an active second CRTC.
+/// Never used by a login path. The QEMU CLI supplies its verified libseat
+/// epoch, and the caller pins this fixture until the test has rolled back.
+pub fn with_qemu_secondary_output(
+    card:&DrmDeviceFd,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    use smithay::backend::{
+        allocator::{dmabuf::DmabufAllocator,gbm::{GbmAllocator,GbmBufferFlags,GbmDevice},Allocator,Fourcc,Modifier},
+        drm::gbm::framebuffer_from_dmabuf,
+        egl::{EGLContext,EGLDisplay},
+        renderer::{gles::GlesRenderer,Bind,Color32F,Frame,Renderer},
+    };
+    use smithay::utils::{Rectangle,Transform};
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    card.set_client_capability(ClientCapability::Atomic,true)?;
+    let (original,original_modes)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    let first=original.single_active()?;
+    let resources=card.resource_handles()?;
+    if resources.connectors().len()!=2 || resources.crtcs().len()!=2 {
+        return Err("dual virtio fixture needs exactly two connector and CRTC objects".into());
+    }
+    let secondary=*resources.connectors().iter().find(|c|**c!=first.connector)
+        .ok_or("missing virtual secondary connector")?;
+    let second=*resources.crtcs().iter().find(|c|**c!=first.crtc)
+        .ok_or("missing inactive secondary CRTC")?;
+    let info=card.get_connector(secondary,false)?;
+    if info.interface()!=connector::Interface::Virtual || info.interface_id()!=2 ||
+        info.state()!=connector::State::Connected || info.current_encoder().is_some() ||
+        card.get_connector(first.connector,false)?.interface()!=connector::Interface::Virtual {
+        return Err("dual virtio fixture requires an unused, connected Virtual-2".into());
+    }
+    let before=card.get_crtc(second)?;
+    if before.mode().is_some() || before.framebuffer().is_some() {
+        return Err("dual virtio fixture would displace an existing CRTC".into());
+    }
+    let mut encoders=Vec::new();
+    for &handle in info.encoders() {
+        let encoder=card.get_encoder(handle)?;
+        if handle!=first.original_encoder && encoder.crtc().is_none() &&
+            resources.filter_crtcs(encoder.possible_crtcs()).contains(&second) {
+            encoders.push(handle);
+        }
+    }
+    let [encoder]=encoders.as_slice() else {
+        return Err("dual virtio fixture needs one unclaimed encoder for Virtual-2".into());
+    };
+    let mode=*info.modes().iter().find(|mode|
+        mode.size()==(1024,768) && crate::outputs::exact_mode_key(mode).is_some())
+        .ok_or("Virtual-2 did not advertise exact 1024x768 timing")?;
+    let planes=card.plane_handles()?;
+    if planes.is_empty() || planes.len()>MAX_PLANES {
+        return Err("dual virtio fixture invalid plane inventory".into());
+    }
+    let mut primary=None;
+    for plane in planes {
+        let state=card.get_plane(plane)?;
+        if state.crtc().is_none() && state.framebuffer().is_none() &&
+            resources.filter_crtcs(state.possible_crtcs()).contains(&second) &&
+            get_property(card,plane,b"type")?.1==PlaneType::Primary as u64 {
+            if primary.replace(plane).is_some() {
+                return Err("dual virtio fixture found multiple unused primary planes".into());
+            }
+        }
+    }
+    let plane=primary.ok_or("dual virtio fixture has no free matching primary plane")?;
+    if find_property(card,plane,b"rotation")?.is_some_and(|(_,rotation)|rotation!=1) {
+        return Err("dual virtio fixture needs an unrotated plane".into());
+    }
+    let (w,h)=(1024u32,768u32);
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+        GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
+    let mut buffer=allocator.create_buffer(w,h,Fourcc::Argb8888,&[Modifier::Linear])?;
+    let owned_fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+    let fb=*owned_fb.as_ref();
+    {
+        let egl=unsafe {EGLDisplay::new(gbm)}?;
+        let context=EGLContext::new(&egl)?;
+        let mut renderer=unsafe {GlesRenderer::new(context)}?;
+        let mut target=renderer.bind(&mut buffer)?;
+        let size=(w as i32,h as i32);
+        let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+        frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+        frame.finish()?.wait()?;
+    }
+
+    let mut blobs=TrialModeBlobs{card,ids:Vec::new()};
+    let blob=blobs.create(&mode)?;
+    let mut activate=AtomicModeReq::new();
+    let mut detach=AtomicModeReq::new();
+    let (binding,old_binding)=get_property(card,secondary,b"CRTC_ID")?;
+    let (active,old_active)=get_property(card,second,b"ACTIVE")?;
+    let (mode_id,old_mode)=get_property(card,second,b"MODE_ID")?;
+    let (plane_crtc,old_plane_crtc)=get_property(card,plane,b"CRTC_ID")?;
+    let (plane_fb,old_plane_fb)=get_property(card,plane,b"FB_ID")?;
+    if [old_binding,old_active,old_mode,old_plane_crtc,old_plane_fb]!=[0;5] {
+        return Err("dual virtio fixture refuses to replace a nonempty atomic route".into());
+    }
+    for (object,property,value) in [
+        (secondary.into(),binding,u64::from(u32::from(second))),
+        (second.into(),active,1),
+        (second.into(),mode_id,blob),
+        (plane.into(),plane_crtc,u64::from(u32::from(second))),
+        (plane.into(),plane_fb,u64::from(u32::from(fb))),
+    ] {
+        activate.add_raw_property(object,property,value);
+        detach.add_raw_property(object,property,0);
+    }
+    for (name,value) in [
+        (b"SRC_X".as_slice(),0),(b"SRC_Y".as_slice(),0),
+        (b"SRC_W".as_slice(),u64::from(w)<<16),(b"SRC_H".as_slice(),u64::from(h)<<16),
+        (b"CRTC_X".as_slice(),0),(b"CRTC_Y".as_slice(),0),
+        (b"CRTC_W".as_slice(),u64::from(w)),(b"CRTC_H".as_slice(),u64::from(h)),
+    ] {
+        let (property,old)=get_property(card,plane,name)?;
+        activate.add_raw_property(plane.into(),property,value);
+        detach.add_raw_property(plane.into(),property,old);
+    }
+    let verify_lower=|installed:bool|->Result<(),Box<dyn Error>> {
+        let (observed,modes)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        let primaries=crate::native_output_topology::NativeOutputTopology {
+            active:observed.active.iter().copied().filter(|route|route.connector!=secondary).collect(),
+        };
+        let primary_modes=modes.iter().filter(|timing|timing.crtc!=second).cloned().collect::<Vec<_>>();
+        native_output_topology::verify_unchanged_scanout_epoch(&original,&original_modes,&primaries,&primary_modes)?;
+        let crtc=card.get_crtc(second)?;
+        let conn=card.get_connector(secondary,false)?;
+        if installed {
+            if observed.active.len()!=2 || conn.state()!=connector::State::Connected ||
+                conn.current_encoder()!=Some(*encoder) || crtc.mode()!=Some(mode) ||
+                crtc.framebuffer()!=Some(fb) || crtc.position()!=(0,0) ||
+                card.get_plane(plane)?.framebuffer()!=Some(fb) {
+                return Err("secondary fixture readback does not match the owned exact route".into());
+            }
+        } else if observed.active.len()!=1 || conn.current_encoder().is_some() ||
+            crtc.mode().is_some() || crtc.framebuffer().is_some() ||
+            card.get_plane(plane)?.crtc().is_some() || card.get_plane(plane)?.framebuffer().is_some() {
+            return Err("secondary fixture did not return to inactive baseline".into());
+        }
+        Ok(())
+    };
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    verify_lower(false)?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,activate.clone())?;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    verify_lower(false)?;
+    println!("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_TEST_ONLY=true");
+    card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,activate)?;
+    let work=(||->Result<(),Box<dyn Error>> {
+        guard()?;
+        verify_lower(true)?;
+        println!("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_ACTIVE={}",u32::from(second));
+        run(guard)
+    })();
+    let restored=(||->Result<(),Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        // Never disable an unknown scanout, even after an inner failure.
+        verify_lower(true)?;
+        card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,detach.clone())?;
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        verify_lower(true)?;
+        card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,detach)?;
+        guard()?;
+        verify_lower(false)?;
+        blobs.close()?;
+        println!("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true");
+        Ok(())
+    })();
+    match (work,restored) {
+        (Ok(()),Ok(()))=>Ok(()),
+        (Err(error),Ok(()))|(Ok(()),Err(error))=>Err(error),
+        (Err(error),Err(restore))=>Err(format!("{error}; secondary fixture rollback: {restore}").into()),
+    }
+}
