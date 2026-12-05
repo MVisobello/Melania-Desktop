@@ -1615,6 +1615,30 @@ impl BridgeState {
         }
     }
 
+    /// Fixed-size fractional fixture: retain hit testing in physical KMS
+    /// pixels but never send them as surface-local coordinates. Only
+    /// toplevels with an actual KMS receipt are eligible for pointer focus.
+    fn fractional_qemu_pointer_motion(&mut self,physical:Point<f64,Logical>,time:u32) {
+        self.pointer_position=physical;
+        let global:Point<f64,Logical>=(physical.x/1.5,physical.y/1.5).into();
+        let target=self.direct_gpu_layout.target_at(physical.x,physical.y)
+            .and_then(|(id,rect)|{
+                let surface=self.known_window_surfaces.get(id)?;
+                if !self.fractional_mapped.contains(surface) ||
+                    (rect.width,rect.height)!=(360,224) {return None;}
+                let (x,y)=melania_native::output_scale::surface_pointer_local(
+                    (physical.x,physical.y),(rect.x,rect.y,rect.width,rect.height),(240,149))?;
+                // Smithay computes location minus focus origin before
+                // marshalling wl_pointer coordinates. Keep the global
+                // cursor in logical units and subtract exact local units.
+                Some((surface.clone(),(global.x-x,global.y-y).into()))
+            });
+        let Some(pointer)=self.seat.get_pointer() else{return;};
+        pointer.motion(self,target,&MotionEvent{location:global,serial:SERIAL_COUNTER.next_serial(),time});
+        pointer.frame(self);
+        self.delivered_motions=self.delivered_motions.saturating_add(1);
+    }
+
     /// Resolve QEMU physical output coordinates to a retained client surface.
     fn pointer_target(&self,point:Point<f64,Logical>)
         ->Option<(WlSurface,Point<f64,Logical>)>
@@ -5255,13 +5279,35 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // No new WM action or pixel request may race the final KMS receipt.
     if state.persistent_stop_pending() {return;}
     if state.prepared_vt.blocks_input() {return;}
-    // This opt-in proof does not implement fractional input coordinates.
-    // Never deliver physical coordinates as logical Wayland coordinates.
-    if state.fractional_qemu.is_some() &&
-        !matches!(&event,InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}) {return;}
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
+    if state.fractional_qemu.is_some() && !state.lock_input.input_blocked() {
+        match &event {
+            InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}=>{},
+            InputEvent::PointerMotionAbsolute{event}=>{
+                if state.frame_callback_count>=12 && state.fractional_mapped.len()==2 &&
+                    state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok() {
+                    let viewport=state.direct_gpu_layout.viewport();
+                    let point=event.position_transformed(viewport.size().into());
+                    state.fractional_qemu_pointer_motion(viewport.clamp_pointer(point.x,point.y).into(),event.time_msec());
+                }
+                return;
+            },
+            InputEvent::PointerMotion{event}=>{
+                if state.frame_callback_count>=12 && state.fractional_mapped.len()==2 &&
+                    state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok() {
+                    let viewport=state.direct_gpu_layout.viewport();
+                    let (x,y)=(state.pointer_position.x+event.delta_x(),state.pointer_position.y+event.delta_y());
+                    state.fractional_qemu_pointer_motion(viewport.clamp_pointer(x,y).into(),event.time_msec());
+                }
+                return;
+            },
+            // No click, keyboard, scrolling or shortcut path is enabled for
+            // this fixed-size test. Do not mix it with the unscaled WM.
+            _=>return,
+        }
+    }
     // Do not process any application input or compositor shortcut while
     // isolated. Keep device registration events flowing for seat cleanup.
     if state.lock_input.input_blocked(){

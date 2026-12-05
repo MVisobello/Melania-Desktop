@@ -52,6 +52,9 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_QEMU_FRACTIONAL_SHM_TWO_PREFERENCES=180,180",GUEST)
         self.assertIn("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12",GUEST)
         self.assertIn("fractional_SHM_missing_unique_output_enter_",GUEST)
+        self.assertIn("fractional_SHM_missing_real_pointer_local_coordinates",GUEST)
+        self.assertIn("MELANIA_QEMU_FRACTIONAL_QMP_POINTER_NO_CLICK=true",HOST)
+        self.assertIn("inject-qemu-fractional-pointer.py",HOST)
         self.assertIn("direct_SHM_missing_kernel_receipt_",GUEST)
 
     def test_persistent_resize_proves_guest_and_host_independently(self):

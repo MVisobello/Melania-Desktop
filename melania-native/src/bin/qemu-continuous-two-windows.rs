@@ -5,7 +5,7 @@ use std::{error::Error,fs::OpenOptions,io::{Read,Write},net::Shutdown,
     os::{fd::AsFd,unix::net::UnixStream},thread,time::{Duration,Instant}};
 use wayland_client::{
     Connection,Dispatch,QueueHandle,
-    protocol::{wl_registry,wl_compositor,wl_surface,wl_shm,wl_shm_pool,wl_buffer,wl_output,wl_callback,wl_seat,wl_keyboard},
+    protocol::{wl_registry,wl_compositor,wl_surface,wl_shm,wl_shm_pool,wl_buffer,wl_output,wl_callback,wl_seat,wl_keyboard,wl_pointer},
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_wm_base,xdg_surface,xdg_toplevel,
@@ -54,6 +54,10 @@ struct Client {
     fractional_probe:bool,
     scaled_enter:[u32;2],
     integer_output_scale:Option<i32>,
+    fractional_pointer_started:bool,
+    fractional_pointer_step:u8,
+    fractional_pointer_focus:Option<u8>,
+    fractional_pointer_error:bool,
     xdg_acked:bool,
     buffer_released:bool,
     frame_done_count:u32,
@@ -85,6 +89,64 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
 impl Dispatch<wl_seat::WlSeat,()> for Client {
     fn event(_: &mut Self,_:&wl_seat::WlSeat,_:wl_seat::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>){}
+}
+impl Dispatch<wl_pointer::WlPointer,()> for Client {
+    fn event(s:&mut Self,_:&wl_pointer::WlPointer,event:wl_pointer::Event,
+        _:&(),_:&Connection,_:&QueueHandle<Self>) {
+        if !s.fractional_pointer_started {return;}
+        let slot=|surface:&wl_surface::WlSurface|(
+            if s.first_surface.as_ref()==Some(surface) {Some(1u8)}
+            else if s.second_surface.as_ref()==Some(surface) {Some(2u8)}
+            else {None}
+        );
+        // Allow subpixel USB tablet quantization but never raw physical
+        // 90x56 / 150x112, a different origin, or the wrong surface.
+        let near=|x:f64,y:f64,u:f64,v:f64|(x-u).abs()<=1.2 && (y-v).abs()<=1.2;
+        let next=match event {
+            wl_pointer::Event::Enter{surface,surface_x:x,surface_y:y,..}=>{
+                let target=slot(&surface);
+                let wanted=match s.fractional_pointer_step {
+                    0=>1,
+                    3=>2,
+                    _=>0,
+                };
+                if target==Some(wanted) && s.fractional_pointer_focus.is_none() &&
+                    near(x,y,60.0,37.25) {
+                    s.fractional_pointer_focus=target;
+                    Some(s.fractional_pointer_step+1)
+                } else {s.fractional_pointer_error=true;None}
+            },
+            wl_pointer::Event::Motion{surface_x:x,surface_y:y,..}=>{
+                // Smithay may also report motion at the Enter coordinate.
+                let at_enter=near(x,y,60.0,37.25);
+                if matches!((s.fractional_pointer_step,s.fractional_pointer_focus),(1,Some(1))|(4,Some(2))) &&
+                    near(x,y,100.0,74.5) {
+                    Some(s.fractional_pointer_step+1)
+                } else if (at_enter && matches!(s.fractional_pointer_step,1|4)) ||
+                    (near(x,y,100.0,74.5) && matches!(s.fractional_pointer_step,2|5)) {
+                    None
+                } else {s.fractional_pointer_error=true;None}
+            },
+            wl_pointer::Event::Leave{surface,..}=>{
+                let target=slot(&surface);
+                if s.fractional_pointer_focus==target &&
+                    matches!((s.fractional_pointer_step,target),(2,Some(1))|(5,Some(2))) {
+                    s.fractional_pointer_focus=None;
+                    Some(s.fractional_pointer_step+1)
+                } else {s.fractional_pointer_error=true;None}
+            },
+            wl_pointer::Event::Button{..}|wl_pointer::Event::Axis{..}=>{
+                s.fractional_pointer_error=true;
+                None
+            },
+            _=>None,
+        };
+        if let Some(step)=next {
+            s.fractional_pointer_step=step;
+            println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP={step}");
+            let _=std::io::stdout().flush();
+        }
+    }
 }
 impl Dispatch<wl_keyboard::WlKeyboard,()> for Client {
     fn event(s:&mut Self,_:&wl_keyboard::WlKeyboard,event:wl_keyboard::Event,
@@ -386,6 +448,9 @@ fn main()->Result<(),Box<dyn Error>> {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?
             .get_keyboard(&qh,()))
     } else {None};
+    let _scaled_pointer=if state.fractional_probe {
+        Some(state.seat.as_ref().ok_or("real libinput pointer seat missing")?.get_pointer(&qh,()))
+    }else{None};
     if state.fractional_probe && state.integer_output_scale!=Some(2) {
         return Err("wl_output did not advertise its integer fallback for 150%".into());
     }
@@ -865,6 +930,24 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     if state.fractional_probe {
         println!("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12");
+        // Both independently painted toplevels remain alive for the host's
+        // real USB-tablet motion and the client's actual protocol receipts.
+        state.fractional_pointer_started=true;
+        println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true");
+        std::io::stdout().flush()?;
+        let deadline=Instant::now()+Duration::from_secs(40);
+        while state.fractional_pointer_step<6 && !state.fractional_pointer_error &&
+            Instant::now()<deadline {
+            queue.roundtrip(&mut state)?;
+            thread::sleep(Duration::from_millis(12));
+        }
+        if state.fractional_pointer_step!=6 || state.fractional_pointer_error ||
+            state.fractional_pointer_focus.is_some() {
+            return Err(format!("fractional pointer delivery did not match both viewports at step {}",
+                state.fractional_pointer_step).into());
+        }
+        println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true");
+        std::io::stdout().flush()?;
     }
     println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_12_FRAMES_PASS=true");
     if managed_role_pixels {
