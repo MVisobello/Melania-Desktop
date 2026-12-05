@@ -398,7 +398,21 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_CONTINUOUS_DYNAMIC_SHRINK=400x240->320x192;280x200->220x180");
         std::io::stdout().flush()?;
     }
-    for index in 1..=12u32 {
+    let resource_gate=match std::env::var("MELANIA_QEMU_RESOURCE_ACTIVE_GATE") {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok(path) if direct_shm_only && state.alternate_output && !dynamic && !vt_hold &&
+            !managed_role_pixels && !state.tab_probe && !state.alt_tab_probe &&
+            std::path::Path::new(&path).is_absolute() =>
+                Some(std::path::PathBuf::from(path)),
+        _=>return Err("resource workload requires the disposable SHM-only alternate mode".into()),
+    };
+    let frame_count=if resource_gate.is_some() {16} else {12};
+    let mut resource_clock:Option<Instant>=None;
+    for index in 1..=frame_count {
+        if let Some(start)=resource_clock {
+            let when=start+Duration::from_millis(u64::from(index-3)*500);
+            thread::sleep(when.saturating_duration_since(Instant::now()));
+        }
         let surface=if index%2==1 {&first} else {&second};
         if managed_role_pixels && matches!(index,3|5|7|9) {
             // A real client request (not a state-model fixture) changes the
@@ -584,6 +598,18 @@ fn main()->Result<(),Box<dyn Error>> {
         if let Some((candidate_pool,candidate_buffer))=live_candidate {
             candidate_buffer.destroy();
             candidate_pool.destroy();
+        }
+        if let (2,Some(gate))=(index,resource_gate.as_ref()) {
+            println!("MELANIA_QEMU_RESOURCE_IDLE_WINDOWS_READY=true");
+            std::io::stdout().flush()?;
+            let deadline=Instant::now()+Duration::from_secs(10);
+            while !gate.is_file() {
+                if Instant::now()>=deadline {
+                    return Err("guest resource sampler never released the idle barrier".into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            resource_clock=Some(Instant::now());
         }
         if vt_hold && index==2 {
             // Keep both xdg_toplevels alive and do not send a third commit
@@ -797,7 +823,11 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         println!("MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true");
     }
-    println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_12_FRAMES_PASS=true");
+    if resource_gate.is_some() {
+        println!("MELANIA_QEMU_RESOURCE_CLIENT_16_REAL_FRAMES=true");
+    } else {
+        println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_12_FRAMES_PASS=true");
+    }
     if managed_role_pixels {
         if !state.resize_acked_a || state.resize_requested_a!=Some((W,H)) {
             return Err("final xdg unfullscreen restore configure was not ACKed".into());

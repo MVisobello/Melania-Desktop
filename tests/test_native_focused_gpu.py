@@ -34,7 +34,7 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_RESIZE_VERIFIED=$index",case)
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_SHRINK_CLEARED=$index",case)
         self.assertIn("--retained-gpu-only",HOST)
-        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot]",CI)
+        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-resource-sample]",CI)
         self.assertIn("fail-fast: false",CI)
 
     def test_alternate_boot_retains_real_client_and_kernel_acceptance(self):
