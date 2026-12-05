@@ -16,7 +16,7 @@ class GenuineStartKeyboardFocus(unittest.TestCase):
         self.assertIn("placement.rect.x>=0 && placement.rect.y>=0", bridge)
         self.assertIn("self.dynamic_scene.upsert_in_layer(", bridge)
         self.assertIn("self.refresh_qemu_gtk_start_focus(surface,true)", bridge)
-        self.assertIn("keyboard.set_focus(self,Some(surface.clone())", bridge)
+        self.assertIn("keyboard.set_focus(self,target", bridge)
         self.assertIn("keyboard.set_focus(self,None", bridge)
         self.assertIn("MELANIA_NATIVE_GTK_START_REAL_KEYBOARD_FOCUS=true", bridge)
         self.assertIn("MELANIA_NATIVE_GTK_START_KEYBOARD_FOCUS_RELEASED=true", bridge)

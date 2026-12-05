@@ -15,7 +15,7 @@ class RealManagedXdgFocus(unittest.TestCase):
             "self.lifecycle.seat_active()",
             "self.xdg_shell.toplevel_surfaces().iter()",
             "top.wl_surface()==surface",
-            "keyboard.set_focus(self,Some(surface.clone())",
+            "keyboard.set_focus(self,target",
             "self.focused=Some(surface.clone())",
             "MELANIA_NATIVE_FIRST_COMMITTED_XDG_FOCUSED=",
         ):

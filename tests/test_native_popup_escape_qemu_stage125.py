@@ -104,7 +104,7 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         self.assertIn("popup_descendant_teardown_order(",cleanup)
         self.assertIn("if scene_changed && !defer_redraw",cleanup)
         self.assertLess(cleanup.index("self.native_popup_roles.retain("),
-                        cleanup.index("keyboard.set_focus(self,replacement.clone()"))
+                        cleanup.index("keyboard.set_focus(self,keyboard_target"))
 
     def test_minimize_revokes_only_own_input_and_old_press_serial(self):
         lifecycle=BRIDGE[BRIDGE.index("fn minimize_request(&mut self"): ]

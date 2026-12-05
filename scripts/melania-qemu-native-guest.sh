@@ -1244,6 +1244,87 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   report "MELANIA_QEMU_FOCUSED_PERSISTENT_${kind}_RESIZE_PASS=true"
 )
 
+# Real GTK processes on different backends and real USB input from the
+# disposable guest's QMP. This test never uses any host clipboard data.
+run_native_xwayland_clipboard_probe() (
+  local server=/mnt/melania-native/melania-native client=/mnt/melania-native/melania-clipboard-gtk
+  local dir server_pid='' xpid='' wpid='' log_pid='' socket='' xdisplay=''
+  [[ -x "$server" && -x "$client" ]] && command -v Xwayland >/dev/null ||
+    fatal 'native_xwayland_probe_dependencies_missing'
+  dir="$(mktemp -d -t melania-native-xwayland-XXXXXX)"
+  trap 'for pid in "$xpid" "$wpid" "$server_pid" "$log_pid"; do
+          if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+        done; cat "$dir/server.log" "$dir/x11.log" "$dir/wayland.log"; rm -rf "$dir"' EXIT
+  : > "$dir/server.log"; : > "$dir/x11.log"; : > "$dir/wayland.log"
+  tail -q -n +1 -F -s 0.05 "$dir/server.log" "$dir/x11.log" "$dir/wayland.log" &
+  log_pid=$!
+
+  wait_native_marker() {
+    local file="$2" expression="$3" until=$((SECONDS + $1))
+    while ((SECONDS < until)); do
+      grep -Eq "$expression" "$file" && return 0
+      kill -0 "$server_pid" 2>/dev/null || break
+      sleep .10
+    done
+    fatal "native_XWayland_marker_missing: $expression"
+  }
+
+  MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
+  MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+  MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
+  MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_DMABUF_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_DMABUF_DOUBLE_GPU=YES_QEMU_VM \
+  MELANIA_NATIVE_DIRECT_CLIENT_GBM=YES_QEMU_VM \
+  MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+  MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_DIRECT_GPU=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM \
+  MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
+  MELANIA_NATIVE_PERSISTENT_GPU_RESIZE=YES_QEMU_VM \
+  MELANIA_NATIVE_XWAYLAND=YES_QEMU_VM \
+  MELANIA_NATIVE_XWAYLAND_WIRE_TEST=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+    "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+  server_pid=$!
+  wait_native_marker 45 "$dir/server.log" '^MELANIA_NATIVE_XWAYLAND_READY DISPLAY=:[0-9]+$'
+  wait_native_marker 15 "$dir/server.log" '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=[[:alnum:]-]+$'
+  xdisplay="$(sed -n 's/^MELANIA_NATIVE_XWAYLAND_READY DISPLAY=//p' "$dir/server.log")"
+  socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log")"
+  [[ "$xdisplay" =~ ^:[0-9]+$ && -S "$XDG_RUNTIME_DIR/$socket" ]] ||
+    fatal 'native_xwayland_guest_sockets_missing'
+  GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 DISPLAY="$xdisplay" \
+    timeout --signal=TERM --kill-after=3s 150s "$client" X11 > "$dir/x11.log" 2>&1 &
+  xpid=$!
+  wait_native_marker 35 "$dir/server.log" '^MELANIA_NATIVE_XWAYLAND_ROOT_ASSOCIATED=true$'
+  wait_native_marker 25 "$dir/server.log" '^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=1 generation=[1-9][0-9]*$'
+  GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=wayland WAYLAND_DISPLAY="$socket" \
+    timeout --signal=TERM --kill-after=3s 120s "$client" WAYLAND > "$dir/wayland.log" 2>&1 &
+  wpid=$!
+  wait_native_marker 30 "$dir/wayland.log" '^MELANIA_QEMU_CLIP_WAYLAND_CLIENT_READY=true$'
+  wait_native_marker 25 "$dir/server.log" '^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 generation=[1-9][0-9]*$'
+  report 'MELANIA_QEMU_NATIVE_XWAYLAND_TWO_WINDOWS_READY=true'
+  wait "$xpid" || fatal 'native_xwayland_gtk_client_failed'
+  xpid=''
+  wait "$wpid" || fatal 'native_wayland_gtk_client_failed'
+  wpid=''
+  wait_native_marker 15 "$dir/server.log" '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=2$'
+  kill -TERM "$server_pid"
+  wait "$server_pid" || fatal 'native_xwayland_seat_shutdown_failed'
+  server_pid=''
+  grep -Fxq 'MELANIA_QEMU_CLIP_X11_PEER_BYTES_VERIFIED=true' "$dir/x11.log" &&
+    grep -Fxq 'MELANIA_QEMU_CLIP_WAYLAND_PEER_BYTES_VERIFIED=true' "$dir/wayland.log" &&
+    grep -Fxq 'MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=1' "$dir/server.log" ||
+    fatal 'native_xwayland_bidirectional_bytes_or_role_removal_missing'
+  verify_persistent_exit_order "$dir/server.log"
+  report 'MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_CLIPBOARD_PASS=true'
+)
+
 # Stage105c: prepare on the active VT, then genuinely switch away/back
 # while keeping the same SHM client and its xdg_toplevel alive. This does
 # not certify GPU removal or arbitrary in-flight VT loss. The separate
@@ -1557,6 +1638,7 @@ file "$binary" || true
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
+      "${1:-}" == --native-xwayland-clipboard-only ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
@@ -1620,6 +1702,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_persistent_resize_probe shm
   elif [[ "$1" == --persistent-dma-resize-only ]]; then
     run_persistent_resize_probe dmabuf
+  elif [[ "$1" == --native-xwayland-clipboard-only ]]; then
+    run_native_xwayland_clipboard_probe
   elif [[ "$1" == --retained-gpu-only ]]; then
     run_retained_gpu_probe
     run_persistent_direct_gpu_probe
@@ -1633,6 +1717,18 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   fi
   exit 0
 fi
+
+# Only the long suite requires this post-provisioning budget. Report a
+# failed rootfs grow or incomplete dpkg transaction as infrastructure, not
+# as a GPU startup failure after several minutes of rendering.
+root_free_kib="$(df -Pk -- /var/tmp | awk 'NR==2 {print $4}')"
+[[ "$root_free_kib" =~ ^[0-9]+$ ]] && ((root_free_kib >= 1048576)) ||
+  fatal "full_guest_insufficient_storage_kib=${root_free_kib:-unknown}"
+if ! package_audit="$(dpkg --audit)" || [[ -n "$package_audit" ]]; then
+  report "$package_audit"
+  fatal 'full_guest_packages_not_configured'
+fi
+report "MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=$root_free_kib"
 
 
 # Stage83C: no GTK app is launched yet; validate only that the exact

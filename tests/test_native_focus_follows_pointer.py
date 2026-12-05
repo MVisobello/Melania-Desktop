@@ -50,7 +50,7 @@ class NativeFocusFollowsPointer(unittest.TestCase):
         self.assertIn('self.pointer_target(point)', section)
         self.assertIn('self.xdg_shell.toplevel_surfaces()', section)
         self.assertIn('should_focus_on_motion(HoverFocusGate', section)
-        self.assertIn('keyboard.set_focus(self,Some(surface.clone())', section)
+        self.assertIn('keyboard.set_focus(self,target', section)
         self.assertNotIn('dynamic_scene.raise(', section)
         self.assertNotIn('submit_continuous_frame', section)
 

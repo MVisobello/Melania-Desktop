@@ -20,7 +20,7 @@ class DynamicNativePointerFocus(unittest.TestCase):
             "state.dynamic_scene.geometry(id)",
             ".map(|(x,y,w,h)|(x,y,w as i32,h as i32))",
             "let original=WindowRect {x,y,width,height};",
-            "keyboard.set_focus(state,Some(surface.clone()),",
+            "keyboard.set_focus(state,target,",
             "state.focused=Some(surface);",
             "self.dynamic_scene.move_to(key,rect.x,rect.y).is_ok()",
             "self.submit_continuous_frame()",

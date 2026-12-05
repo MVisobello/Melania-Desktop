@@ -132,6 +132,9 @@ grep -E "[[:space:]\\*]${image//./\\.}$" SHA256SUMS > verify.sha256 ||
 sha256sum -c verify.sha256
 
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$image" overlay.qcow2
+# Allow Noble package triggers (including initramfs) and the long fixture
+# logs to coexist, as in the focused guest. Do not touch the verified base.
+qemu-img resize -q overlay.qcow2 +4G
 # The binary is built on Ubuntu 24.04; transfer it through an ISO that is
 # read-only inside QEMU. Not a host device mount; no binaries downloaded
 # from arbitrary sources at guest runtime.
@@ -149,6 +152,10 @@ printf '%s\n' 'instance-id: melania-native-stage17' 'local-hostname: melania-nat
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
 cat > user-data <<EOF
 #cloud-config
+growpart:
+  mode: auto
+  devices: ["/"]
+resize_rootfs: true
 ssh_pwauth: false
 disable_root: false
 packages:
@@ -450,6 +457,7 @@ for observer_status in \
     tee -a "$report/result.txt"
 done
 if [[ "$retained_drag_code" -ne 0 || "$qemu_code" -ne 0 || "$capture_code" -ne 0 || "$input_code" -ne 0 || "$client_capture_code" -ne 0 || "$rust_capture_code" -ne 0 || "$live_capture_code" -ne 0 || "$multi_capture_code" -ne 0 || "$focus_inject_code" -ne 0 || "$drag_inject_code" -ne 0 || "$drag_capture_code" -ne 0 || "$close_capture_code" -ne 0 || "$reopen_capture_code" -ne 0 || "$continuous_capture_code" -ne 0 || "$two_continuous_capture_code" -ne 0 || "$continuous_reopen_capture_code" -ne 0 || "$dynamic_capture_code" -ne 0 || "$dynamic_pointer_input_code" -ne 0 || "$dynamic_pointer_capture_code" -ne 0 || "$managed_role_capture_code" -ne 0 || "$auth_resize_inject_code" -ne 0 || "$real_popup_capture_code" -ne 0 || "$snap_inject_code" -ne 0 || "$edge_inject_code" -ne 0 || "$alt_tab_input_code" -ne 0 || "$hover_focus_input_code" -ne 0 || "$native_tabs_input_code" -ne 0 || "$combined_tabs_input_code" -ne 0 || "$layer_capture_code" -ne 0 || "$gtk_capture_code" -ne 0 || "$gtk_two_capture_code" -ne 0 || "$gtk_start_capture_code" -ne 0 || "$gtk_super_input_code" -ne 0 ]] ||
+    ! grep -q '^MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=[1-9][0-9]*' "$serial" ||
     ! grep -q '^MELANIA_QEMU_RETAINED_GPU_REAL_USB_DRAG_KMS_PASS=true' "$serial" ||
     ! grep -q '^MELANIA_QEMU_RETAINED_GPU_LIVE_DRAG_KMS_PASS=true' "$serial" ||
     ! grep -q '^MELANIA_QEMU_RETAINED_GPU_VISIBILITY_KMS_PASS=true' "$serial" ||
