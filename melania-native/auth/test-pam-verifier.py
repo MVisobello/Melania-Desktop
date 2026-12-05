@@ -106,6 +106,16 @@ class PamVerifier(unittest.TestCase):
             with self.subTest(wire_length=len(wire)):
                 self.verify(1, wire)
 
+    @unittest.skipUnless(os.environ.get("MELANIA_SUPERVISOR_TEST_BINARY"),
+                         "the Rust supervisor test binary is optional for local PAM-only runs")
+    def test_owned_supervisor_positive_and_negative(self):
+        env = dict(os.environ, MELANIA_PAM_FIXTURE_BINARY=str(self.exe))
+        result = subprocess.run(
+            [os.environ["MELANIA_SUPERVISOR_TEST_BINARY"], "--ignored", "--exact",
+             "tests::real_pam_worker_with_private_fixture"],
+            env=env, check=True, capture_output=True, text=True, timeout=15)
+        self.assertIn("1 passed; 0 failed", result.stdout)
+
     def test_command_line_cannot_choose_identity(self):
         self.verify(1, framed(TOKEN), "fake-user")
 
