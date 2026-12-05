@@ -47,7 +47,7 @@ class RealDynamicKms(unittest.TestCase):
             "(400usize,240usize)", "(280usize,200usize)",
             "if index<7", "index<8",
             "continuous-dynamic-client-{index}.bgra",
-            "for index in 1..=12u32",
+            "for index in 1..=frame_count",
             "surface.damage_buffer(0,0,client_w as i32,client_h as i32)",
             "MELANIA_NATIVE_DYNAMIC_TWO_SIZES_12_KMS_FRAMES_PASS=true",
             "MELANIA_NATIVE_DYNAMIC_PREMULTIPLIED_ARGB_CLIENT_PASS=true",

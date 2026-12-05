@@ -59,6 +59,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
     focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768 ;;
+  direct-shm-resource-sample)
+    guest_arg=--direct-shm-resource-sample
+    vm_timeout=950
+    proof=MELANIA_QEMU_NATIVE_RESOURCE_SAMPLE_PASS=true
+    focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768 ;;
   gbm-shm-idle-vt)
     guest_arg=--gbm-shm-idle-vt-only
     vm_timeout=850
@@ -89,7 +94,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot ]]; then
+if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-resource-sample ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -100,6 +105,11 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   payload+=("melania-auth-resize-client=$resize_client")
 fi
 extra_packages=''
+if [[ "$guest_arg" == --direct-shm-resource-sample ]]; then
+  payload+=("qemu-native-resource-sample.py=$root/scripts/qemu-native-resource-sample.py"
+            "measure-native-resources.py=$root/scripts/measure-native-resources.py")
+  extra_packages='  - python3'
+fi
 if [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
   [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
@@ -184,7 +194,7 @@ elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   drag_pid=$!
 fi
 display_device=(-vga virtio)
-if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
+if [[ "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-resource-sample ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
 elif [[ "$guest_arg" == --dual-output-only ]]; then
   display_device=(-vga none -device virtio-vga,max_outputs=2)
@@ -221,6 +231,11 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
     exit 1
   fi
 done
+if [[ "$guest_arg" == --direct-shm-resource-sample ]]; then
+  grep -qxF 'MELANIA_NATIVE_SCENE_TIMELINE_CLOCK=CLOCK_MONOTONIC samples=15' "$normalized"
+  sed -n 's/^MELANIA_QEMU_NATIVE_RESOURCE_SAMPLE=//p' "$normalized" > "$report/native-resource-sample.json"
+  [[ "$(wc -l < "$report/native-resource-sample.json")" == 1 ]]
+fi
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   grep -qxF 'MELANIA_QEMU_VERIFIED_SCENE_TIMELINE=11' "$normalized"
   grep -qxF 'MELANIA_NATIVE_SCENE_TIMELINE_CLOCK=CLOCK_MONOTONIC samples=11' "$normalized"

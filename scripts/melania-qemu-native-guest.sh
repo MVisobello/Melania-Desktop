@@ -570,6 +570,11 @@ run_direct_shm_only_probe() (
   [[ -x "$server" && -x "$client" ]] || fatal 'direct_SHM_binaries_missing'
   local dir server_pid='' socket='' slot i window
   local expected_size="${1:-1280x800}"
+  local resource_sample="${2:-0}" sample_pid='' last_frame=12
+  if [[ "$resource_sample" == 1 ]]; then
+    [[ "$expected_size" == 1024x768 ]] || fatal 'resource_sampler_wrong_output_mode'
+    last_frame=16
+  fi
   local -a server_environment=() client_environment=()
   case "$expected_size" in
     1280x800)
@@ -581,10 +586,15 @@ run_direct_shm_only_probe() (
     *) fatal 'unexpected_direct_SHM_boot_fixture' ;;
   esac
   dir="$(mktemp -d -t melania-direct-shm-XXXXXX)"
+  if [[ "$resource_sample" == 1 ]]; then
+    client_environment+=(MELANIA_QEMU_RESOURCE_ACTIVE_GATE="$dir/start-active")
+  fi
   if [[ "$expected_size" == 1280x800 ]]; then
     client_environment+=(MELANIA_QEMU_LIVE_MODE_CLIENT_SHM=YES_DISPOSABLE_QEMU)
   fi
   cleanup_direct_shm() {
+    [[ -z "$sample_pid" ]] || kill -TERM "$sample_pid" 2>/dev/null || true
+    if [[ -s "$dir/sampler.err" ]]; then cat "$dir/sampler.err" >&2; fi
     [[ -z "$server_pid" ]] || kill -TERM "$server_pid" 2>/dev/null || true
     cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true
     rm -rf "$dir"
@@ -615,10 +625,19 @@ run_direct_shm_only_probe() (
   [[ -n "$socket" ]] || fatal 'direct_SHM_server_not_ready'
   # Let the bridge enter its slow wait before connecting the real client.
   sleep 1
+  if [[ "$resource_sample" == 1 ]]; then
+    python3 /mnt/melania-native/qemu-native-resource-sample.py sample \
+      "$server_pid" "$dir/client.log" "$dir/start-active" >"$dir/resources.json" 2>"$dir/sampler.err" &
+    sample_pid=$!
+  fi
   MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
   MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM WAYLAND_DISPLAY="$socket" \
     env "${client_environment[@]}" timeout --signal=TERM --kill-after=2s 70s "$client" > "$dir/client.log" 2>&1 ||
     fatal 'direct_SHM_Wayland_client_failed'
+  if [[ -n "$sample_pid" ]]; then
+    wait "$sample_pid" || fatal 'native_resource_sampling_failed'
+    sample_pid=''
+  fi
   for _ in $(seq 1 300); do
     [[ "$(grep -c '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=' "$dir/server.log" || true)" == 2 ]] && break
     kill -0 "$server_pid" 2>/dev/null || break
@@ -627,7 +646,7 @@ run_direct_shm_only_probe() (
   kill -TERM "$server_pid"
   wait "$server_pid" || fatal 'direct_SHM_rollback_failed'
   server_pid=''
-  for i in $(seq 1 12); do
+  for i in $(seq 1 "$last_frame"); do
     window=A
     (( i%2==1 )) || window=B
     [[ "$(grep -Fxc "MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=$i window=$window" "$dir/client.log")" == 1 ]] ||
@@ -716,22 +735,32 @@ run_direct_shm_only_probe() (
   if [[ "$expected_size" == 1024x768 ]]; then
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||
       fatal 'alternate_boot_size_not_observed_by_wayland_client'
-    # Only new SHM client content on the real active CRTC: no first
-    # modeset, no blanking, no later surface-removal commits.
-    awk '
-      /^MELANIA_NATIVE_SCENE_PRESENTATION / {
-        if ($0 !~ /^MELANIA_NATIVE_SCENE_PRESENTATION frame=[0-9]+ monotonic_ns=[1-9][0-9]* connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]* vblank=[0-9]+$/) {bad=1; next}
-        split($2, f, "="); split($3, t, "=")
-        if (f[2]+0!=n+2 || t[2]+0<=last || (n && ($4!=connector || $5!=crtc || $6==front))) bad=1
-        front=$6; connector=$4; crtc=$5; last=t[2]+0; n++
-      }
-      /^MELANIA_NATIVE_SCENE_TIMELINE_CLOCK=CLOCK_MONOTONIC samples=11$/ {
-        if (n!=11) bad=1
-        footer++
-      }
-      END {exit (bad || n!=11 || footer!=1)}
-    ' "$dir/server.log" || fatal 'direct_SHM_alt_scene_timeline_not_verified'
-    report 'MELANIA_QEMU_VERIFIED_SCENE_TIMELINE=11'
+    if [[ "$resource_sample" == 1 ]]; then
+      grep -Fqx 'MELANIA_QEMU_RESOURCE_CLIENT_16_REAL_FRAMES=true' "$dir/client.log" ||
+        fatal 'native_resource_client_did_not_finish'
+      local paired
+      paired="$(python3 /mnt/melania-native/qemu-native-resource-sample.py pair \
+        "$dir/resources.json" "$dir/server.log")" || fatal 'native_resource_pacing_not_verified'
+      report "MELANIA_QEMU_NATIVE_RESOURCE_SAMPLE=$paired"
+      report 'MELANIA_QEMU_NATIVE_RESOURCE_SAMPLE_PASS=true'
+    else
+      # Only new SHM client content on the real active CRTC: no first
+      # modeset, no blanking, no later surface-removal commits.
+      awk '
+        /^MELANIA_NATIVE_SCENE_PRESENTATION / {
+          if ($0 !~ /^MELANIA_NATIVE_SCENE_PRESENTATION frame=[0-9]+ monotonic_ns=[1-9][0-9]* connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]* vblank=[0-9]+$/) {bad=1; next}
+          split($2, f, "="); split($3, t, "=")
+          if (f[2]+0!=n+2 || t[2]+0<=last || (n && ($4!=connector || $5!=crtc || $6==front))) bad=1
+          front=$6; connector=$4; crtc=$5; last=t[2]+0; n++
+        }
+        /^MELANIA_NATIVE_SCENE_TIMELINE_CLOCK=CLOCK_MONOTONIC samples=11$/ {
+          if (n!=11) bad=1
+          footer++
+        }
+        END {exit (bad || n!=11 || footer!=1)}
+      ' "$dir/server.log" || fatal 'direct_SHM_alt_scene_timeline_not_verified'
+      report 'MELANIA_QEMU_VERIFIED_SCENE_TIMELINE=11'
+    fi
     report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768'
   fi
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
@@ -1675,7 +1704,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
-      "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ]]; then
+      "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
+      "${1:-}" == --direct-shm-resource-sample ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1695,6 +1725,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_dual_output_probe
   elif [[ "$1" == --direct-shm-alt-boot ]]; then
     run_direct_shm_only_probe 1024x768
+  elif [[ "$1" == --direct-shm-resource-sample ]]; then
+    run_direct_shm_only_probe 1024x768 1
   elif [[ "$1" == --direct-shm-only ]]; then
     run_direct_shm_only_probe
     mode_preview_log="$(mktemp)"
