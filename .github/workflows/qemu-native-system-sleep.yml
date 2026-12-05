@@ -5,6 +5,7 @@ on:
       - melania-native/src/native_system_sleep.rs
       - melania-native/src/bin/melania-native-sleep-evidence.rs
       - scripts/run-qemu-native-sleep-evidence.sh
+      - scripts/wake-qemu-native-sleep.py
       - .github/workflows/qemu-native-system-sleep.yml
   workflow_dispatch:
 permissions:
@@ -31,7 +32,7 @@ jobs:
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
           cargo test -p melania-native --lib native_system_sleep::tests
           cargo build -p melania-native --bin melania-native-sleep-evidence
-      - name: Require actual suspend and RTC wake inside disposable guest
+      - name: Require actual suspend-to-RAM and QMP wake inside disposable guest
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-system-sleep
