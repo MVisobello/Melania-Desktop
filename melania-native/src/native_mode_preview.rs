@@ -253,10 +253,13 @@ impl<M:Eq> ModeRoundtripReceipt<M> {
             self.restored==self.before
     }
 }
-/// Worker-only channel for the disposable embedded roundtrip. Nothing
-/// received through this channel can acknowledge/release a Wayland frame.
+/// Worker-only channel for the disposable embedded roundtrip. Only
+/// ClientPresented can acknowledge the separate candidate callback.
+/// It never acknowledges an ordinary in-flight frame or releases its buffer.
 pub enum ModeTransitionNotice<M> {
     Candidate{epoch:PresentationToken,before:ModeReadback<M>,visible:ModeReadback<M>},
+    ClientPresented{epoch:PresentationToken,visible:ModeReadback<M>,
+        observed:std::sync::mpsc::SyncSender<PresentationToken>},
     Restored(ModeRoundtripReceipt<M>),
 }
 pub type QemuModeClientFrame=(PresentationToken,crate::owned_shm::RetainedShmPixels);

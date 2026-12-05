@@ -1,6 +1,6 @@
 //! Stage 48: two independent Wayland xdg_toplevel surfaces, each retained across real KMS flips.
-//! VM-only scenario; ordinary frame callbacks require KMS ACK. The isolated
-//! mode-preview commit has its own copied SHM release, without a callback.
+//! VM-only scenario; ordinary and candidate frame callbacks require their
+//! own KMS receipts.
 use std::{error::Error,fs::OpenOptions,io::{Read,Write},net::Shutdown,
     os::{fd::AsFd,unix::net::UnixStream},thread,time::{Duration,Instant}};
 use wayland_client::{
@@ -37,6 +37,7 @@ struct Client {
     current_refresh_millihz:Option<i32>,
     live_mode_client_shm:bool,
     live_mode_buffer_released:bool,
+    live_mode_frame_done:bool,
     live_mode_current:Option<(i32,i32,i32)>,
     live_mode_phase:u8,
     live_mode_error:bool,
@@ -228,6 +229,26 @@ impl Dispatch<wl_callback::WlCallback,()> for Client {
         }
     }
 }
+struct LiveCandidateCallback;
+
+impl Dispatch<wl_callback::WlCallback,LiveCandidateCallback> for Client {
+    fn event(state:&mut Self,_:&wl_callback::WlCallback,event:wl_callback::Event,
+             _: &LiveCandidateCallback,_:&Connection,_:&QueueHandle<Self>) {
+        if let wl_callback::Event::Done{..}=event {
+            if state.live_mode_phase!=1 || state.live_mode_frame_done || state.frame_done_count!=1 {
+                state.live_mode_error=true;
+                return;
+            }
+            let Some(role)=state.second_surface.as_ref() else {state.live_mode_error=true;return;};
+            state.live_mode_frame_done=true;
+            // An empty commit on the same connection proves the callback
+            // was dispatched while the candidate was still current.
+            role.commit();
+            println!("MELANIA_QEMU_CANDIDATE_CALLBACK_WHILE_CURRENT=true");
+        }
+    }
+}
+
 impl Dispatch<wl_buffer::WlBuffer,()> for Client {
     fn event(state: &mut Self,_:&wl_buffer::WlBuffer,event:wl_buffer::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
@@ -528,8 +549,9 @@ fn main()->Result<(),Box<dyn Error>> {
                     if state.frame_done_count>=index {
                         return Err("ordinary frame callback arrived before candidate commit".into());
                     }
-                    // Ordinary wl_surface attach/damage/commit on the existing
-                    // window. No extra frame callback is requested in this proof.
+                    // This callback belongs only to the new SHM pixels and
+                    // must not be completed by the older in-flight frame.
+                    let _candidate_callback=surface.frame(&qh,LiveCandidateCallback);
                     surface.attach(Some(candidate_buffer),0,0);
                     surface.damage_buffer(0,0,W as i32,H as i32);
                     surface.commit();
@@ -546,7 +568,7 @@ fn main()->Result<(),Box<dyn Error>> {
             return Err("duplicate or premature Wayland callback in two-window mode".into());
         }
         if state.live_mode_client_shm &&
-            (state.live_mode_error || (index==2 && (!candidate_sent || state.live_mode_phase!=2))) {
+            (state.live_mode_error || (index==2 && (!candidate_sent || !state.live_mode_frame_done || state.live_mode_phase!=2))) {
             return Err("live Wayland mode did not complete before frame 2".into());
         }
         println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED={index} window={}",
