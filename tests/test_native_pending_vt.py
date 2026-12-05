@@ -26,7 +26,7 @@ class PendingVtTest(unittest.TestCase):
         replay = BRIDGE.split("if state.prepared_vt==PreparedVt::Reacquire", 1)[1].split(
             "if state.native_x11_resize", 1)[0]
         ordered = ["new!=*old", "vt_pending_shm.take()", "continuous_client_ledger.stage",
-                   "stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None)", "arm_fresh_lease",
+                   "stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None,None)", "arm_fresh_lease",
                    "state.poll_continuous_kms()", "u64::from(state.frame_callback_count)!=expected_callbacks",
                    "display.flush_clients()?"]
         offsets = [replay.index(marker) for marker in ordered]

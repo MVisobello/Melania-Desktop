@@ -5,6 +5,8 @@ on:
       - melania-native/src/native_system_sleep.rs
       - melania-native/src/native_logind_sleep.rs
       - melania-native/src/native_sleep_dispatch.rs
+      - melania-native/src/wayland_bridge.rs
+      - melania-native/src/bin/qemu-continuous-two-windows.rs
       - melania-native/src/bin/melania-native-logind-sleep-evidence.rs
       - melania-native/src/bin/melania-native-sleep-evidence.rs
       - scripts/run-qemu-native-sleep-evidence.sh
@@ -22,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [kernel, logind]
+        source: [kernel, logind, bridge]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -41,7 +43,8 @@ jobs:
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
           cargo test -p melania-native --lib native_system_sleep::tests
           cargo build -p melania-native --bin melania-native-sleep-evidence \
-            --bin melania-native-logind-sleep-evidence
+            --bin melania-native-logind-sleep-evidence \
+            --bin melania-native --bin qemu-continuous-two-windows
       - name: Require actual suspend-to-RAM and QMP wake inside disposable guest
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
