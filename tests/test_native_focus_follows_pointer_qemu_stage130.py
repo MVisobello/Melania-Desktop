@@ -14,7 +14,7 @@ class NativeHoverFocusQemuStage130(unittest.TestCase):
     def test_real_movement_produces_real_wayland_keyboard_enters(self):
         for marker in (
             "state.maybe_focus_hovered_toplevel(point)",
-            "keyboard.set_focus(self,Some(surface.clone())",
+            "keyboard.set_focus(self,target",
             "MELANIA_NATIVE_FOCUS_FOLLOWS_POINTER=",
             'MELANIA_NATIVE_FOCUS_FOLLOWS_POINTER=YES_QEMU_VM',
         ):

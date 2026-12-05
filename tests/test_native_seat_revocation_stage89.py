@@ -59,7 +59,7 @@ class NativeSeatRevocation(unittest.TestCase):
         # This function must be called by the real libseat/udev error paths.
         self.assertGreaterEqual(
             bridge.count("revoke_wayland_input_for_lost_seat("),4)
-        focus=bridge.split("fn focus_changed(&mut self,seat:&Seat<Self>,focused:Option<&WlSurface>)",1)[1].split(
+        focus=bridge.split("fn focus_changed(&mut self,seat:&Seat<Self>,focused:Option<&NativeKeyboardTarget>)",1)[1].split(
             "fn cursor_image(",1)[0]
         self.assertIn("self.lifecycle.seat_active()",focus)
         self.assertIn("!self.native_presentation_guard.permanently_revoked()",focus)

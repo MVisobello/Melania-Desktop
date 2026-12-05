@@ -7,6 +7,7 @@
 //! QEMU-only shell mode checks real xdg_toplevel and layer-surface configure
 //! roundtrips without claiming these clients are displayed.
 use std::{
+    borrow::Cow,
     error::Error,
     collections::BTreeSet,
     fs,
@@ -32,7 +33,7 @@ use smithay::{
     delegate_dmabuf, delegate_drm_syncobj,
     delegate_data_device, delegate_primary_selection,
     delegate_text_input_manager, delegate_input_method_manager, delegate_session_lock,
-    input::{keyboard::FilterResult, pointer::{AxisFrame, ButtonEvent, CursorImageStatus,
+    input::{keyboard::{FilterResult,KeyboardTarget,KeysymHandle,ModifiersState}, pointer::{AxisFrame, ButtonEvent, CursorImageStatus,
            MotionEvent}, Seat, SeatHandler, SeatState},
     reexports::{
         input::{self as libinput, DeviceCapability, Libinput},
@@ -42,9 +43,10 @@ use smithay::{
             Client, Display, DisplayHandle, Resource, ListeningSocket,
         },
     },
-    utils::{DeviceFd,Logical, Point, Serial, Transform, SERIAL_COUNTER},
+    utils::{DeviceFd,IsAlive,Logical, Point, Serial, Transform, SERIAL_COUNTER},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     wayland::{
+        seat::WaylandFocus,
         buffer::BufferHandler,
         dmabuf::{DmabufState,DmabufGlobal,DmabufHandler,ImportNotifier},
         drm_syncobj::{DrmSyncobjState,DrmSyncobjHandler,DrmSyncobjCachedState,DrmSyncPoint,supports_syncobj_eventfd},
@@ -487,7 +489,8 @@ impl BridgeState {
             }
             if self.focused.as_ref()==Some(surface) {return;}
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+            let target=self.native_keyboard_target(Some(surface.clone()));
+            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
             self.focused=Some(surface.clone());
             println!("MELANIA_NATIVE_GTK_START_REAL_KEYBOARD_FOCUS=true");
         } else if self.focused.as_ref()==Some(surface) {
@@ -1084,7 +1087,8 @@ impl BridgeState {
                     self.direct_gpu_layout.is_visible(slot)==Some(true) {
                     if let Some(surface)=self.known_window_surfaces.get(slot).cloned() {
                         let keyboard=self.seat.get_keyboard().expect("keyboard");
-                        keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+                        let target=self.native_keyboard_target(Some(surface.clone()));
+                        keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
                         self.focused=Some(surface);
                     }
                 }
@@ -1406,7 +1410,8 @@ impl BridgeState {
         // An already-topmost window still receives real focus. Focus is
         // independent of texture changes and must not mint a KMS ticket.
         let keyboard=self.seat.get_keyboard().expect("keyboard");
-        keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+        let target=self.native_keyboard_target(Some(surface.clone()));
+        keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
         self.focused=Some(surface.clone());
         self.direct_gpu_selected=Some(slot);
         let pointer=self.seat.get_pointer().expect("pointer");
@@ -1512,7 +1517,9 @@ impl BridgeState {
             if self.focused.as_ref()!=Some(&surface) {return;}
         } else {
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+            let target=self.native_keyboard_target(Some(surface.clone()));
+            if target.is_none() {return;}
+            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
             self.focused=Some(surface.clone());
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.motion(self,Some((surface.clone(),origin)),&MotionEvent{
@@ -1635,7 +1642,8 @@ impl BridgeState {
         let Some(id)=self.known_window_surfaces.id_of(&surface) else {return;};
         self.keyboard_window_cycle.cancel_cycle();
         let keyboard=self.seat.get_keyboard().expect("keyboard");
-        keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+        let target=self.native_keyboard_target(Some(surface.clone()));
+        keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
         self.focused=Some(surface);
         println!("MELANIA_NATIVE_FOCUS_FOLLOWS_POINTER={id}");
         let _=std::io::stdout().flush();
@@ -2031,7 +2039,8 @@ impl BridgeState {
             let target=self.pointer_target(self.pointer_position);
             let replacement=target.as_ref().map(|(next,_)|next.clone());
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            keyboard.set_focus(self,replacement.clone(),SERIAL_COUNTER.next_serial());
+            let target=self.native_keyboard_target(replacement.clone());
+            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
             self.focused=replacement;
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.motion(self,target,&MotionEvent{
@@ -2546,7 +2555,8 @@ impl BridgeState {
                 new.send_pending_configure();
             }
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+            let target=self.native_keyboard_target(Some(surface.clone()));
+            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
             self.focused=Some(surface);
         }
         let target=self.pointer_target(self.pointer_position);
@@ -3062,7 +3072,8 @@ impl BridgeState {
                     }
                     self.direct_gpu_selected=Some(id);
                     let keyboard=self.seat.get_keyboard().expect("keyboard");
-                    keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+                    let target=self.native_keyboard_target(Some(surface.clone()));
+                    keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
                     self.focused=Some(surface);
                     return ACK.into();
                 }
@@ -3112,7 +3123,8 @@ impl BridgeState {
                     top.send_pending_configure();
                 }
                 let keyboard=self.seat.get_keyboard().expect("keyboard");
-                keyboard.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+                let target=self.native_keyboard_target(Some(surface.clone()));
+                keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
                 self.focused=Some(surface);
                 if minimized {self.reflow_auto_tiling();}
                 println!("MELANIA_NATIVE_CONTROL_ACTIVATED={id}");
@@ -3469,7 +3481,8 @@ impl BridgeState {
             let target=self.pointer_target(self.pointer_position);
             let replacement=target.as_ref().map(|(next,_)|next.clone());
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            keyboard.set_focus(self,replacement.clone(),SERIAL_COUNTER.next_serial());
+            let target=self.native_keyboard_target(replacement.clone());
+            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
             self.focused=replacement;
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.motion(self,target,&MotionEvent{
@@ -4272,7 +4285,8 @@ impl CompositorHandler for BridgeState {
                    self.xdg_shell.toplevel_surfaces().iter()
                        .any(|top|top.wl_surface()==surface) {
                     let keyboard=self.seat.get_keyboard().expect("keyboard");
-                    keyboard.set_focus(self,Some(surface.clone()),
+                    let target=self.native_keyboard_target(Some(surface.clone()));
+                    keyboard.set_focus(self,target,
                         SERIAL_COUNTER.next_serial());
                     self.focused=Some(surface.clone());
                     if let Some(key)=self.known_window_surfaces.id_of(surface) {
@@ -4462,7 +4476,8 @@ impl CompositorHandler for BridgeState {
         if self.focused.is_some() {return;}
         self.focused=Some(surface.clone());
         let key=self.seat.get_keyboard().expect("keyboard");
-        key.set_focus(self,Some(surface.clone()),SERIAL_COUNTER.next_serial());
+        let target=self.native_keyboard_target(Some(surface.clone()));
+        key.set_focus(self,target,SERIAL_COUNTER.next_serial());
         let pointer=self.seat.get_pointer().expect("pointer");
         pointer.motion(self,Some((surface.clone(),(0.0,0.0).into())),
             &MotionEvent{location:(0.0,0.0).into(),
@@ -4514,12 +4529,87 @@ impl SessionLockHandler for BridgeState{
 }
 delegate_session_lock!(BridgeState);
 
+/// Keep the same Wayland focus identity for selection and IME. For an
+/// admitted X11 window use Smithay's X11 keyboard target, which additionally
+/// updates the X server input focus before sending the single Wayland enter.
+#[derive(Clone,Debug,PartialEq)]
+enum NativeKeyboardTarget {
+    Wayland(WlSurface),
+    X11 { role:WlSurface, window:X11Surface },
+}
+impl NativeKeyboardTarget {
+    fn surface(&self)->&WlSurface {
+        match self {Self::Wayland(role)|Self::X11{role,..}=>role}
+    }
+}
+impl IsAlive for NativeKeyboardTarget {
+    fn alive(&self)->bool {
+        self.surface().alive() && match self {
+            Self::Wayland(_)=>true,
+            Self::X11{role,window}=>window.alive() && window.is_mapped() &&
+                window.wl_surface().as_ref()==Some(role),
+        }
+    }
+}
+impl WaylandFocus for NativeKeyboardTarget {
+    fn wl_surface(&self)->Option<Cow<'_,WlSurface>> {
+        Some(Cow::Borrowed(self.surface()))
+    }
+}
+impl KeyboardTarget<BridgeState> for NativeKeyboardTarget {
+    fn enter(&self,seat:&Seat<BridgeState>,state:&mut BridgeState,
+        keys:Vec<KeysymHandle<'_>>,serial:Serial) {
+        match self {
+            Self::Wayland(role)=>KeyboardTarget::enter(role,seat,state,keys,serial),
+            Self::X11{window,..}=>KeyboardTarget::enter(window,seat,state,keys,serial),
+        }
+    }
+    fn leave(&self,seat:&Seat<BridgeState>,state:&mut BridgeState,serial:Serial) {
+        match self {
+            Self::Wayland(role)=>KeyboardTarget::leave(role,seat,state,serial),
+            Self::X11{window,..}=>KeyboardTarget::leave(window,seat,state,serial),
+        }
+    }
+    fn key(&self,seat:&Seat<BridgeState>,state:&mut BridgeState,
+        key:KeysymHandle<'_>,key_state:KeyState,serial:Serial,time:u32) {
+        match self {
+            Self::Wayland(role)=>KeyboardTarget::key(role,seat,state,key,key_state,serial,time),
+            Self::X11{window,..}=>KeyboardTarget::key(window,seat,state,key,key_state,serial,time),
+        }
+    }
+    fn modifiers(&self,seat:&Seat<BridgeState>,state:&mut BridgeState,
+        modifiers:ModifiersState,serial:Serial) {
+        match self {
+            Self::Wayland(role)=>KeyboardTarget::modifiers(role,seat,state,modifiers,serial),
+            Self::X11{window,..}=>KeyboardTarget::modifiers(window,seat,state,modifiers,serial),
+        }
+    }
+}
+impl BridgeState {
+    fn native_keyboard_target(&self,role:Option<WlSurface>)->Option<NativeKeyboardTarget> {
+        let role=role?;
+        if role.client()?.get_data::<smithay::xwayland::XWaylandClientData>().is_none() {
+            return Some(NativeKeyboardTarget::Wayland(role));
+        }
+        // Never grant the proxy keyboard focus as an ordinary Wayland client.
+        if self.native_clipboard_epoch().is_none() || !self.native_x11_admitted(&role) ||
+            !self.known_window_surfaces.id_of(&role)
+                .is_some_and(|id|self.direct_gpu_layout.is_visible(id)==Some(true)) {
+            return None;
+        }
+        let (_,window)=self.native_x11_roles.iter().find(|(surface,_)|surface==&role)?;
+        if window.wl_surface().as_ref()!=Some(&role) {return None;}
+        Some(NativeKeyboardTarget::X11{role,window:window.clone()})
+    }
+}
+
 impl SeatHandler for BridgeState {
-    type KeyboardFocus=WlSurface;
+    type KeyboardFocus=NativeKeyboardTarget;
     type PointerFocus=WlSurface;
     type TouchFocus=WlSurface;
     fn seat_state(&mut self)->&mut SeatState<Self> {&mut self.seats}
-    fn focus_changed(&mut self,seat:&Seat<Self>,focused:Option<&WlSurface>){
+    fn focus_changed(&mut self,seat:&Seat<Self>,focused:Option<&NativeKeyboardTarget>){
+        let focused=focused.map(NativeKeyboardTarget::surface);
         // A focus transition transfers clipboard and primary-selection offers
         // only to a real focused client while this libseat epoch still owns
         // input. A delayed Wayland focus notification after a VT pause, GPU
@@ -4823,7 +4913,8 @@ impl XdgShellHandler for BridgeState {
             let target=self.pointer_target(self.pointer_position);
             let replacement=target.as_ref().map(|(next,_)|next.clone());
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            keyboard.set_focus(self,replacement.clone(),SERIAL_COUNTER.next_serial());
+            let target=self.native_keyboard_target(replacement.clone());
+            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
             self.focused=replacement;
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.motion(self,target,&MotionEvent {
@@ -5019,7 +5110,7 @@ impl SelectionHandler for BridgeState {
         // Smithay checks the requesting device against the real Wayland
         // focus. Do not fetch clipboard contents for the proxy X server itself.
         if !self.seat.get_keyboard().and_then(|key|key.current_focus())
-            .and_then(|focus|focus.client()).is_some_and(|client|
+            .and_then(|focus|focus.surface().client()).is_some_and(|client|
                 client.get_data::<smithay::xwayland::XWaylandClientData>().is_none()) {return;}
         if let (Some(wm),Some(handle))=(self.native_xwm.as_mut(),self.native_x11_clipboard_loop.clone()) {
             if let Err(error)=wm.send_selection(ty,mime,fd,handle) {
@@ -5452,7 +5543,8 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                         match state.dynamic_scene.raise(key) {
                             Ok(changed)=>{
                                 let keyboard=state.seat.get_keyboard().expect("keyboard");
-                                keyboard.set_focus(state,Some(surface.clone()),
+                                let target=state.native_keyboard_target(Some(surface.clone()));
+                                keyboard.set_focus(state,target,
                                     SERIAL_COUNTER.next_serial());
                                 state.focused=Some(surface);
                                 if changed {
@@ -5748,7 +5840,8 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                             }
                             state.keyboard_window_cycle.cancel_cycle();
                             let keyboard=state.seat.get_keyboard().expect("keyboard");
-                            keyboard.set_focus(state,Some(surface.clone()),
+                            let target=state.native_keyboard_target(Some(surface.clone()));
+                            keyboard.set_focus(state,target,
                                 SERIAL_COUNTER.next_serial());
                             state.focused=Some(surface);
                             println!("MELANIA_NATIVE_WINDOW_POINTER_FOCUS={id}");
@@ -8073,9 +8166,10 @@ impl BridgeState {
     fn native_x11_clipboard_focused(&self,xwm:XwmId)->bool {
         if self.native_clipboard_epoch().is_none() || self.native_x11_clipboard_loop.is_none() ||
             !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {return false;}
-        self.seat.get_keyboard().and_then(|key|key.current_focus()).is_some_and(|role|
-            self.native_x11_admitted(&role) && self.known_window_surfaces.id_of(&role)
-                .is_some_and(|id|self.direct_gpu_layout.is_visible(id)==Some(true)))
+        self.seat.get_keyboard().and_then(|key|key.current_focus()).is_some_and(|focus|
+            matches!(&focus,NativeKeyboardTarget::X11{role,..} if focus.alive() &&
+                self.native_x11_admitted(role) && self.known_window_surfaces.id_of(role)
+                    .is_some_and(|id|self.direct_gpu_layout.is_visible(id)==Some(true))))
     }
 
     fn sync_native_wayland_clipboard(&mut self) {

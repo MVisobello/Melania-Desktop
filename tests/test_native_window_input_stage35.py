@@ -39,7 +39,7 @@ class NativeWindowInputStage35(unittest.TestCase):
         self.assertIn("let target=state.pointer_target(point)",BRIDGE)
         self.assertIn("event.state()==ButtonState::Pressed",BRIDGE)
         self.assertIn("state.multi_scene.raise(id)",BRIDGE)
-        self.assertIn("keyboard.set_focus(state,Some(surface.clone())",BRIDGE)
+        self.assertIn("keyboard.set_focus(state,target",BRIDGE)
         self.assertIn("MELANIA_NATIVE_WINDOW_POINTER_FOCUS={id}",BRIDGE)
         self.assertIn("state.focused.is_none() && !state.multi_window_mode",BRIDGE)
 

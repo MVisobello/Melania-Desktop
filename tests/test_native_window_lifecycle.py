@@ -41,7 +41,7 @@ class NativeWindowLifetime(unittest.TestCase):
             "self.focused.as_ref()==Some(&surface)",
             "self.focused=None;",
             "self.pointer_target(self.pointer_position)",
-            "keyboard.set_focus(self,replacement.clone(),SERIAL_COUNTER.next_serial());",
+            "keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());",
             "pointer.motion(self,target,&MotionEvent{",
         ):
             self.assertIn(marker,code)

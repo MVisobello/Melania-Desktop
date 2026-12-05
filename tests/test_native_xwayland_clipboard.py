@@ -22,6 +22,20 @@ class NativeXWayland(unittest.TestCase):
         self.assertLess(replay.index("fresh && self.native_x11_admitted(role)"),
                         replay.index("self.queue_native_x11_direct_buffer"))
 
+    def test_native_seat_uses_one_real_keyboard_target_for_x11(self):
+        target, seat = BRIDGE.split("enum NativeKeyboardTarget", 1)[1].split(
+            "impl SeatHandler for BridgeState", 1
+        )
+        self.assertIn("Self::X11{window,..}=>KeyboardTarget::enter(window", target)
+        self.assertIn("Some(Cow::Borrowed(self.surface()))", target)
+        self.assertIn("self.native_clipboard_epoch().is_none()", target)
+        self.assertIn("!self.native_x11_admitted(&role)", target)
+        self.assertIn("window.wl_surface().as_ref()!=Some(&role)", target)
+        self.assertIn("type KeyboardFocus=NativeKeyboardTarget", seat)
+        dispatch = seat.split("fn cursor_image(", 1)[0]
+        self.assertNotIn("KeyboardTarget::enter", dispatch)
+        self.assertIn("focused.map(NativeKeyboardTarget::surface)", dispatch)
+
     def test_cleanup_and_real_presentation_paths(self):
         root = BRIDGE.split("fn queue_native_x11_direct_buffer(", 1)[1].split(
             "fn native_x11_admitted", 1

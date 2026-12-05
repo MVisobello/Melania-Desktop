@@ -31,14 +31,18 @@ def events(socket: Path, payload: list[dict]) -> None:
 
 def focus(socket: Path, x: int, y: int) -> None:
     move(socket, x, y)
-    events(socket, [{"type": "btn", "data": {"button": "left", "down": down}}
-                    for down in (True, False)])
-    time.sleep(0.20)
+    # QEMU synchronizes each QMP input batch to one HID report. Distinct
+    # batches (with a dwell) let the guest observe both USB transitions.
+    time.sleep(0.10)
+    for down in (True, False):
+        events(socket, [{"type": "btn", "data": {"button": "left", "down": down}}])
+        time.sleep(0.20)
 
 
 def press(socket: Path, code: str) -> None:
-    events(socket, [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": code}}}
-                    for down in (True, False)])
+    for down in (True, False):
+        events(socket, [{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": code}}}])
+        time.sleep(0.15)
 
 
 def verify_frame(socket: Path, output: Path, probes: dict[tuple[int, int], tuple[int, int, int]]) -> None:
