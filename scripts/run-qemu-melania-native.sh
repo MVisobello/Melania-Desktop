@@ -301,9 +301,11 @@ python3 "$root/scripts/inject-qemu-native-tab-stacks.py" \
 native_tabs_input_pid=$!
 python3 "$root/scripts/inject-qemu-combined-tab-tiling.py"   --serial "$serial" --qmp "$work/melania-qmp.sock"   --out-dir "$report" --timeout 1900   > "$report/qmp-combined-tab-tiling.log" 2>&1 &
 combined_tabs_input_pid=$!
+# Wait through the VM startup budget for the first live frame. Once it
+# arrives, the injector gives the actual resize a separate, short budget.
 python3 "$root/scripts/inject-qemu-authenticated-resize.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/authenticated-resize-frame2.ppm" --timeout 1350 \
+  --output "$report/authenticated-resize-frame2.ppm" --timeout 2350 \
   > "$report/qmp-authenticated-resize.log" 2>&1 &
 auth_resize_inject_pid=$!
 python3 "$root/scripts/inject-qemu-super-snap.py" \
