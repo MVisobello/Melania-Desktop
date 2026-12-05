@@ -5435,12 +5435,14 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
-            let point:Point<f64,Logical>=(
-                (state.pointer_position.x+event.delta_x())
-                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {1279.0} else {639.0}),
-                (state.pointer_position.y+event.delta_y())
-                    .clamp(0.0,if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {799.0} else {479.0})
-            ).into();
+            let x=state.pointer_position.x+event.delta_x();
+            let y=state.pointer_position.y+event.delta_y();
+            let point:Point<f64,Logical>=if state.direct_gpu_sender.is_some() {
+                state.direct_gpu_layout.viewport().clamp_pointer(x,y).into()
+            } else {
+                let (max_x,max_y)=if state.multi_window_mode {(1279.0,799.0)}else{(639.0,479.0)};
+                (x.clamp(0.0,max_x),y.clamp(0.0,max_y)).into()
+            };
             state.pointer_position=point;
             if state.persistent_gpu_resize() {
                 match state.window_interaction.active_kind() {
@@ -5489,7 +5491,11 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
-            let point=if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {
+            let point=if state.direct_gpu_sender.is_some() {
+                let viewport=state.direct_gpu_layout.viewport();
+                let point=event.position_transformed(viewport.size().into());
+                viewport.clamp_pointer(point.x,point.y).into()
+            } else if state.multi_window_mode || state.gpu_drag_probe() || state.persistent_gpu_resize() {
                 let size=state.output.current_mode().map(|mode|(mode.size.w,mode.size.h))
                     .unwrap_or((1280,800));
                 event.position_transformed(size.into())
@@ -6807,6 +6813,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut candidate_tx=None;
     let mut published_mode_candidate=None;
     let mut candidate_presented=None;
+    let mut candidate_layouts:Option<(RetainedGpuLayout,RetainedGpuLayout)>=None;
     let mut parked_callback:Option<(WlSurface,WlCallback)>=None;
     let mut restored_mode_seen=false;
     let mode_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
@@ -7350,7 +7357,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             use std::sync::mpsc::TryRecvError;
             let ticket=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
             match rx.try_recv() {
-                Ok(ModeTransitionNotice::Candidate{epoch,before,visible})=>{
+                Ok(ModeTransitionNotice::Candidate{epoch,before,visible,layout})=>{
                     let key=melania_native::outputs::exact_mode_key(&visible.timing)
                         .ok_or("invalid live candidate receipt timing")?;
                     if restored_mode_seen || published_mode_candidate.is_some() ||
@@ -7372,6 +7379,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             !clients.iter().any(|(surface,_)|surface==&role)) {
                         return Err("candidate receipt without a matching in-flight B frame".into());
                     }
+                    let viewport=melania_native::retained_gpu_layout::GpuViewport::new(
+                        i32::from(key.width),i32::from(key.height))?;
+                    let expected=state.direct_gpu_layout.stage_viewport(viewport)?;
+                    if candidate_layouts.is_some() || expected!=layout ||
+                        layout.bottom_to_top().count()!=2 {
+                        return Err("candidate hit-test layout differs from rendered scene".into());
+                    }
                     // Protect the older callback from being accidentally
                     // attached to the new commit on this same surface.
                     let mut callbacks=with_states(&role,|states|{
@@ -7380,6 +7394,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     });
                     if callbacks.len()!=1 {return Err("missing single ordinary B callback".into());}
                     parked_callback=callbacks.pop().map(|callback|(role,callback));
+                    let original=std::mem::replace(&mut state.direct_gpu_layout,expected);
+                    candidate_layouts=Some((original,layout));
+                    state.pointer_position=viewport.clamp_pointer(
+                        state.pointer_position.x,state.pointer_position.y).into();
+                    println!("MELANIA_NATIVE_CANDIDATE_INPUT_VIEWPORT=1024x768 windows=2");
                     state.output.change_current_state(Some(Mode{
                         size:(i32::from(key.width),i32::from(key.height)).into(),
                         refresh:i32::try_from(key.refresh_millihz)?,
@@ -7428,6 +7447,16 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         callbacks.push(callback);
                         Ok(())
                     })?;
+                    let (original,expected)=candidate_layouts.take()
+                        .ok_or("missing independently verified candidate viewport")?;
+                    if state.direct_gpu_layout!=expected {
+                        return Err("candidate scene changed without a confirmed layout transaction".into());
+                    }
+                    state.direct_gpu_layout=original;
+                    let old_viewport=state.direct_gpu_layout.viewport();
+                    state.pointer_position=old_viewport.clamp_pointer(
+                        state.pointer_position.x,state.pointer_position.y).into();
+                    println!("MELANIA_NATIVE_RESTORED_INPUT_VIEWPORT=1280x800 windows=2");
                     state.output.change_current_state(Some(advertised_mode),None,None,None);
                     restored_mode_seen=true;
                     println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE_RESTORED=1280x800 refresh_millihz={}",advertised_mode.refresh);

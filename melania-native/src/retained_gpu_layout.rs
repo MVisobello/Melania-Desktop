@@ -22,6 +22,10 @@ impl GpuViewport {
         }
         Ok(Self{width,height})
     }
+    pub fn size(self)->(i32,i32) {(self.width,self.height)}
+    pub fn clamp_pointer(self,x:f64,y:f64)->(f64,f64) {
+        (x.clamp(0.0,f64::from(self.width-1)),y.clamp(0.0,f64::from(self.height-1)))
+    }
     fn fit(self,x:i32,y:i32,width:i32,height:i32)->Option<GpuRect> {
         let inset=DECORATION_MARGIN;
         if !(1..=self.width-2*inset).contains(&width) ||
@@ -53,7 +57,7 @@ pub fn gpu_managed_target(zone:Option<crate::snap_layout::SnapZone>)->Option<Gpu
     GpuViewport::default().managed_target(zone)
 }
 
-#[derive(Debug,Default,Clone)]
+#[derive(Debug,Default,Clone,PartialEq,Eq)]
 pub struct RetainedGpuLayout {
     viewport:GpuViewport,
     rects:BTreeMap<u64,GpuRect>,
@@ -185,6 +189,16 @@ impl RetainedGpuLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn candidate_pointer_stays_inside_exact_crtc_extent() {
+        let baseline=GpuViewport::default();
+        let candidate=GpuViewport::new(1024,768).unwrap();
+        assert_eq!(candidate.size(),(1024,768));
+        assert_eq!(candidate.clamp_pointer(1279.0,799.0),(1023.0,767.0));
+        assert_eq!(candidate.clamp_pointer(-1.0,370.0),(0.0,370.0));
+        assert_eq!(baseline.clamp_pointer(1279.0,799.0),(1279.0,799.0));
+    }
+
     #[test]
     fn smaller_viewport_stages_origins_without_replacing_active_or_hidden_buffers() {
         let mut live=RetainedGpuLayout::default();

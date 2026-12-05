@@ -2660,7 +2660,7 @@ fn qemu_test_retained_mode_frame(
         // the second candidate flip and guarded failure cleanup.
         let (next_bo,next_fb)=continued.as_mut().ok_or("missing second candidate BO")?;
         let receipt=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,
-            [framebuffer,*next_fb.as_ref()],mode,*epoch,receipts,client_updates,|slot,fresh|match slot {
+            [framebuffer,*next_fb.as_ref()],mode,&layout,*epoch,receipts,client_updates,|slot,fresh|match slot {
                 0=>draw(&mut candidate_bo,fresh),
                 1=>draw(next_bo,fresh),
                 _=>Err("invalid candidate paint slot".into()),
@@ -2677,6 +2677,7 @@ fn qemu_test_retained_mode_frame(
 fn qemu_roundtrip_retained_mode_frame(
     card:&DrmDeviceFd,before:crate::native_output_topology::ActiveOutputRoute,
     before_mode:drm::control::Mode,candidates:[framebuffer::Handle;2],candidate_mode:drm::control::Mode,
+    candidate_layout:&crate::retained_gpu_layout::RetainedGpuLayout,
     epoch:crate::native_presentation_guard::PresentationToken,
     notices:&std::sync::mpsc::SyncSender<crate::native_mode_preview::ModeTransitionNotice<drm::control::Mode>>,
     client_updates:&std::sync::mpsc::Receiver<crate::native_mode_preview::QemuModeClientFrame>,
@@ -2745,7 +2746,7 @@ fn qemu_roundtrip_retained_mode_frame(
         let continued=read_live(next,candidate_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_CONTINUED=1024x768 fb={} vblank={vblank}",u32::from(next));
         notices.try_send(ModeTransitionNotice::Candidate{epoch,before:snapshot(before,before_mode),
-            visible:snapshot(continued,candidate_mode)})
+            visible:snapshot(continued,candidate_mode),layout:candidate_layout.clone()})
             .map_err(|_|"missing separate candidate mode channel")?;
         // A new wl_shm commit, not an out-of-band client signal, proves
         // the connection responded to wl_output.done. This bounded lane

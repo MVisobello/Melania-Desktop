@@ -672,6 +672,8 @@ run_direct_shm_only_probe() (
       /^MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {apply=NR; applied=$2; a++}
       /^MELANIA_NATIVE_RETAINED_MODE_RENDERED_WHILE_ACTIVE fb=[1-9][0-9]* front=[1-9][0-9]*$/ {draw=NR; drawn=$2; front=$3; sub(/^front=/,"fb=",front); g++}
       /^MELANIA_NATIVE_RETAINED_MODE_CONTINUED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {flip=NR; flipped=$2; d++}
+      /^MELANIA_NATIVE_CANDIDATE_INPUT_VIEWPORT=1024x768 windows=2$/ {input=NR; u++}
+      /^MELANIA_NATIVE_RESTORED_INPUT_VIEWPORT=1280x800 windows=2$/ {reset=NR; z++}
       /^MELANIA_NATIVE_WAYLAND_LIVE_MODE=1024x768 refresh_millihz=[1-9][0-9]*$/ {pub=NR}
       /^MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_COPIED=true$/ {copy=NR; c++}
       /^MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz=[1-9][0-9]*$/ {seen=NR}
@@ -684,11 +686,12 @@ run_direct_shm_only_probe() (
       /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
       /^MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true$/ {pass=NR; p++}
       /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ {ack=NR; f++}
+      /^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 generation=[1-9][0-9]*$/ {bridge=NR; w++}
       END {exit !(test && a==1 && d==1 && r==1 && p==1 && f==1 && g==1 &&
                   apply<draw && draw<flip && drawn==flipped && front==applied &&
                   applied!=restored && applied!=flipped && flipped!=restored &&
                   test<apply && apply<flip && flip<restore && restore<pass && pass<ack &&
-                  flip<pub && c==1 && k==1 && pub<copy && copy<seen && h==1 && j==1 && seen<pixels && pixels<redraw && redraw<present && n==1 && o==1 && q==1 &&
+                  flip<input && input<pub && u==1 && z==1 && w==1 && restore<reset && reset<bridge && ack<bridge && c==1 && k==1 && pub<copy && copy<seen && h==1 && j==1 && seen<pixels && pixels<redraw && redraw<present && n==1 && o==1 && q==1 &&
                   present<callback && callback<client && client<live && live<restore &&
                   repeat==applied && repeatfront==flipped && presented==repeat)}
     ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
