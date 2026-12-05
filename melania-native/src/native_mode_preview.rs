@@ -218,11 +218,20 @@ pub struct ModeReadback<M> {
     pub timing:M,
     pub orientation:OutputOrientation,
 }
+/// Select the only writable BO after a verified readback of the live front.
+pub(crate) fn candidate_back_slot<T:Eq>(pair:&[T;2],front:&T)->Option<usize> {
+    if pair[0]==pair[1] {return None;}
+    if front==&pair[0] {Some(1)}
+    else if front==&pair[1] {Some(0)}
+    else {None}
+}
+
 pub struct ModeRoundtripReceipt<M> {
     pub epoch:PresentationToken,
     pub before:ModeReadback<M>,
     pub applied:ModeReadback<M>,
     pub continued:ModeReadback<M>,
+    pub repainted:ModeReadback<M>,
     pub restored:ModeReadback<M>,
 }
 impl<M:Eq> ModeRoundtripReceipt<M> {
@@ -240,7 +249,8 @@ impl<M:Eq> ModeRoundtripReceipt<M> {
             self.continued.route==route && self.continued.orientation==self.applied.orientation &&
             self.continued.timing==self.applied.timing && self.continued.framebuffer!=0 &&
             self.continued.framebuffer!=self.applied.framebuffer &&
-            self.continued.framebuffer!=self.before.framebuffer && self.restored==self.before
+            self.continued.framebuffer!=self.before.framebuffer && self.repainted==self.applied &&
+            self.restored==self.before
     }
 }
 /// Worker-only channel for the disposable embedded roundtrip. Nothing
@@ -258,13 +268,22 @@ mod tests {
     use crate::native_presentation_guard::NativePresentationGuard;
 
     #[test]
+    fn back_slot_alternates_only_for_a_distinct_owned_pair() {
+        assert_eq!(candidate_back_slot(&[21,22],&21),Some(1));
+        assert_eq!(candidate_back_slot(&[21,22],&22),Some(0));
+        assert_eq!(candidate_back_slot(&[21,22],&19),None);
+        assert_eq!(candidate_back_slot(&[21,21],&21),None);
+    }
+
+    #[test]
     fn roundtrip_receipt_rejects_stale_lease_or_inexact_restoration() {
         let (mut owner,lease)=guard();
         let before=ModeReadback{route:[12,19,23],framebuffer:32,timing:1,
             orientation:OutputOrientation::Normal};
         let mut receipt=ModeRoundtripReceipt{epoch:lease.presentation,before,
             applied:ModeReadback{framebuffer:33,timing:2,..before},
-            continued:ModeReadback{framebuffer:34,timing:2,..before},restored:before};
+            continued:ModeReadback{framebuffer:34,timing:2,..before},
+            repainted:ModeReadback{framebuffer:33,timing:2,..before},restored:before};
         assert!(receipt.matches_session(owner.ticket(true),[12,19,23],&1));
         assert!(!receipt.matches_session(owner.ticket(false),[12,19,23],&1));
         assert!(!receipt.matches_session(owner.ticket(true),[12,19,24],&1));
@@ -281,6 +300,9 @@ mod tests {
         receipt.continued.timing=1;
         assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
         receipt.continued.timing=2;
+        receipt.repainted.framebuffer=34;
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        receipt.repainted=receipt.applied;
         owner.revoke();
         owner.arm_fresh_lease(true).unwrap();
         assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
