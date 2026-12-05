@@ -1664,6 +1664,18 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   exit 0
 fi
 
+# Only the long suite requires this post-provisioning budget. Report a
+# failed rootfs grow or incomplete dpkg transaction as infrastructure, not
+# as a GPU startup failure after several minutes of rendering.
+root_free_kib="$(df -Pk -- /var/tmp | awk 'NR==2 {print $4}')"
+[[ "$root_free_kib" =~ ^[0-9]+$ ]] && ((root_free_kib >= 1048576)) ||
+  fatal "full_guest_insufficient_storage_kib=${root_free_kib:-unknown}"
+if ! package_audit="$(dpkg --audit)" || [[ -n "$package_audit" ]]; then
+  report "$package_audit"
+  fatal 'full_guest_packages_not_configured'
+fi
+report "MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=$root_free_kib"
+
 
 # Stage83C: no GTK app is launched yet; validate only that the exact
 # host-compiled GTK panel ELF links to guest GTK4 and the ISO's pinned
