@@ -85,6 +85,7 @@ use melania_control::{start_toggle_socket_path,SOCKET_ENV,
 use melania_native::control_io::NativeControlPoller;
 use melania_native::native_presentation_guard::{NativePresentationGuard,PresentationToken};
 use melania_native::native_sleep_dispatch::{spawn_system_sleep_dispatch,SleepDispatch};
+use melania_native::native_gbm_scanout::{QemuSleepRestoreProof,QemuSleepRoute};
 use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSleepGate};
 
 use melania_native::native_frame_budget;
@@ -6148,6 +6149,7 @@ fn stage_embedded_kms(
     hold_second_vt_ack:bool,
     expect_shm_replay:bool,
     mode_receipts:Option<melania_native::native_mode_preview::QemuModeReceiptSender>,
+    sleep_restore:Option<QemuSleepRestoreProof>,
 )->Result<StagedEmbeddedKms,Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let (sender,receiver)=UnixStream::pair()?;
@@ -6160,7 +6162,7 @@ fn stage_embedded_kms(
         let worker=ContinuousKmsWorker::spawn_direct(sender)?;
         let worker_recovery=recovery.clone();
         let presenter=thread.spawn(move || {
-            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay,mode_receipts)
+            qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay,mode_receipts,sleep_restore)
                 .map_err(EmbeddedKmsFailure::from_error)
         })?;
         Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)})
@@ -6979,7 +6981,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // the original DRM descriptor; not just errors in the dispatch loop.
     let run_result=(||->Result<(),Box<dyn Error>> {
     let mut vt_baseline=None;
-    let mut sleep_baseline=None;
+    let mut sleep_restore_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut sleep_gate=SystemSleepGate::default();
     let mut sleep_armed=false;
     let mut sleep_ready=false;
@@ -7017,6 +7019,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
         let mut mode_receipts=None;
+        let mut sleep_restore=None;
         if prepared_vt_enabled || direct_shm_only {
             let route=read_vt_route(owner)?;
             if direct_shm_only {
@@ -7047,7 +7050,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING={}x{} refresh_millihz={}",
                     key.width,key.height,key.refresh_millihz);
             }
-            if qemu_system_sleep {sleep_baseline=Some(route.clone());}
+            if qemu_system_sleep {
+                let (receipt,rx)=std::sync::mpsc::sync_channel(1);
+                sleep_restore=Some(QemuSleepRestoreProof{original:route.clone(),receipt});
+                sleep_restore_rx=Some((route.clone(),rx));
+            }
             if prepared_vt_enabled {vt_baseline=Some((owner.identity(),route));}
         }
         println!("MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_INITIAL=true");
@@ -7073,7 +7080,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WAYLAND_EXPLICIT_SYNC_GLOBAL_READY=true");
             }
         }
-        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts)?;
+        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore)?;
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
         integrated_thread=Some(staged.presenter);
@@ -7307,9 +7314,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             .map_err(|_|"GPU presenter panicked before sleep")?
                             .map_err(|e|format!("pre-sleep KMS rollback failed: {e}"))?;
                         let mut owner=integrated_drm.take().ok_or("sleep missing DRM lease")?;
-                        if Some(&read_vt_route(&owner)?)!=sleep_baseline.as_ref() {
-                            return Err("pre-sleep KMS rollback did not restore the original route".into());
+                        // DrmDeviceFd's last Drop can release DRM master even
+                        // while libseat still owns its open FD. Consume the
+                        // worker's live checked receipt, never probe after drop.
+                        let (original,receipt)=sleep_restore_rx.take()
+                            .ok_or("sleep missing pre-release route receipt channel")?;
+                        if receipt.try_recv()?!=original {
+                            return Err("pre-sleep KMS rollback receipt differs from the original route".into());
                         }
+                        owner.verify_identity()?;
                         owner.release()?;
                         if before.proven_gap_ns(SleepClockSample::read()?).is_some() {
                             return Err("kernel slept before Melania finished retiring the old lease".into());
@@ -7464,7 +7477,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         return Err("pending VT client buffer cannot be safely resubmitted".into());
                     }
                 }
-                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None)?;
+                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None,None)?;
                 state.continuous_worker=Some(staged.worker);
                 state.direct_gpu_sender=staged.gpu_sender;
                 integrated_thread=Some(staged.presenter);
