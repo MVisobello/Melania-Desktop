@@ -36,6 +36,17 @@ class NativeXWayland(unittest.TestCase):
         self.assertNotIn("KeyboardTarget::enter", dispatch)
         self.assertIn("focused.map(NativeKeyboardTarget::surface)", dispatch)
 
+    def test_refocus_after_teardown_preserves_the_distinct_pointer_target(self):
+        needle = "let target=self.pointer_target(self.pointer_position);"
+        paths = [body for body in BRIDGE.split(needle)[1:]
+                 if "let keyboard_target=" in body[:250]]
+        self.assertEqual(len(paths), 3)
+        for body in paths:
+            first = body.split("pointer.frame(self);", 1)[0]
+            self.assertIn("keyboard.set_focus(self,keyboard_target,", first)
+            self.assertIn("pointer.motion(self,target,", first)
+            self.assertNotIn("let target=self.native_keyboard_target", first)
+
     def test_cleanup_and_real_presentation_paths(self):
         root = BRIDGE.split("fn queue_native_x11_direct_buffer(", 1)[1].split(
             "fn native_x11_admitted", 1

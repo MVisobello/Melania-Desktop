@@ -2037,10 +2037,10 @@ impl BridgeState {
         if focused_removed {
             self.focused=None;
             let target=self.pointer_target(self.pointer_position);
-            let replacement=target.as_ref().map(|(next,_)|next.clone());
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            let target=self.native_keyboard_target(replacement.clone());
-            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
+            let keyboard_target=self.native_keyboard_target(target.as_ref().map(|(next,_)|next.clone()));
+            let replacement=keyboard_target.as_ref().map(|focus|focus.surface().clone());
+            keyboard.set_focus(self,keyboard_target,SERIAL_COUNTER.next_serial());
             self.focused=replacement;
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.motion(self,target,&MotionEvent{
@@ -3479,10 +3479,10 @@ impl BridgeState {
             // last pointer position; otherwise clear keyboard/pointer focus.
             self.focused=None;
             let target=self.pointer_target(self.pointer_position);
-            let replacement=target.as_ref().map(|(next,_)|next.clone());
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            let target=self.native_keyboard_target(replacement.clone());
-            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
+            let keyboard_target=self.native_keyboard_target(target.as_ref().map(|(next,_)|next.clone()));
+            let replacement=keyboard_target.as_ref().map(|focus|focus.surface().clone());
+            keyboard.set_focus(self,keyboard_target,SERIAL_COUNTER.next_serial());
             self.focused=replacement;
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.motion(self,target,&MotionEvent{
@@ -4911,10 +4911,10 @@ impl XdgShellHandler for BridgeState {
         if self.focused.as_ref()==Some(&surface){
             self.focused=None;
             let target=self.pointer_target(self.pointer_position);
-            let replacement=target.as_ref().map(|(next,_)|next.clone());
             let keyboard=self.seat.get_keyboard().expect("keyboard");
-            let target=self.native_keyboard_target(replacement.clone());
-            keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
+            let keyboard_target=self.native_keyboard_target(target.as_ref().map(|(next,_)|next.clone()));
+            let replacement=keyboard_target.as_ref().map(|focus|focus.surface().clone());
+            keyboard.set_focus(self,keyboard_target,SERIAL_COUNTER.next_serial());
             self.focused=replacement;
             let pointer=self.seat.get_pointer().expect("pointer");
             pointer.motion(self,target,&MotionEvent {
