@@ -8,20 +8,35 @@ CLIENT=(ROOT/"melania-native/src/bin/qemu-continuous-client.rs").read_text()
 GUEST=(ROOT/"scripts/melania-qemu-native-guest.sh").read_text()
 
 class NativeReusedGpuStaging111(unittest.TestCase):
-    def test_exactly_two_staging_allocations_before_unbounded_gpu_loop(self):
+    def test_cpu_staging_is_allocated_once_and_skipped_for_direct_only(self):
         code=GPU[GPU.index("pub fn qemu_wayland_gpu_scene_stream("):]
         start=code.index("let mut prior_identity")
         loop=code.index("loop {",start)
         setup=code[start:loop]
         render=code[loop:code.index("let restored=rollback.restore();",loop)]
-        self.assertIn("let mut pixels=vec![0u8;output_w*output_h*4];",setup)
-        self.assertIn("let mut prior_pixels=vec![0u8;output_w*output_h*4];",setup)
+        self.assertIn("let cpu_frame_len=if direct_only {0} else {output_w*output_h*4};",setup)
+        self.assertIn("let mut pixels=vec![0u8;cpu_frame_len];",setup)
+        self.assertIn("let mut prior_pixels=vec![0u8;cpu_frame_len];",setup)
         self.assertIn("let mut have_prior_pixels=false;",setup)
-        self.assertNotIn("vec![0u8;output_w*output_h*4]",render)
+        self.assertNotIn("vec![0u8;",render)
+        self.assertIn("MELANIA_NATIVE_GPU_TRANSPORT_CPU_SCRATCH_BYTES=0",GUEST)
         self.assertNotIn("prior_pixels=Some(pixels)",render)
         self.assertRegex(render, r"read_finite_exact_guarded\(\s*&mut stream,&mut pixels,\s*"
                          r'finite_deadline\.ok_or\("finite GPU pixel deadline missing"\)\?,\s*&mut verify_read_drm,')
         self.assertIn("read.read_payload_guarded(&mut stream,&mut pixels,&mut verify_read_drm)?;",render)
+
+    def test_retained_front_is_published_from_verified_flip_not_frame_parity(self):
+        code=GPU[GPU.index("fn qemu_gpu_scene_stream("):].split("fn qemu_test_retained_mode_frame(",1)[0]
+        self.assertIn("let mut confirmed_front=route.original_fb;",code)
+        self.assertIn("candidate_back_slot(&handles,&expected_read_fb)",code)
+        self.assertIn("let target=if buffer_index==0",code)
+        self.assertIn("let framebuffer=handles[buffer_index];",code)
+        self.assertNotIn("handles[index as usize%2]",code)
+        readback=code.index("let ack_owned=")
+        published=code.index("confirmed_front=framebuffer;")
+        ack=code.index("stream.write_all(&ack)?;",published)
+        self.assertLess(readback,published)
+        self.assertLess(published,ack)
 
     def test_swap_only_after_verified_kernel_scanout_and_client_ack(self):
         code=GPU[GPU.index("pub fn qemu_wayland_gpu_scene_stream("):]
