@@ -683,6 +683,10 @@ run_direct_shm_only_probe() (
       /^MELANIA_NATIVE_WAYLAND_CANDIDATE_FRAME_CALLBACK=true$/ {callback=NR; n++}
       /^MELANIA_NATIVE_CANDIDATE_CALLBACK_CLIENT_CONFIRMED=true$/ {client=NR; o++}
       /^MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true$/ {live=NR; q++}
+      /^MELANIA_NATIVE_ROLLBACK_SHM_PIXELS_MATCH fb=[1-9][0-9]* pinned=[1-9][0-9]*$/ {rb=NR; rollbackfb=$2; pinned=$3; sub(/^pinned=/,"fb=",pinned); b++}
+      /^MELANIA_NATIVE_RETAINED_MODE_SHM_BACKING_PUBLISHED=true$/ {cache=NR; e++}
+      /^MELANIA_NATIVE_NEXT_REGULAR_FRAME_RETAINED_PREVIEW_PIXELS=3 fb=[1-9][0-9]* front=[1-9][0-9]*$/ {regular=NR; regfb=$2; regfront=$3; sub(/^front=/,"fb=",regfront); i++}
+      /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=3$/ {ack3=NR; m++}
       /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
       /^MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true$/ {pass=NR; p++}
       /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ {ack=NR; f++}
@@ -692,7 +696,10 @@ run_direct_shm_only_probe() (
                   applied!=restored && applied!=flipped && flipped!=restored &&
                   test<apply && apply<flip && flip<restore && restore<pass && pass<ack &&
                   flip<input && input<pub && u==1 && z==1 && w==1 && restore<reset && reset<bridge && ack<bridge && c==1 && k==1 && pub<copy && copy<seen && h==1 && j==1 && seen<pixels && pixels<redraw && redraw<present && n==1 && o==1 && q==1 &&
-                  present<callback && callback<client && client<live && live<restore &&
+                  present<callback && callback<client && client<live && live<rb && rb<restore &&
+                  b==1 && e==1 && i==1 && m==1 && restore<pass && pass<cache && cache<reset &&
+                  rollbackfb==restored && pinned!=restored && pinned!=applied && pinned!=flipped &&
+                  bridge<regular && regular<ack3 && regfront==restored && regfb==pinned &&
                   repeat==applied && repeatfront==flipped && presented==repeat)}
     ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
     [[ "$(grep -Fxc 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$dir/server.log")" == 1 ]] ||

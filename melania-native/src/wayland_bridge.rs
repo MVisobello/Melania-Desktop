@@ -7357,7 +7357,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             use std::sync::mpsc::TryRecvError;
             let ticket=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
             match rx.try_recv() {
-                Ok(ModeTransitionNotice::Candidate{epoch,before,visible,layout})=>{
+                Ok(ModeTransitionNotice::Candidate{epoch,before,visible,restore_fb,layout})=>{
                     let key=melania_native::outputs::exact_mode_key(&visible.timing)
                         .ok_or("invalid live candidate receipt timing")?;
                     if restored_mode_seen || published_mode_candidate.is_some() ||
@@ -7365,6 +7365,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         before.timing!=*initial_timing || visible.orientation!=OutputOrientation::Normal ||
                         before.orientation!=OutputOrientation::Normal ||
                         before.framebuffer==0 || visible.framebuffer==0 || before.framebuffer==visible.framebuffer ||
+                        restore_fb==0 || restore_fb==before.framebuffer || restore_fb==visible.framebuffer ||
                         (key.width,key.height)!=(1024,768) {
                         return Err("stale or inexact live candidate receipt".into());
                     }
@@ -7405,11 +7406,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     }),None,None,None);
                     state.candidate_copy=Some((epoch,candidate_tx.take()
                         .ok_or("missing one-use candidate commit lane")?));
-                    published_mode_candidate=Some((before,visible));
+                    published_mode_candidate=Some((before,visible,restore_fb));
                     println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE=1024x768 refresh_millihz={}",key.refresh_millihz);
                 }
                 Ok(ModeTransitionNotice::ClientPresented{epoch,visible,observed})=>{
-                    let (before,announced)=published_mode_candidate
+                    let (before,announced,restore_fb)=published_mode_candidate
                         .ok_or("candidate client presentation before mode announcement")?;
                     let (commit_epoch,role,callback)=state.candidate_callback.take()
                         .ok_or("candidate presentation without a committed callback")?;
@@ -7419,6 +7420,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         visible.route!=*route || visible.orientation!=announced.orientation ||
                         visible.timing!=announced.timing || visible.framebuffer==0 ||
                         visible.framebuffer==announced.framebuffer || visible.framebuffer==before.framebuffer ||
+                        visible.framebuffer==restore_fb ||
                         state.known_window_surfaces.get(2)!=Some(&role) || !callback.is_alive() {
                         return Err("stale or inexact candidate client presentation".into());
                     }
@@ -7428,11 +7430,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     println!("MELANIA_NATIVE_WAYLAND_CANDIDATE_FRAME_CALLBACK=true");
                 }
                 Ok(ModeTransitionNotice::Restored(receipt))=>{
+                    let (before,announced,restore_fb)=published_mode_candidate
+                        .ok_or("restoration without an announced candidate")?;
                     if restored_mode_seen || state.candidate_copy.is_some() ||
                         state.candidate_observed.is_some() ||
-                        published_mode_candidate!=Some((receipt.before,receipt.continued)) ||
+                        (before,announced)!=(receipt.before,receipt.continued) ||
                         candidate_presented!=Some(receipt.repainted) ||
-                        !receipt.matches_session(ticket,*route,initial_timing) {
+                        !receipt.matches_session(ticket,*route,initial_timing,restore_fb) {
                         return Err("stale or inexact retained mode restoration receipt".into());
                     }
                     let (role,callback)=parked_callback.take()

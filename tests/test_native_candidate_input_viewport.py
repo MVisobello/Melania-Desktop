@@ -40,19 +40,27 @@ class NativeCandidateInputViewport(unittest.TestCase):
             "MELANIA_NATIVE_WAYLAND_CANDIDATE_FRAME_CALLBACK=true",
             "MELANIA_NATIVE_CANDIDATE_CALLBACK_CLIENT_CONFIRMED=true",
             "MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true",
+            "MELANIA_NATIVE_ROLLBACK_SHM_PIXELS_MATCH fb=43 pinned=44",
             "MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=43 vblank=0",
             "MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true",
+            "MELANIA_NATIVE_RETAINED_MODE_SHM_BACKING_PUBLISHED=true",
         ]
         worker="MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2"
         reset="MELANIA_NATIVE_RESTORED_INPUT_VIEWPORT=1280x800 windows=2"
         bridge="MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 generation=2"
-        def run(order):
-            return subprocess.run(["awk",body],input="\n".join(events+order)+"\n",
+        regular="MELANIA_NATIVE_NEXT_REGULAR_FRAME_RETAINED_PREVIEW_PIXELS=3 fb=44 front=43"
+        ack3="MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=3"
+        def run(order, followup=None):
+            if followup is None:
+                followup=[regular,ack3]
+            return subprocess.run(["awk",body],input="\n".join(events+order+followup)+"\n",
                                   text=True,check=False).returncode
         self.assertEqual(run([worker,reset,bridge]),0)
         self.assertEqual(run([reset,worker,bridge]),0)
         self.assertNotEqual(run([worker,bridge,reset]),0)
         self.assertNotEqual(run([worker,bridge]),0)
+        self.assertNotEqual(run([worker,reset,bridge],[ack3]),0)
+        self.assertNotEqual(run([worker,reset,bridge],[regular.replace("front=43","front=42"),ack3]),0)
 
     def test_direct_relative_and_absolute_input_share_verified_viewport(self):
         self.assertIn("state.direct_gpu_layout.viewport().clamp_pointer(x,y)",BRIDGE)

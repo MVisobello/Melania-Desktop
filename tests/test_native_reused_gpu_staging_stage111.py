@@ -30,7 +30,7 @@ class NativeReusedGpuStaging111(unittest.TestCase):
         self.assertIn("let mut confirmed_front=route.original_fb;",code)
         self.assertIn("candidate_back_slot(&handles,&expected_read_fb)",code)
         self.assertIn("let target=if buffer_index==0",code)
-        self.assertIn("let framebuffer=handles[buffer_index];",code)
+        self.assertIn("let mut framebuffer=handles[buffer_index];",code)
         self.assertNotIn("handles[index as usize%2]",code)
         readback=code.index("let ack_owned=")
         published=code.index("confirmed_front=framebuffer;")
