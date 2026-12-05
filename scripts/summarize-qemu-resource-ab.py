@@ -29,7 +29,7 @@ def describe(groups):
 
 def keys(data):
     return tuple(data[key] for key in ("environment", "resolution", "seconds",
-                                        "target_millihz", "refresh_millihz"))
+                                        "idle_seconds", "target_millihz", "refresh_millihz"))
 
 
 def summarize(rows):
@@ -37,8 +37,8 @@ def summarize(rows):
           "expected six counterbalanced samples in one guest")
     configuration = keys(rows[0])
     valid(all(keys(row) == configuration for row in rows), "guest configuration changed")
-    environment, resolution, seconds, target, refresh = configuration
-    valid(environment == "qemu" and resolution == [1024, 768] and seconds == 5
+    environment, resolution, seconds, idle_seconds, target, refresh = configuration
+    valid(environment == "qemu" and resolution == [1024, 768] and seconds == 20 and idle_seconds == 5
           and target == 2000 and refresh >= target, "unexpected guest workload")
     valid(all(set(row["samples"]) == {"idle", "active"} for row in rows),
           "both idle and active process samples are required")
@@ -58,13 +58,14 @@ def summarize(rows):
               and len(active["scene_presentations_ns"]) == 1, "unexpected display trace")
         valid(not next(iter(idle["scene_presentations_ns"].values())), "idle scene changed")
         times = next(iter(active["scene_presentations_ns"].values()))
-        valid(9 <= len(times) <= 11 and all(b["start_ns"] <= t < b["end_ns"] for t in times),
+        valid(39 <= len(times) <= 41 and all(b["start_ns"] <= t < b["end_ns"] for t in times),
               "active trace did not cover the sample window")
         intervals = [(after - before) / 1e6 for before, after in zip(times, times[1:])]
         valid(all(350 <= ms <= 650 for ms in intervals), "frame pacing missed the 2Hz target")
         for label, resource in (("idle", a), ("active", b)):
+            duration = idle_seconds if label == "idle" else seconds
             valid(resource["clock"] == "CLOCK_MONOTONIC" and resource["workload"] == label
-                  and 5 <= (resource["end_ns"] - resource["start_ns"]) / 1e9 <= 5.1,
+                  and duration <= (resource["end_ns"] - resource["start_ns"]) / 1e9 <= duration + 0.1,
                   "process clock or duration changed")
             row_metrics = {
                 "cpu_pct_of_one_core": resource["cpu_pct_of_one_core"],
@@ -89,7 +90,7 @@ def summarize(rows):
           "readiness changed actual frame delivery; resource comparison denied")
     return {"scope": "same-build_qemu_readiness_toggle", "configuration": {
                 "outputs": 1, "resolution": resolution, "refresh_millihz": refresh,
-                "seconds": seconds, "target_millihz": target},
+                "seconds": seconds, "idle_seconds": idle_seconds, "target_millihz": target},
             "repetitions_per_strategy": 3,
             "gpu_utilization": None,  # VirtIO counter comparability is not established.
             "results": stats}

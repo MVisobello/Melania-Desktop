@@ -58,6 +58,19 @@ class NativeQemuResourceSample(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "consistent real CRTC"):
             M.pair(self.data, make_trace(self.times).replace("crtc=35", "crtc=49", 1))
 
+    def test_steady_sample_excludes_warmup_and_uses_twenty_seconds(self):
+        data = {"idle": state("idle", 10), "active": state("active", 16)}
+        data["active"]["end_ns"] = 36 * M.NS
+        times = [9 * M.NS] + [15 * M.NS + 100_000_000 + i * 500_000_000 for i in range(48)]
+        trace = make_trace(times).replace("samples=15", "samples=49")
+        paired = M.pair(data, trace, steady=True)
+        self.assertEqual(paired["seconds"], 20)
+        self.assertEqual(paired["idle_seconds"], 5)
+        self.assertEqual(len(paired["samples"]["active"]["scene_presentations_ns"]["36"]), 40)
+        data["idle"]["end_ns"] = 16 * M.NS
+        with self.assertRaisesRegex(ValueError, "during idle"):
+            M.pair(data, trace, steady=True)
+
     def test_collector_returns_native_monotonic_ns_and_reads_own_proc(self):
         m = M.collector()
         import os
@@ -75,4 +88,4 @@ class NativeQemuResourceSample(unittest.TestCase):
         self.assertIn('run_direct_shm_only_probe 1024x768 1', guest)
         self.assertIn('run_direct_shm_only_probe 1024x768\n', guest)
         client = (ROOT / "melania-native/src/bin/qemu-continuous-two-windows.rs").read_text()
-        self.assertIn('let frame_count=if resource_gate.is_some() {16} else {12};', client)
+        self.assertIn('if steady_resource_sample {50} else if resource_gate.is_some() {16} else {12}', client)

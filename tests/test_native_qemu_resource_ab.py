@@ -16,15 +16,16 @@ def rows():
     for i, strategy in enumerate(M.ORDER):
         samples = {}
         for state, offset in (("idle", 1), ("active", 8)):
-            start = (i * 20 + offset) * NS
+            start = (i * 40 + offset) * NS
+            duration = 20 if state == "active" else 5
             samples[state] = {
-                "resources": {"pid": i + 101, "start_ns": start, "end_ns": start + 5 * NS,
-                              "workload": state, "clock": "CLOCK_MONOTONIC", "seconds": 5,
+                "resources": {"pid": i + 101, "start_ns": start, "end_ns": start + duration * NS,
+                              "workload": state, "clock": "CLOCK_MONOTONIC", "seconds": duration,
                               "main_thread_voluntary_context_switches": 430 if strategy == "polling" else 23,
                               "cpu_pct_of_one_core": 2.2, "memory_end": {"rss_kib": 1000, "pss_kib": None}},
-                "scene_presentations_ns": {"35": [start + 100_000_000 + n * 500_000_000 for n in range(10)]
+                "scene_presentations_ns": {"35": [start + 100_000_000 + n * 500_000_000 for n in range(40)]
                                           if state == "active" else []}}
-        rows.append({"strategy": strategy, "samples": samples, "environment": "qemu", "seconds": 5,
+        rows.append({"strategy": strategy, "samples": samples, "environment": "qemu", "seconds": 20, "idle_seconds": 5,
                      "resolution": [1024, 768], "target_millihz": 2000, "refresh_millihz": 74993})
     return rows
 
@@ -54,10 +55,17 @@ class NativeQemuReadinessComparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "configuration changed"):
             M.summarize(data)
 
-    def test_rejects_resource_gain_with_fewer_actual_frames(self):
+    def test_tolerates_a_boundary_frame_but_rejects_a_pacing_regression(self):
         data = rows()
         for row in data:
             if row["strategy"] == "readiness":
                 row["samples"]["active"]["scene_presentations_ns"]["35"].pop()
+        self.assertEqual(M.summarize(data)["results"]["active"]["actual_frames_per_second"]["delta"],
+                         39/20 - 40/20)
+        data = rows()
+        for row in data:
+            if row["strategy"] == "readiness":
+                times = row["samples"]["active"]["scene_presentations_ns"]["35"]
+                times[1::2] = [t + 55_000_000 for t in times[1::2]]
         with self.assertRaisesRegex(ValueError, "changed actual frame delivery"):
             M.summarize(data)

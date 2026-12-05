@@ -66,7 +66,7 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768 ;;
   direct-shm-readiness-ab)
     guest_arg=--direct-shm-readiness-ab
-    vm_timeout=1200
+    vm_timeout=1450
     proof=MELANIA_QEMU_NATIVE_RESOURCE_AB_PASS=true
     focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768 ;;
   gbm-shm-idle-vt)
