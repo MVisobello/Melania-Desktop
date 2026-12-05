@@ -575,7 +575,8 @@ run_direct_shm_only_probe() (
     1280x800)
       server_environment+=(MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU) ;;
     1024x768)
-      server_environment+=(MELANIA_NATIVE_DIRECT_SHM_ALT_MODE=1024x768_DISPOSABLE_QEMU)
+      server_environment+=(MELANIA_NATIVE_DIRECT_SHM_ALT_MODE=1024x768_DISPOSABLE_QEMU
+        MELANIA_NATIVE_QEMU_SCENE_TIMELINE=ALT_SHM_QEMU)
       client_environment+=(MELANIA_QEMU_EXPECT_ALT_SHM_MODE=1024x768) ;;
     *) fatal 'unexpected_direct_SHM_boot_fixture' ;;
   esac
@@ -715,6 +716,22 @@ run_direct_shm_only_probe() (
   if [[ "$expected_size" == 1024x768 ]]; then
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||
       fatal 'alternate_boot_size_not_observed_by_wayland_client'
+    # Only new SHM client content on the real active CRTC: no first
+    # modeset, no blanking, no later surface-removal commits.
+    awk '
+      /^MELANIA_NATIVE_SCENE_PRESENTATION / {
+        if ($0 !~ /^MELANIA_NATIVE_SCENE_PRESENTATION frame=[0-9]+ monotonic_ns=[1-9][0-9]* connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]* vblank=[0-9]+$/) {bad=1; next}
+        split($2, f, "="); split($3, t, "=")
+        if (f[2]+0!=n+2 || t[2]+0<=last || (n && ($4!=connector || $5!=crtc || $6==front))) bad=1
+        front=$6; connector=$4; crtc=$5; last=t[2]+0; n++
+      }
+      /^MELANIA_NATIVE_SCENE_TIMELINE_CLOCK=CLOCK_MONOTONIC samples=11$/ {
+        if (n!=11) bad=1
+        footer++
+      }
+      END {exit (bad || n!=11 || footer!=1)}
+    ' "$dir/server.log" || fatal 'direct_SHM_alt_scene_timeline_not_verified'
+    report 'MELANIA_QEMU_VERIFIED_SCENE_TIMELINE=11'
     report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768'
   fi
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
