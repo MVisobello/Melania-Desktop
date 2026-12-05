@@ -11,7 +11,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::{Read,Write},
-    os::unix::{fs::PermissionsExt,net::{UnixDatagram,UnixListener,UnixStream}},
+    os::{fd::OwnedFd,unix::{fs::PermissionsExt,net::{UnixDatagram,UnixListener,UnixStream}}},
     path::{Path,PathBuf},
     sync::{Arc,atomic::{AtomicBool,AtomicU32,Ordering}},
     time::{Duration,Instant},
@@ -50,9 +50,11 @@ use smithay::{
         drm_syncobj::{DrmSyncobjState,DrmSyncobjHandler,DrmSyncobjCachedState,DrmSyncPoint,supports_syncobj_eventfd},
         compositor::{with_states,with_surface_tree_downward,TraversalAction,BufferAssignment,SurfaceAttributes,CompositorClientState,CompositorHandler,CompositorState},
         shm::{ShmState,ShmHandler,with_buffer_contents},
-        selection::{SelectionHandler, data_device::{DataDeviceHandler,DataDeviceState,
+        selection::{SelectionHandler,SelectionSource,SelectionTarget,
+            data_device::{DataDeviceHandler,DataDeviceState,
             ClientDndGrabHandler,ServerDndGrabHandler,set_data_device_focus,
-            clear_data_device_selection},
+            clear_data_device_selection,current_data_device_selection_userdata,
+            request_data_device_client_selection,set_data_device_selection},
             primary_selection::{PrimarySelectionHandler,PrimarySelectionState,
                 set_primary_focus,clear_primary_selection}},
         output::{OutputHandler,OutputManagerState},
@@ -185,6 +187,10 @@ struct BridgeState {
     compositor: CompositorState,
     native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     native_xwm:Option<smithay::xwayland::X11Wm>,
+    native_x11_clipboard_loop:Option<calloop::LoopHandle<'static,BridgeState>>,
+    native_x11_clipboard_revision:u64,
+    native_x11_clipboard_offer:Option<(X11ClipboardOffer,Vec<String>)>,
+    native_wayland_clipboard:Option<(PresentationToken,Vec<String>)>,
     native_x11_roles:Vec<(WlSurface,smithay::xwayland::X11Surface)>,
     native_x11_resize:Option<(WlSurface,GpuRect,Instant)>,
     // Managed mode is committed only on the matching GPU presentation.
@@ -4976,8 +4982,36 @@ impl WlrLayerShellHandler for BridgeState {
     }
 }
 // Advertise the actual wl_data_device_manager protocol to GTK4 clients.
-// The QEMU bridge does not yet claim complete clipboard/DnD UX.
-impl SelectionHandler for BridgeState {type SelectionUserData=();}
+// This routes plain text for the opt-in XWayland bridge, not X11
+// PRIMARY, drag and drop, files, or a production session clipboard.
+impl SelectionHandler for BridgeState {
+    type SelectionUserData=X11ClipboardOffer;
+    fn new_selection(&mut self,ty:SelectionTarget,source:Option<SelectionSource>,_:Seat<Self>) {
+        if ty!=SelectionTarget::Clipboard || self.native_xwayland_shell.is_none() {return;}
+        self.native_x11_clipboard_offer=None;
+        self.native_wayland_clipboard=self.native_clipboard_epoch().and_then(|epoch|{
+            let mimes=x11_clipboard_mimes(source?.mime_types());
+            (!mimes.is_empty()).then_some((epoch,mimes))
+        });
+        self.sync_native_wayland_clipboard();
+    }
+    fn send_selection(&mut self,ty:SelectionTarget,mime:String,fd:OwnedFd,
+        _:Seat<Self>,offer:&X11ClipboardOffer) {
+        if ty!=SelectionTarget::Clipboard || self.native_clipboard_epoch()!=Some(offer.epoch) ||
+            !self.native_x11_clipboard_offer.as_ref().is_some_and(|(active,mimes)|
+                active==offer && mimes.contains(&mime)) {return;}
+        // Smithay checks the requesting device against the real Wayland
+        // focus. Do not fetch clipboard contents for the proxy X server itself.
+        if !self.seat.get_keyboard().and_then(|key|key.current_focus())
+            .and_then(|focus|focus.client()).is_some_and(|client|
+                client.get_data::<smithay::xwayland::XWaylandClientData>().is_none()) {return;}
+        if let (Some(wm),Some(handle))=(self.native_xwm.as_mut(),self.native_x11_clipboard_loop.clone()) {
+            if let Err(error)=wm.send_selection(ty,mime,fd,handle) {
+                eprintln!("native XWayland clipboard transfer failed: {error}");
+            }
+        }
+    }
+}
 impl ClientDndGrabHandler for BridgeState {}
 impl ServerDndGrabHandler for BridgeState {}
 impl DataDeviceHandler for BridgeState {
@@ -5817,6 +5851,9 @@ fn revoke_wayland_input_for_lost_seat(state:&mut BridgeState) {
     // unrelated client cannot receive offers from the old VT's provider.
     // clear_data_device_selection cancels the original wl_data_source;
     // clear_primary_selection does the equivalent for middle-click paste.
+    state.native_x11_clipboard_offer=None;
+    state.native_wayland_clipboard=None;
+    state.sync_native_wayland_clipboard();
     set_data_device_focus(&state.display_handle,&state.seat,None);
     clear_data_device_selection(&state.display_handle,&state.seat);
     set_primary_focus(&state.display_handle,&state.seat,None);
@@ -6122,7 +6159,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }));
     let mut state=BridgeState{
         compositor:CompositorState::new::<BridgeState>(&handle),
-        native_xwayland_shell:None,native_xwm:None,native_x11_roles:Vec::new(),native_x11_resize:None,
+        native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
+        native_x11_clipboard_revision:0,native_x11_clipboard_offer:None,
+        native_wayland_clipboard:None,native_x11_roles:Vec::new(),native_x11_resize:None,
         native_x11_mode_pending:None,native_x11_mode_inflight:None,
         shm:ShmState::new::<BridgeState>(&handle,vec![]),
         dmabuf:DmabufState::new(),
@@ -7972,6 +8011,8 @@ fn start_native_xwayland(display:&DisplayHandle,loop_handle:calloop::LoopHandle<
                 match X11Wm::start_wm(wm_handle.clone(),x11_socket,client.clone()) {
                     Ok(wm)=>{
                         state.native_xwm=Some(wm);
+                        state.native_x11_clipboard_loop=Some(wm_handle.clone());
+                        state.sync_native_wayland_clipboard();
                         println!("MELANIA_NATIVE_XWAYLAND_READY DISPLAY=:{display_number}");
                     },
                     Err(error)=>eprintln!("native XWayland WM startup failed: {error}"),
@@ -7983,7 +8024,52 @@ fn start_native_xwayland(display:&DisplayHandle,loop_handle:calloop::LoopHandle<
     Ok(())
 }
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct X11ClipboardOffer {
+    epoch:PresentationToken,
+    revision:u64,
+}
+
+fn x11_clipboard_mimes(mimes:Vec<String>)->Vec<String> {
+    // At most two canonical strings, no URI lists or binary formats.
+    ["text/plain;charset=utf-8","text/plain"].into_iter()
+        .filter(|allowed|mimes.iter().any(|mime|mime.as_str()==*allowed))
+        .map(str::to_owned).collect()
+}
+
 impl BridgeState {
+    fn native_clipboard_epoch(&self)->Option<PresentationToken> {
+        self.native_presentation_guard.ticket(self.lifecycle.seat_active() &&
+            !self.lock_input.input_blocked())
+    }
+
+    fn native_x11_clipboard_focused(&self,xwm:XwmId)->bool {
+        if self.native_clipboard_epoch().is_none() || self.native_x11_clipboard_loop.is_none() ||
+            !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {return false;}
+        self.seat.get_keyboard().and_then(|key|key.current_focus()).is_some_and(|role|
+            self.native_x11_admitted(&role) && self.known_window_surfaces.id_of(&role)
+                .is_some_and(|id|self.direct_gpu_layout.is_visible(id)==Some(true)))
+    }
+
+    fn sync_native_wayland_clipboard(&mut self) {
+        let epoch=self.native_clipboard_epoch();
+        let mimes=self.native_wayland_clipboard.as_ref()
+            .filter(|(owner,_)|epoch==Some(*owner)).map(|(_,mimes)|mimes.clone());
+        if let Some(wm)=self.native_xwm.as_mut() {
+            if let Err(error)=wm.new_selection(SelectionTarget::Clipboard,mimes) {
+                eprintln!("native Wayland clipboard announcement failed: {error}");
+            }
+        }
+    }
+
+    fn clear_native_x11_clipboard(&mut self) {
+        if let Some((offer,_))=self.native_x11_clipboard_offer.take() {
+            let ours=current_data_device_selection_userdata(&self.seat)
+                .is_some_and(|current|*current==offer);
+            if ours {clear_data_device_selection(&self.display_handle,&self.seat);}
+        }
+    }
+
     fn native_x11_admitted(&self,surface:&WlSurface)->bool {
         self.native_xwm.is_some() && self.persistent_gpu_resize() &&
             self.lifecycle.seat_active() && !self.native_presentation_guard.permanently_revoked() &&
@@ -8084,7 +8170,47 @@ impl XwmHandler for BridgeState {
     fn move_request(&mut self,xwm:XwmId,window:X11Surface,button:u32) {
         self.begin_native_x11_grab(xwm,window,button,InteractionKind::Move);
     }
-    fn disconnected(&mut self,_:XwmId) {
+    fn allow_selection_access(&mut self,xwm:XwmId,ty:SelectionTarget)->bool {
+        ty==SelectionTarget::Clipboard && self.native_x11_clipboard_focused(xwm) &&
+            self.native_wayland_clipboard.as_ref()
+                .is_some_and(|(owner,_)|self.native_clipboard_epoch()==Some(*owner))
+    }
+    fn send_selection(&mut self,xwm:XwmId,ty:SelectionTarget,mime:String,fd:OwnedFd) {
+        if !self.allow_selection_access(xwm,ty) ||
+            !self.native_wayland_clipboard.as_ref().is_some_and(|(_,mimes)|mimes.contains(&mime)) {return;}
+        if let Err(error)=request_data_device_client_selection(&self.seat,mime,fd) {
+            eprintln!("native Wayland clipboard transfer failed: {error}");
+        }
+    }
+    fn new_selection(&mut self,xwm:XwmId,ty:SelectionTarget,mimes:Vec<String>) {
+        if ty!=SelectionTarget::Clipboard ||
+            !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {return;}
+        // A new X owner invalidates the previous proxy even if the new
+        // owner lacks keyboard focus. Never read a changed X selection
+        // through a previously issued Wayland offer.
+        self.clear_native_x11_clipboard();
+        if !self.native_x11_clipboard_focused(xwm) {return;}
+        let mimes=x11_clipboard_mimes(mimes);
+        if mimes.is_empty() {return;}
+        let Some(epoch)=self.native_clipboard_epoch() else {return;};
+        let Some(revision)=self.native_x11_clipboard_revision.checked_add(1) else {return;};
+        self.native_x11_clipboard_revision=revision;
+        self.native_wayland_clipboard=None;
+        let offer=X11ClipboardOffer{epoch,revision};
+        self.native_x11_clipboard_offer=Some((offer,mimes.clone()));
+        set_data_device_selection(&self.display_handle,&self.seat,mimes,offer);
+    }
+    fn cleared_selection(&mut self,xwm:XwmId,ty:SelectionTarget) {
+        if ty==SelectionTarget::Clipboard &&
+            self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {
+            self.clear_native_x11_clipboard();
+        }
+    }
+    fn disconnected(&mut self,xwm:XwmId) {
+        if !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {return;}
+        self.clear_native_x11_clipboard();
+        // Keep WM state present until Smithay's event callback unwinds.
+        self.native_x11_clipboard_loop=None;
         let roles=std::mem::take(&mut self.native_x11_roles);
         for (surface,_) in roles {self.retire_native_window(surface);}
         eprintln!("MELANIA_NATIVE_XWAYLAND_DISCONNECTED");
@@ -8119,5 +8245,18 @@ impl BridgeState {
             self.direct_gpu_selected=Some(slot);
             println!("MELANIA_NATIVE_X11_GRAB_GRANTED={slot} kind={kind:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod native_x11_clipboard_tests {
+    use super::*;
+    #[test]
+    fn native_proxy_only_exports_unique_plain_text_mime_types() {
+        let input=["text/uri-list","text/plain","image/png","text/plain",
+            "text/plain;charset=utf-8","text/plain;charset=UTF-16"];
+        let mimes=x11_clipboard_mimes(input.into_iter().map(str::to_owned).collect());
+        assert_eq!(mimes,["text/plain;charset=utf-8","text/plain"]);
+        assert!(x11_clipboard_mimes(vec!["application/octet-stream".to_owned()]).is_empty());
     }
 }
