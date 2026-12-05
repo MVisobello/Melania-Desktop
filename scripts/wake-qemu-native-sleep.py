@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import os
 import json
+import os
+import re
 import socket
 import time
 from pathlib import Path
@@ -28,6 +29,47 @@ def qmp(path: Path, request: str):
                 else:
                     raise RuntimeError(f"no QMP reply for {command}")
             return reply["return"]
+
+
+def guest_receipt_complete(lines: list[str]) -> bool:
+    """Require one ordered, complete guest receipt before stopping QEMU."""
+    if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
+           for line in lines):
+        raise RuntimeError("guest reported a suspend or kernel failure")
+    if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=")
+           and line != "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0" for line in lines):
+        raise RuntimeError("guest suspend probe exited unsuccessfully")
+    patterns = (
+        r"MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true",
+        r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",
+        r".*PM: suspend entry \(deep\)",
+        r".*PM: suspend exit",
+        r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
+        r"MELANIA_NATIVE_SESSION_READY=false",
+        r"MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
+    )
+    prior = -1
+    for pattern in patterns:
+        receipts = [(i, m) for i, line in enumerate(lines) if (m := re.fullmatch(pattern, line))]
+        if not receipts:
+            return False
+        if len(receipts) != 1 or receipts[0][0] <= prior:
+            raise RuntimeError("ambiguous or out-of-order guest suspend receipt")
+        prior, match = receipts[0]
+        if match.lastindex and not 1_000_000_000 <= int(match[1]) < 30_000_000_000:
+            raise RuntimeError("guest clock did not prove the expected sleep gap")
+    return True
+
+
+def wait_for_guest_receipt(path: Path, deadline: float) -> None:
+    while time.monotonic() < deadline:
+        serial = path.read_text(errors="replace")
+        # Never decide on a marker that is still being written.
+        lines = serial[:serial.rfind("\n") + 1].splitlines()
+        if guest_receipt_complete(lines):
+            return
+        time.sleep(0.15)
+    raise TimeoutError("no complete guest suspend receipt after wake")
 
 
 def main() -> None:
@@ -78,6 +120,13 @@ def main() -> None:
             raise TimeoutError("QEMU did not resume after wake request")
         time.sleep(0.15)
     print("MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true", flush=True)
+    wait_for_guest_receipt(args.serial, time.monotonic() + 30)
+    if state() != "running":
+        raise RuntimeError("guest no longer running after suspend receipt")
+    # ACPI S5 is a separate capability: this fixture measures S3 only.
+    # The disposable guest has flushed its writes and the complete receipt.
+    qmp(args.qmp, "quit")
+    print("MELANIA_QEMU_POST_RESUME_TEARDOWN=true", flush=True)
 
 
 if __name__ == "__main__":

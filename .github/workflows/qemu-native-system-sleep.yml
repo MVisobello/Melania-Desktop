@@ -6,6 +6,7 @@ on:
       - melania-native/src/bin/melania-native-sleep-evidence.rs
       - scripts/run-qemu-native-sleep-evidence.sh
       - scripts/wake-qemu-native-sleep.py
+      - tests/test_qemu_native_sleep.py
       - .github/workflows/qemu-native-system-sleep.yml
   workflow_dispatch:
 permissions:
@@ -25,6 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/run-qemu-native-sleep-evidence.sh
+          python3 -m unittest discover -s tests -p test_qemu_native_sleep.py
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \

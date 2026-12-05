@@ -79,7 +79,7 @@ cat > user-data <<'USER'
 runcmd:
   - [mkdir, -p, /mnt/melania-native-sleep]
   - [mount, -o, ro, /dev/disk/by-label/MELANIASLEEP, /mnt/melania-native-sleep]
-  - [bash, -c, 'code=0; MELANIA_QEMU_SYSTEM_SLEEP=YES_DISPOSABLE_QEMU bash /mnt/melania-native-sleep/guest.sh || code=$?; echo MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=$code > /dev/ttyS0; poweroff']
+  - [bash, -c, 'code=0; MELANIA_QEMU_SYSTEM_SLEEP=YES_DISPOSABLE_QEMU bash /mnt/melania-native-sleep/guest.sh || code=$?; sync || code=$?; echo MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=$code > /dev/ttyS0']
 USER
 printf 'instance-id: melania-native-disposable-suspend\nlocal-hostname: melania-suspend-qemu\n' > meta-data
 cloud-localds seed.iso user-data meta-data
@@ -111,6 +111,9 @@ cat "$report/serial.normalized.log"
 ((wake_status==0)) || { printf 'QMP wake observer exited %s\n' "$wake_status" >&2; exit 1; }
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_SUSPENDED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true' "$report/qmp-wake.log"
+grep -Fqx 'MELANIA_QEMU_POST_RESUME_TEARDOWN=true' "$report/qmp-wake.log"
+! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
+  { echo 'Guest kernel panicked' >&2; exit 1; }
 for marker in 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true' \
               'MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true' \
               'MELANIA_NATIVE_SESSION_READY=false' \
