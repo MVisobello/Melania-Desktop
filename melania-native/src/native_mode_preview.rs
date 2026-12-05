@@ -257,7 +257,8 @@ impl<M:Eq> ModeRoundtripReceipt<M> {
 /// ClientPresented can acknowledge the separate candidate callback.
 /// It never acknowledges an ordinary in-flight frame or releases its buffer.
 pub enum ModeTransitionNotice<M> {
-    Candidate{epoch:PresentationToken,before:ModeReadback<M>,visible:ModeReadback<M>},
+    Candidate{epoch:PresentationToken,before:ModeReadback<M>,visible:ModeReadback<M>,
+        layout:crate::retained_gpu_layout::RetainedGpuLayout},
     ClientPresented{epoch:PresentationToken,visible:ModeReadback<M>,
         observed:std::sync::mpsc::SyncSender<PresentationToken>},
     Restored(ModeRoundtripReceipt<M>),
