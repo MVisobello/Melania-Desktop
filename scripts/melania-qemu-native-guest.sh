@@ -1574,10 +1574,23 @@ run_prepared_vt_probe() (
 run_dual_output_probe() (
   local first=/sys/class/drm/card0-Virtual-1
   local second=/sys/class/drm/card0-Virtual-2
-  local log driver restored=0
-  driver="$(basename "$(readlink -f /sys/class/drm/card0/device/driver)")"
-  [[ "$driver" == virtio_gpu && -r "$first/enabled" && -w "$second/status" ]] ||
+  local log driver_path driver=unknown virtio_bound=0 restored=0
+  # virtio_gpu allocates the DRM device against vdev->dev.parent. Its
+  # card's direct Linux driver can therefore be virtio-pci, while the
+  # actual GPU is bound on the card's virtio child.
+  for driver_path in /sys/class/drm/card0/device/driver /sys/class/drm/card0/device/virtio*/driver; do
+    [[ -L "$driver_path" ]] || continue
+    driver="$(basename "$(readlink -f "$driver_path")")"
+    report "MELANIA_QEMU_DUAL_OUTPUT_DRIVER=${driver}"
+    if [[ "$driver" == virtio_gpu ]]; then virtio_bound=1; fi
+  done
+  if ((virtio_bound==0)) || [[ ! -r "$first/enabled" || ! -w "$second/status" ]]; then
+    for driver_path in /sys/class/drm/card0-*; do
+      [[ -d "$driver_path" ]] || continue
+      report "MELANIA_QEMU_DUAL_OUTPUT_CONNECTOR=$(basename "$driver_path")"
+    done
     fatal 'dual_output_guest_virtio_connector_inventory_missing'
+  fi
   [[ "$(cat "$first/status")" == connected && "$(cat "$second/status")" == disconnected &&
       "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'dual_output_guest_expected_one_head_baseline_missing'
