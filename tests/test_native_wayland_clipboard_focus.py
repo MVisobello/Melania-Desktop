@@ -14,7 +14,7 @@ class NativeClipboardFocus(unittest.TestCase):
     def test_real_keyboard_focus_controls_wayland_clipboard_recipient(self):
         callback=BRIDGE[BRIDGE.index("impl SeatHandler for BridgeState {"):
                         BRIDGE.index("impl XdgShellHandler for BridgeState {")]
-        self.assertIn("fn focus_changed(&mut self,seat:&Seat<Self>,focused:Option<&WlSurface>)",callback)
+        self.assertIn("fn focus_changed(&mut self,seat:&Seat<Self>,focused:Option<&NativeKeyboardTarget>)",callback)
         self.assertIn("focused.and_then(|surface|surface.client())",callback)
         self.assertIn("set_data_device_focus(&self.display_handle,seat,client.clone());",callback)
         self.assertIn("set_primary_focus(&self.display_handle,seat,client);",callback)

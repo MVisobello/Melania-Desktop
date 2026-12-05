@@ -27,6 +27,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_FOCUSED_PERSISTENT_DMA_RESIZE_PASS=true
     focused=$proof ;;
+  native-xwayland-clipboard)
+    guest_arg=--native-xwayland-clipboard-only
+    vm_timeout=1000
+    proof=MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_CLIPBOARD_PASS=true
+    focused=$proof ;;
   prepared-vt)
     guest_arg=--prepared-vt-only
     vm_timeout=850
@@ -89,6 +94,13 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   [[ -x "$resize_client" ]] || { echo 'Build authenticated resize client first' >&2; exit 78; }
   payload+=("melania-auth-resize-client=$resize_client")
 fi
+extra_packages=''
+if [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
+  gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
+  [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
+  payload+=("melania-clipboard-gtk=$gtk_clipboard")
+  extra_packages=$'  - xwayland\n  - libgtk-4-1'
+fi
 report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-direct-gpu}"
 mkdir -p "$report"
 report="$(realpath "$report")"
@@ -130,6 +142,7 @@ packages:
   - libwayland-server0
   - libdisplay-info1
   - gdb
+$extra_packages
 write_files:
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
     permissions: '0700'
@@ -157,6 +170,12 @@ elif [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persis
     --grant-marker 'MELANIA_NATIVE_GPU_XDG_RESIZE_GRANTED=1' \
     --start 200,160 --end 160,130 --geometry 120,90,400,254 --new-pixel 135,105 \
     > "$observer_log" 2>&1 &
+  drag_pid=$!
+elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
+  observer_log="$report/qmp-native-xwayland-clipboard.log"
+  python3 "$root/scripts/inject-qemu-native-xwayland.py" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
+    --output "$report/native-xwayland-both.ppm" > "$observer_log" 2>&1 &
   drag_pid=$!
 fi
 display_device=(-vga virtio)
@@ -250,5 +269,9 @@ fi
 if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persistent-dma-resize-only ]]; then
   grep -Eq "^MELANIA_QEMU_PERSISTENT_RESIZE_CRTC_PIXELS=true slot=1 transport=$transport frame=[0-9]+ generation=[0-9]+ serial=[0-9]+$" "$observer_log"
   [[ -s "$report/persistent-${transport}-resize-before.ppm" && -s "$report/persistent-${transport}-resize.ppm" ]]
+fi
+if [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
+  grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_TWO_REAL_CRTC_COLORS=true' "$observer_log"
+  grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_CLIPBOARD_BIDIRECTIONAL=true' "$observer_log"
 fi
 echo 'MELANIA_QEMU_FOCUSED_DIRECT_GPU_RESULT=PASS'

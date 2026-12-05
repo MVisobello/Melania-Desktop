@@ -33,6 +33,18 @@ class NativeGuestEndToEnd(unittest.TestCase):
         self.assertNotIn("vfio", HOST)
         self.assertNotIn("/dev/dri/", HOST)
 
+    def test_full_guest_has_storage_budget_without_modifying_checked_base(self):
+        create = HOST.index("qemu-img create -q -f qcow2")
+        resize = HOST.index("qemu-img resize -q overlay.qcow2 +4G")
+        self.assertLess(HOST.index("sha256sum -c verify.sha256"), create)
+        self.assertLess(create, resize)
+        self.assertIn('growpart:\n  mode: auto\n  devices: ["/"]\nresize_rootfs: true', HOST)
+        self.assertIn('df -Pk -- /var/tmp', GUEST)
+        self.assertIn('root_free_kib >= 1048576', GUEST)
+        self.assertIn('dpkg --audit', GUEST)
+        self.assertIn('MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=', HOST)
+        self.assertIn('MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=', GUEST)
+
     def test_guest_requires_dedicated_vm_tty_and_seatd(self):
         for needle in ("QEMU_DMI_required", "/dev/tty1", "/dev/dri/card0",
                        "LIBSEAT_BACKEND=seatd", "systemctl start seatd",

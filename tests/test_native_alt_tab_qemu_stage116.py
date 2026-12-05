@@ -18,7 +18,7 @@ class RealUsbAltTabQemuStage116(unittest.TestCase):
             "event.state()==KeyState::Pressed",
             "state.dynamic_scene.focusable_normal_keys_top_first()",
             "state.known_window_surfaces.get(key).cloned()",
-            "keyboard.set_focus(state,Some(surface.clone())",
+            "keyboard.set_focus(state,target",
             "state.submit_continuous_frame()",
             "MELANIA_NATIVE_KEYBOARD_ALT_TAB_FOCUS=",
             "MELANIA_NATIVE_KEYBOARD_ALT_F4_CLOSE_REQUESTED=",

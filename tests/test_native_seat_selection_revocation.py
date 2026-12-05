@@ -57,11 +57,11 @@ class SeatSelectionRevocation(unittest.TestCase):
         body = BRIDGE[start:end]
         self.assertIn("!self.lifecycle.seat_active()", body)
         self.assertIn("self.native_presentation_guard.permanently_revoked()", body)
-        self.assertIn("keyboard.set_focus(self,Some(surface.clone())", body)
+        self.assertIn("keyboard.set_focus(self,target", body)
         self.assertLess(body.index("!self.lifecycle.seat_active()"),
-                        body.index("keyboard.set_focus(self,Some(surface.clone())"))
+                        body.index("keyboard.set_focus(self,target"))
         self.assertLess(body.index("self.native_presentation_guard.permanently_revoked()"),
-                        body.index("keyboard.set_focus(self,Some(surface.clone())"))
+                        body.index("keyboard.set_focus(self,target"))
 
 
 if __name__ == "__main__":
