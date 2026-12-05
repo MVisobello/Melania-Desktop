@@ -683,6 +683,10 @@ run_direct_shm_only_probe() (
       /^MELANIA_NATIVE_WAYLAND_CANDIDATE_FRAME_CALLBACK=true$/ {callback=NR; n++}
       /^MELANIA_NATIVE_CANDIDATE_CALLBACK_CLIENT_CONFIRMED=true$/ {client=NR; o++}
       /^MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true$/ {live=NR; q++}
+      /^MELANIA_NATIVE_ROLLBACK_SHM_PIXELS_MATCH fb=[1-9][0-9]* pinned=[1-9][0-9]*$/ {rb=NR; rollbackfb=$2; pinned=$3; sub(/^pinned=/,"fb=",pinned); b++}
+      /^MELANIA_NATIVE_RETAINED_MODE_SHM_BACKING_PUBLISHED=true$/ {cache=NR; e++}
+      /^MELANIA_NATIVE_NEXT_REGULAR_FRAME_RETAINED_PREVIEW_PIXELS=3 fb=[1-9][0-9]* front=[1-9][0-9]*$/ {regular=NR; regfb=$2; regfront=$3; sub(/^front=/,"fb=",regfront); i++}
+      /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=3$/ {ack3=NR; m++}
       /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
       /^MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true$/ {pass=NR; p++}
       /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ {ack=NR; f++}
@@ -692,7 +696,10 @@ run_direct_shm_only_probe() (
                   applied!=restored && applied!=flipped && flipped!=restored &&
                   test<apply && apply<flip && flip<restore && restore<pass && pass<ack &&
                   flip<input && input<pub && u==1 && z==1 && w==1 && restore<reset && reset<bridge && ack<bridge && c==1 && k==1 && pub<copy && copy<seen && h==1 && j==1 && seen<pixels && pixels<redraw && redraw<present && n==1 && o==1 && q==1 &&
-                  present<callback && callback<client && client<live && live<restore &&
+                  present<callback && callback<client && client<live && live<rb && rb<restore &&
+                  b==1 && e==1 && i==1 && m==1 && restore<pass && pass<cache && cache<reset &&
+                  rollbackfb==restored && pinned!=restored && pinned!=applied && pinned!=flipped &&
+                  bridge<regular && regular<ack3 && regfront==restored && regfb==pinned &&
                   repeat==applied && repeatfront==flipped && presented==repeat)}
     ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
     [[ "$(grep -Fxc 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$dir/server.log")" == 1 ]] ||
@@ -1237,6 +1244,86 @@ MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   report "MELANIA_QEMU_FOCUSED_PERSISTENT_${kind}_RESIZE_PASS=true"
 )
 
+# Real GTK processes on different backends and real USB input from the
+# disposable guest's QMP. This test never uses any host clipboard data.
+run_native_xwayland_clipboard_probe() (
+  local server=/mnt/melania-native/melania-native client=/mnt/melania-native/melania-clipboard-gtk
+  local dir server_pid='' xpid='' wpid='' log_pid='' socket='' xdisplay=''
+  [[ -x "$server" && -x "$client" ]] && command -v Xwayland >/dev/null ||
+    fatal 'native_xwayland_probe_dependencies_missing'
+  dir="$(mktemp -d -t melania-native-xwayland-XXXXXX)"
+  trap 'for pid in "$xpid" "$wpid" "$server_pid" "$log_pid"; do
+          if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
+        done; cat "$dir/server.log" "$dir/x11.log" "$dir/wayland.log"; rm -rf "$dir"' EXIT
+  : > "$dir/server.log"; : > "$dir/x11.log"; : > "$dir/wayland.log"
+  tail -q -n +1 -F -s 0.05 "$dir/server.log" "$dir/x11.log" "$dir/wayland.log" &
+  log_pid=$!
+
+  wait_native_marker() {
+    local file="$2" expression="$3" until=$((SECONDS + $1))
+    while ((SECONDS < until)); do
+      grep -Eq "$expression" "$file" && return 0
+      kill -0 "$server_pid" 2>/dev/null || break
+      sleep .10
+    done
+    fatal "native_XWayland_marker_missing: $expression"
+  }
+
+  MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
+  MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+  MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
+  MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_DMABUF_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_DMABUF_DOUBLE_GPU=YES_QEMU_VM \
+  MELANIA_NATIVE_DIRECT_CLIENT_GBM=YES_QEMU_VM \
+  MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+  MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_DIRECT_GPU=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM \
+  MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
+  MELANIA_NATIVE_PERSISTENT_GPU_RESIZE=YES_QEMU_VM \
+  MELANIA_NATIVE_XWAYLAND=YES_QEMU_VM \
+  MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+    "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+  server_pid=$!
+  wait_native_marker 45 "$dir/server.log" '^MELANIA_NATIVE_XWAYLAND_READY DISPLAY=:[0-9]+$'
+  wait_native_marker 15 "$dir/server.log" '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=[[:alnum:]-]+$'
+  xdisplay="$(sed -n 's/^MELANIA_NATIVE_XWAYLAND_READY DISPLAY=//p' "$dir/server.log")"
+  socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log")"
+  [[ "$xdisplay" =~ ^:[0-9]+$ && -S "$XDG_RUNTIME_DIR/$socket" ]] ||
+    fatal 'native_xwayland_guest_sockets_missing'
+  GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 DISPLAY="$xdisplay" \
+    timeout --signal=TERM --kill-after=3s 150s "$client" X11 > "$dir/x11.log" 2>&1 &
+  xpid=$!
+  wait_native_marker 35 "$dir/server.log" '^MELANIA_NATIVE_XWAYLAND_ROOT_ASSOCIATED=true$'
+  wait_native_marker 25 "$dir/server.log" '^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=1 generation=[1-9][0-9]*$'
+  GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=wayland WAYLAND_DISPLAY="$socket" \
+    timeout --signal=TERM --kill-after=3s 120s "$client" WAYLAND > "$dir/wayland.log" 2>&1 &
+  wpid=$!
+  wait_native_marker 30 "$dir/wayland.log" '^MELANIA_QEMU_CLIP_WAYLAND_CLIENT_READY=true$'
+  wait_native_marker 25 "$dir/server.log" '^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 generation=[1-9][0-9]*$'
+  report 'MELANIA_QEMU_NATIVE_XWAYLAND_TWO_WINDOWS_READY=true'
+  wait "$xpid" || fatal 'native_xwayland_gtk_client_failed'
+  xpid=''
+  wait "$wpid" || fatal 'native_wayland_gtk_client_failed'
+  wpid=''
+  wait_native_marker 15 "$dir/server.log" '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=2$'
+  kill -TERM "$server_pid"
+  wait "$server_pid" || fatal 'native_xwayland_seat_shutdown_failed'
+  server_pid=''
+  grep -Fxq 'MELANIA_QEMU_CLIP_X11_PEER_BYTES_VERIFIED=true' "$dir/x11.log" &&
+    grep -Fxq 'MELANIA_QEMU_CLIP_WAYLAND_PEER_BYTES_VERIFIED=true' "$dir/wayland.log" &&
+    grep -Fxq 'MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=1' "$dir/server.log" ||
+    fatal 'native_xwayland_bidirectional_bytes_or_role_removal_missing'
+  verify_persistent_exit_order "$dir/server.log"
+  report 'MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_CLIPBOARD_PASS=true'
+)
+
 # Stage105c: prepare on the active VT, then genuinely switch away/back
 # while keeping the same SHM client and its xdg_toplevel alive. This does
 # not certify GPU removal or arbitrary in-flight VT loss. The separate
@@ -1499,6 +1586,7 @@ file "$binary" || true
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
+      "${1:-}" == --native-xwayland-clipboard-only ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
@@ -1559,6 +1647,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_persistent_resize_probe shm
   elif [[ "$1" == --persistent-dma-resize-only ]]; then
     run_persistent_resize_probe dmabuf
+  elif [[ "$1" == --native-xwayland-clipboard-only ]]; then
+    run_native_xwayland_clipboard_probe
   elif [[ "$1" == --retained-gpu-only ]]; then
     run_retained_gpu_probe
     run_persistent_direct_gpu_probe

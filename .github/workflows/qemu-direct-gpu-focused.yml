@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot]
+        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot]
     runs-on: ubuntu-24.04
     # Includes image download, compilation, package provisioning and the
     # bounded 1200-second retained/persistent/mixed guest sequence.
@@ -41,6 +41,13 @@ jobs:
             libdrm-dev libgbm-dev libinput-dev qemu-system-x86 \
             qemu-utils cloud-image-utils genisoimage curl
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-authenticated-resize-client --bin qemu-continuous-two-windows
+      - name: Compile real GTK clipboard fixture
+        if: matrix.mode == 'native-xwayland-clipboard'
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgtk-4-dev
+          cc -O2 -Wall -Wextra -Werror -std=c11 scripts/melania-qemu-clipboard-gtk.c \
+            -o target/debug/melania-qemu-clipboard-gtk $(pkg-config --cflags --libs gtk4)
+          python3 -m py_compile scripts/inject-qemu-native-xwayland.py
       - name: Run the selected real GPU acceptance case
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
