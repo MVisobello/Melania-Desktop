@@ -58,6 +58,11 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true",
             r"MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true",
             r"MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=([0-9]+)",
+            r"MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true",
+            r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector=[1-9][0-9]*",
+            r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector=[1-9][0-9]*",
+            r"MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true",
+            r"MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true",
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
         ) if require_bridge else (r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",)),
         r".*PM: suspend entry \(deep\)",
@@ -77,6 +82,12 @@ def guest_receipt_complete(
         prior, match = receipts[0]
         if match.lastindex and not 1_000_000_000 <= int(match[1]) < 30_000_000_000:
             raise RuntimeError("guest clock did not prove the expected sleep gap")
+    if require_bridge:
+        connectors = [m[1] for line in lines if (m := re.fullmatch(
+            r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=[12] connector=([1-9][0-9]*)", line
+        ))]
+        if len(set(connectors)) != 1:
+            raise RuntimeError("protected wake frames used different CRTCs/connectors")
     return True
 
 

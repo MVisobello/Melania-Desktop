@@ -851,6 +851,102 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
 }
 
 
+/// Disposable one-output wake test: a fresh lease may present only
+/// completely black GBM buffers. No retained client object or pixel is
+/// accessible here. The callback runs while the verified black frame is
+/// still on the CRTC, before deterministic rollback to the test console.
+pub fn qemu_protect_after_system_sleep(
+    fd:OwnedFd,
+    expected:&QemuSleepRoute,
+    confirm:impl FnOnce(connector::Handle)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    crate::native_drm_master::verify_drm_master(fd.as_fd())?;
+    let card=DrmDeviceFd::new(DeviceFd::from(fd));
+    let route=expected.0.single_active()?;
+    let read_route=||->Result<QemuSleepRoute,Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let observed=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok(observed)
+    };
+    if read_route()?!=*expected {
+        return Err("post-sleep DRM route differs from the original console".into());
+    }
+    let original=card.get_crtc(route.crtc)?;
+    let mode=original.mode().ok_or("post-sleep CRTC is inactive")?;
+    let (w,h)=mode.size();
+    crate::renderer::validate_gbm_output_dimensions(u32::from(w),u32::from(h),2)?;
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(
+        gbm.clone(),GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT));
+    let mut buffers=[
+        allocator.create_buffer(u32::from(w),u32::from(h),Fourcc::Argb8888,&[Modifier::Linear])?,
+        allocator.create_buffer(u32::from(w),u32::from(h),Fourcc::Argb8888,&[Modifier::Linear])?,
+    ];
+    let framebuffer_a=framebuffer_from_dmabuf(&card,&gbm,&buffers[0],true,true)?;
+    let framebuffer_b=framebuffer_from_dmabuf(&card,&gbm,&buffers[1],true,true)?;
+    let fbs=[*framebuffer_a.as_ref(),*framebuffer_b.as_ref()];
+    let display=unsafe {EGLDisplay::new(gbm)}?;
+    let mut renderer=unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?;
+    let mut events=crate::native_drm_flip::DrmFlipEventRouter::default();
+    events.bind_active_crtcs(&[route.crtc])?;
+    let mut rollback=Restore {
+        card:&card,original,connector:route.connector,original_encoder:route.original_encoder,
+        submitted:false,restored:false,ownership_lost:false,persistent_master_fence:true,owned_fbs:fbs,
+    };
+    let frame_size=(i32::from(w),i32::from(h));
+    let verify_fb=|expected_fb|->Result<bool,Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let verified=crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+            &card,route.crtc,route.connector,route.original_encoder,expected_fb,(w,h),
+            mode,original.position())?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok(verified)
+    };
+    let work=(||->Result<(),Box<dyn Error>> {
+        for (i,buffer) in buffers.iter_mut().enumerate() {
+            {
+                let mut target=renderer.bind(buffer)?;
+                let mut frame=renderer.render(&mut target,frame_size.into(),Transform::Normal)?;
+                frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(frame_size.into())])?;
+                frame.finish()?.wait()?;
+                verify_blackout_pixels(&mut renderer,frame_size.0,frame_size.1,true)?;
+            }
+            let previous=if i==0 {route.original_fb} else {fbs[0]};
+            if !verify_fb(previous)? {
+                rollback.ownership_lost=true;
+                return Err("protected wake scanout lost its expected DRM route".into());
+            }
+            if i==0 {
+                rollback.submitted=true;
+                card.set_crtc(route.crtc,Some(fbs[i]),original.position(),&[route.connector],Some(mode))?;
+            } else {
+                card.page_flip(route.crtc,fbs[i],PageFlipFlags::EVENT,None)?;
+                events.arm_flip(route.crtc)?;
+                crate::native_drm_flip::wait_for_kms_page_flip_routed(
+                    &card,route.crtc,Duration::from_secs(3),&mut events)?;
+            }
+            wait_for_scanout(&card,route.crtc,route.connector,fbs[i])?;
+            if !verify_fb(fbs[i])? {
+                rollback.ownership_lost=true;
+                return Err("black wake framebuffer did not reach its live CRTC".into());
+            }
+            println!("MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK={} connector={}",i+1,u32::from(route.connector));
+        }
+        confirm(route.connector)?;
+        Ok(())
+    })();
+    let restored=rollback.restore();
+    // Never leave an owned GBM buffer linked to a console on success.
+    restored?;
+    work?;
+    if read_route()?!=*expected {
+        return Err("protected wake test did not restore the fresh console baseline".into());
+    }
+    println!("MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true");
+    Ok(())
+}
+
 /// Stage109: a REAL Wayland scene drawn on the GPU and submitted to KMS.
 ///
 /// The input is the same versioned 1280x800 owned wl_shm compositor scene
