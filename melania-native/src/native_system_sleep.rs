@@ -199,20 +199,10 @@ impl SystemSleepGate {
         Ok(false)
     }
 
-    /// Call only after verified authentication by the real lock service.
-    /// A seat activation, completed paint or unlocked client request does
-    /// not count as authentication. Other independent native gates remain.
-    pub fn authenticated_unlock(
-        &mut self,epoch:SleepEpoch,lease:PresentationToken,
-    )->Result<(),SleepGateError> {
-        if self.epoch!=epoch {return Err(SleepGateError::StaleEpoch);}
-        let Phase::Locked{lease:expected}=self.phase else {
-            return Err(SleepGateError::WrongPhase);
-        };
-        if expected!=lease {return Err(SleepGateError::StaleLease);}
-        self.phase=Phase::Awake;
-        Ok(())
-    }
+    // There is intentionally no Locked -> Awake transition. Lease and
+    // coverage establish presentation provenance, not authentication.
+    // Once a trusted local authenticator exists, retain this barrier until
+    // synchronized replay has been verified on every freshly active output.
 
     /// Lose authority on ambiguous subscription, connector or lease
     /// changes. A new complete native startup is required; no stale locks
@@ -271,12 +261,40 @@ mod tests {
         assert_eq!(gate.confirmed_protected_output(epoch,old,19),Err(SleepGateError::StaleLease));
         assert_eq!(gate.confirmed_protected_output(epoch,fresh,19),Ok(false));
         assert_eq!(gate.confirmed_protected_output(epoch,fresh,19),Err(SleepGateError::UnexpectedOutput));
-        assert_eq!(gate.authenticated_unlock(epoch,fresh),Err(SleepGateError::WrongPhase));
+        assert!(!gate.allows_ordinary_input());
         assert_eq!(gate.confirmed_protected_output(epoch,fresh,45),Ok(true));
         assert!(!gate.allows_ordinary_input());
-        assert_eq!(gate.authenticated_unlock(epoch,old),Err(SleepGateError::StaleLease));
-        gate.authenticated_unlock(epoch,fresh).unwrap();
-        assert!(gate.allows_ordinary_input());
+        assert_eq!(gate.confirmed_protected_output(epoch,fresh,45),Err(SleepGateError::WrongPhase));
+        assert_eq!(gate.resumed(epoch,None),Err(SleepGateError::WrongPhase));
+        assert!(!gate.allows_ordinary_input());
+    }
+
+    #[test]
+    fn sleeping_again_while_locked_cannot_reuse_protected_scanout() {
+        let (mut owner,old)=leased();
+        let mut gate=SystemSleepGate::default();
+        let first=gate.preparing(old,None).unwrap();
+        gate.resumed(first,None).unwrap();
+        owner.revoke();
+        owner.arm_fresh_lease(true).unwrap();
+        let first_wake=owner.ticket(true).unwrap();
+        gate.fresh_lease(first,&owner,true,&[19]).unwrap();
+        assert_eq!(gate.confirmed_protected_output(first,first_wake,19),Ok(true));
+
+        let second=gate.preparing(first_wake,None).unwrap();
+        assert_ne!(first,second);
+        gate.resumed(second,None).unwrap();
+        owner.revoke();
+        owner.arm_fresh_lease(true).unwrap();
+        let second_wake=owner.ticket(true).unwrap();
+        gate.fresh_lease(second,&owner,true,&[19,45]).unwrap();
+        assert_eq!(gate.confirmed_protected_output(first,first_wake,19),
+            Err(SleepGateError::StaleEpoch));
+        assert_eq!(gate.confirmed_protected_output(second,first_wake,19),
+            Err(SleepGateError::StaleLease));
+        assert_eq!(gate.confirmed_protected_output(second,second_wake,19),Ok(false));
+        assert_eq!(gate.confirmed_protected_output(second,second_wake,45),Ok(true));
+        assert!(!gate.allows_ordinary_input());
     }
 
     #[test]
