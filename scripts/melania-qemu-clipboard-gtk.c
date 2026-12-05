@@ -82,7 +82,10 @@ int main(int argc, char **argv) {
     gtk_window_set_default_size(GTK_WINDOW(window), 280, 180);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(canvas), draw, &p, NULL);
     gtk_window_set_child(GTK_WINDOW(window), canvas);
+    gtk_widget_set_focusable(canvas, TRUE);
+    gtk_window_set_focus(GTK_WINDOW(window), canvas);
     GtkEventController *keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed", G_CALLBACK(key), &p);
     gtk_widget_add_controller(window, keys);
     gtk_window_present(GTK_WINDOW(window));

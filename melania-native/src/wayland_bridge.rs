@@ -192,6 +192,8 @@ struct BridgeState {
     native_x11_clipboard_offer:Option<(X11ClipboardOffer,Vec<String>)>,
     native_wayland_clipboard:Option<(PresentationToken,Vec<String>)>,
     native_x11_roles:Vec<(WlSurface,smithay::xwayland::X11Surface)>,
+    // Wayland attach and XWM serial pairing can complete in either order.
+    native_x11_initial_buffers:Vec<(WlSurface,wl_buffer::WlBuffer,PresentationToken,Instant)>,
     native_x11_resize:Option<(WlSurface,GpuRect,Instant)>,
     // Managed mode is committed only on the matching GPU presentation.
     native_x11_mode_pending:Option<(u64,GpuRect,Option<GpuRect>,bool)>,
@@ -3181,6 +3183,7 @@ fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
 impl BufferHandler for BridgeState {
     fn buffer_destroyed(&mut self,buffer:&wl_buffer::WlBuffer) {
         self.client_dmabuf_epochs.forget(&buffer.id());
+        self.native_x11_initial_buffers.retain(|(_,held,_,_)|held!=buffer);
         self.direct_gpu_clients.cancel_destroyed_resource(buffer);
         self.direct_gpu_shm_waiting.retain(|(known,_)|known!=buffer);
         self.client_dmabuf_imports.retain(|(known,_)|known!=buffer);
@@ -3317,6 +3320,7 @@ impl BridgeState {
 }
 impl BridgeState {
     fn retire_native_window(&mut self,surface:WlSurface){
+        self.drop_native_x11_initial_buffer(&surface);
         if self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|role==&surface) {
             self.native_x11_resize=None;
         }
@@ -3529,16 +3533,28 @@ impl CompositorHandler for BridgeState {
             }
             return;
         }
-        // Only a live, mapped XWM-associated root may enter the native GPU
-        // buffer ledger. Reject unassociated X11 roots/subsurfaces rather
-        // than sending them down the legacy CPU or role-only test paths.
-        if surface.client().is_some_and(|client|
-            client.get_data::<smithay::xwayland::XWaylandClientData>().is_some()) &&
-            !self.native_x11_admitted(surface) {
+        // A shell root may attach before Smithay has paired its wl_surface
+        // with the XWM window. Keep only a bounded, real attachment, never
+        // admit it to the renderer or acknowledge it until paired.
+        let xwayland=surface.client().is_some_and(|client|
+            client.get_data::<smithay::xwayland::XWaylandClientData>().is_some());
+        if xwayland {
             let assignment=with_states(surface,|states|
                 states.cached_state.get::<SurfaceAttributes>().current().buffer.take());
-            if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
-                if !self.direct_gpu_clients.contains_resource(&buffer) {buffer.release();}
+            match assignment {
+                Some(BufferAssignment::NewBuffer(buffer))=>{
+                    if self.native_x11_admitted(surface) {
+                        if !self.native_x11_initial_buffers.iter().any(|(role,b,_,_)|
+                            role==surface && b==&buffer) {
+                            self.drop_native_x11_initial_buffer(surface);
+                            self.queue_native_x11_direct_buffer(surface,buffer);
+                        }
+                    } else {
+                        self.hold_native_x11_initial_buffer(surface,buffer);
+                    }
+                }
+                Some(BufferAssignment::Removed)=>self.drop_native_x11_initial_buffer(surface),
+                None=>{},
             }
             return;
         }
@@ -5853,6 +5869,7 @@ fn revoke_wayland_input_for_lost_seat(state:&mut BridgeState) {
     // clear_primary_selection does the equivalent for middle-click paste.
     state.native_x11_clipboard_offer=None;
     state.native_wayland_clipboard=None;
+    state.drain_native_x11_initial_buffers();
     state.sync_native_wayland_clipboard();
     set_data_device_focus(&state.display_handle,&state.seat,None);
     clear_data_device_selection(&state.display_handle,&state.seat);
@@ -6161,7 +6178,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         compositor:CompositorState::new::<BridgeState>(&handle),
         native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
         native_x11_clipboard_revision:0,native_x11_clipboard_offer:None,
-        native_wayland_clipboard:None,native_x11_roles:Vec::new(),native_x11_resize:None,
+        native_wayland_clipboard:None,native_x11_roles:Vec::new(),
+        native_x11_initial_buffers:Vec::new(),native_x11_resize:None,
         native_x11_mode_pending:None,native_x11_mode_inflight:None,
         shm:ShmState::new::<BridgeState>(&handle,vec![]),
         dmabuf:DmabufState::new(),
@@ -7340,6 +7358,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             }))?;
         }
         display.dispatch_clients(&mut state)?;
+        state.replay_native_x11_initial_buffers();
         state.continuous_submission_failure.check()?;
         if state.persistent_stop_pending() {break;}
         if trusted_lock_pid.is_some(){
@@ -8006,8 +8025,12 @@ fn start_native_xwayland(display:&DisplayHandle,loop_handle:calloop::LoopHandle<
     ->Result<(),Box<dyn Error>> {
     use std::process::Stdio;
     let wm_handle=loop_handle.clone();
+    // Only the disposable test requests protocol tracing from its child.
+    // Normal diagnostics must not dump a user's XWayland traffic.
+    let wire_trace=(std::env::var("MELANIA_NATIVE_XWAYLAND_WIRE_TEST").as_deref()
+        ==Ok("YES_DISPOSABLE_QEMU")).then_some(("WAYLAND_DEBUG","client"));
     let (server,client)=XWayland::spawn(display,None,
-        std::iter::empty::<(&str,&str)>(),false,Stdio::null(),Stdio::inherit(),|_|{})?;
+        wire_trace,false,Stdio::null(),Stdio::inherit(),|_|{})?;
     loop_handle.insert_source(server,move |event,_,state|{
         match event {
             XWaylandEvent::Ready{x11_socket,display_number}=>{
@@ -8074,6 +8097,132 @@ impl BridgeState {
             let ours=current_data_device_selection_userdata(&self.seat)
                 .is_some_and(|current|*current==offer);
             if ours {clear_data_device_selection(&self.display_handle,&self.seat);}
+        }
+    }
+
+    fn release_unsampled_x11_buffer(&mut self,buffer:wl_buffer::WlBuffer) {
+        if !self.direct_gpu_clients.contains_resource(&buffer) &&
+            !self.native_x11_initial_buffers.iter().any(|(_,held,_,_)|held==&buffer) {
+            self.client_dmabuf_imports.retain(|(known,_)|known!=&buffer);
+            if buffer.is_alive() {buffer.release();}
+        }
+    }
+
+    fn drop_native_x11_initial_buffer(&mut self,surface:&WlSurface) {
+        if let Some(index)=self.native_x11_initial_buffers.iter().position(|(role,_,_,_)|role==surface) {
+            let (_,buffer,_,_)=self.native_x11_initial_buffers.remove(index);
+            self.release_unsampled_x11_buffer(buffer);
+        }
+    }
+
+    fn drain_native_x11_initial_buffers(&mut self) {
+        for (_,buffer,_,_) in std::mem::take(&mut self.native_x11_initial_buffers) {
+            self.release_unsampled_x11_buffer(buffer);
+        }
+    }
+
+    fn hold_native_x11_initial_buffer(&mut self,surface:&WlSurface,buffer:wl_buffer::WlBuffer) {
+        use smithay::wayland::{compositor::get_role,xwayland_shell::XWAYLAND_SHELL_ROLE};
+        let Some(epoch)=self.native_clipboard_epoch().filter(|_|self.persistent_gpu_resize() &&
+            self.native_x11_clipboard_loop.is_some() && get_role(surface)==Some(XWAYLAND_SHELL_ROLE))
+        else {self.release_unsampled_x11_buffer(buffer);return;};
+        if self.direct_gpu_clients.contains_resource(&buffer) ||
+            self.native_x11_initial_buffers.iter().any(|(_,held,_,_)|held==&buffer) {return;}
+        self.drop_native_x11_initial_buffer(surface);
+        let size=if let Ok(dma)=smithay::wayland::dmabuf::get_dmabuf(&buffer) {
+            if !self.client_dmabuf_epochs.admits(&buffer.id(),Some(epoch)) {
+                self.release_unsampled_x11_buffer(buffer);
+                return;
+            }
+            let size=dma.size();
+            Some((size.w,size.h))
+        } else {
+            with_buffer_contents(&buffer,|_,_,meta|(meta.width,meta.height)).ok()
+        };
+        if self.native_x11_initial_buffers.len()>=16 ||
+            !size.is_some_and(|(w,h)|melania_native::window_placement::retained_gpu_geometry(1,w,h).is_some()) {
+            self.release_unsampled_x11_buffer(buffer);
+            return;
+        }
+        self.native_x11_initial_buffers.push((surface.clone(),buffer,epoch,Instant::now()));
+        println!("MELANIA_NATIVE_XWAYLAND_ROOT_BUFFER_AWAITING_ASSOCIATION=true");
+    }
+
+    fn replay_native_x11_initial_buffers(&mut self) {
+        let mut i=0;
+        while i<self.native_x11_initial_buffers.len() {
+            let (role,buffer,epoch,received)=&self.native_x11_initial_buffers[i];
+            let fresh=role.is_alive() && buffer.is_alive() && self.native_clipboard_epoch()==Some(*epoch) &&
+                received.elapsed()<Duration::from_secs(3);
+            let associated=fresh && self.native_x11_admitted(role);
+            if fresh && !associated {i+=1;continue;}
+            let (role,buffer,_,_)=self.native_x11_initial_buffers.remove(i);
+            if associated {
+                println!("MELANIA_NATIVE_XWAYLAND_ASSOCIATED_BUFFER_REPLAY=true");
+                self.queue_native_x11_direct_buffer(&role,buffer);
+            } else {
+                self.release_unsampled_x11_buffer(buffer);
+            }
+        }
+    }
+
+    fn queue_native_x11_direct_buffer(&mut self,surface:&WlSurface,buffer:wl_buffer::WlBuffer) {
+        if !self.native_x11_admitted(surface) || self.native_clipboard_epoch().is_none() {
+            self.release_unsampled_x11_buffer(buffer);
+            return;
+        }
+        if self.direct_gpu_clients.contains_resource(&buffer) {return;}
+        let epoch=self.native_clipboard_epoch();
+        let is_dma=smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok();
+        let source=if let Ok(dma)=smithay::wayland::dmabuf::get_dmabuf(&buffer) {
+            let size=dma.size();
+            if !self.client_dmabuf_epochs.admits(&buffer.id(),epoch) ||
+                !self.persistent_gpu_resize_accepts(surface,size.w,size.h) ||
+                melania_native::window_placement::retained_gpu_geometry(1,size.w,size.h).is_none() {
+                self.release_unsampled_x11_buffer(buffer);
+                return;
+            }
+            if !self.client_dmabuf_imports.iter().any(|(known,_)|known==&buffer) {
+                if self.client_dmabuf_imports.len()>=melania_native::native_client_dmabuf::MAX_CLIENT_IMPORTS {
+                    self.release_unsampled_x11_buffer(buffer);
+                    return;
+                }
+                let imported=self.client_dmabuf_renderer.as_mut().and_then(|renderer|
+                    melania_native::native_client_dmabuf::import_client_dmabuf(renderer,dma).ok());
+                let Some(texture)=imported else {self.release_unsampled_x11_buffer(buffer);return;};
+                self.client_dmabuf_imports.push((buffer.clone(),texture));
+            }
+            None
+        } else {
+            let copied=with_buffer_contents(&buffer,|ptr,len,meta|
+                melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,meta));
+            let Ok(Ok(source))=copied else {
+                eprintln!("MELANIA_NATIVE_XWAYLAND_ROOT_BUFFER_UNSUPPORTED=true");
+                self.release_unsampled_x11_buffer(buffer);
+                return;
+            };
+            let (w,h)=source.dimensions();
+            if !self.persistent_gpu_resize_accepts(surface,w,h) ||
+                melania_native::window_placement::retained_gpu_geometry(1,w,h).is_none() {
+                self.release_unsampled_x11_buffer(buffer);
+                return;
+            }
+            Some(source)
+        };
+        match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {
+            GpuQueueAdmission::Queued(replaced)=>{
+                if let Some(old)=replaced {
+                    self.direct_gpu_shm_waiting.retain(|(known,_)|known!=&old);
+                    self.release_unsampled_x11_buffer(old);
+                }
+                if let Some(source)=source {self.direct_gpu_shm_waiting.push((buffer,source));}
+                println!("MELANIA_NATIVE_XWAYLAND_GPU_BUFFER_QUEUED={} root=true",if is_dma {"dmabuf"} else {"shm"});
+                if let Err(error)=self.submit_continuous_frame() {
+                    self.continuous_submission_failure.record(error.to_string());
+                }
+            }
+            GpuQueueAdmission::Busy=>{},
+            GpuQueueAdmission::Full(rejected)=>self.release_unsampled_x11_buffer(rejected),
         }
     }
 
@@ -8217,6 +8366,7 @@ impl XwmHandler for BridgeState {
     fn disconnected(&mut self,xwm:XwmId) {
         if !self.native_xwm.as_ref().is_some_and(|wm|wm.id()==xwm) {return;}
         self.clear_native_x11_clipboard();
+        self.drain_native_x11_initial_buffers();
         // Keep WM state present until Smithay's event callback unwinds.
         self.native_x11_clipboard_loop=None;
         let roles=std::mem::take(&mut self.native_x11_roles);

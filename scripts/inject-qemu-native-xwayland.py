@@ -55,6 +55,21 @@ def verify_frame(socket: Path, output: Path, probes: dict[tuple[int, int], tuple
             raise ValueError(f"live output pixel {(x, y)}: {tuple(actual)}, wanted {expected}")
 
 
+def wait_frame(socket: Path, output: Path, probes: dict[tuple[int, int], tuple[int, int, int]]) -> None:
+    # The X11 and Wayland clients can commit a different number of initial
+    # frames. An aggregate ACK wakes this observer, but it does not prove
+    # both clients are visible. Require the exact live pixels instead.
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            verify_frame(socket, output, probes)
+            return
+        except ValueError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.20)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", type=Path, required=True)
@@ -66,7 +81,7 @@ def main() -> None:
     wait_marker(args.serial, "MELANIA_QEMU_NATIVE_XWAYLAND_TWO_WINDOWS_READY=true", boot_deadline)
     x11, wayland = (225, 175), (710, 240)
     bg, x11_rgb, wayland_rgb = (27, 33, 58), (214, 59, 36), (31, 135, 204)
-    verify_frame(args.qmp, args.output, {(30, 30): bg, x11: x11_rgb, wayland: wayland_rgb})
+    wait_frame(args.qmp, args.output, {(30, 30): bg, x11: x11_rgb, wayland: wayland_rgb})
     print("MELANIA_QEMU_NATIVE_XWAYLAND_TWO_REAL_CRTC_COLORS=true", flush=True)
 
     def ack(mark: str) -> None:
@@ -87,7 +102,7 @@ def main() -> None:
     ack("MELANIA_QEMU_CLIP_X11_PEER_BYTES_VERIFIED=true")
     press(args.qmp, "f8")
     ack("MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=1")
-    verify_frame(args.qmp, args.output.with_name("native-xwayland-retired.ppm"),
+    wait_frame(args.qmp, args.output.with_name("native-xwayland-retired.ppm"),
                  {x11: bg, wayland: wayland_rgb})
     focus(args.qmp, *wayland)
     press(args.qmp, "f8")

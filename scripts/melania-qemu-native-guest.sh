@@ -1288,6 +1288,7 @@ run_native_xwayland_clipboard_probe() (
   MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
   MELANIA_NATIVE_PERSISTENT_GPU_RESIZE=YES_QEMU_VM \
   MELANIA_NATIVE_XWAYLAND=YES_QEMU_VM \
+  MELANIA_NATIVE_XWAYLAND_WIRE_TEST=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
     "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
   server_pid=$!
