@@ -34,3 +34,10 @@ until the KMS-side fixture confirms the expected front buffer and flip for
 every route. Wrong or foreign receipts and topology changes fail closed.
 Combined CI uses PAM and two synthetic output receipts. It is not a live
 KMS repaint or an end-to-end wake and unlock test.
+
+A separate disposable CI-container check uses the stock Linux-PAM
+[pam_unix module](https://github.com/linux-pam/linux-pam/blob/master/modules/pam_unix/pam_unix.8.xml)
+and a new throwaway Linux account. The randomly generated credential
+is passed via pipes only. The test verifies incorrect credentials,
+correct credentials, and denial after that account is locked. No host
+PAM profile is modified. Display acknowledgements are still synthetic.
