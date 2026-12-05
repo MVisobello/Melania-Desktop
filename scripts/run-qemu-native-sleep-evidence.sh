@@ -42,13 +42,6 @@ report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-system-sleep-$sourc
 mkdir -p "$report"
 report="$(realpath "$report")"
 work="$(mktemp -d -t melania-qemu-sleep-XXXXXXXX)"
-if [[ "$source_mode" == bridge ]]; then
-  screen_socket="$work/sleep-proof.sock"
-  vm_options+=(-device virtio-serial-pci,id=sleep-proof-bus
-               -chardev "socket,id=sleep-proof,path=$screen_socket,server=on,wait=off"
-               -device virtserialport,bus=sleep-proof-bus.0,chardev=sleep-proof,name=org.melania.qemu.sleep-proof)
-  qmp_flags+=(--screen-socket "$screen_socket" --screen-report "$report")
-fi
 wake_pid=''
 vm_pid=''
 trap 'for pid in "$wake_pid" "$vm_pid"; do
@@ -63,7 +56,16 @@ case "$guest_image" in
     algorithm=sha256
     ;;
   forky)
-    [[ "$source_mode" == bridge ]] || { echo 'Forky comparison requires bridge mode' >&2; exit 78; }
+    if [[ "$source_mode" == logind ]]; then
+      # Keep the PCI devices, CPU, firmware and D-Bus request the same
+      # as the compositor run, but never start a Wayland server or open DRM.
+      vm_options=(-vga none -device virtio-gpu-pci,id=sleep-gpu,max_outputs=1
+                  -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
+      vm_timeout=960
+      wake_timeout=900
+    elif [[ "$source_mode" != bridge ]]; then
+      echo 'Forky comparison requires logind or bridge mode' >&2; exit 78
+    fi
     base=https://cloud.debian.org/images/cloud/forky/daily/latest
     name=debian-14-generic-amd64-daily.qcow2
     algorithm=sha512
@@ -81,6 +83,15 @@ case "$guest_image" in
     ;;
   *) echo 'Unknown disposable guest image' >&2; exit 78 ;;
 esac
+if [[ "$source_mode" == bridge || "$guest_image" == forky ]]; then
+  screen_socket="$work/sleep-proof.sock"
+  vm_options+=(-device virtio-serial-pci,id=sleep-proof-bus
+               -chardev "socket,id=sleep-proof,path=$screen_socket,server=on,wait=off"
+               -device virtserialport,bus=sleep-proof-bus.0,chardev=sleep-proof,name=org.melania.qemu.sleep-proof)
+  if [[ "$source_mode" == bridge ]]; then
+    qmp_flags+=(--screen-socket "$screen_socket" --screen-report "$report")
+  fi
+fi
 curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/${algorithm^^}SUMS" -o sums
 curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/$name" -o "$name"
 awk -v name="$name" '$2==name || $2=="*"name {print $1"  "name; n++} END{exit n!=1}' sums > verified-image.digest
@@ -123,6 +134,16 @@ cleanup() {
 trap cleanup EXIT
 source_mode="$(cat /mnt/melania-native-sleep/sleep-source)"
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
+if [[ "$(cat /mnt/melania-native-sleep/sleep-image)" == forky ]]; then
+  # Only in the disposable comparison guests. Keep serial alive through
+  # device resume so we can see where the kernel stops, independently of QMP.
+  [[ ! -w /sys/module/printk/parameters/console_suspend ]] ||
+    printf '%s\n' N > /sys/module/printk/parameters/console_suspend
+  [[ ! -w /sys/power/pm_debug_messages ]] ||
+    printf '%s\n' 1 > /sys/power/pm_debug_messages
+  [[ ! -w /sys/power/pm_print_times ]] ||
+    printf '%s\n' 1 > /sys/power/pm_print_times
+fi
 ready_marker=MELANIA_NATIVE_SLEEP_EVIDENCE_WATCHING=true
 if [[ "$source_mode" == bridge ]]; then
   [[ "$(id -u)" == 0 ]] || fail missing_guest_root
@@ -227,11 +248,12 @@ log 'MELANIA_NATIVE_SESSION_READY=false'
 GUEST
 cp "$binary" probe
 printf '%s\n' "$source_mode" > sleep-source
+printf '%s\n' "$guest_image" > sleep-image
 if [[ "$source_mode" == bridge ]]; then
   cp "$client" client
   payload_files+=(client)
 fi
-genisoimage -quiet -rock -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source "${payload_files[@]}"
+genisoimage -quiet -rock -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image "${payload_files[@]}"
 printf '%s\n' '#cloud-config' > user-data
 if [[ "$source_mode" == bridge ]]; then
   cat >> user-data <<'PACKAGES'
