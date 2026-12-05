@@ -33,3 +33,11 @@ The timeout is awake time; it does not initiate sleep or repeatedly wake
 the machine. Exit 0 means the kernel clock showed a real suspended
 interval, exit 2 means no interval was proven, and exit 1 means sampling
 failed. This does not certify applications or displays after wake.
+
+The separate read-only logind observer can use the fixed system-bus
+socket, pin logind's unique name, read its initial prepare state and
+subscribe to `PrepareForSleep`. A changed owner or broken stream makes
+that instance permanently untrusted. A private D-Bus integration test
+exercises ordered prepare/resume events, sender isolation and owner loss.
+The compositor still needs to connect this observer to its seat/DRM loop
+and acquire/release a bounded delay inhibitor in the real session.
