@@ -87,7 +87,7 @@ use melania_control::{start_toggle_socket_path,SOCKET_ENV,
 use melania_native::control_io::NativeControlPoller;
 use melania_native::native_presentation_guard::{NativePresentationGuard,PresentationToken};
 use melania_native::native_sleep_dispatch::{spawn_system_sleep_dispatch,SleepDispatch};
-use melania_native::native_gbm_scanout::{QemuSleepRestoreProof,QemuSleepRoute};
+use melania_native::native_gbm_scanout::{qemu_protect_after_system_sleep,QemuSleepRestoreProof,QemuSleepRoute};
 use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSleepGate};
 
 use melania_native::native_frame_budget;
@@ -6334,8 +6334,9 @@ fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,
     }).collect()
 }
 
-/// A diagnostic deliberately stops after a trusted wake. No ordinary
-/// input, old frame callback, new lease or scanout is allowed on resume.
+/// Only two idle test clients may cross the preparation boundary. Their
+/// ordinary input and frames remain suspended after wake; only a separate
+/// fresh, protected scanout may run.
 fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
     state.continuous_frame_count==2 && state.frame_callback_count==2 &&
     state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
@@ -7109,6 +7110,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut sleep_armed=false;
     let mut sleep_ready=false;
     let mut sleep_epoch:Option<SleepEpoch>=None;
+    let mut sleep_retired_route=None;
     let sleep_inbox=std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
 
     let mut vt_clients=Vec::new();
@@ -7460,7 +7462,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             return Err("pre-sleep KMS rollback receipt differs from the original route".into());
                         }
                         owner.verify_identity()?;
+                        let identity=owner.identity();
                         owner.release()?;
+                        sleep_retired_route=Some((original,identity));
                         if before.proven_gap_ns(SleepClockSample::read()?).is_some() {
                             return Err("kernel slept before Melania finished retiring the old lease".into());
                         }
@@ -7481,6 +7485,42 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             return Err("wake unexpectedly reopened the old graphics/input lease".into());
                         }
                         println!("MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS={ns}");
+                        let (original,identity)=sleep_retired_route.take()
+                            .ok_or("verified sleep lost the retired connector identity")?;
+                        if !session.is_active() || state.gpu_watch.revoked() {
+                            return Err("wake did not have a live, stable libseat device".into());
+                        }
+                        let path=selected_kms_card.as_deref().ok_or("wake DRM path missing")?;
+                        let mut owner=OwnedSeatCard::acquire(&mut session,path,Some(identity))?;
+                        let fresh_route=read_vt_route(&owner)?;
+                        if fresh_route!=original {
+                            return Err("wake DRM route changed before protected scanout".into());
+                        }
+                        let output=u32::from(fresh_route.0.single_active()?.connector);
+                        // Only the local gate gets a fresh token. The live
+                        // Wayland guard and input lifecycle stay revoked.
+                        let protected_lease=sleep_gate.qemu_fresh_protected_lease(
+                            epoch,&state.native_presentation_guard,session.is_active(),output)
+                            .map_err(|e|format!("wake fresh lease gate failed: {e:?}"))?;
+                        println!("MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true");
+                        qemu_protect_after_system_sleep(owner.duplicate_live_fd()?,&fresh_route,|connector|{
+                            if !sleep_gate.confirmed_protected_output(epoch,protected_lease,u32::from(connector))
+                                .map_err(|e|format!("wake protected output gate failed: {e:?}"))?
+                            {
+                                return Err("wake protected frame did not cover all outputs".into());
+                            }
+                            if sleep_gate.allows_ordinary_input() {
+                                return Err("a protected wake frame authorized ordinary input".into());
+                            }
+                            println!("MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true");
+                            Ok(())
+                        })?;
+                        owner.verify_identity()?;
+                        owner.release()?;
+                        if sleep_gate.allows_ordinary_input() || state.lifecycle.seat_active() ||
+                            !state.native_presentation_guard.permanently_revoked() {
+                            return Err("protected wake cannot reopen the Wayland session".into());
+                        }
                         println!("MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true");
                         println!("NATIVE_SESSION_READY=false");
                         std::io::stdout().flush()?;
@@ -7493,7 +7533,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             }
             if sleep_epoch.is_some() {
                 // No Wayland admissions, dispatch, frame/IPC or input
-                // until a protected fresh lease exists (not in this PR).
+                // until a protected lease exists and authentication succeeds.
                 continue;
             }
             if sleep_armed && !sleep_ready && qemu_sleep_idle_pair(&state) {
