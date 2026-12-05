@@ -37,6 +37,13 @@ report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-system-sleep-$sourc
 mkdir -p "$report"
 report="$(realpath "$report")"
 work="$(mktemp -d -t melania-qemu-sleep-XXXXXXXX)"
+if [[ "$source_mode" == bridge ]]; then
+  screen_socket="$work/sleep-proof.sock"
+  vm_options+=(-device virtio-serial-pci,id=sleep-proof-bus
+               -chardev "socket,id=sleep-proof,path=$screen_socket,server=on,wait=off"
+               -device virtserialport,bus=sleep-proof-bus.0,chardev=sleep-proof,name=org.melania.qemu.sleep-proof)
+  qmp_flags+=(--screen-socket "$screen_socket" --screen-report "$report")
+fi
 wake_pid=''
 trap '[[ -z "$wake_pid" ]] || kill -TERM "$wake_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 cd "$work"
@@ -66,8 +73,10 @@ boot_id="$(cat /proc/sys/kernel/random/boot_id)"
 work="$(mktemp -d -t melania-guest-sleep-XXXXXXXX)"
 observer=''
 client_pid=''
+relay_pid=''
 cleanup() {
   [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
+  [[ -z "$relay_pid" ]] || kill -TERM "$relay_pid" 2>/dev/null || true
   [[ -z "$observer" ]] || kill -TERM "$observer" 2>/dev/null || true
   if [[ -s "$work/client.log" ]]; then cat "$work/client.log" > /dev/ttyS0; fi
   if [[ -s "$work/clock.log" && ! -f "$work/server_log_reported" ]]; then
@@ -88,6 +97,18 @@ if [[ "$source_mode" == bridge ]]; then
   export XDG_RUNTIME_DIR=/run/melania-native-qemu
   install -d -m 0700 "$XDG_RUNTIME_DIR"
   unset WAYLAND_DISPLAY DISPLAY
+  for _ in $(seq 1 50); do
+    [[ -c /dev/virtio-ports/org.melania.qemu.sleep-proof ]] && break
+    sleep .1
+  done
+  [[ -c /dev/virtio-ports/org.melania.qemu.sleep-proof ]] || fail missing_protected_capture_device
+  # The host must sample the black framebuffer while it is still visible.
+  # Relay complete lines live in bridge mode; do not dump them again later.
+  mkfifo -m 0600 "$work/bridge.log.pipe"
+  tee "$work/clock.log" < "$work/bridge.log.pipe" > /dev/ttyS0 &
+  relay_pid=$!
+  : > "$work/server_log_reported"
+  log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
   LIBSEAT_BACKEND=seatd MELANIA_KMS_TEST_ONLY=YES_QEMU_VM MELANIA_EXPERIMENTAL_SEAT=1 \
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
@@ -97,10 +118,11 @@ if [[ "$source_mode" == bridge ]]; then
   MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_QEMU_SLEEP_QUIESCE=YES_DISPOSABLE_QEMU \
     timeout --signal=TERM --kill-after=3s 45s /mnt/melania-native-sleep/probe \
-      --experimental-wayland-seat < /dev/tty1 > "$work/clock.log" 2>&1 &
+      --experimental-wayland-seat < /dev/tty1 > "$work/bridge.log.pipe" 2>&1 &
   observer=$!
   socket=''
   for _ in $(seq 1 200); do
+    [[ -f "$work/clock.log" ]] || { sleep .05; continue; }
     socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$work/clock.log" | head -n 1)"
     [[ -n "$socket" ]] && break
     kill -0 "$observer" 2>/dev/null || break
@@ -125,7 +147,7 @@ for _ in $(seq 1 150); do
   sleep .1
 done
 grep -Fqx "$ready_marker" "$work/clock.log" || fail clock_probe_not_ready
-log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
+if [[ "$source_mode" != bridge ]]; then log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'; fi
 # Kernel ACPI S3, not a VT change or a host VM freeze. The isolated
 # private QMP observer checks the "suspended" state before waking it.
 if [[ "$source_mode" != kernel ]]; then
@@ -137,8 +159,13 @@ fi
 status=0
 wait "$observer" || status=$?
 observer=''
-cat "$work/clock.log" > /dev/ttyS0
-: > "$work/server_log_reported"
+if [[ "$source_mode" == bridge ]]; then
+  wait "$relay_pid" || fail bridge_live_log_relay
+  relay_pid=''
+else
+  cat "$work/clock.log" > /dev/ttyS0
+  : > "$work/server_log_reported"
+fi
 ((status==0)) || fail "no_confirmed_sleep_gap_exit_$status"
 [[ "$(cat /proc/sys/kernel/random/boot_id)" == "$boot_id" ]] || fail guest_rebooted
 dmesg --color=never | grep -E 'PM: suspend (entry|exit)' > "$work/kernel-sleep.log" || fail power_log_missing
@@ -222,6 +249,10 @@ cat "$report/serial.normalized.log"
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_SUSPENDED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_POST_RESUME_TEARDOWN=true' "$report/qmp-wake.log"
+if [[ "$source_mode" == bridge ]]; then
+  grep -Fqx 'MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
+  [[ -s "$report/protected-wake.ppm" ]]
+fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
   { echo 'Guest kernel panicked' >&2; exit 1; }
 for marker in 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true' \
