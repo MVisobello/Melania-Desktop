@@ -30,6 +30,13 @@ def rows():
 
 
 class NativeQemuReadinessComparison(unittest.TestCase):
+    def test_both_strategies_preflight_same_active_and_candidate_kms_modes(self):
+        presenter = (ROOT / "melania-native/src/native_gbm_scanout.rs").read_text()
+        guest = (ROOT / "scripts/melania-qemu-native-guest.sh").read_text()
+        self.assertIn("direct_shm_only && (ready_wake_diagnostic || scene_timeline.is_some())", presenter)
+        self.assertIn("direct_SHM_missing_real_atomic_target_test", guest)
+        self.assertIn("direct_SHM_missing_distinct_atomic_mode_test", guest)
+
     def test_idle_wake_deltas_and_unavailable_metrics(self):
         report = M.summarize(rows())
         self.assertEqual(report["repetitions_per_strategy"], 3)
