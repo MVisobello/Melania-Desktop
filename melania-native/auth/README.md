@@ -28,3 +28,14 @@ does not authenticate a host account or alter host PAM configuration.
 
 CI also runs the actual Rust supervisor against the same isolated PAM
 fixture with both a wrong and the correct synthetic password.
+
+## Boundary for later integration
+
+The real launch path is pinned to the installed absolute helper. The
+supervisor rejects a helper or path component that is not root-owned, may
+be changed by group or other users, or is a symbolic link. The worker
+rejects set-ID execution and a missing private PAM service. A hanging or
+cancelled attempt is reaped off the compositor reactor; it does not free
+the one-attempt slot while its child may still be alive. These checks do
+not install the helper, authorize default PAM policy, or prove that a
+screen lock has safely presented on any output.
