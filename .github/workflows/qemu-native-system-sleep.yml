@@ -14,6 +14,11 @@ on:
       - tests/test_qemu_native_sleep.py
       - .github/workflows/qemu-native-system-sleep.yml
   workflow_dispatch:
+    inputs:
+      legacy_noble_bridge:
+        description: Include the experimental Ubuntu 24.04/QEMU 8.2 graphics comparison
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -24,7 +29,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [kernel, logind, bridge]
+        # Current required Noble kernel/logind coverage stays in the gate.
+        # The independent graphics gate uses Forky on maintained QEMU/OVMF.
+        # QEMU 8.2's inactive display is reproducible with a strict manual
+        # comparison; it is not evidence of a working protected scanout.
+        source: ${{ fromJSON(inputs.legacy_noble_bridge && '["kernel","logind","bridge"]' || '["kernel","logind"]') }}
         image: [noble]
         include:
           # Compare the same strict pixel proof on a guest with the
