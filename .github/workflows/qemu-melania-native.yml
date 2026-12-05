@@ -197,7 +197,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Compiler+isolated guest now runs an extra GPU-client KMS session after
     # all historical QMP checks; protect the full run against CI truncation.
-    timeout-minutes: 50
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

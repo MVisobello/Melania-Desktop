@@ -3320,6 +3320,7 @@ pub fn qemu_multi_output_gpu_frames(
         let mut previous_visible=scene.get(2).ok_or("missing second window")?.visible;
         let last_generation=positions.len() as u64;
         let mut presented_buffers=std::collections::BTreeMap::new();
+        let mut preferred_output=None;
         for (index,x) in positions.into_iter().enumerate() {
         let generation=index as u64+1;
         // The first recovered frame must keep the second window hidden.
@@ -3443,6 +3444,24 @@ pub fn qemu_multi_output_gpu_frames(
         // Persist only geometry whose scene received all verified CRTC ACKs.
         scene.move_to(1,x,40)?;
         scene.set_visible(2,second_visible)?;
+        let presented=scene.get(1).ok_or("missing confirmed mixed DPI window")?.rect;
+        let assignment=flips.scaled_layout().surface_output_assignment(
+            presented.x,presented.y,presented.width as u32,presented.height as u32,
+            preferred_output.or(Some(first)));
+        let also_left=x<seam;
+        let mut want=if also_left {vec![first,second]} else {vec![second]};
+        want.sort_unstable();
+        let wanted_head=if also_left && preferred_output!=Some(second) {(first,120)}
+            else {(second,180)};
+        let got=assignment.preferred.map(|(id,scale)|(id,scale.numerator()));
+        if assignment.entered!=want || got!=Some(wanted_head) {
+            return Err("wrong confirmed client scale at the mixed DPI seam".into());
+        }
+        // This synthetic scene has no live wl_surface. The separate wire
+        // test exercises actual wl_surface and fractional protocol events.
+        preferred_output=assignment.preferred.map(|(id,_)|id);
+        println!("MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation={generation} head={} scale120={} entered={}",
+            wanted_head.0,wanted_head.1,assignment.entered.len());
         if recovering && generation==1 {
             println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_SCENE_RESTORED x={x} windows=2 hidden=1 stack=2,1");
         }

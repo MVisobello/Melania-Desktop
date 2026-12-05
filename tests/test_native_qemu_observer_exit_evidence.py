@@ -39,6 +39,21 @@ class ObserverExitEvidenceTests(unittest.TestCase):
         self.assertIn("MELANIA_QEMU_NATIVE_RESULT=FAIL", source[stop:])
 
 
+    def test_late_snap_and_layer_observers_share_the_bounded_vm_budget(self):
+        source = (ROOT / "scripts/run-qemu-melania-native.sh").read_text()
+        budget = int(re.search(r'timeout --signal=TERM --kill-after=10s (\d+)s', source)[1])
+        for script, log in (
+            ("inject-qemu-super-snap.py", "qmp-super-snap.log"),
+            ("capture-qemu-real-layer-panel.py", "qmp-real-layer-panel.log"),
+        ):
+            with self.subTest(script=script):
+                launch = re.search(
+                    r'python3 "\$root/scripts/' + re.escape(script) +
+                    r'"[^&]*?--timeout (\d+)[^&]*?' + re.escape(log), source,
+                )
+                self.assertIsNotNone(launch)
+                self.assertEqual(int(launch[1]), budget)
+
     def test_failed_observer_plain_error_lines_are_included(self):
         source = (ROOT / "scripts/run-qemu-melania-native.sh").read_text()
         start = source.index('for observer_log in "$report"/qmp-*.log; do')
