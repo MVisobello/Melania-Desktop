@@ -54,6 +54,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
     focused=MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true ;;
+  direct-shm-fractional)
+    guest_arg=--direct-shm-fractional
+    vm_timeout=850
+    proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
+    focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_FRACTIONAL_PASS=true ;;
   direct-shm-alt-boot)
     guest_arg=--direct-shm-alt-boot
     vm_timeout=850
@@ -89,7 +94,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot ]]; then
+if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")

@@ -569,18 +569,23 @@ run_direct_shm_only_probe() (
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'direct_SHM_binaries_missing'
   local dir server_pid='' socket='' slot i window
-  local expected_size="${1:-1280x800}"
+  local expected_size="${1:-1280x800}" fractional="${2:-0}"
   local -a server_environment=() client_environment=()
   case "$expected_size" in
     1280x800)
-      server_environment+=(MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU) ;;
+      if [[ "$fractional" == 1 ]]; then
+        server_environment+=(MELANIA_NATIVE_DIRECT_SHM_FRACTIONAL_QEMU=YES_DISPOSABLE_QEMU)
+        client_environment+=(MELANIA_QEMU_EXPECT_SHM_FRACTIONAL=YES_DISPOSABLE_QEMU)
+      else
+        server_environment+=(MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
+      fi ;;
     1024x768)
       server_environment+=(MELANIA_NATIVE_DIRECT_SHM_ALT_MODE=1024x768_DISPOSABLE_QEMU)
       client_environment+=(MELANIA_QEMU_EXPECT_ALT_SHM_MODE=1024x768) ;;
     *) fatal 'unexpected_direct_SHM_boot_fixture' ;;
   esac
   dir="$(mktemp -d -t melania-direct-shm-XXXXXX)"
-  if [[ "$expected_size" == 1280x800 ]]; then
+  if [[ "$expected_size" == 1280x800 && "$fractional" == 0 ]]; then
     client_environment+=(MELANIA_QEMU_LIVE_MODE_CLIENT_SHM=YES_DISPOSABLE_QEMU)
   fi
   cleanup_direct_shm() {
@@ -664,7 +669,7 @@ run_direct_shm_only_probe() (
   grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_socket_readiness'
   verify_persistent_exit_order "$dir/server.log"
-  if [[ "$expected_size" == 1280x800 ]]; then
+  if [[ "$expected_size" == 1280x800 && "$fractional" == 0 ]]; then
     [[ "$(grep -Fxc 'MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2' "$dir/server.log")" == 1 ]] ||
       fatal 'direct_SHM_missing_retained_mode_frame_test'
     awk '
@@ -716,6 +721,16 @@ run_direct_shm_only_probe() (
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||
       fatal 'alternate_boot_size_not_observed_by_wayland_client'
     report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768'
+  fi
+  if [[ "$fractional" == 1 ]]; then
+    for slot in 1 2; do
+      [[ "$(grep -Fxc "MELANIA_NATIVE_FRACTIONAL_SHM_KMS_ENTER=$slot logical=240x149 physical=360x224 scale120=180" "$dir/server.log")" == 1 ]] ||
+        fatal "fractional_SHM_missing_unique_output_enter_$slot"
+    done
+    grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_TWO_PREFERENCES=180,180' "$dir/client.log" &&
+    grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12' "$dir/client.log" ||
+      fatal 'fractional_SHM_missing_confirmed_Wayland_protocol_and_scaled_buffer'
+    report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_FRACTIONAL_PASS=true'
   fi
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
 )
@@ -1662,7 +1677,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
-      "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ]]; then
+      "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
+      "${1:-}" == --direct-shm-fractional ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1680,6 +1696,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
+  elif [[ "$1" == --direct-shm-fractional ]]; then
+    run_direct_shm_only_probe 1280x800 1
   elif [[ "$1" == --direct-shm-alt-boot ]]; then
     run_direct_shm_only_probe 1024x768
   elif [[ "$1" == --direct-shm-only ]]; then

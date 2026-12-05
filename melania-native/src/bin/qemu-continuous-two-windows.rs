@@ -11,6 +11,11 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base,xdg_surface,xdg_toplevel,
 };
 
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::{wp_fractional_scale_manager_v1 as fraction_manager,wp_fractional_scale_v1 as fraction},
+    viewporter::client::{wp_viewport,wp_viewporter},
+};
+
 const W:usize=360;
 const H:usize=224;
 
@@ -43,6 +48,12 @@ struct Client {
     live_mode_error:bool,
     alternate_output:bool,
     dmabuf_advertised:bool,
+    fraction_manager:Option<fraction_manager::WpFractionalScaleManagerV1>,
+    viewporter:Option<wp_viewporter::WpViewporter>,
+    fractions:[u32;2],
+    fractional_probe:bool,
+    scaled_enter:[u32;2],
+    integer_output_scale:Option<i32>,
     xdg_acked:bool,
     buffer_released:bool,
     frame_done_count:u32,
@@ -64,6 +75,8 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "wl_output"=>state.output=Some(registry.bind(name,version.min(3),qh,())),
                 "wl_seat"=>state.seat=Some(registry.bind(name,version.min(7),qh,())),
                 "zwp_linux_dmabuf_v1"=>state.dmabuf_advertised=true,
+                "wp_fractional_scale_manager_v1"=>state.fraction_manager=Some(registry.bind(name,1,qh,())),
+                "wp_viewporter"=>state.viewporter=Some(registry.bind(name,1,qh,())),
                 _=>{}
             }
         }
@@ -174,8 +187,25 @@ impl Dispatch<wl_compositor::WlCompositor,()> for Client {
              _:&(),_:&Connection,_:&QueueHandle<Self>){}
 }
 impl Dispatch<wl_surface::WlSurface,()> for Client {
-    fn event(_: &mut Self,_:&wl_surface::WlSurface,_:wl_surface::Event,
-             _:&(),_:&Connection,_:&QueueHandle<Self>){}
+    fn event(state:&mut Self,surface:&wl_surface::WlSurface,event:wl_surface::Event,
+             _:&(),_:&Connection,_:&QueueHandle<Self>){
+        if let wl_surface::Event::Enter{output}=event {
+            if state.fractional_probe && state.output.as_ref()==Some(&output) {
+                for (i,key) in [&state.first_surface,&state.second_surface].into_iter().enumerate() {
+                    if key.as_ref()==Some(surface) {state.scaled_enter[i]+=1;}
+                }
+            }
+        }
+    }
+}
+wayland_client::delegate_noop!(Client: ignore fraction_manager::WpFractionalScaleManagerV1);
+wayland_client::delegate_noop!(Client: ignore wp_viewport::WpViewport);
+wayland_client::delegate_noop!(Client: ignore wp_viewporter::WpViewporter);
+impl Dispatch<fraction::WpFractionalScaleV1,usize> for Client {
+    fn event(state:&mut Self,_:&fraction::WpFractionalScaleV1,event:fraction::Event,
+             slot:&usize,_:&Connection,_:&QueueHandle<Self>){
+        if let fraction::Event::PreferredScale{scale}=event {state.fractions[*slot]=scale;}
+    }
 }
 impl Dispatch<wl_output::WlOutput,()> for Client {
     fn event(state:&mut Self,_:&wl_output::WlOutput,event:wl_output::Event,
@@ -191,6 +221,7 @@ impl Dispatch<wl_output::WlOutput,()> for Client {
                 }
                 if current {state.live_mode_current=Some((width,height,refresh));}
             }
+            wl_output::Event::Scale{factor}=>state.integer_output_scale=Some(factor),
             wl_output::Event::Done=>{
                 if !state.live_mode_client_shm {return;}
                 match state.live_mode_current.take() {
@@ -314,6 +345,11 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if direct_shm_only && !state.alternate_output=>true,
         _=>return Err("invalid live candidate SHM client fixture".into()),
     };
+    state.fractional_probe=match std::env::var("MELANIA_QEMU_EXPECT_SHM_FRACTIONAL").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if direct_shm_only && !state.alternate_output && !state.live_mode_client_shm=>true,
+        _=>return Err("invalid fractional direct SHM client fixture".into()),
+    };
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     state.alt_tab_probe=std::env::var("MELANIA_QEMU_ALT_TAB_CLIENT")
@@ -350,6 +386,9 @@ fn main()->Result<(),Box<dyn Error>> {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?
             .get_keyboard(&qh,()))
     } else {None};
+    if state.fractional_probe && state.integer_output_scale!=Some(2) {
+        return Err("wl_output did not advertise its integer fallback for 150%".into());
+    }
     let compositor=state.compositor.take().ok_or("wl_compositor missing")?;
     let wm=state.wm.take().ok_or("xdg_wm_base missing")?;
     let shm=state.shm.take().ok_or("wl_shm missing")?;
@@ -358,6 +397,15 @@ fn main()->Result<(),Box<dyn Error>> {
     let first_xdg=wm.get_xdg_surface(&first,&qh,1u8);
     let first_top=first_xdg.get_toplevel(&qh,1u8);
     first_top.set_title("Melania QEMU retained continuous A".into());
+    let _first_fraction=if state.fractional_probe {
+        let scale=state.fraction_manager.as_ref().ok_or("fractional scale manager missing")?
+            .get_fractional_scale(&first,&qh,0usize);
+        let viewport=state.viewporter.as_ref().ok_or("viewporter missing")?.get_viewport(&first,&qh,());
+        viewport.set_destination(240,149);
+        first.set_buffer_scale(1);
+        first_xdg.set_window_geometry(0,0,240,149);
+        Some((scale,viewport))
+    }else{None};
     first.commit();
     for _ in 0..5 {
         queue.roundtrip(&mut state)?;
@@ -370,12 +418,27 @@ fn main()->Result<(),Box<dyn Error>> {
     let second_xdg=wm.get_xdg_surface(&second,&qh,2u8);
     let second_top=second_xdg.get_toplevel(&qh,2u8);
     second_top.set_title("Melania QEMU retained continuous B".into());
+    let _second_fraction=if state.fractional_probe {
+        let scale=state.fraction_manager.as_ref().ok_or("fractional scale manager missing")?
+            .get_fractional_scale(&second,&qh,1usize);
+        let viewport=state.viewporter.as_ref().ok_or("viewporter missing")?.get_viewport(&second,&qh,());
+        viewport.set_destination(240,149);
+        second.set_buffer_scale(1);
+        second_xdg.set_window_geometry(0,0,240,149);
+        Some((scale,viewport))
+    }else{None};
     second.commit();
     for _ in 0..5 {
         queue.roundtrip(&mut state)?;
         if state.xdg_acked {break;}
     }
     if !state.xdg_acked {return Err("second xdg configure not received".into());}
+    if state.fractional_probe {
+        if state.fractions!=[180,180] || state.scaled_enter!=[0,0] {
+            return Err("expected fractional recommendation before buffer and enter only after presentation".into());
+        }
+        println!("MELANIA_QEMU_FRACTIONAL_SHM_TWO_PREFERENCES=180,180");
+    }
     println!("MELANIA_NATIVE_CONTINUOUS_TWO_XDG_CONFIGURED=true");
     std::io::stdout().flush()?;
 
@@ -566,6 +629,9 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if state.frame_done_count!=index {
             return Err("duplicate or premature Wayland callback in two-window mode".into());
+        }
+        if state.fractional_probe && state.scaled_enter!=(if index==1 {[1,0]} else {[1,1]}) {
+            return Err("scaled Wayland buffer callback did not follow unique output enter".into());
         }
         if state.live_mode_client_shm &&
             (state.live_mode_error || (index==2 && (!candidate_sent || !state.live_mode_frame_done || state.live_mode_phase!=2))) {
@@ -796,6 +862,9 @@ fn main()->Result<(),Box<dyn Error>> {
             return Err("SHM-only GPU session advertised DMA-BUF during presentation".into());
         }
         println!("MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true");
+    }
+    if state.fractional_probe {
+        println!("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12");
     }
     println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_12_FRAMES_PASS=true");
     if managed_role_pixels {
