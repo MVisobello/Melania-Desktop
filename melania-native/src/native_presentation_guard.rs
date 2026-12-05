@@ -11,6 +11,10 @@
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct PresentationToken { epoch:u64 }
+impl PresentationToken {
+    /// Distinct is insufficient: an even older token is not a fresh lease.
+    pub(crate) fn is_newer_than(self,previous:Self)->bool {self.epoch>previous.epoch}
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum PresentationPhase { Cold, Active, Revoked }
