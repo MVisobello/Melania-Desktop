@@ -2944,6 +2944,61 @@ pub fn verify_recovered_scene_offscreen(
     Ok(())
 }
 
+/// Render the same HiDPI texture once for each side of a desktop seam.
+/// Both output-local targets are real GBM buffers, but are never scanned out.
+/// Distinct source halves and boundary samples catch an unclipped source
+/// stretch, a dropped edge pixel or incorrect 150% destination geometry.
+pub fn verify_mixed_dpi_seam_offscreen(
+    card:DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::output_scale::{OutputScale120,ScaledOutput};
+    guard()?;
+    let gbm=GbmDevice::new(card)?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING));
+    let display=unsafe {EGLDisplay::new(gbm)}?;
+    let context=EGLContext::new(&display)?;
+    let mut renderer=unsafe {GlesRenderer::new(context)}?;
+    let red=[0x25u8,0x44,0xd1,255];
+    let blue=[0xc9u8,0x64,0x20,255];
+    let mut source=Vec::with_capacity(96*48*4);
+    for _ in 0..48 {
+        for x in 0..96 {
+            source.extend_from_slice(if x<48 {&red}else{&blue});
+        }
+    }
+    let texture=renderer.import_memory(&source,Fourcc::Xrgb8888,(96,48).into(),false)?;
+    let windows=[LogicalGpuWindow{texture:&texture,x:-32,y:32,width:64,height:32}];
+    let background=[0,0,0];
+    let outputs=[
+        (1,-128,128,96,120,[(95,background),(97,[0xd1,0x44,0x25]),(127,[0xd1,0x44,0x25])]),
+        (2,0,192,144,180,[(0,[0x20,0x64,0xc9]),(46,[0x20,0x64,0xc9]),(48,background)]),
+    ];
+    for (id,logical_x,physical_width,physical_height,numerator,samples) in outputs {
+        guard()?;
+        let output=ScaledOutput{id,logical_x,logical_y:0,physical_width,physical_height,
+            scale:OutputScale120::new(numerator)
+                .map_err(|error|format!("offscreen mixed DPI scale: {error:?}"))?};
+        let size=(physical_width as i32,physical_height as i32);
+        let mut buffer=allocator.create_buffer(physical_width,physical_height,
+            Fourcc::Abgr8888,&[Modifier::Linear])?;
+        let mut target=renderer.bind(&mut buffer)?;
+        let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+        frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+        draw_logical_output_scene(&mut frame,output,&windows)?;
+        frame.finish()?.wait()?;
+        for (x,wanted) in samples {
+            let actual=sample_direct_gpu_pixel(&mut renderer,x,size.1/2)?;
+            if !actual.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
+                return Err(format!("mixed DPI output {id} pixel {x}: {actual:?} expected {wanted:?}").into());
+            }
+        }
+        guard()?;
+        println!("MELANIA_NATIVE_MIXED_DPI_SEAM_OUTPUT_PIXELS id={id} scale120={numerator}");
+    }
+    println!("MELANIA_NATIVE_MIXED_DPI_OFFSCREEN_SEAM_PIXELS_PASS=true");
+    Ok(())
+}
+
 /// Copy a retained image into an independently allocated compositor-owned
 /// GBM DMA-BUF. The destination must be newly allocated, never alias a
 /// client buffer or the active scanout. A completed GPU fence is mandatory.
