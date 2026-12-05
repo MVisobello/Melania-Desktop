@@ -4,6 +4,7 @@ on:
     paths:
       - melania-native/src/native_system_sleep.rs
       - melania-native/src/native_logind_sleep.rs
+      - melania-native/src/native_sleep_dispatch.rs
       - melania-native/src/bin/melania-native-logind-sleep-evidence.rs
       - melania-native/src/bin/melania-native-sleep-evidence.rs
       - scripts/run-qemu-native-sleep-evidence.sh
