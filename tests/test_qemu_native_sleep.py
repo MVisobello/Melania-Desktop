@@ -14,8 +14,8 @@ spec.loader.exec_module(wake)
 RECEIPT = [
     "MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true",
     "MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=4163219210",
-    "[  208.479016] PM: suspend entry (deep)",
-    "[  208.689440] PM: suspend exit",
+    "MELANIA_QEMU_KERNEL_PM_RECEIPT=[  208.479016] PM: suspend entry (deep)",
+    "MELANIA_QEMU_KERNEL_PM_RECEIPT=[  208.689440] PM: suspend exit",
     "MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
     "MELANIA_NATIVE_SESSION_READY=false",
     "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
@@ -34,6 +34,13 @@ class GuestReceiptTests(unittest.TestCase):
         ))
         with self.assertRaises(RuntimeError):
             wake.guest_receipt_complete([x.replace("4163219210", "999999999") for x in RECEIPT])
+
+    def test_live_kernel_trace_cannot_replace_or_duplicate_the_verified_readout(self):
+        live = [line.split("=", 1)[1] for line in RECEIPT[2:4]]
+        self.assertTrue(wake.guest_receipt_complete(RECEIPT[:1] + live + RECEIPT[1:]))
+        self.assertFalse(wake.guest_receipt_complete(RECEIPT[:1] + live + RECEIPT[1:2] + RECEIPT[4:]))
+        with self.assertRaises(RuntimeError):
+            wake.guest_receipt_complete(RECEIPT[:4] + RECEIPT[2:4] + RECEIPT[4:])
 
     def test_logind_mode_requires_ordered_delay_and_signals(self):
         logind = [
@@ -61,6 +68,8 @@ class GuestReceiptTests(unittest.TestCase):
             "MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector=36",
             "MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector=36",
             "MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true",
+            "MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
+            "MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true",
             "MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true",
             "MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
         ]
@@ -80,6 +89,14 @@ class GuestReceiptTests(unittest.TestCase):
         wrong_connector = [line.replace("ACK=2 connector=36", "ACK=2 connector=37") for line in lines]
         with self.assertRaises(RuntimeError):
             wake.guest_receipt_complete(wrong_connector, require_bridge=True)
+
+    def test_protected_ppm_must_be_full_size_and_all_visible_pixels_black(self):
+        image = b"P6\n1280 800\n255\n" + bytes(1280 * 800 * 3)
+        wake.require_all_black_ppm(image)
+        with self.assertRaises(ValueError):
+            wake.require_all_black_ppm(image[:-1])
+        with self.assertRaises(ValueError):
+            wake.require_all_black_ppm(image[:-1] + b"\x01")
 
     def test_rejects_repeated_reordered_and_failed_receipts(self):
         for lines in (

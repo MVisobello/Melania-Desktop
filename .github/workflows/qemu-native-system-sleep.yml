@@ -14,6 +14,11 @@ on:
       - tests/test_qemu_native_sleep.py
       - .github/workflows/qemu-native-system-sleep.yml
   workflow_dispatch:
+    inputs:
+      legacy_noble_bridge:
+        description: Include the experimental Ubuntu 24.04/QEMU 8.2 graphics comparison
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -24,8 +29,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [kernel, logind, bridge]
-    runs-on: ubuntu-24.04
+        # Current required Noble kernel/logind coverage stays in the gate.
+        # The independent graphics gate uses Forky on maintained QEMU/OVMF.
+        # QEMU 8.2's inactive display is reproducible with a strict manual
+        # comparison; it is not evidence of a working protected scanout.
+        source: ${{ fromJSON(inputs.legacy_noble_bridge && '["kernel","logind","bridge"]' || '["kernel","logind"]') }}
+        image: [noble]
+        include:
+          # Compare the same strict pixel proof on a guest with the
+          # upstream virtio-gpu suspend/resume hooks.
+          - source: bridge
+            image: forky
+          - source: logind
+            image: forky
+    # Both Forky guests stopped logging at ACPI S3 entry on QEMU 8.2, even
+    # without a compositor. Compare with the maintained newer QEMU/OVMF
+    # packages while leaving the Noble controls on their original host.
+    runs-on: ${{ matrix.image == 'forky' && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -37,10 +57,12 @@ jobs:
           bash -n scripts/run-qemu-native-sleep-evidence.sh
           python3 -m unittest discover -s tests -p test_qemu_native_sleep.py
           sudo apt-get update
+          firmware=ovmf
+          if [[ "${{ matrix.image }}" == forky ]]; then firmware=ovmf-generic; fi
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
-            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+            qemu-system-x86 qemu-utils "$firmware" cloud-image-utils genisoimage curl
           cargo test -p melania-native --lib native_system_sleep::tests
           cargo build -p melania-native --bin melania-native-sleep-evidence \
             --bin melania-native-logind-sleep-evidence \
@@ -50,10 +72,11 @@ jobs:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-system-sleep
           MELANIA_QEMU_SLEEP_SOURCE: ${{ matrix.source }}
+          MELANIA_QEMU_SLEEP_IMAGE: ${{ matrix.image }}
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-${{ matrix.source }}-suspend-evidence
+          name: native-${{ matrix.source }}-${{ matrix.image }}-suspend-evidence
           path: reports/qemu-system-sleep/
           if-no-files-found: warn

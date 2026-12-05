@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 
-def qmp(path: Path, request: str):
+def qmp(path: Path, request: str, arguments: dict | None = None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(5)
         conn.connect(str(path))
@@ -19,7 +19,10 @@ def qmp(path: Path, request: str):
             if "QMP" not in json.loads(wire.readline()):
                 raise RuntimeError("no QEMU monitor greeting")
             for command in ("qmp_capabilities", request):
-                wire.write((json.dumps({"execute": command}) + "\n").encode())
+                payload = {"execute": command}
+                if command == request and arguments is not None:
+                    payload["arguments"] = arguments
+                wire.write((json.dumps(payload) + "\n").encode())
                 for _ in range(40):
                     reply = json.loads(wire.readline())
                     if "error" in reply:
@@ -62,11 +65,13 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector=[1-9][0-9]*",
             r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector=[1-9][0-9]*",
             r"MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true",
+            r"MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
+            r"MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true",
             r"MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true",
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
         ) if require_bridge else (r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",)),
-        r".*PM: suspend entry \(deep\)",
-        r".*PM: suspend exit",
+        r"MELANIA_QEMU_KERNEL_PM_RECEIPT=.*PM: suspend entry \(deep\)",
+        r"MELANIA_QEMU_KERNEL_PM_RECEIPT=.*PM: suspend exit",
         *((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge else ()),
         r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
         r"MELANIA_NATIVE_SESSION_READY=false",
@@ -104,6 +109,60 @@ def wait_for_guest_receipt(
     raise TimeoutError("no complete guest suspend receipt after wake")
 
 
+def require_all_black_ppm(data: bytes) -> None:
+    header = re.match(rb"P6\s+(1280)\s+(800)\s+255\s", data)
+    if not header:
+        raise ValueError("QMP protected scanout is not a 1280x800 PPM")
+    pixels = memoryview(data)[header.end():]
+    if len(pixels) != 1280 * 800 * 3 or any(pixels):
+        raise ValueError("QMP protected scanout has missing or non-black visible pixels")
+
+
+def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path) -> None:
+    deadline = time.monotonic() + 16
+    while time.monotonic() < deadline:
+        lines = serial.read_text(errors="replace").splitlines()
+        if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=",
+                                "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=")) for line in lines):
+            raise RuntimeError("guest ended before independent protected scanout capture")
+        if "MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true" in lines:
+            raise RuntimeError("QMP capture missed the protected scanout")
+        if "MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true" in lines:
+            break
+        time.sleep(0.10)
+    else:
+        raise TimeoutError("guest did not hold protected scanout for QMP")
+    # The guest waits on a private virtio serial port, so a newer console
+    # or a splash cannot silently replace the protected image in this test.
+    if barrier.parent != qmp_path.parent or not barrier.is_socket():
+        raise RuntimeError("missing private protected capture barrier socket")
+    for attempt in range(10):
+        qmp(qmp_path, "screendump", {
+            "filename": str(output), "format": "ppm", "device": "sleep-gpu", "head": 0,
+        })
+        try:
+            require_all_black_ppm(output.read_bytes())
+            break
+        except ValueError:
+            if attempt == 9:
+                raise
+            time.sleep(0.10)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        conn.connect(str(barrier))
+        conn.sendall(b"B")
+        ack_deadline = time.monotonic() + 4
+        while time.monotonic() < ack_deadline:
+            if "MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true" in serial.read_text(
+                errors="replace"
+            ).splitlines():
+                break
+            time.sleep(0.08)
+        else:
+            raise TimeoutError("guest did not acknowledge the protected screenshot")
+    print("MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--qmp", type=Path, required=True)
@@ -112,7 +171,11 @@ def main() -> None:
     proof = parser.add_mutually_exclusive_group()
     proof.add_argument("--require-logind", action="store_true")
     proof.add_argument("--require-bridge", action="store_true")
+    parser.add_argument("--screen-socket", type=Path)
+    parser.add_argument("--screen-report", type=Path)
     args = parser.parse_args()
+    if args.require_bridge != (args.screen_socket is not None and args.screen_report is not None):
+        parser.error("bridge proof requires both protected screenshot flags")
     if os.environ.get("MELANIA_QEMU_NATIVE_VM") != "YES_DISPOSABLE_QEMU":
         parser.error("disposable QEMU opt-in required")
     deadline = time.monotonic() + args.timeout
@@ -143,6 +206,16 @@ def main() -> None:
             break
         time.sleep(0.15)
     else:
+        if args.require_bridge:
+            # This is troubleshooting evidence only; never confuse it
+            # with a post-resume protected screenshot or send the barrier.
+            try:
+                qmp(args.qmp, "screendump", {
+                    "filename": str(args.screen_report.resolve() / "before-suspend-failure.ppm"),
+                    "format": "ppm", "device": "sleep-gpu", "head": 0,
+                })
+            except (OSError, RuntimeError, ValueError) as error:
+                print(f"QMP pre-suspend diagnostic capture failed: {error}", flush=True)
         raise TimeoutError("QEMU did not enter confirmed ACPI S3")
     print("MELANIA_QEMU_ACPI_S3_SUSPENDED=true", flush=True)
     time.sleep(4.0)
@@ -155,6 +228,9 @@ def main() -> None:
             raise TimeoutError("QEMU did not resume after wake request")
         time.sleep(0.15)
     print("MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true", flush=True)
+    if args.require_bridge:
+        capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
+                               args.screen_report.resolve() / "protected-wake.ppm")
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind, args.require_bridge)
     if state() != "running":
         raise RuntimeError("guest no longer running after suspend receipt")

@@ -6334,6 +6334,33 @@ fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,
     }).collect()
 }
 
+/// Keep the diagnostic's second protected scanout live until an independent
+/// QMP observer has sampled it. The byte is a test barrier, not authority to
+/// authenticate or awaken a session. No such device is opened in normal use.
+fn wait_for_qemu_sleep_capture()->Result<(),Box<dyn Error>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut proof=fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
+        .open("/dev/virtio-ports/org.melania.qemu.sleep-proof")?;
+    println!("MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true");
+    std::io::stdout().flush()?;
+    let end=Instant::now()+Duration::from_secs(8);
+    let mut bytes=[0u8;2];
+    loop {
+        match proof.read(&mut bytes) {
+            Ok(1) if bytes[0]==b'B'=>break,
+            Ok(0)=>{},
+            Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock |
+                                     std::io::ErrorKind::Interrupted)=>{},
+            Ok(_)=>return Err("unexpected QEMU sleep capture barrier payload".into()),
+            Err(e)=>return Err(e.into()),
+        }
+        if Instant::now()>=end {return Err("QEMU protected capture barrier timed out".into());}
+        std::thread::park_timeout(Duration::from_millis(15));
+    }
+    println!("MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true");
+    Ok(())
+}
+
 /// Only two idle test clients may cross the preparation boundary. Their
 /// ordinary input and frames remain suspended after wake; only a separate
 /// fresh, protected scanout may run.
@@ -7513,6 +7540,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 return Err("a protected wake frame authorized ordinary input".into());
                             }
                             println!("MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true");
+                            wait_for_qemu_sleep_capture()?;
                             Ok(())
                         })?;
                         owner.verify_identity()?;

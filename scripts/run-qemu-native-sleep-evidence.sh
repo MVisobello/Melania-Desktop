@@ -9,9 +9,11 @@ if [[ "${MELANIA_QEMU_NATIVE_VM:-}" != YES_DISPOSABLE_QEMU ]]; then
 fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_mode="${MELANIA_QEMU_SLEEP_SOURCE:-kernel}"
+guest_image="${MELANIA_QEMU_SLEEP_IMAGE:-noble}"
 qmp_flags=()
 vm_options=(-vga none -net none)
 payload_files=()
+vm_cpu=max
 vm_timeout=520
 wake_timeout=465
 case "$source_mode" in
@@ -26,7 +28,10 @@ case "$source_mode" in
     [[ -x "$client" ]] || { echo "Build the real SHM client first" >&2; exit 78; }
     qmp_flags+=(--require-bridge)
     # Dedicated VM only: user-mode networking is needed for Ubuntu libs.
-    vm_options=(-vga virtio -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
+    # Do not route the S3 pixel proof through the legacy VGA wrapper.
+    # QEMU issue #2520 shows an inactive display after wake with -vga virtio.
+    vm_options=(-vga none -device virtio-gpu-pci,id=sleep-gpu,max_outputs=1
+                -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
     vm_timeout=960
     wake_timeout=900
     ;;
@@ -38,14 +43,62 @@ mkdir -p "$report"
 report="$(realpath "$report")"
 work="$(mktemp -d -t melania-qemu-sleep-XXXXXXXX)"
 wake_pid=''
-trap '[[ -z "$wake_pid" ]] || kill -TERM "$wake_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+vm_pid=''
+trap 'for pid in "$wake_pid" "$vm_pid"; do
+        [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
+      done
+      rm -rf "$work"' EXIT
 cd "$work"
-base=https://cloud-images.ubuntu.com/noble/current
-name=noble-server-cloudimg-amd64.img
-curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/SHA256SUMS" -o sums
+case "$guest_image" in
+  noble)
+    base=https://cloud-images.ubuntu.com/noble/current
+    name=noble-server-cloudimg-amd64.img
+    algorithm=sha256
+    ;;
+  forky)
+    if [[ "$source_mode" == logind ]]; then
+      # Keep the PCI devices, CPU, firmware and D-Bus request the same
+      # as the compositor run, but never start a Wayland server or open DRM.
+      vm_options=(-vga none -device virtio-gpu-pci,id=sleep-gpu,max_outputs=1
+                  -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
+      vm_timeout=960
+      wake_timeout=900
+    elif [[ "$source_mode" != bridge ]]; then
+      echo 'Forky comparison requires logind or bridge mode' >&2; exit 78
+    fi
+    base=https://cloud.debian.org/images/cloud/forky/daily/latest
+    name=debian-14-generic-amd64-daily.qcow2
+    algorithm=sha512
+    # Debian's llvmpipe guest crashed at an AVX2 gather during the
+    # first GL finish, before S3. Vary only the emulated CPU feature
+    # for this comparison; keep llvmpipe, GBM, and every pixel gate.
+    vm_cpu=max,avx2=off
+    # The BIOS boot froze at GRUB's "Loading Linux" before serial
+    # userspace was reachable. Use the same image's UEFI boot path.
+    [[ -r /usr/share/OVMF/OVMF_CODE_4M.fd && -r /usr/share/OVMF/OVMF_VARS_4M.fd ]] ||
+      { echo 'Debian guest requires the OVMF firmware files' >&2; exit 78; }
+    cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/OVMF_VARS.fd"
+    vm_options+=(-drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd
+                 -drive "if=pflash,unit=1,format=raw,file=$work/OVMF_VARS.fd")
+    ;;
+  *) echo 'Unknown disposable guest image' >&2; exit 78 ;;
+esac
+if [[ "$source_mode" == bridge || "$guest_image" == forky ]]; then
+  screen_socket="$work/sleep-proof.sock"
+  vm_options+=(-device virtio-serial-pci,id=sleep-proof-bus
+               -chardev "socket,id=sleep-proof,path=$screen_socket,server=on,wait=off"
+               -device virtserialport,bus=sleep-proof-bus.0,chardev=sleep-proof,name=org.melania.qemu.sleep-proof)
+  if [[ "$source_mode" == bridge ]]; then
+    qmp_flags+=(--screen-socket "$screen_socket" --screen-report "$report")
+  fi
+fi
+curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/${algorithm^^}SUMS" -o sums
 curl --retry 3 --connect-timeout 15 --max-time 300 -fsSL "$base/$name" -o "$name"
-awk -v name="$name" '$2==name || $2=="*"name {print $1"  "name; n++} END{exit n!=1}' sums > verify.sha256
-sha256sum -c verify.sha256
+awk -v name="$name" '$2==name || $2=="*"name {print $1"  "name; n++} END{exit n!=1}' sums > verified-image.digest
+"${algorithm}sum" -c verified-image.digest
+cp verified-image.digest "$report/image.digest"
+printf 'guest=%s\ncpu=%s\n' "$guest_image" "$vm_cpu" > "$report/vm-config.txt"
+qemu-system-x86_64 --version >> "$report/vm-config.txt"
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$name" overlay.qcow2
 qemu-img resize -q overlay.qcow2 +2G
 cat > guest.sh <<'GUEST'
@@ -63,11 +116,14 @@ grep -qw mem /sys/power/state && grep -qw deep /sys/power/mem_sleep || fail miss
 printf '%s\n' deep > /sys/power/mem_sleep || fail cannot_select_deep_suspend
 grep -Fq '[deep]' /sys/power/mem_sleep || fail wrong_system_sleep_mode
 boot_id="$(cat /proc/sys/kernel/random/boot_id)"
+log "MELANIA_QEMU_SYSTEM_SLEEP_KERNEL=$(uname -r)"
 work="$(mktemp -d -t melania-guest-sleep-XXXXXXXX)"
 observer=''
 client_pid=''
+relay_pid=''
 cleanup() {
   [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
+  [[ -z "$relay_pid" ]] || kill -TERM "$relay_pid" 2>/dev/null || true
   [[ -z "$observer" ]] || kill -TERM "$observer" 2>/dev/null || true
   if [[ -s "$work/client.log" ]]; then cat "$work/client.log" > /dev/ttyS0; fi
   if [[ -s "$work/clock.log" && ! -f "$work/server_log_reported" ]]; then
@@ -78,6 +134,16 @@ cleanup() {
 trap cleanup EXIT
 source_mode="$(cat /mnt/melania-native-sleep/sleep-source)"
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
+if [[ "$(cat /mnt/melania-native-sleep/sleep-image)" == forky ]]; then
+  # Only in the disposable comparison guests. Keep serial alive through
+  # device resume so we can see where the kernel stops, independently of QMP.
+  [[ ! -w /sys/module/printk/parameters/console_suspend ]] ||
+    printf '%s\n' N > /sys/module/printk/parameters/console_suspend
+  [[ ! -w /sys/power/pm_debug_messages ]] ||
+    printf '%s\n' 1 > /sys/power/pm_debug_messages
+  [[ ! -w /sys/power/pm_print_times ]] ||
+    printf '%s\n' 1 > /sys/power/pm_print_times
+fi
 ready_marker=MELANIA_NATIVE_SLEEP_EVIDENCE_WATCHING=true
 if [[ "$source_mode" == bridge ]]; then
   [[ "$(id -u)" == 0 ]] || fail missing_guest_root
@@ -88,6 +154,18 @@ if [[ "$source_mode" == bridge ]]; then
   export XDG_RUNTIME_DIR=/run/melania-native-qemu
   install -d -m 0700 "$XDG_RUNTIME_DIR"
   unset WAYLAND_DISPLAY DISPLAY
+  for _ in $(seq 1 50); do
+    [[ -c /dev/virtio-ports/org.melania.qemu.sleep-proof ]] && break
+    sleep .1
+  done
+  [[ -c /dev/virtio-ports/org.melania.qemu.sleep-proof ]] || fail missing_protected_capture_device
+  # The host must sample the black framebuffer while it is still visible.
+  # Relay complete lines live in bridge mode; do not dump them again later.
+  mkfifo -m 0600 "$work/bridge.log.pipe"
+  tee "$work/clock.log" < "$work/bridge.log.pipe" > /dev/ttyS0 &
+  relay_pid=$!
+  : > "$work/server_log_reported"
+  log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
   LIBSEAT_BACKEND=seatd MELANIA_KMS_TEST_ONLY=YES_QEMU_VM MELANIA_EXPERIMENTAL_SEAT=1 \
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
@@ -97,10 +175,11 @@ if [[ "$source_mode" == bridge ]]; then
   MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_QEMU_SLEEP_QUIESCE=YES_DISPOSABLE_QEMU \
     timeout --signal=TERM --kill-after=3s 45s /mnt/melania-native-sleep/probe \
-      --experimental-wayland-seat < /dev/tty1 > "$work/clock.log" 2>&1 &
+      --experimental-wayland-seat < /dev/tty1 > "$work/bridge.log.pipe" 2>&1 &
   observer=$!
   socket=''
   for _ in $(seq 1 200); do
+    [[ -f "$work/clock.log" ]] || { sleep .05; continue; }
     socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$work/clock.log" | head -n 1)"
     [[ -n "$socket" ]] && break
     kill -0 "$observer" 2>/dev/null || break
@@ -125,7 +204,7 @@ for _ in $(seq 1 150); do
   sleep .1
 done
 grep -Fqx "$ready_marker" "$work/clock.log" || fail clock_probe_not_ready
-log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
+if [[ "$source_mode" != bridge ]]; then log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'; fi
 # Kernel ACPI S3, not a VT change or a host VM freeze. The isolated
 # private QMP observer checks the "suspended" state before waking it.
 if [[ "$source_mode" != kernel ]]; then
@@ -137,15 +216,23 @@ fi
 status=0
 wait "$observer" || status=$?
 observer=''
-cat "$work/clock.log" > /dev/ttyS0
-: > "$work/server_log_reported"
+if [[ "$source_mode" == bridge ]]; then
+  wait "$relay_pid" || fail bridge_live_log_relay
+  relay_pid=''
+else
+  cat "$work/clock.log" > /dev/ttyS0
+  : > "$work/server_log_reported"
+fi
 ((status==0)) || fail "no_confirmed_sleep_gap_exit_$status"
 [[ "$(cat /proc/sys/kernel/random/boot_id)" == "$boot_id" ]] || fail guest_rebooted
 dmesg --color=never | grep -E 'PM: suspend (entry|exit)' > "$work/kernel-sleep.log" || fail power_log_missing
-cat "$work/kernel-sleep.log" > /dev/ttyS0
-awk '/PM: suspend entry \(deep\)/ {entered=NR}
-     /PM: suspend exit/ {if (entered && NR>entered) complete++}
-     END{exit complete!=1}' "$work/kernel-sleep.log" || fail no_matching_suspend_resume
+# Tag the actual post-wake dmesg readout. Live printk also emits the same
+# lines before ordinary userspace resumes; never mix the two sources.
+awk 'NR==1 && /PM: suspend entry \(deep\)$/ {entered=1}
+     NR==2 && /PM: suspend exit$/ {exited=1}
+     END{exit !(NR==2 && entered && exited)}' "$work/kernel-sleep.log" ||
+  fail no_matching_suspend_resume
+sed 's/^/MELANIA_QEMU_KERNEL_PM_RECEIPT=/' "$work/kernel-sleep.log" > /dev/ttyS0
 if [[ "$source_mode" == bridge ]]; then
   [[ "$(grep -Fxc 'MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=1 window=A' "$work/client.log")" == 1 &&
      "$(grep -Fxc 'MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=2 window=B' "$work/client.log")" == 1 ]] ||
@@ -164,11 +251,12 @@ log 'MELANIA_NATIVE_SESSION_READY=false'
 GUEST
 cp "$binary" probe
 printf '%s\n' "$source_mode" > sleep-source
+printf '%s\n' "$guest_image" > sleep-image
 if [[ "$source_mode" == bridge ]]; then
   cp "$client" client
   payload_files+=(client)
 fi
-genisoimage -quiet -rock -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source "${payload_files[@]}"
+genisoimage -quiet -rock -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image "${payload_files[@]}"
 printf '%s\n' '#cloud-config' > user-data
 if [[ "$source_mode" == bridge ]]; then
   cat >> user-data <<'PACKAGES'
@@ -200,28 +288,53 @@ python3 "$root/scripts/wake-qemu-native-sleep.py" \
   --qmp "$work/wake-qmp.sock" --serial "$serial" --timeout "$wake_timeout" "${qmp_flags[@]}" \
   > "$report/qmp-wake.log" 2>&1 &
 wake_pid=$!
-status=0
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" qemu-system-x86_64 \
-  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 2048 \
+  -nodefaults -machine q35,accel=tcg -cpu "$vm_cpu" -smp 2 -m 2048 \
   -display none "${vm_options[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/wake-qmp.sock,server=on,wait=off" \
   -global ICH9-LPC.disable_s3=0 -rtc base=utc,clock=host \
   -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
   -drive if=none,file=seed.iso,id=seed,format=raw,media=cdrom -device scsi-cd,drive=seed \
-  -drive if=none,file=payload.iso,id=payload,format=raw,media=cdrom -device scsi-cd,drive=payload || status=$?
+  -drive if=none,file=payload.iso,id=payload,format=raw,media=cdrom -device scsi-cd,drive=payload &
+vm_pid=$!
+# Reap both jobs. A failed observer must not leave the disposable VM
+# running until its global timeout, but its original error stays in the log.
+first=''
+first_status=0
+wait -n -p first "$wake_pid" "$vm_pid" || first_status=$?
+status=0
 wake_status=0
-if ((status!=0)); then kill -TERM "$wake_pid" 2>/dev/null || true; fi
-wait "$wake_pid" || wake_status=$?
+if [[ "${first:-}" == "$wake_pid" ]]; then
+  wake_pid=''
+  wake_status=$first_status
+  if ((wake_status!=0)); then kill -TERM "$vm_pid" 2>/dev/null || true; fi
+  wait "$vm_pid" || status=$?
+elif [[ "${first:-}" == "$vm_pid" ]]; then
+  vm_pid=''
+  status=$first_status
+  if ((status!=0)); then kill -TERM "$wake_pid" 2>/dev/null || true; fi
+  wait "$wake_pid" || wake_status=$?
+else
+  printf '%s\n' 'Could not identify completed QEMU sleep job' >&2
+  exit 1
+fi
 wake_pid=''
+vm_pid=''
 cat "$report/qmp-wake.log"
 sed 's/\r$//' "$serial" > "$report/serial.normalized.log"
 cat "$report/serial.normalized.log"
-((status==0)) || { printf 'Disposable QEMU exited %s\n' "$status" >&2; exit 1; }
-((wake_status==0)) || { printf 'QMP wake observer exited %s\n' "$wake_status" >&2; exit 1; }
+((wake_status==0 && status==0)) || {
+  printf 'QEMU sleep test failed (VM=%s, observer=%s)\n' "$status" "$wake_status" >&2
+  exit 1
+}
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_SUSPENDED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_POST_RESUME_TEARDOWN=true' "$report/qmp-wake.log"
+if [[ "$source_mode" == bridge ]]; then
+  grep -Fqx 'MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
+  [[ -s "$report/protected-wake.ppm" ]]
+fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
   { echo 'Guest kernel panicked' >&2; exit 1; }
 for marker in 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true' \
