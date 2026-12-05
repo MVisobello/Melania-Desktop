@@ -68,20 +68,20 @@ class NativeAtomicOutputTest(unittest.TestCase):
         step = GBM.split("fn qemu_roundtrip_retained_mode_frame(", 1)[1].split(
             "/// Render retained, desktop-global logical textures", 1)[0]
         apply = step.index("let active=read_live(candidate,candidate_mode)?")
-        draw = step.index("render_non_front(slot,None)?;")
+        draw = step.index("render_non_front(Some(slot),None)?;")
         stable = step.index("read_live(candidate,candidate_mode)?", draw)
         flip = step.index("card.page_flip(active.crtc,next,PageFlipFlags::EVENT,None)?")
         self.assertLess(apply, draw)
         self.assertLess(draw, stable)
         self.assertLess(stable, flip)
-        self.assertIn("1=>draw(next_bo,fresh)", GBM)
+        self.assertIn("Some(1)=>draw(next_bo,&layout,(w,h),fresh)", GBM)
         self.assertIn("apply<draw && draw<flip && drawn==flipped && front==applied", GUEST)
 
     def test_repeat_render_targets_previous_front_only_after_client_observation(self):
         step = GBM.split("fn qemu_roundtrip_retained_mode_frame(", 1)[1]
         seen = step.index("MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED")
         select = step.index("candidate_back_slot(&candidates,&live.original_fb)", seen)
-        draw = step.index("render_non_front(slot,Some(&fresh))?;", select)
+        draw = step.index("render_non_front(Some(slot),Some(&fresh))?;", select)
         flip = step.index("card.page_flip(live.crtc,repaint", draw)
         wait = step.index("wait_for_kms_page_flip_routed", flip)
         verified = step.index("let repainted=read_live(repaint,candidate_mode)?", wait)
@@ -110,7 +110,7 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("parked_callback=callbacks.pop()", bridge)
         self.assertIn("candidate_presented!=Some(receipt.repainted)", bridge)
         self.assertIn("surface.frame(&qh,LiveCandidateCallback)", client)
-        self.assertIn("present<callback && callback<client && client<live && live<restore", GUEST)
+        self.assertIn("present<callback && callback<client && client<live && live<rb && rb<restore", GUEST)
         presented = GBM.index("let repainted=read_live(repaint,candidate_mode)?")
         notice = GBM.index("ModeTransitionNotice::ClientPresented", presented)
         confirmed = GBM.index("if acknowledged!=epoch", notice)

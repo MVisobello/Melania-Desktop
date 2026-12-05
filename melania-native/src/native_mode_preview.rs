@@ -239,7 +239,7 @@ impl<M:Eq> ModeRoundtripReceipt<M> {
     /// DRM events. The boot inventory pins full timing and route but NOT
     /// the console FB: that is replaced by the verified live swapchain.
     pub fn matches_session(&self,epoch:Option<PresentationToken>,route:[u32;3],
-        initial_timing:&M)->bool {
+        initial_timing:&M,restore_fb:u32)->bool {
         epoch==Some(self.epoch) && route.iter().all(|id|*id!=0) &&
             self.before.route==route && self.applied.route==route &&
             self.before.framebuffer!=0 && self.applied.framebuffer!=0 &&
@@ -250,7 +250,10 @@ impl<M:Eq> ModeRoundtripReceipt<M> {
             self.continued.timing==self.applied.timing && self.continued.framebuffer!=0 &&
             self.continued.framebuffer!=self.applied.framebuffer &&
             self.continued.framebuffer!=self.before.framebuffer && self.repainted==self.applied &&
-            self.restored==self.before
+            restore_fb!=0 && restore_fb!=self.before.framebuffer &&
+            restore_fb!=self.applied.framebuffer && restore_fb!=self.continued.framebuffer &&
+            self.restored.framebuffer==restore_fb && self.restored.route==route &&
+            self.restored.timing==self.before.timing && self.restored.orientation==self.before.orientation
     }
 }
 /// Worker-only channel for the disposable embedded roundtrip. Only
@@ -258,7 +261,7 @@ impl<M:Eq> ModeRoundtripReceipt<M> {
 /// It never acknowledges an ordinary in-flight frame or releases its buffer.
 pub enum ModeTransitionNotice<M> {
     Candidate{epoch:PresentationToken,before:ModeReadback<M>,visible:ModeReadback<M>,
-        layout:crate::retained_gpu_layout::RetainedGpuLayout},
+        restore_fb:u32,layout:crate::retained_gpu_layout::RetainedGpuLayout},
     ClientPresented{epoch:PresentationToken,visible:ModeReadback<M>,
         observed:std::sync::mpsc::SyncSender<PresentationToken>},
     Restored(ModeRoundtripReceipt<M>),
@@ -289,29 +292,32 @@ mod tests {
         let mut receipt=ModeRoundtripReceipt{epoch:lease.presentation,before,
             applied:ModeReadback{framebuffer:33,timing:2,..before},
             continued:ModeReadback{framebuffer:34,timing:2,..before},
-            repainted:ModeReadback{framebuffer:33,timing:2,..before},restored:before};
-        assert!(receipt.matches_session(owner.ticket(true),[12,19,23],&1));
-        assert!(!receipt.matches_session(owner.ticket(false),[12,19,23],&1));
-        assert!(!receipt.matches_session(owner.ticket(true),[12,19,24],&1));
-        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&2));
+            repainted:ModeReadback{framebuffer:33,timing:2,..before},
+            restored:ModeReadback{framebuffer:35,..before}};
+        assert!(receipt.matches_session(owner.ticket(true),[12,19,23],&1,35));
+        assert!(!receipt.matches_session(owner.ticket(false),[12,19,23],&1,35));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,24],&1,35));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&2,35));
         receipt.restored.framebuffer=99;
-        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1,35));
         receipt.restored=before;
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1,35));
+        receipt.restored.framebuffer=35;
         receipt.applied.framebuffer=32;
-        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1,35));
         receipt.applied.framebuffer=33;
         receipt.continued.framebuffer=33;
-        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1,35));
         receipt.continued.framebuffer=34;
         receipt.continued.timing=1;
-        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1,35));
         receipt.continued.timing=2;
         receipt.repainted.framebuffer=34;
-        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1,35));
         receipt.repainted=receipt.applied;
         owner.revoke();
         owner.arm_fresh_lease(true).unwrap();
-        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1));
+        assert!(!receipt.matches_session(owner.ticket(true),[12,19,23],&1,35));
     }
 
     fn guard()->(NativePresentationGuard,ModePreviewEpoch) {
