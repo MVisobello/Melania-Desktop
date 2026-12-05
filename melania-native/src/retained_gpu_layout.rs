@@ -620,6 +620,20 @@ impl ConfirmedShmRecovery {
         Ok(())
     }
 
+    /// Recheck both the Wayland-owned layout and the immutable backing at
+    /// the handoff boundary. Matching cached pixels alone cannot establish
+    /// that the current live windows are still in the same scene.
+    pub fn validate_live_renderer_replay(
+        &self,live:&RetainedGpuLayout,plan:&ConfirmedShmReplay,
+    )->Result<(),&'static str> {
+        if live.viewport()!=plan.layout.viewport() ||
+           live.bottom_to_top().ne(plan.layout.bottom_to_top()) ||
+           live.bottom_to_top().any(|(slot,_)|live.is_visible(slot)!=plan.layout.is_visible(slot)) {
+            return Err("live layout changed since confirmed SHM replay was staged");
+        }
+        self.validate_renderer_replay(plan)
+    }
+
     /// Prepare reversible geometry from a fully confirmed SHM scene.
     /// No pixel data is copied; both layouts retain the same immutable
     /// sources, including hidden windows. Do not start a preview if an
@@ -764,6 +778,11 @@ mod confirmed_shm_tests {
         assert!(cache.prepare_renderer_replay(&live).is_err());
         cache.sync_layout(&live).unwrap();
         let plan=cache.prepare_renderer_replay(&live).unwrap();
+        cache.validate_live_renderer_replay(&live,&plan).unwrap();
+        let mut moved=live.clone();
+        moved.move_to(1,604,440).unwrap();
+        assert_eq!(cache.validate_live_renderer_replay(&moved,&plan),
+            Err("live layout changed since confirmed SHM replay was staged"));
         cache.validate_renderer_replay(&plan).unwrap();
         let (snapshot,rebuilt)=plan.into_parts();
         assert_eq!(rebuilt.bottom_to_top().map(|(slot,_)|slot).collect::<Vec<_>>(),[5,7,1]);

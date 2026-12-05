@@ -7015,6 +7015,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut sleep_ready=false;
     let mut sleep_epoch:Option<SleepEpoch>=None;
     let mut sleep_retired_route=None;
+    // No KMS authorization lives in this snapshot. Pin the exact host
+    // Wayland resources and immutable confirmed SHM, never old EGL handles.
+    let mut sleep_retained_pair:Option<(SleepEpoch,Vec<(u64,WlSurface)>,
+        melania_native::retained_gpu_layout::ConfirmedShmReplay)>=None;
     let sleep_inbox=std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
 
     let mut vt_clients=Vec::new();
@@ -7342,6 +7346,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         integrated_thread.take().ok_or("sleep lost GPU presenter")?.join()
                             .map_err(|_|"GPU presenter panicked before sleep")?
                             .map_err(|e|format!("pre-sleep KMS rollback failed: {e}"))?;
+                        let roles=vt_live_shm_roles(&state,2,true)?;
+                        let plan={
+                            let cache=recovery.lock().map_err(|_|"sleep SHM backing poisoned")?;
+                            cache.prepare_renderer_replay(&state.direct_gpu_layout)?
+                        };
+                        sleep_retained_pair=Some((epoch,roles,plan));
+                        println!("MELANIA_NATIVE_SLEEP_RETAINED_SHM_STAGED=2");
                         let mut owner=integrated_drm.take().ok_or("sleep missing DRM lease")?;
                         // DrmDeviceFd's last Drop can release DRM master even
                         // while libseat still owns its open FD. Consume the
@@ -7404,6 +7415,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             }
                             println!("MELANIA_NATIVE_SLEEP_PROTECTED_RECEIPT_CONSUMED=true");
                             println!("MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true");
+                            let (staged_epoch,roles,plan)=sleep_retained_pair.take()
+                                .ok_or("protected wake lacks the pre-sleep SHM scene")?;
+                            if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
+                                return Err("protected wake has different live Wayland roles".into());
+                            }
+                            {
+                                let cache=recovery.lock().map_err(|_|"wake SHM backing poisoned")?;
+                                cache.validate_live_renderer_replay(&state.direct_gpu_layout,&plan)?;
+                            }
+                            // The old application scene is retained, not
+                            // rendered. Report no pixels or buffer content.
+                            println!("MELANIA_NATIVE_SLEEP_PROTECTED_RETAINED_SHM_MATCHED=2");
                             wait_for_qemu_sleep_capture()?;
                             Ok(())
                         })?;
