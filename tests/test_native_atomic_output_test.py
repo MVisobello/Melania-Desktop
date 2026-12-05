@@ -104,6 +104,21 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("pub<copy && copy<seen", GUEST)
         self.assertIn("seen<pixels && pixels<redraw", GUEST)
 
+    def test_candidate_callback_is_separate_and_requires_a_real_scanout_echo(self):
+        bridge = (ROOT / "melania-native/src/wayland_bridge.rs").read_text()
+        client = (ROOT / "melania-native/src/bin/qemu-continuous-two-windows.rs").read_text()
+        self.assertIn("parked_callback=callbacks.pop()", bridge)
+        self.assertIn("candidate_presented!=Some(receipt.repainted)", bridge)
+        self.assertIn("surface.frame(&qh,LiveCandidateCallback)", client)
+        self.assertIn("present<callback && callback<client && client<live && live<restore", GUEST)
+        presented = GBM.index("let repainted=read_live(repaint,candidate_mode)?")
+        notice = GBM.index("ModeTransitionNotice::ClientPresented", presented)
+        confirmed = GBM.index("if acknowledged!=epoch", notice)
+        restore = GBM.index("atomic::apply_qemu_mode", confirmed)
+        self.assertLess(presented, notice)
+        self.assertLess(notice, confirmed)
+        self.assertLess(confirmed, restore)
+
     def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):
         preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]
         self.assertLess(preview.index("atomic::apply_qemu_mode"), preview.index("let shown_at="))

@@ -2768,6 +2768,19 @@ fn qemu_roundtrip_retained_mode_frame(
         guard()?;
         let repainted=read_live(repaint,candidate_mode)?;
         println!("MELANIA_NATIVE_RETAINED_MODE_REPEAT_PRESENT fb={} vblank={vblank}",u32::from(repaint));
+        let (observed,client_reply)=std::sync::mpsc::sync_channel(1);
+        notices.try_send(ModeTransitionNotice::ClientPresented{
+            epoch,visible:snapshot(repainted,candidate_mode),observed,
+        }).map_err(|_|"missing exact candidate client presentation notice")?;
+        let acknowledged=receive_gpu_update_guarded(&client_reply,
+            Instant::now()+Duration::from_secs(5),||{
+                guard().map_err(std::io::Error::other)?;
+                read_live(repaint,candidate_mode)
+                    .map_err(|error|std::io::Error::other(error.to_string()))?;
+                Ok(())
+            })?;
+        if acknowledged!=epoch {return Err("candidate callback observed in another epoch".into());}
+        println!("MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true");
         let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:repainted,owned_framebuffer:before.original_fb},
             before_mode,&mut guard)?;
         guard()?;

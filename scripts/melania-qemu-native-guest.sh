@@ -676,6 +676,9 @@ run_direct_shm_only_probe() (
       /^MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_PIXELS_MATCH=true$/ {pixels=NR; k++}
       /^MELANIA_NATIVE_RETAINED_MODE_REPEAT_RENDER fb=[1-9][0-9]* front=[1-9][0-9]*$/ {redraw=NR; repeat=$2; repeatfront=$3; sub(/^front=/,"fb=",repeatfront); h++}
       /^MELANIA_NATIVE_RETAINED_MODE_REPEAT_PRESENT fb=[1-9][0-9]* vblank=[0-9]+$/ {present=NR; presented=$2; j++}
+      /^MELANIA_NATIVE_WAYLAND_CANDIDATE_FRAME_CALLBACK=true$/ {callback=NR; n++}
+      /^MELANIA_NATIVE_CANDIDATE_CALLBACK_CLIENT_CONFIRMED=true$/ {client=NR; o++}
+      /^MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true$/ {live=NR; q++}
       /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
       /^MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true$/ {pass=NR; p++}
       /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2$/ {ack=NR; f++}
@@ -683,7 +686,8 @@ run_direct_shm_only_probe() (
                   apply<draw && draw<flip && drawn==flipped && front==applied &&
                   applied!=restored && applied!=flipped && flipped!=restored &&
                   test<apply && apply<flip && flip<restore && restore<pass && pass<ack &&
-                  flip<pub && c==1 && k==1 && pub<copy && copy<seen && h==1 && j==1 && seen<pixels && pixels<redraw && redraw<present && present<restore &&
+                  flip<pub && c==1 && k==1 && pub<copy && copy<seen && h==1 && j==1 && seen<pixels && pixels<redraw && redraw<present && n==1 && o==1 && q==1 &&
+                  present<callback && callback<client && client<live && live<restore &&
                   repeat==applied && repeatfront==flipped && presented==repeat)}
     ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
     [[ "$(grep -Fxc 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$dir/server.log")" == 1 ]] ||
@@ -691,6 +695,7 @@ run_direct_shm_only_probe() (
     local live_refresh
     live_refresh="$(sed -n 's/^MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz=//p' "$dir/server.log")"
     grep -Fqx 'MELANIA_QEMU_WL_OUTPUT_CANDIDATE_CLIENT_COMMIT=true' "$dir/client.log" &&
+    grep -Fqx 'MELANIA_QEMU_CANDIDATE_CALLBACK_WHILE_CURRENT=true' "$dir/client.log" &&
     grep -Fqx "MELANIA_QEMU_WL_OUTPUT_LIVE_CANDIDATE=1024x768 refresh_millihz=$live_refresh" "$dir/client.log" &&
     grep -Fqx "MELANIA_QEMU_WL_OUTPUT_LIVE_RESTORED=1280x800 refresh_millihz=$refresh" "$dir/client.log" ||
       fatal 'direct_SHM_live_wl_output_modes_not_observed'

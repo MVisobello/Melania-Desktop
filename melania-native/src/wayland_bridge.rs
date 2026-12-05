@@ -38,7 +38,7 @@ use smithay::{
         input::{self as libinput, DeviceCapability, Libinput},
         wayland_server::{
             backend::{ClientData,ClientId,DisconnectReason,ObjectId},
-            protocol::{wl_buffer,wl_surface::WlSurface,wl_seat,wl_output::WlOutput},
+            protocol::{wl_buffer,wl_callback::WlCallback,wl_surface::WlSurface,wl_seat,wl_output::WlOutput},
             Client, Display, DisplayHandle, Resource, ListeningSocket,
         },
     },
@@ -212,6 +212,8 @@ struct BridgeState {
     // to the typed presenter channel when the common queue activates.
     candidate_copy:Option<(PresentationToken,std::sync::mpsc::SyncSender<
         melania_native::native_mode_preview::QemuModeClientFrame>)>,
+    candidate_callback:Option<(PresentationToken,WlSurface,WlCallback)>,
+    candidate_observed:Option<(PresentationToken,WlSurface,std::sync::mpsc::SyncSender<PresentationToken>)>,
     direct_gpu_shm_waiting:Vec<(wl_buffer::WlBuffer,melania_native::owned_shm::RetainedShmPixels)>,
     direct_gpu_shm_inflight:Option<wl_buffer::WlBuffer>,
     direct_gpu_layout:RetainedGpuLayout,
@@ -3677,6 +3679,27 @@ impl CompositorHandler for BridgeState {
             let assignment=with_states(surface,|states|{
                 states.cached_state.get::<SurfaceAttributes>().current().buffer.take()
             });
+            // The test client answers its candidate callback with a
+            // bufferless commit on the same live role. Do not treat this
+            // as damage, a new frame, or an ordinary reply.
+            if assignment.is_none() &&
+                self.candidate_observed.as_ref().is_some_and(|(_,role,_)|role==surface) {
+                let (epoch,_,observed)=self.candidate_observed.take().expect("checked observer");
+                let callbacks_empty=with_states(surface,|states|{
+                    states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks.is_empty()
+                });
+                if !callbacks_empty || self.continuous_frame_count!=1 ||
+                    self.continuous_presentation_token!=Some(epoch) ||
+                    self.native_presentation_guard.ticket(self.lifecycle.seat_active())!=Some(epoch) {
+                    self.continuous_submission_failure.record("stale candidate callback echo".into());
+                    return;
+                }
+                println!("MELANIA_NATIVE_CANDIDATE_CALLBACK_CLIENT_CONFIRMED=true");
+                if observed.try_send(epoch).is_err() {
+                    self.continuous_submission_failure.record("candidate callback echo channel closed".into());
+                }
+                return;
+            }
             if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
                 // This QEMU path still composites wl_shm on the CPU. A
                 // successful EGL DMA-BUF *creation* is not yet a kernel
@@ -3734,10 +3757,17 @@ impl CompositorHandler for BridgeState {
                     buffer.release();
                     match copied {
                         Ok(Ok(source)) if source.is_opaque() && source.dimensions()==(360,224)=>{
-                            // Log the completed copy before making it available
-                            // to the worker, which may wake before try_send returns.
-                            println!("MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_COPIED=true");
-                            if sender.try_send((token,source)).is_ok() {return;}
+                            let mut callbacks=with_states(surface,|states|{
+                                std::mem::take(&mut states.cached_state.get::<SurfaceAttributes>()
+                                    .current().frame_callbacks)
+                            });
+                            if callbacks.len()==1 && self.candidate_callback.is_none() {
+                                self.candidate_callback=callbacks.pop().map(|callback|(token,surface.clone(),callback));
+                                // The worker may wake before try_send returns.
+                                println!("MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_COPIED=true");
+                                if sender.try_send((token,source)).is_ok() {return;}
+                                self.candidate_callback.take();
+                            }
                         }
                         _=>{},
                     }
@@ -6096,7 +6126,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         explicit_sync_error:None,explicit_release_count:0,
         client_dmabuf_renderer:None,
         client_dmabuf_imports:Vec::new(),
-        direct_gpu_sender:None,direct_gpu_pending:None,candidate_copy:None,
+        direct_gpu_sender:None,direct_gpu_pending:None,candidate_copy:None,candidate_callback:None,candidate_observed:None,
         direct_gpu_clients:Default::default(),
         direct_gpu_shm_waiting:Vec::new(),direct_gpu_shm_inflight:None,
         direct_gpu_slots:Default::default(),direct_gpu_removal_inflight:None,
@@ -6776,6 +6806,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut mode_roundtrip_rx=None;
     let mut candidate_tx=None;
     let mut published_mode_candidate=None;
+    let mut candidate_presented=None;
+    let mut parked_callback:Option<(WlSurface,WlCallback)>=None;
     let mut restored_mode_seen=false;
     let mode_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
         .as_deref()==Ok("YES_DISPOSABLE_QEMU");
@@ -7332,21 +7364,70 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     // Experiment shows wl_output while the DRM mode really
                     // is active. Worker still holds the ordinary frame 2
                     // ACK; interactive layout changes are a separate step.
+                    let role=state.known_window_surfaces.get(2).cloned()
+                        .ok_or("missing inflight B surface for candidate")?;
+                    if state.continuous_frame_count!=1 ||
+                        state.continuous_presentation_token!=Some(epoch) ||
+                        state.continuous_inflight.as_ref().is_none_or(|(_,clients)|
+                            !clients.iter().any(|(surface,_)|surface==&role)) {
+                        return Err("candidate receipt without a matching in-flight B frame".into());
+                    }
+                    // Protect the older callback from being accidentally
+                    // attached to the new commit on this same surface.
+                    let mut callbacks=with_states(&role,|states|{
+                        std::mem::take(&mut states.cached_state.get::<SurfaceAttributes>()
+                            .current().frame_callbacks)
+                    });
+                    if callbacks.len()!=1 {return Err("missing single ordinary B callback".into());}
+                    parked_callback=callbacks.pop().map(|callback|(role,callback));
                     state.output.change_current_state(Some(Mode{
                         size:(i32::from(key.width),i32::from(key.height)).into(),
                         refresh:i32::try_from(key.refresh_millihz)?,
                     }),None,None,None);
                     state.candidate_copy=Some((epoch,candidate_tx.take()
                         .ok_or("missing one-use candidate commit lane")?));
-                    published_mode_candidate=Some(visible);
+                    published_mode_candidate=Some((before,visible));
                     println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE=1024x768 refresh_millihz={}",key.refresh_millihz);
+                }
+                Ok(ModeTransitionNotice::ClientPresented{epoch,visible,observed})=>{
+                    let (before,announced)=published_mode_candidate
+                        .ok_or("candidate client presentation before mode announcement")?;
+                    let (commit_epoch,role,callback)=state.candidate_callback.take()
+                        .ok_or("candidate presentation without a committed callback")?;
+                    if restored_mode_seen || candidate_presented.is_some() ||
+                        state.candidate_observed.is_some() || ticket!=Some(epoch) ||
+                        commit_epoch!=epoch || state.continuous_presentation_token!=Some(epoch) ||
+                        visible.route!=*route || visible.orientation!=announced.orientation ||
+                        visible.timing!=announced.timing || visible.framebuffer==0 ||
+                        visible.framebuffer==announced.framebuffer || visible.framebuffer==before.framebuffer ||
+                        state.known_window_surfaces.get(2)!=Some(&role) || !callback.is_alive() {
+                        return Err("stale or inexact candidate client presentation".into());
+                    }
+                    state.candidate_observed=Some((epoch,role,observed));
+                    candidate_presented=Some(visible);
+                    callback.done(24);
+                    println!("MELANIA_NATIVE_WAYLAND_CANDIDATE_FRAME_CALLBACK=true");
                 }
                 Ok(ModeTransitionNotice::Restored(receipt))=>{
                     if restored_mode_seen || state.candidate_copy.is_some() ||
-                        published_mode_candidate!=Some(receipt.continued) ||
+                        state.candidate_observed.is_some() ||
+                        published_mode_candidate!=Some((receipt.before,receipt.continued)) ||
+                        candidate_presented!=Some(receipt.repainted) ||
                         !receipt.matches_session(ticket,*route,initial_timing) {
                         return Err("stale or inexact retained mode restoration receipt".into());
                     }
+                    let (role,callback)=parked_callback.take()
+                        .ok_or("missing ordinary callback after restore")?;
+                    if state.known_window_surfaces.get(2)!=Some(&role) || !callback.is_alive() {
+                        return Err("ordinary callback role lost before restore".into());
+                    }
+                    with_states(&role,|states|{
+                        let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                        let callbacks=&mut attrs.current().frame_callbacks;
+                        if !callbacks.is_empty() {return Err("unexpected B callback before restore");}
+                        callbacks.push(callback);
+                        Ok(())
+                    })?;
                     state.output.change_current_state(Some(advertised_mode),None,None,None);
                     restored_mode_seen=true;
                     println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE_RESTORED=1280x800 refresh_millihz={}",advertised_mode.refresh);

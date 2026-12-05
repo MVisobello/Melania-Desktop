@@ -202,6 +202,8 @@ if [[ "$guest_arg" == --direct-shm-only ]]; then
   grep -qxF 'MELANIA_QEMU_WL_OUTPUT_CANDIDATE_CLIENT_COMMIT=true' "$normalized"
   grep -qxF 'MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_PIXELS_MATCH=true' "$normalized"
   grep -qxE 'MELANIA_NATIVE_RETAINED_MODE_REPEAT_PRESENT fb=[1-9][0-9]* vblank=[0-9]+' "$normalized"
+  grep -qxF 'MELANIA_QEMU_CANDIDATE_CALLBACK_WHILE_CURRENT=true' "$normalized"
+  grep -qxF 'MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true' "$normalized"
   grep -qxF 'MELANIA_NATIVE_RETAINED_MODE_ROUNDTRIP_PASS=true' "$normalized"
   grep -qxF 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$normalized"
   grep -qxE 'MELANIA_QEMU_WL_OUTPUT_LIVE_CANDIDATE=1024x768 refresh_millihz=[1-9][0-9]*' "$normalized"
