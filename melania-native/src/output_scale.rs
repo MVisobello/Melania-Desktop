@@ -69,6 +69,29 @@ mod tests{
 }
 
 
+/// Convert a hit in an actually presented physical content rect to the
+/// associated viewport destination in surface-local Wayland units. This
+/// ratio includes physical rounding (e.g. 149 logical rows -> 224 px),
+/// which applying the nominal fractional scale alone would lose.
+pub fn surface_pointer_local(
+    point:(f64,f64),physical:(i32,i32,i32,i32),logical:(u32,u32),
+)->Option<(f64,f64)> {
+    use crate::output_layout::MAX_SIDE;
+    let (x,y,w,h)=physical;
+    let (lw,lh)=logical;
+    if w<=0 || h<=0 || w as u32>MAX_SIDE || h as u32>MAX_SIDE ||
+        lw==0 || lh==0 || lw>MAX_SIDE || lh>MAX_SIDE ||
+        !point.0.is_finite() || !point.1.is_finite() {return None;}
+    let dx=point.0-f64::from(x);
+    let dy=point.1-f64::from(y);
+    if dx<0.0 || dy<0.0 || dx>=f64::from(w) || dy>=f64::from(h) {return None;}
+    // Stay inside the half-open viewport even after wl_fixed quantization.
+    let axis=|value:f64,physical:i32,logical:u32| {
+        (value*f64::from(logical)/f64::from(physical)).min(f64::from(logical)-1.0/256.0)
+    };
+    Some((axis(dx,w,lw),axis(dy,h,lh)))
+}
+
 /// A physical connector mode and its separate desktop-global logical
 /// position. The logical size is rounded outward to whole Wayland units.
 /// The actual framebuffer extent is authoritative at the last pixel.
@@ -214,6 +237,20 @@ mod mixed_scale_tests {
     fn output(id:u32,x:i32,w:u32,h:u32,scale:u32)->ScaledOutput {
         ScaledOutput{id,logical_x:x,logical_y:0,physical_width:w,physical_height:h,
             scale:OutputScale120::new(scale).unwrap()}
+    }
+
+    #[test]
+    fn surface_pointer_uses_exact_rounded_viewport_ratio_not_nominal_scale() {
+        let viewport=(160,120,360,224);
+        assert_eq!(surface_pointer_local((250.0,176.0),viewport,(240,149)),Some((60.0,37.25)));
+        assert_eq!(surface_pointer_local((310.0,232.0),viewport,(240,149)),Some((100.0,74.5)));
+        let edge=surface_pointer_local((519.999,343.999),viewport,(240,149)).unwrap();
+        assert_eq!(edge,(240.0-1.0/256.0,149.0-1.0/256.0));
+        assert_eq!(surface_pointer_local((520.0,160.0),viewport,(240,149)),None);
+        assert_eq!(surface_pointer_local((160.0,344.0),viewport,(240,149)),None);
+        assert_eq!(surface_pointer_local((f64::NAN,130.0),viewport,(240,149)),None);
+        assert_eq!(surface_pointer_local((-10.0,-20.0),(-10,-20,1,1),(1,1)),Some((0.0,0.0)));
+        assert_eq!(surface_pointer_local((160.0,120.0),viewport,(0,149)),None);
     }
 
     #[test]

@@ -568,7 +568,7 @@ run_direct_shm_only_probe() (
   local server=/mnt/melania-native/melania-native
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'direct_SHM_binaries_missing'
-  local dir server_pid='' socket='' slot i window
+  local dir server_pid='' client_pid='' socket='' slot i window
   local expected_size="${1:-1280x800}" fractional="${2:-0}"
   local -a server_environment=() client_environment=()
   case "$expected_size" in
@@ -589,6 +589,7 @@ run_direct_shm_only_probe() (
     client_environment+=(MELANIA_QEMU_LIVE_MODE_CLIENT_SHM=YES_DISPOSABLE_QEMU)
   fi
   cleanup_direct_shm() {
+    [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
     [[ -z "$server_pid" ]] || kill -TERM "$server_pid" 2>/dev/null || true
     cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true
     rm -rf "$dir"
@@ -619,10 +620,42 @@ run_direct_shm_only_probe() (
   [[ -n "$socket" ]] || fatal 'direct_SHM_server_not_ready'
   # Let the bridge enter its slow wait before connecting the real client.
   sleep 1
-  MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
-  MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM WAYLAND_DISPLAY="$socket" \
-    env "${client_environment[@]}" timeout --signal=TERM --kill-after=2s 70s "$client" > "$dir/client.log" 2>&1 ||
-    fatal 'direct_SHM_Wayland_client_failed'
+  run_direct_shm_client() {
+    MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+    MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM WAYLAND_DISPLAY="$socket" \
+      env "${client_environment[@]}" timeout --signal=TERM --kill-after=2s "$1" "$client" > "$dir/client.log" 2>&1
+  }
+  if [[ "$fractional" == 1 ]]; then
+    # Relay only live receipts from the actual Wayland client; the host
+    # then injects the next virtual USB motion. A missing event cannot be
+    # replaced by a timer or guest-local synthetic coordinates.
+    local pointer_ready=0 pointer_step=0
+    relay_fractional_pointer() {
+      if ((pointer_ready==0)) && grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true' "$dir/client.log"; then
+        pointer_ready=1
+        report 'MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true'
+      fi
+      while ((pointer_step<6)) &&
+        grep -Fqx "MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP=$((pointer_step+1))" "$dir/client.log"; do
+        pointer_step=$((pointer_step+1))
+        report "MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP=$pointer_step"
+      done
+      return 0
+    }
+    run_direct_shm_client 100s &
+    client_pid=$!
+    for _ in $(seq 1 1250); do
+      relay_fractional_pointer
+      kill -0 "$client_pid" 2>/dev/null || break
+      sleep .08
+    done
+    wait "$client_pid" || fatal 'fractional_SHM_pointer_Wayland_client_failed'
+    client_pid=''
+    relay_fractional_pointer
+    ((pointer_ready==1 && pointer_step==6)) || fatal 'fractional_SHM_pointer_receipts_missing'
+  else
+    run_direct_shm_client 70s || fatal 'direct_SHM_Wayland_client_failed'
+  fi
   for _ in $(seq 1 300); do
     [[ "$(grep -c '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=' "$dir/server.log" || true)" == 2 ]] && break
     kill -0 "$server_pid" 2>/dev/null || break
@@ -730,6 +763,8 @@ run_direct_shm_only_probe() (
     grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_TWO_PREFERENCES=180,180' "$dir/client.log" &&
     grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12' "$dir/client.log" ||
       fatal 'fractional_SHM_missing_confirmed_Wayland_protocol_and_scaled_buffer'
+    grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true' "$dir/client.log" ||
+      fatal 'fractional_SHM_missing_real_pointer_local_coordinates'
     report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_FRACTIONAL_PASS=true'
   fi
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
