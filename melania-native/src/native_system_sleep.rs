@@ -169,6 +169,17 @@ impl SystemSleepGate {
         Ok(())
     }
 
+    /// One-shot QEMU wake probe. The caller receives a token for the sleep
+    /// gate only, never a presentation guard for normal Wayland admission.
+    pub fn qemu_fresh_protected_lease(
+        &mut self,epoch:SleepEpoch,revoked:&NativePresentationGuard,seat_active:bool,output:u32,
+    )->Result<PresentationToken,SleepGateError> {
+        let local=revoked.qemu_protected_successor(seat_active)
+            .map_err(|_|SleepGateError::StaleLease)?;
+        self.fresh_lease(epoch,&local,seat_active,&[output])?;
+        local.ticket(seat_active).ok_or(SleepGateError::StaleLease)
+    }
+
     /// Accept only a trusted, protected KMS receipt on the fresh route.
     /// Each currently active output must be independently covered. This
     /// does not accept a generic page-flip signal or a client buffer ACK.
@@ -266,6 +277,19 @@ mod tests {
         assert_eq!(gate.authenticated_unlock(epoch,old),Err(SleepGateError::StaleLease));
         gate.authenticated_unlock(epoch,fresh).unwrap();
         assert!(gate.allows_ordinary_input());
+    }
+
+    #[test]
+    fn protected_probe_cannot_rearm_the_live_wayland_guard() {
+        let (mut owner,old)=leased();
+        assert!(owner.qemu_protected_successor(true).is_err());
+        owner.revoke();
+        assert!(owner.qemu_protected_successor(false).is_err());
+        let separate=owner.qemu_protected_successor(true).unwrap();
+        assert!(separate.ticket(true).unwrap().is_newer_than(old));
+        assert!(owner.permanently_revoked());
+        assert!(!owner.accepts(old,true));
+        assert!(owner.ticket(true).is_none());
     }
 
     #[test]

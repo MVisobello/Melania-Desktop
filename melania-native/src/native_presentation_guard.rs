@@ -58,6 +58,14 @@ impl NativePresentationGuard {
         Ok(())
     }
 
+    /// One-shot QEMU protection probe: give the black-only presenter an
+    /// isolated newer token without ever rearming the Wayland admission guard.
+    pub(crate) fn qemu_protected_successor(&self, fresh_verified_lease:bool)->Result<Self,PresentationError> {
+        let mut protected=Self{phase:self.phase,epoch:self.epoch};
+        protected.arm_fresh_lease(fresh_verified_lease)?;
+        Ok(protected)
+    }
+
     pub fn phase(&self)->PresentationPhase {self.phase}
 
     /// A seat pause or libinput resume failure invalidates every outstanding

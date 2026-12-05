@@ -57,6 +57,11 @@ class GuestReceiptTests(unittest.TestCase):
             "MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true",
             "MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true",
             "MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=4000000000",
+            "MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true",
+            "MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector=36",
+            "MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector=36",
+            "MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true",
+            "MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true",
             "MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
         ]
         lines = (RECEIPT[:1] + bridge + RECEIPT[2:4] +
@@ -71,6 +76,10 @@ class GuestReceiptTests(unittest.TestCase):
         reordered[5], reordered[6] = reordered[6], reordered[5]
         with self.assertRaises(RuntimeError):
             wake.guest_receipt_complete(reordered, require_bridge=True)
+
+        wrong_connector = [line.replace("ACK=2 connector=36", "ACK=2 connector=37") for line in lines]
+        with self.assertRaises(RuntimeError):
+            wake.guest_receipt_complete(wrong_connector, require_bridge=True)
 
     def test_rejects_repeated_reordered_and_failed_receipts(self):
         for lines in (
