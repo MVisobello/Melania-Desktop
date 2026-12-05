@@ -9,21 +9,58 @@ GUEST = (ROOT / "scripts/melania-qemu-native-guest.sh").read_text()
 
 class NativeAtomicOutputTest(unittest.TestCase):
     def test_one_test_only_for_complete_inventory_with_exact_existing_modes(self):
+        preflight = PREFLIGHT.split('pub fn with_qemu_secondary_output(', 1)[0]
         for marker in ("before.active.len()!=targets.len()", "target.route==*route", "trial_ids.insert",
                        "route.original_fb==target.owned_framebuffer", "PlaneType::Primary",
                        'b"MODE_ID"', 'b"ACTIVE"', 'b"CRTC_ID"',
                        "AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET",
                        "verify_unchanged_scanout_epoch", "unchanged_since(&baseline)"):
-            self.assertIn(marker, PREFLIGHT)
-        test = PREFLIGHT.index("card.atomic_commit(AtomicCommitFlags::TEST_ONLY")
-        apply = PREFLIGHT.index("card.atomic_commit(AtomicCommitFlags::PAGE_FLIP_EVENT")
-        self.assertLess(test, PREFLIGHT.index("verify_unchanged_scanout_epoch", test))
-        self.assertLess(PREFLIGHT.index("verify_unchanged_scanout_epoch", test), apply)
-        self.assertEqual(PREFLIGHT.count("card.atomic_commit("), 2)
-        self.assertNotIn(".set_crtc(", PREFLIGHT)
+            self.assertIn(marker, preflight)
+        test = preflight.index("card.atomic_commit(AtomicCommitFlags::TEST_ONLY")
+        apply = preflight.index("card.atomic_commit(AtomicCommitFlags::PAGE_FLIP_EVENT")
+        self.assertLess(test, preflight.index("verify_unchanged_scanout_epoch", test))
+        self.assertLess(preflight.index("verify_unchanged_scanout_epoch", test), apply)
+        self.assertEqual(preflight.count("card.atomic_commit("), 2)
+        self.assertNotIn(".set_crtc(", preflight)
         multi = GBM.split("pub fn qemu_multi_output_gpu_frames(", 1)[1]
         self.assertLess(multi.index("test_active_targets"), multi.index("NativeMultiOutputFlips::capture"))
         self.assertIn("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs=1", GUEST)
+
+    def test_disposable_secondary_modesets_and_restores_only_the_owned_route(self):
+        fixture = PREFLIGHT.split("pub fn with_qemu_secondary_output(", 1)[1]
+        for marker in ("original.single_active()", "connector::Interface::Virtual",
+                       "info.interface_id()!=2", "before.framebuffer().is_some()",
+                       "state.possible_crtcs()", "verify_unchanged_scanout_epoch",
+                       "conn.current_encoder()!=Some(*encoder)", "crtc.framebuffer()!=Some(fb)"):
+            self.assertIn(marker, fixture)
+        try_apply = fixture.index("AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,activate")
+        apply = fixture.index("card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,activate)")
+        work = fixture.index("run(guard)")
+        try_restore = fixture.index("AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,detach")
+        restore = fixture.index("card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,detach)")
+        self.assertLess(try_apply, apply)
+        self.assertLess(apply, work)
+        self.assertLess(work, try_restore)
+        self.assertLess(try_restore, restore)
+        self.assertIn("verify_lower(false)?", fixture[restore:])
+        self.assertIn("MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU", GUEST)
+
+    def test_qemu_multi_output_keeps_one_drm_master_owner_and_real_readback(self):
+        main = (ROOT / "melania-native/src/main.rs").read_text()
+        probe = main.split("fn experimental_multi_output_gbm_kms_scanout(", 1)[1].split(
+            "\nfn ", 1
+        )[0]
+        self.assertEqual(probe.count("DrmDeviceFd::new("), 1)
+        self.assertIn("card.clone(),&mut retained_scene,guard", probe)
+        self.assertIn("NativeMultiOutputFlips::capture_qemu", GBM)
+        source = (ROOT / "melania-native/src/native_output_dispatch.rs").read_text()
+        self.assertIn("qemu_counter:false,revoked:false", source)
+        receive = source.split("fn receive_inner(", 1)[1].split("/// A scene receipt barrier", 1)[0]
+        self.assertLess(receive.index("self.router.take(route.crtc)"),
+                        receive.index("verify_original_encoder_frame_at_baseline"))
+        self.assertLess(receive.index("verify_original_encoder_frame_at_baseline"),
+                        receive.index("output.ledger.complete_vm_flip"))
+        self.assertIn("output.ledger.complete_flip(vblank)", receive)
 
     def test_candidate_owns_blob_and_tests_distinct_resolution_without_modeset(self):
         for marker in ("info.modes().contains(mode)", "blobs.create(mode)?", "blobs.close()?",

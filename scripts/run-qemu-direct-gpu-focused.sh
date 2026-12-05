@@ -69,6 +69,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_DUAL_IDLE_VT_SHM_ROUNDTRIP_PASS=true
     focused=MELANIA_QEMU_FOCUSED_DUAL_IDLE_VT_PASS=true ;;
+  dual-output)
+    guest_arg=--dual-output-only
+    vm_timeout=850
+    proof=MELANIA_NATIVE_MULTI_OUTPUT_QEMU_REACQUIRE_PASS=true
+    focused=MELANIA_QEMU_FOCUSED_DUAL_OUTPUT_PASS=true ;;
   pending-vt)
     guest_arg=--pending-vt-only
     vm_timeout=850
@@ -181,6 +186,8 @@ fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
+elif [[ "$guest_arg" == --dual-output-only ]]; then
+  display_device=(-vga none -device virtio-vga,max_outputs=2)
 fi
 set +e
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \

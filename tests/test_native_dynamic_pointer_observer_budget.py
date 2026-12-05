@@ -32,6 +32,13 @@ class DynamicPointerObserverBudget(unittest.TestCase):
             self.assertIsNotNone(budget,path)
             self.assertGreaterEqual(int(budget.group(1)),1680,path)
         self.assertIn('timeout --signal=TERM --kill-after=10s 2050s',HOST)
+    def test_late_edge_drop_and_alt_tab_input_still_observe_first_frame(self):
+        for script in ("inject-qemu-edge-drop.py", "inject-qemu-alt-tab.py"):
+            call = HOST.split(f'python3 "$root/scripts/{script}"', 1)[1].split(" 2>&1 &", 1)[0]
+            self.assertIn("--timeout 1900", call)
+        self.assertIn("MELANIA_QEMU_EDGE_DROP_REAL_CRTC_HALF_PIXELS=true", HOST)
+        self.assertIn("MELANIA_QEMU_ALT_TAB_REAL_KERNEL_CRTC_FRAME13_PIXELS=true", HOST)
+
     def test_real_qmp_input_and_crtc_pixel_proofs_are_not_optional(self):
         for marker in (
             'qmp-dynamic-pointer-input.log',

@@ -3161,13 +3161,12 @@ pub fn verify_gpu_recovery_backing_offscreen(
 /// The caller pumps libseat/udev and verifies the device identity through
 /// guard before every submission, receipt and rollback.
 pub fn qemu_multi_output_gpu_frames(
-    card_fd:OwnedFd,
+    card:DrmDeviceFd,
     scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use rustix::event::{poll,PollFd,PollFlags};
     use crate::native_output_dispatch::{NativeMultiOutputFlips,MultiOutputSceneBarrier};
-    let card=DrmDeviceFd::new(DeviceFd::from(card_fd));
     guard()?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     if topology.active.len()<2 {
@@ -3222,7 +3221,7 @@ pub fn qemu_multi_output_gpu_frames(
     ).collect::<Vec<_>>();
     let tested=crate::native_atomic_output_test::test_active_targets(&card,&trials,&mut guard)?;
     println!("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs={tested}");
-    let mut flips=NativeMultiOutputFlips::capture(&card,&swapchains)?;
+    let mut flips=NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?;
     // Exercise mixed DPI: logical positions follow scaled extents, not
     // GETCRTC framebuffer offsets. One patterned texture spans the seam.
     let mut logical=flips.scaled_layout().outputs().to_vec();

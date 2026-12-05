@@ -283,7 +283,7 @@ python3 "$root/scripts/capture-qemu-real-xdg-popup.py" \
 real_popup_capture_pid=$!
 python3 "$root/scripts/inject-qemu-alt-tab.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/alt-tab-frame13.ppm" --timeout 1350 \
+  --output "$report/alt-tab-frame13.ppm" --timeout 1900 \
   > "$report/qmp-alt-tab.log" 2>&1 &
 alt_tab_input_pid=$!
 # Hover runs after the full tab-stack stage. Slow TCG guests can finish
@@ -311,9 +311,11 @@ python3 "$root/scripts/inject-qemu-super-snap.py" \
   --out-dir "$report" --timeout 1350 \
   > "$report/qmp-super-snap.log" 2>&1 &
 snap_inject_pid=$!
+# Like Alt+Tab, Edge Drop runs after package provisioning and the long
+# GPU/GTK prelude; its first real client ACK can arrive after 1350s.
 python3 "$root/scripts/inject-qemu-edge-drop.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --out-dir "$report" --timeout 1350 \
+  --out-dir "$report" --timeout 1900 \
   > "$report/qmp-edge-drop.log" 2>&1 &
 edge_inject_pid=$!
 # Managed XDG roles run late in the genuine TCG guest (~1400 s).

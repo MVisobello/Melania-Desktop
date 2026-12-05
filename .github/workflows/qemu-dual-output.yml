@@ -1,0 +1,45 @@
+name: Melania dual virtual output KMS
+on:
+  pull_request:
+    paths:
+      - melania-native/**
+      - scripts/melania-qemu-native-guest.sh
+      - scripts/run-qemu-direct-gpu-focused.sh
+      - .github/workflows/qemu-dual-output.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  two-crtcs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile real native DRM probe
+        run: |
+          set -euo pipefail
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client
+      - name: Present and restore two real virtio scanout routes
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-dual-output
+          MELANIA_QEMU_FOCUSED_MODE: dual-output
+        run: bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-two-virtual-crtcs
+          path: reports/qemu-dual-output/
+          if-no-files-found: warn

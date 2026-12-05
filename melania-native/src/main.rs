@@ -904,6 +904,11 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         udev.device_list().map(|(id,path)|(id as u64,path.to_path_buf())));
     let path=watch.single_primary_card().map_err(|error|
         format!("multi-output primary DRM discovery: {error:?}"))?.to_path_buf();
+    let bootstrap_secondary=match env::var("MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY").as_deref() {
+        Err(env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("invalid virtual-secondary fixture opt-in".into()),
+    };
     let cycles=match env::var("MELANIA_NATIVE_VM_MULTI_OUTPUT_REACQUIRE").as_deref() {
         Err(env::VarError::NotPresent)=>1,
         Ok("YES_DISPOSABLE_QEMU")=>2,
@@ -947,8 +952,7 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
             } else {
                 original_topology=Some((routes.clone(),timings.clone()));
             }
-            drop(card);
-            melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(fd.try_clone()?,&mut retained_scene,||{
+            let mut guard=||{
                 events.dispatch(Some(Duration::ZERO),&mut valid).map_err(|error|error.to_string())?;
                 if !valid || !session.is_active() {
                     valid=false;
@@ -960,12 +964,22 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
                     return Err(error.to_string());
                 }
                 Ok(())
-            })?;
+            };
+            // Clone the Smithay owner, not its raw FD into a new owner:
+            // dropping an independent wrapper can call DROP_MASTER on
+            // this same DRM file and prevent the fixture's final detach.
+            let mut render=|guard:&mut dyn FnMut()->Result<(),String>|
+                melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(
+                    card.clone(),&mut retained_scene,guard);
+            if bootstrap_secondary {
+                melania_native::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,render)?;
+            } else {
+                render(&mut guard)?;
+            }
             events.dispatch(Some(Duration::ZERO),&mut valid)?;
             if !valid || !session.is_active() {
                 return Err("multi-output seat lost after GPU rollback".into());
             }
-            let card=DrmDeviceFd::new(DeviceFd::from(fd.try_clone()?));
             let (restored,restored_timings)=melania_native::native_output_topology::
                 inspect_stable_active_outputs_with_timings(&card)?;
             melania_native::native_output_topology::verify_unchanged_scanout_epoch(

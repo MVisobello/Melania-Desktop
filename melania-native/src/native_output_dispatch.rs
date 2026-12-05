@@ -482,6 +482,7 @@ pub struct NativeMultiOutputFlips<'card,C:ControlDevice> {
     damage: crate::damage_regions::MultiOutputDamage,
     scaled_layout: crate::output_scale::ScaledDesktopLayout,
     pending_damage: std::collections::BTreeMap<u32,crate::damage_regions::OutputDamageFrame>,
+    qemu_counter: bool,
     revoked: bool,
 }
 
@@ -534,7 +535,20 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         let crtcs=outputs.iter().map(|o|o.route.crtc).collect::<Vec<_>>();
         let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
         router.bind_active_crtcs(&crtcs)?;
-        Ok(Self{card,outputs,router,damage,scaled_layout,pending_damage:Default::default(),revoked:false})
+        Ok(Self{card,outputs,router,damage,scaled_layout,pending_damage:Default::default(),
+            qemu_counter:false,revoked:false})
+    }
+
+    /// The caller is the explicit disposable-QEMU CLI, not a login path.
+    /// VirtIO may repeat a sequence number for distinct real flip events.
+    /// Still require an armed per-CRTC event and exact new kernel scanout.
+    pub(crate) fn capture_qemu(
+        card:&'card C,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    )->Result<Self,String> {
+        let mut dispatcher=Self::capture(card,swapchains)?;
+        dispatcher.qemu_counter=true;
+        Ok(dispatcher)
     }
 
     pub fn revoked(&self)->bool { self.revoked }
@@ -777,13 +791,23 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             let route=output.route;
             let timing=output.timing;
             let Some(vblank)=self.router.take(route.crtc)? else {continue;};
-            output.ledger.complete_flip(vblank).map_err(|e|format!("output vblank: {e:?}"))?;
             if std::time::Instant::now()>=pending.deadline ||
                 !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
                     self.card,route.crtc,route.connector,route.original_encoder,pending.fb,
                     (route.width,route.height),timing.mode,timing.position,
                 )? || std::time::Instant::now()>=pending.deadline {
                 return Err("multi-output KMS completion did not match owned framebuffer or deadline".into());
+            }
+            let was_unreliable=output.ledger.unreliable_vm_counter();
+            let completion=if self.qemu_counter {
+                output.ledger.complete_vm_flip(vblank)
+            } else {
+                output.ledger.complete_flip(vblank)
+            };
+            completion.map_err(|e|format!("output vblank: {e:?}"))?;
+            if !was_unreliable && output.ledger.unreliable_vm_counter() {
+                println!("MELANIA_NATIVE_QEMU_MULTI_OUTPUT_COUNTER_REPEATED crtc={} raw={vblank}",
+                    u32::from(route.crtc));
             }
             output.front=pending.fb;
             output.pending=None;
