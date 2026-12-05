@@ -15,7 +15,7 @@ Only the private test fixture supplies a policy. See the upstream
 The isolated Rust supervisor owns a private socket and an exact child
 process. It enforces an eight-second deadline off the compositor reactor,
 denies stale results, and issues a single-use receipt bound to the current
-sleep, lock and DRM lease generations. No real session calls it yet. A
+sleep, lock, DRM lease and topology generations. No real session calls it yet. A
 future integration must invalidate this scope on any seat or output
 change, rate-limit retries, and confirm fresh desktop presentation
 before re-enabling ordinary input. A caller-reported exit status or a
@@ -28,3 +28,9 @@ does not authenticate a host account or alter host PAM configuration.
 
 CI also runs the actual Rust supervisor against the same isolated PAM
 fixture with both a wrong and the correct synthetic password.
+
+The first-frame replay gate consumes that receipt but does not restore input
+until the KMS-side fixture confirms the expected front buffer and flip for
+every route. Wrong or foreign receipts and topology changes fail closed.
+Combined CI uses PAM and two synthetic output receipts. It is not a live
+KMS repaint or an end-to-end wake and unlock test.
