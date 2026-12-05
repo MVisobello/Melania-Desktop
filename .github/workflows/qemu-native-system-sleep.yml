@@ -1,0 +1,47 @@
+name: Melania native system sleep evidence
+on:
+  pull_request:
+    paths:
+      - melania-native/src/native_system_sleep.rs
+      - melania-native/src/bin/melania-native-sleep-evidence.rs
+      - scripts/run-qemu-native-sleep-evidence.sh
+      - scripts/wake-qemu-native-sleep.py
+      - tests/test_qemu_native_sleep.py
+      - .github/workflows/qemu-native-system-sleep.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  system-sleep-clock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build native passive evidence collector
+        run: |
+          set -euo pipefail
+          bash -n scripts/run-qemu-native-sleep-evidence.sh
+          python3 -m unittest discover -s tests -p test_qemu_native_sleep.py
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+          cargo test -p melania-native --lib native_system_sleep::tests
+          cargo build -p melania-native --bin melania-native-sleep-evidence
+      - name: Require actual suspend-to-RAM and QMP wake inside disposable guest
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-system-sleep
+        run: bash scripts/run-qemu-native-sleep-evidence.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-kernel-suspend-evidence
+          path: reports/qemu-system-sleep/
+          if-no-files-found: warn
