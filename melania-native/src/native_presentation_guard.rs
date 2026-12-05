@@ -9,11 +9,31 @@
 //! revalidation of the DRM master, output configuration and framebuffer
 //! lifetime. This is NOT production KMS ownership or a native login session.
 
+use std::{num::NonZeroU64,sync::atomic::{AtomicU64,Ordering}};
+
+static NEXT_PRESENTATION_OWNER:AtomicU64=AtomicU64::new(1);
+
+pub(crate) fn fresh_generation(counter:&AtomicU64)->Option<NonZeroU64> {
+    let mut current=counter.load(Ordering::Relaxed);
+    loop {
+        let next=current.checked_add(1)?;
+        match counter.compare_exchange_weak(current,next,Ordering::Relaxed,Ordering::Relaxed) {
+            Ok(_) => return NonZeroU64::new(current),
+            Err(observed) => current=observed,
+        }
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct PresentationToken { epoch:u64 }
+pub struct PresentationToken { owner:NonZeroU64, epoch:u64, protected_only:bool }
 impl PresentationToken {
-    /// Distinct is insufficient: an even older token is not a fresh lease.
-    pub(crate) fn is_newer_than(self,previous:Self)->bool {self.epoch>previous.epoch}
+    /// An independent guard with a larger counter is still not this lease.
+    pub(crate) fn is_newer_than(self,previous:Self)->bool {
+        self.owner==previous.owner && self.epoch>previous.epoch
+    }
+    pub(crate) fn normal_generation(self)->Option<NonZeroU64> {
+        (!self.protected_only).then(||NonZeroU64::new(self.epoch)).flatten()
+    }
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -24,12 +44,14 @@ impl Default for PresentationPhase {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum PresentationError { SeatInactive, AlreadyStarted }
+pub enum PresentationError { SeatInactive, AlreadyStarted, GenerationExhausted }
 
 #[derive(Default,Debug)]
 pub struct NativePresentationGuard {
     phase:PresentationPhase,
     epoch:u64,
+    owner:Option<NonZeroU64>,
+    protected_only:bool,
 }
 
 impl NativePresentationGuard {
@@ -40,7 +62,10 @@ impl NativePresentationGuard {
             return Err(PresentationError::AlreadyStarted);
         }
         if !seat_active {return Err(PresentationError::SeatInactive);}
-        self.epoch=self.epoch.wrapping_add(1);
+        let owner=fresh_generation(&NEXT_PRESENTATION_OWNER)
+            .ok_or(PresentationError::GenerationExhausted)?;
+        self.owner=Some(owner);
+        self.epoch=1;
         self.phase=PresentationPhase::Active;
         Ok(())
     }
@@ -53,7 +78,8 @@ impl NativePresentationGuard {
             return Err(PresentationError::AlreadyStarted);
         }
         if !fresh_verified_lease {return Err(PresentationError::SeatInactive);}
-        self.epoch=self.epoch.wrapping_add(1);
+        if self.owner.is_none() {return Err(PresentationError::AlreadyStarted);}
+        self.epoch=self.epoch.checked_add(1).ok_or(PresentationError::GenerationExhausted)?;
         self.phase=PresentationPhase::Active;
         Ok(())
     }
@@ -61,7 +87,9 @@ impl NativePresentationGuard {
     /// One-shot QEMU protection probe: give the black-only presenter an
     /// isolated newer token without ever rearming the Wayland admission guard.
     pub(crate) fn qemu_protected_successor(&self, fresh_verified_lease:bool)->Result<Self,PresentationError> {
-        let mut protected=Self{phase:self.phase,epoch:self.epoch};
+        let mut protected=Self{
+            phase:self.phase,epoch:self.epoch,owner:self.owner,protected_only:true,
+        };
         protected.arm_fresh_lease(fresh_verified_lease)?;
         Ok(protected)
     }
@@ -71,7 +99,7 @@ impl NativePresentationGuard {
     /// A seat pause or libinput resume failure invalidates every outstanding
     /// worker job, whether or not the worker later reports an actual FB_ID.
     pub fn revoke(&mut self) {
-        self.epoch=self.epoch.wrapping_add(1);
+        self.epoch=self.epoch.saturating_add(1);
         self.phase=PresentationPhase::Revoked;
     }
 
@@ -79,7 +107,7 @@ impl NativePresentationGuard {
     /// enqueueing the frame. It is NOT permission to acquire DRM master.
     pub fn ticket(&self,seat_active:bool)->Option<PresentationToken> {
         (seat_active && self.phase==PresentationPhase::Active)
-            .then_some(PresentationToken{epoch:self.epoch})
+            .then_some(PresentationToken{owner:self.owner?,epoch:self.epoch,protected_only:self.protected_only})
     }
 
     /// The KMS presenter and callback path must both check the original
@@ -217,6 +245,16 @@ mod tests {
         assert_ne!(stale,fresh);
         assert!(guard.accepts(fresh,true));
         assert!(!guard.accepts(stale,true));
+    }
+
+    #[test]
+    fn presentation_generation_exhaustion_cannot_wrap_to_a_prior_owner() {
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        guard.epoch=u64::MAX-1;
+        guard.revoke();
+        assert_eq!(guard.arm_fresh_lease(true),Err(PresentationError::GenerationExhausted));
+        assert!(guard.ticket(true).is_none());
     }
 
     #[test]

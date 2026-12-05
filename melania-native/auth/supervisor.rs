@@ -9,6 +9,7 @@ use std::{
     thread::{self, JoinHandle}, time::{Duration, Instant},
 };
 
+#[path = "replay.rs"]
 pub mod replay;
 
 const VERIFIER: &str = "/usr/libexec/melania/pam-verifier";
@@ -150,6 +151,16 @@ impl WakeAuthSupervisor {
         self.issued = None;
         Instant::now() < deadline
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn isolated_receipt_for_sleep_tests(
+    supervisor:&mut WakeAuthSupervisor,scope:WakeScope,
+)->Receipt {
+    supervisor.serial+=1;
+    supervisor.issued=Some((scope,supervisor.serial,Instant::now()+DEADLINE));
+    Receipt{supervisor:supervisor.owner.clone(),scope,serial:supervisor.serial}
 }
 
 impl Drop for WakeAuthSupervisor {

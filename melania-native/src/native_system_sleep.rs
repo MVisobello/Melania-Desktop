@@ -3,8 +3,12 @@
 //! This is an admission model and read-only clock probe, not a sleep trigger,
 //! logind inhibitor, real renderer recovery or authenticated lock implementation.
 
-use crate::native_presentation_guard::{NativePresentationGuard,PresentationToken};
-use std::collections::BTreeSet;
+use crate::native_presentation_guard::{NativePresentationGuard,PresentationToken,fresh_generation};
+use crate::native_wake_auth::{Receipt,WakeAuthSupervisor,WakeScope};
+use crate::native_wake_auth::replay::{Presentation,ReplayError,ReplayGate,ReplayTicket,Route};
+use std::{collections::BTreeSet,num::NonZeroU64,sync::atomic::AtomicU64};
+
+static NEXT_WAKE_LOCK:AtomicU64=AtomicU64::new(1);
 
 const MIN_PROVEN_SLEEP_NS:i128=50_000_000;
 const MAX_BRACKET_NS:i128=100_000_000;
@@ -70,6 +74,14 @@ pub enum SleepGateError {
     InvalidOutputs,
     UnexpectedOutput,
     GenerationExhausted,
+    Replay(ReplayError),
+}
+
+#[derive(Debug)]
+struct WakeLayout {
+    generation:NonZeroU64,
+    lock:NonZeroU64,
+    routes:Vec<Route>,
 }
 
 #[derive(Debug)]
@@ -77,8 +89,10 @@ enum Phase {
     Awake,
     Preparing{old:PresentationToken,before:Option<SleepClockSample>},
     NeedLease{old:PresentationToken},
-    NeedCoverage{lease:PresentationToken,pending:BTreeSet<u32>},
-    Locked{lease:PresentationToken},
+    NeedCoverage{lease:PresentationToken,pending:BTreeSet<u32>,layout:Option<WakeLayout>},
+    Locked{lease:PresentationToken,layout:Option<WakeLayout>},
+    Replaying{lease:PresentationToken,scope:WakeScope,replay:ReplayGate},
+    Replayed{lease:PresentationToken,topology:NonZeroU64},
     Failed,
 }
 
@@ -116,7 +130,7 @@ impl SystemSleepGate {
         match self.phase {
             Phase::Preparing{old:current,..} if old==current=>return Ok(self.epoch),
             Phase::Awake=>{},
-            Phase::Locked{lease} if old==lease=>{},
+            Phase::Locked{lease,..}|Phase::Replaying{lease,..}|Phase::Replayed{lease,..} if old==lease=>{},
             _=>return Err(SleepGateError::WrongPhase),
         }
         let epoch=self.advance()?;
@@ -165,7 +179,31 @@ impl SystemSleepGate {
         if pending.len()!=outputs.len() || pending.contains(&0) {
             return Err(SleepGateError::InvalidOutputs);
         }
-        self.phase=Phase::NeedCoverage{lease,pending};
+        self.phase=Phase::NeedCoverage{lease,pending,layout:None};
+        Ok(())
+    }
+
+    /// Bind an authentication-capable wake to one backend topology.
+    /// The black-only QEMU probe intentionally calls the other admission
+    /// path and cannot later be upgraded to a normal-scene lease.
+    pub fn fresh_replay_lease(
+        &mut self,epoch:SleepEpoch,guard:&NativePresentationGuard,seat_active:bool,
+        topology:NonZeroU64,routes:&[Route],
+    )->Result<(),SleepGateError> {
+        if routes.is_empty() || routes.len()>crate::output_layout::MAX_LAYOUT_OUTPUTS ||
+            routes.iter().map(|r|r.crtc).collect::<BTreeSet<_>>().len()!=routes.len() {
+            return Err(SleepGateError::InvalidOutputs);
+        }
+        let lease=guard.ticket(seat_active)
+            .filter(|t|t.normal_generation().is_some()).ok_or(SleepGateError::StaleLease)?;
+        let lock=fresh_generation(&NEXT_WAKE_LOCK).ok_or(SleepGateError::GenerationExhausted)?;
+        let connectors=routes.iter().map(|r|r.connector.get()).collect::<Vec<_>>();
+        self.fresh_lease(epoch,guard,seat_active,&connectors)?;
+        let Phase::NeedCoverage{lease:expected,layout,..}=&mut self.phase else {
+            return Err(SleepGateError::WrongPhase);
+        };
+        if *expected!=lease {return Err(SleepGateError::StaleLease);}
+        *layout=Some(WakeLayout{generation:topology,lock,routes:routes.to_vec()});
         Ok(())
     }
 
@@ -187,22 +225,96 @@ impl SystemSleepGate {
         &mut self,epoch:SleepEpoch,lease:PresentationToken,connector:u32,
     )->Result<bool,SleepGateError> {
         if self.epoch!=epoch {return Err(SleepGateError::StaleEpoch);}
-        let Phase::NeedCoverage{lease:expected,pending}=&mut self.phase else {
+        let Phase::NeedCoverage{lease:expected,pending,layout}=&mut self.phase else {
             return Err(SleepGateError::WrongPhase);
         };
         if *expected!=lease {return Err(SleepGateError::StaleLease);}
         if !pending.remove(&connector) {return Err(SleepGateError::UnexpectedOutput);}
         if pending.is_empty() {
-            self.phase=Phase::Locked{lease};
+            self.phase=Phase::Locked{lease,layout:layout.take()};
             return Ok(true);
         }
         Ok(false)
     }
 
-    // There is intentionally no Locked -> Awake transition. Lease and
-    // coverage establish presentation provenance, not authentication.
-    // Once a trusted local authenticator exists, retain this barrier until
-    // synchronized replay has been verified on every freshly active output.
+    /// Only after all protected outputs are confirmed. The compositor must
+    /// own the supervisor and pass its independently observed topology epoch.
+    pub fn wake_auth_scope(
+        &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+    )->Result<WakeScope,SleepGateError> {
+        let Phase::Locked{lease,layout:Some(layout)}=&self.phase else {
+            return Err(SleepGateError::WrongPhase);
+        };
+        if !guard.accepts(*lease,seat_active) || layout.generation!=topology {
+            self.fail_closed();
+            return Err(SleepGateError::StaleLease);
+        }
+        Ok(WakeScope {
+            sleep:NonZeroU64::new(self.epoch.0).ok_or(SleepGateError::StaleEpoch)?,
+            lock:layout.lock,
+            lease:lease.normal_generation().ok_or(SleepGateError::StaleLease)?,
+            topology,
+        })
+    }
+
+    pub fn begin_authenticated_replay(
+        &mut self,supervisor:&mut WakeAuthSupervisor,receipt:Receipt,
+        guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+    )->Result<(),SleepGateError> {
+        let scope=self.wake_auth_scope(guard,seat_active,topology)?;
+        let Phase::Locked{lease,layout:Some(layout)}=&self.phase else {
+            return Err(SleepGateError::WrongPhase);
+        };
+        let replay=ReplayGate::begin(supervisor,receipt,scope,&layout.routes)
+            .map_err(SleepGateError::Replay)?;
+        self.phase=Phase::Replaying{lease:*lease,scope,replay};
+        Ok(())
+    }
+
+    fn replay_current(
+        &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+    )->Result<(PresentationToken,WakeScope),SleepGateError> {
+        let Phase::Replaying{lease,scope,..}=&self.phase else {return Err(SleepGateError::WrongPhase);};
+        if !guard.accepts(*lease,seat_active) || scope.topology!=topology {
+            self.fail_closed();
+            return Err(SleepGateError::StaleLease);
+        }
+        Ok((*lease,*scope))
+    }
+
+    /// Backend-only admission before submitting real normal-scene scanout.
+    pub fn queue_replay_frame(
+        &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+        frame:Presentation,
+    )->Result<ReplayTicket,SleepGateError> {
+        let (_,scope)=self.replay_current(guard,seat_active,topology)?;
+        let Phase::Replaying{replay,..}=&mut self.phase else {return Err(SleepGateError::WrongPhase);};
+        replay.queue(scope,frame).map_err(SleepGateError::Replay)
+    }
+
+    /// Backend-only evidence after matching DRM page-flip and actual readback.
+    /// Even the final receipt does not re-arm an unrelated Wayland input gate.
+    pub fn confirm_replay_frame(
+        &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+        ticket:ReplayTicket,readback:Presentation,
+    )->Result<bool,SleepGateError> {
+        let (lease,scope)=self.replay_current(guard,seat_active,topology)?;
+        let Phase::Replaying{replay,..}=&mut self.phase else {return Err(SleepGateError::WrongPhase);};
+        let done=replay.confirm(scope,ticket,readback).map_err(SleepGateError::Replay)?;
+        if done { self.phase=Phase::Replayed{lease,topology}; }
+        Ok(done)
+    }
+
+    /// The separate Wayland admission path can use this only while the same
+    /// active seat and backend topology are still current.
+    pub fn permits_replayed_input(
+        &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+    )->bool {
+        let Phase::Replayed{lease,topology:expected}=&self.phase else {return false;};
+        let permitted=guard.accepts(*lease,seat_active) && *expected==topology;
+        if !permitted {self.fail_closed();}
+        permitted
+    }
 
     /// Lose authority on ambiguous subscription, connector or lease
     /// changes. A new complete native startup is required; no stale locks
@@ -295,6 +407,92 @@ mod tests {
         assert_eq!(gate.confirmed_protected_output(second,second_wake,19),Ok(false));
         assert_eq!(gate.confirmed_protected_output(second,second_wake,45),Ok(true));
         assert!(!gate.allows_ordinary_input());
+    }
+
+    fn outputs()->[Route;2] {
+        let route=|connector,crtc|Route{
+            connector:std::num::NonZeroU32::new(connector).unwrap(),
+            crtc:std::num::NonZeroU32::new(crtc).unwrap(),
+            mode:NonZeroU64::MIN,
+        };
+        [route(19,81),route(45,82)]
+    }
+
+    fn presented(route:Route,fb:u32)->Presentation {
+        Presentation{route,front:std::num::NonZeroU32::new(fb).unwrap(),flip:NonZeroU64::MIN}
+    }
+
+    fn protected_replay_fixture()->(SystemSleepGate,NativePresentationGuard,WakeScope) {
+        let (mut owner,old)=leased();
+        let mut gate=SystemSleepGate::default();
+        let epoch=gate.preparing(old,None).unwrap();
+        gate.resumed(epoch,None).unwrap();
+        owner.revoke();
+        owner.arm_fresh_lease(true).unwrap();
+        let lease=owner.ticket(true).unwrap();
+        let generation=NonZeroU64::MIN;
+        gate.fresh_replay_lease(epoch,&owner,true,generation,&outputs()).unwrap();
+        assert_eq!(gate.wake_auth_scope(&owner,true,generation),Err(SleepGateError::WrongPhase));
+        assert_eq!(gate.confirmed_protected_output(epoch,lease,19),Ok(false));
+        assert_eq!(gate.wake_auth_scope(&owner,true,generation),Err(SleepGateError::WrongPhase));
+        assert_eq!(gate.confirmed_protected_output(epoch,lease,45),Ok(true));
+        let scope=gate.wake_auth_scope(&owner,true,generation).unwrap();
+        (gate,owner,scope)
+    }
+
+    #[test]
+    fn protected_coverage_and_authentication_still_require_every_first_frame() {
+        let (mut gate,mut owner,scope)=protected_replay_fixture();
+        let mut auth=WakeAuthSupervisor::default();
+        let receipt=crate::native_wake_auth::isolated_receipt_for_sleep_tests(&mut auth,scope);
+        gate.begin_authenticated_replay(&mut auth,receipt,&owner,true,scope.topology).unwrap();
+        assert!(!gate.permits_replayed_input(&owner,true,scope.topology));
+        let [a,b]=outputs();
+        let frame=presented(a,90);
+        let receipt=gate.queue_replay_frame(&owner,true,scope.topology,frame).unwrap();
+        assert!(!gate.confirm_replay_frame(&owner,true,scope.topology,receipt,frame).unwrap());
+        assert!(!gate.permits_replayed_input(&owner,true,scope.topology));
+        let frame=presented(b,91);
+        let receipt=gate.queue_replay_frame(&owner,true,scope.topology,frame).unwrap();
+        assert!(gate.confirm_replay_frame(&owner,true,scope.topology,receipt,frame).unwrap());
+        assert!(!gate.allows_ordinary_input());
+        assert!(gate.permits_replayed_input(&owner,true,scope.topology));
+        owner.revoke();
+        assert!(!gate.permits_replayed_input(&owner,false,scope.topology));
+        owner.arm_fresh_lease(true).unwrap();
+        assert!(!gate.permits_replayed_input(&owner,true,scope.topology));
+    }
+
+    #[test]
+    fn foreign_lease_and_changed_topology_cannot_start_authenticated_replay() {
+        let (mut gate,owner,scope)=protected_replay_fixture();
+        let (mut other,_)=leased();
+        other.revoke();
+        other.arm_fresh_lease(true).unwrap(); // same ordinal, different owner
+        assert_eq!(gate.wake_auth_scope(&other,true,scope.topology),Err(SleepGateError::StaleLease));
+        assert_eq!(gate.wake_auth_scope(&owner,true,scope.topology),Err(SleepGateError::WrongPhase));
+        let (mut gate,owner,scope)=protected_replay_fixture();
+        let mut auth=WakeAuthSupervisor::default();
+        let receipt=crate::native_wake_auth::isolated_receipt_for_sleep_tests(&mut auth,scope);
+        assert_eq!(gate.begin_authenticated_replay(&mut auth,receipt,&owner,true,NonZeroU64::new(2).unwrap()),
+            Err(SleepGateError::StaleLease));
+        assert!(!gate.permits_replayed_input(&owner,true,scope.topology));
+    }
+
+    #[test]
+    fn black_only_probe_cannot_be_upgraded_to_authenticated_replay() {
+        let (mut owner,old)=leased();
+        let mut gate=SystemSleepGate::default();
+        let epoch=gate.preparing(old,None).unwrap();
+        gate.resumed(epoch,None).unwrap();
+        owner.revoke();
+        let protected=owner.qemu_protected_successor(true).unwrap();
+        assert_eq!(gate.fresh_replay_lease(epoch,&protected,true,NonZeroU64::MIN,&outputs()),
+            Err(SleepGateError::StaleLease));
+        let lease=gate.qemu_fresh_protected_lease(epoch,&owner,true,19).unwrap();
+        assert_eq!(gate.confirmed_protected_output(epoch,lease,19),Ok(true));
+        assert_eq!(gate.wake_auth_scope(&protected,true,NonZeroU64::MIN),Err(SleepGateError::WrongPhase));
+        assert!(!gate.permits_replayed_input(&protected,true,NonZeroU64::MIN));
     }
 
     #[test]
