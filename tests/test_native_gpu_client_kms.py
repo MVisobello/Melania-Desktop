@@ -813,8 +813,8 @@ class RealClientDmabufToKms(unittest.TestCase):
         )
         # Allow the separate GPU session a bounded time budget, while keeping
         # the original QMP observer assertions and screenshot requirements.
-        self.assertIn("timeout --signal=TERM --kill-after=10s 2050s",HOST)
-        self.assertIn("timeout-minutes: 50",CI)
+        self.assertIn("timeout --signal=TERM --kill-after=10s 2350s",HOST)
+        self.assertIn("timeout-minutes: 60",CI)
         self.assertIn("qmp-authenticated-resize.log",HOST)
         self.assertIn("authenticated-resize-frame2.ppm",HOST)
 
