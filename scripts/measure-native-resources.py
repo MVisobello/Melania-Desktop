@@ -41,7 +41,7 @@ def engines(blobs):
 
 
 def snapshot(proc):
-    stamp = time.monotonic()
+    stamp = time.monotonic_ns()
     start, ticks = process_ticks((proc / "stat").read_text())
     memory = {"rss_kib": None, "pss_kib": None}
     try:
@@ -90,10 +90,12 @@ def main():
         started, first = snapshot(proc)
         time.sleep(args.seconds)
         stopped, last = snapshot(proc)
-        report = result(first, last, stopped - started, os.sysconf("SC_CLK_TCK"))
+        report = result(first, last, (stopped - started) / 1_000_000_000, os.sysconf("SC_CLK_TCK"))
     except (OSError, ValueError, IndexError) as error:
         parser.exit(1, f"measurement unavailable: {error}\n")
-    print(json.dumps({"pid": args.pid, "workload": args.workload, **report}, indent=2))
+    print(json.dumps({"pid": args.pid, "workload": args.workload,
+                      "clock": "CLOCK_MONOTONIC", "start_ns": started, "end_ns": stopped,
+                      **report}, indent=2))
 
 
 if __name__ == "__main__":
