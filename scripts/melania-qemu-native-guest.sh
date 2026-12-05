@@ -581,8 +581,7 @@ run_direct_shm_only_probe() (
   esac
   dir="$(mktemp -d -t melania-direct-shm-XXXXXX)"
   if [[ "$expected_size" == 1280x800 ]]; then
-    server_environment+=("MELANIA_QEMU_LIVE_MODE_OBSERVED_SOCKET=$dir/mode-seen")
-    client_environment+=("MELANIA_QEMU_LIVE_MODE_OBSERVED_SOCKET=$dir/mode-seen")
+    client_environment+=(MELANIA_QEMU_LIVE_MODE_CLIENT_SHM=YES_DISPOSABLE_QEMU)
   fi
   cleanup_direct_shm() {
     [[ -z "$server_pid" ]] || kill -TERM "$server_pid" 2>/dev/null || true
@@ -672,7 +671,9 @@ run_direct_shm_only_probe() (
       /^MELANIA_NATIVE_RETAINED_MODE_RENDERED_WHILE_ACTIVE fb=[1-9][0-9]* front=[1-9][0-9]*$/ {draw=NR; drawn=$2; front=$3; sub(/^front=/,"fb=",front); g++}
       /^MELANIA_NATIVE_RETAINED_MODE_CONTINUED=1024x768 fb=[1-9][0-9]* vblank=[0-9]+$/ {flip=NR; flipped=$2; d++}
       /^MELANIA_NATIVE_WAYLAND_LIVE_MODE=1024x768 refresh_millihz=[1-9][0-9]*$/ {pub=NR}
+      /^MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_COPIED=true$/ {copy=NR; c++}
       /^MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz=[1-9][0-9]*$/ {seen=NR}
+      /^MELANIA_NATIVE_CANDIDATE_CLIENT_SHM_PIXELS_MATCH=true$/ {pixels=NR; k++}
       /^MELANIA_NATIVE_RETAINED_MODE_REPEAT_RENDER fb=[1-9][0-9]* front=[1-9][0-9]*$/ {redraw=NR; repeat=$2; repeatfront=$3; sub(/^front=/,"fb=",repeatfront); h++}
       /^MELANIA_NATIVE_RETAINED_MODE_REPEAT_PRESENT fb=[1-9][0-9]* vblank=[0-9]+$/ {present=NR; presented=$2; j++}
       /^MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb=[1-9][0-9]* vblank=[0-9]+$/ {restore=NR; restored=$2; r++}
@@ -682,13 +683,14 @@ run_direct_shm_only_probe() (
                   apply<draw && draw<flip && drawn==flipped && front==applied &&
                   applied!=restored && applied!=flipped && flipped!=restored &&
                   test<apply && apply<flip && flip<restore && restore<pass && pass<ack &&
-                  flip<pub && pub<seen && h==1 && j==1 && seen<redraw && redraw<present && present<restore &&
+                  flip<pub && c==1 && k==1 && pub<copy && copy<seen && h==1 && j==1 && seen<pixels && pixels<redraw && redraw<present && present<restore &&
                   repeat==applied && repeatfront==flipped && presented==repeat)}
     ' "$dir/server.log" || fatal 'direct_SHM_retained_roundtrip_did_not_restore_before_client_ack'
     [[ "$(grep -Fxc 'MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true' "$dir/server.log")" == 1 ]] ||
       fatal 'direct_SHM_missing_validated_mode_receipt_in_bridge'
     local live_refresh
     live_refresh="$(sed -n 's/^MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED=1024x768 refresh_millihz=//p' "$dir/server.log")"
+    grep -Fqx 'MELANIA_QEMU_WL_OUTPUT_CANDIDATE_CLIENT_COMMIT=true' "$dir/client.log" &&
     grep -Fqx "MELANIA_QEMU_WL_OUTPUT_LIVE_CANDIDATE=1024x768 refresh_millihz=$live_refresh" "$dir/client.log" &&
     grep -Fqx "MELANIA_QEMU_WL_OUTPUT_LIVE_RESTORED=1280x800 refresh_millihz=$refresh" "$dir/client.log" ||
       fatal 'direct_SHM_live_wl_output_modes_not_observed'

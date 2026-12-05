@@ -1,5 +1,6 @@
 //! Stage 48: two independent Wayland xdg_toplevel surfaces, each retained across real KMS flips.
-//! VM-only scenario; every buffer release and callback requires a KMS ACK.
+//! VM-only scenario; ordinary frame callbacks require KMS ACK. The isolated
+//! mode-preview commit has its own copied SHM release, without a callback.
 use std::{error::Error,fs::OpenOptions,io::{Read,Write},net::Shutdown,
     os::{fd::AsFd,unix::net::UnixStream},thread,time::{Duration,Instant}};
 use wayland_client::{
@@ -34,7 +35,8 @@ struct Client {
     saw_alt_f4_close_a:bool,
     output_mode_received:bool,
     current_refresh_millihz:Option<i32>,
-    live_mode_socket:Option<std::path::PathBuf>,
+    live_mode_client_shm:bool,
+    live_mode_buffer_released:bool,
     live_mode_current:Option<(i32,i32,i32)>,
     live_mode_phase:u8,
     live_mode_error:bool,
@@ -189,12 +191,9 @@ impl Dispatch<wl_output::WlOutput,()> for Client {
                 if current {state.live_mode_current=Some((width,height,refresh));}
             }
             wl_output::Event::Done=>{
-                let Some(path)=state.live_mode_socket.as_ref() else {return;};
+                if !state.live_mode_client_shm {return;}
                 match state.live_mode_current.take() {
                     Some((1024,768,refresh)) if state.live_mode_phase==0=>{
-                        let sent=std::os::unix::net::UnixDatagram::unbound()
-                            .and_then(|socket|socket.send_to(&refresh.to_le_bytes(),path));
-                        if !matches!(sent,Ok(4)) {state.live_mode_error=true;}
                         state.live_mode_phase=1;
                         println!("MELANIA_QEMU_WL_OUTPUT_LIVE_CANDIDATE=1024x768 refresh_millihz={refresh}");
                     }
@@ -233,6 +232,15 @@ impl Dispatch<wl_buffer::WlBuffer,()> for Client {
     fn event(state: &mut Self,_:&wl_buffer::WlBuffer,event:wl_buffer::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
         if let wl_buffer::Event::Release=event {state.buffer_released=true;}
+    }
+}
+
+struct LiveCandidateBuffer;
+
+impl Dispatch<wl_buffer::WlBuffer,LiveCandidateBuffer> for Client {
+    fn event(state:&mut Self,_:&wl_buffer::WlBuffer,event:wl_buffer::Event,
+             _: &LiveCandidateBuffer,_:&Connection,_:&QueueHandle<Self>) {
+        if let wl_buffer::Event::Release=event {state.live_mode_buffer_released=true;}
     }
 }
 
@@ -280,10 +288,11 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("1024x768") if direct_shm_only=>true,
         _=>return Err("unexpected alternate SHM fixture".into()),
     };
-    if let Some(path)=std::env::var_os("MELANIA_QEMU_LIVE_MODE_OBSERVED_SOCKET") {
-        if !direct_shm_only || state.alternate_output {return Err("invalid live output observer fixture".into());}
-        state.live_mode_socket=Some(path.into());
-    }
+    state.live_mode_client_shm=match std::env::var("MELANIA_QEMU_LIVE_MODE_CLIENT_SHM").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if direct_shm_only && !state.alternate_output=>true,
+        _=>return Err("invalid live candidate SHM client fixture".into()),
+    };
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     state.alt_tab_probe=std::env::var("MELANIA_QEMU_ALT_TAB_CLIENT")
@@ -353,9 +362,13 @@ fn main()->Result<(),Box<dyn Error>> {
     // Each client owns an independent wl_shm buffer and wl_surface.
     let dynamic=std::env::var("MELANIA_QEMU_CONTINUOUS_DYNAMIC_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
+    if state.live_mode_client_shm && (dynamic || managed_role_pixels || state.tab_probe ||
+        state.alt_tab_probe || state.hover_focus_probe) {
+        return Err("candidate SHM requires the fixed two-window fixture".into());
+    }
     let vt_hold=match std::env::var("MELANIA_QEMU_PREPARED_VT_CLIENT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU") if !dynamic && !managed_role_pixels &&
+        Ok("DUAL_IDLE_LOSS_DISPOSABLE_QEMU") if !dynamic && !managed_role_pixels && !state.live_mode_client_shm &&
             !state.tab_probe && !state.alt_tab_probe && !state.hover_focus_probe=>true,
         _=>return Err("two-window VT client requires the fixed copied-SHM layout".into()),
     };
@@ -489,14 +502,41 @@ fn main()->Result<(),Box<dyn Error>> {
             if translucent {wl_shm::Format::Argb8888} else {wl_shm::Format::Xrgb8888},
             &qh,()
         );
+        let live_candidate=if index==2 && state.live_mode_client_shm {
+            let path=format!("/run/melania-native-qemu/live-candidate-client-{}.bgra",std::process::id());
+            let mut file=OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
+            std::fs::remove_file(&path)?;
+            let changed=[167u8,93,211,0].repeat(W*H);
+            file.write_all(&changed)?;
+            let candidate_pool=shm.create_pool(file.as_fd(),changed.len() as i32,&qh,());
+            let candidate_buffer=candidate_pool.create_buffer(0,W as i32,H as i32,(W*4) as i32,
+                wl_shm::Format::Xrgb8888,&qh,LiveCandidateBuffer);
+            Some((candidate_pool,candidate_buffer))
+        }else{None};
+        let mut candidate_sent=false;
         state.buffer_released=false;
         let _callback=surface.frame(&qh,());
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,client_w as i32,client_h as i32);
         surface.commit();
         let deadline=Instant::now()+Duration::from_secs(10);
-        while !state.buffer_released || state.frame_done_count<index {
+        while !state.buffer_released || state.frame_done_count<index ||
+            (live_candidate.is_some() && !state.live_mode_buffer_released) {
             queue.roundtrip(&mut state)?;
+            if let Some((_,candidate_buffer))=live_candidate.as_ref() {
+                if !candidate_sent && state.live_mode_phase==1 {
+                    if state.frame_done_count>=index {
+                        return Err("ordinary frame callback arrived before candidate commit".into());
+                    }
+                    // Ordinary wl_surface attach/damage/commit on the existing
+                    // window. No extra frame callback is requested in this proof.
+                    surface.attach(Some(candidate_buffer),0,0);
+                    surface.damage_buffer(0,0,W as i32,H as i32);
+                    surface.commit();
+                    candidate_sent=true;
+                    println!("MELANIA_QEMU_WL_OUTPUT_CANDIDATE_CLIENT_COMMIT=true");
+                }
+            }
             if Instant::now()>=deadline {
                 return Err(format!("two-window continuous real KMS frame {index} timed out").into());
             }
@@ -505,8 +545,8 @@ fn main()->Result<(),Box<dyn Error>> {
         if state.frame_done_count!=index {
             return Err("duplicate or premature Wayland callback in two-window mode".into());
         }
-        if state.live_mode_socket.is_some() &&
-            (state.live_mode_error || (index==2 && state.live_mode_phase!=2)) {
+        if state.live_mode_client_shm &&
+            (state.live_mode_error || (index==2 && (!candidate_sent || state.live_mode_phase!=2))) {
             return Err("live Wayland mode did not complete before frame 2".into());
         }
         println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED={index} window={}",
@@ -519,6 +559,10 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
+        if let Some((candidate_pool,candidate_buffer))=live_candidate {
+            candidate_buffer.destroy();
+            candidate_pool.destroy();
+        }
         if vt_hold && index==2 {
             // Keep both xdg_toplevels alive and do not send a third commit
             // until the exact retained scene has reached the fresh CRTC.

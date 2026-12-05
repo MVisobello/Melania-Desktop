@@ -68,20 +68,20 @@ class NativeAtomicOutputTest(unittest.TestCase):
         step = GBM.split("fn qemu_roundtrip_retained_mode_frame(", 1)[1].split(
             "/// Render retained, desktop-global logical textures", 1)[0]
         apply = step.index("let active=read_live(candidate,candidate_mode)?")
-        draw = step.index("render_non_front(slot)?;")
+        draw = step.index("render_non_front(slot,None)?;")
         stable = step.index("read_live(candidate,candidate_mode)?", draw)
         flip = step.index("card.page_flip(active.crtc,next,PageFlipFlags::EVENT,None)?")
         self.assertLess(apply, draw)
         self.assertLess(draw, stable)
         self.assertLess(stable, flip)
-        self.assertIn("1=>draw(next_bo)", GBM)
+        self.assertIn("1=>draw(next_bo,fresh)", GBM)
         self.assertIn("apply<draw && draw<flip && drawn==flipped && front==applied", GUEST)
 
     def test_repeat_render_targets_previous_front_only_after_client_observation(self):
         step = GBM.split("fn qemu_roundtrip_retained_mode_frame(", 1)[1]
         seen = step.index("MELANIA_NATIVE_LIVE_MODE_CLIENT_OBSERVED")
         select = step.index("candidate_back_slot(&candidates,&live.original_fb)", seen)
-        draw = step.index("render_non_front(slot)?;", select)
+        draw = step.index("render_non_front(slot,Some(&fresh))?;", select)
         flip = step.index("card.page_flip(live.crtc,repaint", draw)
         wait = step.index("wait_for_kms_page_flip_routed", flip)
         verified = step.index("let repainted=read_live(repaint,candidate_mode)?", wait)
@@ -93,6 +93,16 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertLess(wait, verified)
         self.assertLess(verified, restore)
         self.assertIn("repeat==applied && repeatfront==flipped && presented==repeat", GUEST)
+
+    def test_candidate_repaint_consumes_a_new_wayland_client_buffer_not_a_datagram(self):
+        bridge = (ROOT / "melania-native/src/wayland_bridge.rs").read_text()
+        client = (ROOT / "melania-native/src/bin/qemu-continuous-two-windows.rs").read_text()
+        self.assertIn("try_send((token,source))", bridge)
+        self.assertIn("client_epoch!=epoch", GBM)
+        self.assertIn("surface.attach(Some(candidate_buffer),0,0)", client)
+        self.assertNotIn("LIVE_MODE_OBSERVED_SOCKET", GBM+client+GUEST)
+        self.assertIn("pub<copy && copy<seen", GUEST)
+        self.assertIn("seen<pixels && pixels<redraw", GUEST)
 
     def test_isolated_preview_times_the_real_candidate_receipt_and_requires_real_rollback(self):
         preview = GBM.split("pub fn qemu_timed_mode_preview(", 1)[1].split("fn qemu_gpu_frames(", 1)[0]

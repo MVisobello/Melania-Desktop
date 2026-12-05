@@ -259,8 +259,10 @@ pub enum ModeTransitionNotice<M> {
     Candidate{epoch:PresentationToken,before:ModeReadback<M>,visible:ModeReadback<M>},
     Restored(ModeRoundtripReceipt<M>),
 }
+pub type QemuModeClientFrame=(PresentationToken,crate::owned_shm::RetainedShmPixels);
 pub type QemuModeReceiptSender=(PresentationToken,
-    std::sync::mpsc::SyncSender<ModeTransitionNotice<drm::control::Mode>>);
+    std::sync::mpsc::SyncSender<ModeTransitionNotice<drm::control::Mode>>,
+    std::sync::mpsc::Receiver<QemuModeClientFrame>);
 
 #[cfg(test)]
 mod tests {
