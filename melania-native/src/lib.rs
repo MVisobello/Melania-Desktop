@@ -58,6 +58,7 @@ pub mod native_drm_node_identity;
 pub mod native_drm_master;
 pub mod native_gpu_watch;
 pub mod native_output_dispatch;
+pub mod native_surface_output_wire;
 pub mod native_mode_preview;
 pub mod native_mode_preview_ipc;
 pub mod native_atomic_output_test;
