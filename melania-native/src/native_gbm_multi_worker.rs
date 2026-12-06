@@ -260,7 +260,7 @@ fn preflight_qemu_live_scene(
     let (layout,viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&labels)?;
     let candidate=live.stage_mode_layout(current,&layout,viewport)?;
     let (_,original_viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&original_labels)?;
-    let slots_per_head=if roundtrip {3} else {1};
+    let slots_per_head=if roundtrip {2} else {1};
     let bytes=labels.iter().map(|(_,key)|u64::from(key.width)*u64::from(key.height)*4*slots_per_head).sum::<u64>();
     if bytes>32*1024*1024 {return Err("candidate scanout exceeds its 32 MiB lower-bound budget".into());}
     let gbm=GbmDevice::new(card.clone())?;
@@ -290,7 +290,7 @@ fn preflight_qemu_live_scene(
         let first=*handles.first().ok_or("no candidate front")?;
         targets.push(ActiveTarget{route:*route,owned_framebuffer:first});
         if roundtrip {
-            let [_,one,two]=handles.as_slice() else { return Err("incomplete preview swapchain".into()); };
+            let [one,two]=handles.as_slice() else { return Err("incomplete preview swapchain".into()); };
             candidate_slots.push((route.connector,[*one,*two]));
         }
     }
@@ -309,6 +309,7 @@ fn preflight_qemu_live_scene(
                 publish_live_mode(lane,receipt,&layout,&labels,viewport,&candidate,false)?;
                 lease()?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true");
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_SWAPCHAIN_SLOTS={slots_per_head}");
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",last.sequence,last.generation);
                 acknowledge(stream,last)?;
                 let mut updated=candidate.clone();
@@ -332,21 +333,16 @@ fn preflight_qemu_live_scene(
                         return Err("preview did not receive new pixels for the expected live role".into());
                     }
                     updated.upsert(role,rect,pixels.into_owned_pixels())?;
-                    // Select two writable slots on each head. Capturing
-                    // the dispatcher rechecks the kernel's exact front
-                    // against this independent allocation set.
-                    let spare=targets.iter().zip(&candidate_slots).zip(&fronts)
-                        .map(|((target,(connector,pair)),front)|{
-                            let mut spare=[target.owned_framebuffer,pair[0],pair[1]].into_iter().filter(|id|id!=front);
-                            let a=spare.next().ok_or("missing first candidate back buffer")?;
-                            let b=spare.next().ok_or("missing second candidate back buffer")?;
-                            if a==b || spare.next().is_some() {return Err("candidate front is not in its owned set");}
-                            Ok((*connector,[a,b]))
-                        }).collect::<Result<Vec<_>,_>>()?;
+                    // Reacquire the already scanned owned BO as the
+                    // front. The renderer maps only the other BO, then
+                    // the verified flip swaps roles on both CRTCs.
+                    if fronts.len()!=candidate_slots.len() {return Err("incomplete preview fronts".into());}
+                    let owned_fronts=candidate_slots.iter().zip(&fronts)
+                        .map(|((id,_),front)|(*id,*front)).collect::<Vec<_>>();
                     let head=layout.surface_output_assignment(rect.x,rect.y,rect.width as u32,rect.height as u32,None)
                         .preferred.ok_or("preview role has no scanout head")?.0;
                     let verified=crate::native_atomic_output_test::present_updated_preview_heads(
-                        card,&spare,&layout,lease,identity.generation,
+                        card,&candidate_slots,Some(&owned_fronts),&layout,lease,identity.generation,
                         "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_FRAME_FLIP",|connector,id|{
                             let out=*layout.outputs().iter().find(|out|out.id==u32::from(connector))
                                 .ok_or("lost candidate frame output")?;
@@ -359,7 +355,7 @@ fn preflight_qemu_live_scene(
                             }
                             Ok(())
                         })?;
-                    let index=spare.iter().position(|(id,_)|u32::from(*id)==head).ok_or("lost verified client head")?;
+                    let index=candidate_slots.iter().position(|(id,_)|u32::from(*id)==head).ok_or("lost verified client head")?;
                     if verified.len()!=2 {return Err("live client's preview frame was not presented on both heads".into());}
                     lease()?;
                     verify_fronts(&verified)?;

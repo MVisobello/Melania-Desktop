@@ -1899,6 +1899,15 @@ run_native_xdg_multihead_shm_probe() (
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2$/ {restored=NR; restores++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true$/ {candidate_cohort=NR; candidate_cohorts++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true$/ {restore_cohort=NR; restore_cohorts++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_SWAPCHAIN_SLOTS=2$/ {owned_pairs++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_FRAME_FLIP / {
+      split($2,id,"="); split($3,crtc,"="); split($4,fb,"=")
+      head=id[2]; front=fb[2]+0
+      if (head+0==0 || crtc[2]+0==0 || front==0 || (head in last_front && last_front[head]==front) ||
+          (front in owner && owner[front]!=head)) bad=1
+      if (!(front in owner)) {owner[front]=head; distinct[head]++}
+      last_front[head]=front; flips[head]++
+    }
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=/ {
       split($1,key,"="); if (key[2]<3 || key[2]>10 || fresh[key[2]] || $2!="crtcs=2") bad=1
       fresh[key[2]]=NR; latest=NR; live_frames++
@@ -1911,8 +1920,9 @@ run_native_xdg_multihead_shm_probe() (
     END {
       if (manual==1) good_time=(requests==1 && !timeouts && early>0 && early<20000)
       else good_time=(timeouts==1 && !requests && elapsed>=50000 && elapsed<=56000)
+      for (head in flips) {heads++; if (flips[head]!=8 || distinct[head]!=2) bad=1}
       exit !(applies==1 && restores==1 && repaints==1 && live_frames==8 && !bad &&
-        candidate_cohorts==1 && restore_cohorts==1 && candidate<candidate_cohort &&
+        heads==2 && owned_pairs==1 && candidate_cohorts==1 && restore_cohorts==1 && candidate<candidate_cohort &&
         candidate_cohort<ack_two && ack_two<fresh[3] && latest<restore_cohort &&
         restore_cohort<restored && restored<repainted && repainted<next_frame && good_time)
     }
