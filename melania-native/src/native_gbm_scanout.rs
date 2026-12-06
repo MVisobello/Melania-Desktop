@@ -1688,8 +1688,11 @@ fn qemu_gpu_scene_stream(
     let fb_a=framebuffer_from_dmabuf(&card,&gbm,&a,true,true)?;
     let fb_b=framebuffer_from_dmabuf(&card,&gbm,&b,true,true)?;
     let handles=[*fb_a.as_ref(),*fb_b.as_ref()];
-    if direct_shm_only && std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()
-        ==Ok("YES_DISPOSABLE_QEMU") {
+    let ready_wake_diagnostic=std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()
+        ==Ok("YES_DISPOSABLE_QEMU");
+    if direct_shm_only && (ready_wake_diagnostic || scene_timeline.is_some()) {
+        // Both paced resource strategies execute the same KMS preflight.
+        // Socket wake strategy does not decide which modes are validated.
         // The isolated focused VM exercises the same atomic ioctl as the
         // multi-CRTC path, but explicitly reports just one real output.
         let tested=crate::native_atomic_output_test::test_active_targets(&card,

@@ -406,7 +406,12 @@ fn main()->Result<(),Box<dyn Error>> {
                 Some(std::path::PathBuf::from(path)),
         _=>return Err("resource workload requires the disposable SHM-only alternate mode".into()),
     };
-    let frame_count=if resource_gate.is_some() {16} else {12};
+    let steady_resource_sample=match std::env::var("MELANIA_QEMU_RESOURCE_STEADY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if resource_gate.is_some()=>true,
+        _=>return Err("steady resource sample requires the isolated timed workload".into()),
+    };
+    let frame_count=if steady_resource_sample {50} else if resource_gate.is_some() {16} else {12};
     let mut resource_clock:Option<Instant>=None;
     for index in 1..=frame_count {
         if let Some(start)=resource_clock {
@@ -824,7 +829,7 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true");
     }
     if resource_gate.is_some() {
-        println!("MELANIA_QEMU_RESOURCE_CLIENT_16_REAL_FRAMES=true");
+        println!("MELANIA_QEMU_RESOURCE_CLIENT_{frame_count}_REAL_FRAMES=true");
     } else {
         println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_12_FRAMES_PASS=true");
     }
