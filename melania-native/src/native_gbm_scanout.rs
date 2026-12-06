@@ -917,6 +917,22 @@ impl Restore<'_> {
     }
 }
 
+/// Transferred to the sleep gate while the verified protected frame is
+/// still scanned out. Neither its target nor the real KMS completion can
+/// be constructed in the Wayland bridge.
+pub struct QemuProtectedWakeReceipt<'frame> {
+    target: crate::native_system_sleep::QemuProtectedWakeTarget,
+    confirmed: &'frame VerifiedProtectedFlip,
+}
+
+impl QemuProtectedWakeReceipt<'_> {
+    pub fn confirm(
+        self, gate:&mut crate::native_system_sleep::SystemSleepGate,
+    )->Result<bool,crate::native_system_sleep::SleepGateError> {
+        self.target.complete_verified(gate,u32::from(self.confirmed.connector))
+    }
+}
+
 /// Disposable one-output wake test: a fresh lease may present only
 /// completely black GBM buffers. No retained client object or pixel is
 /// accessible here. The callback runs while the verified black frame is
@@ -924,11 +940,15 @@ impl Restore<'_> {
 pub fn qemu_protect_after_system_sleep(
     fd:OwnedFd,
     expected:&QemuSleepRoute,
-    confirm:impl FnOnce(connector::Handle)->Result<(),Box<dyn Error>>,
+    wake_target:crate::native_system_sleep::QemuProtectedWakeTarget,
+    confirm:impl for<'frame> FnOnce(QemuProtectedWakeReceipt<'frame>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     crate::native_drm_master::verify_drm_master(fd.as_fd())?;
     let card=DrmDeviceFd::new(DeviceFd::from(fd));
     let route=expected.0.single_active()?;
+    if u32::from(route.connector)!=wake_target.connector() {
+        return Err("protected wake target differs from the active DRM connector".into());
+    }
     let read_route=||->Result<QemuSleepRoute,Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         let observed=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
@@ -996,12 +1016,12 @@ pub fn qemu_protect_after_system_sleep(
                 completed=Some(rollback.verify_protected_wake_flip(fbs[0],fbs[1],&mut events)?);
             }
         }
-        let VerifiedProtectedFlip{connector,crtc,front,vblank}=
-            completed.ok_or("protected wake never completed a real flip")?;
+        let confirmed=completed.ok_or("protected wake never completed a real flip")?;
         println!("MELANIA_NATIVE_SLEEP_PROTECTED_FLIP_RECEIPT connector={} crtc={} old_fb={} fb={} vblank={}",
-            u32::from(connector),u32::from(crtc),u32::from(fbs[0]),u32::from(front),vblank);
-        println!("MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector={}",u32::from(connector));
-        confirm(connector)?;
+            u32::from(confirmed.connector),u32::from(confirmed.crtc),u32::from(fbs[0]),
+            u32::from(confirmed.front),confirmed.vblank);
+        println!("MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector={}",u32::from(confirmed.connector));
+        confirm(QemuProtectedWakeReceipt{target:wake_target,confirmed:&confirmed})?;
         Ok(())
     })();
     let restored=rollback.restore();
