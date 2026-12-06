@@ -109,7 +109,7 @@ if [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
   [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
   payload+=("melania-clipboard-gtk=$gtk_clipboard")
-  extra_packages=$'  - xwayland\n  - libgtk-4-1'
+  extra_packages='xwayland libgtk-4-1'
 fi
 report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-direct-gpu}"
 mkdir -p "$report"
@@ -130,6 +130,7 @@ genisoimage -quiet -R -J -V MELANIA_BIN -o payload.iso -graft-points \
   "${payload[@]}"
 printf '%s\n' 'instance-id: melania-direct-gpu-focused' 'local-hostname: melania-native-qemu' > meta-data
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
+provision="$(base64 -w0 "$root/scripts/provision-qemu-focused-guest.sh")"
 cat > user-data <<EOF
 #cloud-config
 growpart:
@@ -138,28 +139,17 @@ growpart:
 resize_rootfs: true
 ssh_pwauth: false
 disable_root: false
-packages:
-  - seatd
-  - libseat1
-  - libinput10
-  - libudev1
-  - libdrm2
-  - libgbm1
-  - libegl1
-  - libgles2
-  - libxkbcommon0
-  - libwayland-client0
-  - libwayland-server0
-  - libdisplay-info1
-  - gdb
-$extra_packages
 write_files:
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
     permissions: '0700'
     encoding: b64
     content: $encoded
+  - path: /usr/local/sbin/provision-qemu-focused-guest.sh
+    permissions: '0700'
+    encoding: b64
+    content: $provision
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'exec > /dev/ttyS0 2>&1; bash /usr/local/sbin/provision-qemu-focused-guest.sh seatd libseat1 libinput10 libudev1 libdrm2 libgbm1 libegl1 libgles2 libxkbcommon0 libwayland-client0 libwayland-server0 libdisplay-info1 gdb $extra_packages; code=\$?; if [ "\$code" -ne 0 ]; then echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code"; sync; poweroff -f; exit "\$code"; fi; modprobe virtio_gpu 2>/dev/null || true; MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
