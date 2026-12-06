@@ -963,13 +963,13 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         qemu_multi_output_lease_phase(true,1,false,false,false,false,&mut retained_scene,
             &mut original_node,&mut original_topology,&mut wire)?;
         if wire.as_ref().is_none_or(|connection|!connection.restored()) {
-            return Err("no live Wayland membership recovery after virtual reconnect".into());
+            return Err("no live Wayland membership and redraw recovery after virtual reconnect".into());
         }
         if saved.windows().len()!=retained_scene.windows().len() ||
             saved.windows().iter().zip(retained_scene.windows()).any(|(before,after)|
                 before.id!=after.id || before.rect!=after.rect || before.visible!=after.visible ||
-                !std::ptr::eq(before.pixels(),after.pixels())) {
-            return Err("retained window geometry, order, visibility or backing changed across hotplug".into());
+                if before.id==1 {before.pixels()==after.pixels()} else {!std::ptr::eq(before.pixels(),after.pixels())}) {
+            return Err("hotplug lost the unchanged role or did not retain the new client frame".into());
         }
         println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED roles=2 pid={}",std::process::id());
     }
@@ -1122,13 +1122,14 @@ fn qemu_multi_output_lease_phase(
                 println!("MELANIA_NATIVE_CONFIRMED_OUTPUT_SCENE generation={} outputs={active} head={head} scale120={}",
                     frame.generation,scale.numerator());
                 if let Some(client)=wire.borrow_mut().as_mut() {
-                    client.presented(frame)?;
+                    return client.presented(frame);
                 }
-                Ok(())
+                Ok(None)
             };
+            let verify_client_redraw=wire.borrow().is_some() && !retain_across_disconnect && !survivor_only;
             let mut render=|guard:&mut dyn FnMut()->Result<(),String>|
                 melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(
-                    card.clone(),retained_scene,guard,&mut presented,&mut seed);
+                    card.clone(),retained_scene,guard,&mut presented,&mut seed,verify_client_redraw);
             if bootstrap_secondary {
                 melania_native::native_atomic_output_test::with_qemu_secondary_output(
                     &card,&mut guard,observe_active_disconnect,retain_across_disconnect,render)?;

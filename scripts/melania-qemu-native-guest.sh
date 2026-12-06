@@ -1737,8 +1737,11 @@ run_dual_output_probe() (
     /^MELANIA_NATIVE_HOTPLUG_WIRE_WITHDRAWN surface=[0-9]+ scale120=120$/ { withdraw=NR; withdrawn_surface=$2 }
     /^MELANIA_NATIVE_HOTPLUG_SURVIVOR_LEASE_CLOSED=true$/ { survivor=NR }
     /^MELANIA_NATIVE_HOTPLUG_WIRE_RECONNECTED surface=[0-9]+ scale120=180$/ { reconnect=NR; reconnect_surface=$2 }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface=[0-9]+$/ { commit=NR; commit_surface=$2 }
+    /^MELANIA_NATIVE_HOTPLUG_CLIENT_REDRAW_KMS_ACK connector=[0-9]+ fb=framebuffer::Handle\([0-9]+\) generation=2$/ { redraw_ack=NR }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_DONE surface=[0-9]+ generation=2$/ { done=NR; done_surface=$2 }
     /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED / { replay=NR; recovered=$3 }
-    END { exit !(shm&&shm<before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<after&&after<replay&&first_surface==withdrawn_surface&&withdrawn_surface==reconnect_surface&&original==recovered) }
+    END { exit !(shm&&shm<before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<commit&&commit<redraw_ack&&redraw_ack<done&&done<after&&after<replay&&first_surface==withdrawn_surface&&withdrawn_surface==reconnect_surface&&reconnect_surface==commit_surface&&commit_surface==done_surface&&original==recovered) }
   ' "$log" || fatal 'dual_output_same_process_scene_replay_missing'
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
      "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_active_reconnect_baseline_missing'
