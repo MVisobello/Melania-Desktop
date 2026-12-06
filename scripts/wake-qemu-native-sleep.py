@@ -146,7 +146,10 @@ def require_all_black_ppm(data: bytes) -> None:
         raise ValueError("QMP protected scanout has missing or non-black visible pixels")
 
 
-def require_authenticated_ppm(data: bytes, *, redraw: bool = False) -> None:
+AUTH_WAKE_STREAM_FRAMES = 8
+
+
+def require_authenticated_ppm(data: bytes, *, redraw_frame: int | None = None) -> None:
     header = re.match(rb"P6\s+(1280)\s+(800)\s+255\s", data)
     if not header:
         raise ValueError("authenticated QMP scanout is not a 1280x800 PPM")
@@ -155,7 +158,13 @@ def require_authenticated_ppm(data: bytes, *, redraw: bool = False) -> None:
         raise ValueError("authenticated QMP scanout has missing pixels")
     # Same ordinary Wayland client commits as the pre-sleep GPU pair:
     # independently sample the interior of both windows and background.
-    right = (211,93,167) if redraw else (64,102,111)
+    if redraw_frame is None:
+        right = (64,102,111)
+    elif 1 <= redraw_frame <= AUTH_WAKE_STREAM_FRAMES:
+        n = redraw_frame - 1
+        right = (211-13*n,93+11*n,167-9*n)
+    else:
+        raise ValueError("invalid authenticated redraw frame number")
     for x, y, expected in ((340,232,(47,71,68)), (830,302,right), (20,20,(27,33,58))):
         offset = 3 * (1280 * y + x)
         actual = tuple(pixels[offset:offset+3])
@@ -164,8 +173,8 @@ def require_authenticated_ppm(data: bytes, *, redraw: bool = False) -> None:
 
 
 def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path,
-                               output: Path, *, redraw: bool = False) -> None:
-    stage = "AUTH_REDRAW" if redraw else "AUTH_SCENE"
+                               output: Path, *, redraw_frame: int | None = None) -> None:
+    stage = f"AUTH_REDRAW_{redraw_frame}" if redraw_frame is not None else "AUTH_SCENE"
     awaiting = f"MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true"
     confirmed = f"MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true"
     deadline = time.monotonic() + 16
@@ -186,7 +195,7 @@ def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path,
             "filename": str(output), "format": "ppm", "device": "sleep-gpu", "head": 0,
         })
         try:
-            require_authenticated_ppm(output.read_bytes(), redraw=redraw)
+            require_authenticated_ppm(output.read_bytes(), redraw_frame=redraw_frame)
             break
         except ValueError:
             if attempt == 9:
@@ -195,7 +204,7 @@ def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path,
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(2)
         conn.connect(str(barrier))
-        conn.sendall(b"R" if redraw else b"A")
+        conn.sendall(b"R" if redraw_frame is not None else b"A")
         ack_deadline = time.monotonic() + 4
         while time.monotonic() < ack_deadline:
             if confirmed in serial.read_text(
@@ -205,8 +214,45 @@ def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path,
             time.sleep(0.08)
         else:
             raise TimeoutError("guest did not acknowledge the authenticated screenshot")
-    print("MELANIA_QEMU_AUTHENTICATED_CRTC_REDRAW=true" if redraw else
+    print(f"MELANIA_QEMU_AUTHENTICATED_CRTC_REDRAW={redraw_frame}" if redraw_frame is not None else
           "MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true", flush=True)
+
+
+def require_authenticated_stream(serial: str) -> None:
+    # Validate routing, ownership and ordering independently of the guest's
+    # pass markers. Each callback must follow the matching observed flip.
+    flip_prefix = "MELANIA_NATIVE_SLEEP_AUTH_REDRAW_FLIP "
+    callback_prefix = "MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE="
+    pending = None
+    completed = 0
+    first = None
+    previous = None
+    for line in serial.splitlines():
+        if line.startswith(flip_prefix):
+            m = re.fullmatch(r"frame=(\d+) connector=(\d+) crtc=(\d+) old_fb=(\d+) fb=(\d+) vblank=(\d+)",
+                             line[len(flip_prefix):])
+            if m is None or pending is not None:
+                raise ValueError("invalid authenticated wake flip sequence")
+            frame, connector, crtc, old_fb, fb, vblank = map(int, m.groups())
+            if (frame != completed + 1 or frame > AUTH_WAKE_STREAM_FRAMES or
+                    not all((connector, crtc, old_fb, fb)) or old_fb == fb or not 0 <= vblank < 2**32):
+                raise ValueError("invalid authenticated wake flip route")
+            if first is None:
+                first = (connector, crtc, frozenset((old_fb,fb)))
+            if (connector, crtc, frozenset((old_fb,fb))) != first:
+                raise ValueError("authenticated wake left its two owned framebuffers")
+            if previous is not None and (previous[0] != old_fb or
+                    not 0 < (vblank - previous[1]) % (2**32) < (2**31)):
+                raise ValueError("authenticated wake front or kernel sequence went backwards")
+            pending = frame
+            previous = (fb,vblank)
+        elif line.startswith(callback_prefix):
+            if pending is None or line != callback_prefix + str(pending):
+                raise ValueError("authenticated wake callback preceded its flip")
+            completed = pending
+            pending = None
+    if pending is not None or completed != AUTH_WAKE_STREAM_FRAMES:
+        raise ValueError("authenticated wake stream was incomplete")
 
 
 def probe_authenticated_usb(qmp_path: Path, serial: Path) -> None:
@@ -363,10 +409,14 @@ def main() -> None:
                                    args.screen_report.resolve() / "authenticated-wake.ppm")
     if args.require_input:
         probe_authenticated_usb(args.qmp,args.serial)
-        capture_authenticated_crtc(args.qmp,args.serial,args.screen_socket,
-                                   args.screen_report.resolve() / "authenticated-redraw.ppm", redraw=True)
+        for frame in range(1, AUTH_WAKE_STREAM_FRAMES+1):
+            capture_authenticated_crtc(args.qmp,args.serial,args.screen_socket,
+                                       args.screen_report.resolve() / f"authenticated-redraw-{frame}.ppm",
+                                       redraw_frame=frame)
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
                            args.require_bridge, args.require_authenticated)
+    if args.require_input:
+        require_authenticated_stream(args.serial.read_text(errors="replace"))
     if state() != "running":
         raise RuntimeError("guest no longer running after suspend receipt")
     # ACPI S5 is a separate capability: this fixture measures S3 only.
