@@ -1866,8 +1866,12 @@ run_dual_output_probe() (
       next_count++; if (!visible || m || !($2 in modes) || route[$2]!=$3 || fb[$2]==$4 || ($2 in nextfb)) bad=1
       nextfb[$2]=$4
     }
+    /^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_LAYOUT=2048x768$/ {
+      if (!visible || next_count!=2 || m || geometry) bad=1
+      geometry=NR
+    }
     /^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_ROLLBACK / {
-      m++; if (next_count!=2 || !($2 in nextfb) || route[$2]!=$3 ||
+      m++; if (!geometry || next_count!=2 || !($2 in nextfb) || route[$2]!=$3 ||
           fb[$2]==$4 || nextfb[$2]==$4 || restored[$2]++) bad=1
       if (modes[$2]!=$5" "$6" "$7) changed++
     }

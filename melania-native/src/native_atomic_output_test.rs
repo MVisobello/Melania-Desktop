@@ -353,6 +353,19 @@ fn qemu_two_output_mode_timeout(
         before.push(original);
     }
     if !changed {return Err("two-output preview requires a Virtual-1 route".into());}
+    use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput};
+    let mut original_layout=ScaledDesktopLayout::default();
+    let scale=OutputScale120::new(120).map_err(|_|"invalid disposable scale")?;
+    let planned_heads=crate::native_output_probe_plan::plan_extended_output_layout(&baseline)?;
+    original_layout.reconfigure(planned_heads.iter().map(|head|ScaledOutput{
+        id:head.id,logical_x:head.x,logical_y:head.y,physical_width:head.width,physical_height:head.height,scale,
+    }).collect()).map_err(|_|"invalid original two-output desktop")?;
+    let mode_labels=proposed.iter().map(|mode|Ok((mode.connector,
+        crate::outputs::exact_mode_key(&mode.timing).ok_or("invalid exact candidate mode")?)))
+        .collect::<Result<Vec<_>,&str>>()?;
+    let (trial_layout,trial_viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(
+        &original_layout,&mode_labels)?;
+    let (desktop_width,desktop_height)=trial_viewport.size();
 
     let gbm=GbmDevice::new(card.clone())?;
     let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
@@ -453,7 +466,7 @@ fn qemu_two_output_mode_timeout(
             return Err("two-output preview did not start its confirmation clock".into());
         };
         println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50");
-        let later_fronts=present_updated_preview_heads(card,&swapchains,&mut *guard,|connector,fb|{
+        let later_fronts=present_updated_preview_heads(card,&swapchains,&trial_layout,&mut *guard,|connector,fb|{
             let index=swapchains.iter().position(|(id,_)|*id==connector).ok_or("lost preview paint output")?;
             let (_,buffer,_)=resources.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost preview paint target")?;
             let (w,h)=proposed[index].timing.size();
@@ -467,6 +480,7 @@ fn qemu_two_output_mode_timeout(
             Ok(())
         })?;
         exact_readback(Fronts::Expected(&later_fronts))?;
+        println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_LAYOUT={desktop_width}x{desktop_height}");
         while preview.tick(epoch,Instant::now())==PreviewState::AwaitingConfirmation(deadline) {
             guard()?;
             exact_readback(Fronts::Expected(&later_fronts))?;
@@ -521,6 +535,7 @@ fn qemu_two_output_mode_timeout(
 /// as the baseline, then render and flip to separately owned back BOs.
 fn present_updated_preview_heads(
     card:&DrmDeviceFd,swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    desktop:&crate::output_scale::ScaledDesktopLayout,
     guard:&mut dyn FnMut()->Result<(),String>,
     mut render:impl FnMut(connector::Handle,framebuffer::Handle)->Result<(),Box<dyn Error>>,
 )->Result<Vec<framebuffer::Handle>,Box<dyn Error>> {
@@ -529,6 +544,9 @@ fn present_updated_preview_heads(
     use std::time::{Duration,Instant};
     guard()?;
     let mut flips=NativeMultiOutputFlips::capture_qemu(card,swapchains)?;
+    if flips.scaled_layout().outputs()!=desktop.outputs() {
+        return Err("recaptured mode layout does not match the staged logical desktop".into());
+    }
     if !flips.verify_quiescent_topology()? {
         return Err("preview scanout not quiescent before successor frame".into());
     }

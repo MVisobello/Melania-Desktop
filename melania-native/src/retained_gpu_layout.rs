@@ -44,6 +44,50 @@ impl GpuViewport {
     }
 }
 
+/// Plan the first live mode transaction for the existing horizontal direct
+/// compositor. It preserves connector order and per-head scale. Change
+/// every head's metadata together: moving only one origin can otherwise
+/// make the two heads overlap after a resolution change.
+///
+/// ExactModeKey here is only a geometry label. The caller must pin the
+/// complete kernel modes separately and pass atomic TEST_ONLY and readback
+/// before applying the candidate to either Wayland or the renderer.
+pub(crate) fn stage_horizontal_mode_layout(
+    current:&crate::output_scale::ScaledDesktopLayout,
+    modes:&[(u32,crate::outputs::ExactModeKey)],
+)->Result<(crate::output_scale::ScaledDesktopLayout,GpuViewport),&'static str> {
+    use crate::output_scale::ScaledDesktopLayout;
+    let mut previous=current.outputs().to_vec();
+    if previous.len()!=2 || modes.len()!=previous.len() {return Err("mode plan requires both active heads");}
+    previous.sort_unstable_by_key(|head|(head.logical_x,head.id));
+    let mut old_edge=0i32;
+    let mut new_edge=0i32;
+    let mut height=i32::MAX;
+    let mut next=Vec::with_capacity(previous.len());
+    for mut head in previous {
+        let old=head.logical_rect().ok_or("invalid original logical output")?;
+        if (old.x,old.y)!=(old_edge,0) {return Err("mode plan requires contiguous horizontal heads");}
+        old_edge=old_edge.checked_add(i32::try_from(old.width).map_err(|_|"old width overflow")?)
+            .ok_or("old desktop width overflow")?;
+        let mut requested=modes.iter().filter(|(id,_)|*id==head.id);
+        let mode=requested.next().map(|(_,mode)|mode).ok_or("missing requested connector mode")?;
+        if requested.next().is_some() || mode.refresh_millihz==0 {
+            return Err("unavailable or ambiguous requested connector mode");
+        }
+        head.physical_width=u32::from(mode.width);
+        head.physical_height=u32::from(mode.height);
+        head.logical_x=new_edge;
+        let rect=head.logical_rect().ok_or("invalid candidate logical output")?;
+        new_edge=new_edge.checked_add(i32::try_from(rect.width).map_err(|_|"new width overflow")?)
+            .ok_or("new desktop width overflow")?;
+        height=height.min(i32::try_from(rect.height).map_err(|_|"new height overflow")?);
+        next.push(head);
+    }
+    let mut candidate=ScaledDesktopLayout::default();
+    candidate.reconfigure(next).map_err(|_|"candidate output layout is invalid")?;
+    Ok((candidate,GpuViewport::new(new_edge,height)?))
+}
+
 impl GpuRect {
     fn contains(self,x:f64,y:f64)->bool {
         x>=f64::from(self.x) && y>=f64::from(self.y) &&
@@ -85,6 +129,49 @@ impl RetainedGpuLayout {
                 .ok_or("candidate GPU viewport cannot fit all retained buffers")?;
         }
         Ok(candidate)
+    }
+
+    /// Stage geometry for both monitor modes without changing live
+    /// stacking, visibility, window size or retained buffer ownership.
+    pub(crate) fn stage_mode_viewport(
+        &self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+    )->Result<Self,&'static str> {
+        let mut next=self.clone();
+        next.viewport=viewport;
+        for rect in next.rects.values_mut() {
+            let width=u32::try_from(rect.width).map_err(|_|"invalid retained width")?;
+            let height=u32::try_from(rect.height).map_err(|_|"invalid retained height")?;
+            let assignment=from.surface_output_assignment(rect.x,rect.y,width,height,None);
+            let (id,_)=assignment.preferred.ok_or("original window has no mode-preview anchor")?;
+            let old=from.logical().get(id).ok_or("lost original window output")?;
+            let destination=to.logical().get(id).ok_or("lost window output in mode proposal")?;
+            let translated=|origin:i32,new:i32,old:i32|->Result<i32,&'static str>{
+                i32::try_from(i64::from(origin)+i64::from(new)-i64::from(old))
+                    .map_err(|_|"window origin overflow in candidate desktop")
+            };
+            let (mut x,mut y)=(translated(rect.x,destination.x,old.x)?,
+                translated(rect.y,destination.y,old.y)?);
+            if assignment.entered.len()==1 {
+                // Keep a formerly single-head window wholly on that head
+                // if its buffer fits without being resized by the compositor.
+                let a=DECORATION_MARGIN;
+                let min_x=destination.x+a;
+                let min_y=destination.y+a;
+                let right=(destination.x+destination.width as i32).min(viewport.width);
+                let bottom=(destination.y+destination.height as i32).min(viewport.height);
+                let max_x=right-a-rect.width;
+                let max_y=bottom-a-rect.height;
+                if min_x<=max_x {x=x.clamp(min_x,max_x);}
+                if min_y<=max_y {y=y.clamp(min_y,max_y);}
+            }
+            let placed=viewport.fit(x,y,rect.width,rect.height)
+                .ok_or("candidate output modes cannot fit all retained windows")?;
+            let remaining=to.surface_output_assignment(placed.x,placed.y,width,height,Some(id));
+            if !remaining.entered.contains(&id) {return Err("candidate loses the window's anchored output");}
+            *rect=placed;
+        }
+        Ok(next)
     }
 
     pub fn update_buffer(&mut self,slot:u64,width:i32,height:i32)->Result<GpuRect,&'static str> {
@@ -248,6 +335,40 @@ mod tests {
         // A hidden buffer still needs an exact rollback-safe backing.
         assert!(live.stage_viewport(GpuViewport::new(440,768).unwrap()).is_err());
         assert_eq!(live.geometry(2).unwrap().width,450);
+    }
+
+    #[test]
+    fn mode_preview_reflows_monitor_origins_without_reparenting_retained_windows() {
+        use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput};
+        use crate::outputs::ExactModeKey;
+        let mut original_outputs=ScaledDesktopLayout::default();
+        original_outputs.reconfigure(vec![
+            ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+                scale:OutputScale120::new(120).unwrap()},
+            ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1024,physical_height:768,
+                scale:OutputScale120::new(180).unwrap()},
+        ]).unwrap();
+        let same=ExactModeKey{width:1024,height:768,refresh_millihz:60004};
+        let (candidate,viewport)=stage_horizontal_mode_layout(&original_outputs,&[(43,same),(36,same)]).unwrap();
+        assert_eq!(viewport.size(),(1707,512));
+        let second=candidate.outputs().iter().find(|head|head.id==43).unwrap();
+        assert_eq!((second.logical_x,second.scale.numerator()),(1024,180));
+        assert_eq!(candidate.route_pointer(1024.0,170.0).map(|(id,_,_)|id),Some(43));
+        let mut scene=RetainedGpuLayout::with_viewport(GpuViewport::new(1963,512).unwrap());
+        scene.update_buffer(1,300,200).unwrap();
+        scene.move_to(1,930,120).unwrap();
+        scene.update_buffer(2,280,180).unwrap();
+        scene.move_to(2,1480,160).unwrap();
+        scene.set_visible(2,false).unwrap();
+        let original_scene=scene.clone();
+        let staged=scene.stage_mode_viewport(&original_outputs,&candidate,viewport).unwrap();
+        assert_eq!(scene,original_scene);
+        assert_eq!(staged.geometry(1),Some(GpuRect{x:718,y:120,width:300,height:200}));
+        assert_eq!(staged.geometry(2),Some(GpuRect{x:1224,y:160,width:280,height:180}));
+        assert_eq!(staged.is_visible(2),Some(false));
+        assert_eq!(staged.bottom_to_top().map(|(id,_)|id).collect::<Vec<_>>(),[1,2]);
+        assert!(stage_horizontal_mode_layout(&original_outputs,&[(43,same),(43,same)]).is_err());
+        assert!(stage_horizontal_mode_layout(&original_outputs,&[(42,same),(36,same)]).is_err());
     }
 
     #[test]

@@ -39,6 +39,7 @@ class NativeAtomicOutputTest(unittest.TestCase):
             "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50",
             "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP connector=36 crtc=35 fb=56",
             "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP connector=43 crtc=42 fb=57",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_LAYOUT=2048x768",
             "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_ROLLBACK connector=36 crtc=35 fb=31 width=1280 height=800 refresh_millihz=74994",
             "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_ROLLBACK connector=43 crtc=42 fb=53 width=1024 height=768 refresh_millihz=60004",
             "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_TIMEOUT_RESTORED outputs=2 elapsed_ms=50011",
@@ -54,9 +55,10 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertNotEqual(check(events[:4]+[events[3]]+events[5:]), 0)
         self.assertNotEqual(check(events[:4]+events[5:]), 0)
         self.assertNotEqual(check(events[:4]+events[5:6]+events[4:5]+events[6:]), 0)
-        for index, key, wrong in ((6, "crtc=42", "crtc=44"), (6, "fb=53", "fb=55"),
-                                  (7, "50011", "49999"), (6, "width=1024", "width=1280"),
-                                  (4, "fb=57", "fb=55"), (6, "fb=53", "fb=57")):
+        for index, key, wrong in ((7, "crtc=42", "crtc=44"), (7, "fb=53", "fb=55"),
+                                  (8, "50011", "49999"), (7, "width=1024", "width=1280"),
+                                  (4, "fb=57", "fb=55"), (7, "fb=53", "fb=57"),
+                                  (5, "2048x768", "2304x768")):
             broken = events.copy()
             broken[index] = broken[index].replace(key, wrong)
             self.assertNotEqual(check(broken), 0)
