@@ -1894,6 +1894,11 @@ run_native_xdg_multihead_shm_probe() (
         restore_cohort<restored && restored<repainted &&
         repainted<next_frame && elapsed>=50000 && elapsed<=56000)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_live_mode_roundtrip_or_client_resume_failed'
+  grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=candidate viewport=2048x768' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=restored viewport=2304x768' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=candidate right_x=1024 before_frame=3' "$dir/client.log" &&
+    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=1280 before_frame=11' "$dir/client.log" ||
+    fatal 'native_xdg_multihead_wayland_current_mode_and_origin_missing'
   fi
   verify_persistent_exit_order "$dir/server.log"
   local -a modes=()

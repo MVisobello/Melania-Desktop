@@ -168,7 +168,7 @@ impl RetainedGpuLayout {
 
     /// Stage geometry for both monitor modes without changing live
     /// stacking, visibility, window size or retained buffer ownership.
-    pub(crate) fn stage_mode_viewport(
+    pub fn stage_mode_viewport(
         &self,from:&crate::output_scale::ScaledDesktopLayout,
         to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
     )->Result<Self,&'static str> {

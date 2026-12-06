@@ -4343,4 +4343,4 @@ fn qemu_output_gpu_frames(
 
 #[path="native_gbm_multi_worker.rs"]
 mod multi_worker;
-pub use multi_worker::{QemuMultiShmReady,run_qemu_multi_shm_worker};
+pub use multi_worker::{QemuLiveModeLane,QemuLiveModeNotice,QemuMultiShmReady,run_qemu_multi_shm_worker};

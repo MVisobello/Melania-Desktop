@@ -6528,9 +6528,12 @@ fn stage_embedded_kms(
     }
 }
 
+type LiveMultiModeNotice=melania_native::native_gbm_scanout::QemuLiveModeNotice;
+type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeNotice>;
+
 fn stage_embedded_multi_shm(
-    owner:&OwnedSeatCard,card_path:&Path,
-)->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady),Box<dyn Error>> {
+    owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,
+)->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
     let identity=owner.identity();
@@ -6540,16 +6543,17 @@ fn stage_embedded_multi_shm(
     sender.set_write_timeout(Some(Duration::from_secs(7)))?;
     let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
+    let (mode_tx,mode_rx)=std::sync::mpsc::sync_channel(1);
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,||
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),||
             melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|()))
             .map_err(EmbeddedKmsFailure::from_error)
     })?;
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
-        Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready)),
+        Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx)),
         Err(error)=>{
             drop(gpu_tx);
             drop(worker);
@@ -6559,6 +6563,100 @@ fn stage_embedded_multi_shm(
                 Err(_)=>Err("multihead compositor worker panicked before its first presentation".into()),
             }
         }
+    }
+}
+
+/// Bridge-local rollback copy. A fixed paired-SHM preview may re-anchor
+/// each role on its old head, but cannot remap roles or transfer membership.
+#[derive(Default)]
+struct LiveMultiModeBridge {
+    base:Vec<(ScaledOutput,melania_native::outputs::ExactModeKey)>,
+    saved:Option<(DirectOutputLayout,RetainedGpuLayout,Vec<WlSurface>)>,
+    completed:bool,
+}
+
+impl LiveMultiModeBridge {
+    fn apply(&mut self,state:&mut BridgeState,notice:&LiveMultiModeNotice)->Result<(),Box<dyn Error>> {
+        if self.completed || notice.restored!=self.saved.is_some() ||
+            state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(notice.epoch) ||
+            state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
+            notice.outputs.len()!=2 || self.base.len()!=2 || notice.rects.len()!=2 ||
+            state.known_window_surfaces.live_count()!=2 || state.known_window_surfaces.retiring_count()!=0 {
+            return Err("live Wayland mode notice is stale or no longer a two-SHM-role preview".into());
+        }
+        let current=state.verified_shm_outputs.as_ref().ok_or("missing current Wayland heads")?;
+        if current.legacy_physical_scale.is_some() || current.layout.outputs().len()!=2 {
+            return Err("cannot apply live geometry to a legacy or changed output set".into());
+        }
+        // Validate every member and the complete Wayland metadata batch
+        // before issuing any protocol event. Do not assign new globals.
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(notice.outputs.iter().map(|(head,_)|*head).collect())
+            .map_err(|error|format!("invalid live Wayland output layout: {error:?}"))?;
+        let mut updates=Vec::new();
+        let mut changed_modes=0;
+        for (head,key) in &notice.outputs {
+            let (before,before_key)=self.base.iter().find(|(old,_)|old.id==head.id)
+                .ok_or("live Wayland mode notice replaced a connector")?;
+            if head.scale!=before.scale || head.scale.numerator()!=120 ||
+                (head.physical_width,head.physical_height)!=(u32::from(key.width),u32::from(key.height)) ||
+                (notice.restored && (head,key)!=(before,before_key)) {
+                return Err("invalid scale, timing, or rollback geometry in live Wayland notice".into());
+            }
+            if key!=before_key {changed_modes+=1;}
+            let output=state.presented_output_membership.registered_output(head.id)
+                .ok_or("live Wayland mode has no registered global")?;
+            updates.push((output,Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
+                refresh:i32::try_from(key.refresh_millihz)?},(head.logical_x,head.logical_y)));
+        }
+        if changed_modes!=(if notice.restored {0}else{1}) {
+            return Err("live Wayland preview changed the wrong number of modes".into());
+        }
+        let next=DirectOutputLayout{layout,legacy_physical_scale:None};
+        let staged=if let Some((_,original,_))=self.saved.as_ref() {
+            if original.viewport()!=notice.viewport {
+                return Err("live Wayland rollback viewport differs from the original".into());
+            }
+            original.clone()
+        } else {
+            state.direct_gpu_layout.stage_mode_viewport(&current.layout,&next.layout,notice.viewport)?
+        };
+        let old_rects=state.direct_gpu_layout.bottom_to_top().collect::<Vec<_>>();
+        let rects=staged.bottom_to_top().collect::<Vec<_>>();
+        if old_rects.len()!=2 || rects!=notice.rects {
+            return Err("Wayland and GPU preview scene geometry disagree".into());
+        }
+        let mut roles=Vec::new();
+        for ((slot,old),(new_slot,new)) in old_rects.into_iter().zip(&rects) {
+            let role=state.known_window_surfaces.get(slot)
+                .filter(|surface|surface.is_alive()).ok_or("live Wayland mode lost its SHM role")?;
+            if slot!=*new_slot || state.direct_gpu_layout.is_visible(slot)!=Some(true) ||
+                current.assignment(old,None)?!=next.assignment(*new,None)? {
+                return Err("live Wayland mode displaced a fixed surface from its verified output".into());
+            }
+            roles.push(role.clone());
+        }
+        if self.saved.as_ref().is_some_and(|(original_outputs,_,prior)|
+            prior.as_slice()!=roles.as_slice() || original_outputs.layout.outputs()!=next.layout.outputs()) {
+            return Err("live Wayland rollback no longer has the original roles and output layout".into());
+        }
+        let (width,height)=notice.viewport.size();
+        if !state.window_interaction.resize_output(width,height) {
+            return Err("live Wayland mode has an invalid input viewport".into());
+        }
+        let before=state.verified_shm_outputs.replace(next).expect("current layout validated");
+        let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged);
+        state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
+        if notice.restored {
+            self.saved.take();
+            self.completed=true;
+        } else {self.saved=Some((before,before_scene,roles));}
+        for (output,mode,location) in updates {
+            output.change_current_state(Some(mode),None,None,Some(location.into()));
+        }
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE={} viewport={}x{}",
+            if notice.restored {"restored"} else {"candidate"},width,height);
+        Ok(())
     }
 }
 
@@ -7651,6 +7749,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         return Err("native multihead XWayland cannot fall back to another presenter".into());
     }
     let mut multi_head_ready=None;
+    let mut multi_mode_rx=None;
+    let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut direct_shm_connector=None;
     if integrated_kms {
         if !session.is_active() || !state.lifecycle.seat_active() {
@@ -7728,7 +7828,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             }
         }
         let staged=if multihead_shm {
-            let (staged,ready)=stage_embedded_multi_shm(owner,card_path)?;
+            let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                .ok_or("no current Wayland presentation epoch for multihead worker")?;
+            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch)?;
+            multi_mode_rx=Some(modes);
             state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
             multi_head_ready=Some(ready);
             staged
@@ -7758,6 +7861,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         ordered.sort_unstable_by_key(|head|head.logical_x);
         for (index,head) in ordered.into_iter().enumerate() {
             let key=ready.modes.get(head.id).ok_or("worker-confirmed head lacks a kernel mode")?;
+            multi_mode_bridge.base.push((head,key));
             let output=if index==0 {state.output.clone()} else {
                 Output::new(format!("Melania-{}",head.id),PhysicalProperties{
                     size:(0,0).into(),subpixel:Subpixel::Unknown,
@@ -8470,6 +8574,19 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.persistent_stop_pending() {break;}
         if state.async_kms_mode && state.async_stream.is_some() {
             state.poll_async_kms()?;
+        }
+        if let Some(rx)=multi_mode_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(notice)=>{
+                    multi_mode_bridge.apply(&mut state,&notice)?;
+                    display.flush_clients()?;
+                    notice.observed.try_send(()).map_err(|_|"expired Wayland mode notice acknowledgement")?;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) if multi_mode_bridge.saved.is_some()=>{
+                    return Err("native multihead mode worker vanished before Wayland restore".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty|std::sync::mpsc::TryRecvError::Disconnected)=>{},
+            }
         }
         if let Some((rx,route,initial_timing))=mode_roundtrip_rx.as_ref() {
             use melania_native::native_mode_preview::{ModeTransitionNotice,OutputOrientation};
