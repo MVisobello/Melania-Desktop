@@ -781,19 +781,40 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if state.wake_input_probe && index==2 {
             connection.flush()?;
-            // No compositor request or third frame is submitted.
-            // A real retained client decodes the wire events for window B.
-            // The guest harness bounds blocking_dispatch and requires the result.
+            // Wait for real input at the retained window and submit a
+            // fresh, conspicuously different image only in response to it.
             while state.wake_clicked_b!=2 || state.wake_f9_b!=2 {
                 if state.wake_wrong_target || state.frame_done_count!=2 {
                     return Err("authenticated wake input reached the wrong window or frame".into());
                 }
                 queue.blocking_dispatch(&mut state)?;
             }
-            if state.wake_wrong_target || state.frame_done_count!=2 {
+            if state.wake_wrong_target || state.frame_done_count!=2 ||
+                state.second_surface.as_ref()!=Some(surface) {
                 return Err("authenticated wake client observed incorrect event routing".into());
             }
             println!("MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true");
+            let path=format!("/run/melania-native-qemu/wake-redraw-{}.bgra",std::process::id());
+            let mut file=OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
+            std::fs::remove_file(&path)?;
+            let changed=[167u8,93,211,0].repeat(W*H);
+            file.write_all(&changed)?;
+            let redraw_pool=shm.create_pool(file.as_fd(),changed.len() as i32,&qh,());
+            let redraw_buffer=redraw_pool.create_buffer(0,W as i32,H as i32,(W*4) as i32,
+                wl_shm::Format::Xrgb8888,&qh,());
+            state.buffer_released=false;
+            let _redraw_callback=surface.frame(&qh,());
+            surface.attach(Some(&redraw_buffer),0,0);
+            surface.damage_buffer(0,0,W as i32,H as i32);
+            surface.commit();
+            connection.flush()?;
+            while !state.buffer_released || state.frame_done_count<3 {
+                queue.blocking_dispatch(&mut state)?;
+            }
+            if state.wake_wrong_target || state.frame_done_count!=3 {
+                return Err("scoped wake redraw did not get exactly one extra callback".into());
+            }
+            println!("MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=true");
             std::io::stdout().flush()?;
             return Ok(());
         }
