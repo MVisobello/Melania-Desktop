@@ -298,6 +298,85 @@ fn test_targets(
     Ok((targets.len(),receipts))
 }
 
+/// Complete snapshot of one atomic presentation. Construction is local to
+/// the KMS worker, after both routed page-flips and exact kernel readback.
+/// The event records are paired by physical CRTC, never vector order.
+pub(crate) struct LiveModeCohort {
+    heads: Vec<(crate::native_mode_preview::ModeReadback<Mode>, u32)>,
+}
+
+fn event_sequence<C:Eq+Copy>(events:&[(C,u32)],crtc:C)->Option<u32> {
+    let mut matched=events.iter().filter(|(id,_)|*id==crtc);
+    let seq=matched.next()?.1;
+    matched.next().is_none().then_some(seq)
+}
+
+impl LiveModeCohort {
+    fn from_readback(card:&DrmDeviceFd,expected:&[ActiveTarget],modes:&[(connector::Handle,Mode)],
+        events:&[(crtc::Handle,u32)])->Result<Self,Box<dyn Error>> {
+        use crate::native_mode_preview::{ModeReadback,OutputOrientation};
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (live,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        if expected.len()!=2 || live.active.len()!=expected.len() ||
+            timings.len()!=expected.len() || events.len()!=expected.len() || modes.len()!=expected.len() {
+            return Err("atomic mode notice requires one verified event and timing per active head".into());
+        }
+        let mut heads=Vec::with_capacity(expected.len());
+        for target in expected {
+            let old=target.route;
+            let route=*live.active.iter().find(|head|head.connector==old.connector && head.crtc==old.crtc &&
+                head.original_encoder==old.original_encoder && head.original_fb==target.owned_framebuffer)
+                .ok_or("atomic mode notice lost its connector, encoder, CRTC or front")?;
+            let timing=timings.iter().find(|t|t.crtc==route.crtc && t.position==(0,0))
+                .ok_or("atomic mode notice lacks a zero-offset CRTC readback")?.mode;
+            let orientation=read_orientation(card,route)?;
+            if !modes.iter().any(|(connector,mode)|*connector==route.connector && *mode==timing) ||
+                timing.size()!=(route.width,route.height) || orientation!=OutputOrientation::Normal {
+                return Err("atomic mode notice disagrees with exact timing or orientation".into());
+            }
+            let sequence=event_sequence(events,route.crtc).ok_or("atomic mode notice event missing or duplicated")?;
+            let readback=ModeReadback{route:[u32::from(route.connector),u32::from(route.crtc),
+                u32::from(route.original_encoder)],timing,framebuffer:u32::from(route.original_fb),orientation};
+            heads.push((readback,sequence));
+        }
+        Ok(Self{heads})
+    }
+
+    /// Check renderer geometry with exact catalog labels, not just sizes.
+    /// No Wayland state is published here; a bridge consumer must also
+    /// fence the seat epoch and stage the corresponding input viewport.
+    pub(crate) fn verify_layout(&self,layout:&crate::output_scale::ScaledDesktopLayout,
+        labels:&[(u32,crate::outputs::ExactModeKey)])->Result<(),&'static str> {
+        if self.heads.len()!=layout.outputs().len() || self.heads.len()!=labels.len() {
+            return Err("mode receipt/layout head count differs");
+        }
+        for (head,_) in &self.heads {
+            let key=crate::outputs::exact_mode_key(&head.timing).ok_or("invalid receipt timing label")?;
+            let out=layout.outputs().iter().find(|output|output.id==head.route[0])
+                .ok_or("receipt connector has no staged output geometry")?;
+            let mut matching=labels.iter().filter(|(id,_)|*id==head.route[0]);
+            if matching.next().map(|(_,label)|*label)!=Some(key) || matching.next().is_some() ||
+                (out.physical_width,out.physical_height)!=(u32::from(key.width),u32::from(key.height)) {
+                return Err("mode receipt does not match staged output geometry and exact clock");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod live_mode_cohort_tests {
+    use super::event_sequence;
+
+    #[test]
+    fn exact_crtc_event_join_refuses_missing_and_duplicate_events() {
+        assert_eq!(event_sequence(&[(43,3),(36,0)],36),Some(0));
+        assert_eq!(event_sequence(&[(43,3),(36,0)],43),Some(3));
+        assert_eq!(event_sequence(&[(43,3),(36,0)],44),None);
+        assert_eq!(event_sequence(&[(36,0),(36,1)],36),None);
+    }
+}
+
 /// Run one real candidate-and-restore transaction while the isolated
 /// persistent worker is between client frames. Both candidate BOs
 /// already contain that worker's retained scene; none of them become an
@@ -310,7 +389,9 @@ pub(crate) fn qemu_live_scene_roundtrip(
         &mut dyn FnMut()->Result<(),String>,
         &dyn Fn(&[framebuffer::Handle])->Result<(),Box<dyn Error>>,
         std::time::Instant,
+        &LiveModeCohort,
     )->Result<Vec<framebuffer::Handle>,Box<dyn Error>>,
+    mut restored:impl FnMut(&LiveModeCohort)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
     use crate::native_mode_preview::OutputOrientation;
@@ -401,24 +482,28 @@ pub(crate) fn qemu_live_scene_roundtrip(
     let work=(||->Result<(),Box<dyn Error>> {
         guard()?;
         check_baseline()?;
-        if apply_qemu_modes(card,targets,desired,&mut guard)?.len()!=2 {
-            return Err("live roundtrip never observed both candidate events".into());
-        }
+        let applied_events=apply_qemu_modes(card,targets,desired,&mut guard)?;
         guard()?;
         restore_targets(None,false)?;
+        let combined=old_modes.iter().map(|&(id,old)|
+            (id,desired.iter().find(|(connector,_)|*connector==id).map_or(old,|(_,mode)|*mode))
+        ).collect::<Vec<_>>();
+        let candidate=LiveModeCohort::from_readback(card,targets,&combined,&applied_events)?;
+        guard()?;
         let visible=std::time::Instant::now();
         let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2");
         let verify_fronts=|fronts:&[framebuffer::Handle]| restore_targets(Some(fronts),false).map(|_|());
-        let fronts=present_live_frames(&mut guard,&verify_fronts,deadline)?;
+        let fronts=present_live_frames(&mut guard,&verify_fronts,deadline,&candidate)?;
         guard()?;
         let restore=restore_targets(Some(&fronts),false)?;
         if std::time::Instant::now()<deadline {return Err("preview rolled back before its actual deadline".into());}
-        if apply_qemu_modes(card,&restore,&old_modes,&mut guard)?.len()!=2 {
-            return Err("live roundtrip never observed both restore events".into());
-        }
+        let restored_events=apply_qemu_modes(card,&restore,&old_modes,&mut guard)?;
         guard()?;
         check_baseline()?;
+        let receipt=LiveModeCohort::from_readback(card,&restore,&old_modes,&restored_events)?;
+        guard()?;
+        restored(&receipt)?;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_TIMEOUT_MS={}",visible.elapsed().as_millis());
         Ok(())

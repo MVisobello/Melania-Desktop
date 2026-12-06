@@ -204,9 +204,11 @@ fn preflight_qemu_live_scene(
     }
     let mut desired=Vec::new();
     let mut labels=Vec::new();
+    let mut original_labels=Vec::new();
     for route in &topology.active {
         let before=timings.iter().find(|timing|timing.crtc==route.crtc)
             .ok_or("missing persistent live mode")?.mode;
+        original_labels.push((u32::from(route.connector),exact_mode_key(&before).ok_or("invalid original live timing")?));
         let connector=card.get_connector(route.connector,false)?;
         let mode=if connector.interface_id()==1 {
             let mut matching=connector.modes().iter().copied().filter(|mode|
@@ -266,8 +268,10 @@ fn preflight_qemu_live_scene(
         let (stream,gpu)=(&mut *input.stream,input.gpu);
         let mut last=input.presented;
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
-            card,&targets,&desired,&candidate_slots,&mut guard,|lease,verify_fronts,deadline|{
+            card,&targets,&desired,&candidate_slots,&mut guard,|lease,verify_fronts,deadline,receipt|{
                 lease()?;
+                receipt.verify_layout(&layout,&labels)?;
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true");
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",last.sequence,last.generation);
                 acknowledge(stream,last)?;
                 let mut updated=candidate.clone();
@@ -332,6 +336,10 @@ fn preflight_qemu_live_scene(
                 if candidate_frames<2 {return Err("preview elapsed without fresh frames from both clients".into());}
                 expired=Some(ExpiredLivePreview{scene:updated.restore_mode_geometry(live)?,last});
                 Ok(fronts)
+            },|receipt|{
+                receipt.verify_layout(current,&original_labels)?;
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true");
+                Ok(())
             }) {
             // Dropping a framebuffer still scanned out can issue RMFB
             // and disable that CRTC. On uncertain ownership, don't let
