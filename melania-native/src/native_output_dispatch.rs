@@ -470,6 +470,19 @@ struct BoundOutput {
     ledger: crate::native_flip_ledger::NativeFlipLedger,
 }
 
+/// Process-unique identity of a live multi-CRTC acquisition, distinct
+/// even if a connector, CRTC or framebuffer number is recycled.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct MultiOutputScanoutEpoch(u64);
+impl MultiOutputScanoutEpoch {
+    pub(crate) fn allocate()->Result<Self,String> {
+        use std::sync::atomic::{AtomicU64,Ordering};
+        static NEXT:AtomicU64=AtomicU64::new(1);
+        NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1))
+            .map(Self).map_err(|_|"multi-output acquisition identity exhausted".into())
+    }
+}
+
 /// Independent real DRM page flips, one per output, on one borrowed card.
 /// No modesets, allocation or Wayland releases occur here. Construct ONLY
 /// after the outer libseat owner has acquired the device and allocated
@@ -477,6 +490,7 @@ struct BoundOutput {
 /// event reader for this acquisition epoch.
 pub struct NativeMultiOutputFlips<'card,C:ControlDevice> {
     card: &'card C,
+    epoch:MultiOutputScanoutEpoch,
     outputs: Vec<BoundOutput>,
     router: crate::native_drm_flip::DrmFlipEventRouter,
     damage: crate::damage_regions::MultiOutputDamage,
@@ -535,7 +549,7 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         let crtcs=outputs.iter().map(|o|o.route.crtc).collect::<Vec<_>>();
         let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
         router.bind_active_crtcs(&crtcs)?;
-        Ok(Self{card,outputs,router,damage,scaled_layout,pending_damage:Default::default(),
+        Ok(Self{card,epoch:MultiOutputScanoutEpoch::allocate()?,outputs,router,damage,scaled_layout,pending_damage:Default::default(),
             qemu_counter:false,revoked:false})
     }
 
@@ -552,6 +566,9 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     }
 
     pub fn revoked(&self)->bool { self.revoked }
+    pub fn presentation_epoch(&self)->Option<MultiOutputScanoutEpoch> {
+        (!self.revoked).then_some(self.epoch)
+    }
 
     /// Re-read the complete kernel topology only when no owned flip is
     /// outstanding. A double snapshot during an asynchronous flip could
@@ -607,6 +624,17 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
 
     pub fn layout(&self)->&crate::output_layout::OutputLayout { self.damage.layout() }
     pub fn scaled_layout(&self)->&crate::output_scale::ScaledDesktopLayout { &self.scaled_layout }
+
+    /// Compute Wayland labels from this dispatcher's acquired CRTC
+    /// timings. The same timing objects are checked at flip completion.
+    pub fn active_output_modes(&self)->Result<crate::outputs::ActiveOutputModes,&'static str> {
+        if self.revoked {return Err("cannot publish modes from a revoked scanout epoch");}
+        let routes=crate::native_output_topology::NativeOutputTopology {
+            active:self.outputs.iter().map(|output|output.route).collect(),
+        };
+        let timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+        crate::outputs::ActiveOutputModes::from_routes(&routes,&timings)
+    }
 
     /// Apply compositor-local placement/scale only, never a DRM modeset.
     /// A physical mode or connector change requires a new acquisition.

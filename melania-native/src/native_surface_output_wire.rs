@@ -149,9 +149,12 @@ mod probe {
     use super::*;
     use crate::native_gbm_scanout::QemuPresentedOutputScene;
     use crate::output_scale::ScaledOutput;
+    use crate::outputs::{ActiveOutputModes,ExactModeKey};
     #[cfg(test)]
     use crate::output_scale::{OutputScale120,ScaledDesktopLayout};
-    use crate::owned_shm::{OwnedClientPixels,copy_bounded_client_shm};
+    use crate::continuous_kms_stream::{DirectGpuFrame,DirectGpuUpdate};
+    use crate::continuous_redraw::ContinuousRedraw;
+    use crate::owned_shm::{OwnedClientPixels,RetainedShmPixels,copy_retained_gpu_client_shm};
     use smithay::output::{Mode,PhysicalProperties,Scale,Subpixel};
     use smithay::reexports::wayland_server::{
         backend::ClientData,protocol::{wl_buffer,wl_callback::WlCallback},Client,Display,
@@ -188,7 +191,7 @@ mod probe {
         surface:Option<WlSurface>,
         commits:Vec<ViewportCommit>,
         capture:bool,
-        captured:Option<(wl_buffer::WlBuffer,OwnedClientPixels,Option<WlCallback>)>,
+        captured:Option<(wl_buffer::WlBuffer,Option<RetainedShmPixels>,Option<WlCallback>)>,
         failed:bool,
     }
     impl CompositorHandler for Server {
@@ -210,14 +213,14 @@ mod probe {
                 self.commits.push((px,viewport.dst.map(|dst|(dst.w,dst.h)),
                     buffer_scale,viewport.src.is_none()));
                 if self.capture {
-                    if self.captured.is_some() || self.commits.len()>2 ||
-                        frames.len()!=self.commits.len()-1 ||
+                    if self.captured.is_some() || self.commits.len()>3 ||
+                        frames.len()!=usize::from(self.commits.len()>1) ||
                         self.commits.last()!=Some(&((320,200),Some((160,100)),1,true)) {
                         self.failed=true;
                         return;
                     }
-                    match with_buffer_contents(&buffer,copy_bounded_client_shm) {
-                        Ok(Ok(pixels))=>self.captured=Some((buffer,pixels,frames.pop())),
+                    match with_buffer_contents(&buffer,copy_retained_gpu_client_shm) {
+                        Ok(Ok(pixels))=>self.captured=Some((buffer,Some(pixels),frames.pop())),
                         _=>self.failed=true,
                     }
                 } else {
@@ -247,10 +250,28 @@ mod probe {
         viewporter:Option<wp_viewporter::WpViewporter>,
         shm:Option<wl_shm::WlShm>,
         outputs:Vec<(wl_output::WlOutput,Option<u32>,u32)>,
+        current_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
         events:Vec<WireEvent>,
         releases:usize,
         frame_done:Vec<u32>,
     }
+    impl WireClient {
+        fn confirms_mode(&self,proxy:&wl_output::WlOutput,key:ExactModeKey)->bool {
+            let Ok(refresh)=i32::try_from(key.refresh_millihz) else {return false;};
+            self.current_modes.iter().find(|(output,_)|output==proxy)
+                .is_some_and(|(_,mode)|*mode==(i32::from(key.width),i32::from(key.height),refresh))
+        }
+    }
+
+    fn wired_mode(geometry:ScaledOutput,modes:&ActiveOutputModes)->Result<ExactModeKey,&'static str> {
+        let key=modes.get(geometry.id).ok_or("Wayland head was not acquired by KMS")?;
+        if (u32::from(key.width),u32::from(key.height))!=(geometry.physical_width,geometry.physical_height) ||
+            !(1..=i32::MAX as u32).contains(&key.refresh_millihz) {
+            return Err("Wayland head does not match exact CRTC mode");
+        }
+        Ok(key)
+    }
+
     #[derive(Debug,PartialEq,Eq)]
     enum WireEvent{Enter(u32),Leave(u32),Preferred(u32),Removed(u32)}
     impl Dispatch<wl_registry::WlRegistry,()> for WireClient {
@@ -274,9 +295,18 @@ mod probe {
     delegate_noop!(WireClient: ignore wl_compositor::WlCompositor);
     impl Dispatch<wl_output::WlOutput,()> for WireClient {
         fn event(s:&mut Self,o:&wl_output::WlOutput,e:wl_output::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
-            if let wl_output::Event::Name{name}=e {
-                let id=name.strip_prefix("MELANIA-SCALE-").unwrap().parse().unwrap();
-                s.outputs.iter_mut().find(|(output,_,_)|output==o).unwrap().1=Some(id);
+            match e {
+                wl_output::Event::Name{name}=>{
+                    let id=name.strip_prefix("MELANIA-SCALE-").unwrap().parse().unwrap();
+                    s.outputs.iter_mut().find(|(output,_,_)|output==o).unwrap().1=Some(id);
+                }
+                wl_output::Event::Mode{flags:wayland_client::WEnum::Value(flags),width,height,refresh}
+                    if flags.contains(wl_output::Mode::Current)=>{
+                    if let Some((_,reported))=s.current_modes.iter_mut().find(|(output,_)|output==o) {
+                        *reported=(width,height,refresh);
+                    } else {s.current_modes.push((o.clone(),(width,height,refresh)));}
+                }
+                _=>{}
             }
         }
     }
@@ -316,7 +346,7 @@ mod probe {
 
     enum ProbeCommand {
         FetchPixels,
-        Add(ScaledOutput),
+        Add(ScaledOutput,ExactModeKey),
         Route{next:SurfaceOutputAssignment,withdrawn:Option<u32>},
         Release(Option<u32>),
     }
@@ -329,7 +359,7 @@ mod probe {
         queue:EventQueue<WireClient>,
         client:WireClient,
         commands:mpsc::Sender<ProbeCommand>,
-        responses:mpsc::Receiver<Result<Option<OwnedClientPixels>,String>>,
+        responses:mpsc::Receiver<Result<Option<RetainedShmPixels>,String>>,
         _surface:wl_surface::WlSurface,
         _viewport:wp_viewport::WpViewport,
         _scale:scale::WpFractionalScaleV1,
@@ -342,16 +372,20 @@ mod probe {
         withdrawn:bool,
         reconnected:bool,
         redraw:Option<(client_buffer::WlBuffer,wl_shm_pool::WlShmPool,client_callback::WlCallback)>,
-        redrawn:bool,
+        redraws:u8,
+        redraw_clock:ContinuousRedraw,
     }
 
     impl QemuHotplugWire {
-        pub fn start(outputs:&[ScaledOutput])->Result<(Self,OwnedClientPixels),Box<dyn std::error::Error>> {
+        pub fn start(outputs:&[ScaledOutput],modes:&ActiveOutputModes)
+            ->Result<(Self,OwnedClientPixels),Box<dyn std::error::Error>> {
             let [left,right]=outputs else {return Err("live Wayland proof requires two heads".into());};
             let (left,right)=if left.logical_x<right.logical_x {(*left,*right)} else {(*right,*left)};
             if (left.scale.numerator(),right.scale.numerator())!=(120,180) {
                 return Err("live Wayland proof requires 100% and 150%".into());
             }
+            let left_mode=wired_mode(left,modes)?;
+            let right_mode=wired_mode(right,modes)?;
             let (socket,client_socket)=UnixStream::pair()?;
             let (commands,rx)=mpsc::channel();
             let (tx,responses)=mpsc::channel();
@@ -369,21 +403,21 @@ mod probe {
                     };
                     let mut routing=NativeOutputMembership::default();
                     let mut globals=BTreeMap::new();
-                    let make=|geometry:ScaledOutput|{
+                    let make=|geometry:ScaledOutput,key:ExactModeKey|{
                         let name=format!("MELANIA-SCALE-{}",geometry.id);
                         let output=Output::new(name,PhysicalProperties{
                             size:(0,0).into(),subpixel:Subpixel::Unknown,
                             make:"Melania".into(),model:"Private hotplug probe".into(),
                         });
-                        let mode=Mode{size:(geometry.physical_width as i32,geometry.physical_height as i32).into(),refresh:60_000};
+                        let mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),refresh:key.refresh_millihz as i32};
                         output.change_current_state(Some(mode),None,
                             Some(Scale::Fractional(f64::from(geometry.scale.numerator())/120.0)),
                             Some((geometry.logical_x,geometry.logical_y).into()));
                         output.set_preferred(mode);
                         output
                     };
-                    for head in [left,right] {
-                        let output=make(head);
+                    for (head,key) in [(left,left_mode),(right,right_mode)] {
+                        let output=make(head,key);
                         globals.insert(head.id,output.create_global::<Server>(&handle));
                         routing.register(head.id,output)?;
                     }
@@ -393,14 +427,14 @@ mod probe {
                         display.dispatch_clients(&mut state)?;
                         match rx.try_recv() {
                             Ok(command)=>{
-                                let reply=(||->Result<Option<OwnedClientPixels>,String>{
+                                let reply=(||->Result<Option<RetainedShmPixels>,String>{
                                     if state.failed {return Err("invalid wire fixture commit".into());}
                                     match command {
-                                        ProbeCommand::FetchPixels=>state.captured.as_ref()
-                                            .map(|(_,pixels,_)|Some(pixels.clone()))
+                                        ProbeCommand::FetchPixels=>state.captured.as_mut()
+                                            .and_then(|(_,pixels,_)|pixels.take()).map(Some)
                                             .ok_or("Wayland client did not commit pixels".into()),
-                                        ProbeCommand::Add(head)=>{
-                                            let output=make(head);
+                                        ProbeCommand::Add(head,key)=>{
+                                            let output=make(head,key);
                                             routing.register(head.id,output.clone())?;
                                             globals.insert(head.id,output.create_global::<Server>(&handle));
                                             Ok(None)
@@ -420,8 +454,8 @@ mod probe {
                                             Ok(None)
                                         },
                                         ProbeCommand::Release(stamp)=>{
-                                            let (buffer,_,callback)=state.captured.take().ok_or("missing client buffer")?;
-                                            if callback.is_some()!=stamp.is_some() {
+                                            let (buffer,pixels,callback)=state.captured.take().ok_or("missing client buffer")?;
+                                            if pixels.is_some() || callback.is_some()!=stamp.is_some() {
                                                 return Err("wrong completion type for this client commit".into());
                                             }
                                             buffer.release();
@@ -456,11 +490,18 @@ mod probe {
                 [left.id,right.id].into_iter().collect() {
                 return Err("wire output inventory differs from the KMS layout".into());
             }
+            for (head,key) in [(left,left_mode),(right,right_mode)] {
+                let (proxy,_,_)=client.outputs.iter().find(|(_,id,_)|*id==Some(head.id))
+                    .ok_or("missing bound Wayland output mode")?;
+                if !client.confirms_mode(proxy,key) {return Err("Wayland current mode differs from the kernel CRTC timing".into());}
+                println!("MELANIA_NATIVE_HOTPLUG_WIRE_CURRENT_MODE connector={} size={}x{} refresh_millihz={}",
+                    head.id,key.width,key.height,key.refresh_millihz);
+            }
             let surface=client.compositor.as_ref().ok_or("missing wire compositor")?.create_surface(&q,());
             let scale=client.manager.as_ref().ok_or("missing wire fractional manager")?
                 .get_fractional_scale(&surface,&q,());
             let viewport=client.viewporter.as_ref().ok_or("missing wire viewporter")?.get_viewport(&surface,&q,());
-            let (pool,buffer)=Self::pattern_buffer(&client,&q,false)?;
+            let (pool,buffer)=Self::pattern_buffer(&client,&q,0)?;
             viewport.set_destination(160,100);
             surface.set_buffer_scale(1);
             surface.attach(Some(&buffer),0,0);
@@ -470,34 +511,37 @@ mod probe {
             let this=Self{_connection:connection,queue,client,commands,responses,
                 _surface:surface,_viewport:viewport,_scale:scale,_buffer:buffer,_pool:pool,
                 left:left.id,right:right.id,scale120:0,released:false,withdrawn:false,reconnected:false,
-                redraw:None,redrawn:false};
+                redraw:None,redraws:0,redraw_clock:ContinuousRedraw::default()};
             let pixels=this.request(ProbeCommand::FetchPixels)?.ok_or("missing client-owned source")?;
             if !this.client.events.is_empty() || this.client.releases!=0 {
                 return Err("Wayland fixture acquired membership or release before KMS".into());
             }
             println!("MELANIA_NATIVE_HOTPLUG_WIRE_CLIENT_SHM width=320 height=200 surface={}",this._surface.id().protocol_id());
-            Ok((this,pixels))
+            Ok((this,pixels.into_owned_pixels()))
         }
 
-        fn pattern_buffer(client:&WireClient,q:&QueueHandle<WireClient>,swapped:bool)
+        fn pattern_buffer(client:&WireClient,q:&QueueHandle<WireClient>,pattern:u8)
             ->Result<(wl_shm_pool::WlShmPool,client_buffer::WlBuffer),Box<dyn std::error::Error>> {
             let mut file=std::fs::File::from(
                 smithay::reexports::rustix::fs::memfd_create(c"melania-hotplug-wayland",
                     smithay::reexports::rustix::fs::MemfdFlags::CLOEXEC)?);
             let mut row=Vec::with_capacity(320*4);
-            for x in 0..320 {
-                row.extend_from_slice(if ((x/20)%2==0)^swapped {&[0x20,0x80,0xe0,0xff]}
-                    else {&[0xe0,0x90,0x20,0xff]});
-            }
+            let (a,b)=match pattern {
+                0=>([0x20,0x80,0xe0,0xff],[0xe0,0x90,0x20,0xff]),
+                1=>([0xe0,0x90,0x20,0xff],[0x20,0x80,0xe0,0xff]),
+                2=>([0xa0,0x24,0xb0,0xff],[0x44,0xcc,0xc0,0xff]),
+                _=>return Err("unexpected client pattern".into()),
+            };
+            for x in 0..320 {row.extend_from_slice(if (x/20)%2==0 {&a}else{&b});}
             for _ in 0..200 {file.write_all(&row)?;}
             let pool=client.shm.as_ref().ok_or("missing wire wl_shm")?.create_pool(file.as_fd(),320*200*4,q,());
             let buffer=pool.create_buffer(0,320,200,320*4,wl_shm::Format::Xrgb8888,q,());
             Ok((pool,buffer))
         }
 
-        fn commit_redraw(&mut self)->Result<OwnedClientPixels,String> {
+        fn commit_redraw(&mut self,generation:u64)->Result<DirectGpuFrame,String> {
             let q=self.queue.handle();
-            let (pool,buffer)=Self::pattern_buffer(&self.client,&q,true).map_err(|e|e.to_string())?;
+            let (pool,buffer)=Self::pattern_buffer(&self.client,&q,self.redraws+1).map_err(|e|e.to_string())?;
             if buffer.id()==self._buffer.id() || self.redraw.is_some() {
                 return Err("redraw needs a new Wayland buffer".into());
             }
@@ -506,35 +550,60 @@ mod probe {
             self._surface.damage_buffer(0,0,320,200);
             self._surface.commit();
             self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
-            if self.client.releases!=1 || !self.client.frame_done.is_empty() {
+            if self.client.releases!=usize::from(self.redraws)+1 ||
+                self.client.frame_done.len()!=usize::from(self.redraws) {
                 return Err("new client commit was acknowledged before KMS".into());
             }
             self.redraw=Some((buffer,pool,callback));
-            println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface={}",self._surface.id().protocol_id());
-            self.request(ProbeCommand::FetchPixels)?.ok_or("missing redrawn client pixels".into())
+            let surface=self._surface.id().protocol_id();
+            if self.redraws==0 {
+                println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface={surface}");
+            } else {
+                println!("MELANIA_NATIVE_HOTPLUG_WIRE_SPAN_COMMIT surface={surface} generation={generation}");
+            }
+            let pixels=self.request(ProbeCommand::FetchPixels)?.ok_or("missing redrawn client pixels")?;
+            if self.redraws==0 {self.redraw_clock.set_seat_active(true);}
+            if !self.redraw_clock.scene_changed(generation) {
+                return Err("client redraw ticket already scheduled".into());
+            }
+            let frame=self.redraw_clock.next_frame().ok_or("missing scheduled redraw ticket")?;
+            Ok((frame,1,DirectGpuUpdate::Shm(pixels)))
         }
 
-        fn request(&self,command:ProbeCommand)->Result<Option<OwnedClientPixels>,String> {
+        fn request(&self,command:ProbeCommand)->Result<Option<RetainedShmPixels>,String> {
             self.commands.send(command).map_err(|e|e.to_string())?;
             self.responses.recv_timeout(Duration::from_millis(900)).map_err(|e|e.to_string())?
         }
 
-        pub fn presented(&mut self,frame:QemuPresentedOutputScene<'_>)->Result<Option<OwnedClientPixels>,String> {
+        pub fn presented(&mut self,frame:QemuPresentedOutputScene<'_>)->Result<Option<DirectGpuFrame>,String> {
             use WireEvent::{Enter,Leave,Preferred,Removed};
-            if frame.client_redraw {
-                if !self.reconnected || self.redraw.is_none() || self.redrawn ||
-                    self.client.releases!=1 || !self.client.frame_done.is_empty() {
+            if let Some(ticket)=frame.client_redraw {
+                let expected_generation=2+2*u64::from(self.redraws);
+                if !self.reconnected || self.redraw.is_none() || self.redraws>=2 ||
+                    self.client.releases!=usize::from(self.redraws)+1 ||
+                    self.client.frame_done.len()!=usize::from(self.redraws) ||
+                    frame.generation!=expected_generation {
                     return Err("unexpected receipt for client redraw".into());
+                }
+                if ticket.generation!=frame.generation || !self.redraw_clock.presented(ticket) {
+                    return Err("stale KMS ticket for the live Wayland callback".into());
                 }
                 let stamp=u32::try_from(frame.generation).map_err(|e|e.to_string())?.saturating_mul(16);
                 self.request(ProbeCommand::Release(Some(stamp)))?;
                 self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
-                if self.client.releases!=2 || self.client.frame_done!=[stamp] {
+                self.redraws+=1;
+                self.redraw.take();
+                let expected_stamps=&[32,64][..usize::from(self.redraws)];
+                if self.client.releases!=usize::from(self.redraws)+1 || self.client.frame_done.as_slice()!=expected_stamps {
                     return Err("missing or duplicate Wayland redraw completion".into());
                 }
-                self.redrawn=true;
-                println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_DONE surface={} generation={}",
-                    self._surface.id().protocol_id(),frame.generation);
+                let surface=self._surface.id().protocol_id();
+                let generation=frame.generation;
+                if self.redraws==1 {
+                    println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_DONE surface={surface} generation={generation}");
+                } else {
+                    println!("MELANIA_NATIVE_HOTPLUG_WIRE_SPAN_DONE surface={surface} generation={generation}");
+                }
                 return Ok(None);
             }
             if frame.withdrawn.is_some() {return Ok(None);} // simulated logical blank, not kernel unplug
@@ -545,6 +614,11 @@ mod probe {
                 .ok_or("missing actual Wayland role")?;
             let (head,scale)=next.preferred.ok_or("no visible output for the client")?;
             if frame.layout.outputs().len()==1 {
+                let survivor=*frame.layout.outputs().first().ok_or("missing surviving output")?;
+                let key=wired_mode(survivor,frame.modes)?;
+                let (proxy,_,_)=self.client.outputs.iter().find(|(_,id,_)|*id==Some(survivor.id))
+                    .ok_or("missing original survivor output proxy")?;
+                if !self.client.confirms_mode(proxy,key) {return Err("surviving Wayland output changed mode".into());}
                 if self.withdrawn || !self.released || self.scale120!=180 || head!=self.left {
                     return Err("invalid survivor transition for live Wayland role".into());
                 }
@@ -552,7 +626,33 @@ mod probe {
                 expected=vec![Leave(self.right),Enter(self.left),Preferred(120),Removed(self.right)];
                 announce=Some("WITHDRAWN");
             } else if self.withdrawn {
-                if self.reconnected {return Ok(None);}
+                if self.reconnected {
+                    // The preceding verified move now spans 100% and 150%
+                    // while retaining a preferred scale of 150%.
+                    if frame.generation==3 {
+                        if self.redraws!=1 || head!=self.right || next.entered.len()!=2 ||
+                            !next.entered.contains(&self.left) || !next.entered.contains(&self.right) {
+                            return Err("spanning surface lost a confirmed monitor".into());
+                        }
+                        self.request(ProbeCommand::Route{next,withdrawn:None})?;
+                        self.queue.roundtrip(&mut self.client).map_err(|error|error.to_string())?;
+                        if std::mem::take(&mut self.client.events)!=[Enter(self.left)] {
+                            return Err("surface did not enter the left output before drawing across both".into());
+                        }
+                        return self.commit_redraw(4).map(Some);
+                    }
+                    if frame.generation==5 {
+                        if self.redraws!=2 || head!=self.right || next.entered!=[self.right] {
+                            return Err("surface did not return wholly to the right output".into());
+                        }
+                        self.request(ProbeCommand::Route{next,withdrawn:None})?;
+                        self.queue.roundtrip(&mut self.client).map_err(|error|error.to_string())?;
+                        if std::mem::take(&mut self.client.events)!=[Leave(self.left)] {
+                            return Err("surface did not leave the left output after moving back".into());
+                        }
+                    }
+                    return Ok(None);
+                }
                 if head!=self.right || next.entered!=[self.right] {
                     return Err("first recovered frame did not restore the Wayland role to the returning head".into());
                 }
@@ -560,7 +660,8 @@ mod probe {
                     .ok_or("missing returning KMS connector")?;
                 let prior=self.client.outputs.iter().find(|row|row.1==Some(self.right))
                     .map(|row|row.0.id()).ok_or("missing old right output proxy")?;
-                self.request(ProbeCommand::Add(returning))?;
+                let key=wired_mode(returning,frame.modes)?;
+                self.request(ProbeCommand::Add(returning,key))?;
                 self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
                 self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
                 let bound=self.client.outputs.iter().filter(|row|row.1==Some(self.right))
@@ -568,6 +669,13 @@ mod probe {
                 if bound.len()!=2 || bound[0]!=prior || bound[1]==prior {
                     return Err("client did not bind a new output proxy".into());
                 }
+                let (proxy,_,_)=self.client.outputs.iter().find(|(output,_,_)|output.id()==bound[1])
+                    .ok_or("returning output proxy lost before mode check")?;
+                if !self.client.confirms_mode(proxy,key) {
+                    return Err("reconnected Wayland output published a mode not seen by KMS".into());
+                }
+                println!("MELANIA_NATIVE_HOTPLUG_WIRE_RETURN_MODE connector={} size={}x{} refresh_millihz={}",
+                    returning.id,key.width,key.height,key.refresh_millihz);
                 retiring=None;
                 expected=vec![Leave(self.left),Enter(self.right),Preferred(180)];
                 announce=Some("RECONNECTED");
@@ -595,12 +703,15 @@ mod probe {
                 self.reconnected=phase=="RECONNECTED";
                 println!("MELANIA_NATIVE_HOTPLUG_WIRE_{phase} surface={} scale120={}",
                     self._surface.id().protocol_id(),self.scale120);
-                if self.reconnected {return self.commit_redraw().map(Some);}
+                if self.reconnected {
+                    let generation=frame.generation.checked_add(1).ok_or("client redraw generation exhausted")?;
+                    return self.commit_redraw(generation).map(Some);
+                }
             }
             Ok(None)
         }
 
-        pub fn restored(&self)->bool {self.withdrawn && self.reconnected && self.scale120==180 && self.redrawn}
+        pub fn restored(&self)->bool {self.withdrawn && self.reconnected && self.scale120==180 && self.redraws==2}
     }
 
     #[cfg(test)]
@@ -632,7 +743,7 @@ mod probe {
                     size:(0,0).into(),subpixel:Subpixel::Unknown,
                     make:"Melania".into(),model:"Wayland test output".into(),
                 });
-                let mode=Mode{size:(w,h).into(),refresh:60_000};
+                let mode=Mode{size:(w,h).into(),refresh:if id==1 {59_940}else{74_994}};
                 output.change_current_state(Some(mode),None,Some(Scale::Fractional(f64::from(units)/120.0)),Some((x,0).into()));
                 output.set_preferred(mode);
                 (output,ScaledOutput{id,logical_x:x,logical_y:0,
@@ -702,6 +813,11 @@ mod probe {
         queue.roundtrip(&mut client).unwrap();
         queue.roundtrip(&mut client).unwrap();
         assert_eq!(client.outputs.len(),2);
+        for (connector,width,height,refresh_millihz) in [(1,800,600,59_940),(2,1200,900,74_994)] {
+            let (proxy,_,_)=client.outputs.iter().find(|(_,id,_)|*id==Some(connector)).unwrap();
+            assert!(client.confirms_mode(proxy,ExactModeKey{width,height,refresh_millihz}));
+            assert!(!client.confirms_mode(proxy,ExactModeKey{width,height,refresh_millihz:60_000}));
+        }
         let surface=client.compositor.as_ref().unwrap().create_surface(&q,());
         let _scale=client.manager.as_ref().unwrap().get_fractional_scale(&surface,&q,());
         let viewport=client.viewporter.as_ref().unwrap().get_viewport(&surface,&q,());
