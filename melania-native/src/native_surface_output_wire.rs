@@ -10,19 +10,17 @@ use smithay::{
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-pub struct NativeSurfaceOutputs {
+struct NativeSurfaceOutputs {
     confirmed:SurfaceOutputAssignment,
 }
 
 impl NativeSurfaceOutputs {
-    pub fn confirmed(&self)->&SurfaceOutputAssignment {&self.confirmed}
-
     /// Must be called by the session on the event-loop thread *after* the
     /// scene generation and all its affected output receipts are confirmed.
     /// On hot-unplug keep the old Output object until leave has been sent.
     /// If there is no preferred head, preserve the last scale object value;
     /// there is no valid offscreen scale or synthetic output.
-    pub fn publish_confirmed(
+    fn publish_confirmed(
         &mut self,surface:&WlSurface,outputs:&BTreeMap<u32,Output>,
         next:SurfaceOutputAssignment,
     )->Result<(),&'static str> {
@@ -62,29 +60,87 @@ impl NativeSurfaceOutputs {
     }
 }
 
-/// Validate every affected surface before emitting any leave/enter event.
-/// The caller supplies the complete confirmed scene on the Wayland thread,
-/// after the surviving renderer receipt, with the old Output still alive.
-/// On success the caller can then remove the retired wl_output global.
-/// On failure it must keep that global and all old surface assignments.
-pub fn publish_confirmed_withdrawal(
-    retiring:u32,outputs:&BTreeMap<u32,Output>,
-    updates:&mut [(&WlSurface,&mut NativeSurfaceOutputs,SurfaceOutputAssignment)],
-)->Result<(),&'static str> {
-    if !outputs.contains_key(&retiring) {return Err("withdrawn protocol output is not registered");}
-    let mut seen=Vec::with_capacity(updates.len());
-    for (surface,routing,next) in updates.iter() {
-        let id=surface.id();
-        if seen.contains(&id) || next.entered.contains(&retiring) {
-            return Err("duplicate surface or retiring output in confirmed withdrawal");
+/// Event-loop-owned connector and per-surface membership inventory.
+/// Layout changes are supplied only after receipt of the actual rendered
+/// scene; registration alone never publishes surface membership.
+#[derive(Default)]
+pub struct NativeOutputMembership {
+    outputs:BTreeMap<u32,Output>,
+    surfaces:Vec<(WlSurface,NativeSurfaceOutputs)>,
+}
+
+impl NativeOutputMembership {
+    pub fn register(&mut self,connector:u32,output:Output)->Result<(),&'static str> {
+        use std::collections::btree_map::Entry;
+        if connector==0 {return Err("invalid protocol connector identity");}
+        match self.outputs.entry(connector) {
+            Entry::Vacant(slot)=>{slot.insert(output);Ok(())}
+            Entry::Occupied(_)=>Err("protocol connector is already registered"),
         }
-        seen.push(id);
-        routing.validate_assignment(surface,outputs,next)?;
     }
-    for (surface,routing,next) in updates.iter_mut() {
-        routing.emit_assignment(surface,outputs,std::mem::take(next));
+
+    pub fn assignment(&self,surface:&WlSurface)->Option<&SurfaceOutputAssignment> {
+        self.surfaces.iter().find(|(role,_)|role==surface).map(|(_,route)|&route.confirmed)
     }
-    Ok(())
+
+    pub fn mapped_count(&self)->usize {
+        self.surfaces.iter().filter(|(surface,route)|surface.is_alive() &&
+            !route.confirmed.entered.is_empty()).count()
+    }
+
+    pub fn publish_confirmed(&mut self,surface:&WlSurface,next:SurfaceOutputAssignment)
+        ->Result<(),&'static str> {
+        if let Some((_,route))=self.surfaces.iter_mut().find(|(role,_)|role==surface) {
+            return route.publish_confirmed(surface,&self.outputs,next);
+        }
+        let mut route=NativeSurfaceOutputs::default();
+        route.publish_confirmed(surface,&self.outputs,next)?;
+        self.surfaces.push((surface.clone(),route));
+        Ok(())
+    }
+
+    pub fn retire_surface(&mut self,surface:&WlSurface)->Result<(),&'static str> {
+        if let Some(index)=self.surfaces.iter().position(|(role,_)|role==surface) {
+            // A destroyed resource cannot receive leave. A retired xdg role
+            // can still own a live wl_surface and must hear the last leave.
+            if surface.is_alive() {
+                self.surfaces[index].1.publish_confirmed(
+                    surface,&self.outputs,SurfaceOutputAssignment::default())?;
+            }
+            self.surfaces.remove(index);
+        }
+        Ok(())
+    }
+
+    /// Reject incomplete or duplicate affected-surface updates before any
+    /// leave/enter is sent. The old Output is returned so the caller can
+    /// keep it alive while removing its advertised global and flushing.
+    pub fn withdraw_confirmed(&mut self,retiring:u32,updates:Vec<(&WlSurface,SurfaceOutputAssignment)>)
+        ->Result<Output,&'static str> {
+        if !self.outputs.contains_key(&retiring) {return Err("withdrawn protocol output is not registered");}
+        let mut staged=Vec::with_capacity(updates.len());
+        for (surface,next) in updates {
+            let index=self.surfaces.iter().position(|(role,_)|role==surface)
+                .ok_or("withdrawal update references an untracked surface")?;
+            if staged.iter().any(|(known,_)|*known==index) || next.entered.contains(&retiring) {
+                return Err("duplicate surface or retiring output in confirmed withdrawal");
+            }
+            self.surfaces[index].1.validate_assignment(surface,&self.outputs,&next)?;
+            staged.push((index,next));
+        }
+        for (index,(surface,route)) in self.surfaces.iter().enumerate() {
+            if surface.is_alive() && route.confirmed.entered.contains(&retiring) &&
+                !staged.iter().any(|(known,_)|*known==index) {
+                return Err("confirmed withdrawal omitted a live member surface");
+            }
+        }
+        for (index,next) in staged {
+            let (surface,route)=&mut self.surfaces[index];
+            route.emit_assignment(surface,&self.outputs,next);
+        }
+        self.surfaces.retain(|(surface,_)|surface.is_alive());
+        Ok(self.outputs.remove(&retiring).expect("retiring protocol connector was checked"))
+    }
 }
 
 pub use probe::QemuHotplugWire;
@@ -311,7 +367,7 @@ mod probe {
                         shm:ShmState::new::<Server>(&handle,Vec::new()),surface:None,
                         commits:Vec::new(),capture:true,captured:None,failed:false,
                     };
-                    let mut inventory=BTreeMap::new();
+                    let mut routing=NativeOutputMembership::default();
                     let mut globals=BTreeMap::new();
                     let make=|geometry:ScaledOutput|{
                         let name=format!("MELANIA-SCALE-{}",geometry.id);
@@ -329,9 +385,8 @@ mod probe {
                     for head in [left,right] {
                         let output=make(head);
                         globals.insert(head.id,output.create_global::<Server>(&handle));
-                        inventory.insert(head.id,output);
+                        routing.register(head.id,output)?;
                     }
-                    let mut routing=NativeSurfaceOutputs::default();
                     handle.insert_client(socket,Arc::new(ClientState::default()))?;
                     let deadline=Instant::now()+Duration::from_secs(22);
                     while Instant::now()<deadline {
@@ -345,24 +400,22 @@ mod probe {
                                             .map(|(_,pixels,_)|Some(pixels.clone()))
                                             .ok_or("Wayland client did not commit pixels".into()),
                                         ProbeCommand::Add(head)=>{
-                                            if inventory.contains_key(&head.id) {
-                                                return Err("wire already has the returning output".into());
-                                            }
                                             let output=make(head);
+                                            routing.register(head.id,output.clone())?;
                                             globals.insert(head.id,output.create_global::<Server>(&handle));
-                                            inventory.insert(head.id,output);
                                             Ok(None)
                                         },
                                         ProbeCommand::Route{next,withdrawn}=>{
                                             let surface=state.surface.as_ref().ok_or("missing live wire surface")?;
                                             if let Some(retiring)=withdrawn {
-                                                publish_confirmed_withdrawal(retiring,&inventory,
-                                                    &mut [(surface,&mut routing,next)])?;
-                                                let global=globals.remove(&retiring).ok_or("missing retiring global")?;
-                                                handle.remove_global::<Server>(global);
-                                                inventory.remove(&retiring);
+                                                if !globals.contains_key(&retiring) {
+                                                    return Err("missing retiring global".into());
+                                                }
+                                                let _old_output=routing.withdraw_confirmed(retiring,vec![(surface,next)])?;
+                                                handle.remove_global::<Server>(globals.remove(&retiring).unwrap());
+                                                display.flush_clients().map_err(|error|error.to_string())?;
                                             } else {
-                                                routing.publish_confirmed(surface,&inventory,next)?;
+                                                routing.publish_confirmed(surface,next)?;
                                             }
                                             Ok(None)
                                         },
@@ -571,7 +624,7 @@ mod probe {
                 shm:ShmState::new::<Server>(&handle,Vec::new()),
                 surface:None,commits:Vec::new(),capture:false,captured:None,failed:false,
             };
-            let mut outputs=BTreeMap::new();
+            let mut routing=NativeOutputMembership::default();
             let mut globals=BTreeMap::new();
             let mut geometry=Vec::new();
             let make_output=|id:u32,x:i32,w:i32,h:i32,units:u32| {
@@ -589,47 +642,45 @@ mod probe {
             for (id,x,w,h,units) in [(1,0,800,600,120),(2,800,1200,900,180)] {
                 let (output,rect)=make_output(id,x,w,h,units);
                 globals.insert(id,output.create_global::<Server>(&handle));
-                outputs.insert(id,output);
+                routing.register(id,output).unwrap();
                 geometry.push(rect);
             }
             let mut layout=ScaledDesktopLayout::default();
             layout.reconfigure(geometry).unwrap();
-            let mut routing=NativeSurfaceOutputs::default();
             handle.insert_client(socket,Arc::new(ClientState::default())).unwrap();
             let deadline=Instant::now()+Duration::from_secs(8);
             while Instant::now()<deadline {
                 display.dispatch_clients(&mut state).unwrap();
                 match rx.try_recv() {
                     Ok(Command::Move(x))=>{
+                        let surface=state.surface.as_ref().unwrap();
                         let next=layout.surface_output_assignment(x,10,160,100,
-                            routing.confirmed().preferred.map(|(id,_)|id));
-                        routing.publish_confirmed(state.surface.as_ref().unwrap(),&outputs,next).unwrap();
+                            routing.assignment(surface).and_then(|route|route.preferred).map(|(id,_)|id));
+                        routing.publish_confirmed(surface,next).unwrap();
                         display.flush_clients().unwrap();
                         response.send(Vec::new()).unwrap();
                     },
                     Ok(Command::Withdraw)=>{
                         let surface=state.surface.as_ref().unwrap();
-                        let rejected=routing.confirmed().clone();
-                        assert!(publish_confirmed_withdrawal(2,&outputs,&mut [
-                            (surface,&mut routing,rejected)
-                        ]).is_err());
-                        assert_eq!(routing.confirmed().entered,vec![2]);
+                        let rejected=routing.assignment(surface).unwrap().clone();
+                        assert!(routing.withdraw_confirmed(2,vec![(surface,rejected)]).is_err());
+                        assert!(routing.withdraw_confirmed(2,Vec::new()).is_err());
+                        assert_eq!(routing.assignment(surface).unwrap().entered,vec![2]);
+                        assert_eq!(routing.mapped_count(),1);
                         layout.reconfigure(vec![make_output(1,0,800,600,120).1]).unwrap();
                         let next=layout.surface_output_assignment(640,10,160,100,None);
-                        publish_confirmed_withdrawal(2,&outputs,&mut [
-                            (surface,&mut routing,next)
-                        ]).unwrap();
+                        assert!(routing.withdraw_confirmed(2,vec![(surface,next.clone()),(surface,next.clone())]).is_err());
+                        let _old=routing.withdraw_confirmed(2,vec![(surface,next)]).unwrap();
                         // Same socket and surface; remove only after the
                         // original wl_output object has emitted leave.
                         handle.remove_global::<Server>(globals.remove(&2).unwrap());
-                        outputs.remove(&2).unwrap();
                         display.flush_clients().unwrap();
                         response.send(Vec::new()).unwrap();
                     },
                     Ok(Command::Reconnect)=>{
                         let (output,right)=make_output(2,800,1200,900,180);
                         globals.insert(2,output.create_global::<Server>(&handle));
-                        outputs.insert(2,output);
+                        routing.register(2,output).unwrap();
                         layout.reconfigure(vec![make_output(1,0,800,600,120).1,right]).unwrap();
                         display.flush_clients().unwrap();
                         response.send(Vec::new()).unwrap();
