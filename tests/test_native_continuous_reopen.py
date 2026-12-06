@@ -52,11 +52,11 @@ class ReopenAfterTwelveKmsFrames(unittest.TestCase):
     def test_real_qmp_observer_survives_slow_tcg_without_weaker_pixel_gate(self):
         # Full guest artifact 13948798287 had real DRM frame13/14 ACKs
         # while the historical 1350s host observer had already timed out.
-        # The QEMU watchdog remains bounded; extend only the observer.
+        # The QEMU watchdog remains bounded; keep the observer under its budget.
         import re
         guest_timeout=re.search(r'timeout --signal=TERM --kill-after=10s (\d+)s',HOST)
         self.assertIsNotNone(guest_timeout)
-        self.assertEqual(int(guest_timeout.group(1)),2050)
+        self.assertEqual(int(guest_timeout.group(1)),2350)
         observer=re.search(
             r'capture-qemu-continuous-reopen\.py.*?--reopen [^\n]+ --timeout (\d+)',
             HOST,re.S)

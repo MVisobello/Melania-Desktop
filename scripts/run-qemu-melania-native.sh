@@ -261,25 +261,27 @@ python3 "$root/scripts/capture-qemu-continuous-reopen.py" \
   --reopen "$report/continuous-reopen-frame14.ppm" --timeout 1900 \
   > "$report/qmp-continuous-reopen.log" 2>&1 &
 continuous_reopen_capture_pid=$!
+# These three observers share the VM readiness budget. The drag
+# itself has an additional bounded post-readiness deadline.
 python3 "$root/scripts/capture-qemu-continuous-dynamic.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/dynamic-window-frame12.ppm" --timeout 1680 \
+  --output "$report/dynamic-window-frame12.ppm" --timeout 2350 \
   > "$report/qmp-continuous-dynamic.log" 2>&1 &
 dynamic_capture_pid=$!
 python3 "$root/scripts/inject-qemu-dynamic-pointer.py" \
-  --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout 1680 \
+  --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout 2350 \
   > "$report/qmp-dynamic-pointer-input.log" 2>&1 &
 dynamic_pointer_input_pid=$!
 python3 "$root/scripts/capture-qemu-dynamic-pointer.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/dynamic-pointer-frame13.ppm" --timeout 1680 \
+  --output "$report/dynamic-pointer-frame13.ppm" --timeout 2350 \
   > "$report/qmp-dynamic-pointer-frame13.log" 2>&1 &
 dynamic_pointer_capture_pid=$!
 python3 "$root/scripts/capture-qemu-real-xdg-popup.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
   --popup "$report/real-popup-frame2.ppm" \
   --cleared "$report/real-popup-cleared-frame3.ppm" \
-  --timeout 2050 > "$report/qmp-real-xdg-popup.log" 2>&1 &
+  --timeout 2350 > "$report/qmp-real-xdg-popup.log" 2>&1 &
 real_popup_capture_pid=$!
 python3 "$root/scripts/inject-qemu-alt-tab.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
@@ -301,11 +303,11 @@ python3 "$root/scripts/inject-qemu-native-tab-stacks.py" \
 native_tabs_input_pid=$!
 python3 "$root/scripts/inject-qemu-combined-tab-tiling.py"   --serial "$serial" --qmp "$work/melania-qmp.sock"   --out-dir "$report" --timeout 1900   > "$report/qmp-combined-tab-tiling.log" 2>&1 &
 combined_tabs_input_pid=$!
-# Wait for the real first frame for as long as the VM can run. The
-# gesture itself has a separate short deadline starting at that frame.
+# Wait through the VM startup budget for the first live frame. Once it
+# arrives, the injector gives the actual resize a separate, short budget.
 python3 "$root/scripts/inject-qemu-authenticated-resize.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/authenticated-resize-frame2.ppm" --timeout 2050 \
+  --output "$report/authenticated-resize-frame2.ppm" --timeout 2350 \
   > "$report/qmp-authenticated-resize.log" 2>&1 &
 auth_resize_inject_pid=$!
 # Keep the observer alive for the bounded VM: the first real XDG ACK
@@ -323,19 +325,18 @@ python3 "$root/scripts/inject-qemu-edge-drop.py" \
   > "$report/qmp-edge-drop.log" 2>&1 &
 edge_inject_pid=$!
 # Managed XDG roles run late in the genuine TCG guest (~1400 s).
-# Preserve all six independent QMP pixel checks; only extend the observer
-# window beyond the actual live frame stage and below QEMU's 1750s hard stop.
+# Preserve all six independent QMP pixel checks and align the
+# observer window with the existing QEMU hard stop.
 python3 "$root/scripts/capture-qemu-managed-xdg-roles.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --out-dir "$report" --timeout 1680 \
+  --out-dir "$report" --timeout 2350 \
   > "$report/qmp-managed-xdg-roles.log" 2>&1 &
 managed_role_capture_pid=$!
-# The real layer-shell frame 12 is produced after the managed XDG stage:
-# its QMP observer must survive the same late TCG boot (~1400s in evidence).
-# Keep the exact framebuffer pixel check and stay under QEMU's 1750s limit.
+# The live layer frame 12 may arrive after 1680s on TCG. Keep the
+# observer through the existing VM budget, without weakening pixel checks.
 python3 "$root/scripts/capture-qemu-real-layer-panel.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/real-layer-panel-frame12.ppm" --timeout 1680 \
+  --output "$report/real-layer-panel-frame12.ppm" --timeout 2350 \
   > "$report/qmp-real-layer-panel.log" 2>&1 &
 layer_capture_pid=$!
 python3 "$root/scripts/capture-qemu-real-gtk-panel.py" \
@@ -359,13 +360,13 @@ python3 "$root/scripts/inject-qemu-real-gtk-super-start.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout 1350 \
   > "$report/qmp-real-gtk-super-input.log" 2>&1 &
 gtk_super_input_pid=$!
-python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout 2050 > "$report/qmp-retained-drag.log" 2>&1 &
+python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout 2350 > "$report/qmp-retained-drag.log" 2>&1 &
 retained_drag_pid=$!
 set +e
-# Extra *independent* GPU-client/DRM KMS session now runs LAST, after all
-# legacy live QMP observers. Give the guest a bounded +300s for that extra
-# real 12-frame acceptance; no bypass of any CRTC/pixel/rollback assertion.
-timeout --signal=TERM --kill-after=10s 2050s \
+# Keep the entire fixture bounded. On a slow hosted TCG runner the prior
+# cap stopped after all 48 client callbacks but before the full suite's
+# final GPU checks and guest exit. Individual guest test bounds stay intact.
+timeout --signal=TERM --kill-after=10s 2350s \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -display none -vga virtio -serial "file:$serial" -monitor none -no-reboot \

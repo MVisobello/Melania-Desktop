@@ -45,7 +45,7 @@ class ManagedRoleSerialRelay(unittest.TestCase):
             'timeout --signal=TERM --kill-after=10s ', 1
         )[1].split("s", 1)[0])
         self.assertGreater(managed_deadline, 1403)
-        self.assertLess(managed_deadline, vm_deadline)
+        self.assertEqual(managed_deadline, vm_deadline)
         for frame in (3, 5, 7, 9, 13, 14):
             self.assertIn(
                 f"MELANIA_QEMU_MANAGED_XDG_FRAME{frame}_PIXELS_VERIFIED=true",

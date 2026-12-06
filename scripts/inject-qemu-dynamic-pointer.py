@@ -55,17 +55,29 @@ def tablet(qmp: Path, x: int, y: int, button: str | None = None) -> None:
                 raise RuntimeError("QMP reply not received")
 
 
+GESTURE_SECONDS = 30
+
+def gesture_deadline(until: float) -> float:
+    now = time.monotonic()
+    if now >= until:
+        raise TimeoutError("dynamic pointer observer reached the VM deadline")
+    return min(until, now + GESTURE_SECONDS)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", type=Path, required=True)
     parser.add_argument("--qmp", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=950)
     args = parser.parse_args()
-    until = time.monotonic() + args.timeout
+    started = time.monotonic()
+    until = started + args.timeout
     # The resized B is now 220x180 at (650,190), not the old 360x224.
     # Earlier stages in the SAME guest also ACK frame12; this unique
     # marker is emitted only AFTER the dynamic scene reached real KMS ACK12.
     wait_marker(args.serial, "MELANIA_RUST_CONTINUOUS_DYNAMIC_POINTER_READY_AFTER_KMS12=true", until)
+    print(f"MELANIA_QEMU_DYNAMIC_POINTER_READY_ELAPSED_SEC={time.monotonic()-started:.3f}", flush=True)
+    motion_deadline = gesture_deadline(until)
     tablet(args.qmp, 760, 200)
     time.sleep(.12)
     tablet(args.qmp, 760, 200, "press")
@@ -74,7 +86,7 @@ def main() -> int:
     time.sleep(.12)
     tablet(args.qmp, 850, 280, "release")
     wait_marker(args.serial,
-                "MELANIA_RUST_CONTINUOUS_DYNAMIC_POINTER_FRAME_VISIBLE=13", until)
+                "MELANIA_RUST_CONTINUOUS_DYNAMIC_POINTER_FRAME_VISIBLE=13", motion_deadline)
     print("MELANIA_QEMU_DYNAMIC_LIBINPUT_DRAG_FRAME13=true", flush=True)
     return 0
 
