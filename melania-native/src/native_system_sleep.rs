@@ -6,6 +6,7 @@
 use crate::native_presentation_guard::{NativePresentationGuard,PresentationToken,fresh_generation};
 use crate::native_wake_auth::{Receipt,WakeAuthSupervisor,WakeScope};
 use crate::native_wake_auth::replay::{Presentation,ReplayError,ReplayGate,ReplayTicket,Route};
+use crate::retained_gpu_layout::{ConfirmedShmRecovery,ConfirmedShmReplay,RetainedGpuLayout};
 use std::{collections::BTreeSet,num::NonZeroU64,sync::atomic::AtomicU64};
 
 static NEXT_WAKE_LOCK:AtomicU64=AtomicU64::new(1);
@@ -100,6 +101,8 @@ pub enum SleepGateError {
     InvalidOutputs,
     UnexpectedOutput,
     GenerationExhausted,
+    StaleRetainedScene,
+    SceneNotDispatched,
     Replay(ReplayError),
 }
 
@@ -117,7 +120,8 @@ enum Phase {
     NeedLease{old:PresentationToken},
     NeedCoverage{lease:PresentationToken,pending:BTreeSet<u32>,layout:Option<WakeLayout>},
     Locked{lease:PresentationToken,layout:Option<WakeLayout>},
-    Replaying{lease:PresentationToken,scope:WakeScope,replay:ReplayGate},
+    Replaying{lease:PresentationToken,scope:WakeScope,replay:ReplayGate,
+        retained:Option<ConfirmedShmReplay>},
     Replayed{lease:PresentationToken,topology:NonZeroU64},
     Failed,
 }
@@ -284,18 +288,63 @@ impl SystemSleepGate {
         })
     }
 
-    pub fn begin_authenticated_replay(
+    /// Admit a specific pre-sleep SHM scene only after all heads are
+    /// protected and the isolated supervisor has authenticated this wake.
+    /// The caller still owns live Wayland role and topology verification.
+    pub fn begin_confirmed_scene_replay(
         &mut self,supervisor:&mut WakeAuthSupervisor,receipt:Receipt,
         guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+        cache:&ConfirmedShmRecovery,live:&RetainedGpuLayout,scene:ConfirmedShmReplay,
     )->Result<(),SleepGateError> {
         let scope=self.wake_auth_scope(guard,seat_active,topology)?;
+        if cache.validate_live_renderer_replay(live,&scene).is_err() {
+            supervisor.revoke();
+            self.fail_closed();
+            return Err(SleepGateError::StaleRetainedScene);
+        }
+        self.authorize_replay(supervisor,receipt,scope,Some(scene))
+    }
+
+    fn authorize_replay(
+        &mut self,supervisor:&mut WakeAuthSupervisor,receipt:Receipt,scope:WakeScope,
+        retained:Option<ConfirmedShmReplay>,
+    )->Result<(),SleepGateError> {
         let Phase::Locked{lease,layout:Some(layout)}=&self.phase else {
             return Err(SleepGateError::WrongPhase);
         };
         let replay=ReplayGate::begin(supervisor,receipt,scope,&layout.routes)
             .map_err(SleepGateError::Replay)?;
-        self.phase=Phase::Replaying{lease:*lease,scope,replay};
+        self.phase=Phase::Replaying{lease:*lease,scope,replay,retained};
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn begin_authenticated_replay(
+        &mut self,supervisor:&mut WakeAuthSupervisor,receipt:Receipt,
+        guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+    )->Result<(),SleepGateError> {
+        let scope=self.wake_auth_scope(guard,seat_active,topology)?;
+        self.authorize_replay(supervisor,receipt,scope,None)
+    }
+
+    /// Relinquish this same immutable snapshot at most once. A pending
+    /// protected wake or revoked/expired lease may not hand the renderer
+    /// application pixels. Taking pixels is not an output or input ACK.
+    pub fn take_confirmed_scene_for_renderer(
+        &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+        cache:&ConfirmedShmRecovery,live:&RetainedGpuLayout,
+    )->Result<ConfirmedShmReplay,SleepGateError> {
+        let (_,scope)=self.replay_current(guard,seat_active,topology)?;
+        let Phase::Replaying{replay,retained,..}=&mut self.phase else {
+            return Err(SleepGateError::WrongPhase);
+        };
+        replay.check_handoff_window(scope).map_err(SleepGateError::Replay)?;
+        let scene=retained.take().ok_or(SleepGateError::WrongPhase)?;
+        if cache.validate_live_renderer_replay(live,&scene).is_err() {
+            self.fail_closed();
+            return Err(SleepGateError::StaleRetainedScene);
+        }
+        Ok(scene)
     }
 
     fn replay_current(
@@ -315,7 +364,8 @@ impl SystemSleepGate {
         frame:Presentation,
     )->Result<ReplayTicket,SleepGateError> {
         let (_,scope)=self.replay_current(guard,seat_active,topology)?;
-        let Phase::Replaying{replay,..}=&mut self.phase else {return Err(SleepGateError::WrongPhase);};
+        let Phase::Replaying{replay,retained,..}=&mut self.phase else {return Err(SleepGateError::WrongPhase);};
+        if retained.is_some() {return Err(SleepGateError::SceneNotDispatched);}
         replay.queue(scope,frame).map_err(SleepGateError::Replay)
     }
 
@@ -465,6 +515,56 @@ mod tests {
         assert_eq!(gate.confirmed_protected_output(epoch,lease,45),Ok(true));
         let scope=gate.wake_auth_scope(&owner,true,generation).unwrap();
         (gate,owner,scope)
+    }
+
+    fn backed_scene()->(ConfirmedShmRecovery,RetainedGpuLayout,ConfirmedShmReplay) {
+        use smithay::{reexports::wayland_server::protocol::wl_shm,wayland::shm::BufferData};
+        let mut layout=RetainedGpuLayout::default();
+        let mut cache=ConfirmedShmRecovery::default();
+        for id in [1u64,2] {
+            layout.update_buffer(id,2,2).unwrap();
+            let bytes=[id as u8;16];
+            let source=crate::owned_shm::copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+                BufferData{width:2,height:2,stride:8,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+            cache.confirm_shm(id,&layout,source).unwrap();
+        }
+        let scene=cache.prepare_renderer_replay(&layout).unwrap();
+        (cache,layout,scene)
+    }
+
+    #[test]
+    fn exact_scene_can_be_handed_off_once_only_after_authentication() {
+        let (mut gate,owner,scope)=protected_replay_fixture();
+        let mut auth=WakeAuthSupervisor::default();
+        let (cache,layout,scene)=backed_scene();
+        assert!(matches!(gate.take_confirmed_scene_for_renderer(&owner,true,scope.topology,&cache,&layout),
+            Err(SleepGateError::WrongPhase)));
+        let receipt=crate::native_wake_auth::isolated_receipt_for_sleep_tests(&mut auth,scope);
+        gate.begin_confirmed_scene_replay(&mut auth,receipt,&owner,true,scope.topology,&cache,&layout,scene).unwrap();
+        let frame=presented(outputs()[0],90);
+        assert!(matches!(gate.queue_replay_frame(&owner,true,scope.topology,frame),
+            Err(SleepGateError::SceneNotDispatched)));
+        let plan=gate.take_confirmed_scene_for_renderer(&owner,true,scope.topology,&cache,&layout).unwrap();
+        cache.validate_live_renderer_replay(&layout,&plan).unwrap();
+        assert!(matches!(gate.take_confirmed_scene_for_renderer(&owner,true,scope.topology,&cache,&layout),
+            Err(SleepGateError::WrongPhase)));
+        assert!(gate.queue_replay_frame(&owner,true,scope.topology,frame).is_ok());
+        assert!(!gate.permits_replayed_input(&owner,true,scope.topology));
+    }
+
+    #[test]
+    fn changed_scene_after_authentication_never_reaches_renderer() {
+        let (mut gate,owner,scope)=protected_replay_fixture();
+        let mut auth=WakeAuthSupervisor::default();
+        let (cache,mut layout,scene)=backed_scene();
+        let receipt=crate::native_wake_auth::isolated_receipt_for_sleep_tests(&mut auth,scope);
+        gate.begin_confirmed_scene_replay(&mut auth,receipt,&owner,true,scope.topology,&cache,&layout,scene).unwrap();
+        layout.move_to(1,604,440).unwrap();
+        assert!(matches!(gate.take_confirmed_scene_for_renderer(&owner,true,scope.topology,&cache,&layout),
+            Err(SleepGateError::StaleRetainedScene)));
+        assert!(!gate.permits_replayed_input(&owner,true,scope.topology));
+        assert!(matches!(gate.queue_replay_frame(&owner,true,scope.topology,presented(outputs()[0],90)),
+            Err(SleepGateError::WrongPhase)));
     }
 
     #[test]
