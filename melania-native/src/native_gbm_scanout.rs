@@ -3958,6 +3958,7 @@ fn qemu_output_gpu_frames(
         let mut preferred_output=None;
         let mut pending_redraw:Option<crate::continuous_kms_stream::DirectGpuFrame>=None;
         let mut redrawn=false;
+        let mut shm_presenter=crate::native_shm_multi_presenter::NativeShmMultiPresenter::default();
         for (index,x) in positions.into_iter().enumerate() {
         let generation=index as u64+1;
         let replacement=pending_redraw.take();
@@ -3965,7 +3966,7 @@ fn qemu_output_gpu_frames(
             return Err("missing or misplaced post-reconnect client frame".into());
         }
         let epoch=flips.presentation_epoch().ok_or("lost multi-output presentation epoch")?;
-        let mut staged=if let Some(job)=replacement {
+        let staged=if let Some(job)=replacement {
             use crate::continuous_kms_stream::DirectGpuUpdate;
             let (ticket,role,update)=&job;
             let DirectGpuUpdate::Shm(source)=update else {
@@ -3982,9 +3983,6 @@ fn qemu_output_gpu_frames(
             guard()?;
             let pending=crate::native_shm_output_scene::PreparedShmOutputUpdate::stage_direct(
                 epoch,flips.scaled_layout(),scene,job,None)?;
-            for rect in pending.damage() {
-                flips.invalidate_logical(rect.x,rect.y,rect.width as u32,rect.height as u32);
-            }
             let image=pending.candidate().get(1).ok_or("missing prepared client pixels")?.pixels();
             let texture=renderer.import_memory(&image.data,Fourcc::Xrgb8888,(320,200).into(),false)?;
             textures.insert(1,texture);
@@ -4011,9 +4009,10 @@ fn qemu_output_gpu_frames(
             [second].into_iter().collect()
         };
         let dirty=flips.dirty_outputs().into_iter().collect::<std::collections::BTreeSet<_>>();
-        if dirty!=expected || staged.as_ref().is_some_and(|(_,pending)|pending.outputs()!=&dirty) {
+        if staged.as_ref().map_or(dirty!=expected,|(_,pending)|!dirty.is_empty() || pending.outputs()!=&expected) {
             return Err("unexpected multi-output damage inventory".into());
         }
+        let direct_ticket=staged.as_ref().map(|(ticket,_)|*ticket);
         let mut barrier=MultiOutputSceneBarrier::new(generation,expected.iter().copied())?;
         let windows=scene.windows().iter().filter(|window|
             if window.id==2 {second_visible}else{window.visible}
@@ -4024,8 +4023,7 @@ fn qemu_output_gpu_frames(
                 width:window.rect.width as u32,height:window.rect.height as u32})
         }).collect::<Result<Vec<_>,_>>()?;
         let mut verified_pixels=std::collections::BTreeMap::new();
-        let count=flips.render_dirty_outputs(generation,Duration::from_secs(3),|rect,fb,_damage|{
-            guard()?;
+        let mut draw=|rect:crate::output_scale::ScaledOutput,fb|->Result<(),String>{
             let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
                 .ok_or("unknown multi-output GBM back buffer")?;
             let size=(rect.physical_width as i32,rect.physical_height as i32);
@@ -4049,7 +4047,6 @@ fn qemu_output_gpu_frames(
                 Ok(())
             })();
             result.map_err(|error|error.to_string())?;
-            guard()?;
             if verified_pixels.insert(rect.id,(fb,rect.scale.numerator())).is_some() {
                 return Err("duplicate mixed DPI pixel proof for one output".into());
             }
@@ -4059,16 +4056,32 @@ fn qemu_output_gpu_frames(
                 .ok_or("missing multi-output rollback owner")?;
             entry.submitted=true;
             Ok(())
-        })?;
+        };
+        let count=if let Some((ticket,prepared))=staged {
+            shm_presenter.submit_prepared(&mut flips,ticket,prepared,Duration::from_secs(3),
+                &mut guard,|_,rect,fb,_|draw(rect,fb))?;
+            expected.len()
+        } else {
+            flips.render_dirty_outputs(generation,Duration::from_secs(3),|rect,fb,_|{
+                guard()?;
+                draw(rect,fb)?;
+                guard()
+            })?
+        };
         if count!=expected.len() {return Err("unexpected number of damaged outputs submitted".into());}
         let pending=flips.pending_generations().into_iter().collect::<std::collections::BTreeMap<_,_>>();
         if pending.len()!=expected.len() || expected.iter().any(|id|pending.get(id)!=Some(&generation)) {
             return Err("multi-output pending generation inventory mismatch".into());
         }
         let mut completed=std::collections::BTreeSet::new();
-        while !barrier.ready() {
+        let mut client_redraw=None;
+        while completed!=expected {
             guard()?;
-            flips.check_deadlines(Instant::now())?;
+            if direct_ticket.is_some() {
+                shm_presenter.check_deadline(&mut flips,Instant::now())?;
+            } else {
+                flips.check_deadlines(Instant::now())?;
+            }
             let readable={
                 let mut fds=[PollFd::new(&card,PollFlags::IN)];
                 poll(&mut fds,100)?;
@@ -4080,12 +4093,12 @@ fn qemu_output_gpu_frames(
             };
             guard()?;
             if !readable {continue;}
-            for receipt in flips.receive_ready()? {
+            let mut observe=|receipt:&crate::native_output_dispatch::MultiOutputFlipReceipt|->Result<(),String>{
                 let id=u32::from(receipt.connector);
                 if receipt.generation!=generation || !expected.contains(&id) || !completed.insert(id) {
                     return Err("duplicate or foreign multi-output receipt".into());
                 }
-                if !barrier.observe(&receipt) {
+                if !barrier.observe(receipt) {
                     return Err("multi-output scene receipt rejected".into());
                 }
                 if presented_buffers.insert(id,receipt.framebuffer)==Some(receipt.framebuffer) {
@@ -4097,13 +4110,19 @@ fn qemu_output_gpu_frames(
                 if verified_fb!=receipt.framebuffer {
                     return Err("mixed DPI checked framebuffer was not presented".into());
                 }
-                if staged.as_mut().is_some_and(|(_,pending)|!pending.observe_verified(epoch,&receipt)) {
-                    return Err("prepared SHM scene rejected a KMS receipt".into());
-                }
                 println!("MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector={id} scale120={scale} fb={verified_fb:?} generation={generation}");
                 println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_ACK connector={} crtc={:?} fb={:?} generation={}",
                     id,receipt.crtc,receipt.framebuffer,generation);
+                Ok(())
+            };
+            if direct_ticket.is_some() {
+                client_redraw=shm_presenter.on_drm_readable_with(&mut flips,scene,&mut guard,&mut observe)?;
+            } else {
+                for receipt in flips.receive_ready()? {observe(&receipt)?;}
             }
+        }
+        if client_redraw!=direct_ticket || shm_presenter.pending().is_some() {
+            return Err("missing exact completed multi-output SHM ticket".into());
         }
         if !verified_pixels.is_empty() || completed!=expected || !barrier.ready() || !flips.pending_generations().is_empty() {
             return Err("multi-output generation not fully confirmed".into());
@@ -4115,13 +4134,11 @@ fn qemu_output_gpu_frames(
         println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_GENERATION_ACK={} outputs={}",generation,count);
         // A newly copied client image and its geometry are one scene
         // transaction. The old visible backing survives a failed present.
-        let client_redraw=staged.as_ref().map(|(ticket,_)|*ticket);
-        if let Some((ticket,pending))=staged {
+        if client_redraw.is_some() {
             if completed.len()!=1 || !completed.contains(&second) {
                 return Err("new client framebuffer was not presented on the returning head".into());
             }
             guard()?;
-            pending.commit_direct(ticket,flips.presentation_epoch(),flips.scaled_layout(),scene)?;
             redrawn=true;
             let fb=presented_buffers.get(&second).ok_or("missing verified client framebuffer")?;
             println!("MELANIA_NATIVE_HOTPLUG_CLIENT_REDRAW_KMS_ACK connector={second} fb={fb:?} generation={generation}");

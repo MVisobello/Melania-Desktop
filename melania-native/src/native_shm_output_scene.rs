@@ -125,6 +125,12 @@ impl PreparedShmOutputUpdate {
             generation,direct_ticket:None,before:scene.clone(),candidate,damage,outputs,receipts})
     }
 
+    pub(crate) fn matches_direct(&self,epoch:MultiOutputScanoutEpoch,
+        frame:crate::continuous_redraw::PlannedSceneFrame,layout:&ScaledDesktopLayout)->bool {
+        self.epoch==epoch && self.direct_ticket==Some(frame) &&
+            self.layout_revision==layout.logical().revision() && self.layout==layout.outputs()
+    }
+
     pub fn candidate(&self)->&RecoverableLogicalScene {&self.candidate}
     pub fn damage(&self)->&[GpuRect] {&self.damage}
     pub fn outputs(&self)->&BTreeSet<u32> {&self.outputs}
