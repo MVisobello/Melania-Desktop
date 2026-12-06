@@ -1673,7 +1673,7 @@ from pathlib import Path
 
 log = Path(sys.argv[1])
 kind = sys.argv[2]
-if kind not in {"live", "live-revert", "console"}:
+if kind not in {"live", "live-revert", "live-keep", "console"}:
     raise RuntimeError("invalid test probe scope")
 is_live = kind != "console"
 
@@ -1774,6 +1774,12 @@ if kind == "live-revert":
         raise RuntimeError("current same-UID revert request was not accepted")
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_MANUAL_REVERT_MS=\d+$")
     print("MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true", flush=True)
+if kind == "live-keep":
+    wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
+    if request(f"MODE KEEP {generation}\n") != "MODE OK":
+        raise RuntimeError("current same-UID keep request was not accepted")
+    wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2$")
+    print("MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_KEEP_PASS=true", flush=True)
 print(("MELANIA_QEMU_XDG_LIVE_MODE_PRIVATE_IPC_PASS" if is_live
        else "MELANIA_QEMU_TWO_OUTPUT_PREVIEW_PRIVATE_IPC_PASS") + "=true", flush=True)
 PY_DUAL_PREVIEW
@@ -1787,6 +1793,10 @@ run_native_xdg_multihead_shm_probe() (
     [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_revert_fixture_scope_conflict'
     mode_control=live-revert
     client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_REVERT=YES_DISPOSABLE_QEMU)
+  elif [[ "$manual" == 2 ]]; then
+    [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_keep_fixture_scope_conflict'
+    mode_control=live-keep
+    client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_KEEP=YES_DISPOSABLE_QEMU)
   fi
   if [[ "$mixed" == 1 ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
@@ -1876,6 +1886,9 @@ run_native_xdg_multihead_shm_probe() (
     if [[ "$manual" == 1 ]]; then
       grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true' "$dir/mode-control.log" ||
         fatal 'native_xdg_multihead_no_authenticated_manual_revert'
+    elif [[ "$manual" == 2 ]]; then
+      grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_KEEP_PASS=true' "$dir/mode-control.log" ||
+        fatal 'native_xdg_multihead_no_authenticated_manual_keep'
     fi
   fi
   for _ in $(seq 1 300); do
@@ -1917,21 +1930,41 @@ run_native_xdg_multihead_shm_probe() (
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2$/ {repainted=NR; repaints++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 / {ack_two=NR}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=11 / {next_frame=NR}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2$/ {adopted=NR; adoptions++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=11$/ {kept_a=NR}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=12$/ {kept_b=NR}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2$/ {teardown=NR}
+    /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {console=NR}
     END {
-      if (manual==1) good_time=(requests==1 && !timeouts && early>0 && early<20000)
-      else good_time=(timeouts==1 && !requests && elapsed>=50000 && elapsed<=56000)
+      if (manual==2) {
+        settled=(adoptions==1 && !restores && !repaints && !requests && !timeouts &&
+            latest<adopted && adopted<next_frame && next_frame<kept_a &&
+            kept_a<kept_b && kept_b<teardown && teardown<console)
+      } else {
+        if (manual==1) good_time=(requests==1 && !timeouts && early>0 && early<20000)
+        else good_time=(timeouts==1 && !requests && elapsed>=50000 && elapsed<=56000)
+        settled=(restores==1 && repaints==1 && restore_cohorts==1 && !adoptions &&
+            latest<restore_cohort && restore_cohort<restored &&
+            restored<repainted && repainted<next_frame && good_time)
+      }
       for (head in flips) {heads++; if (flips[head]!=8 || distinct[head]!=2) bad=1}
-      exit !(applies==1 && restores==1 && repaints==1 && live_frames==8 && !bad &&
-        heads==2 && owned_pairs==1 && candidate_cohorts==1 && restore_cohorts==1 && candidate<candidate_cohort &&
-        candidate_cohort<ack_two && ack_two<fresh[3] && latest<restore_cohort &&
-        restore_cohort<restored && restored<repainted && repainted<next_frame && good_time)
+      exit !(applies==1 && live_frames==8 && !bad && heads==2 && owned_pairs==1 &&
+        candidate_cohorts==1 && candidate<candidate_cohort &&
+        candidate_cohort<ack_two && ack_two<fresh[3] && settled)
     }
   ' "$dir/server.log" || fatal 'native_xdg_multihead_live_mode_roundtrip_or_client_resume_failed'
   grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=candidate viewport=2048x768' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=candidate right_x=1024 before_frame=3' "$dir/client.log" ||
+    fatal 'native_xdg_multihead_wayland_candidate_mode_and_origin_missing'
+  if [[ "$manual" == 2 ]]; then
+    grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_KEEP=true' "$dir/server.log" &&
+      grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=kept right_x=1024 before_frame=11' "$dir/client.log" ||
+      fatal 'native_xdg_multihead_wayland_kept_mode_and_origin_missing'
+  else
     grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=restored viewport=2304x768' "$dir/server.log" &&
-    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=candidate right_x=1024 before_frame=3' "$dir/client.log" &&
-    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=1280 before_frame=11' "$dir/client.log" ||
-    fatal 'native_xdg_multihead_wayland_current_mode_and_origin_missing'
+      grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=1280 before_frame=11' "$dir/client.log" ||
+      fatal 'native_xdg_multihead_wayland_restored_mode_and_origin_missing'
+  fi
   fi
   verify_persistent_exit_order "$dir/server.log"
   local -a modes=()
@@ -2181,6 +2214,7 @@ run_dual_output_probe() (
     fatal 'dual_output_retained_logical_withdrawal_scanout_missing'
   run_native_xdg_multihead_shm_probe
   run_native_xdg_multihead_shm_probe 0 1
+  run_native_xdg_multihead_shm_probe 0 2
   run_native_xdg_multihead_shm_probe 1
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
   restored=1

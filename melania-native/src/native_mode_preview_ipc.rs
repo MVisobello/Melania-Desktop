@@ -6,6 +6,9 @@ use melania_control::display_mode::{ModeCommand,ModeReply};
 use std::{io,os::{fd::AsRawFd,unix::{fs::{MetadataExt,PermissionsExt},net::{UnixListener,UnixStream}}},
     path::PathBuf,time::Instant};
 
+#[derive(Clone,Copy)]
+pub(crate) enum LiveModeChoice { Revert(Instant), Keep(Instant) }
+
 pub struct QemuPreviewSocket {
     listener:UnixListener,
     cleanup:SocketPath,
@@ -55,10 +58,10 @@ impl QemuPreviewSocket {
 
     /// Revert is an authenticated request to stop at the next complete
     /// frame boundary. It neither owns the clock nor reports that KMS
-    /// already finished restoring. Keep requires adopting live buffers
-    /// and remains deliberately unavailable in this isolated worker.
+    /// already finished restoring. Keep is likewise a queued decision;
+    /// the compositor must still adopt the owned live buffers.
     pub(crate) fn pump_live_status(&mut self,generation:u64,deadline:Instant,
-        requested:&std::cell::Cell<Option<Instant>>)->io::Result<()> {
+        can_keep:bool,requested:&std::cell::Cell<Option<LiveModeChoice>>)->io::Result<()> {
         let uid=self.uid;
         self.poller.pump_typed(&self.listener,ModeCommand::parse,||ModeReply::Rejected.wire(),
             |stream|peer_uid(stream)==Some(uid),|command|{
@@ -71,7 +74,11 @@ impl QemuPreviewSocket {
                     },
                     ModeCommand::Status=>ModeReply::Idle,
                     ModeCommand::Revert(id) if live && id==generation=>{
-                        requested.set(Some(now));
+                        requested.set(Some(LiveModeChoice::Revert(now)));
+                        ModeReply::Accepted
+                    },
+                    ModeCommand::Keep(id) if live && can_keep && id==generation=>{
+                        requested.set(Some(LiveModeChoice::Keep(now)));
                         ModeReply::Accepted
                     },
                     _=>ModeReply::Rejected,

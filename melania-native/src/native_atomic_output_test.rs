@@ -381,6 +381,7 @@ mod live_mode_cohort_tests {
 pub(crate) enum LiveModeRevert {
     Expired,
     Requested(std::time::Instant),
+    KeptUntilSessionExit(std::time::Instant),
 }
 
 /// Run one real candidate-and-restore transaction while the isolated
@@ -505,7 +506,8 @@ pub(crate) fn qemu_live_scene_roundtrip(
         let restore=restore_targets(Some(&fronts),false)?;
         match reason {
             LiveModeRevert::Expired if std::time::Instant::now()>=deadline=>{},
-            LiveModeRevert::Requested(accepted) if accepted>=visible && accepted<deadline=>{},
+            LiveModeRevert::Requested(accepted)|LiveModeRevert::KeptUntilSessionExit(accepted)
+                if accepted>=visible && accepted<deadline=>{},
             _=>return Err("live preview rollback lacks expiry or a timely same-generation request".into()),
         }
         let restored_events=apply_qemu_modes(card,&restore,&old_modes,&mut guard)?;
@@ -513,10 +515,17 @@ pub(crate) fn qemu_live_scene_roundtrip(
         check_baseline()?;
         let receipt=LiveModeCohort::from_readback(card,&restore,&old_modes,&restored_events)?;
         guard()?;
-        restored(&receipt)?;
-        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
-        let cause=match reason {LiveModeRevert::Expired=>"TIMEOUT",LiveModeRevert::Requested(_)=>"MANUAL_REVERT"};
-        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_{cause}_MS={}",visible.elapsed().as_millis());
+        if matches!(reason,LiveModeRevert::KeptUntilSessionExit(_)) {
+            // Wayland is already ending. Only now is the old scanout
+            // restored for the outer console rollback; do not emit a
+            // spurious second mode transition to the departing clients.
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2");
+        } else {
+            restored(&receipt)?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
+            let cause=if matches!(reason,LiveModeRevert::Expired) {"TIMEOUT"}else{"MANUAL_REVERT"};
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_{cause}_MS={}",visible.elapsed().as_millis());
+        }
         Ok(())
     })();
     if work.is_err() {
