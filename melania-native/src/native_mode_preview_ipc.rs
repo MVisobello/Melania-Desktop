@@ -49,6 +49,27 @@ impl QemuPreviewSocket {
         println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET={}",self.cleanup.0.display());
     }
 
+    pub(crate) fn announce_live_timeout_fixture(&self) {
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET={}",self.cleanup.0.display());
+    }
+
+    /// The live timeout fixture exposes only observation, not Keep or
+    /// Revert. A caller never owns the timer or the active KMS request.
+    pub(crate) fn pump_live_timeout_status(&mut self,generation:u64,deadline:Instant)->io::Result<()> {
+        let uid=self.uid;
+        self.poller.pump_typed(&self.listener,ModeCommand::parse,||ModeReply::Rejected.wire(),
+            |stream|peer_uid(stream)==Some(uid),|command|{
+                let remaining=deadline.saturating_duration_since(Instant::now());
+                match command {
+                    ModeCommand::Status if generation!=0 && !remaining.is_zero()=>{
+                        ModeReply::Preview{generation,remaining_ms:remaining.as_nanos().div_ceil(1_000_000) as u64}
+                    },
+                    ModeCommand::Status=>ModeReply::Idle,
+                    _=>ModeReply::Rejected,
+                }.wire()
+            })
+    }
+
     /// Read exact modes and queue one explicitly selected request without
     /// blocking Wayland or letting a second request race this preview.
     pub(crate) fn pump_catalog(
