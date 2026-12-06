@@ -120,6 +120,11 @@ fn run_active_multi_shm(
         crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
     };
     guard()?;
+    let proof_pixels=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("invalid isolated native XDG pixel oracle opt-in".into()),
+    };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     if topology.active.len()!=2 || timings.iter().any(|timing|timing.position!=(0,0)) {
@@ -184,7 +189,7 @@ fn run_active_multi_shm(
         let mut scene=RecoverableLogicalScene::default();
         let mut texture_source=RecoverableLogicalScene::default();
         let mut textures=std::collections::BTreeMap::new();
-        let mut draw=|candidate:&RecoverableLogicalScene,output:ScaledOutput,fb|->Result<(),String>{
+        let mut draw=|candidate:&RecoverableLogicalScene,output:ScaledOutput,fb,oracle:Option<(u64,u64)>|->Result<(),String>{
             let result=(||->Result<(),Box<dyn Error>>{
                 textures.retain(|id,_|candidate.get(*id).is_some());
                 for window in candidate.windows() {
@@ -210,6 +215,27 @@ fn run_active_multi_shm(
                 frame.clear(Color32F::new(0.08,0.12,0.18,1.0),&[Rectangle::from_size(size.into())])?;
                 draw_logical_output_scene(&mut frame,output,&windows)?;
                 frame.finish()?.wait()?;
+                if let Some((sequence,role))=oracle {
+                    let rect=candidate.get(role).ok_or("missing client role for real scanout pixel check")?.rect;
+                    let head=output.logical_rect().ok_or("missing client pixel-check output")?;
+                    let logical_x=rect.x+rect.width/2-head.x;
+                    let logical_y=rect.y+rect.height/2-head.y;
+                    let x=output.scale.logical_to_physical(f64::from(logical_x))
+                        .map_err(|_|"invalid client sample x")?;
+                    let y=output.scale.logical_to_physical(f64::from(logical_y))
+                        .map_err(|_|"invalid client sample y")?;
+                    if x<0 || y<0 || x>=size.0 || y>=size.1 {
+                        return Err("target CRTC does not contain its client test pixel".into());
+                    }
+                    let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
+                    let expected=[(30+(sequence*17)%200) as u8,(40+(sequence*31)%190) as u8,
+                        (25+(sequence*43)%210) as u8];
+                    if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=4) {
+                        return Err(format!("native XDG scanout pixel {sequence}: {actual:?} expected {expected:?}").into());
+                    }
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={sequence} connector={} fb={}",
+                        output.id,u32::from(fb));
+                }
                 rollback.iter_mut().find(|item|item.owned_fbs.contains(&fb))
                     .ok_or("missing multihead rollback owner")?.submitted=true;
                 Ok(())
@@ -221,7 +247,7 @@ fn run_active_multi_shm(
         for route in &topology.active {flips.invalidate_output(route.connector);}
         if flips.render_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
-            draw(&scene,out,fb)?;
+            draw(&scene,out,fb,None)?;
             guard()
         })?!=2 {return Err("both heads did not queue the initial frame".into());}
         let mut boot=std::collections::BTreeSet::new();
@@ -257,12 +283,14 @@ fn run_active_multi_shm(
                 DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
                     let (width,height)=pixels.dimensions();
                     let mut layout=RetainedGpuLayout::with_viewport(viewport);
-                    Some(layout.update_buffer(job.1,width,height)?)
+                    Some(layout.place_multihead_buffer(job.1,width,height,flips.scaled_layout().outputs())?)
                 }
                 _=>None,
             };
+            let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
+                .then_some((identity.sequence,job.1));
             presenter.submit(&mut flips,&scene,job,placement,Duration::from_secs(3),
-                &mut guard,|candidate,out,fb,_|draw(candidate,out,fb))?;
+                &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle))?;
             loop {
                 guard()?;
                 presenter.check_deadline(&mut flips,Instant::now())?;

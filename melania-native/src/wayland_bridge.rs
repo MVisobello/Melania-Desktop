@@ -797,7 +797,12 @@ impl BridgeState {
                         _=>return Err("unexpected queued resize buffer".into()),
                     }
                 } else {
-                    self.direct_gpu_layout.update_buffer(slot,width,height)?;
+                    if let Some(outputs)=self.verified_shm_outputs.as_ref()
+                        .filter(|known|known.legacy_physical_scale.is_none()) {
+                        self.direct_gpu_layout.place_multihead_buffer(slot,width,height,outputs.layout.outputs())?;
+                    } else {
+                        self.direct_gpu_layout.update_buffer(slot,width,height)?;
+                    }
                     update
                 };
                 // Only the exact selected update enters the ACK ledger.
