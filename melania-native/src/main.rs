@@ -926,8 +926,9 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
     let mut retained_scene=melania_native::retained_gpu_layout::RecoverableLogicalScene::default();
     let mut original_node=None;
     let mut original_topology=None;
+    let mut wire=None;
     qemu_multi_output_lease_phase(bootstrap_secondary,cycles,observe_disconnect,
-        observe_active_disconnect,retain_across_disconnect,false,&mut retained_scene,&mut original_node,&mut original_topology)?;
+        observe_active_disconnect,retain_across_disconnect,false,&mut retained_scene,&mut original_node,&mut original_topology,&mut wire)?;
     if retain_across_disconnect {
         use std::{io::Write,time::Instant};
         // The helper has returned: the old libseat session, event loop and
@@ -946,7 +947,7 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         // exact owned pixel allocations, not newly generated content.
         let mut on_survivor=saved.clone();
         qemu_multi_output_lease_phase(false,1,false,false,false,true,&mut on_survivor,
-            &mut original_node,&mut original_topology)?;
+            &mut original_node,&mut original_topology,&mut wire)?;
         if fs::read_to_string(status)?.trim()!="disconnected" ||
             on_survivor.get(1).zip(saved.get(1)).is_none_or(|(moved,old)|
                 moved.rect==old.rect || !std::ptr::eq(moved.pixels(),old.pixels())) {
@@ -960,7 +961,10 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
             std::thread::sleep(Duration::from_millis(25));
         }
         qemu_multi_output_lease_phase(true,1,false,false,false,false,&mut retained_scene,
-            &mut original_node,&mut original_topology)?;
+            &mut original_node,&mut original_topology,&mut wire)?;
+        if wire.as_ref().is_none_or(|connection|!connection.restored()) {
+            return Err("no live Wayland membership recovery after virtual reconnect".into());
+        }
         if saved.windows().len()!=retained_scene.windows().len() ||
             saved.windows().iter().zip(retained_scene.windows()).any(|(before,after)|
                 before.id!=after.id || before.rect!=after.rect || before.visible!=after.visible ||
@@ -983,7 +987,9 @@ fn qemu_multi_output_lease_phase(
     retain_across_disconnect:bool,survivor_only:bool,retained_scene:&mut melania_native::retained_gpu_layout::RecoverableLogicalScene,
     original_node:&mut Option<melania_native::native_drm_node_identity::DrmNodeIdentity>,
     original_topology:&mut Option<QemuMultiOutputBaseline>,
+    wire:&mut Option<melania_native::native_surface_output_wire::QemuHotplugWire>,
 )->Result<(),Box<dyn Error>> {
+    let wire=std::cell::RefCell::new(wire);
     let (mut session,notifier)=LibSeatSession::new()?;
     let udev=UdevBackend::new(session.seat())?;
     let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
@@ -1092,9 +1098,37 @@ fn qemu_multi_output_lease_phase(
             // Clone the Smithay owner, not its raw FD into a new owner:
             // dropping an independent wrapper can call DROP_MASTER on
             // this same DRM file and prevent the fixture's final detach.
+            let mut previous_generation=0;
+            let mut seed=|outputs:&[melania_native::output_scale::ScaledOutput]|{
+                if !retain_across_disconnect {return Ok(None);}
+                let mut wire=wire.borrow_mut();
+                if wire.is_some() {return Err("duplicate Wayland hotplug client".into());}
+                let (client,pixels)=melania_native::native_surface_output_wire::QemuHotplugWire::start(outputs)
+                    .map_err(|error|error.to_string())?;
+                **wire=Some(client);
+                Ok(Some(pixels))
+            };
+            let mut presented=|frame:melania_native::native_gbm_scanout::QemuPresentedOutputScene<'_>| {
+                let route=frame.assignment(1,None).ok_or("missing presented window")?;
+                let (head,scale)=route.preferred.ok_or("presented window has no output")?;
+                let active=frame.layout.outputs().len();
+                if frame.generation!=previous_generation+1 ||
+                    (frame.withdrawn.is_some() && (active!=1 ||
+                        frame.withdrawn.is_some_and(|id|route.entered.contains(&id)))) ||
+                    (active==1 && route.entered!=[head]) {
+                    return Err("invalid compositor handoff after verified KMS receipt".into());
+                }
+                previous_generation=frame.generation;
+                println!("MELANIA_NATIVE_CONFIRMED_OUTPUT_SCENE generation={} outputs={active} head={head} scale120={}",
+                    frame.generation,scale.numerator());
+                if let Some(client)=wire.borrow_mut().as_mut() {
+                    client.presented(frame)?;
+                }
+                Ok(())
+            };
             let mut render=|guard:&mut dyn FnMut()->Result<(),String>|
                 melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(
-                    card.clone(),retained_scene,guard);
+                    card.clone(),retained_scene,guard,&mut presented,&mut seed);
             if bootstrap_secondary {
                 melania_native::native_atomic_output_test::with_qemu_secondary_output(
                     &card,&mut guard,observe_active_disconnect,retain_across_disconnect,render)?;
@@ -1103,7 +1137,7 @@ fn qemu_multi_output_lease_phase(
                 }
             } else if survivor_only {
                 melania_native::native_gbm_scanout::qemu_surviving_output_gpu_frame(
-                    card.clone(),retained_scene,&mut guard)?;
+                    card.clone(),retained_scene,&mut guard,&mut presented)?;
             } else {
                 render(&mut guard)?;
             }

@@ -91,6 +91,8 @@ use melania_native::native_gbm_scanout::{qemu_protect_after_system_sleep,QemuSle
 use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSleepGate};
 
 use melania_native::native_frame_budget;
+use melania_native::native_surface_output_wire::NativeSurfaceOutputs;
+use melania_native::output_scale::SurfaceOutputAssignment;
 use melania_native::continuous_kms_stream::DirectGpuUpdate;
 use melania_native::retained_gpu_layout::{GpuRect,RetainedGpuLayout};
 use melania_native::native_explicit_acquire::{WaylandAcquireGate,cancel_acquire_transaction};
@@ -280,7 +282,7 @@ struct BridgeState {
     // These globals are absent in the normal bridge; only the fixed-size,
     // one-output direct SHM proof can publish a matching 150% viewport.
     fractional_qemu:Option<(u32,FractionalScaleManagerState,ViewporterState)>,
-    fractional_mapped:Vec<WlSurface>,
+    fractional_mapped:Vec<(WlSurface,NativeSurfaceOutputs)>,
     pixel_probe:bool,
     pixel_ready:bool,
     live_stream:bool,
@@ -997,7 +999,7 @@ impl BridgeState {
                 return Err("explicit GPU ACK has no matching release point".into());
             }
             if self.fractional_qemu.is_some() && is_shm_client && is_live &&
-                !self.fractional_mapped.contains(&completed.key) {
+                !self.fractional_mapped.iter().any(|(surface,_)|surface==&completed.key) {
                 let connector=self.fractional_qemu.as_ref().expect("fractional output").0;
                 let id=self.known_window_surfaces.id_of(&completed.key).ok_or("lost scaled toplevel")?;
                 if !self.direct_gpu_layout.geometry(id).is_some_and(|rect|
@@ -1005,15 +1007,18 @@ impl BridgeState {
                     return Err("fractional KMS ACK geometry does not match logical role".into());
                 }
                 let outputs=std::collections::BTreeMap::from([(connector,self.output.clone())]);
-                let assignment=melania_native::output_scale::SurfaceOutputAssignment {
+                let assignment=SurfaceOutputAssignment {
                     entered:vec![connector],preferred:Some((connector,
                         melania_native::output_scale::OutputScale120::new(180)
                             .map_err(|_|"invalid fixture scale")?)),
                 };
                 // First presentation of this role, not just viewport commit.
-                melania_native::native_surface_output_wire::NativeSurfaceOutputs::default()
-                    .publish_confirmed(&completed.key,&outputs,assignment)?;
-                self.fractional_mapped.push(completed.key.clone());
+                let mut membership=NativeSurfaceOutputs::default();
+                membership.publish_confirmed(&completed.key,&outputs,assignment)?;
+                // Wayland membership belongs to the event loop, not to the
+                // renderer. Preserve the confirmed assignment for subsequent
+                // topology changes rather than reconstructing it from scale.
+                self.fractional_mapped.push((completed.key.clone(),membership));
                 println!("MELANIA_NATIVE_FRACTIONAL_SHM_KMS_ENTER={id} logical=240x149 physical=360x224 scale120=180");
             }
             if completed.notify_frame && is_live && !newer_gpu_update {
@@ -1644,7 +1649,10 @@ impl BridgeState {
         let target=self.direct_gpu_layout.target_at(physical.x,physical.y)
             .and_then(|(id,rect)|{
                 let surface=self.known_window_surfaces.get(id)?;
-                if !self.fractional_mapped.contains(surface) ||
+                let connector=self.fractional_qemu.as_ref()?.0;
+                let (_,membership)=self.fractional_mapped.iter()
+                    .find(|(role,_)|role==surface)?;
+                if !membership.confirmed().entered.contains(&connector) ||
                     (rect.width,rect.height)!=(360,224) {return None;}
                 let (x,y)=melania_native::output_scale::surface_pointer_local(
                     (physical.x,physical.y),(rect.x,rect.y,rect.width,rect.height),(240,149))?;
@@ -3402,6 +3410,20 @@ impl BridgeState {
 }
 impl BridgeState {
     fn retire_native_window(&mut self,surface:WlSurface){
+        if let Some(position)=self.fractional_mapped.iter().position(|(role,_)|role==&surface) {
+            let (role,mut membership)=self.fractional_mapped.remove(position);
+            if let Some(&(connector,_,_))=self.fractional_qemu.as_ref() {
+                let outputs=std::collections::BTreeMap::from([(connector,self.output.clone())]);
+                // A destroyed wl_surface cannot receive leave. An xdg role
+                // retired while the wl_surface is still alive can.
+                if Resource::is_alive(&role) {
+                    if let Err(error)=membership.publish_confirmed(
+                        &role,&outputs,SurfaceOutputAssignment::default()) {
+                        eprintln!("MELANIA_NATIVE_FRACTIONAL_LEAVE_REFUSED={error}");
+                    }
+                }
+            }
+        }
         self.drop_native_x11_initial_buffer(&surface);
         if self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|role==&surface) {
             self.native_x11_resize=None;
@@ -5086,9 +5108,6 @@ impl XdgShellHandler for BridgeState {
         }
     }
     fn toplevel_destroyed(&mut self,top:ToplevelSurface){
-        if let Some(position)=self.fractional_mapped.iter().position(|s|s==top.wl_surface()) {
-            self.output.leave(&self.fractional_mapped.remove(position));
-        }
         self.retire_native_window(top.wl_surface().clone());
     }
     fn grab(&mut self,popup:PopupSurface,seat:wl_seat::WlSeat,serial:Serial){
