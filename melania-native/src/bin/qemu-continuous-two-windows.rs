@@ -60,6 +60,7 @@ struct Client {
     fractional_probe:bool,
     verify_output_membership:bool,
     multihead_shm:bool,
+    multihead_mixed_scale:bool,
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
     output_enters:[u32;2],
     output_enter_error:bool,
@@ -478,6 +479,11 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if direct_shm_only=>true,
         _=>return Err("invalid ordinary XDG multihead client opt-in".into()),
     };
+    state.multihead_mixed_scale=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>true,
+        _=>return Err("invalid ordinary XDG mixed scale client opt-in".into()),
+    };
     state.alternate_output=match std::env::var("MELANIA_QEMU_EXPECT_ALT_SHM_MODE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("1024x768") if direct_shm_only=>true,
@@ -547,7 +553,7 @@ fn main()->Result<(),Box<dyn Error>> {
         Some(state.seat.as_ref().ok_or("real wl_seat required for diagnostic pointer")?
             .get_pointer(&qh,()))
     }else{None};
-    if state.verify_output_membership &&
+    if state.verify_output_membership && !state.multihead_mixed_scale &&
         state.integer_output_scale!=Some(if state.fractional_probe {2}else{1}) {
         return Err("wl_output did not advertise the expected integer scale".into());
     }
@@ -559,13 +565,14 @@ fn main()->Result<(),Box<dyn Error>> {
     let first_xdg=wm.get_xdg_surface(&first,&qh,1u8);
     let first_top=first_xdg.get_toplevel(&qh,1u8);
     first_top.set_title("Melania QEMU retained continuous A".into());
-    let _first_fraction=if state.fractional_probe {
+    let _first_fraction=if state.fractional_probe || state.multihead_mixed_scale {
         let scale=state.fraction_manager.as_ref().ok_or("fractional scale manager missing")?
             .get_fractional_scale(&first,&qh,0usize);
         let viewport=state.viewporter.as_ref().ok_or("viewporter missing")?.get_viewport(&first,&qh,());
-        viewport.set_destination(240,149);
+        let (w,h)=if state.multihead_mixed_scale {(W as i32,H as i32)} else {(240,149)};
+        viewport.set_destination(w,h);
         first.set_buffer_scale(1);
-        first_xdg.set_window_geometry(0,0,240,149);
+        first_xdg.set_window_geometry(0,0,w,h);
         Some((scale,viewport))
     }else{None};
     first.commit();
@@ -580,13 +587,14 @@ fn main()->Result<(),Box<dyn Error>> {
     let second_xdg=wm.get_xdg_surface(&second,&qh,2u8);
     let second_top=second_xdg.get_toplevel(&qh,2u8);
     second_top.set_title("Melania QEMU retained continuous B".into());
-    let _second_fraction=if state.fractional_probe {
+    let _second_fraction=if state.fractional_probe || state.multihead_mixed_scale {
         let scale=state.fraction_manager.as_ref().ok_or("fractional scale manager missing")?
             .get_fractional_scale(&second,&qh,1usize);
         let viewport=state.viewporter.as_ref().ok_or("viewporter missing")?.get_viewport(&second,&qh,());
-        viewport.set_destination(240,149);
+        let (w,h)=if state.multihead_mixed_scale {(W as i32,H as i32)} else {(240,149)};
+        viewport.set_destination(w,h);
         second.set_buffer_scale(1);
-        second_xdg.set_window_geometry(0,0,240,149);
+        second_xdg.set_window_geometry(0,0,w,h);
         Some((scale,viewport))
     }else{None};
     second.commit();
@@ -687,7 +695,10 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         // Both clients replace their old wl_shm content with the requested
         // geometry and the CPU compositor clears the old pixels in QMP.
-        let (client_w,client_h)=if managed_role_pixels {
+        let (client_w,client_h)=if state.multihead_mixed_scale && index>=4 && index%2==0 {
+            if state.fractions[1]!=180 {return Err("right XDG window did not receive the verified 150% preference".into());}
+            (W*3/2,H*3/2)
+        } else if managed_role_pixels {
             if index%2==1 {state.resize_requested_a.unwrap_or((W,H))}
             else {(W,H)}
         } else if dynamic {
@@ -1083,6 +1094,10 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true");
         if state.multihead_shm {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
+        }
+        if state.multihead_mixed_scale {
+            if state.fractions!=[120,180] {return Err("native multihead fractional preferences were not distinct".into());}
+            println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180");
         }
     }
     if state.fractional_probe {

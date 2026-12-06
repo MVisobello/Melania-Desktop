@@ -30,6 +30,9 @@ const ACK_BYTES: usize = 4 + 8 + 8 + 8 + 1;
 pub enum DirectGpuUpdate {
     Buffer(smithay::backend::allocator::dmabuf::Dmabuf),
     Shm(crate::owned_shm::RetainedShmPixels),
+    /// Validated full-source viewport with a separate logical XDG extent.
+    /// The multihead worker alone accepts this immutable geometry.
+    ShmLogical {source:crate::owned_shm::RetainedShmPixels,rect:crate::retained_gpu_layout::GpuRect},
     /// Compositor-only first transaction on a fresh isolated seat lease.
     /// No client resource or prior renderer object can be carried here.
     ReplayConfirmedShm(crate::retained_gpu_layout::ConfirmedShmReplay),

@@ -172,6 +172,19 @@ fn run_active_multi_shm(
         crate::native_atomic_output_test::ActiveTarget{route:*route,owned_framebuffer:ids[0]}).collect::<Vec<_>>();
     crate::native_atomic_output_test::test_active_targets(&card,&targets,&mut guard)?;
     let mut flips=NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?;
+    match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>{},
+        Ok("YES_DISPOSABLE_QEMU")=>{
+            let mut heads=flips.scaled_layout().outputs().to_vec();
+            heads.sort_unstable_by_key(|head|(head.logical_x,head.id));
+            let (left,right)=heads.split_at_mut(1);
+            right[0].logical_x=i32::try_from(left[0].logical_rect().ok_or("invalid left output extent")?.width)?;
+            right[0].scale=crate::output_scale::OutputScale120::new(180)
+                .map_err(|_|"invalid disposable mixed-head scale")?;
+            flips.reconfigure_scaled_layout(heads)?;
+        }
+        _=>return Err("invalid isolated native XDG mixed-scale opt-in".into()),
+    }
     let outputs=flips.scaled_layout().outputs().to_vec();
     let modes=flips.active_output_modes()?;
     let logical:Vec<_>=outputs.iter().map(|output|output.logical_rect().ok_or("invalid live logical extent"))
@@ -216,7 +229,17 @@ fn run_active_multi_shm(
                 draw_logical_output_scene(&mut frame,output,&windows)?;
                 frame.finish()?.wait()?;
                 if let Some((sequence,role))=oracle {
-                    let rect=candidate.get(role).ok_or("missing client role for real scanout pixel check")?.rect;
+                    let window=candidate.get(role).ok_or("missing client role for real scanout pixel check")?;
+                    let rect=window.rect;
+                    if output.scale.numerator()==180 && sequence>=4 && role==2 {
+                        let expect=(output.scale.physical_extent(rect.width as u32),
+                            output.scale.physical_extent(rect.height as u32));
+                        if expect!=(Some(u32::try_from(window.pixels().width)?),Some(u32::try_from(window.pixels().height)?)) {
+                            return Err("native 150% output did not receive full-density client pixels".into());
+                        }
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_DENSE sequence={sequence} scale120=180 source={}x{} logical={}x{}",
+                            window.pixels().width,window.pixels().height,rect.width,rect.height);
+                    }
                     let head=output.logical_rect().ok_or("missing client pixel-check output")?;
                     let logical_x=rect.x+rect.width/2-head.x;
                     let logical_y=rect.y+rect.height/2-head.y;
@@ -284,6 +307,13 @@ fn run_active_multi_shm(
                     let (width,height)=pixels.dimensions();
                     let mut layout=RetainedGpuLayout::with_viewport(viewport);
                     Some(layout.place_multihead_buffer(job.1,width,height,flips.scaled_layout().outputs())?)
+                }
+                DirectGpuUpdate::ShmLogical{rect,..} if scene.get(job.1).is_none()=>{
+                    let mut layout=RetainedGpuLayout::with_viewport(viewport);
+                    let expected=layout.place_multihead_buffer(job.1,rect.width,rect.height,
+                        flips.scaled_layout().outputs())?;
+                    if expected!=*rect {return Err("initial logical SHM placement does not match the acquired outputs".into());}
+                    None
                 }
                 _=>None,
             };

@@ -329,7 +329,7 @@ struct BridgeState {
         melania_native::native_mode_preview::QemuModeClientFrame>)>,
     candidate_callback:Option<(PresentationToken,WlSurface,WlCallback)>,
     candidate_observed:Option<(PresentationToken,WlSurface,std::sync::mpsc::SyncSender<PresentationToken>)>,
-    direct_gpu_shm_waiting:Vec<(wl_buffer::WlBuffer,melania_native::owned_shm::RetainedShmPixels)>,
+    direct_gpu_shm_waiting:Vec<(wl_buffer::WlBuffer,melania_native::owned_shm::RetainedShmPixels,Option<(i32,i32)>)>,
     direct_gpu_shm_inflight:Option<wl_buffer::WlBuffer>,
     direct_gpu_layout:RetainedGpuLayout,
     direct_gpu_move_inflight:Option<(u64,i32,i32)>,
@@ -363,6 +363,7 @@ struct BridgeState {
     // These globals are absent in the normal bridge; only the fixed-size,
     // one-output direct SHM proof can publish a matching 150% viewport.
     fractional_qemu:Option<(u32,FractionalScaleManagerState,ViewporterState)>,
+    multihead_fractional_qemu:Option<(FractionalScaleManagerState,ViewporterState)>,
     verified_shm_outputs:Option<DirectOutputLayout>,
     presented_output_membership:NativeOutputMembership,
     pixel_probe:bool,
@@ -633,7 +634,7 @@ impl BridgeState {
     fn stage_direct_output_membership(&self,slot:u64,update:&DirectGpuUpdate)
         ->Result<Option<DirectOutputMembershipUpdate>,Box<dyn Error>> {
         let Some(outputs)=self.verified_shm_outputs.as_ref() else {return Ok(None);};
-        let client_buffer=matches!(update,DirectGpuUpdate::Shm(_)|DirectGpuUpdate::ShmResize{..});
+        let client_buffer=matches!(update,DirectGpuUpdate::Shm(_)|DirectGpuUpdate::ShmResize{..}|DirectGpuUpdate::ShmLogical{..});
         if !client_buffer && !matches!(update,DirectGpuUpdate::Move{..}|DirectGpuUpdate::Visibility{..}) {
             return Ok(None);
         }
@@ -758,15 +759,15 @@ impl BridgeState {
         if self.persistent_kms_mode && self.direct_gpu_sender.is_some() &&
             self.direct_gpu_pending.is_none() {
             if let Some((surface,buffer))=self.direct_gpu_clients.activate_next() {
-                let (update,width,height)=if let Some(index)=self.direct_gpu_shm_waiting.iter()
-                    .position(|(known,_)|known==&buffer) {
+                let (update,width,height,logical_shm)=if let Some(index)=self.direct_gpu_shm_waiting.iter()
+                    .position(|(known,_,_)|known==&buffer) {
                     if self.direct_gpu_shm_inflight.is_some() {
                         return Err("persistent SHM sampling receipt collision".into());
                     }
-                    let (_,source)=self.direct_gpu_shm_waiting.remove(index);
-                    let (width,height)=source.dimensions();
+                    let (_,source,logical)=self.direct_gpu_shm_waiting.remove(index);
+                    let (width,height)=logical.unwrap_or_else(||source.dimensions());
                     self.direct_gpu_shm_inflight=Some(buffer.clone());
-                    (DirectGpuUpdate::Shm(source),width,height)
+                    (DirectGpuUpdate::Shm(source),width,height,logical.is_some())
                 } else {
                     if !self.client_dmabuf_epochs.admits(&buffer.id(),Some(presentation_token)) {
                         return Err("queued GPU buffer belongs to a revoked or unknown lease".into());
@@ -777,7 +778,7 @@ impl BridgeState {
                         return Err("queued GPU client lost EGL import".into());
                     }
                     let size=dmabuf.size();
-                    (DirectGpuUpdate::Buffer(dmabuf),size.w,size.h)
+                    (DirectGpuUpdate::Buffer(dmabuf),size.w,size.h,false)
                 };
                 let slot=self.known_window_surfaces.register(surface.clone())
                     .map_err(|_|"persistent GPU surface registry full")?;
@@ -797,13 +798,16 @@ impl BridgeState {
                         _=>return Err("unexpected queued resize buffer".into()),
                     }
                 } else {
-                    if let Some(outputs)=self.verified_shm_outputs.as_ref()
+                    let rect=if let Some(outputs)=self.verified_shm_outputs.as_ref()
                         .filter(|known|known.legacy_physical_scale.is_none()) {
-                        self.direct_gpu_layout.place_multihead_buffer(slot,width,height,outputs.layout.outputs())?;
+                        self.direct_gpu_layout.place_multihead_buffer(slot,width,height,outputs.layout.outputs())?
                     } else {
-                        self.direct_gpu_layout.update_buffer(slot,width,height)?;
-                    }
-                    update
+                        self.direct_gpu_layout.update_buffer(slot,width,height)?
+                    };
+                    if logical_shm {
+                        let DirectGpuUpdate::Shm(source)=update else {return Err("logical SHM source changed type".into());};
+                        DirectGpuUpdate::ShmLogical{source,rect}
+                    } else {update}
                 };
                 // Only the exact selected update enters the ACK ledger.
                 // Other clients remain in the bounded sampling queue.
@@ -3398,7 +3402,7 @@ impl BufferHandler for BridgeState {
         self.client_dmabuf_epochs.forget(&buffer.id());
         self.native_x11_initial_buffers.retain(|(_,held,_,_)|held!=buffer);
         self.direct_gpu_clients.cancel_destroyed_resource(buffer);
-        self.direct_gpu_shm_waiting.retain(|(known,_)|known!=buffer);
+        self.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=buffer);
         self.client_dmabuf_imports.retain(|(known,_)|known!=buffer);
     }
 }
@@ -3569,7 +3573,7 @@ impl BridgeState {
         let popup_damage=self.evict_native_popup_tree(&surface,true,true);
         if let Some(unsubmitted)=self.direct_gpu_clients.cancel_waiting(&surface) {
             self.client_dmabuf_imports.retain(|(known,_)|known!=&unsubmitted);
-            self.direct_gpu_shm_waiting.retain(|(known,_)|known!=&unsubmitted);
+            self.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=&unsubmitted);
             unsubmitted.release();
         }
         // The existing finite retained scene has a real removal frame.
@@ -4078,7 +4082,33 @@ impl CompositorHandler for BridgeState {
                             return;
                         }
                     }
-                    if !self.persistent_gpu_resize_accepts(surface,width,height) {
+                    let logical=if self.multihead_fractional_qemu.is_some() {
+                        let size=with_states(surface,|states|{
+                            let viewport=*states.cached_state.get::<ViewportCachedState>().current();
+                            let (scale,transform)={
+                                let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                                let attrs=attrs.current();
+                                (attrs.buffer_scale,attrs.buffer_transform)
+                            };
+                            // Validate and capture the logical result from
+                            // this commit; do not read newer state when its
+                            // queued SHM pixels later reach the presenter.
+                            if scale<1 || transform!=wl_output::Transform::Normal || viewport.src.is_some() ||
+                                width%scale!=0 || height%scale!=0 {return None;}
+                            let extent=(width/scale,height/scale);
+                            let logical=viewport.dst.map_or(extent,|dst|(dst.w,dst.h));
+                            (logical.0>0 && logical.1>0 && logical.0<=extent.0 && logical.1<=extent.1 &&
+                                ensure_viewport_valid(states,(width,height).into())).then_some(logical)
+                        });
+                        let Some(size)=size else {
+                            buffer.release();
+                            self.continuous_submission_failure.record("unsupported multihead SHM viewport or transform".into());
+                            return;
+                        };
+                        Some(size)
+                    } else {None};
+                    let (role_w,role_h)=logical.unwrap_or((width,height));
+                    if !self.persistent_gpu_resize_accepts(surface,role_w,role_h) {
                         buffer.release();
                         return;
                     }
@@ -4086,10 +4116,10 @@ impl CompositorHandler for BridgeState {
                         GpuQueueAdmission::Queued(replaced)=>{
                             if let Some(old)=replaced {
                                 self.client_dmabuf_imports.retain(|(known,_)|known!=&old);
-                                self.direct_gpu_shm_waiting.retain(|(known,_)|known!=&old);
+                                self.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=&old);
                                 old.release();
                             }
-                            self.direct_gpu_shm_waiting.push((buffer,source));
+                            self.direct_gpu_shm_waiting.push((buffer,source,logical));
                             if let Err(error)=self.submit_continuous_frame() {
                                 eprintln!("persistent SHM GPU submit failed: {error}");
                             }
@@ -4141,7 +4171,7 @@ impl CompositorHandler for BridgeState {
                             GpuQueueAdmission::Queued(replaced)=>{
                                 if let Some(old)=replaced {
                                     self.client_dmabuf_imports.retain(|(known,_)|known!=&old);
-                                    self.direct_gpu_shm_waiting.retain(|(known,_)|known!=&old);
+                                    self.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=&old);
                                     old.release();
                                 }
                                 if let Err(error)=self.submit_continuous_frame() {
@@ -6852,7 +6882,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         primary_selection:PrimarySelectionState::new::<BridgeState>(&handle),
         display_handle:handle.clone(),
         output_manager:OutputManagerState::new_with_xdg_output::<BridgeState>(&handle),
-        fractional_qemu:None,verified_shm_outputs:None,presented_output_membership:NativeOutputMembership::default(),
+        fractional_qemu:None,multihead_fractional_qemu:None,verified_shm_outputs:None,presented_output_membership:NativeOutputMembership::default(),
         output,
         pixel_probe:std::env::var("MELANIA_NATIVE_CLIENT_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),pixel_ready:false,
@@ -7584,7 +7614,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             !state.lock_input_probe=>true,
         _=>return Err("multihead SHM requires the isolated persistent native XDG mode".into()),
     };
-    if !multihead_shm && std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").is_some() {
+    if !multihead_shm && (std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").is_some() ||
+        std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_some()) {
         return Err("secondary output bootstrap is reserved to the isolated XDG multihead worker".into());
     }
     let mut multi_head_ready=None;
@@ -7696,13 +7727,20 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             };
             let mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
                 refresh:i32::try_from(key.refresh_millihz)?};
-            output.change_current_state(Some(mode),Some(Transform::Normal),Some(Scale::Integer(1)),
+            let scale=if head.scale.numerator()==120 {Scale::Integer(1)}
+                else {Scale::Fractional(f64::from(head.scale.numerator())/120.0)};
+            output.change_current_state(Some(mode),Some(Transform::Normal),Some(scale),
                 Some((head.logical_x,head.logical_y).into()));
             output.set_preferred(mode);
             state.presented_output_membership.register(head.id,output.clone())?;
             output.create_global::<BridgeState>(&handle);
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector={} size={}x{} refresh_millihz={}",
                 head.id,key.width,key.height,key.refresh_millihz);
+        }
+        if layout.outputs().iter().any(|head|head.scale.numerator()!=120) {
+            state.multihead_fractional_qemu=Some((
+                FractionalScaleManagerState::new::<BridgeState>(&handle),
+                ViewporterState::new::<BridgeState>(&handle)));
         }
         state.verified_shm_outputs=Some(DirectOutputLayout{layout,legacy_physical_scale:None});
     } else {
@@ -8783,7 +8821,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             let count=canceled.len();
             for resource in canceled {
                 state.client_dmabuf_imports.retain(|(known,_)|known!=&resource);
-                state.direct_gpu_shm_waiting.retain(|(known,_)|known!=&resource);
+                state.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=&resource);
                 resource.release();
             }
             display.flush_clients()?;
@@ -9197,10 +9235,10 @@ impl BridgeState {
         match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {
             GpuQueueAdmission::Queued(replaced)=>{
                 if let Some(old)=replaced {
-                    self.direct_gpu_shm_waiting.retain(|(known,_)|known!=&old);
+                    self.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=&old);
                     self.release_unsampled_x11_buffer(old);
                 }
-                if let Some(source)=source {self.direct_gpu_shm_waiting.push((buffer,source));}
+                if let Some(source)=source {self.direct_gpu_shm_waiting.push((buffer,source,None));}
                 println!("MELANIA_NATIVE_XWAYLAND_GPU_BUFFER_QUEUED={} root=true",if is_dma {"dmabuf"} else {"shm"});
                 if let Err(error)=self.submit_continuous_frame() {
                     self.continuous_submission_failure.record(error.to_string());
