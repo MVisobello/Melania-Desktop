@@ -49,9 +49,15 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         for branch in startup.split("\n    } else {", 1):
             self.assertLess(branch.index("let worker=ContinuousKmsWorker::spawn"),
                             branch.index("let presenter=thread.spawn"))
-        call=BRIDGE.index("let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore)?;")
+        call=BRIDGE.index("stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore)?")
         self.assertLess(call,BRIDGE.index("state.continuous_worker=Some(staged.worker)",call))
         self.assertLess(call,BRIDGE.index("state.direct_gpu_sender=staged.gpu_sender",call))
+        multi=BRIDGE.index("let (staged,ready)=stage_embedded_multi_shm(owner,card_path)?;")
+        active=BRIDGE.index("let active=route.0.single_active()?;", BRIDGE.index("let mut multi_head_ready=None;"))
+        self.assertIn("if !multihead_shm && (prepared_vt_enabled || direct_shm_only)", BRIDGE[active-400:active])
+        self.assertLess(multi, call)
+        ready=BRIDGE.index("if let Some(ready)=multi_head_ready",call)
+        self.assertLess(ready,BRIDGE.index("output.create_global::<BridgeState>(&handle)",ready))
         self.assertLess(call,BRIDGE.index("integrated_thread=Some(staged.presenter)",call))
 
     def test_worker_completion_is_awaited_and_failure_is_fatal(self):

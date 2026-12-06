@@ -267,7 +267,12 @@ fn run_active_multi_shm(
                 guard()?;
                 presenter.check_deadline(&mut flips,Instant::now())?;
                 if !drm_readable(&card)? {continue;}
-                if let Some(confirmed)=presenter.on_drm_readable(&mut flips,&mut scene,&mut guard)? {
+                if let Some(confirmed)=presenter.on_drm_readable_with(&mut flips,&mut scene,&mut guard,|receipt|{
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
+                        identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
+                        u32::from(receipt.framebuffer));
+                    Ok(())
+                })? {
                     if confirmed!=ticket {return Err("multihead presenter returned a foreign scheduler ticket".into());}
                     break;
                 }
