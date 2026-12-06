@@ -1092,9 +1092,25 @@ fn qemu_multi_output_lease_phase(
             // Clone the Smithay owner, not its raw FD into a new owner:
             // dropping an independent wrapper can call DROP_MASTER on
             // this same DRM file and prevent the fixture's final detach.
+            let mut previous_generation=0;
+            let mut presented=|frame:melania_native::native_gbm_scanout::QemuPresentedOutputScene<'_>| {
+                let route=frame.assignment(1,None).ok_or("missing presented window")?;
+                let (head,scale)=route.preferred.ok_or("presented window has no output")?;
+                let active=frame.layout.outputs().len();
+                if frame.generation!=previous_generation+1 ||
+                    (frame.withdrawn.is_some() && (active!=1 ||
+                        frame.withdrawn.is_some_and(|id|route.entered.contains(&id)))) ||
+                    (active==1 && route.entered!=[head]) {
+                    return Err("invalid compositor handoff after verified KMS receipt".into());
+                }
+                previous_generation=frame.generation;
+                println!("MELANIA_NATIVE_CONFIRMED_OUTPUT_SCENE generation={} outputs={active} head={head} scale120={}",
+                    frame.generation,scale.numerator());
+                Ok(())
+            };
             let mut render=|guard:&mut dyn FnMut()->Result<(),String>|
                 melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(
-                    card.clone(),retained_scene,guard);
+                    card.clone(),retained_scene,guard,&mut presented);
             if bootstrap_secondary {
                 melania_native::native_atomic_output_test::with_qemu_secondary_output(
                     &card,&mut guard,observe_active_disconnect,retain_across_disconnect,render)?;
@@ -1103,7 +1119,7 @@ fn qemu_multi_output_lease_phase(
                 }
             } else if survivor_only {
                 melania_native::native_gbm_scanout::qemu_surviving_output_gpu_frame(
-                    card.clone(),retained_scene,&mut guard)?;
+                    card.clone(),retained_scene,&mut guard,&mut presented)?;
             } else {
                 render(&mut guard)?;
             }

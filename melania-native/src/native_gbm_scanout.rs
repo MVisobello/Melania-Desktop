@@ -3662,20 +3662,45 @@ fn qemu_mixed_dpi_scanout_samples(
     }
 }
 
+/// A synchronous handoff from the disposable QEMU renderer. The callback
+/// only runs with the matching scanout frame live and the LibSeat epoch
+/// still valid. No DRM handle or renderer lifetime crosses this boundary.
+pub struct QemuPresentedOutputScene<'a> {
+    pub generation:u64,
+    pub withdrawn:Option<u32>,
+    pub layout:&'a crate::output_scale::ScaledDesktopLayout,
+    pub scene:&'a crate::retained_gpu_layout::RecoverableLogicalScene,
+}
+
+impl QemuPresentedOutputScene<'_> {
+    pub fn assignment(&self,window_id:u64,previous:Option<u32>)
+        ->Option<crate::output_scale::SurfaceOutputAssignment> {
+        let window=self.scene.get(window_id)?;
+        Some(if window.visible {
+            self.layout.surface_output_assignment(window.rect.x,window.rect.y,
+                window.rect.width as u32,window.rect.height as u32,previous)
+        } else {
+            crate::output_scale::SurfaceOutputAssignment::default()
+        })
+    }
+}
+
 pub fn qemu_multi_output_gpu_frames(
     card:DrmDeviceFd,
     scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
     guard:impl FnMut()->Result<(),String>,
+    on_presented:&mut dyn FnMut(QemuPresentedOutputScene<'_>)->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    qemu_output_gpu_frames(card,scene,false,guard)
+    qemu_output_gpu_frames(card,scene,false,guard,on_presented)
 }
 
 pub fn qemu_surviving_output_gpu_frame(
     card:DrmDeviceFd,
     scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
     guard:impl FnMut()->Result<(),String>,
+    on_presented:&mut dyn FnMut(QemuPresentedOutputScene<'_>)->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    qemu_output_gpu_frames(card,scene,true,guard)
+    qemu_output_gpu_frames(card,scene,true,guard,on_presented)
 }
 
 fn qemu_output_gpu_frames(
@@ -3683,6 +3708,7 @@ fn qemu_output_gpu_frames(
     scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
     survivor_only:bool,
     mut guard:impl FnMut()->Result<(),String>,
+    on_presented:&mut dyn FnMut(QemuPresentedOutputScene<'_>)->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use rustix::event::{poll,PollFd,PollFlags};
     use crate::native_output_dispatch::{NativeMultiOutputFlips,MultiOutputSceneBarrier};
@@ -3821,6 +3847,10 @@ fn qemu_output_gpu_frames(
                 WindowRecovery::Relocate{window,output} if window.id==1 && *output==id)) {
                 return Err("survivor did not get the retained window".into());
             }
+            guard()?;
+            on_presented(QemuPresentedOutputScene {
+                generation:1,withdrawn:None,layout:flips.scaled_layout(),scene,
+            })?;
             Ok(())
         })();
         flips.revoke();
@@ -4025,10 +4055,11 @@ fn qemu_output_gpu_frames(
         // Persist only geometry whose scene received all verified CRTC ACKs.
         scene.move_to(1,x,40)?;
         scene.set_visible(2,second_visible)?;
-        let presented=scene.get(1).ok_or("missing confirmed mixed DPI window")?.rect;
-        let assignment=flips.scaled_layout().surface_output_assignment(
-            presented.x,presented.y,presented.width as u32,presented.height as u32,
-            preferred_output.or(Some(first)));
+        let presented=QemuPresentedOutputScene {
+            generation,withdrawn:None,layout:flips.scaled_layout(),scene,
+        };
+        let assignment=presented.assignment(1,preferred_output.or(Some(first)))
+            .ok_or("missing confirmed mixed DPI window")?;
         let also_left=x<seam;
         let mut want=if also_left {vec![first,second]} else {vec![second]};
         want.sort_unstable();
@@ -4046,6 +4077,8 @@ fn qemu_output_gpu_frames(
         if recovering && generation==1 {
             println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_SCENE_RESTORED x={x} windows=2 hidden=1 stack=2,1");
         }
+        guard()?;
+        on_presented(presented)?;
         previous_visible=second_visible;
         previous=Some(x);
         }
@@ -4142,6 +4175,14 @@ fn qemu_output_gpu_frames(
                 routing.layout().outputs()!=[left] {
                 return Err("retained topology receipt did not move onto surviving head".into());
             }
+            let mut active_only=crate::output_scale::ScaledDesktopLayout::default();
+            active_only.reconfigure(flips.scaled_layout().outputs().iter().copied()
+                .filter(|output|output.id!=second).collect())
+                .map_err(|e|format!("withdrawn desktop layout: {e:?}"))?;
+            guard()?;
+            on_presented(QemuPresentedOutputScene {
+                generation,withdrawn:Some(second),layout:&active_only,scene:&diagnostic_scene,
+            })?;
             println!("MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_GPU_PASS surviving={first} withdrawn={second}");
         }
         println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_TEXTURE_REUSED=true");
