@@ -42,6 +42,14 @@ is passed via pipes only. The test verifies incorrect credentials,
 correct credentials, and denial after that account is locked. No host
 PAM profile is modified. Display acknowledgements are still synthetic.
 
+The separate native sleep state now offers an explicit replay-capable
+lease registration. It waits for protected coverage on every head before
+issuing the authentication scope. A black-only diagnostic lease cannot
+use that path. After authentication, each candidate first frame still
+requires a matching KMS-side readback. The resulting input permission
+must be checked against the same active seat and topology. The Wayland
+reactor does not consume this permission yet.
+
 ## Boundary for later integration
 
 The real launch path is pinned to the installed absolute helper. The

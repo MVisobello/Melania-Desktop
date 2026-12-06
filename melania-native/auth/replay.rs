@@ -44,17 +44,20 @@ pub enum ReplayError {
     IncorrectAcknowledgement,
 }
 
+#[derive(Debug)]
 enum HeadState {
     NeedsFrame,
     Queued(Presentation),
     Shown,
 }
 
+#[derive(Debug)]
 struct Head {
     route: Route,
     state: HeadState,
 }
 
+#[derive(Debug)]
 pub struct ReplayGate {
     owner: Arc<()>,
     scope: ReplayScope,
