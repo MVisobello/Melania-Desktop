@@ -220,15 +220,15 @@ def probe_authenticated_usb(qmp_path: Path, serial: Path) -> None:
     wait("MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true", 5)
     def event(tag: str, data: dict) -> None:
         qmp(qmp_path,"input-send-event",{"events":[{"type":tag,"data":data}]})
-    for down in (True,False):
-        event("key",{"down":down,"key":{"type":"qcode","data":"f9"}})
-    # A virtual USB tablet uses QEMU's absolute 0..32767 axes.
+    # Click the visible interior of retained window B at (830,302).
     qmp(qmp_path,"input-send-event",{"events":[
-        {"type":"abs","data":{"axis":"x","value":16000}},
-        {"type":"abs","data":{"axis":"y","value":10000}},
+        {"type":"abs","data":{"axis":"x","value":21247}},
+        {"type":"abs","data":{"axis":"y","value":12370}},
     ]})
     for down in (True,False):
         event("btn",{"down":down,"button":"left"})
+    for down in (True,False):
+        event("key",{"down":down,"key":{"type":"qcode","data":"f9"}})
     wait("MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true", 6)
     print("MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
 

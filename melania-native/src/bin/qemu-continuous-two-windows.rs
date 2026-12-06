@@ -33,6 +33,12 @@ struct Client {
     tab_focus_b:bool,
     tab_focus_a:bool,
     tab_guest_release:bool,
+    wake_input_probe:bool,
+    wake_key_focus_b:bool,
+    wake_pointer_focus_b:bool,
+    wake_clicked_b:u8,
+    wake_f9_b:u8,
+    wake_wrong_target:bool,
     first_surface:Option<wl_surface::WlSurface>,
     second_surface:Option<wl_surface::WlSurface>,
     saw_focus_b:bool,
@@ -93,6 +99,10 @@ impl Dispatch<wl_seat::WlSeat,()> for Client {
 impl Dispatch<wl_pointer::WlPointer,()> for Client {
     fn event(s:&mut Self,_:&wl_pointer::WlPointer,event:wl_pointer::Event,
         _:&(),_:&Connection,_:&QueueHandle<Self>) {
+        if s.wake_input_probe {
+            Self::handle_wake_pointer(s,event);
+            return;
+        }
         if !s.fractional_pointer_started {return;}
         let slot=|surface:&wl_surface::WlSurface|(
             if s.first_surface.as_ref()==Some(surface) {Some(1u8)}
@@ -151,6 +161,27 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
 impl Dispatch<wl_keyboard::WlKeyboard,()> for Client {
     fn event(s:&mut Self,_:&wl_keyboard::WlKeyboard,event:wl_keyboard::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
+        if s.wake_input_probe {
+            match event {
+                wl_keyboard::Event::Enter{surface,..}=>
+                    s.wake_key_focus_b=s.second_surface.as_ref()==Some(&surface),
+                wl_keyboard::Event::Leave{..}=>s.wake_key_focus_b=false,
+                wl_keyboard::Event::Key{key:67,state,..} if s.frame_done_count==2=>{
+                    if !s.wake_key_focus_b {s.wake_wrong_target=true;}
+                    else {
+                        use wayland_client::WEnum::Value;
+                        use wl_keyboard::KeyState::{Pressed,Released};
+                        s.wake_f9_b=match (s.wake_f9_b,state) {
+                            (0,Value(Pressed))=>1,
+                            (1,Value(Released))=>2,
+                            (current,_)=>current,
+                        };
+                    }
+                },
+                _=>{},
+            }
+            return;
+        }
         if !(s.alt_tab_probe || s.tab_probe || s.hover_focus_probe) || s.frame_done_count<12 {return;}
         match event {
             wl_keyboard::Event::Enter{surface,..}=>{
@@ -195,6 +226,29 @@ impl Dispatch<wl_keyboard::WlKeyboard,()> for Client {
         }
     }
 }
+impl Client {
+    fn handle_wake_pointer(s:&mut Self,event:wl_pointer::Event) {
+        match event {
+            wl_pointer::Event::Enter{surface,..}=>
+                s.wake_pointer_focus_b=s.second_surface.as_ref()==Some(&surface),
+            wl_pointer::Event::Leave{..}=>s.wake_pointer_focus_b=false,
+            wl_pointer::Event::Button{button:0x110,state,..} if s.frame_done_count==2=>{
+                if !s.wake_pointer_focus_b {s.wake_wrong_target=true;}
+                else {
+                    use wayland_client::WEnum::Value;
+                    use wl_pointer::ButtonState::{Pressed,Released};
+                    s.wake_clicked_b=match (s.wake_clicked_b,state) {
+                        (0,Value(Pressed))=>1,
+                        (1,Value(Released))=>2,
+                        (current,_)=>current,
+                    };
+                }
+            },
+            _=>{},
+        }
+    }
+}
+
 impl Dispatch<xdg_wm_base::XdgWmBase,()> for Client {
     fn event(_: &mut Self,wm:&xdg_wm_base::XdgWmBase,
              event:xdg_wm_base::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
@@ -414,6 +468,8 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
+    state.wake_input_probe=std::env::var("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").as_deref()
+        ==Ok("YES_DISPOSABLE_QEMU");
     state.alt_tab_probe=std::env::var("MELANIA_QEMU_ALT_TAB_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     state.hover_focus_probe=std::env::var("MELANIA_QEMU_HOVER_FOCUS_CLIENT")
@@ -444,12 +500,16 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ={}",
             state.current_refresh_millihz.ok_or("SHM-only client never received current wl_output mode")?);
     }
-    let _keyboard=if state.alt_tab_probe || state.tab_probe || state.hover_focus_probe {
+    let _keyboard=if state.alt_tab_probe || state.tab_probe || state.hover_focus_probe || state.wake_input_probe {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?
             .get_keyboard(&qh,()))
     } else {None};
-    let _scaled_pointer=if state.fractional_probe {
-        Some(state.seat.as_ref().ok_or("real libinput pointer seat missing")?.get_pointer(&qh,()))
+    if state.wake_input_probe && state.fractional_probe {
+        return Err("wake and fractional pointer fixtures are mutually exclusive".into());
+    }
+    let _diagnostic_pointer=if state.wake_input_probe || state.fractional_probe {
+        Some(state.seat.as_ref().ok_or("real wl_seat required for diagnostic pointer")?
+            .get_pointer(&qh,()))
     }else{None};
     if state.fractional_probe && state.integer_output_scale!=Some(2) {
         return Err("wl_output did not advertise its integer fallback for 150%".into());
@@ -521,6 +581,9 @@ fn main()->Result<(),Box<dyn Error>> {
             !state.tab_probe && !state.alt_tab_probe && !state.hover_focus_probe=>true,
         _=>return Err("two-window VT client requires the fixed copied-SHM layout".into()),
     };
+    if state.wake_input_probe && !vt_hold {
+        return Err("authenticated wake input client requires the fixed retained pair".into());
+    }
     if dynamic {
         println!("MELANIA_NATIVE_CONTINUOUS_DYNAMIC_SIZES=320x192;220x180");
         println!("MELANIA_NATIVE_CONTINUOUS_DYNAMIC_SHRINK=400x240->320x192;280x200->220x180");
@@ -715,6 +778,24 @@ fn main()->Result<(),Box<dyn Error>> {
         if let Some((candidate_pool,candidate_buffer))=live_candidate {
             candidate_buffer.destroy();
             candidate_pool.destroy();
+        }
+        if state.wake_input_probe && index==2 {
+            connection.flush()?;
+            // No compositor request or third frame is submitted.
+            // A real retained client decodes the wire events for window B.
+            // The guest harness bounds blocking_dispatch and requires the result.
+            while state.wake_clicked_b!=2 || state.wake_f9_b!=2 {
+                if state.wake_wrong_target || state.frame_done_count!=2 {
+                    return Err("authenticated wake input reached the wrong window or frame".into());
+                }
+                queue.blocking_dispatch(&mut state)?;
+            }
+            if state.wake_wrong_target || state.frame_done_count!=2 {
+                return Err("authenticated wake client observed incorrect event routing".into());
+            }
+            println!("MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true");
+            std::io::stdout().flush()?;
+            return Ok(());
         }
         if vt_hold && index==2 {
             // Keep both xdg_toplevels alive and do not send a third commit

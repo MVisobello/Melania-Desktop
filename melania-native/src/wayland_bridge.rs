@@ -6379,55 +6379,105 @@ fn read_qemu_wake_credential(mut channel:fs::File)
     secret.ok_or_else(||"invalid disposable wake credential".into())
 }
 
-/// QEMU-only: prove the restarted libinput context receives fresh
-/// hardware events after the authenticated frame. Never dispatch them to
-/// Wayland here: old focus, serials and client admission remain revoked.
+/// QEMU-only narrow delivery to the two retained fixture windows,
+/// after the fresh authenticated KMS receipt. This does not reactivate
+/// the regular Wayland event loop, graphics worker or old seat epoch.
 fn probe_qemu_authenticated_wake_input(
-    mut probe:libinput::Libinput,
-    eligible:impl Fn()->bool,
+    mut probe:libinput::Libinput,state:&mut BridgeState,display:&mut Display<BridgeState>,
+    retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,
 )->Result<(),Box<dyn Error>> {
     use libinput::event::{
         keyboard::{KeyState as DeviceKeyState,KeyboardEvent as LibinputKeyboard,KeyboardEventTrait},
-        pointer::{ButtonState as DeviceButtonState,PointerEvent as LibinputPointer},
+        pointer::{ButtonState as DeviceButtonState,PointerEvent as LibinputPointer,PointerEventTrait},
     };
-    if !eligible() {return Err("wake libinput lost the new DRM lease".into());}
+    if !eligible() || state.lifecycle.seat_active() ||
+       !state.native_presentation_guard.permanently_revoked() ||
+       vt_live_shm_roles(state,2,true)?!=retained {
+        return Err("wake libinput lost the new DRM lease or retained roles".into());
+    }
+    let keyboard=state.seat.get_keyboard().ok_or("missing QEMU wake keyboard")?;
+    let pointer=state.seat.get_pointer().ok_or("missing QEMU wake pointer")?;
     if probe.resume().is_err() {
         probe.suspend();
         return Err("authenticated wake failed to resume libinput".into());
     }
     let result=(||->Result<(),Box<dyn Error>> {
-        // Device-added and residual events have no authority over this probe.
         probe.dispatch()?;
         for _ in &mut probe {}
         let started=Instant::now();
         println!("MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true");
         std::io::stdout().flush()?;
-        let (mut keyboard,mut absolute,mut click)=(0u8,false,0u8);
+        let (mut keys,mut click)=(0u8,0u8);
+        let mut pointed=None;
         while started.elapsed()<Duration::from_secs(8) {
-            if !eligible() {return Err("authenticated wake input lost the seat".into());}
+            if !eligible() || state.gpu_watch.revoked() {
+                return Err("authenticated wake input lost the seat".into());
+            }
             probe.dispatch()?;
             for event in &mut probe {
+                if !eligible() {return Err("wake input lost lease before delivery".into());}
                 match event {
-                    libinput::Event::Keyboard(LibinputKeyboard::Key(key)) if key.key()==67=>{
-                        keyboard=match (keyboard,key.key_state()) {
-                            (0,DeviceKeyState::Pressed)=>1,
-                            (1,DeviceKeyState::Released)=>2,
-                            (current,_)=>current,
+                    libinput::Event::Pointer(LibinputPointer::MotionAbsolute(motion)) if click==0=>{
+                        let viewport=state.direct_gpu_layout.viewport();
+                        let (width,height)=viewport.size();
+                        let point:Point<f64,Logical>=viewport.clamp_pointer(
+                            motion.absolute_x_transformed(width as u32),
+                            motion.absolute_y_transformed(height as u32),
+                        ).into();
+                        let hit=state.direct_gpu_layout.hit_test(point.x,point.y)
+                            .and_then(|id|retained.iter().find(|(slot,role)|*slot==id && role.is_alive()));
+                        let Some((id,surface))=hit else {
+                            pointed=None;
+                            pointer.motion(state,None,&MotionEvent{location:point,
+                                serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32});
+                            pointer.frame(state);
+                            continue;
                         };
+                        let rect=state.direct_gpu_layout.geometry(*id).ok_or("missing wake pointer geometry")?;
+                        let origin:Point<f64,Logical>=(f64::from(rect.x),f64::from(rect.y)).into();
+                        state.pointer_position=point;
+                        pointer.motion(state,Some((surface.clone(),origin)),&MotionEvent{
+                            location:point,serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32,
+                        });
+                        pointer.frame(state);
+                        pointed=Some(surface.clone());
                     },
-                    libinput::Event::Pointer(LibinputPointer::MotionAbsolute(_))=>absolute=true,
                     libinput::Event::Pointer(LibinputPointer::Button(button))
-                        if absolute && button.button()==0x110=>{
-                        click=match (click,button.button_state()) {
-                            (0,DeviceButtonState::Pressed)=>1,
-                            (1,DeviceButtonState::Released)=>2,
-                            (current,_)=>current,
+                        if pointed.is_some() && button.button()==0x110=>{
+                        let button_state=match (click,button.button_state()) {
+                            (0,DeviceButtonState::Pressed)=>{
+                                click=1;
+                                let role=pointed.clone().ok_or("missing wake pointer role")?;
+                                let target=state.native_keyboard_target(Some(role.clone()));
+                                keyboard.set_focus(state,target,
+                                    SERIAL_COUNTER.next_serial());
+                                state.focused=Some(role);
+                                ButtonState::Pressed
+                            },
+                            (1,DeviceButtonState::Released)=>{click=2;ButtonState::Released},
+                            _=>continue,
                         };
+                        pointer.button(state,&ButtonEvent{
+                            button:button.button(),state:button_state,
+                            serial:SERIAL_COUNTER.next_serial(),time:(button.time_usec()/1000) as u32,
+                        });
+                        pointer.frame(state);
+                    },
+                    libinput::Event::Keyboard(LibinputKeyboard::Key(key)) if click==2 && key.key()==67=>{
+                        let pressed=match (keys,key.key_state()) {
+                            (0,DeviceKeyState::Pressed)=>{keys=1;KeyState::Pressed},
+                            (1,DeviceKeyState::Released)=>{keys=2;KeyState::Released},
+                            _=>continue,
+                        };
+                        keyboard.input::<(),_>(state,(key.key()+8).into(),pressed,
+                            SERIAL_COUNTER.next_serial(),(key.time_usec()/1000) as u32,
+                            |_,_,_|FilterResult::Forward);
                     },
                     _=>{},
                 }
             }
-            if keyboard==2 && absolute && click==2 {
+            if keys==2 && pointed.is_some() && click==2 {
+                display.flush_clients()?;
                 println!("MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true");
                 std::io::stdout().flush()?;
                 return Ok(());
@@ -6437,6 +6487,8 @@ fn probe_qemu_authenticated_wake_input(
         Err("no fresh QEMU keyboard and pointer events after authenticated wake".into())
     })();
     probe.suspend();
+    revoke_wayland_input_for_lost_seat(state);
+    display.flush_clients()?;
     result
 }
 
@@ -7640,14 +7692,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
                                 return Err("authenticated wake has different live Wayland roles".into());
                             }
-                            qemu_replay_after_authenticated_sleep(
-                                owner.duplicate_live_fd()?,&fresh_route,QemuAuthenticatedWake{
-                                    gate:&mut sleep_gate,epoch,revoked:&state.native_presentation_guard,
+                            let fd=owner.duplicate_live_fd()?;
+                            // Borrow an immutable snapshot during replay;
+                            // no Wayland requests or calloop input dispatch
+                            // run in this scope. Keep an explicitly revoked
+                            // sentinel installed during the scoped callback.
+                            let live=state.direct_gpu_layout.clone();
+                            let mut sentinel=NativePresentationGuard::default();
+                            sentinel.revoke();
+                            let revoked=std::mem::replace(&mut state.native_presentation_guard,sentinel);
+                            let wake=qemu_replay_after_authenticated_sleep(
+                                fd,&fresh_route,QemuAuthenticatedWake{
+                                    gate:&mut sleep_gate,epoch,revoked:&revoked,
                                     topology:std::num::NonZeroU64::MIN,scene:plan,
-                                    cache:&recovery,live:&state.direct_gpu_layout,
+                                    cache:&recovery,live:&live,
                                 },
-                                ||session.is_active() && !state.gpu_watch.revoked() &&
-                                    owner.verify_identity().is_ok(),
+                                ||session.is_active() && owner.verify_identity().is_ok(),
                                 ||{
                                     wait_for_qemu_sleep_capture()?;
                                     read_qemu_wake_credential(channel)
@@ -7657,12 +7717,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                     if std::env::var("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").as_deref()
                                         ==Ok("YES_DISPOSABLE_QEMU") {
                                         probe_qemu_authenticated_wake_input(resume_input_context.clone(),
-                                            ||session.is_active() && !state.gpu_watch.revoked() &&
-                                                owner.verify_identity().is_ok())?;
+                                            &mut state,&mut display,&roles,
+                                            ||session.is_active() && owner.verify_identity().is_ok())?;
                                     }
                                     Ok(())
                                 },
-                            )?;
+                            );
+                            state.native_presentation_guard=revoked;
+                            wake?;
                         } else {
                             let output=u32::from(fresh_route.0.single_active()?.connector);
                             // Only the local gate gets a fresh token. The live

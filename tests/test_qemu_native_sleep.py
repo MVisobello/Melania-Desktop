@@ -158,8 +158,8 @@ class GuestReceiptTests(unittest.TestCase):
 
             with patch.object(wake, "qmp", qmp_fake):
                 wake.probe_authenticated_usb(Path(work) / "qmp", serial)
-            self.assertEqual([x["type"] for x in events], ["key","key","abs","abs","btn","btn"])
-            self.assertEqual([x["data"]["down"] for x in (events[0],events[1],events[4],events[5])],
+            self.assertEqual([x["type"] for x in events], ["abs","abs","btn","btn","key","key"])
+            self.assertEqual([x["data"]["down"] for x in (events[2],events[3],events[4],events[5])],
                              [True,False,True,False])
             serial.write_text("MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=1\n")
             with patch.object(wake, "qmp") as qmp_not_ready, self.assertRaises(RuntimeError):
