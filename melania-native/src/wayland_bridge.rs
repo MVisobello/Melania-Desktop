@@ -7744,6 +7744,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // Create the global only after its current/preferred mode is known.
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
     if let Some(ready)=multi_head_ready {
+        // Use the same kernel-confirmed logical extent for libinput,
+        // placement and authenticated pointer grabs. Keeping the old
+        // 1280x800 interaction bounds traps an X11/XDG drag on head 1.
+        let (width,height)=ready.viewport.size();
+        state.window_interaction=WindowInteraction::with_output(width,height)
+            .ok_or("worker-confirmed multihead interaction viewport is invalid")?;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_INTERACTION_VIEWPORT={width}x{height}");
         let mut layout=ScaledDesktopLayout::default();
         layout.reconfigure(ready.outputs)
             .map_err(|error|format!("invalid worker-confirmed multihead layout: {error:?}"))?;
