@@ -98,7 +98,7 @@ mod probe {
     use crate::owned_shm::{OwnedClientPixels,copy_bounded_client_shm};
     use smithay::output::{Mode,PhysicalProperties,Scale,Subpixel};
     use smithay::reexports::wayland_server::{
-        backend::ClientData,protocol::wl_buffer,Client,Display,
+        backend::ClientData,protocol::{wl_buffer,wl_callback::WlCallback},Client,Display,
     };
     use smithay::wayland::{
         buffer::BufferHandler,
@@ -111,7 +111,7 @@ mod probe {
     use std::{io::Write,os::{fd::AsFd,unix::net::UnixStream},
         sync::{mpsc,Arc},thread,time::{Duration,Instant}};
     use wayland_client::{Connection,Dispatch,QueueHandle,delegate_noop,
-        protocol::{wl_buffer as client_buffer,wl_compositor,wl_output,wl_registry,
+        protocol::{wl_buffer as client_buffer,wl_callback as client_callback,wl_compositor,wl_output,wl_registry,
             wl_shm,wl_shm_pool,wl_surface}, EventQueue,Proxy};
     use wayland_protocols::wp::{
         fractional_scale::v1::client::{wp_fractional_scale_manager_v1 as manager,wp_fractional_scale_v1 as scale},
@@ -132,7 +132,7 @@ mod probe {
         surface:Option<WlSurface>,
         commits:Vec<ViewportCommit>,
         capture:bool,
-        captured:Option<(wl_buffer::WlBuffer,OwnedClientPixels)>,
+        captured:Option<(wl_buffer::WlBuffer,OwnedClientPixels,Option<WlCallback>)>,
         failed:bool,
     }
     impl CompositorHandler for Server {
@@ -142,11 +142,11 @@ mod probe {
         }
         fn new_surface(&mut self,surface:&WlSurface) {self.surface=Some(surface.clone());}
         fn commit(&mut self,surface:&WlSurface) {
-            let (buffer,buffer_scale,viewport)=with_states(surface,|states| {
+            let (buffer,buffer_scale,viewport,mut frames)=with_states(surface,|states| {
                 let viewport=*states.cached_state.get::<ViewportCachedState>().current();
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
                 let attrs=attrs.current();
-                (attrs.buffer.take(),attrs.buffer_scale,viewport)
+                (attrs.buffer.take(),attrs.buffer_scale,viewport,std::mem::take(&mut attrs.frame_callbacks))
             });
             if let Some(BufferAssignment::NewBuffer(buffer))=buffer {
                 let px=with_buffer_contents(&buffer,|_,_,meta|(meta.width,meta.height))
@@ -154,13 +154,14 @@ mod probe {
                 self.commits.push((px,viewport.dst.map(|dst|(dst.w,dst.h)),
                     buffer_scale,viewport.src.is_none()));
                 if self.capture {
-                    if self.captured.is_some() || self.commits.len()!=1 ||
+                    if self.captured.is_some() || self.commits.len()>2 ||
+                        frames.len()!=self.commits.len()-1 ||
                         self.commits.last()!=Some(&((320,200),Some((160,100)),1,true)) {
                         self.failed=true;
                         return;
                     }
                     match with_buffer_contents(&buffer,copy_bounded_client_shm) {
-                        Ok(Ok(pixels))=>self.captured=Some((buffer,pixels)),
+                        Ok(Ok(pixels))=>self.captured=Some((buffer,pixels,frames.pop())),
                         _=>self.failed=true,
                     }
                 } else {
@@ -192,6 +193,7 @@ mod probe {
         outputs:Vec<(wl_output::WlOutput,Option<u32>,u32)>,
         events:Vec<WireEvent>,
         releases:usize,
+        frame_done:Vec<u32>,
     }
     #[derive(Debug,PartialEq,Eq)]
     enum WireEvent{Enter(u32),Leave(u32),Preferred(u32),Removed(u32)}
@@ -232,6 +234,11 @@ mod probe {
             if matches!(e,client_buffer::Event::Release) {s.releases+=1;}
         }
     }
+    impl Dispatch<client_callback::WlCallback,()> for WireClient {
+        fn event(s:&mut Self,_:&client_callback::WlCallback,e:client_callback::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+            if let client_callback::Event::Done{callback_data}=e {s.frame_done.push(callback_data);}
+        }
+    }
     impl Dispatch<wl_surface::WlSurface,()> for WireClient {
         fn event(s:&mut Self,_:&wl_surface::WlSurface,e:wl_surface::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
             let id=|output:&wl_output::WlOutput|
@@ -255,7 +262,7 @@ mod probe {
         FetchPixels,
         Add(ScaledOutput),
         Route{next:SurfaceOutputAssignment,withdrawn:Option<u32>},
-        Release,
+        Release(Option<u32>),
     }
 
     /// The CI client and the Smithay server use a private socket pair. The
@@ -278,6 +285,8 @@ mod probe {
         released:bool,
         withdrawn:bool,
         reconnected:bool,
+        redraw:Option<(client_buffer::WlBuffer,wl_shm_pool::WlShmPool,client_callback::WlCallback)>,
+        redrawn:bool,
     }
 
     impl QemuHotplugWire {
@@ -333,7 +342,7 @@ mod probe {
                                     if state.failed {return Err("invalid wire fixture commit".into());}
                                     match command {
                                         ProbeCommand::FetchPixels=>state.captured.as_ref()
-                                            .map(|(_,pixels)|Some(pixels.clone()))
+                                            .map(|(_,pixels,_)|Some(pixels.clone()))
                                             .ok_or("Wayland client did not commit pixels".into()),
                                         ProbeCommand::Add(head)=>{
                                             if inventory.contains_key(&head.id) {
@@ -357,9 +366,15 @@ mod probe {
                                             }
                                             Ok(None)
                                         },
-                                        ProbeCommand::Release=>{
-                                            let (buffer,_)=state.captured.take().ok_or("missing client buffer")?;
+                                        ProbeCommand::Release(stamp)=>{
+                                            let (buffer,_,callback)=state.captured.take().ok_or("missing client buffer")?;
+                                            if callback.is_some()!=stamp.is_some() {
+                                                return Err("wrong completion type for this client commit".into());
+                                            }
                                             buffer.release();
+                                            if let Some((callback,stamp))=callback.zip(stamp) {
+                                                callback.done(stamp);
+                                            }
                                             Ok(None)
                                         },
                                     }
@@ -392,19 +407,7 @@ mod probe {
             let scale=client.manager.as_ref().ok_or("missing wire fractional manager")?
                 .get_fractional_scale(&surface,&q,());
             let viewport=client.viewporter.as_ref().ok_or("missing wire viewporter")?.get_viewport(&surface,&q,());
-            let mut file=std::fs::File::from(
-                smithay::reexports::rustix::fs::memfd_create(c"melania-hotplug-wayland",
-                    smithay::reexports::rustix::fs::MemfdFlags::CLOEXEC)?);
-            for _ in 0..200 {
-                let mut row=Vec::with_capacity(320*4);
-                for x in 0..320 {
-                    row.extend_from_slice(if (x/20)%2==0 {&[0x20,0x80,0xe0,0xff]}
-                        else {&[0xe0,0x90,0x20,0xff]});
-                }
-                file.write_all(&row)?;
-            }
-            let pool=client.shm.as_ref().ok_or("missing wire wl_shm")?.create_pool(file.as_fd(),320*200*4,&q,());
-            let buffer=pool.create_buffer(0,320,200,320*4,wl_shm::Format::Xrgb8888,&q,());
+            let (pool,buffer)=Self::pattern_buffer(&client,&q,false)?;
             viewport.set_destination(160,100);
             surface.set_buffer_scale(1);
             surface.attach(Some(&buffer),0,0);
@@ -413,7 +416,8 @@ mod probe {
             queue.roundtrip(&mut client)?;
             let this=Self{_connection:connection,queue,client,commands,responses,
                 _surface:surface,_viewport:viewport,_scale:scale,_buffer:buffer,_pool:pool,
-                left:left.id,right:right.id,scale120:0,released:false,withdrawn:false,reconnected:false};
+                left:left.id,right:right.id,scale120:0,released:false,withdrawn:false,reconnected:false,
+                redraw:None,redrawn:false};
             let pixels=this.request(ProbeCommand::FetchPixels)?.ok_or("missing client-owned source")?;
             if !this.client.events.is_empty() || this.client.releases!=0 {
                 return Err("Wayland fixture acquired membership or release before KMS".into());
@@ -422,14 +426,65 @@ mod probe {
             Ok((this,pixels))
         }
 
+        fn pattern_buffer(client:&WireClient,q:&QueueHandle<WireClient>,swapped:bool)
+            ->Result<(wl_shm_pool::WlShmPool,client_buffer::WlBuffer),Box<dyn std::error::Error>> {
+            let mut file=std::fs::File::from(
+                smithay::reexports::rustix::fs::memfd_create(c"melania-hotplug-wayland",
+                    smithay::reexports::rustix::fs::MemfdFlags::CLOEXEC)?);
+            let mut row=Vec::with_capacity(320*4);
+            for x in 0..320 {
+                row.extend_from_slice(if ((x/20)%2==0)^swapped {&[0x20,0x80,0xe0,0xff]}
+                    else {&[0xe0,0x90,0x20,0xff]});
+            }
+            for _ in 0..200 {file.write_all(&row)?;}
+            let pool=client.shm.as_ref().ok_or("missing wire wl_shm")?.create_pool(file.as_fd(),320*200*4,q,());
+            let buffer=pool.create_buffer(0,320,200,320*4,wl_shm::Format::Xrgb8888,q,());
+            Ok((pool,buffer))
+        }
+
+        fn commit_redraw(&mut self)->Result<OwnedClientPixels,String> {
+            let q=self.queue.handle();
+            let (pool,buffer)=Self::pattern_buffer(&self.client,&q,true).map_err(|e|e.to_string())?;
+            if buffer.id()==self._buffer.id() || self.redraw.is_some() {
+                return Err("redraw needs a new Wayland buffer".into());
+            }
+            let callback=self._surface.frame(&q,());
+            self._surface.attach(Some(&buffer),0,0);
+            self._surface.damage_buffer(0,0,320,200);
+            self._surface.commit();
+            self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
+            if self.client.releases!=1 || !self.client.frame_done.is_empty() {
+                return Err("new client commit was acknowledged before KMS".into());
+            }
+            self.redraw=Some((buffer,pool,callback));
+            println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface={}",self._surface.id().protocol_id());
+            self.request(ProbeCommand::FetchPixels)?.ok_or("missing redrawn client pixels".into())
+        }
+
         fn request(&self,command:ProbeCommand)->Result<Option<OwnedClientPixels>,String> {
             self.commands.send(command).map_err(|e|e.to_string())?;
             self.responses.recv_timeout(Duration::from_millis(900)).map_err(|e|e.to_string())?
         }
 
-        pub fn presented(&mut self,frame:QemuPresentedOutputScene<'_>)->Result<(),String> {
+        pub fn presented(&mut self,frame:QemuPresentedOutputScene<'_>)->Result<Option<OwnedClientPixels>,String> {
             use WireEvent::{Enter,Leave,Preferred,Removed};
-            if frame.withdrawn.is_some() {return Ok(());} // simulated logical blank, not kernel unplug
+            if frame.client_redraw {
+                if !self.reconnected || self.redraw.is_none() || self.redrawn ||
+                    self.client.releases!=1 || !self.client.frame_done.is_empty() {
+                    return Err("unexpected receipt for client redraw".into());
+                }
+                let stamp=u32::try_from(frame.generation).map_err(|e|e.to_string())?.saturating_mul(16);
+                self.request(ProbeCommand::Release(Some(stamp)))?;
+                self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
+                if self.client.releases!=2 || self.client.frame_done!=[stamp] {
+                    return Err("missing or duplicate Wayland redraw completion".into());
+                }
+                self.redrawn=true;
+                println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_DONE surface={} generation={}",
+                    self._surface.id().protocol_id(),frame.generation);
+                return Ok(None);
+            }
+            if frame.withdrawn.is_some() {return Ok(None);} // simulated logical blank, not kernel unplug
             let expected;
             let retiring;
             let mut announce=None;
@@ -444,7 +499,7 @@ mod probe {
                 expected=vec![Leave(self.right),Enter(self.left),Preferred(120),Removed(self.right)];
                 announce=Some("WITHDRAWN");
             } else if self.withdrawn {
-                if self.reconnected {return Ok(());}
+                if self.reconnected {return Ok(None);}
                 if head!=self.right || next.entered!=[self.right] {
                     return Err("first recovered frame did not restore the Wayland role to the returning head".into());
                 }
@@ -470,10 +525,10 @@ mod probe {
             } else if self.scale120==120 && head==self.right {
                 retiring=None;
                 expected=vec![Leave(self.left),Preferred(180)];
-            } else {return Ok(());};
+            } else {return Ok(None);};
             self.request(ProbeCommand::Route{next,withdrawn:retiring})?;
             if !self.released {
-                self.request(ProbeCommand::Release)?;
+                self.request(ProbeCommand::Release(None))?;
                 self.released=true;
             }
             self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
@@ -487,11 +542,12 @@ mod probe {
                 self.reconnected=phase=="RECONNECTED";
                 println!("MELANIA_NATIVE_HOTPLUG_WIRE_{phase} surface={} scale120={}",
                     self._surface.id().protocol_id(),self.scale120);
+                if self.reconnected {return self.commit_redraw().map(Some);}
             }
-            Ok(())
+            Ok(None)
         }
 
-        pub fn restored(&self)->bool {self.withdrawn && self.reconnected && self.scale120==180}
+        pub fn restored(&self)->bool {self.withdrawn && self.reconnected && self.scale120==180 && self.redrawn}
     }
 
     #[cfg(test)]
