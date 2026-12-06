@@ -223,6 +223,9 @@ def require_authenticated_stream(serial: str) -> None:
     # pass markers. Each callback must follow the matching observed flip.
     flip_prefix = "MELANIA_NATIVE_SLEEP_AUTH_REDRAW_FLIP "
     callback_prefix = "MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE="
+    upload_prefix = "MELANIA_NATIVE_SLEEP_AUTH_REDRAW_UPLOAD "
+    upload = None
+    uploaded_bytes = 0
     pending = None
     completed = 0
     first = None
@@ -246,13 +249,24 @@ def require_authenticated_stream(serial: str) -> None:
                 raise ValueError("authenticated wake front or kernel sequence went backwards")
             pending = frame
             previous = (fb,vblank)
+        elif line.startswith(upload_prefix):
+            m = re.fullmatch(r"frame=(\d+) slot=(\d+) bytes=(\d+) reused=(\d+)",
+                             line[len(upload_prefix):])
+            if m is None or upload is not None or pending is None:
+                raise ValueError("invalid or duplicate authenticated wake texture upload")
+            frame, slot, payload, reused = map(int,m.groups())
+            if (frame,slot,payload,reused)!=(pending,2,360*224*4,1):
+                raise ValueError("wake update did not upload only the changed window")
+            upload = frame
+            uploaded_bytes += payload
         elif line.startswith(callback_prefix):
-            if pending is None or line != callback_prefix + str(pending):
+            if pending is None or upload != pending or line != callback_prefix + str(pending):
                 raise ValueError("authenticated wake callback preceded its flip")
             completed = pending
-            pending = None
+            pending = upload = None
     if pending is not None or completed != AUTH_WAKE_STREAM_FRAMES:
         raise ValueError("authenticated wake stream was incomplete")
+    print(f"MELANIA_QEMU_AUTHENTICATED_REDRAW_TOTAL_UPLOAD_BYTES={uploaded_bytes}",flush=True)
 
 
 def probe_authenticated_usb(qmp_path: Path, serial: Path) -> None:
