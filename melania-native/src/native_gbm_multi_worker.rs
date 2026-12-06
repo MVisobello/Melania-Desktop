@@ -429,6 +429,10 @@ fn preflight_qemu_live_scene(
                         let Some((identity,job))=next_direct_frame(stream,gpu,Some(last),||{
                             lease().map_err(io::Error::other)?;
                             verify_fronts(&fronts).map_err(|error|io::Error::other(error.to_string()))?;
+                            // Keep the private endpoint responsive during
+                            // idle rendering without reopening the decision:
+                            // the recorded choice means Idle and rejects replay.
+                            preview_socket.pump_live_status(generation,deadline,false,&requested)?;
                             Ok(())
                         })? else {break;};
                         let ticket=job.0;

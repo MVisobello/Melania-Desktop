@@ -1779,6 +1779,14 @@ if kind == "live-keep":
     if request(f"MODE KEEP {generation}\n") != "MODE OK":
         raise RuntimeError("current same-UID keep request was not accepted")
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2$")
+    if request("MODE STATUS\n") != "MODE IDLE":
+        raise RuntimeError("an idle confirmed preview still reported its old deadline")
+    if any(request(f"MODE {verb} {generation}\n") != "MODE REJECTED"
+           for verb in ("KEEP", "REVERT")):
+        raise RuntimeError("confirmed mode accepted a repeated or opposed decision")
+    if request("MODE STATUS\n") != "MODE IDLE":
+        raise RuntimeError("a replay reopened the confirmed preview")
+    print("MELANIA_QEMU_XDG_LIVE_MODE_KEEP_IDLE_REPLAY_REJECTED=true", flush=True)
     print("MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_KEEP_PASS=true", flush=True)
 print(("MELANIA_QEMU_XDG_LIVE_MODE_PRIVATE_IPC_PASS" if is_live
        else "MELANIA_QEMU_TWO_OUTPUT_PREVIEW_PRIVATE_IPC_PASS") + "=true", flush=True)
@@ -1887,7 +1895,8 @@ run_native_xdg_multihead_shm_probe() (
       grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true' "$dir/mode-control.log" ||
         fatal 'native_xdg_multihead_no_authenticated_manual_revert'
     elif [[ "$manual" == 2 ]]; then
-      grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_KEEP_PASS=true' "$dir/mode-control.log" ||
+      grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_KEEP_PASS=true' "$dir/mode-control.log" &&
+        grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_KEEP_IDLE_REPLAY_REJECTED=true' "$dir/mode-control.log" ||
         fatal 'native_xdg_multihead_no_authenticated_manual_keep'
     fi
   fi
