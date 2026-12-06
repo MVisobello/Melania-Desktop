@@ -82,6 +82,103 @@ fn acknowledge(stream:&mut UnixStream,identity:FrameIdentity)->io::Result<()> {
     stream.flush()
 }
 
+/// Prove that the current live SHM scene can populate a candidate
+/// timing on both heads. TEST_ONLY must not touch the live front, the
+/// ordinary dispatcher, Wayland's output state or a client frame ACK.
+fn preflight_qemu_live_scene(
+    card:&DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
+    live:&RecoverableLogicalScene,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::{native_atomic_output_test::{ActiveTarget,test_proposed_modes},
+        outputs::exact_mode_key};
+    guard()?;
+    let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    if topology.active.len()!=2 || live.windows().len()!=2 || live.windows().iter().any(|w|!w.visible) {
+        return Err("live preflight requires two confirmed visible SHM windows and heads".into());
+    }
+    let mut desired=Vec::new();
+    let mut labels=Vec::new();
+    for route in &topology.active {
+        let before=timings.iter().find(|timing|timing.crtc==route.crtc)
+            .ok_or("missing persistent live mode")?.mode;
+        let connector=card.get_connector(route.connector,false)?;
+        let mode=if connector.interface_id()==1 {
+            let mut matching=connector.modes().iter().copied().filter(|mode|
+                mode.size()==(1024,768) && mode.size()!=before.size() &&
+                exact_mode_key(mode).is_some_and(|key|key.refresh_millihz==60004));
+            let exact=matching.next().ok_or("no exact 1024x768 live scene trial mode")?;
+            if matching.any(|mode|mode!=exact) {return Err("ambiguous live scene trial timing".into());}
+            desired.push((route.connector,exact));
+            exact
+        } else {before};
+        labels.push((u32::from(route.connector),exact_mode_key(&mode).ok_or("invalid live scene timing")?));
+    }
+    if desired.len()!=1 {return Err("live scene preflight requires only the Virtual-1 timing change".into());}
+    let (layout,viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&labels)?;
+    let candidate=live.stage_mode_layout(current,&layout,viewport)?;
+    let bytes=labels.iter().map(|(_,key)|u64::from(key.width)*u64::from(key.height)*4).sum::<u64>();
+    if bytes>32*1024*1024 {return Err("candidate scanout exceeds its 32 MiB lower-bound budget".into());}
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+        GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
+    let display=unsafe {EGLDisplay::new(gbm.clone())}?;
+    let context=EGLContext::new(&display)?;
+    let mut painter=unsafe {GlesRenderer::new(context)}?;
+    let textures=rebuild_logical_scene_textures(&mut painter,&candidate)?;
+    let windows=candidate.windows().iter().map(|window|{
+        let texture=textures.get(&window.id).ok_or("candidate lost a confirmed SHM role")?;
+        let rect=window.rect;
+        Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
+            width:rect.width as u32,height:rect.height as u32})
+    }).collect::<Result<Vec<_>,_>>()?;
+    let mut resources=Vec::new();
+    let mut targets=Vec::new();
+    for route in &topology.active {
+        guard()?;
+        let out=*layout.outputs().iter().find(|out|out.id==u32::from(route.connector))
+            .ok_or("missing candidate head")?;
+        let size=(i32::try_from(out.physical_width)?,i32::try_from(out.physical_height)?);
+        let mut buffer=allocator.create_buffer(out.physical_width,out.physical_height,
+            Fourcc::Argb8888,&[Modifier::Linear])?;
+        let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+        let mut target=painter.bind(&mut buffer)?;
+        let mut frame=painter.render(&mut target,size.into(),Transform::Normal)?;
+        frame.clear(Color32F::new(0.08,0.12,0.18,1.0),&[Rectangle::from_size(size.into())])?;
+        draw_logical_output_scene(&mut frame,out,&windows)?;
+        frame.finish()?.wait()?;
+        let head=out.logical_rect().ok_or("invalid candidate head extent")?;
+        let mut samples=candidate.windows().iter().filter_map(|window|{
+            let rect=window.rect;
+            let x=rect.x+rect.width/2-head.x;
+            let y=rect.y+rect.height/2-head.y;
+            (x>=0 && y>=0 && x<head.width as i32 && y<head.height as i32).then_some((window,x,y))
+        });
+        let (window,x,y)=samples.next().ok_or("no retained client sample on candidate head")?;
+        if samples.next().is_some() {return Err("preflight client sample is ambiguous".into());}
+        let source=window.pixels();
+        if source.alpha!=crate::owned_shm::AlphaType::Opaque {
+            return Err("live preflight pixel comparison requires an opaque fixture".into());
+        }
+        let center=(source.height/2*source.width+source.width/2)*4;
+        let rgb=[source.data[center+2],source.data[center+1],source.data[center]];
+        let px=out.scale.logical_to_physical(f64::from(x)).map_err(|_|"invalid trial sample x")?;
+        let py=out.scale.logical_to_physical(f64::from(y)).map_err(|_|"invalid trial sample y")?;
+        let actual=sample_direct_gpu_pixel(&mut painter,px,py)?;
+        if !actual.into_iter().zip(rgb).all(|(a,b)|a.abs_diff(b)<=4) {
+            return Err(format!("candidate head {} did not render its real retained client",out.id).into());
+        }
+        drop(target);
+        targets.push(ActiveTarget{route:*route,owned_framebuffer:*fb.as_ref()});
+        resources.push((buffer,fb));
+    }
+    if test_proposed_modes(card,&targets,&desired,&mut guard)?!=2 {
+        return Err("kernel did not test both live candidate heads".into());
+    }
+    guard()?;
+    drop(resources);
+    Ok(())
+}
+
 /// Only a disposable VM caller with an explicit dedicated seat may choose
 /// this backend. The two heads must already be active; this function never
 /// enables a connector or falls back to one. The existing native XDG shell
@@ -124,6 +221,11 @@ fn run_active_multi_shm(
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("invalid isolated native XDG pixel oracle opt-in".into()),
+    };
+    let preview_preflight=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
+        _=>return Err("live preflight requires the isolated multihead pixel fixture".into()),
     };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
@@ -306,6 +408,16 @@ fn run_active_multi_shm(
                 }
             }
             guard()?;
+            if preview_preflight && identity.sequence==2 {
+                if !flips.verify_quiescent_topology()? {
+                    return Err("SHM scene preflight found outstanding client scanout".into());
+                }
+                preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,&mut guard)?;
+                if !flips.verify_quiescent_topology()? {
+                    return Err("SHM scene preflight did not preserve the active scanouts".into());
+                }
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=1024x768 outputs=2 test_only=1 fronts_preserved=1");
+            }
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
             acknowledge(&mut stream,identity)?;
             prior=Some(identity);
