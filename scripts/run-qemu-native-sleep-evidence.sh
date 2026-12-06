@@ -10,6 +10,11 @@ fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_mode="${MELANIA_QEMU_SLEEP_SOURCE:-kernel}"
 guest_image="${MELANIA_QEMU_SLEEP_IMAGE:-noble}"
+sleep_auth="${MELANIA_QEMU_SLEEP_AUTH:-disabled}"
+case "$sleep_auth:$source_mode:$guest_image" in
+  disabled:*|authenticated:bridge:forky) ;;
+  *) echo "Authenticated wake is only available in the disposable Forky bridge" >&2; exit 78;;
+esac
 qmp_flags=()
 vm_options=(-vga none -net none)
 payload_files=()
@@ -27,6 +32,9 @@ case "$source_mode" in
     client="$root/target/debug/qemu-continuous-two-windows"
     [[ -x "$client" ]] || { echo "Build the real SHM client first" >&2; exit 78; }
     qmp_flags+=(--require-bridge)
+    if [[ "$sleep_auth" == authenticated ]]; then
+      qmp_flags+=(--require-authenticated)
+    fi
     # Dedicated VM only: user-mode networking is needed for Ubuntu libs.
     # Do not route the S3 pixel proof through the legacy VGA wrapper.
     # QEMU issue #2520 shows an inactive display after wake with -vga virtio.
@@ -133,6 +141,8 @@ cleanup() {
 }
 trap cleanup EXIT
 source_mode="$(cat /mnt/melania-native-sleep/sleep-source)"
+sleep_auth="$(cat /mnt/melania-native-sleep/sleep-auth)"
+case "$sleep_auth" in disabled|authenticated) ;; *) fail invalid_wake_fixture ;; esac
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
 if [[ "$(cat /mnt/melania-native-sleep/sleep-image)" == forky ]]; then
   # Only in the disposable comparison guests. Keep serial alive through
@@ -166,6 +176,12 @@ if [[ "$source_mode" == bridge ]]; then
   relay_pid=$!
   : > "$work/server_log_reported"
   log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
+  bridge=(timeout --signal=TERM --kill-after=3s 45s /mnt/melania-native-sleep/probe --experimental-wayland-seat)
+  client_timeout=45
+  if [[ "$sleep_auth" == authenticated ]]; then
+    bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py)
+    client_timeout=65
+  fi
   LIBSEAT_BACKEND=seatd MELANIA_KMS_TEST_ONLY=YES_QEMU_VM MELANIA_EXPERIMENTAL_SEAT=1 \
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
@@ -174,8 +190,7 @@ if [[ "$source_mode" == bridge ]]; then
   MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_QEMU_SLEEP_QUIESCE=YES_DISPOSABLE_QEMU \
-    timeout --signal=TERM --kill-after=3s 45s /mnt/melania-native-sleep/probe \
-      --experimental-wayland-seat < /dev/tty1 > "$work/bridge.log.pipe" 2>&1 &
+    "${bridge[@]}" < /dev/tty1 > "$work/bridge.log.pipe" 2>&1 &
   observer=$!
   socket=''
   for _ in $(seq 1 200); do
@@ -190,7 +205,7 @@ if [[ "$source_mode" == bridge ]]; then
   # callbacks. No VT switch is requested, and we never open the barrier.
   MELANIA_QEMU_PREPARED_VT_CLIENT=DUAL_IDLE_LOSS_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
-  WAYLAND_DISPLAY="$socket" timeout --kill-after=2s 45s /mnt/melania-native-sleep/client \
+  WAYLAND_DISPLAY="$socket" timeout --kill-after=2s "${client_timeout}s" /mnt/melania-native-sleep/client \
     > "$work/client.log" 2>&1 &
   client_pid=$!
   ready_marker=MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true
@@ -252,11 +267,18 @@ GUEST
 cp "$binary" probe
 printf '%s\n' "$source_mode" > sleep-source
 printf '%s\n' "$guest_image" > sleep-image
+printf '%s\n' "$sleep_auth" > sleep-auth
+if [[ "$sleep_auth" == authenticated ]]; then
+  cc -std=c17 -Wall -Wextra -Werror "$root/melania-native/auth/pam-verifier.c" -lpam -o pam-verifier
+  cp "$root/scripts/qemu-wake-ordinary-account.py" .
+  chmod 0755 pam-verifier
+  payload_files+=(pam-verifier qemu-wake-ordinary-account.py)
+fi
 if [[ "$source_mode" == bridge ]]; then
   cp "$client" client
   payload_files+=(client)
 fi
-genisoimage -quiet -rock -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image "${payload_files[@]}"
+genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth "${payload_files[@]}"
 printf '%s\n' '#cloud-config' > user-data
 if [[ "$source_mode" == bridge ]]; then
   cat >> user-data <<'PACKAGES'
@@ -334,6 +356,10 @@ grep -Fqx 'MELANIA_QEMU_POST_RESUME_TEARDOWN=true' "$report/qmp-wake.log"
 if [[ "$source_mode" == bridge ]]; then
   grep -Fqx 'MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
   [[ -s "$report/protected-wake.ppm" ]]
+  if [[ "$sleep_auth" == authenticated ]]; then
+    grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true' "$report/qmp-wake.log"
+    [[ -s "$report/authenticated-wake.ppm" ]]
+  fi
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
   { echo 'Guest kernel panicked' >&2; exit 1; }

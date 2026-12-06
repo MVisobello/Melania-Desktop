@@ -1124,6 +1124,8 @@ pub fn qemu_replay_after_authenticated_sleep(
             Ok(())
         };
         verify_black_front()?;
+        println!("MELANIA_NATIVE_SLEEP_PROTECTED_RECEIPT_CONSUMED=true");
+        println!("MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true");
         println!("MELANIA_NATIVE_SLEEP_AUTH_PROTECTED_READY=true");
         std::io::stdout().flush()?;
         let password=credential()?;
@@ -1167,7 +1169,7 @@ pub fn qemu_replay_after_authenticated_sleep(
         {
             let mut target=back.renderer.bind(back.buffer)?;
             let mut frame=back.renderer.render(&mut target,size.into(),Transform::Normal)?;
-            frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+            frame.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),&[Rectangle::from_size(size.into())])?;
             draw_logical_output_scene(&mut frame,output,&windows)?;
             frame.finish()?.wait()?;
         }

@@ -6216,27 +6216,45 @@ fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,
 /// QMP observer has sampled it. The byte is a test barrier, not authority to
 /// authenticate or awaken a session. No such device is opened in normal use.
 fn wait_for_qemu_sleep_capture()->Result<(),Box<dyn Error>> {
+    wait_for_qemu_wake_capture(b'B',"BLACKOUT")
+}
+
+fn wait_for_qemu_wake_capture(expected:u8,stage:&str)->Result<(),Box<dyn Error>> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut proof=fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
         .open("/dev/virtio-ports/org.melania.qemu.sleep-proof")?;
-    println!("MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true");
+    println!("MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true");
     std::io::stdout().flush()?;
     let end=Instant::now()+Duration::from_secs(8);
     let mut bytes=[0u8;2];
     loop {
         match proof.read(&mut bytes) {
-            Ok(1) if bytes[0]==b'B'=>break,
+            Ok(1) if bytes[0]==expected=>break,
             Ok(0)=>{},
             Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock |
                                      std::io::ErrorKind::Interrupted)=>{},
             Ok(_)=>return Err("unexpected QEMU sleep capture barrier payload".into()),
             Err(e)=>return Err(e.into()),
         }
-        if Instant::now()>=end {return Err("QEMU protected capture barrier timed out".into());}
+        if Instant::now()>=end {return Err("QEMU wake capture barrier timed out".into());}
         std::thread::park_timeout(Duration::from_millis(15));
     }
-    println!("MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true");
+    println!("MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true");
     Ok(())
+}
+
+fn read_qemu_wake_credential(mut channel:fs::File)
+->Result<melania_native::native_wake_auth::Password,Box<dyn Error>> {
+    let mut bytes=vec![0u8;64].into_boxed_slice();
+    // The guest launcher preloads exactly 64 ASCII hex characters in
+    // this private nonblocking pipe; EOF rejects trailing frames.
+    let complete=channel.read_exact(&mut bytes).is_ok() &&
+        bytes.iter().all(u8::is_ascii_hexdigit) &&
+        matches!(channel.read(&mut [0u8;1]),Ok(0));
+    // Transfer to the zeroizing type on both success and failure.
+    let secret=melania_native::native_wake_auth::Password::from_owned(bytes);
+    if !complete {return Err("invalid disposable wake credential frame".into());}
+    secret.ok_or_else(||"invalid disposable wake credential".into())
 }
 
 /// Only two idle test clients may cross the preparation boundary. Their
@@ -7011,6 +7029,24 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut vt_baseline=None;
     let mut sleep_restore_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut sleep_gate=SystemSleepGate::default();
+    let mut qemu_wake_credential=match std::env::var("MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD") {
+        Ok(value) if qemu_system_sleep && unsafe {libc::getuid()}!=0=>{
+            use std::os::fd::FromRawFd;
+            let fd=value.parse::<i32>().ok().filter(|fd|(3..=63).contains(fd))
+                .ok_or("invalid disposable wake credential descriptor")?;
+            let mut stat:libc::stat=unsafe {std::mem::zeroed()};
+            if unsafe {libc::fstat(fd,&mut stat)}!=0 ||
+               stat.st_mode & libc::S_IFMT != libc::S_IFIFO ||
+               unsafe {libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}!=0 ||
+               unsafe {libc::fcntl(fd,libc::F_SETFL,libc::O_NONBLOCK)}!=0 {
+                return Err("disposable wake requires a private credential pipe".into());
+            }
+            Some(unsafe {fs::File::from_raw_fd(fd)})
+        },
+        Ok(_)=>return Err("disposable wake credentials require an ordinary QEMU sleep client".into()),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(_)=>return Err("invalid disposable wake credential channel".into()),
+    };
     let mut sleep_armed=false;
     let mut sleep_ready=false;
     let mut sleep_epoch:Option<SleepEpoch>=None;
@@ -7397,39 +7433,64 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         if fresh_route!=original {
                             return Err("wake DRM route changed before protected scanout".into());
                         }
-                        let output=u32::from(fresh_route.0.single_active()?.connector);
-                        // Only the local gate gets a fresh token. The live
-                        // Wayland guard and input lifecycle stay revoked.
-                        let protected_lease=sleep_gate.qemu_fresh_protected_lease(
-                            epoch,&state.native_presentation_guard,session.is_active(),output)
-                            .map_err(|e|format!("wake fresh lease gate failed: {e:?}"))?;
-                        println!("MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true");
-                        qemu_protect_after_system_sleep(owner.duplicate_live_fd()?,&fresh_route,protected_lease,|receipt|{
-                            if !receipt.confirm(&mut sleep_gate)
-                                .map_err(|e|format!("wake protected output gate failed: {e:?}"))?
-                            {
-                                return Err("wake protected frame did not cover all outputs".into());
-                            }
-                            if sleep_gate.allows_ordinary_input() {
-                                return Err("a protected wake frame authorized ordinary input".into());
-                            }
-                            println!("MELANIA_NATIVE_SLEEP_PROTECTED_RECEIPT_CONSUMED=true");
-                            println!("MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true");
+                        if let Some(channel)=qemu_wake_credential.take() {
+                            use melania_native::native_gbm_scanout::{
+                                qemu_replay_after_authenticated_sleep,QemuAuthenticatedWake,
+                            };
                             let (staged_epoch,roles,plan)=sleep_retained_pair.take()
-                                .ok_or("protected wake lacks the pre-sleep SHM scene")?;
+                                .ok_or("authenticated wake lacks the pre-sleep SHM scene")?;
                             if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
-                                return Err("protected wake has different live Wayland roles".into());
+                                return Err("authenticated wake has different live Wayland roles".into());
                             }
-                            {
-                                let cache=recovery.lock().map_err(|_|"wake SHM backing poisoned")?;
-                                cache.validate_live_renderer_replay(&state.direct_gpu_layout,&plan)?;
-                            }
-                            // The old application scene is retained, not
-                            // rendered. Report no pixels or buffer content.
-                            println!("MELANIA_NATIVE_SLEEP_PROTECTED_RETAINED_SHM_MATCHED=2");
-                            wait_for_qemu_sleep_capture()?;
-                            Ok(())
-                        })?;
+                            qemu_replay_after_authenticated_sleep(
+                                owner.duplicate_live_fd()?,&fresh_route,QemuAuthenticatedWake{
+                                    gate:&mut sleep_gate,epoch,revoked:&state.native_presentation_guard,
+                                    topology:std::num::NonZeroU64::MIN,scene:plan,
+                                    cache:&recovery,live:&state.direct_gpu_layout,
+                                },
+                                ||session.is_active() && !state.gpu_watch.revoked() &&
+                                    owner.verify_identity().is_ok(),
+                                ||{
+                                    wait_for_qemu_sleep_capture()?;
+                                    read_qemu_wake_credential(channel)
+                                },
+                                ||wait_for_qemu_wake_capture(b'A',"AUTH_SCENE"),
+                            )?;
+                        } else {
+                            let output=u32::from(fresh_route.0.single_active()?.connector);
+                            // Only the local gate gets a fresh token. The live
+                            // Wayland guard and input lifecycle stay revoked.
+                            let protected_lease=sleep_gate.qemu_fresh_protected_lease(
+                                epoch,&state.native_presentation_guard,session.is_active(),output)
+                                .map_err(|e|format!("wake fresh lease gate failed: {e:?}"))?;
+                            println!("MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true");
+                            qemu_protect_after_system_sleep(owner.duplicate_live_fd()?,&fresh_route,protected_lease,|receipt|{
+                                if !receipt.confirm(&mut sleep_gate)
+                                    .map_err(|e|format!("wake protected output gate failed: {e:?}"))?
+                                {
+                                    return Err("wake protected frame did not cover all outputs".into());
+                                }
+                                if sleep_gate.allows_ordinary_input() {
+                                    return Err("a protected wake frame authorized ordinary input".into());
+                                }
+                                println!("MELANIA_NATIVE_SLEEP_PROTECTED_RECEIPT_CONSUMED=true");
+                                println!("MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true");
+                                let (staged_epoch,roles,plan)=sleep_retained_pair.take()
+                                    .ok_or("protected wake lacks the pre-sleep SHM scene")?;
+                                if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
+                                    return Err("protected wake has different live Wayland roles".into());
+                                }
+                                {
+                                    let cache=recovery.lock().map_err(|_|"wake SHM backing poisoned")?;
+                                    cache.validate_live_renderer_replay(&state.direct_gpu_layout,&plan)?;
+                                }
+                                // The old application scene is retained, not
+                                // rendered. Report no pixels or buffer content.
+                                println!("MELANIA_NATIVE_SLEEP_PROTECTED_RETAINED_SHM_MATCHED=2");
+                                wait_for_qemu_sleep_capture()?;
+                                Ok(())
+                            })?;
+                        }
                         owner.verify_identity()?;
                         owner.release()?;
                         if sleep_gate.allows_ordinary_input() || state.lifecycle.seat_active() ||
