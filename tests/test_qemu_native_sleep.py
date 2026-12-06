@@ -188,16 +188,35 @@ class GuestReceiptTests(unittest.TestCase):
             i = 3*(1280*y+x)
             pixels[i:i+3] = bytes(rgb)
         with self.assertRaises(ValueError):
-            wake.require_authenticated_ppm(header + pixels, redraw=True)
+            wake.require_authenticated_ppm(header + pixels, redraw_frame=1)
         i = 3*(1280*302+830)
         pixels[i:i+3] = bytes((211,93,167))
-        wake.require_authenticated_ppm(header + pixels, redraw=True)
+        wake.require_authenticated_ppm(header + pixels, redraw_frame=1)
         with self.assertRaises(ValueError):
             wake.require_authenticated_ppm(header + pixels)
         i = 3*(1280*232+340)
         pixels[i:i+3] = bytes((211,93,167))
         with self.assertRaises(ValueError):
-            wake.require_authenticated_ppm(header + pixels, redraw=True)
+            wake.require_authenticated_ppm(header + pixels, redraw_frame=1)
+
+    def test_authenticated_stream_rejects_repeated_front_or_out_of_order_callback(self):
+        lines = []
+        for n in range(1, 9):
+            old, new = (46,48) if n % 2 else (48,46)
+            lines += [
+                f"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_FLIP frame={n} connector=41 crtc=40 old_fb={old} fb={new} vblank={400+3*n}",
+                f"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE={n}",
+            ]
+        wake.require_authenticated_stream("\n".join(lines))
+        mutations = [
+            [*lines[:2], lines[2].replace("old_fb=48 fb=46", "old_fb=46 fb=48"), *lines[3:]],
+            [lines[1], lines[0], *lines[2:]],
+            [*lines[:4], lines[4].replace("vblank=409", "vblank=406"), *lines[5:]],
+            lines[:-2],
+        ]
+        for invalid in mutations:
+            with self.assertRaises(ValueError):
+                wake.require_authenticated_stream("\n".join(invalid))
 
     def test_protected_ppm_must_be_full_size_and_all_visible_pixels_black(self):
         image = b"P6\n1280 800\n255\n" + bytes(1280 * 800 * 3)
