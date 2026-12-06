@@ -178,9 +178,11 @@ if [[ "$source_mode" == bridge ]]; then
   log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
   bridge=(timeout --signal=TERM --kill-after=3s 45s /mnt/melania-native-sleep/probe --experimental-wayland-seat)
   client_timeout=45
+  socket_retries=200
   if [[ "$sleep_auth" == authenticated ]]; then
     bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py)
     client_timeout=65
+    socket_retries=400
   fi
   LIBSEAT_BACKEND=seatd MELANIA_KMS_TEST_ONLY=YES_QEMU_VM MELANIA_EXPERIMENTAL_SEAT=1 \
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
@@ -193,7 +195,7 @@ if [[ "$source_mode" == bridge ]]; then
     "${bridge[@]}" < /dev/tty1 > "$work/bridge.log.pipe" 2>&1 &
   observer=$!
   socket=''
-  for _ in $(seq 1 200); do
+  for _ in $(seq 1 "$socket_retries"); do
     [[ -f "$work/clock.log" ]] || { sleep .05; continue; }
     socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$work/clock.log" | head -n 1)"
     [[ -n "$socket" ]] && break
@@ -269,10 +271,8 @@ printf '%s\n' "$source_mode" > sleep-source
 printf '%s\n' "$guest_image" > sleep-image
 printf '%s\n' "$sleep_auth" > sleep-auth
 if [[ "$sleep_auth" == authenticated ]]; then
-  cc -std=c17 -Wall -Wextra -Werror "$root/melania-native/auth/pam-verifier.c" -lpam -o pam-verifier
-  cp "$root/scripts/qemu-wake-ordinary-account.py" .
-  chmod 0755 pam-verifier
-  payload_files+=(pam-verifier qemu-wake-ordinary-account.py)
+  cp "$root/melania-native/auth/pam-verifier.c" "$root/scripts/qemu-wake-ordinary-account.py" .
+  payload_files+=(pam-verifier.c qemu-wake-ordinary-account.py)
 fi
 if [[ "$source_mode" == bridge ]]; then
   cp "$client" client
@@ -295,6 +295,9 @@ packages:
   - libwayland-client0
   - libwayland-server0
 PACKAGES
+  if [[ "$sleep_auth" == authenticated ]]; then
+    printf '%s\n' '  - gcc' '  - libc6-dev' '  - libpam0g-dev' >> user-data
+  fi
 fi
 cat >> user-data <<'USER'
 runcmd:
@@ -357,6 +360,7 @@ if [[ "$source_mode" == bridge ]]; then
   grep -Fqx 'MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
   [[ -s "$report/protected-wake.ppm" ]]
   if [[ "$sleep_auth" == authenticated ]]; then
+    grep -Fqx 'MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true' "$report/serial.normalized.log"
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true' "$report/qmp-wake.log"
     [[ -s "$report/authenticated-wake.ppm" ]]
   fi
