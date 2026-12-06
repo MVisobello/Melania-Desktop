@@ -4340,3 +4340,7 @@ fn qemu_output_gpu_frames(
     println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs={}",topology.active.len());
     Ok(())
 }
+
+#[path="native_gbm_multi_worker.rs"]
+mod multi_worker;
+pub use multi_worker::{QemuMultiShmReady,run_qemu_multi_shm_worker};
