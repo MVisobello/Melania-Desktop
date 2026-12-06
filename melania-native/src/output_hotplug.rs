@@ -289,3 +289,98 @@ mod placement_tests {
             Err(PlacementRecoveryError::InvalidWindow)));
     }
 }
+
+/// A retained scene staged without changing the live route or any source
+/// pixels. The caller first renders `candidate()` on authorized outputs
+/// and verifies the actual display receipts before calling `publish`.
+pub struct RetainedPlacementRecovery {
+    placement:PlacementRecoveryPlan,
+    original:crate::retained_gpu_layout::RecoverableLogicalScene,
+    candidate:crate::retained_gpu_layout::RecoverableLogicalScene,
+}
+
+impl RetainedPlacementRecovery {
+    pub fn stage(
+        topology:&OutputTopology,scene_generation:u64,outputs:&[DisplayRect],
+        live:&crate::retained_gpu_layout::RecoverableLogicalScene,
+    )->Result<Self,PlacementRecoveryError> {
+        use PlacementRecoveryError as Error;
+        let windows=live.windows().iter().map(|w|Ok(RecoveringWindow{
+            id:w.id,x:w.rect.x,y:w.rect.y,
+            width:u32::try_from(w.rect.width).map_err(|_|Error::InvalidWindow)?,
+            height:u32::try_from(w.rect.height).map_err(|_|Error::InvalidWindow)?,
+        })).collect::<Result<Vec<_>,Error>>()?;
+        let placement=topology.stage_placement_recovery(topology.epoch(),scene_generation,outputs,&windows)?;
+        let mut candidate=live.clone();
+        for change in placement.placements() {
+            if let WindowRecovery::Relocate{window,..}=change {
+                candidate.move_to(window.id,window.x,window.y).map_err(|_|Error::InvalidWindow)?;
+            }
+        }
+        Ok(Self{placement,original:live.clone(),candidate})
+    }
+
+    pub fn candidate(&self)->&crate::retained_gpu_layout::RecoverableLogicalScene { &self.candidate }
+
+    /// The caller must have independently verified the candidate's actual
+    /// presentations. This updates logical metadata and retained backing on
+    /// one compositor turn; it does not activate the seat or generate ACKs.
+    pub fn publish(
+        self,topology:&mut OutputTopology,scene_generation:u64,
+        live:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
+    )->Result<Vec<WindowRecovery>,PlacementRecoveryError> {
+        if live.windows().len()!=self.original.windows().len() ||
+            !live.windows().iter().zip(self.original.windows()).all(|(now,old)|
+                now.id==old.id && now.rect==old.rect && now.visible==old.visible &&
+                std::ptr::eq(now.pixels(),old.pixels())) {
+            return Err(PlacementRecoveryError::StaleScene);
+        }
+        let changes=topology.apply_placement_recovery(self.placement,scene_generation)?;
+        *live=self.candidate;
+        Ok(changes)
+    }
+}
+
+#[cfg(test)]
+mod retained_placement_tests {
+    use super::*;
+    use crate::{owned_shm::{OwnedClientPixels,AlphaType},
+        retained_gpu_layout::{GpuRect,RecoverableLogicalScene}};
+    fn output(id:u32,x:i32)->DisplayRect{DisplayRect{id,x,y:0,width:400,height:300}}
+    fn backing(pixel:u8)->OwnedClientPixels {
+        OwnedClientPixels{width:120,height:80,alpha:AlphaType::Opaque,data:vec![pixel;120*80*4]}
+    }
+    fn fixtures()->(OutputTopology,RecoverableLogicalScene,GpuRect) {
+        let mut topology=OutputTopology::default();
+        topology.replace_all(&[output(1,-400),output(2,0)]).unwrap();
+        let mut scene=RecoverableLogicalScene::default();
+        let old=GpuRect{x:120,y:20,width:120,height:80};
+        scene.upsert(1,old,backing(4)).unwrap();
+        scene.upsert(2,GpuRect{x:-300,..old},backing(6)).unwrap();
+        scene.set_visible(2,false).unwrap();
+        (topology,scene,old)
+    }
+    #[test]
+    fn retained_window_move_keeps_pixel_ownership_visibility_and_order() {
+        let (mut topology,mut scene,old)=fixtures();
+        let plan=RetainedPlacementRecovery::stage(&topology,16,&[output(1,-400)],&scene).unwrap();
+        assert_eq!(scene.get(1).unwrap().rect,old);
+        assert!(std::ptr::eq(plan.candidate().get(1).unwrap().pixels(),scene.get(1).unwrap().pixels()));
+        let changes=plan.publish(&mut topology,16,&mut scene).unwrap();
+        assert!(matches!(changes[0],WindowRecovery::Relocate{output:1,..}));
+        assert_eq!(scene.get(1).unwrap().rect,GpuRect{x:-120,..old});
+        assert!(!scene.get(2).unwrap().visible);
+        assert_eq!(scene.windows().iter().map(|w|w.id).collect::<Vec<_>>(),vec![1,2]);
+        assert_eq!(topology.layout().outputs(),&[output(1,-400)]);
+    }
+    #[test]
+    fn newer_backing_for_same_geometry_prevents_replaying_stale_pixels() {
+        let (mut topology,mut scene,old)=fixtures();
+        let prior=topology.epoch();
+        let plan=RetainedPlacementRecovery::stage(&topology,16,&[output(1,-400)],&scene).unwrap();
+        scene.upsert(1,old,backing(7)).unwrap();
+        assert_eq!(plan.publish(&mut topology,16,&mut scene),Err(PlacementRecoveryError::StaleScene));
+        assert_eq!(scene.get(1).unwrap().pixels().data[0],7);
+        assert_eq!(topology.epoch(),prior);
+    }
+}
