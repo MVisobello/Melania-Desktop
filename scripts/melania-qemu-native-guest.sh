@@ -693,6 +693,18 @@ run_direct_shm_only_probe() (
     grep -Fqx "MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ=$refresh" "$dir/client.log" ||
     fatal 'direct_SHM_current_Wayland_mode_does_not_match_exact_DRM_refresh'
   report "MELANIA_QEMU_DIRECT_SHM_WL_OUTPUT_DRM_REFRESH_MATCH=$refresh"
+  local connector scale120=120
+  connector="$(sed -n 's/^MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE connector=\([1-9][0-9]*\) .*/\1/p' "$dir/server.log")"
+  [[ "$connector" =~ ^[1-9][0-9]*$ ]] || fatal 'direct_SHM_no_unique_presented_connector'
+  if [[ "$fractional" == 1 ]]; then scale120=180; fi
+  for slot in 1 2; do
+    [[ "$(grep -Fxc "MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=$slot connector=$connector scale120=$scale120" "$dir/server.log")" == 1 ]] ||
+      fatal "direct_SHM_missing_membership_for_real_connector_$slot"
+  done
+  grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true' "$dir/client.log" ||
+    fatal 'direct_SHM_output_events_missing_on_real_Wayland_connection'
+  report "MELANIA_QEMU_DIRECT_SHM_OUTPUT_MEMBERSHIP_CONFIRMED scale120=$scale120"
+
   grep -Fqx 'MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs=1' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_atomic_target_test'
   grep -Eq "^MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs=1 before=$expected_size trial=[1-9][0-9]*x[1-9][0-9]* refresh_millihz=[1-9][0-9]*$" "$dir/server.log" ||
