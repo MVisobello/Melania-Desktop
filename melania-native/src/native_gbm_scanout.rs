@@ -3665,14 +3665,31 @@ fn qemu_mixed_dpi_scanout_samples(
 pub fn qemu_multi_output_gpu_frames(
     card:DrmDeviceFd,
     scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
+    guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    qemu_output_gpu_frames(card,scene,false,guard)
+}
+
+pub fn qemu_surviving_output_gpu_frame(
+    card:DrmDeviceFd,
+    scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
+    guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    qemu_output_gpu_frames(card,scene,true,guard)
+}
+
+fn qemu_output_gpu_frames(
+    card:DrmDeviceFd,
+    scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
+    survivor_only:bool,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use rustix::event::{poll,PollFd,PollFlags};
     use crate::native_output_dispatch::{NativeMultiOutputFlips,MultiOutputSceneBarrier};
     guard()?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
-    if topology.active.len()<2 {
-        return Err("multi-output GPU smoke requires at least two active independent CRTCs".into());
+    if (survivor_only && topology.active.len()!=1) || (!survivor_only && topology.active.len()<2) {
+        return Err("unexpected active CRTC inventory for QEMU scene proof".into());
     }
     crate::native_output_probe_plan::plan_active_output_probes(&topology)?;
     // The smoke uses mode-sized GBM buffers. A nonzero framebuffer viewport
@@ -3724,6 +3741,100 @@ pub fn qemu_multi_output_gpu_frames(
     let tested=crate::native_atomic_output_test::test_active_targets(&card,&trials,&mut guard)?;
     println!("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs={tested}");
     let mut flips=NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?;
+    if survivor_only {
+        use crate::output_hotplug::{OutputTopology,RetainedPlacementRecovery,WindowRecovery};
+        let output=*flips.scaled_layout().outputs().first().ok_or("lost surviving output")?;
+        let left=output.logical_rect().ok_or("invalid surviving output extent")?;
+        let id=left.id;
+        let mut routing=OutputTopology::default();
+        let placement=RetainedPlacementRecovery::stage(&routing,0,&[left],scene)
+            .map_err(|e|format!("stage disconnected scene placement: {e:?}"))?;
+        let moved=placement.candidate().get(1).ok_or("missing moved survivor window")?;
+        let x=i32::try_from(left.width)?.checked_sub(160).ok_or("survivor window overflows")?;
+        if x<5 || moved.rect.x!=x || moved.rect.y!=40 || !moved.visible ||
+            placement.candidate().get(2).is_none_or(|window|window.visible) {
+            return Err("survivor placement did not preserve the expected window state".into());
+        }
+        let textures=rebuild_logical_scene_textures(&mut renderer,placement.candidate())?;
+        let windows=[LogicalGpuWindow {
+            texture:textures.get(&1).ok_or("lost relocated texture")?,
+            x,y:40,width:160,height:100,
+        }];
+        let (route,original,owned_fbs)=originals.pop().ok_or("missing survivor rollback")?;
+        let mut rollback=Restore{card:&card,original,connector:route.connector,
+            original_encoder:route.original_encoder,owned_fbs,submitted:false,
+            restored:false,ownership_lost:false,persistent_master_fence:true};
+        let work=(||->Result<(),Box<dyn Error>> {
+            let mut observed=None;
+            let issued=flips.render_dirty_outputs(1,Duration::from_secs(3),|rect,fb,_|{
+                guard()?;
+                let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
+                    .ok_or("missing survivor GBM backbuffer")?;
+                let draw=(||->Result<(),Box<dyn Error>>{
+                    let size=(rect.physical_width as i32,rect.physical_height as i32);
+                    let mut target=renderer.bind(buffer)?;
+                    let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+                    frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+                    draw_logical_output_scene(&mut frame,rect,&windows)?;
+                    frame.finish()?.wait()?;
+                    for (px,want) in [(x-4,[0,0,0]),(x+4,[0xe0,0x80,0x20]),(x+14,[0x20,0x90,0xe0])] {
+                        let found=sample_direct_gpu_pixel(&mut renderer,px,45)?;
+                        if !found.into_iter().zip(want).all(|(a,b)|a.abs_diff(b)<=4) {
+                            return Err("survivor pixel oracle mismatch".into());
+                        }
+                    }
+                    Ok(())
+                })();
+                draw.map_err(|e|e.to_string())?;
+                guard()?;
+                observed=Some(fb);
+                rollback.submitted=true;
+                Ok(())
+            })?;
+            if issued!=1 {return Err("survivor scanout did not queue exactly one frame".into());}
+            let mut barrier=MultiOutputSceneBarrier::new(1,[id])?;
+            while !barrier.ready() {
+                guard()?;
+                flips.check_deadlines(Instant::now())?;
+                let mut fds=[PollFd::new(&card,PollFlags::IN)];
+                poll(&mut fds,50)?;
+                let flags=fds[0].revents();
+                if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                    return Err("survivor scanout lost its DRM event FD".into());
+                }
+                guard()?;
+                if !flags.contains(PollFlags::IN) {continue;}
+                for receipt in flips.receive_ready()? {
+                    if observed.take()!=Some(receipt.framebuffer) || !barrier.observe(&receipt) {
+                        return Err("survivor receipt did not match the sampled framebuffer".into());
+                    }
+                    println!("MELANIA_NATIVE_HOTPLUG_SURVIVOR_SCANOUT_ACK connector={id} fb={:?}",receipt.framebuffer);
+                }
+            }
+            guard()?;
+            if !flips.verify_quiescent_topology()? {
+                return Err("survivor frame did not retire".into());
+            }
+            let placements=placement.publish(&mut routing,0,scene)
+                .map_err(|e|format!("publish survivor geometry: {e:?}"))?;
+            if !placements.iter().any(|entry|matches!(entry,
+                WindowRecovery::Relocate{window,output} if window.id==1 && *output==id)) {
+                return Err("survivor did not get the retained window".into());
+            }
+            Ok(())
+        })();
+        flips.revoke();
+        drop(flips);
+        if let Err(error)=guard() {
+            rollback.ownership_lost=true;
+            return work.and_then(|_|Err(error.into()));
+        }
+        let restored=rollback.restore();
+        work?;
+        restored?;
+        println!("MELANIA_NATIVE_HOTPLUG_SURVIVOR_PIXELS_RESTORED=true");
+        return Ok(());
+    }
     // Exercise mixed DPI: logical positions follow scaled extents, not
     // GETCRTC framebuffer offsets. One patterned texture spans the seam.
     let mut logical=flips.scaled_layout().outputs().to_vec();

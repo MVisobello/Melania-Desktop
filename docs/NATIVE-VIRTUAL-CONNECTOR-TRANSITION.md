@@ -30,3 +30,24 @@ right framebuffer became black. The active withdrawal check physically
 changes the *virtual* connector in the kernel and validates lease cleanup.
 It does not demonstrate that a live Wayland client migrated across the
 kernel event. Both checks are required in the dual-output guest.
+
+## Same-process scene replay
+
+In replay mode both window roles are first presented and retained by the
+same process. Before unplugging, the diagnostic returns scanout to the
+known active fixture framebuffer. After kernel-reported withdrawal the
+process closes and drops the original DRM/libseat/rendering state. A
+disposable guest worker confirms the secondary is detached and reconnects
+it. A new libseat session, DRM descriptor and EGL renderer verify the same
+card identity and console baseline, then rebuild and present the old
+window contents. The same process verifies role IDs, positions, stacking,
+visibility and pixel-allocation identity. These are fixture roles, not
+live Wayland clients; no Wayland reconnection is inferred.
+
+The intermediate survivor check now explicitly keeps Virtual-2 disconnected.
+A separate fresh DRM lease draws a relocated copy of the retained window
+on the surviving CRTC; both colored stripes and an outside background
+sample must match the BO tied to the real page-flip receipt. The hidden
+role remains hidden. After the survivor lease restores the console and
+closes, the guest may reconnect Virtual-2 and run the original dual-output
+replay. This is still a bounded fixture, not a live desktop session.

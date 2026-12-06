@@ -261,6 +261,7 @@ pub fn with_qemu_secondary_output(
     card:&DrmDeviceFd,
     guard:&mut dyn FnMut()->Result<(),String>,
     observe_active_disconnect:bool,
+    retain_across_disconnect:bool,
     run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use smithay::backend::{
@@ -410,6 +411,11 @@ pub fn with_qemu_secondary_output(
     card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,activate)?;
     if observe_active_disconnect {
         use std::{io::Write,time::{Duration,Instant}};
+        if retain_across_disconnect {
+            // Present the scene first and return to the exact bootstrap
+            // framebuffer. The subsequent observation is read-only.
+            run(guard)?;
+        }
         guard()?;
         verify_lower(true)?;
         println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_ARMED connector={} crtc={} fb={}",
