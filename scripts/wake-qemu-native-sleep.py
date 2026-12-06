@@ -34,6 +34,12 @@ def qmp(path: Path, request: str, arguments: dict | None = None):
             return reply["return"]
 
 
+PROTECTED_FLIP_RECEIPT = (
+    r"MELANIA_NATIVE_SLEEP_PROTECTED_FLIP_RECEIPT connector=([1-9][0-9]*) "
+    r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*) vblank=([0-9]+)"
+)
+
+
 def guest_receipt_complete(
     lines: list[str], require_logind: bool = False, require_bridge: bool = False,
 ) -> bool:
@@ -63,6 +69,7 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=([0-9]+)",
             r"MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true",
             r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector=[1-9][0-9]*",
+            PROTECTED_FLIP_RECEIPT,
             r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector=[1-9][0-9]*",
             r"MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true",
             r"MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
@@ -85,14 +92,18 @@ def guest_receipt_complete(
         if len(receipts) != 1 or receipts[0][0] <= prior:
             raise RuntimeError("ambiguous or out-of-order guest suspend receipt")
         prior, match = receipts[0]
-        if match.lastindex and not 1_000_000_000 <= int(match[1]) < 30_000_000_000:
+        if match.lastindex == 1 and not 1_000_000_000 <= int(match[1]) < 30_000_000_000:
             raise RuntimeError("guest clock did not prove the expected sleep gap")
     if require_bridge:
         connectors = [m[1] for line in lines if (m := re.fullmatch(
             r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=[12] connector=([1-9][0-9]*)", line
         ))]
-        if len(set(connectors)) != 1:
-            raise RuntimeError("protected wake frames used different CRTCs/connectors")
+        receipt = next(m for line in lines if (m := re.fullmatch(PROTECTED_FLIP_RECEIPT, line)))
+        connector, crtc, old_fb, front, vblank = map(int, receipt.groups())
+        if len(set(connectors)) != 1 or str(connector) != connectors[0]:
+            raise RuntimeError("protected wake frames used different connectors")
+        if old_fb == front or any(number > 0xFFFFFFFF for number in (connector, crtc, old_fb, front, vblank)):
+            raise RuntimeError("protected wake did not attest a distinct DRM front and valid kernel IDs")
     return True
 
 

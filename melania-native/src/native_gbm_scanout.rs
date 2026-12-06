@@ -851,6 +851,72 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
 }
 
 
+/// A consumed, protected-only completion. Neither a modeset, a page-flip
+/// ioctl alone nor a client callback can construct it. It is intentionally
+/// unrelated to the normal-scene replay receipt and cannot open input.
+struct VerifiedProtectedFlip {
+    connector: connector::Handle,
+    crtc: crtc::Handle,
+    front: framebuffer::Handle,
+    vblank: u32,
+}
+
+impl Restore<'_> {
+    /// Called only after the wake probe has rendered, waited for GLES and
+    /// verified all pixels on the target BO. The KMS event and live
+    /// readback must both belong to the same pinned DRM route and front.
+    fn verify_protected_wake_flip(
+        &mut self,
+        previous: framebuffer::Handle,
+        target: framebuffer::Handle,
+        events: &mut crate::native_drm_flip::DrmFlipEventRouter,
+    ) -> Result<VerifiedProtectedFlip,Box<dyn Error>> {
+        let crtc=self.original.handle();
+        let mode=self.original.mode().ok_or("protected flip has no original mode")?;
+        let origin=self.original.position();
+        if !self.persistent_master_fence || !self.submitted ||
+           previous==target || !self.owned_fbs.contains(&previous) ||
+           !self.owned_fbs.contains(&target) {
+            events.revoke();
+            return Err("protected flip requires two distinct owned GBM buffers".into());
+        }
+        let mut ledger=crate::native_flip_ledger::NativeFlipLedger::default();
+        let result=(||->Result<VerifiedProtectedFlip,Box<dyn Error>> {
+            self.require_persistent_master()?;
+            if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                self.card,crtc,self.connector,self.original_encoder,previous,mode.size(),mode,origin,
+            ).map_err(|error|{self.ownership_lost=true;error})? {
+                self.ownership_lost=true;
+                return Err("protected flip lost the prior DRM front".into());
+            }
+            self.require_persistent_master()?;
+            ledger.begin_flip().map_err(|error|format!("protected flip reservation: {error:?}"))?;
+            self.card.page_flip(crtc,target,PageFlipFlags::EVENT,None)?;
+            events.arm_flip(crtc)?;
+            let vblank=crate::native_drm_flip::wait_for_kms_page_flip_routed(
+                self.card,crtc,Duration::from_secs(3),events,
+            )?;
+            // This one-shot ledger's first true event needs no VM
+            // counter exception. A zero initial sequence is legal.
+            ledger.complete_flip(vblank).map_err(|error|format!("protected flip receipt: {error:?}"))?;
+            self.require_persistent_master()?;
+            if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                self.card,crtc,self.connector,self.original_encoder,target,mode.size(),mode,origin,
+            ).map_err(|error|{self.ownership_lost=true;error})? {
+                self.ownership_lost=true;
+                return Err("protected flip completion does not match the live DRM front".into());
+            }
+            self.require_persistent_master()?;
+            Ok(VerifiedProtectedFlip {connector:self.connector,crtc,front:target,vblank})
+        })();
+        if result.is_err() {
+            ledger.revoke();
+            events.revoke();
+        }
+        result
+    }
+}
+
 /// Disposable one-output wake test: a fresh lease may present only
 /// completely black GBM buffers. No retained client object or pixel is
 /// accessible here. The callback runs while the verified black frame is
@@ -904,6 +970,7 @@ pub fn qemu_protect_after_system_sleep(
         Ok(verified)
     };
     let work=(||->Result<(),Box<dyn Error>> {
+        let mut completed=None;
         for (i,buffer) in buffers.iter_mut().enumerate() {
             {
                 let mut target=renderer.bind(buffer)?;
@@ -912,28 +979,29 @@ pub fn qemu_protect_after_system_sleep(
                 frame.finish()?.wait()?;
                 verify_blackout_pixels(&mut renderer,frame_size.0,frame_size.1,true)?;
             }
-            let previous=if i==0 {route.original_fb} else {fbs[0]};
-            if !verify_fb(previous)? {
-                rollback.ownership_lost=true;
-                return Err("protected wake scanout lost its expected DRM route".into());
-            }
             if i==0 {
+                if !verify_fb(route.original_fb).map_err(|error|{rollback.ownership_lost=true;error})? {
+                    rollback.ownership_lost=true;
+                    return Err("protected wake scanout lost its expected DRM route".into());
+                }
                 rollback.submitted=true;
-                card.set_crtc(route.crtc,Some(fbs[i]),original.position(),&[route.connector],Some(mode))?;
+                card.set_crtc(route.crtc,Some(fbs[0]),original.position(),&[route.connector],Some(mode))?;
+                wait_for_scanout(&card,route.crtc,route.connector,fbs[0])?;
+                if !verify_fb(fbs[0]).map_err(|error|{rollback.ownership_lost=true;error})? {
+                    rollback.ownership_lost=true;
+                    return Err("first black wake framebuffer did not reach its live CRTC".into());
+                }
+                println!("MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector={}",u32::from(route.connector));
             } else {
-                card.page_flip(route.crtc,fbs[i],PageFlipFlags::EVENT,None)?;
-                events.arm_flip(route.crtc)?;
-                crate::native_drm_flip::wait_for_kms_page_flip_routed(
-                    &card,route.crtc,Duration::from_secs(3),&mut events)?;
+                completed=Some(rollback.verify_protected_wake_flip(fbs[0],fbs[1],&mut events)?);
             }
-            wait_for_scanout(&card,route.crtc,route.connector,fbs[i])?;
-            if !verify_fb(fbs[i])? {
-                rollback.ownership_lost=true;
-                return Err("black wake framebuffer did not reach its live CRTC".into());
-            }
-            println!("MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK={} connector={}",i+1,u32::from(route.connector));
         }
-        confirm(route.connector)?;
+        let VerifiedProtectedFlip{connector,crtc,front,vblank}=
+            completed.ok_or("protected wake never completed a real flip")?;
+        println!("MELANIA_NATIVE_SLEEP_PROTECTED_FLIP_RECEIPT connector={} crtc={} old_fb={} fb={} vblank={}",
+            u32::from(connector),u32::from(crtc),u32::from(fbs[0]),u32::from(front),vblank);
+        println!("MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector={}",u32::from(connector));
+        confirm(connector)?;
         Ok(())
     })();
     let restored=rollback.restore();

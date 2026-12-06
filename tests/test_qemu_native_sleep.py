@@ -66,6 +66,7 @@ class GuestReceiptTests(unittest.TestCase):
             "MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=4000000000",
             "MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true",
             "MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector=36",
+            "MELANIA_NATIVE_SLEEP_PROTECTED_FLIP_RECEIPT connector=36 crtc=39 old_fb=40 fb=41 vblank=0",
             "MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector=36",
             "MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true",
             "MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
@@ -89,6 +90,14 @@ class GuestReceiptTests(unittest.TestCase):
         wrong_connector = [line.replace("ACK=2 connector=36", "ACK=2 connector=37") for line in lines]
         with self.assertRaises(RuntimeError):
             wake.guest_receipt_complete(wrong_connector, require_bridge=True)
+        for old, new in (("old_fb=40", "old_fb=41"),
+                         ("crtc=39", "crtc=4294967296"),
+                         ("vblank=0", "vblank=4294967296"),
+                         ("RECEIPT connector=36", "RECEIPT connector=37")):
+            with self.subTest(new=new), self.assertRaises(RuntimeError):
+                wake.guest_receipt_complete(
+                    [line.replace(old, new) for line in lines], require_bridge=True)
+
 
     def test_protected_ppm_must_be_full_size_and_all_visible_pixels_black(self):
         image = b"P6\n1280 800\n255\n" + bytes(1280 * 800 * 3)
