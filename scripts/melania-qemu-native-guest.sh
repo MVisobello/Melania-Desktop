@@ -1691,9 +1691,11 @@ run_native_xdg_multihead_shm_probe() (
   awk '
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2$/ {candidate=NR; applies++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2$/ {restored=NR; restores++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=3 crtcs=2$/ {live_frame=NR; live_frames++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 / {ack_two=NR}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 / {new_frame=NR}
-    END {exit !(applies==1 && restores==1 && candidate<restored && restored<ack_two && ack_two<new_frame)}
+    END {exit !(applies==1 && restores==1 && live_frames==1 && candidate<ack_two &&
+        ack_two<live_frame && live_frame<restored && restored<new_frame)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_live_mode_roundtrip_or_client_resume_failed'
   verify_persistent_exit_order "$dir/server.log"
   local -a modes=()

@@ -82,6 +82,47 @@ fn acknowledge(stream:&mut UnixStream,identity:FrameIdentity)->io::Result<()> {
     stream.flush()
 }
 
+fn paint_qemu_mode_probe(
+    painter:&mut GlesRenderer,buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+    scene:&RecoverableLogicalScene,out:ScaledOutput,
+)->Result<(),Box<dyn Error>> {
+    let textures=rebuild_logical_scene_textures(painter,scene)?;
+    let windows=scene.windows().iter().map(|window|{
+        let texture=textures.get(&window.id).ok_or("candidate lost a confirmed SHM role")?;
+        let rect=window.rect;
+        Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
+            width:rect.width as u32,height:rect.height as u32})
+    }).collect::<Result<Vec<_>,_>>()?;
+    let size=(i32::try_from(out.physical_width)?,i32::try_from(out.physical_height)?);
+    let mut target=painter.bind(buffer)?;
+    let mut frame=painter.render(&mut target,size.into(),Transform::Normal)?;
+    frame.clear(Color32F::new(0.08,0.12,0.18,1.0),&[Rectangle::from_size(size.into())])?;
+    draw_logical_output_scene(&mut frame,out,&windows)?;
+    frame.finish()?.wait()?;
+    let head=out.logical_rect().ok_or("invalid candidate head extent")?;
+    let mut samples=scene.windows().iter().filter_map(|window|{
+        let rect=window.rect;
+        let x=rect.x+rect.width/2-head.x;
+        let y=rect.y+rect.height/2-head.y;
+        (x>=0 && y>=0 && x<head.width as i32 && y<head.height as i32).then_some((window,x,y))
+    });
+    let (window,x,y)=samples.next().ok_or("no retained client sample on candidate head")?;
+    if samples.next().is_some() {return Err("preflight client sample is ambiguous".into());}
+    let source=window.pixels();
+    if source.alpha!=crate::owned_shm::AlphaType::Opaque {
+        return Err("live preflight pixel comparison requires an opaque fixture".into());
+    }
+    let center=(source.height/2*source.width+source.width/2)*4;
+    let rgb=[source.data[center+2],source.data[center+1],source.data[center]];
+    let px=out.scale.logical_to_physical(f64::from(x)).map_err(|_|"invalid trial sample x")?;
+    let py=out.scale.logical_to_physical(f64::from(y)).map_err(|_|"invalid trial sample y")?;
+    let actual=sample_direct_gpu_pixel(painter,px,py)?;
+    if !actual.into_iter().zip(rgb).all(|(a,b)|a.abs_diff(b)<=4) {
+        return Err(format!("candidate head {} did not render its real retained client",out.id).into());
+    }
+    Ok(())
+}
+
 /// Prove that the current live SHM scene can populate a candidate
 /// timing on both heads. TEST_ONLY must not touch the live front, the
 /// ordinary dispatcher, Wayland's output state or a client frame ACK.
@@ -90,7 +131,9 @@ fn acknowledge(stream:&mut UnixStream,identity:FrameIdentity)->io::Result<()> {
 fn preflight_qemu_live_scene(
     card:&DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
     live:&RecoverableLogicalScene,roundtrip:bool,mut guard:impl FnMut()->Result<(),String>,
-)->Result<(),Box<dyn Error>> {
+    mut next_client:impl FnMut(&mut dyn FnMut()->Result<(),String>)
+        ->Result<(FrameIdentity,DirectGpuFrame),Box<dyn Error>>,
+)->Result<Option<(FrameIdentity,DirectGpuFrame)>,Box<dyn Error>> {
     use crate::{native_atomic_output_test::{ActiveTarget,test_proposed_modes},
         outputs::exact_mode_key};
     guard()?;
@@ -118,7 +161,8 @@ fn preflight_qemu_live_scene(
     if desired.len()!=1 {return Err("live scene preflight requires only the Virtual-1 timing change".into());}
     let (layout,viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&labels)?;
     let candidate=live.stage_mode_layout(current,&layout,viewport)?;
-    let bytes=labels.iter().map(|(_,key)|u64::from(key.width)*u64::from(key.height)*4).sum::<u64>();
+    let slots_per_head=if roundtrip {3} else {1};
+    let bytes=labels.iter().map(|(_,key)|u64::from(key.width)*u64::from(key.height)*4*slots_per_head).sum::<u64>();
     if bytes>32*1024*1024 {return Err("candidate scanout exceeds its 32 MiB lower-bound budget".into());}
     let gbm=GbmDevice::new(card.clone())?;
     let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
@@ -126,59 +170,69 @@ fn preflight_qemu_live_scene(
     let display=unsafe {EGLDisplay::new(gbm.clone())}?;
     let context=EGLContext::new(&display)?;
     let mut painter=unsafe {GlesRenderer::new(context)}?;
-    let textures=rebuild_logical_scene_textures(&mut painter,&candidate)?;
-    let windows=candidate.windows().iter().map(|window|{
-        let texture=textures.get(&window.id).ok_or("candidate lost a confirmed SHM role")?;
-        let rect=window.rect;
-        Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
-            width:rect.width as u32,height:rect.height as u32})
-    }).collect::<Result<Vec<_>,_>>()?;
     let mut resources=Vec::new();
     let mut targets=Vec::new();
+    let mut candidate_slots=Vec::new();
     for route in &topology.active {
         guard()?;
         let out=*layout.outputs().iter().find(|out|out.id==u32::from(route.connector))
             .ok_or("missing candidate head")?;
-        let size=(i32::try_from(out.physical_width)?,i32::try_from(out.physical_height)?);
-        let mut buffer=allocator.create_buffer(out.physical_width,out.physical_height,
-            Fourcc::Argb8888,&[Modifier::Linear])?;
-        let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
-        let mut target=painter.bind(&mut buffer)?;
-        let mut frame=painter.render(&mut target,size.into(),Transform::Normal)?;
-        frame.clear(Color32F::new(0.08,0.12,0.18,1.0),&[Rectangle::from_size(size.into())])?;
-        draw_logical_output_scene(&mut frame,out,&windows)?;
-        frame.finish()?.wait()?;
-        let head=out.logical_rect().ok_or("invalid candidate head extent")?;
-        let mut samples=candidate.windows().iter().filter_map(|window|{
-            let rect=window.rect;
-            let x=rect.x+rect.width/2-head.x;
-            let y=rect.y+rect.height/2-head.y;
-            (x>=0 && y>=0 && x<head.width as i32 && y<head.height as i32).then_some((window,x,y))
-        });
-        let (window,x,y)=samples.next().ok_or("no retained client sample on candidate head")?;
-        if samples.next().is_some() {return Err("preflight client sample is ambiguous".into());}
-        let source=window.pixels();
-        if source.alpha!=crate::owned_shm::AlphaType::Opaque {
-            return Err("live preflight pixel comparison requires an opaque fixture".into());
+        let mut handles=Vec::new();
+        for index in 0..slots_per_head {
+            guard()?;
+            let mut buffer=allocator.create_buffer(out.physical_width,out.physical_height,
+                Fourcc::Argb8888,&[Modifier::Linear])?;
+            let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+            let id=*fb.as_ref();
+            if index==0 {paint_qemu_mode_probe(&mut painter,&mut buffer,&candidate,out)?;}
+            handles.push(id);
+            resources.push((id,buffer,fb));
         }
-        let center=(source.height/2*source.width+source.width/2)*4;
-        let rgb=[source.data[center+2],source.data[center+1],source.data[center]];
-        let px=out.scale.logical_to_physical(f64::from(x)).map_err(|_|"invalid trial sample x")?;
-        let py=out.scale.logical_to_physical(f64::from(y)).map_err(|_|"invalid trial sample y")?;
-        let actual=sample_direct_gpu_pixel(&mut painter,px,py)?;
-        if !actual.into_iter().zip(rgb).all(|(a,b)|a.abs_diff(b)<=4) {
-            return Err(format!("candidate head {} did not render its real retained client",out.id).into());
+        let first=*handles.first().ok_or("no candidate front")?;
+        targets.push(ActiveTarget{route:*route,owned_framebuffer:first});
+        if roundtrip {
+            let [_,one,two]=handles.as_slice() else { return Err("incomplete preview swapchain".into()); };
+            candidate_slots.push((route.connector,[*one,*two]));
         }
-        drop(target);
-        targets.push(ActiveTarget{route:*route,owned_framebuffer:*fb.as_ref()});
-        resources.push((buffer,fb));
     }
     if test_proposed_modes(card,&targets,&desired,&mut guard)?!=2 {
         return Err("kernel did not test both live candidate heads".into());
     }
     guard()?;
+    let mut held=None;
     if roundtrip {
-        if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(card,&targets,&desired,&mut guard) {
+        if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
+            card,&targets,&desired,&candidate_slots,&mut guard,|lease|{
+                let frame=next_client(lease)?;
+                let (identity,(_,role,update))=&frame;
+                let DirectGpuUpdate::Shm(pixels)=update else {return Err("preview expected a new real SHM commit".into());};
+                let old=candidate.get(*role).ok_or("preview commit had no existing role")?;
+                let (width,height)=pixels.dimensions();
+                if (width,height)!=(old.rect.width,old.rect.height) || !pixels.is_opaque() ||
+                    identity.sequence!=3 || pixels.bytes()==old.pixels().data.as_slice() {
+                    return Err("preview did not receive new pixels for the expected live role".into());
+                }
+                // Copy one bounded fixture image so the original direct
+                // ticket remains available to the restored scheduler.
+                let mut updated=candidate.clone();
+                updated.upsert(*role,old.rect,crate::owned_shm::OwnedClientPixels{
+                    width:usize::try_from(width)?,height:usize::try_from(height)?,
+                    alpha:crate::owned_shm::AlphaType::Opaque,data:pixels.bytes().to_vec(),
+                })?;
+                let shown=crate::native_atomic_output_test::present_updated_preview_heads(
+                    card,&candidate_slots,&layout,lease,
+                    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_FRAME_FLIP",|connector,id|{
+                        let out=*layout.outputs().iter().find(|out|out.id==u32::from(connector))
+                            .ok_or("lost candidate frame output")?;
+                        let (_,buffer,_)=resources.iter_mut().find(|(owned,_,_)|*owned==id)
+                            .ok_or("lost candidate client back buffer")?;
+                        paint_qemu_mode_probe(&mut painter,buffer,&updated,out)
+                    })?;
+                if shown.len()!=2 {return Err("live client's preview frame was not presented on both heads".into());}
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=3 crtcs=2");
+                held=Some(frame);
+                Ok(())
+            }) {
             // Dropping a framebuffer still scanned out can issue RMFB
             // and disable that CRTC. On uncertain ownership, don't let
             // the disposable fixture remove its candidates while this
@@ -197,7 +251,7 @@ fn preflight_qemu_live_scene(
     }
     guard()?;
     drop(resources);
-    Ok(())
+    Ok(held)
 }
 
 /// Only a disposable VM caller with an explicit dedicated seat may choose
@@ -397,15 +451,19 @@ fn run_active_multi_shm(
         ready.send(QemuMultiShmReady{outputs,modes,viewport})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         let mut prior=None;
+        let mut deferred=None;
         let mut presenter=NativeShmMultiPresenter::default();
         loop {
-            let Some((identity,job))=next_direct_frame(&mut stream,&gpu,prior,|| {
-                guard().map_err(io::Error::other)?;
-                if !flips.verify_quiescent_topology().map_err(io::Error::other)? {
-                    return Err(io::Error::other("direct read attempted with pending multihead flip"));
-                }
-                Ok(())
-            })? else {break;};
+            let next=if deferred.is_some() {deferred.take()} else {
+                next_direct_frame(&mut stream,&gpu,prior,|| {
+                    guard().map_err(io::Error::other)?;
+                    if !flips.verify_quiescent_topology().map_err(io::Error::other)? {
+                        return Err(io::Error::other("direct read attempted with pending multihead flip"));
+                    }
+                    Ok(())
+                })?
+            };
+            let Some((identity,job))=next else {break;};
             let ticket=job.0;
             let placement=match &job.2 {
                 DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
@@ -438,11 +496,30 @@ fn run_active_multi_shm(
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight found outstanding client scanout".into());
                 }
-                preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,preview_roundtrip,&mut guard)?;
+                deferred=preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,preview_roundtrip,&mut guard,|lease|{
+                    // Frame two reached its ordinary CRTC before the mode
+                    // transaction; release it once so the real client can
+                    // issue its third commit while the candidate is live.
+                    lease()?;
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
+                    acknowledge(&mut stream,identity)?;
+                    let deadline=Instant::now()+Duration::from_secs(3);
+                    next_direct_frame(&mut stream,&gpu,Some(identity),||{
+                        lease().map_err(io::Error::other)?;
+                        if Instant::now()>=deadline {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut,"no fresh client frame during live mode"));
+                        }
+                        Ok(())
+                    })?.ok_or_else(||"client disconnected during candidate mode".into())
+                })?;
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight did not preserve the active scanouts".into());
                 }
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=1024x768 outputs=2 test_only=1 fronts_preserved=1");
+                if deferred.is_some() {
+                    prior=Some(identity);
+                    continue;
+                }
             }
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
             acknowledge(&mut stream,identity)?;
