@@ -12,3 +12,11 @@ This is a kernel-observed transition on disposable virtio hardware, not a
 physical cable event, active-CRTC hot-removal, or live Wayland hotplug.
 The normal renderer's fail-closed event guard and default session are
 unchanged.
+
+The separate active case enables Virtual-2 with a framebuffer owned by the
+test, then forces it off only after real CRTC/plane/FB readback. The observer
+accepts either a fully detached route or the exact old owned assignment,
+while the primary path must remain unchanged. The old process performs no
+new presentation or modeset after withdrawal. The guest checks detachment
+after process exit before reconnecting and starting the fresh KMS test.
+This still does not exercise live Wayland hotplug or a physical monitor.

@@ -1682,6 +1682,42 @@ run_dual_output_probe() (
   printf '%s\n' on > "$second/status" || fatal 'dual_output_virtual_reconnect_failed'
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
      "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_virtual_reconnect_baseline_missing'
+  # Repeat with Virtual-2 genuinely scanning out an owned framebuffer.
+  # Do not restore/reuse that old lease after the connector disappears.
+  observer_status=0
+  watcher_status=0
+  MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_OBSERVE_ACTIVE_DISCONNECT=YES_DISPOSABLE_QEMU \
+    timeout --signal=TERM --kill-after=3s 16s "$binary" \
+      --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 &
+  observer=$!
+  (
+    for _ in $(seq 1 100); do
+      if grep -Eq '^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_ARMED connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$' "$log"; then
+        [[ "$(cat "$second/enabled")" == enabled ]] || exit 1
+        printf '%s\n' off > "$second/status" || exit 1
+        [[ "$(cat "$second/status")" == disconnected ]]
+        exit $?
+      fi
+      sleep .1
+    done
+    exit 1
+  ) &
+  watcher=$!
+  wait "$watcher" || watcher_status=$?
+  wait "$observer" || observer_status=$?
+  cat "$log"
+  ((watcher_status==0 && observer_status==0)) ||
+    fatal "dual_output_active_disconnect_observer_${observer_status}_${watcher_status}"
+  [[ "$(grep -Ec '^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_OBSERVED connector=[0-9]+ primary=[0-9]+ old_fb_bound=(true|false)$' "$log")" == 1 &&
+     "$(grep -Fxc 'MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true' "$log")" == 1 ]] ||
+    fatal 'dual_output_active_disconnect_verified_receipt_missing'
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
+     "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_old_active_lease_cleanup_incomplete'
+  printf '%s\n' on > "$second/status" || fatal 'dual_output_active_virtual_reconnect_failed'
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
+     "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_active_reconnect_baseline_missing'
   local status=0
   MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_VM_MULTI_OUTPUT_REACQUIRE=YES_DISPOSABLE_QEMU \

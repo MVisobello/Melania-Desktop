@@ -45,6 +45,21 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("verify_lower(false)?", fixture[restore:])
         self.assertIn("MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU", GUEST)
 
+    def test_active_disconnect_never_modesets_after_withdrawal(self):
+        fixture = PREFLIGHT.split("pub fn with_qemu_secondary_output(", 1)[1]
+        observer = fixture.split("if observe_active_disconnect {", 1)[1].split(
+            "let work=(||", 1)[0]
+        self.assertIn("verify_lower(true)?", observer)
+        self.assertIn("verify_unchanged_scanout_epoch", observer)
+        self.assertIn("if !owned && !detached", observer)
+        self.assertNotIn(".atomic_commit(", observer)
+        self.assertNotIn(".page_flip(", observer)
+        evidence = GUEST.index("active_disconnect_verified_receipt_missing")
+        detach = GUEST.index("old_active_lease_cleanup_incomplete", evidence)
+        reconnect = GUEST.index("active_virtual_reconnect_failed", detach)
+        self.assertLess(detach, reconnect)
+        self.assertIn('$(cat "$second/enabled")" == enabled', GUEST[:detach])
+
     def test_qemu_multi_output_keeps_one_drm_master_owner_and_real_readback(self):
         main = (ROOT / "melania-native/src/main.rs").read_text()
         probe = main.split("fn experimental_multi_output_gbm_kms_scanout(", 1)[1].split(

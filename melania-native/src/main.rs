@@ -919,6 +919,11 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if !bootstrap_secondary && cycles==1=>true,
         _=>return Err("invalid or conflicting virtual disconnect observer opt-in".into()),
     };
+    let observe_active_disconnect=match env::var("MELANIA_NATIVE_VM_OBSERVE_ACTIVE_DISCONNECT").as_deref() {
+        Err(env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if bootstrap_secondary && cycles==1 && !observe_disconnect=>true,
+        _=>return Err("invalid or conflicting active virtual disconnect observer opt-in".into()),
+    };
     let mut valid=session.is_active();
     let mut events=calloop::EventLoop::<bool>::try_new()?;
     events.handle().insert_source(notifier,|event,_,valid|{
@@ -1028,7 +1033,11 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
                 melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(
                     card.clone(),&mut retained_scene,guard);
             if bootstrap_secondary {
-                melania_native::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,render)?;
+                melania_native::native_atomic_output_test::with_qemu_secondary_output(
+                    &card,&mut guard,observe_active_disconnect,render)?;
+                if observe_active_disconnect {
+                    return Ok(());
+                }
             } else {
                 render(&mut guard)?;
             }
@@ -1050,6 +1059,11 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_MULTI_OUTPUT_LIBSEAT_RELEASED={}",released.is_ok());
         released?;
         work?;
+        if observe_active_disconnect {
+            println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true");
+            println!("NATIVE_SESSION_READY=false");
+            return Ok(());
+        }
         if observe_disconnect {
             println!("MELANIA_NATIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true");
             println!("NATIVE_SESSION_READY=false");
