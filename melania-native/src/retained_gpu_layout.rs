@@ -33,6 +33,41 @@ impl GpuViewport {
         Some(GpuRect{x:x.clamp(inset,self.width-inset-width),
             y:y.clamp(inset,self.height-inset-height),width,height})
     }
+    fn stage_mode_rect(self, rect:GpuRect,
+        from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,
+    )->Result<GpuRect,&'static str> {
+        let width=u32::try_from(rect.width).map_err(|_|"invalid retained width")?;
+        let height=u32::try_from(rect.height).map_err(|_|"invalid retained height")?;
+        let assignment=from.surface_output_assignment(rect.x,rect.y,width,height,None);
+        let (id,_)=assignment.preferred.ok_or("original window has no mode-preview anchor")?;
+        let old=from.logical().get(id).ok_or("lost original window output")?;
+        let destination=to.logical().get(id).ok_or("lost window output in mode proposal")?;
+        let translated=|origin:i32,new:i32,old:i32|->Result<i32,&'static str>{
+            i32::try_from(i64::from(origin)+i64::from(new)-i64::from(old))
+                .map_err(|_|"window origin overflow in candidate desktop")
+        };
+        let (mut x,mut y)=(translated(rect.x,destination.x,old.x)?,
+            translated(rect.y,destination.y,old.y)?);
+        if assignment.entered.len()==1 {
+            // Keep a formerly single-head window wholly on that head
+            // if its buffer fits without being resized by the compositor.
+            let a=DECORATION_MARGIN;
+            let min_x=destination.x+a;
+            let min_y=destination.y+a;
+            let right=(destination.x+destination.width as i32).min(self.width);
+            let bottom=(destination.y+destination.height as i32).min(self.height);
+            let max_x=right-a-rect.width;
+            let max_y=bottom-a-rect.height;
+            if min_x<=max_x {x=x.clamp(min_x,max_x);}
+            if min_y<=max_y {y=y.clamp(min_y,max_y);}
+        }
+        let placed=self.fit(x,y,rect.width,rect.height)
+            .ok_or("candidate output modes cannot fit all retained windows")?;
+        let remaining=to.surface_output_assignment(placed.x,placed.y,width,height,Some(id));
+        if !remaining.entered.contains(&id) {return Err("candidate loses the window's anchored output");}
+        Ok(placed)
+    }
     fn managed_target(self,zone:Option<crate::snap_layout::SnapZone>)->Option<GpuRect> {
         let inset=DECORATION_MARGIN;
         let work=WindowRect{x:inset,y:inset,width:self.width-2*inset,height:self.height-2*inset};
@@ -140,36 +175,7 @@ impl RetainedGpuLayout {
         let mut next=self.clone();
         next.viewport=viewport;
         for rect in next.rects.values_mut() {
-            let width=u32::try_from(rect.width).map_err(|_|"invalid retained width")?;
-            let height=u32::try_from(rect.height).map_err(|_|"invalid retained height")?;
-            let assignment=from.surface_output_assignment(rect.x,rect.y,width,height,None);
-            let (id,_)=assignment.preferred.ok_or("original window has no mode-preview anchor")?;
-            let old=from.logical().get(id).ok_or("lost original window output")?;
-            let destination=to.logical().get(id).ok_or("lost window output in mode proposal")?;
-            let translated=|origin:i32,new:i32,old:i32|->Result<i32,&'static str>{
-                i32::try_from(i64::from(origin)+i64::from(new)-i64::from(old))
-                    .map_err(|_|"window origin overflow in candidate desktop")
-            };
-            let (mut x,mut y)=(translated(rect.x,destination.x,old.x)?,
-                translated(rect.y,destination.y,old.y)?);
-            if assignment.entered.len()==1 {
-                // Keep a formerly single-head window wholly on that head
-                // if its buffer fits without being resized by the compositor.
-                let a=DECORATION_MARGIN;
-                let min_x=destination.x+a;
-                let min_y=destination.y+a;
-                let right=(destination.x+destination.width as i32).min(viewport.width);
-                let bottom=(destination.y+destination.height as i32).min(viewport.height);
-                let max_x=right-a-rect.width;
-                let max_y=bottom-a-rect.height;
-                if min_x<=max_x {x=x.clamp(min_x,max_x);}
-                if min_y<=max_y {y=y.clamp(min_y,max_y);}
-            }
-            let placed=viewport.fit(x,y,rect.width,rect.height)
-                .ok_or("candidate output modes cannot fit all retained windows")?;
-            let remaining=to.surface_output_assignment(placed.x,placed.y,width,height,Some(id));
-            if !remaining.entered.contains(&id) {return Err("candidate loses the window's anchored output");}
-            *rect=placed;
+            *rect=viewport.stage_mode_rect(*rect,from,to)?;
         }
         Ok(next)
     }
@@ -559,6 +565,20 @@ impl RecoverableLogicalScene {
         self.windows.iter().find(|window|window.id==id)
     }
     pub fn used_bytes(&self)->usize {self.bytes}
+
+    /// Build the renderer-side candidate from the last confirmed scene.
+    /// Both outcomes can retain the original pixels without re-uploading
+    /// textures or exposing unconfirmed geometry to the Wayland bridge.
+    pub(crate) fn stage_mode_layout(
+        &self,from:&crate::output_scale::ScaledDesktopLayout,
+        to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
+    )->Result<Self,&'static str> {
+        let mut next=self.clone();
+        for window in &mut next.windows {
+            window.rect=viewport.stage_mode_rect(window.rect,from,to)?;
+        }
+        Ok(next)
+    }
     pub fn upsert(&mut self,id:u64,rect:GpuRect,pixels:crate::owned_shm::OwnedClientPixels)
         ->Result<(),&'static str> {
         let valid_rect=|r:GpuRect|r.width>0 && r.height>0 &&
@@ -641,6 +661,41 @@ mod recoverable_scene_tests {
         assert!(scene.remove(2));
         assert_eq!(scene.used_bytes(),16);
     }
+    #[test]
+    fn trial_geometry_pins_exact_gpu_source_and_rollback_scene() {
+        use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput};
+        use crate::outputs::ExactModeKey;
+        let mut current=ScaledDesktopLayout::default();
+        current.reconfigure(vec![
+            ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+                scale:OutputScale120::new(120).unwrap()},
+            ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1024,physical_height:768,
+                scale:OutputScale120::new(180).unwrap()},
+        ]).unwrap();
+        let mode=ExactModeKey{width:1024,height:768,refresh_millihz:60004};
+        let (candidate,viewport)=stage_horizontal_mode_layout(&current,&[(36,mode),(43,mode)]).unwrap();
+        let left=GpuRect{x:930,y:120,width:300,height:200};
+        let right=GpuRect{x:1480,y:160,width:280,height:180};
+        let mut live=RecoverableLogicalScene::default();
+        live.upsert(1,left,pixels(1)).unwrap();
+        live.upsert(2,right,pixels(2)).unwrap();
+        live.set_visible(2,false).unwrap();
+        live.raise(1).unwrap();
+        let trial=live.stage_mode_layout(&current,&candidate,viewport).unwrap();
+        assert_eq!(trial.get(1).unwrap().rect,GpuRect{x:718,..left});
+        assert_eq!(trial.get(2).unwrap().rect,GpuRect{x:1224,..right});
+        assert_eq!(trial.windows().iter().map(|w|w.id).collect::<Vec<_>>(),[2,1]);
+        assert!(!trial.get(2).unwrap().visible);
+        assert_eq!(trial.used_bytes(),live.used_bytes());
+        for (next,prior) in trial.windows().iter().zip(live.windows()) {
+            assert!(std::ptr::eq(next.pixels(),prior.pixels()));
+        }
+        assert_eq!(live.get(1).unwrap().rect,left);
+        assert_eq!(live.get(2).unwrap().rect,right);
+        assert!(live.stage_mode_layout(&current,&candidate,GpuViewport::new(1707,170).unwrap()).is_err());
+        assert_eq!(live.get(2).unwrap().rect,right);
+    }
+
     #[test]
     fn invalid_source_or_position_leaves_previous_window_intact() {
         let mut scene=RecoverableLogicalScene::default();
