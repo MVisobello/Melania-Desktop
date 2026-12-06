@@ -898,12 +898,6 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
     if env::var("MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
         blocked("explicit MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU required");
     }
-    let (mut session,notifier)=LibSeatSession::new()?;
-    let udev=UdevBackend::new(session.seat())?;
-    let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
-        udev.device_list().map(|(id,path)|(id as u64,path.to_path_buf())));
-    let path=watch.single_primary_card().map_err(|error|
-        format!("multi-output primary DRM discovery: {error:?}"))?.to_path_buf();
     let bootstrap_secondary=match env::var("MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY").as_deref() {
         Err(env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU")=>true,
@@ -924,6 +918,65 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if bootstrap_secondary && cycles==1 && !observe_disconnect=>true,
         _=>return Err("invalid or conflicting active virtual disconnect observer opt-in".into()),
     };
+    let retain_across_disconnect=match env::var("MELANIA_NATIVE_VM_REPLAY_ACTIVE_DISCONNECT_SCENE").as_deref() {
+        Err(env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if observe_active_disconnect=>true,
+        _=>return Err("active disconnect scene replay requires the isolated observer".into()),
+    };
+    let mut retained_scene=melania_native::retained_gpu_layout::RecoverableLogicalScene::default();
+    let mut original_node=None;
+    let mut original_topology=None;
+    qemu_multi_output_lease_phase(bootstrap_secondary,cycles,observe_disconnect,
+        observe_active_disconnect,retain_across_disconnect,&mut retained_scene,&mut original_node,&mut original_topology)?;
+    if retain_across_disconnect {
+        use std::{io::Write,time::Instant};
+        // The helper has returned: the old libseat session, event loop and
+        // all KMS/EGL objects have been dropped. Only owned scene data and
+        // read-only identity/baseline records cross the discontinuity.
+        let saved=retained_scene.clone();
+        if saved.windows().len()!=2 {return Err("missing owned retained scene at active disconnect".into());}
+        println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD roles=2 pid={}",std::process::id());
+        std::io::stdout().flush()?;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let status=Path::new("/sys/class/drm/card0-Virtual-2/status");
+        while fs::read_to_string(status)?.trim()!="connected" {
+            if Instant::now()>=deadline {return Err("virtual connector did not return after lease close".into());}
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        qemu_multi_output_lease_phase(true,1,false,false,false,&mut retained_scene,
+            &mut original_node,&mut original_topology)?;
+        if saved.windows().len()!=retained_scene.windows().len() ||
+            saved.windows().iter().zip(retained_scene.windows()).any(|(before,after)|
+                before.id!=after.id || before.rect!=after.rect || before.visible!=after.visible ||
+                !std::ptr::eq(before.pixels(),after.pixels())) {
+            return Err("retained window geometry, order, visibility or backing changed across hotplug".into());
+        }
+        println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED roles=2 pid={}",std::process::id());
+    }
+    println!("NATIVE_SESSION_READY=false");
+    Ok(())
+}
+
+type QemuMultiOutputBaseline=(
+    melania_native::native_output_topology::NativeOutputTopology,
+    Vec<melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+);
+
+fn qemu_multi_output_lease_phase(
+    bootstrap_secondary:bool,cycles:usize,observe_disconnect:bool,observe_active_disconnect:bool,
+    retain_across_disconnect:bool,retained_scene:&mut melania_native::retained_gpu_layout::RecoverableLogicalScene,
+    original_node:&mut Option<melania_native::native_drm_node_identity::DrmNodeIdentity>,
+    original_topology:&mut Option<QemuMultiOutputBaseline>,
+)->Result<(),Box<dyn Error>> {
+    let (mut session,notifier)=LibSeatSession::new()?;
+    let udev=UdevBackend::new(session.seat())?;
+    let watch=melania_native::native_gpu_watch::NativeGpuWatch::from_discovered(
+        udev.device_list().map(|(id,path)|(id as u64,path.to_path_buf())));
+    let path=watch.single_primary_card().map_err(|error|
+        format!("multi-output primary DRM discovery: {error:?}"))?.to_path_buf();
+    if retain_across_disconnect && path!=Path::new("/dev/dri/card0") {
+        return Err("active replay observer is restricted to the disposable card0 fixture".into());
+    }
     let mut valid=session.is_active();
     let mut events=calloop::EventLoop::<bool>::try_new()?;
     events.handle().insert_source(notifier,|event,_,valid|{
@@ -934,12 +987,6 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
     if !valid || !session.is_active() {
         return Err("multi-output probe requires active stable libseat epoch".into());
     }
-    let mut original_node=None;
-    let mut original_topology:Option<(
-        melania_native::native_output_topology::NativeOutputTopology,
-        Vec<melania_native::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
-    )>=None;
-    let mut retained_scene=melania_native::retained_gpu_layout::RecoverableLogicalScene::default();
     for cycle in 1..=cycles {
         events.dispatch(Some(Duration::ZERO),&mut valid)?;
         if !valid || !session.is_active() {
@@ -948,19 +995,19 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         let fd=session.open(&path,OFlags::RDWR|OFlags::CLOEXEC|OFlags::NOCTTY|OFlags::NONBLOCK)?;
         let work=(||->Result<(),Box<dyn Error>> {
             let node=melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-                &path,&fd,original_node)?;
-            original_node=Some(node);
+                &path,&fd,*original_node)?;
+            *original_node=Some(node);
             // Capture the kernel baseline from this freshly acquired FD;
             // do not carry a framebuffer, event router or GBM object over
             // from the previous acquisition.
             let card=DrmDeviceFd::new(DeviceFd::from(fd.try_clone()?));
             let (routes,timings)=melania_native::native_output_topology::
                 inspect_stable_active_outputs_with_timings(&card)?;
-            if let Some((before,before_timings))=&original_topology {
+            if let Some((before,before_timings))=original_topology.as_ref() {
                 melania_native::native_output_topology::verify_unchanged_scanout_epoch(
                     before,before_timings,&routes,&timings)?;
             } else {
-                original_topology=Some((routes.clone(),timings.clone()));
+                *original_topology=Some((routes.clone(),timings.clone()));
             }
             if observe_disconnect {
                 use drm::control::connector::{Interface,State};
@@ -1031,10 +1078,10 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
             // this same DRM file and prevent the fixture's final detach.
             let mut render=|guard:&mut dyn FnMut()->Result<(),String>|
                 melania_native::native_gbm_scanout::qemu_multi_output_gpu_frames(
-                    card.clone(),&mut retained_scene,guard);
+                    card.clone(),retained_scene,guard);
             if bootstrap_secondary {
                 melania_native::native_atomic_output_test::with_qemu_secondary_output(
-                    &card,&mut guard,observe_active_disconnect,render)?;
+                    &card,&mut guard,observe_active_disconnect,retain_across_disconnect,render)?;
                 if observe_active_disconnect {
                     return Ok(());
                 }
@@ -1061,12 +1108,10 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         work?;
         if observe_active_disconnect {
             println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true");
-            println!("NATIVE_SESSION_READY=false");
             return Ok(());
         }
         if observe_disconnect {
             println!("MELANIA_NATIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true");
-            println!("NATIVE_SESSION_READY=false");
             return Ok(());
         }
         println!("MELANIA_NATIVE_MULTI_OUTPUT_ACQUISITION_VERIFIED={cycle}");
@@ -1076,7 +1121,6 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_MULTI_OUTPUT_QEMU_REACQUIRE_PASS=true");
         println!("MELANIA_NATIVE_MULTI_OUTPUT_ACTUAL_VT_RESUME_VERIFIED=false");
     }
-    println!("NATIVE_SESSION_READY=false");
     Ok(())
 }
 

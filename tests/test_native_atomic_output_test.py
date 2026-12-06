@@ -54,19 +54,35 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("if !owned && !detached", observer)
         self.assertNotIn(".atomic_commit(", observer)
         self.assertNotIn(".page_flip(", observer)
-        evidence = GUEST.index("active_disconnect_verified_receipt_missing")
-        detach = GUEST.index("old_active_lease_cleanup_incomplete", evidence)
-        reconnect = GUEST.index("active_virtual_reconnect_failed", detach)
-        self.assertLess(detach, reconnect)
-        self.assertIn('$(cat "$second/enabled")" == enabled', GUEST[:detach])
+        active = GUEST.split('MELANIA_NATIVE_VM_REPLAY_ACTIVE_DISCONNECT_SCENE=YES_DISPOSABLE_QEMU', 1)[1]
+        arm = active.index('ACTIVE_VIRTUAL_DISCONNECT_ARMED')
+        held = active.index('ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD', arm)
+        ensure_disabled = active.index('== disabled ]] || exit 2', held)
+        reconnect = active.index('on > "$second/status"', ensure_disabled)
+        self.assertLess(held, reconnect)
+        self.assertIn('$(cat "$second/enabled")" == enabled', active[:held])
+        self.assertIn('closed<held&&held<after&&after<replay&&original==recovered', active)
+
+    def test_hotplug_replay_restarts_seat_but_preserves_owned_scene(self):
+        main = (ROOT / "melania-native/src/main.rs").read_text()
+        wrapper = main.split("fn experimental_multi_output_gbm_kms_scanout(", 1)[1].split(
+            "type QemuMultiOutputBaseline", 1
+        )[0]
+        self.assertEqual(wrapper.count("qemu_multi_output_lease_phase("), 2)
+        self.assertNotIn("LibSeatSession::new", wrapper)
+        held = wrapper.index("DISCONNECT_SCENE_HELD")
+        fresh = wrapper.index("qemu_multi_output_lease_phase(", held)
+        self.assertLess(wrapper.index("let saved=retained_scene.clone()"), held)
+        self.assertLess(fresh, wrapper.index("std::ptr::eq(before.pixels(),after.pixels())"))
+        self.assertLess(fresh, wrapper.index("DISCONNECT_SCENE_REPLAYED"))
 
     def test_qemu_multi_output_keeps_one_drm_master_owner_and_real_readback(self):
         main = (ROOT / "melania-native/src/main.rs").read_text()
-        probe = main.split("fn experimental_multi_output_gbm_kms_scanout(", 1)[1].split(
+        probe = main.split("fn qemu_multi_output_lease_phase(", 1)[1].split(
             "\nfn ", 1
         )[0]
         self.assertEqual(probe.count("DrmDeviceFd::new("), 1)
-        self.assertIn("card.clone(),&mut retained_scene,guard", probe)
+        self.assertIn("card.clone(),retained_scene,guard", probe)
         self.assertIn("NativeMultiOutputFlips::capture_qemu", GBM)
         source = (ROOT / "melania-native/src/native_output_dispatch.rs").read_text()
         self.assertIn("qemu_counter:false,revoked:false", source)
