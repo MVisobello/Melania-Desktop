@@ -5,6 +5,7 @@ on:
       - melania-native/**
       - scripts/melania-qemu-native-guest.sh
       - scripts/run-qemu-direct-gpu-focused.sh
+      - scripts/inject-qemu-native-multihead-pointer.py
       - .github/workflows/qemu-dual-output.yml
   workflow_dispatch:
 permissions:

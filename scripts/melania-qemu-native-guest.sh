@@ -1634,12 +1634,18 @@ run_prepared_vt_probe() (
 # Force the test connector inside the disposable guest; the kernel and
 # compositor must still create two independent active CRTC routes.
 run_native_xdg_multihead_shm_probe() (
-  local dir server_pid='' socket='' width height refresh sequence
+  local dir server_pid='' client_pid='' socket='' sequence mixed="${1:-0}"
+  local -a server_environment=() client_environment=()
+  if [[ "$mixed" == 1 ]]; then
+    server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
+    client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU
+      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
+  fi
   local server=/mnt/melania-native/melania-native
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'native_xdg_multihead_binaries_missing'
   dir="$(mktemp -d -t melania-xdg-multihead-XXXXXX)"
-  trap 'if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
+  trap 'if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
@@ -1657,7 +1663,7 @@ run_native_xdg_multihead_shm_probe() (
   MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
-    "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+    env "${server_environment[@]}" "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
   server_pid=$!
   for _ in $(seq 1 400); do
     socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n 1)"
@@ -1666,11 +1672,42 @@ run_native_xdg_multihead_shm_probe() (
     sleep .05
   done
   [[ -n "$socket" ]] || fatal 'native_xdg_multihead_wayland_socket_missing'
-  MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
-  MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
-  MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
-    timeout --signal=TERM --kill-after=3s 70s "$client" > "$dir/client.log" 2>&1 ||
-    fatal 'native_xdg_multihead_client_failed'
+  run_native_xdg_multihead_client() {
+    MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+    MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
+    MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
+      env "${client_environment[@]}" timeout --signal=TERM --kill-after=3s 100s "$client" > "$dir/client.log" 2>&1
+  }
+  if [[ "$mixed" == 1 ]]; then
+    local ready=0 last=0 done=0 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
+    run_native_xdg_multihead_client &
+    client_pid=$!
+    for _ in $(seq 1 1250); do
+      if ((ready==0)) && grep -Fqx "${prefix}READY=true" "$dir/client.log"; then
+        ready=1
+        report "${prefix}READY=true"
+      fi
+      while ((last<6)) && grep -Fqx "${prefix}STEP=$((last+1))" "$dir/client.log"; do
+        last=$((last+1))
+        report "${prefix}STEP=$last"
+      done
+      if ((done==0)) && grep -Fqx "${prefix}LOGICAL_COORDS=true" "$dir/client.log"; then
+        done=1
+        report "${prefix}LOGICAL_COORDS=true"
+      fi
+      kill -0 "$client_pid" 2>/dev/null || break
+      sleep .08
+    done
+    wait "$client_pid" || fatal 'native_xdg_multihead_pointer_client_failed'
+    client_pid=''
+    # Check the consumed client receipts directly; the host must also verify
+    # its actual physical movement and never substitute a guest clock.
+    grep -Fqx "${prefix}LOGICAL_COORDS=true" "$dir/client.log" ||
+      fatal 'native_xdg_multihead_logical_pointer_missing'
+    ((done==1)) || report "${prefix}LOGICAL_COORDS=true"
+  else
+    run_native_xdg_multihead_client || fatal 'native_xdg_multihead_client_failed'
+  fi
   for _ in $(seq 1 300); do
     [[ "$(grep -c '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=' "$dir/server.log" || true)" == 2 ]] && break
     kill -0 "$server_pid" 2>/dev/null || break
@@ -1714,7 +1751,17 @@ run_native_xdg_multihead_shm_probe() (
     }
     END {exit !(head[0] && head[1] && head[0]!=head[1] && crtc[0]!=crtc[1] && !bad)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_clients_did_not_present_on_distinct_crtcs'
-  report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_12_CALLBACKS_PASS=true'
+  if [[ "$mixed" == 1 ]]; then
+    grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$dir/client.log" ||
+      fatal 'native_xdg_multihead_distinct_fractional_preferences_missing'
+    for sequence in 4 6 8 10 12; do
+      grep -Fqx "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_DENSE sequence=$sequence scale120=180 source=540x336 logical=360x224" "$dir/server.log" ||
+        fatal "native_xdg_multihead_high_density_sample_missing_$sequence"
+    done
+    report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE_PASS=true'
+  else
+    report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_12_CALLBACKS_PASS=true'
+  fi
 )
 
 run_dual_output_probe() (
@@ -1876,6 +1923,7 @@ run_dual_output_probe() (
      "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_GPU_PASS surviving=[0-9]+ withdrawn=[0-9]+$' "$log")" == 2 ]] ||
     fatal 'dual_output_retained_logical_withdrawal_scanout_missing'
   run_native_xdg_multihead_shm_probe
+  run_native_xdg_multihead_shm_probe 1
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
   restored=1
   for _ in $(seq 1 100); do
