@@ -3668,7 +3668,7 @@ fn qemu_mixed_dpi_scanout_samples(
 pub struct QemuPresentedOutputScene<'a> {
     pub generation:u64,
     pub withdrawn:Option<u32>,
-    pub client_redraw:bool,
+    pub client_redraw:Option<crate::continuous_redraw::PlannedSceneFrame>,
     pub layout:&'a crate::output_scale::ScaledDesktopLayout,
     pub scene:&'a crate::retained_gpu_layout::RecoverableLogicalScene,
 }
@@ -3707,7 +3707,7 @@ pub fn qemu_surviving_output_gpu_frame(
 }
 
 type QemuOutputPresented<'a>=dyn FnMut(QemuPresentedOutputScene<'_>)
-    ->Result<Option<crate::owned_shm::OwnedClientPixels>,String>+'a;
+    ->Result<Option<crate::continuous_kms_stream::DirectGpuFrame>,String>+'a;
 
 type QemuOutputClientSeed<'a>=dyn FnMut(&[crate::output_scale::ScaledOutput])
     ->Result<Option<crate::owned_shm::OwnedClientPixels>,String>+'a;
@@ -3860,7 +3860,7 @@ fn qemu_output_gpu_frames(
             }
             guard()?;
             if on_presented(QemuPresentedOutputScene {
-                generation:1,withdrawn:None,client_redraw:false,layout:flips.scaled_layout(),scene,
+                generation:1,withdrawn:None,client_redraw:None,layout:flips.scaled_layout(),scene,
             })?.is_some() {
                 return Err("survivor receipt cannot schedule a post-reconnect redraw".into());
             }
@@ -3956,7 +3956,7 @@ fn qemu_output_gpu_frames(
         let last_generation=positions.len() as u64;
         let mut presented_buffers=std::collections::BTreeMap::new();
         let mut preferred_output=None;
-        let mut pending_redraw:Option<crate::owned_shm::OwnedClientPixels>=None;
+        let mut pending_redraw:Option<crate::continuous_kms_stream::DirectGpuFrame>=None;
         let mut redrawn=false;
         for (index,x) in positions.into_iter().enumerate() {
         let generation=index as u64+1;
@@ -3965,23 +3965,30 @@ fn qemu_output_gpu_frames(
             return Err("missing or misplaced post-reconnect client frame".into());
         }
         let epoch=flips.presentation_epoch().ok_or("lost multi-output presentation epoch")?;
-        let mut staged=if let Some(pixels)=replacement {
-            if (pixels.width,pixels.height,pixels.alpha)!=(320,200,crate::owned_shm::AlphaType::Opaque) ||
-                pixels.data.len()!=320*200*4 {
-                return Err("invalid replacement client SHM image".into());
+        let mut staged=if let Some(job)=replacement {
+            use crate::continuous_kms_stream::DirectGpuUpdate;
+            let (ticket,role,update)=&job;
+            let DirectGpuUpdate::Shm(source)=update else {
+                return Err("post-reconnect update was not an ordinary direct SHM commit".into());
+            };
+            if *role!=1 || ticket.generation!=generation ||
+                source.dimensions()!=(320,200) || !source.is_opaque() || source.bytes().len()!=320*200*4 {
+                return Err("invalid replacement client SHM job".into());
+            }
+            let ticket=*ticket;
+            if !scene.get(1).is_some_and(|window|(window.rect.x,window.rect.y)==(x,40)) {
+                return Err("replacement client frame cannot move the retained role".into());
             }
             guard()?;
-            let old=scene.get(1).ok_or("missing client role for present")?;
-            let rect=crate::retained_gpu_layout::GpuRect{x,y:40,..old.rect};
-            let pending=crate::native_shm_output_scene::PreparedShmOutputUpdate::stage(
-                epoch,generation,flips.scaled_layout(),scene,1,rect,pixels)?;
+            let pending=crate::native_shm_output_scene::PreparedShmOutputUpdate::stage_direct(
+                epoch,flips.scaled_layout(),scene,job,None)?;
             for rect in pending.damage() {
                 flips.invalidate_logical(rect.x,rect.y,rect.width as u32,rect.height as u32);
             }
             let image=pending.candidate().get(1).ok_or("missing prepared client pixels")?.pixels();
             let texture=renderer.import_memory(&image.data,Fourcc::Xrgb8888,(320,200).into(),false)?;
             textures.insert(1,texture);
-            Some(pending)
+            Some((ticket,pending))
         } else {None};
         let swapped=redrawn || staged.is_some();
         // Keep the control window hidden while presenting just the new
@@ -4004,7 +4011,7 @@ fn qemu_output_gpu_frames(
             [second].into_iter().collect()
         };
         let dirty=flips.dirty_outputs().into_iter().collect::<std::collections::BTreeSet<_>>();
-        if dirty!=expected || staged.as_ref().is_some_and(|pending|pending.outputs()!=&dirty) {
+        if dirty!=expected || staged.as_ref().is_some_and(|(_,pending)|pending.outputs()!=&dirty) {
             return Err("unexpected multi-output damage inventory".into());
         }
         let mut barrier=MultiOutputSceneBarrier::new(generation,expected.iter().copied())?;
@@ -4090,7 +4097,7 @@ fn qemu_output_gpu_frames(
                 if verified_fb!=receipt.framebuffer {
                     return Err("mixed DPI checked framebuffer was not presented".into());
                 }
-                if staged.as_mut().is_some_and(|pending|!pending.observe_verified(epoch,&receipt)) {
+                if staged.as_mut().is_some_and(|(_,pending)|!pending.observe_verified(epoch,&receipt)) {
                     return Err("prepared SHM scene rejected a KMS receipt".into());
                 }
                 println!("MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector={id} scale120={scale} fb={verified_fb:?} generation={generation}");
@@ -4108,13 +4115,13 @@ fn qemu_output_gpu_frames(
         println!("MELANIA_NATIVE_MULTI_OUTPUT_GPU_GENERATION_ACK={} outputs={}",generation,count);
         // A newly copied client image and its geometry are one scene
         // transaction. The old visible backing survives a failed present.
-        let client_redraw=staged.is_some();
-        if let Some(pending)=staged {
+        let client_redraw=staged.as_ref().map(|(ticket,_)|*ticket);
+        if let Some((ticket,pending))=staged {
             if completed.len()!=1 || !completed.contains(&second) {
                 return Err("new client framebuffer was not presented on the returning head".into());
             }
             guard()?;
-            pending.commit(flips.presentation_epoch(),flips.scaled_layout(),scene)?;
+            pending.commit_direct(ticket,flips.presentation_epoch(),flips.scaled_layout(),scene)?;
             redrawn=true;
             let fb=presented_buffers.get(&second).ok_or("missing verified client framebuffer")?;
             println!("MELANIA_NATIVE_HOTPLUG_CLIENT_REDRAW_KMS_ACK connector={second} fb={fb:?} generation={generation}");
@@ -4250,7 +4257,7 @@ fn qemu_output_gpu_frames(
                 .map_err(|e|format!("withdrawn desktop layout: {e:?}"))?;
             guard()?;
             if on_presented(QemuPresentedOutputScene {
-                generation,withdrawn:Some(second),client_redraw:false,layout:&active_only,scene:&diagnostic_scene,
+                generation,withdrawn:Some(second),client_redraw:None,layout:&active_only,scene:&diagnostic_scene,
             })?.is_some() {
                 return Err("logical withdrawal cannot schedule a post-reconnect redraw".into());
             }
