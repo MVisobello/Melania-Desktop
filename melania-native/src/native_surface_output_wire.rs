@@ -1,0 +1,772 @@
+//! Wayland publication of confirmed output membership. No global is
+//! registered here: the session must first be able to render the scale and
+//! viewport it advertises.
+use crate::output_scale::SurfaceOutputAssignment;
+use smithay::{
+    output::Output,
+    reexports::wayland_server::{protocol::wl_surface::WlSurface,Resource},
+    wayland::{compositor::with_states,fractional_scale::with_fractional_scale},
+};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+struct NativeSurfaceOutputs {
+    confirmed:SurfaceOutputAssignment,
+}
+
+impl NativeSurfaceOutputs {
+    /// Must be called by the session on the event-loop thread *after* the
+    /// scene generation and all its affected output receipts are confirmed.
+    /// On hot-unplug keep the old Output object until leave has been sent.
+    /// If there is no preferred head, preserve the last scale object value;
+    /// there is no valid offscreen scale or synthetic output.
+    fn publish_confirmed(
+        &mut self,surface:&WlSurface,outputs:&BTreeMap<u32,Output>,
+        next:SurfaceOutputAssignment,
+    )->Result<(),&'static str> {
+        self.validate_assignment(surface,outputs,&next)?;
+        self.emit_assignment(surface,outputs,next);
+        Ok(())
+    }
+
+    fn validate_assignment(
+        &self,surface:&WlSurface,outputs:&BTreeMap<u32,Output>,next:&SurfaceOutputAssignment,
+    )->Result<(),&'static str> {
+        if !surface.is_alive() {return Err("cannot publish output assignment for a dead surface");}
+        if next.entered.windows(2).any(|pair|pair[0]>=pair[1]) ||
+            next.preferred.map_or(!next.entered.is_empty(),|(id,_)|!next.entered.contains(&id)) ||
+            self.confirmed.entered.iter().chain(&next.entered).any(|id|!outputs.contains_key(id)) {
+            return Err("output assignment does not match the live protocol inventory");
+        }
+        Ok(())
+    }
+
+    fn emit_assignment(
+        &mut self,surface:&WlSurface,outputs:&BTreeMap<u32,Output>,next:SurfaceOutputAssignment,
+    ) {
+        for id in self.confirmed.entered.iter().filter(|id|!next.entered.contains(id)) {
+            outputs[id].leave(surface);
+        }
+        for id in next.entered.iter().filter(|id|!self.confirmed.entered.contains(id)) {
+            outputs[id].enter(surface);
+        }
+        if let Some((_,scale))=next.preferred {
+            // Smithay deduplicates numeric hints, even when the surface
+            // leaves both outputs and later reenters at the same scale.
+            with_states(surface,|states|with_fractional_scale(states,|data|
+                data.set_preferred_scale(f64::from(scale.numerator())/120.0)));
+        }
+        self.confirmed=next;
+    }
+}
+
+/// Event-loop-owned connector and per-surface membership inventory.
+/// Layout changes are supplied only after receipt of the actual rendered
+/// scene; registration alone never publishes surface membership.
+#[derive(Default)]
+pub struct NativeOutputMembership {
+    outputs:BTreeMap<u32,Output>,
+    surfaces:Vec<(WlSurface,NativeSurfaceOutputs)>,
+}
+
+impl NativeOutputMembership {
+    pub fn register(&mut self,connector:u32,output:Output)->Result<(),&'static str> {
+        use std::collections::btree_map::Entry;
+        if connector==0 {return Err("invalid protocol connector identity");}
+        match self.outputs.entry(connector) {
+            Entry::Vacant(slot)=>{slot.insert(output);Ok(())}
+            Entry::Occupied(_)=>Err("protocol connector is already registered"),
+        }
+    }
+
+    pub fn assignment(&self,surface:&WlSurface)->Option<&SurfaceOutputAssignment> {
+        self.surfaces.iter().find(|(role,_)|role==surface).map(|(_,route)|&route.confirmed)
+    }
+
+    pub fn mapped_count(&self)->usize {
+        self.surfaces.iter().filter(|(surface,route)|surface.is_alive() &&
+            !route.confirmed.entered.is_empty()).count()
+    }
+
+    pub fn publish_confirmed(&mut self,surface:&WlSurface,next:SurfaceOutputAssignment)
+        ->Result<(),&'static str> {
+        if let Some((_,route))=self.surfaces.iter_mut().find(|(role,_)|role==surface) {
+            return route.publish_confirmed(surface,&self.outputs,next);
+        }
+        let mut route=NativeSurfaceOutputs::default();
+        route.publish_confirmed(surface,&self.outputs,next)?;
+        self.surfaces.push((surface.clone(),route));
+        Ok(())
+    }
+
+    pub fn retire_surface(&mut self,surface:&WlSurface)->Result<(),&'static str> {
+        if let Some(index)=self.surfaces.iter().position(|(role,_)|role==surface) {
+            // A destroyed resource cannot receive leave. A retired xdg role
+            // can still own a live wl_surface and must hear the last leave.
+            if surface.is_alive() {
+                self.surfaces[index].1.publish_confirmed(
+                    surface,&self.outputs,SurfaceOutputAssignment::default())?;
+            }
+            self.surfaces.remove(index);
+        }
+        Ok(())
+    }
+
+    /// Reject incomplete or duplicate affected-surface updates before any
+    /// leave/enter is sent. The old Output is returned so the caller can
+    /// keep it alive while removing its advertised global and flushing.
+    pub fn withdraw_confirmed(&mut self,retiring:u32,updates:Vec<(&WlSurface,SurfaceOutputAssignment)>)
+        ->Result<Output,&'static str> {
+        if !self.outputs.contains_key(&retiring) {return Err("withdrawn protocol output is not registered");}
+        let mut staged=Vec::with_capacity(updates.len());
+        for (surface,next) in updates {
+            let index=self.surfaces.iter().position(|(role,_)|role==surface)
+                .ok_or("withdrawal update references an untracked surface")?;
+            if staged.iter().any(|(known,_)|*known==index) || next.entered.contains(&retiring) {
+                return Err("duplicate surface or retiring output in confirmed withdrawal");
+            }
+            self.surfaces[index].1.validate_assignment(surface,&self.outputs,&next)?;
+            staged.push((index,next));
+        }
+        for (index,(surface,route)) in self.surfaces.iter().enumerate() {
+            if surface.is_alive() && route.confirmed.entered.contains(&retiring) &&
+                !staged.iter().any(|(known,_)|*known==index) {
+                return Err("confirmed withdrawal omitted a live member surface");
+            }
+        }
+        for (index,next) in staged {
+            let (surface,route)=&mut self.surfaces[index];
+            route.emit_assignment(surface,&self.outputs,next);
+        }
+        self.surfaces.retain(|(surface,_)|surface.is_alive());
+        Ok(self.outputs.remove(&retiring).expect("retiring protocol connector was checked"))
+    }
+}
+
+pub use probe::QemuHotplugWire;
+
+mod probe {
+    use super::*;
+    use crate::native_gbm_scanout::QemuPresentedOutputScene;
+    use crate::output_scale::ScaledOutput;
+    #[cfg(test)]
+    use crate::output_scale::{OutputScale120,ScaledDesktopLayout};
+    use crate::owned_shm::{OwnedClientPixels,copy_bounded_client_shm};
+    use smithay::output::{Mode,PhysicalProperties,Scale,Subpixel};
+    use smithay::reexports::wayland_server::{
+        backend::ClientData,protocol::{wl_buffer,wl_callback::WlCallback},Client,Display,
+    };
+    use smithay::wayland::{
+        buffer::BufferHandler,
+        compositor::{BufferAssignment,CompositorClientState,CompositorHandler,CompositorState,SurfaceAttributes},
+        fractional_scale::{FractionalScaleHandler,FractionalScaleManagerState},
+        output::{OutputHandler,OutputManagerState},
+        shm::{with_buffer_contents,ShmHandler,ShmState},
+        viewporter::{ViewportCachedState,ViewporterState},
+    };
+    use std::{io::Write,os::{fd::AsFd,unix::net::UnixStream},
+        sync::{mpsc,Arc},thread,time::{Duration,Instant}};
+    use wayland_client::{Connection,Dispatch,QueueHandle,delegate_noop,
+        protocol::{wl_buffer as client_buffer,wl_callback as client_callback,wl_compositor,wl_output,wl_registry,
+            wl_shm,wl_shm_pool,wl_surface}, EventQueue,Proxy};
+    use wayland_protocols::wp::{
+        fractional_scale::v1::client::{wp_fractional_scale_manager_v1 as manager,wp_fractional_scale_v1 as scale},
+        viewporter::client::{wp_viewport,wp_viewporter},
+    };
+
+    #[derive(Default)]
+    struct ClientState(CompositorClientState);
+    impl ClientData for ClientState {}
+
+    type ViewportCommit=((i32,i32),Option<(i32,i32)>,i32,bool);
+
+    struct Server {
+        compositor:CompositorState,
+        _manager:FractionalScaleManagerState,
+        _viewporter:ViewporterState,
+        shm:ShmState,
+        surface:Option<WlSurface>,
+        commits:Vec<ViewportCommit>,
+        capture:bool,
+        captured:Option<(wl_buffer::WlBuffer,OwnedClientPixels,Option<WlCallback>)>,
+        failed:bool,
+    }
+    impl CompositorHandler for Server {
+        fn compositor_state(&mut self)->&mut CompositorState {&mut self.compositor}
+        fn client_compositor_state<'a>(&self,client:&'a Client)->&'a CompositorClientState {
+            &client.get_data::<ClientState>().expect("private client").0
+        }
+        fn new_surface(&mut self,surface:&WlSurface) {self.surface=Some(surface.clone());}
+        fn commit(&mut self,surface:&WlSurface) {
+            let (buffer,buffer_scale,viewport,mut frames)=with_states(surface,|states| {
+                let viewport=*states.cached_state.get::<ViewportCachedState>().current();
+                let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                let attrs=attrs.current();
+                (attrs.buffer.take(),attrs.buffer_scale,viewport,std::mem::take(&mut attrs.frame_callbacks))
+            });
+            if let Some(BufferAssignment::NewBuffer(buffer))=buffer {
+                let px=with_buffer_contents(&buffer,|_,_,meta|(meta.width,meta.height))
+                    .expect("real SHM buffer");
+                self.commits.push((px,viewport.dst.map(|dst|(dst.w,dst.h)),
+                    buffer_scale,viewport.src.is_none()));
+                if self.capture {
+                    if self.captured.is_some() || self.commits.len()>2 ||
+                        frames.len()!=self.commits.len()-1 ||
+                        self.commits.last()!=Some(&((320,200),Some((160,100)),1,true)) {
+                        self.failed=true;
+                        return;
+                    }
+                    match with_buffer_contents(&buffer,copy_bounded_client_shm) {
+                        Ok(Ok(pixels))=>self.captured=Some((buffer,pixels,frames.pop())),
+                        _=>self.failed=true,
+                    }
+                } else {
+                    buffer.release();
+                }
+            }
+        }
+    }
+    impl BufferHandler for Server {
+        fn buffer_destroyed(&mut self,_:&wl_buffer::WlBuffer) {}
+    }
+    impl ShmHandler for Server {
+        fn shm_state(&self)->&ShmState {&self.shm}
+    }
+    impl FractionalScaleHandler for Server {}
+    impl OutputHandler for Server {}
+    smithay::delegate_compositor!(Server);
+    smithay::delegate_output!(Server);
+    smithay::delegate_fractional_scale!(Server);
+    smithay::delegate_viewporter!(Server);
+    smithay::delegate_shm!(Server);
+
+    #[derive(Default)]
+    struct WireClient {
+        compositor:Option<wl_compositor::WlCompositor>,
+        manager:Option<manager::WpFractionalScaleManagerV1>,
+        viewporter:Option<wp_viewporter::WpViewporter>,
+        shm:Option<wl_shm::WlShm>,
+        outputs:Vec<(wl_output::WlOutput,Option<u32>,u32)>,
+        events:Vec<WireEvent>,
+        releases:usize,
+        frame_done:Vec<u32>,
+    }
+    #[derive(Debug,PartialEq,Eq)]
+    enum WireEvent{Enter(u32),Leave(u32),Preferred(u32),Removed(u32)}
+    impl Dispatch<wl_registry::WlRegistry,()> for WireClient {
+        fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
+            if let wl_registry::Event::Global{name,interface,version}=e {
+                match interface.as_str() {
+                    "wl_compositor"=>s.compositor=Some(r.bind(name,version.min(4),q,())),
+                    "wp_fractional_scale_manager_v1"=>s.manager=Some(r.bind(name,1,q,())),
+                    "wp_viewporter"=>s.viewporter=Some(r.bind(name,1,q,())),
+                    "wl_shm"=>s.shm=Some(r.bind(name,1,q,())),
+                    "wl_output"=>s.outputs.push((r.bind(name,version.min(4),q,()),None,name)),
+                    _=>{},
+                }
+            } else if let wl_registry::Event::GlobalRemove{name}=e {
+                if let Some((_,Some(id),_))=s.outputs.iter().find(|(_,_,global)|*global==name) {
+                    s.events.push(WireEvent::Removed(*id));
+                }
+            }
+        }
+    }
+    delegate_noop!(WireClient: ignore wl_compositor::WlCompositor);
+    impl Dispatch<wl_output::WlOutput,()> for WireClient {
+        fn event(s:&mut Self,o:&wl_output::WlOutput,e:wl_output::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+            if let wl_output::Event::Name{name}=e {
+                let id=name.strip_prefix("MELANIA-SCALE-").unwrap().parse().unwrap();
+                s.outputs.iter_mut().find(|(output,_,_)|output==o).unwrap().1=Some(id);
+            }
+        }
+    }
+    delegate_noop!(WireClient: ignore wl_shm::WlShm);
+    delegate_noop!(WireClient: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(WireClient: ignore manager::WpFractionalScaleManagerV1);
+    delegate_noop!(WireClient: ignore wp_viewporter::WpViewporter);
+    delegate_noop!(WireClient: ignore wp_viewport::WpViewport);
+    impl Dispatch<client_buffer::WlBuffer,()> for WireClient {
+        fn event(s:&mut Self,_:&client_buffer::WlBuffer,e:client_buffer::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+            if matches!(e,client_buffer::Event::Release) {s.releases+=1;}
+        }
+    }
+    impl Dispatch<client_callback::WlCallback,()> for WireClient {
+        fn event(s:&mut Self,_:&client_callback::WlCallback,e:client_callback::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+            if let client_callback::Event::Done{callback_data}=e {s.frame_done.push(callback_data);}
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface,()> for WireClient {
+        fn event(s:&mut Self,_:&wl_surface::WlSurface,e:wl_surface::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+            let id=|output:&wl_output::WlOutput|
+                s.outputs.iter().find(|(o,_,_)|o==output).and_then(|(_,id,_)|*id)
+                    .expect("known output name");
+            let event=match e {
+                wl_surface::Event::Enter{output}=>WireEvent::Enter(id(&output)),
+                wl_surface::Event::Leave{output}=>WireEvent::Leave(id(&output)),
+                _=>return,
+            };
+            s.events.push(event);
+        }
+    }
+    impl Dispatch<scale::WpFractionalScaleV1,()> for WireClient {
+        fn event(s:&mut Self,_:&scale::WpFractionalScaleV1,e:scale::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+            if let scale::Event::PreferredScale{scale}=e {s.events.push(WireEvent::Preferred(scale));}
+        }
+    }
+
+    enum ProbeCommand {
+        FetchPixels,
+        Add(ScaledOutput),
+        Route{next:SurfaceOutputAssignment,withdrawn:Option<u32>},
+        Release(Option<u32>),
+    }
+
+    /// The CI client and the Smithay server use a private socket pair. The
+    /// scene outlives DRM leases, and so do the original Wayland objects.
+    /// No public display socket, new seat or input device is created.
+    pub struct QemuHotplugWire {
+        _connection:Connection,
+        queue:EventQueue<WireClient>,
+        client:WireClient,
+        commands:mpsc::Sender<ProbeCommand>,
+        responses:mpsc::Receiver<Result<Option<OwnedClientPixels>,String>>,
+        _surface:wl_surface::WlSurface,
+        _viewport:wp_viewport::WpViewport,
+        _scale:scale::WpFractionalScaleV1,
+        _buffer:client_buffer::WlBuffer,
+        _pool:wl_shm_pool::WlShmPool,
+        left:u32,
+        right:u32,
+        scale120:u32,
+        released:bool,
+        withdrawn:bool,
+        reconnected:bool,
+        redraw:Option<(client_buffer::WlBuffer,wl_shm_pool::WlShmPool,client_callback::WlCallback)>,
+        redrawn:bool,
+    }
+
+    impl QemuHotplugWire {
+        pub fn start(outputs:&[ScaledOutput])->Result<(Self,OwnedClientPixels),Box<dyn std::error::Error>> {
+            let [left,right]=outputs else {return Err("live Wayland proof requires two heads".into());};
+            let (left,right)=if left.logical_x<right.logical_x {(*left,*right)} else {(*right,*left)};
+            if (left.scale.numerator(),right.scale.numerator())!=(120,180) {
+                return Err("live Wayland proof requires 100% and 150%".into());
+            }
+            let (socket,client_socket)=UnixStream::pair()?;
+            let (commands,rx)=mpsc::channel();
+            let (tx,responses)=mpsc::channel();
+            thread::spawn(move || {
+                let run=||->Result<(),Box<dyn std::error::Error>> {
+                    let mut display=Display::<Server>::new()?;
+                    let mut handle=display.handle();
+                    let _output_manager=OutputManagerState::new_with_xdg_output::<Server>(&handle);
+                    let mut state=Server {
+                        compositor:CompositorState::new::<Server>(&handle),
+                        _manager:FractionalScaleManagerState::new::<Server>(&handle),
+                        _viewporter:ViewporterState::new::<Server>(&handle),
+                        shm:ShmState::new::<Server>(&handle,Vec::new()),surface:None,
+                        commits:Vec::new(),capture:true,captured:None,failed:false,
+                    };
+                    let mut routing=NativeOutputMembership::default();
+                    let mut globals=BTreeMap::new();
+                    let make=|geometry:ScaledOutput|{
+                        let name=format!("MELANIA-SCALE-{}",geometry.id);
+                        let output=Output::new(name,PhysicalProperties{
+                            size:(0,0).into(),subpixel:Subpixel::Unknown,
+                            make:"Melania".into(),model:"Private hotplug probe".into(),
+                        });
+                        let mode=Mode{size:(geometry.physical_width as i32,geometry.physical_height as i32).into(),refresh:60_000};
+                        output.change_current_state(Some(mode),None,
+                            Some(Scale::Fractional(f64::from(geometry.scale.numerator())/120.0)),
+                            Some((geometry.logical_x,geometry.logical_y).into()));
+                        output.set_preferred(mode);
+                        output
+                    };
+                    for head in [left,right] {
+                        let output=make(head);
+                        globals.insert(head.id,output.create_global::<Server>(&handle));
+                        routing.register(head.id,output)?;
+                    }
+                    handle.insert_client(socket,Arc::new(ClientState::default()))?;
+                    let deadline=Instant::now()+Duration::from_secs(22);
+                    while Instant::now()<deadline {
+                        display.dispatch_clients(&mut state)?;
+                        match rx.try_recv() {
+                            Ok(command)=>{
+                                let reply=(||->Result<Option<OwnedClientPixels>,String>{
+                                    if state.failed {return Err("invalid wire fixture commit".into());}
+                                    match command {
+                                        ProbeCommand::FetchPixels=>state.captured.as_ref()
+                                            .map(|(_,pixels,_)|Some(pixels.clone()))
+                                            .ok_or("Wayland client did not commit pixels".into()),
+                                        ProbeCommand::Add(head)=>{
+                                            let output=make(head);
+                                            routing.register(head.id,output.clone())?;
+                                            globals.insert(head.id,output.create_global::<Server>(&handle));
+                                            Ok(None)
+                                        },
+                                        ProbeCommand::Route{next,withdrawn}=>{
+                                            let surface=state.surface.as_ref().ok_or("missing live wire surface")?;
+                                            if let Some(retiring)=withdrawn {
+                                                if !globals.contains_key(&retiring) {
+                                                    return Err("missing retiring global".into());
+                                                }
+                                                let _old_output=routing.withdraw_confirmed(retiring,vec![(surface,next)])?;
+                                                handle.remove_global::<Server>(globals.remove(&retiring).unwrap());
+                                                display.flush_clients().map_err(|error|error.to_string())?;
+                                            } else {
+                                                routing.publish_confirmed(surface,next)?;
+                                            }
+                                            Ok(None)
+                                        },
+                                        ProbeCommand::Release(stamp)=>{
+                                            let (buffer,_,callback)=state.captured.take().ok_or("missing client buffer")?;
+                                            if callback.is_some()!=stamp.is_some() {
+                                                return Err("wrong completion type for this client commit".into());
+                                            }
+                                            buffer.release();
+                                            if let Some((callback,stamp))=callback.zip(stamp) {
+                                                callback.done(stamp);
+                                            }
+                                            Ok(None)
+                                        },
+                                    }
+                                })();
+                                display.flush_clients()?;
+                                tx.send(reply)?;
+                            },
+                            Err(mpsc::TryRecvError::Disconnected)=>return Ok(()),
+                            Err(mpsc::TryRecvError::Empty)=>{},
+                        }
+                        display.flush_clients()?;
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err("private Wayland hotplug server timed out".into())
+                };
+                if let Err(error)=run(){eprintln!("MELANIA_NATIVE_HOTPLUG_WIRE_SERVER_ERROR={error}");}
+            });
+            let connection=Connection::from_socket(client_socket)?;
+            let mut queue=connection.new_event_queue();
+            let q=queue.handle();
+            let _registry=connection.display().get_registry(&q,());
+            let mut client=WireClient::default();
+            queue.roundtrip(&mut client)?;
+            queue.roundtrip(&mut client)?;
+            if client.outputs.iter().filter_map(|row|row.1).collect::<std::collections::BTreeSet<_>>()!=
+                [left.id,right.id].into_iter().collect() {
+                return Err("wire output inventory differs from the KMS layout".into());
+            }
+            let surface=client.compositor.as_ref().ok_or("missing wire compositor")?.create_surface(&q,());
+            let scale=client.manager.as_ref().ok_or("missing wire fractional manager")?
+                .get_fractional_scale(&surface,&q,());
+            let viewport=client.viewporter.as_ref().ok_or("missing wire viewporter")?.get_viewport(&surface,&q,());
+            let (pool,buffer)=Self::pattern_buffer(&client,&q,false)?;
+            viewport.set_destination(160,100);
+            surface.set_buffer_scale(1);
+            surface.attach(Some(&buffer),0,0);
+            surface.damage_buffer(0,0,320,200);
+            surface.commit();
+            queue.roundtrip(&mut client)?;
+            let this=Self{_connection:connection,queue,client,commands,responses,
+                _surface:surface,_viewport:viewport,_scale:scale,_buffer:buffer,_pool:pool,
+                left:left.id,right:right.id,scale120:0,released:false,withdrawn:false,reconnected:false,
+                redraw:None,redrawn:false};
+            let pixels=this.request(ProbeCommand::FetchPixels)?.ok_or("missing client-owned source")?;
+            if !this.client.events.is_empty() || this.client.releases!=0 {
+                return Err("Wayland fixture acquired membership or release before KMS".into());
+            }
+            println!("MELANIA_NATIVE_HOTPLUG_WIRE_CLIENT_SHM width=320 height=200 surface={}",this._surface.id().protocol_id());
+            Ok((this,pixels))
+        }
+
+        fn pattern_buffer(client:&WireClient,q:&QueueHandle<WireClient>,swapped:bool)
+            ->Result<(wl_shm_pool::WlShmPool,client_buffer::WlBuffer),Box<dyn std::error::Error>> {
+            let mut file=std::fs::File::from(
+                smithay::reexports::rustix::fs::memfd_create(c"melania-hotplug-wayland",
+                    smithay::reexports::rustix::fs::MemfdFlags::CLOEXEC)?);
+            let mut row=Vec::with_capacity(320*4);
+            for x in 0..320 {
+                row.extend_from_slice(if ((x/20)%2==0)^swapped {&[0x20,0x80,0xe0,0xff]}
+                    else {&[0xe0,0x90,0x20,0xff]});
+            }
+            for _ in 0..200 {file.write_all(&row)?;}
+            let pool=client.shm.as_ref().ok_or("missing wire wl_shm")?.create_pool(file.as_fd(),320*200*4,q,());
+            let buffer=pool.create_buffer(0,320,200,320*4,wl_shm::Format::Xrgb8888,q,());
+            Ok((pool,buffer))
+        }
+
+        fn commit_redraw(&mut self)->Result<OwnedClientPixels,String> {
+            let q=self.queue.handle();
+            let (pool,buffer)=Self::pattern_buffer(&self.client,&q,true).map_err(|e|e.to_string())?;
+            if buffer.id()==self._buffer.id() || self.redraw.is_some() {
+                return Err("redraw needs a new Wayland buffer".into());
+            }
+            let callback=self._surface.frame(&q,());
+            self._surface.attach(Some(&buffer),0,0);
+            self._surface.damage_buffer(0,0,320,200);
+            self._surface.commit();
+            self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
+            if self.client.releases!=1 || !self.client.frame_done.is_empty() {
+                return Err("new client commit was acknowledged before KMS".into());
+            }
+            self.redraw=Some((buffer,pool,callback));
+            println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface={}",self._surface.id().protocol_id());
+            self.request(ProbeCommand::FetchPixels)?.ok_or("missing redrawn client pixels".into())
+        }
+
+        fn request(&self,command:ProbeCommand)->Result<Option<OwnedClientPixels>,String> {
+            self.commands.send(command).map_err(|e|e.to_string())?;
+            self.responses.recv_timeout(Duration::from_millis(900)).map_err(|e|e.to_string())?
+        }
+
+        pub fn presented(&mut self,frame:QemuPresentedOutputScene<'_>)->Result<Option<OwnedClientPixels>,String> {
+            use WireEvent::{Enter,Leave,Preferred,Removed};
+            if frame.client_redraw {
+                if !self.reconnected || self.redraw.is_none() || self.redrawn ||
+                    self.client.releases!=1 || !self.client.frame_done.is_empty() {
+                    return Err("unexpected receipt for client redraw".into());
+                }
+                let stamp=u32::try_from(frame.generation).map_err(|e|e.to_string())?.saturating_mul(16);
+                self.request(ProbeCommand::Release(Some(stamp)))?;
+                self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
+                if self.client.releases!=2 || self.client.frame_done!=[stamp] {
+                    return Err("missing or duplicate Wayland redraw completion".into());
+                }
+                self.redrawn=true;
+                println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_DONE surface={} generation={}",
+                    self._surface.id().protocol_id(),frame.generation);
+                return Ok(None);
+            }
+            if frame.withdrawn.is_some() {return Ok(None);} // simulated logical blank, not kernel unplug
+            let expected;
+            let retiring;
+            let mut announce=None;
+            let next=frame.assignment(1,Some(if self.scale120==180 {self.right}else{self.left}))
+                .ok_or("missing actual Wayland role")?;
+            let (head,scale)=next.preferred.ok_or("no visible output for the client")?;
+            if frame.layout.outputs().len()==1 {
+                if self.withdrawn || !self.released || self.scale120!=180 || head!=self.left {
+                    return Err("invalid survivor transition for live Wayland role".into());
+                }
+                retiring=Some(self.right);
+                expected=vec![Leave(self.right),Enter(self.left),Preferred(120),Removed(self.right)];
+                announce=Some("WITHDRAWN");
+            } else if self.withdrawn {
+                if self.reconnected {return Ok(None);}
+                if head!=self.right || next.entered!=[self.right] {
+                    return Err("first recovered frame did not restore the Wayland role to the returning head".into());
+                }
+                let returning=*frame.layout.outputs().iter().find(|o|o.id==self.right)
+                    .ok_or("missing returning KMS connector")?;
+                let prior=self.client.outputs.iter().find(|row|row.1==Some(self.right))
+                    .map(|row|row.0.id()).ok_or("missing old right output proxy")?;
+                self.request(ProbeCommand::Add(returning))?;
+                self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
+                self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
+                let bound=self.client.outputs.iter().filter(|row|row.1==Some(self.right))
+                    .map(|row|row.0.id()).collect::<Vec<_>>();
+                if bound.len()!=2 || bound[0]!=prior || bound[1]==prior {
+                    return Err("client did not bind a new output proxy".into());
+                }
+                retiring=None;
+                expected=vec![Leave(self.left),Enter(self.right),Preferred(180)];
+                announce=Some("RECONNECTED");
+            } else if frame.generation==1 {
+                if next.entered.len()!=2 || head!=self.left {return Err("invalid initial spanning assignment".into());}
+                retiring=None;
+                expected=next.entered.iter().copied().map(Enter).chain([Preferred(120)]).collect();
+            } else if self.scale120==120 && head==self.right {
+                retiring=None;
+                expected=vec![Leave(self.left),Preferred(180)];
+            } else {return Ok(None);};
+            self.request(ProbeCommand::Route{next,withdrawn:retiring})?;
+            if !self.released {
+                self.request(ProbeCommand::Release(None))?;
+                self.released=true;
+            }
+            self.queue.roundtrip(&mut self.client).map_err(|e|e.to_string())?;
+            let got=std::mem::take(&mut self.client.events);
+            if got!=expected || self.client.releases!=1 {
+                return Err(format!("Wayland hotplug events {got:?}, expected {expected:?}; releases={}",self.client.releases));
+            }
+            self.scale120=scale.numerator();
+            if let Some(phase)=announce {
+                self.withdrawn=true;
+                self.reconnected=phase=="RECONNECTED";
+                println!("MELANIA_NATIVE_HOTPLUG_WIRE_{phase} surface={} scale120={}",
+                    self._surface.id().protocol_id(),self.scale120);
+                if self.reconnected {return self.commit_redraw().map(Some);}
+            }
+            Ok(None)
+        }
+
+        pub fn restored(&self)->bool {self.withdrawn && self.reconnected && self.scale120==180 && self.redrawn}
+    }
+
+    #[cfg(test)]
+    enum Command{Move(i32),Withdraw,Reconnect,ReportCommits,Stop}
+
+    // Wire test, not a graphics test. The enclosing native KMS fixture
+    // separately proves that these two scales can be drawn and presented.
+    #[test]
+    fn native_fractional_scale_wire_switches_outputs_and_commits_shm_viewport() {
+        let (socket,client_socket)=UnixStream::pair().unwrap();
+        let (commands,rx)=mpsc::channel();
+        let (response,replies)=mpsc::channel();
+        let start=thread::spawn(move || {
+            let mut display=Display::<Server>::new().unwrap();
+            let mut handle=display.handle();
+            let _output_manager=OutputManagerState::new_with_xdg_output::<Server>(&handle);
+            let mut state=Server {
+                compositor:CompositorState::new::<Server>(&handle),
+                _manager:FractionalScaleManagerState::new::<Server>(&handle),
+                _viewporter:ViewporterState::new::<Server>(&handle),
+                shm:ShmState::new::<Server>(&handle,Vec::new()),
+                surface:None,commits:Vec::new(),capture:false,captured:None,failed:false,
+            };
+            let mut routing=NativeOutputMembership::default();
+            let mut globals=BTreeMap::new();
+            let mut geometry=Vec::new();
+            let make_output=|id:u32,x:i32,w:i32,h:i32,units:u32| {
+                let output=Output::new(format!("MELANIA-SCALE-{id}"),PhysicalProperties{
+                    size:(0,0).into(),subpixel:Subpixel::Unknown,
+                    make:"Melania".into(),model:"Wayland test output".into(),
+                });
+                let mode=Mode{size:(w,h).into(),refresh:60_000};
+                output.change_current_state(Some(mode),None,Some(Scale::Fractional(f64::from(units)/120.0)),Some((x,0).into()));
+                output.set_preferred(mode);
+                (output,ScaledOutput{id,logical_x:x,logical_y:0,
+                    physical_width:w as u32,physical_height:h as u32,
+                    scale:OutputScale120::new(units).unwrap()})
+            };
+            for (id,x,w,h,units) in [(1,0,800,600,120),(2,800,1200,900,180)] {
+                let (output,rect)=make_output(id,x,w,h,units);
+                globals.insert(id,output.create_global::<Server>(&handle));
+                routing.register(id,output).unwrap();
+                geometry.push(rect);
+            }
+            let mut layout=ScaledDesktopLayout::default();
+            layout.reconfigure(geometry).unwrap();
+            handle.insert_client(socket,Arc::new(ClientState::default())).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(8);
+            while Instant::now()<deadline {
+                display.dispatch_clients(&mut state).unwrap();
+                match rx.try_recv() {
+                    Ok(Command::Move(x))=>{
+                        let surface=state.surface.as_ref().unwrap();
+                        let next=layout.surface_output_assignment(x,10,160,100,
+                            routing.assignment(surface).and_then(|route|route.preferred).map(|(id,_)|id));
+                        routing.publish_confirmed(surface,next).unwrap();
+                        display.flush_clients().unwrap();
+                        response.send(Vec::new()).unwrap();
+                    },
+                    Ok(Command::Withdraw)=>{
+                        let surface=state.surface.as_ref().unwrap();
+                        let rejected=routing.assignment(surface).unwrap().clone();
+                        assert!(routing.withdraw_confirmed(2,vec![(surface,rejected)]).is_err());
+                        assert!(routing.withdraw_confirmed(2,Vec::new()).is_err());
+                        assert_eq!(routing.assignment(surface).unwrap().entered,vec![2]);
+                        assert_eq!(routing.mapped_count(),1);
+                        layout.reconfigure(vec![make_output(1,0,800,600,120).1]).unwrap();
+                        let next=layout.surface_output_assignment(640,10,160,100,None);
+                        assert!(routing.withdraw_confirmed(2,vec![(surface,next.clone()),(surface,next.clone())]).is_err());
+                        let _old=routing.withdraw_confirmed(2,vec![(surface,next)]).unwrap();
+                        // Same socket and surface; remove only after the
+                        // original wl_output object has emitted leave.
+                        handle.remove_global::<Server>(globals.remove(&2).unwrap());
+                        display.flush_clients().unwrap();
+                        response.send(Vec::new()).unwrap();
+                    },
+                    Ok(Command::Reconnect)=>{
+                        let (output,right)=make_output(2,800,1200,900,180);
+                        globals.insert(2,output.create_global::<Server>(&handle));
+                        routing.register(2,output).unwrap();
+                        layout.reconfigure(vec![make_output(1,0,800,600,120).1,right]).unwrap();
+                        display.flush_clients().unwrap();
+                        response.send(Vec::new()).unwrap();
+                    },
+                    Ok(Command::ReportCommits)=>{response.send(state.commits.clone()).unwrap();},
+                    Ok(Command::Stop)|Err(mpsc::TryRecvError::Disconnected)=>return,
+                    Err(mpsc::TryRecvError::Empty)=>{},
+                }
+                display.flush_clients().unwrap();
+                thread::sleep(Duration::from_millis(2));
+            }
+            panic!("native fractional-scale test server timed out");
+        });
+        let conn=Connection::from_socket(client_socket).unwrap();
+        let mut queue=conn.new_event_queue();
+        let q=queue.handle();
+        let _registry=conn.display().get_registry(&q,());
+        let mut client=WireClient::default();
+        queue.roundtrip(&mut client).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert_eq!(client.outputs.len(),2);
+        let surface=client.compositor.as_ref().unwrap().create_surface(&q,());
+        let _scale=client.manager.as_ref().unwrap().get_fractional_scale(&surface,&q,());
+        let viewport=client.viewporter.as_ref().unwrap().get_viewport(&surface,&q,());
+        queue.roundtrip(&mut client).unwrap();
+        assert!(client.events.is_empty());
+        use WireEvent::{Enter,Leave,Preferred};
+        for (x,wanted) in [
+            (100,vec![Enter(1),Preferred(120)]),
+            (720,vec![Enter(2)]), // exact 80/80 tie: keep the current scale
+            (810,vec![Leave(1),Preferred(180)]),
+            (1700,vec![Leave(2)]), // offscreen, no fake scale
+            (810,vec![Enter(2)]), // no duplicate fractional-scale event
+        ] {
+            commands.send(Command::Move(x)).unwrap();
+            replies.recv_timeout(Duration::from_secs(2)).unwrap();
+            queue.roundtrip(&mut client).unwrap();
+            assert_eq!(std::mem::take(&mut client.events),wanted);
+        }
+
+        // Send a real Wayland SHM buffer and a distinct logical destination.
+        // Match the received 150% recommendation; leave buffer_scale=1.
+        let (w,h)=(240,150);
+        let bytes=w*h*4;
+        let mut file=std::fs::File::from(
+            smithay::reexports::rustix::fs::memfd_create(c"melania-scale-test",
+                smithay::reexports::rustix::fs::MemfdFlags::CLOEXEC).unwrap());
+        file.write_all(&vec![0u8;bytes as usize]).unwrap();
+        let pool=client.shm.as_ref().unwrap().create_pool(file.as_fd(),bytes,&q,());
+        let buffer=pool.create_buffer(0,w,h,w*4,wl_shm::Format::Xrgb8888,&q,());
+        viewport.set_destination(160,100);
+        surface.set_buffer_scale(1);
+        surface.attach(Some(&buffer),0,0);
+        surface.damage_buffer(0,0,w,h);
+        surface.commit();
+        queue.roundtrip(&mut client).unwrap();
+        commands.send(Command::ReportCommits).unwrap();
+        assert_eq!(replies.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![((240,150),Some((160,100)),1,true)]);
+        assert_eq!(client.releases,1);
+        commands.send(Command::Withdraw).unwrap();
+        replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert_eq!(std::mem::take(&mut client.events),
+            vec![Leave(2),Enter(1),Preferred(120),WireEvent::Removed(2)]);
+        commands.send(Command::Reconnect).unwrap();
+        replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert!(client.events.is_empty());
+        assert_eq!(client.outputs.len(),3);
+        assert_ne!(client.outputs[1].0,client.outputs[2].0);
+        commands.send(Command::Move(810)).unwrap();
+        replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert_eq!(std::mem::take(&mut client.events),vec![Leave(1),Enter(2),Preferred(180)]);
+        // The socket has not reconnected: the original SHM objects and
+        // surface can commit again after the new output global arrives.
+        surface.attach(Some(&buffer),0,0);
+        surface.damage_buffer(0,0,w,h);
+        surface.commit();
+        queue.roundtrip(&mut client).unwrap();
+        commands.send(Command::ReportCommits).unwrap();
+        assert_eq!(replies.recv_timeout(Duration::from_secs(2)).unwrap().len(),2);
+        assert_eq!(client.releases,2);
+        commands.send(Command::Stop).unwrap();
+        start.join().unwrap();
+    }
+}

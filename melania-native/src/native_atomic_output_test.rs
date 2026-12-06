@@ -260,6 +260,8 @@ fn test_targets(
 pub fn with_qemu_secondary_output(
     card:&DrmDeviceFd,
     guard:&mut dyn FnMut()->Result<(),String>,
+    observe_active_disconnect:bool,
+    retain_across_disconnect:bool,
     run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use smithay::backend::{
@@ -407,6 +409,70 @@ pub fn with_qemu_secondary_output(
     verify_lower(false)?;
     println!("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_TEST_ONLY=true");
     card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,activate)?;
+    if observe_active_disconnect {
+        use std::{io::Write,time::{Duration,Instant}};
+        if retain_across_disconnect {
+            // Present the scene first and return to the exact bootstrap
+            // framebuffer. The subsequent observation is read-only.
+            run(guard)?;
+        }
+        guard()?;
+        verify_lower(true)?;
+        println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_ARMED connector={} crtc={} fb={}",
+            u32::from(secondary),u32::from(second),u32::from(fb));
+        std::io::stdout().flush()?;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let mut old_epoch_revoked=false;
+        while Instant::now()<deadline {
+            // Service the existing fail-closed seat/udev guard. After it
+            // revokes, only bounded readback is permitted on this FD.
+            if !old_epoch_revoked {
+                old_epoch_revoked=guard().is_err();
+            }
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            let observed=card.get_connector(secondary,false)?;
+            if observed.interface()!=connector::Interface::Virtual || observed.interface_id()!=2 {
+                return Err("active disconnect observer lost secondary identity".into());
+            }
+            if observed.state()==connector::State::Disconnected {
+                let (surviving,surviving_modes)=
+                    native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+                native_output_topology::verify_unchanged_scanout_epoch(
+                    &original,&original_modes,&surviving,&surviving_modes)?;
+                let crtc=card.get_crtc(second)?;
+                let plane_state=card.get_plane(plane)?;
+                let conn=card.get_connector(secondary,false)?;
+                if conn.state()!=connector::State::Disconnected {
+                    return Err("active virtual disconnect changed during readback".into());
+                }
+                // A disconnected connector can keep its old hardware
+                // assignment until the framebuffer owner releases it.
+                // Accept that exact old lease-owned route, or a full
+                // detachment, never a new/foreign scanout.
+                let owned=conn.current_encoder()==Some(*encoder) &&
+                    crtc.framebuffer()==Some(fb) && crtc.mode()==Some(mode) &&
+                    crtc.position()==(0,0) && plane_state.crtc()==Some(second) &&
+                    plane_state.framebuffer()==Some(fb);
+                let detached=conn.current_encoder().is_none() &&
+                    crtc.framebuffer().is_none() && crtc.mode().is_none() &&
+                    plane_state.crtc().is_none() && plane_state.framebuffer().is_none();
+                if !owned && !detached {
+                    return Err("active virtual disconnect changed into an unowned route".into());
+                }
+                println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_OBSERVED connector={} primary={} old_fb_bound={owned}",
+                    u32::from(secondary),u32::from(first.connector));
+                // No further modeset or flip on this lease. The fixture
+                // destroys its GBM objects and closes its libseat FD.
+                // The guest independently verifies actual detachment.
+                return Ok(());
+            }
+            if old_epoch_revoked {
+                return Err("unexpected DRM event before active connector loss".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return Err("DRM did not report active virtual connector disconnected".into());
+    }
     let work=(||->Result<(),Box<dyn Error>> {
         guard()?;
         verify_lower(true)?;

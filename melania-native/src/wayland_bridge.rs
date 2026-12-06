@@ -39,12 +39,12 @@ use smithay::{
         input::{self as libinput, DeviceCapability, Libinput},
         wayland_server::{
             backend::{ClientData,ClientId,DisconnectReason,ObjectId},
-            protocol::{wl_buffer,wl_callback::WlCallback,wl_surface::WlSurface,wl_seat,wl_output::WlOutput},
+            protocol::{wl_buffer,wl_callback::WlCallback,wl_surface::WlSurface,wl_seat,wl_output::{self,WlOutput}},
             Client, Display, DisplayHandle, Resource, ListeningSocket,
         },
     },
     utils::{DeviceFd,IsAlive,Logical, Point, Serial, Transform, SERIAL_COUNTER},
-    output::{Mode, Output, PhysicalProperties, Subpixel},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     wayland::{
         seat::WaylandFocus,
         buffer::BufferHandler,
@@ -60,6 +60,8 @@ use smithay::{
             primary_selection::{PrimarySelectionHandler,PrimarySelectionState,
                 set_primary_focus,clear_primary_selection}},
         output::{OutputHandler,OutputManagerState},
+        fractional_scale::{with_fractional_scale,FractionalScaleHandler,FractionalScaleManagerState},
+        viewporter::{ensure_viewport_valid,ViewportCachedState,ViewporterState},
         text_input::TextInputManagerState,
         session_lock::{SessionLockHandler,SessionLockManagerState,SessionLocker,LockSurface},
         input_method::{InputMethodHandler,InputMethodManagerState,
@@ -89,6 +91,8 @@ use melania_native::native_gbm_scanout::{qemu_protect_after_system_sleep,QemuSle
 use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSleepGate};
 
 use melania_native::native_frame_budget;
+use melania_native::native_surface_output_wire::NativeOutputMembership;
+use melania_native::output_scale::{OutputScale120,SurfaceOutputAssignment};
 use melania_native::continuous_kms_stream::DirectGpuUpdate;
 use melania_native::retained_gpu_layout::{GpuRect,RetainedGpuLayout};
 use melania_native::native_explicit_acquire::{WaylandAcquireGate,cancel_acquire_transaction};
@@ -275,6 +279,11 @@ struct BridgeState {
     display_handle:DisplayHandle,
     output:Output,
     output_manager:OutputManagerState,
+    // These globals are absent in the normal bridge; only the fixed-size,
+    // one-output direct SHM proof can publish a matching 150% viewport.
+    fractional_qemu:Option<(u32,FractionalScaleManagerState,ViewporterState)>,
+    verified_shm_output:Option<(u32,OutputScale120)>,
+    presented_output_membership:NativeOutputMembership,
     pixel_probe:bool,
     pixel_ready:bool,
     live_stream:bool,
@@ -990,6 +999,31 @@ impl BridgeState {
             } else if is_gpu_client && self.explicit_syncobj.is_some() {
                 return Err("explicit GPU ACK has no matching release point".into());
             }
+            if is_shm_client && is_live &&
+                self.presented_output_membership.assignment(&completed.key).is_none() {
+                if let Some((connector,scale))=self.verified_shm_output {
+                    let id=self.known_window_surfaces.id_of(&completed.key)
+                        .ok_or("lost confirmed SHM toplevel")?;
+                    if self.direct_gpu_layout.is_visible(id)==Some(true) {
+                        if self.fractional_qemu.is_some() &&
+                            (!self.direct_gpu_layout.geometry(id).is_some_and(|rect|
+                                (rect.width,rect.height)==(360,224)) ||
+                                self.presented_output_membership.mapped_count()>=2) {
+                            return Err("fractional KMS ACK geometry does not match logical role".into());
+                        }
+                        // Publish only after the actual retained SHM frame
+                        // reached the acquired output, and before its callback.
+                        self.presented_output_membership.publish_confirmed(&completed.key,
+                            SurfaceOutputAssignment {
+                                entered:vec![connector],preferred:Some((connector,scale)),
+                            })?;
+                        println!("MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot={id} connector={connector} scale120={}",scale.numerator());
+                        if self.fractional_qemu.is_some() {
+                            println!("MELANIA_NATIVE_FRACTIONAL_SHM_KMS_ENTER={id} logical=240x149 physical=360x224 scale120=180");
+                        }
+                    }
+                }
+            }
             if completed.notify_frame && is_live && !newer_gpu_update {
                 let delivered=complete_presented_frame(
                     &completed.key,(self.continuous_frame_count as u32).saturating_mul(16)
@@ -1607,6 +1641,32 @@ impl BridgeState {
             });
             pointer.frame(self);
         }
+    }
+
+    /// Fixed-size fractional fixture: retain hit testing in physical KMS
+    /// pixels but never send them as surface-local coordinates. Only
+    /// toplevels with an actual KMS receipt are eligible for pointer focus.
+    fn fractional_qemu_pointer_motion(&mut self,physical:Point<f64,Logical>,time:u32) {
+        self.pointer_position=physical;
+        let global:Point<f64,Logical>=(physical.x/1.5,physical.y/1.5).into();
+        let target=self.direct_gpu_layout.target_at(physical.x,physical.y)
+            .and_then(|(id,rect)|{
+                let surface=self.known_window_surfaces.get(id)?;
+                let connector=self.fractional_qemu.as_ref()?.0;
+                let membership=self.presented_output_membership.assignment(surface)?;
+                if !membership.entered.contains(&connector) ||
+                    (rect.width,rect.height)!=(360,224) {return None;}
+                let (x,y)=melania_native::output_scale::surface_pointer_local(
+                    (physical.x,physical.y),(rect.x,rect.y,rect.width,rect.height),(240,149))?;
+                // Smithay computes location minus focus origin before
+                // marshalling wl_pointer coordinates. Keep the global
+                // cursor in logical units and subtract exact local units.
+                Some((surface.clone(),(global.x-x,global.y-y).into()))
+            });
+        let Some(pointer)=self.seat.get_pointer() else{return;};
+        pointer.motion(self,target,&MotionEvent{location:global,serial:SERIAL_COUNTER.next_serial(),time});
+        pointer.frame(self);
+        self.delivered_motions=self.delivered_motions.saturating_add(1);
     }
 
     /// Resolve QEMU physical output coordinates to a retained client surface.
@@ -3352,6 +3412,9 @@ impl BridgeState {
 }
 impl BridgeState {
     fn retire_native_window(&mut self,surface:WlSurface){
+        if let Err(error)=self.presented_output_membership.retire_surface(&surface) {
+            eprintln!("MELANIA_NATIVE_FRACTIONAL_LEAVE_REFUSED={error}");
+        }
         self.drop_native_x11_initial_buffer(&surface);
         if self.native_x11_resize.as_ref().is_some_and(|(role,_,_)|role==&surface) {
             self.native_x11_resize=None;
@@ -3871,6 +3934,29 @@ impl CompositorHandler for BridgeState {
                         return;
                     };
                     let (width,height)=source.dimensions();
+                    if self.fractional_qemu.is_some() {
+                        let valid=with_states(surface,|states|{
+                            let viewport=*states.cached_state.get::<ViewportCachedState>().current();
+                            let (scale,transform)={
+                                let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                                let attrs=attrs.current();
+                                (attrs.buffer_scale,attrs.buffer_transform)
+                            };
+                            // Full-source viewport only. The physical
+                            // retained rect and the texture both stay
+                            // 360x224, while the client's XDG surface is
+                            // 240x149 logical at 150% (223.5 rounds up).
+                            scale==1 && transform==wl_output::Transform::Normal &&
+                                (width,height)==(360,224) && viewport.src.is_none() &&
+                                viewport.dst.is_some_and(|dst|(dst.w,dst.h)==(240,149)) &&
+                                ensure_viewport_valid(states,(width,height).into())
+                        });
+                        if !valid {
+                            buffer.release();
+                            self.continuous_submission_failure.record("fractional SHM viewport does not match the scanout scale".into());
+                            return;
+                        }
+                    }
                     if !self.persistent_gpu_resize_accepts(surface,width,height) {
                         buffer.release();
                         return;
@@ -4533,6 +4619,16 @@ impl CompositorHandler for BridgeState {
     }
 }
 impl OutputHandler for BridgeState {}
+impl FractionalScaleHandler for BridgeState {
+    fn new_fractional_scale(&mut self,surface:WlSurface) {
+        if self.fractional_qemu.is_some() && self.native_gpu_root(&surface) {
+            // An unmapped root must receive the scale before allocating
+            // its first buffer. Actual membership still waits for KMS.
+            with_states(&surface,|states|with_fractional_scale(states,|data|
+                data.set_preferred_scale(1.5)));
+        }
+    }
+}
 impl ShmHandler for BridgeState {
     fn shm_state(&self)->&ShmState {&self.shm}
 }
@@ -4717,11 +4813,19 @@ impl XdgShellHandler for BridgeState {
             // attached pixels. The Stage54 QEMU client labels them explicitly.
             self.dynamic_toplevels.push(top.clone());
         }
+        if self.fractional_qemu.is_some() {
+            with_states(top.wl_surface(),|states|with_fractional_scale(states,|data|
+                data.set_preferred_scale(1.5)));
+        }
         top.send_configure();
         self.reflow_auto_tiling();
         println!("MELANIA_NATIVE_XDG_TOPLEVEL_CONFIGURE_SENT=true");
     }
     fn new_popup(&mut self,popup:PopupSurface,positioner:PositionerState) {
+        if self.fractional_qemu.is_some() {
+            popup.send_popup_done();
+            return;
+        }
         if !self.managed_xdg_mode || !self.dynamic_window_mode {
             let _=popup.send_configure();
             return;
@@ -5202,6 +5306,8 @@ delegate_shm!(BridgeState);
 delegate_dmabuf!(BridgeState);
 delegate_drm_syncobj!(BridgeState);
 delegate_output!(BridgeState);
+smithay::delegate_fractional_scale!(BridgeState);
+smithay::delegate_viewporter!(BridgeState);
 
 fn register(state:&mut BridgeState,device:libinput::Device) {
     let caps=melania_native::input_registry::InputCapabilities{
@@ -5231,6 +5337,32 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // No physical input reaches a Wayland client after a VT/seat pause.
     if state.native_presentation_guard
         .ticket(state.lifecycle.seat_active()).is_none() {return;}
+    if state.fractional_qemu.is_some() && !state.lock_input.input_blocked() {
+        match &event {
+            InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}=>{},
+            InputEvent::PointerMotionAbsolute{event}=>{
+                if state.frame_callback_count>=12 && state.presented_output_membership.mapped_count()==2 &&
+                    state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok() {
+                    let viewport=state.direct_gpu_layout.viewport();
+                    let point=event.position_transformed(viewport.size().into());
+                    state.fractional_qemu_pointer_motion(viewport.clamp_pointer(point.x,point.y).into(),event.time_msec());
+                }
+                return;
+            },
+            InputEvent::PointerMotion{event}=>{
+                if state.frame_callback_count>=12 && state.presented_output_membership.mapped_count()==2 &&
+                    state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok() {
+                    let viewport=state.direct_gpu_layout.viewport();
+                    let (x,y)=(state.pointer_position.x+event.delta_x(),state.pointer_position.y+event.delta_y());
+                    state.fractional_qemu_pointer_motion(viewport.clamp_pointer(x,y).into(),event.time_msec());
+                }
+                return;
+            },
+            // No click, keyboard, scrolling or shortcut path is enabled for
+            // this fixed-size test. Do not mix it with the unscaled WM.
+            _=>return,
+        }
+    }
     // Do not process any application input or compositor shortcut while
     // isolated. Keep device registration events flowing for seat cleanup.
     if state.lock_input.input_blocked(){
@@ -6565,6 +6697,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         primary_selection:PrimarySelectionState::new::<BridgeState>(&handle),
         display_handle:handle.clone(),
         output_manager:OutputManagerState::new_with_xdg_output::<BridgeState>(&handle),
+        fractional_qemu:None,verified_shm_output:None,presented_output_membership:NativeOutputMembership::default(),
         output,
         pixel_probe:std::env::var("MELANIA_NATIVE_CLIENT_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),pixel_ready:false,
@@ -7280,6 +7413,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     if mode_roundtrip && (!integrated_kms || !direct_shm_only || prepared_vt_enabled) {
         return Err("retained mode receipt requires the isolated direct SHM presenter".into());
     }
+    let fractional_shm=match std::env::var("MELANIA_NATIVE_DIRECT_SHM_FRACTIONAL_QEMU").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if integrated_kms && direct_shm_only && !prepared_vt_enabled &&
+            !mode_roundtrip && boot_output_size==(1280,800) && trusted_lock_pid.is_none() &&
+            !state.lock_input_probe && !state.dynamic_xdg_resize_mode &&
+            std::env::var_os("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").is_none()=>true,
+        _=>return Err("fractional SHM requires the isolated one-output fixed-size QEMU presenter".into()),
+    };
+    let mut direct_shm_connector=None;
     if integrated_kms {
         if !session.is_active() || !state.lifecycle.seat_active() {
             return Err("cannot acquire QEMU DRM card from an inactive libseat session".into());
@@ -7317,6 +7459,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     mode_roundtrip_rx=Some((rx,[u32::from(active.connector),u32::from(active.crtc),
                         u32::from(active.original_encoder)],timing.mode));
                 }
+                direct_shm_connector=Some(u32::from(active.connector));
                 advertised_mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
                     refresh:i32::try_from(key.refresh_millihz)?};
                 state.direct_gpu_layout=RetainedGpuLayout::with_viewport(
@@ -7364,9 +7507,19 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // Create the global only after its current/preferred mode is known.
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
     state.output.change_current_state(Some(advertised_mode),Some(Transform::Normal),
-        None,Some((0,0).into()));
+        fractional_shm.then_some(Scale::Fractional(1.5)),Some((0,0).into()));
     state.output.set_preferred(advertised_mode);
     state.output.create_global::<BridgeState>(&handle);
+    if let Some(connector)=direct_shm_connector {
+        let scale=OutputScale120::new(if fractional_shm {180}else{120})
+            .map_err(|_|"invalid direct SHM scale")?;
+        state.presented_output_membership.register(connector,state.output.clone())?;
+        state.verified_shm_output=Some((connector,scale));
+        if fractional_shm {
+            state.fractional_qemu=Some((connector,FractionalScaleManagerState::new::<BridgeState>(&handle),
+                ViewporterState::new::<BridgeState>(&handle)));
+        }
+    }
     if std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") {
         if !persistent_direct || !state.persistent_gpu_resize() ||
             state.explicit_syncobj.is_some() || state.layer_pixels_mode {

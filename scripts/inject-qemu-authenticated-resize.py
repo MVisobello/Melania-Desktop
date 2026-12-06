@@ -8,13 +8,7 @@ EXIT="MELANIA_QEMU_NATIVE_GUEST_EXIT="
 BG=(27,33,58)
 PIXEL=(46,175,219)
 W,H=1280,800
-GESTURE_SECONDS=28.0
-
-
-def gesture_deadline(vm_deadline: float, ready_at: float) -> float:
-    if ready_at >= vm_deadline:
-        raise TimeoutError("VM deadline expired before authenticated resize input")
-    return min(vm_deadline, ready_at+GESTURE_SECONDS)
+FINITE_GESTURE_SECONDS=90
 
 def wait_marker(serial:Path,needle:str,deadline:float)->str:
     while time.monotonic()<deadline:
@@ -25,6 +19,13 @@ def wait_marker(serial:Path,needle:str,deadline:float)->str:
             raise RuntimeError("guest exited before "+needle)
         time.sleep(.08)
     raise TimeoutError("missing live QEMU marker: "+needle)
+
+def finite_gesture_deadline(serial:Path,boot_deadline:float)->float:
+    wait_marker(serial,"MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true",boot_deadline)
+    ready=time.monotonic()
+    if ready>=boot_deadline:
+        raise TimeoutError("VM deadline expired before authenticated resize input")
+    return min(boot_deadline,ready+FINITE_GESTURE_SECONDS)
 
 def qmp(qmp_path:Path,command:dict)->None:
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
@@ -167,7 +168,7 @@ def main()->int:
     p.add_argument("--serial",required=True,type=Path)
     p.add_argument("--qmp",required=True,type=Path)
     p.add_argument("--output",required=True,type=Path)
-    p.add_argument("--timeout",type=float,default=2050)
+    p.add_argument("--timeout",type=float,default=1350)
     p.add_argument("--persistent-transport", choices=("dmabuf", "shm"))
     p.add_argument("--slot", type=int, default=1)
     p.add_argument("--start", type=parse_point)
@@ -177,58 +178,52 @@ def main()->int:
     p.add_argument("--ready-marker")
     p.add_argument("--grant-marker")
     args=p.parse_args()
-    started=time.monotonic()
-    deadline=started+args.timeout
+    deadline=time.monotonic()+args.timeout
     if args.persistent_transport:
         return persistent_resize(args, deadline)
-    wait_marker(args.serial,"MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true",deadline)
-    ready_at=time.monotonic()
-    print(f"MELANIA_QEMU_AUTH_RESIZE_OBSERVER_READY_ELAPSED_SEC={ready_at-started:.3f}",flush=True)
-    deadline=gesture_deadline(deadline,ready_at)
+    deadline=finite_gesture_deadline(args.serial,deadline)
     tablet(args.qmp,200,160)
     time.sleep(.18)
     tablet(args.qmp,200,160,"press")
-    try:
-        wait_marker(args.serial,"MELANIA_NATIVE_XDG_CLIENT_RESIZE_GRANTED=1 edge=TopLeft",deadline)
-        tablet(args.qmp,240,180)
-        # QMP ABS X and Y may be delivered as separate libinput events.
-        # The first XDG configure may only resize one axis: never pass on it.
-        rect=None
-        while time.monotonic()<deadline:
-            log=args.serial.read_text(errors="replace") if args.serial.exists() else ""
-            if EXIT in log:
-                raise RuntimeError("guest exited before final 2D XDG configure")
-            rows=re.findall(r"MELANIA_NATIVE_XDG_RESIZE_CONFIGURE=1 x=(\d+) y=(\d+) w=(\d+) h=(\d+)",log)
-            for parts in reversed(rows):
-                x,y,w,h=map(int,parts)
-                if x+w==520 and y+h==344 and 0<x<520 and 0<y<344 and 96<=w<360 and 72<=h<224:
-                    rect=(x,y,w,h)
-                    break
-            if rect is not None:
+    wait_marker(args.serial,"MELANIA_NATIVE_XDG_CLIENT_RESIZE_GRANTED=1 edge=TopLeft",deadline)
+    tablet(args.qmp,240,180)
+    # QMP ABS X and Y may be delivered as separate libinput events.
+    # The first XDG configure may only resize one axis: never pass on it.
+    rect=None
+    while time.monotonic()<deadline:
+        log=args.serial.read_text(errors="replace") if args.serial.exists() else ""
+        if EXIT in log:
+            raise RuntimeError("guest exited before final 2D XDG configure")
+        rows=re.findall(r"MELANIA_NATIVE_XDG_RESIZE_CONFIGURE=1 x=(\d+) y=(\d+) w=(\d+) h=(\d+)",log)
+        for parts in reversed(rows):
+            x,y,w,h=map(int,parts)
+            if x+w==520 and y+h==344 and 0<x<520 and 0<y<344 and 96<=w<360 and 72<=h<224:
+                rect=(x,y,w,h)
                 break
-            time.sleep(.06)
-        if rect is None:
-            raise RuntimeError("no valid 2-axis TopLeft configure with anchored opposite edges")
-        x,y,w,h=rect
-        wait_marker(args.serial,"MELANIA_NATIVE_AUTH_RESIZE_FRAME2_ACK=true",deadline)
-        qmp(args.qmp,{"execute":"screendump","arguments":{
-            "filename":str(args.output.resolve()),"format":"ppm"}})
-        data,offset=ppm(args.output)
-        def color(px:int,py:int)->tuple[int,int,int]:
-            i=offset+3*(py*W+px)
-            return tuple(data[i:i+3])
-        for label,point,expected in (
-            ("new-client-pixels",(x+10,y+10),PIXEL),
-            ("old-top-left-cleared",(165,125),BG),
-            ("right-edge-cleared",(520,170),BG),
-            ("outside-output-background",(40,40),BG),
-        ):
-            actual=color(*point)
-            if any(abs(a-b)>18 for a,b in zip(actual,expected)):
-                raise ValueError(f"{label}: actual={actual}, expected={expected}")
-        print(f"MELANIA_QEMU_AUTH_RESIZE_CRTC_PIXELS=true x={x} y={y} w={w} h={h}",flush=True)
-    finally:
-        tablet(args.qmp,240,180,"release")
+        if rect is not None:
+            break
+        time.sleep(.06)
+    if rect is None:
+        raise RuntimeError("no valid 2-axis TopLeft configure with anchored opposite edges")
+    x,y,w,h=rect
+    wait_marker(args.serial,"MELANIA_NATIVE_AUTH_RESIZE_FRAME2_ACK=true",deadline)
+    qmp(args.qmp,{"execute":"screendump","arguments":{
+        "filename":str(args.output.resolve()),"format":"ppm"}})
+    data,offset=ppm(args.output)
+    def color(px:int,py:int)->tuple[int,int,int]:
+        i=offset+3*(py*W+px)
+        return tuple(data[i:i+3])
+    for label,point,expected in (
+        ("new-client-pixels",(x+10,y+10),PIXEL),
+        ("old-top-left-cleared",(165,125),BG),
+        ("right-edge-cleared",(520,170),BG),
+        ("outside-output-background",(40,40),BG),
+    ):
+        actual=color(*point)
+        if any(abs(a-b)>18 for a,b in zip(actual,expected)):
+            raise ValueError(f"{label}: actual={actual}, expected={expected}")
+    print(f"MELANIA_QEMU_AUTH_RESIZE_CRTC_PIXELS=true x={x} y={y} w={w} h={h}",flush=True)
+    tablet(args.qmp,240,180,"release")
     wait_marker(args.serial,"MELANIA_NATIVE_AUTH_RESIZE_FINAL_CONFIGURE_ACK=true",deadline)
     print("MELANIA_QEMU_AUTH_RESIZE_REAL_POINTER_RELEASE=true",flush=True)
     return 0

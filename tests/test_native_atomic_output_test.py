@@ -45,13 +45,47 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertIn("verify_lower(false)?", fixture[restore:])
         self.assertIn("MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU", GUEST)
 
+    def test_active_disconnect_never_modesets_after_withdrawal(self):
+        fixture = PREFLIGHT.split("pub fn with_qemu_secondary_output(", 1)[1]
+        observer = fixture.split("if observe_active_disconnect {", 1)[1].split(
+            "let work=(||", 1)[0]
+        self.assertIn("verify_lower(true)?", observer)
+        self.assertIn("verify_unchanged_scanout_epoch", observer)
+        self.assertIn("if !owned && !detached", observer)
+        self.assertNotIn(".atomic_commit(", observer)
+        self.assertNotIn(".page_flip(", observer)
+        active = GUEST.split('MELANIA_NATIVE_VM_REPLAY_ACTIVE_DISCONNECT_SCENE=YES_DISPOSABLE_QEMU', 1)[1]
+        arm = active.index('ACTIVE_VIRTUAL_DISCONNECT_ARMED')
+        held = active.index('HOTPLUG_SURVIVOR_LEASE_CLOSED', arm)
+        ensure_disabled = active.index('== disabled ]] || exit 2', held)
+        reconnect = active.index('on > "$second/status"', ensure_disabled)
+        self.assertLess(held, reconnect)
+        self.assertIn('$(cat "$second/enabled")" == enabled', active[:held])
+        self.assertIn('closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<commit&&commit<redraw_ack&&redraw_ack<done&&done<after&&after<replay', active)
+
+    def test_hotplug_replay_restarts_seat_but_preserves_owned_scene(self):
+        main = (ROOT / "melania-native/src/main.rs").read_text()
+        wrapper = main.split("fn experimental_multi_output_gbm_kms_scanout(", 1)[1].split(
+            "type QemuMultiOutputBaseline", 1
+        )[0]
+        self.assertEqual(wrapper.count("qemu_multi_output_lease_phase("), 3)
+        self.assertNotIn("LibSeatSession::new", wrapper)
+        held = wrapper.index("DISCONNECT_SCENE_HELD")
+        survivor = wrapper.index("qemu_multi_output_lease_phase(", held)
+        closed = wrapper.index("HOTPLUG_SURVIVOR_LEASE_CLOSED", survivor)
+        fresh = wrapper.index("qemu_multi_output_lease_phase(", closed)
+        self.assertLess(wrapper.index("let saved=retained_scene.clone()"), held)
+        self.assertIn('status)?.trim()!="disconnected"', wrapper[survivor:closed])
+        self.assertLess(fresh, wrapper.index("std::ptr::eq(before.pixels(),after.pixels())"))
+        self.assertLess(fresh, wrapper.index("DISCONNECT_SCENE_REPLAYED"))
+
     def test_qemu_multi_output_keeps_one_drm_master_owner_and_real_readback(self):
         main = (ROOT / "melania-native/src/main.rs").read_text()
-        probe = main.split("fn experimental_multi_output_gbm_kms_scanout(", 1)[1].split(
+        probe = main.split("fn qemu_multi_output_lease_phase(", 1)[1].split(
             "\nfn ", 1
         )[0]
         self.assertEqual(probe.count("DrmDeviceFd::new("), 1)
-        self.assertIn("card.clone(),&mut retained_scene,guard", probe)
+        self.assertIn("card.clone(),retained_scene,guard", probe)
         self.assertIn("NativeMultiOutputFlips::capture_qemu", GBM)
         source = (ROOT / "melania-native/src/native_output_dispatch.rs").read_text()
         self.assertIn("qemu_counter:false,revoked:false", source)

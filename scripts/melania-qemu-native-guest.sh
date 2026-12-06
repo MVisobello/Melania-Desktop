@@ -568,22 +568,28 @@ run_direct_shm_only_probe() (
   local server=/mnt/melania-native/melania-native
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'direct_SHM_binaries_missing'
-  local dir server_pid='' socket='' slot i window
-  local expected_size="${1:-1280x800}"
+  local dir server_pid='' client_pid='' socket='' slot i window
+  local expected_size="${1:-1280x800}" fractional="${2:-0}"
   local -a server_environment=() client_environment=()
   case "$expected_size" in
     1280x800)
-      server_environment+=(MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU) ;;
+      if [[ "$fractional" == 1 ]]; then
+        server_environment+=(MELANIA_NATIVE_DIRECT_SHM_FRACTIONAL_QEMU=YES_DISPOSABLE_QEMU)
+        client_environment+=(MELANIA_QEMU_EXPECT_SHM_FRACTIONAL=YES_DISPOSABLE_QEMU)
+      else
+        server_environment+=(MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
+      fi ;;
     1024x768)
       server_environment+=(MELANIA_NATIVE_DIRECT_SHM_ALT_MODE=1024x768_DISPOSABLE_QEMU)
       client_environment+=(MELANIA_QEMU_EXPECT_ALT_SHM_MODE=1024x768) ;;
     *) fatal 'unexpected_direct_SHM_boot_fixture' ;;
   esac
   dir="$(mktemp -d -t melania-direct-shm-XXXXXX)"
-  if [[ "$expected_size" == 1280x800 ]]; then
+  if [[ "$expected_size" == 1280x800 && "$fractional" == 0 ]]; then
     client_environment+=(MELANIA_QEMU_LIVE_MODE_CLIENT_SHM=YES_DISPOSABLE_QEMU)
   fi
   cleanup_direct_shm() {
+    [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
     [[ -z "$server_pid" ]] || kill -TERM "$server_pid" 2>/dev/null || true
     cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true
     rm -rf "$dir"
@@ -614,10 +620,42 @@ run_direct_shm_only_probe() (
   [[ -n "$socket" ]] || fatal 'direct_SHM_server_not_ready'
   # Let the bridge enter its slow wait before connecting the real client.
   sleep 1
-  MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
-  MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM WAYLAND_DISPLAY="$socket" \
-    env "${client_environment[@]}" timeout --signal=TERM --kill-after=2s 70s "$client" > "$dir/client.log" 2>&1 ||
-    fatal 'direct_SHM_Wayland_client_failed'
+  run_direct_shm_client() {
+    MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+    MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM WAYLAND_DISPLAY="$socket" \
+      env "${client_environment[@]}" timeout --signal=TERM --kill-after=2s "$1" "$client" > "$dir/client.log" 2>&1
+  }
+  if [[ "$fractional" == 1 ]]; then
+    # Relay only live receipts from the actual Wayland client; the host
+    # then injects the next virtual USB motion. A missing event cannot be
+    # replaced by a timer or guest-local synthetic coordinates.
+    local pointer_ready=0 pointer_step=0
+    relay_fractional_pointer() {
+      if ((pointer_ready==0)) && grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true' "$dir/client.log"; then
+        pointer_ready=1
+        report 'MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true'
+      fi
+      while ((pointer_step<6)) &&
+        grep -Fqx "MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP=$((pointer_step+1))" "$dir/client.log"; do
+        pointer_step=$((pointer_step+1))
+        report "MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP=$pointer_step"
+      done
+      return 0
+    }
+    run_direct_shm_client 100s &
+    client_pid=$!
+    for _ in $(seq 1 1250); do
+      relay_fractional_pointer
+      kill -0 "$client_pid" 2>/dev/null || break
+      sleep .08
+    done
+    wait "$client_pid" || fatal 'fractional_SHM_pointer_Wayland_client_failed'
+    client_pid=''
+    relay_fractional_pointer
+    ((pointer_ready==1 && pointer_step==6)) || fatal 'fractional_SHM_pointer_receipts_missing'
+  else
+    run_direct_shm_client 70s || fatal 'direct_SHM_Wayland_client_failed'
+  fi
   for _ in $(seq 1 300); do
     [[ "$(grep -c '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=' "$dir/server.log" || true)" == 2 ]] && break
     kill -0 "$server_pid" 2>/dev/null || break
@@ -655,6 +693,18 @@ run_direct_shm_only_probe() (
     grep -Fqx "MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ=$refresh" "$dir/client.log" ||
     fatal 'direct_SHM_current_Wayland_mode_does_not_match_exact_DRM_refresh'
   report "MELANIA_QEMU_DIRECT_SHM_WL_OUTPUT_DRM_REFRESH_MATCH=$refresh"
+  local connector scale120=120
+  connector="$(sed -n 's/^MELANIA_NATIVE_GPU_WAYLAND_EXACT_MODE connector=\([1-9][0-9]*\) .*/\1/p' "$dir/server.log")"
+  [[ "$connector" =~ ^[1-9][0-9]*$ ]] || fatal 'direct_SHM_no_unique_presented_connector'
+  if [[ "$fractional" == 1 ]]; then scale120=180; fi
+  for slot in 1 2; do
+    [[ "$(grep -Fxc "MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot=$slot connector=$connector scale120=$scale120" "$dir/server.log")" == 1 ]] ||
+      fatal "direct_SHM_missing_membership_for_real_connector_$slot"
+  done
+  grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true' "$dir/client.log" ||
+    fatal 'direct_SHM_output_events_missing_on_real_Wayland_connection'
+  report "MELANIA_QEMU_DIRECT_SHM_OUTPUT_MEMBERSHIP_CONFIRMED scale120=$scale120"
+
   grep -Fqx 'MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs=1' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_atomic_target_test'
   grep -Eq "^MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs=1 before=$expected_size trial=[1-9][0-9]*x[1-9][0-9]* refresh_millihz=[1-9][0-9]*$" "$dir/server.log" ||
@@ -664,7 +714,7 @@ run_direct_shm_only_probe() (
   grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$dir/server.log" ||
     fatal 'direct_SHM_missing_real_socket_readiness'
   verify_persistent_exit_order "$dir/server.log"
-  if [[ "$expected_size" == 1280x800 ]]; then
+  if [[ "$expected_size" == 1280x800 && "$fractional" == 0 ]]; then
     [[ "$(grep -Fxc 'MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2' "$dir/server.log")" == 1 ]] ||
       fatal 'direct_SHM_missing_retained_mode_frame_test'
     awk '
@@ -716,6 +766,18 @@ run_direct_shm_only_probe() (
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768' "$dir/client.log" ||
       fatal 'alternate_boot_size_not_observed_by_wayland_client'
     report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ALT_BOOT_PASS=1024x768'
+  fi
+  if [[ "$fractional" == 1 ]]; then
+    for slot in 1 2; do
+      [[ "$(grep -Fxc "MELANIA_NATIVE_FRACTIONAL_SHM_KMS_ENTER=$slot logical=240x149 physical=360x224 scale120=180" "$dir/server.log")" == 1 ]] ||
+        fatal "fractional_SHM_missing_unique_output_enter_$slot"
+    done
+    grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_TWO_PREFERENCES=180,180' "$dir/client.log" &&
+    grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12' "$dir/client.log" ||
+      fatal 'fractional_SHM_missing_confirmed_Wayland_protocol_and_scaled_buffer'
+    grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true' "$dir/client.log" ||
+      fatal 'fractional_SHM_missing_real_pointer_local_coordinates'
+    report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_FRACTIONAL_PASS=true'
   fi
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
 )
@@ -1600,6 +1662,101 @@ run_dual_output_probe() (
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
       "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'dual_output_guest_connected_inactive_baseline_missing'
+  # First, have a read-only libseat owner observe a real kernel connector
+  # transition. Its lease must close before reconnect and the KMS proof.
+  local observer watcher observer_status=0 watcher_status=0
+  MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_OBSERVE_VIRTUAL_DISCONNECT=YES_DISPOSABLE_QEMU \
+    timeout --signal=TERM --kill-after=3s 16s "$binary" \
+      --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 &
+  observer=$!
+  (
+    for _ in $(seq 1 100); do
+      if grep -Eq '^MELANIA_NATIVE_VIRTUAL_DISCONNECT_ARMED connector=[0-9]+$' "$log"; then
+        printf '%s\n' off > "$second/status" || exit 1
+        [[ "$(cat "$second/status")" == disconnected &&
+           "$(cat "$second/enabled")" == disabled ]]
+        exit $?
+      fi
+      sleep .1
+    done
+    exit 1
+  ) &
+  watcher=$!
+  wait "$watcher" || watcher_status=$?
+  wait "$observer" || observer_status=$?
+  cat "$log"
+  ((watcher_status==0 && observer_status==0)) ||
+    fatal "dual_output_virtual_disconnect_observer_${observer_status}_${watcher_status}"
+  [[ "$(grep -Ec '^MELANIA_NATIVE_VIRTUAL_DISCONNECT_OBSERVED connector=[0-9]+ primary=[0-9]+$' "$log")" == 1 &&
+     "$(grep -Fxc 'MELANIA_NATIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true' "$log")" == 1 ]] ||
+    fatal 'dual_output_virtual_disconnect_verified_receipt_missing'
+  printf '%s\n' on > "$second/status" || fatal 'dual_output_virtual_reconnect_failed'
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
+     "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_virtual_reconnect_baseline_missing'
+  # Repeat with Virtual-2 genuinely scanning out an owned framebuffer.
+  # Do not restore/reuse that old lease after the connector disappears.
+  observer_status=0
+  watcher_status=0
+  MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_OBSERVE_ACTIVE_DISCONNECT=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_REPLAY_ACTIVE_DISCONNECT_SCENE=YES_DISPOSABLE_QEMU \
+    timeout --signal=TERM --kill-after=3s 24s "$binary" \
+      --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 &
+  observer=$!
+  (
+    for _ in $(seq 1 100); do
+      if grep -Eq '^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_ARMED connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$' "$log"; then
+        [[ "$(cat "$second/enabled")" == enabled ]] || exit 1
+        printf '%s\n' off > "$second/status" || exit 1
+        [[ "$(cat "$second/status")" == disconnected ]] || exit 1
+        break
+      fi
+      sleep .1
+    done
+    for _ in $(seq 1 80); do
+      if grep -Fqx 'MELANIA_NATIVE_HOTPLUG_SURVIVOR_LEASE_CLOSED=true' "$log"; then
+        [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
+           "$(cat "$second/enabled")" == disabled ]] || exit 2
+        printf '%s\n' on > "$second/status" || exit 3
+        exit 0
+      fi
+      sleep .1
+    done
+    exit 1
+  ) &
+  watcher=$!
+  wait "$watcher" || watcher_status=$?
+  wait "$observer" || observer_status=$?
+  cat "$log"
+  ((watcher_status==0 && observer_status==0)) ||
+    fatal "dual_output_active_disconnect_observer_${observer_status}_${watcher_status}"
+  [[ "$(grep -Ec '^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_OBSERVED connector=[0-9]+ primary=[0-9]+ old_fb_bound=(true|false)$' "$log")" == 1 &&
+     "$(grep -Fxc 'MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true' "$log")" == 1 ]] ||
+    fatal 'dual_output_active_disconnect_verified_receipt_missing'
+  # Both independent scanout passes must be on the process that held
+  # the old scene. The guest supplies no pixels or retained state.
+  awk '
+    /^MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs=2$/ { if (!armed) before=NR; else after=NR }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_ARMED / { armed=NR }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_OBSERVED / { loss=NR }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true$/ { closed=NR }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD / { held=NR; original=$3 }
+    /^MELANIA_NATIVE_HOTPLUG_SURVIVOR_SCANOUT_ACK / { scan=NR }
+    /^MELANIA_NATIVE_CONFIRMED_OUTPUT_SCENE generation=1 outputs=1 head=[0-9]+ scale120=120$/ { if (scan&&!survivor) handoff=NR }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_CLIENT_SHM / { shm=NR; first_surface=$4 }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_WITHDRAWN surface=[0-9]+ scale120=120$/ { withdraw=NR; withdrawn_surface=$2 }
+    /^MELANIA_NATIVE_HOTPLUG_SURVIVOR_LEASE_CLOSED=true$/ { survivor=NR }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_RECONNECTED surface=[0-9]+ scale120=180$/ { reconnect=NR; reconnect_surface=$2 }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface=[0-9]+$/ { commit=NR; commit_surface=$2 }
+    /^MELANIA_NATIVE_HOTPLUG_CLIENT_REDRAW_KMS_ACK connector=[0-9]+ fb=framebuffer::Handle\([0-9]+\) generation=2$/ { redraw_ack=NR }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_DONE surface=[0-9]+ generation=2$/ { done=NR; done_surface=$2 }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED / { replay=NR; recovered=$3 }
+    END { exit !(shm&&shm<before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<commit&&commit<redraw_ack&&redraw_ack<done&&done<after&&after<replay&&first_surface==withdrawn_surface&&withdrawn_surface==reconnect_surface&&reconnect_surface==commit_surface&&commit_surface==done_surface&&original==recovered) }
+  ' "$log" || fatal 'dual_output_same_process_scene_replay_missing'
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
+     "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_active_reconnect_baseline_missing'
   local status=0
   MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_VM_MULTI_OUTPUT_REACQUIRE=YES_DISPOSABLE_QEMU \
@@ -1621,6 +1778,13 @@ run_dual_output_probe() (
   [[ "$(grep -Ec '^MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector=[0-9]+ scale120=120 ' "$log")" == 5 &&
      "$(grep -Ec '^MELANIA_NATIVE_MULTI_OUTPUT_SCANOUT_PIXELS connector=[0-9]+ scale120=180 ' "$log")" == 7 ]] ||
     fatal 'dual_output_scanout_pixel_evidence_missing'
+  [[ "$(grep -Ec '^MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation=[0-9]+ head=[0-9]+ scale120=120 entered=2$' "$log")" == 1 &&
+     "$(grep -Ec '^MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation=[0-9]+ head=[0-9]+ scale120=180 entered=2$' "$log")" == 1 &&
+     "$(grep -Ec '^MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation=[0-9]+ head=[0-9]+ scale120=180 entered=1$' "$log")" == 5 ]] ||
+    fatal 'dual_output_confirmed_window_scale_assignment_missing'
+  [[ "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_ACK connector=[0-9]+ ' "$log")" == 4 &&
+     "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_GPU_PASS surviving=[0-9]+ withdrawn=[0-9]+$' "$log")" == 2 ]] ||
+    fatal 'dual_output_retained_logical_withdrawal_scanout_missing'
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
   restored=1
   for _ in $(seq 1 100); do
@@ -1658,7 +1822,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
-      "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ]]; then
+      "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
+      "${1:-}" == --direct-shm-fractional ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -1676,6 +1841,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
+  elif [[ "$1" == --direct-shm-fractional ]]; then
+    run_direct_shm_only_probe 1280x800 1
   elif [[ "$1" == --direct-shm-alt-boot ]]; then
     run_direct_shm_only_probe 1024x768
   elif [[ "$1" == --direct-shm-only ]]; then
