@@ -178,7 +178,22 @@ fn preflight_qemu_live_scene(
     }
     guard()?;
     if roundtrip {
-        crate::native_atomic_output_test::qemu_live_scene_roundtrip(card,&targets,&desired,&mut guard)?;
+        if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(card,&targets,&desired,&mut guard) {
+            // Dropping a framebuffer still scanned out can issue RMFB
+            // and disable that CRTC. On uncertain ownership, don't let
+            // the disposable fixture remove its candidates while this
+            // process is unwinding. The fatal fixture exit closes the
+            // lease and releases its bounded GBM resources.
+            let restored=guard().is_ok() &&
+                crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)
+                    .is_ok_and(|(current,current_timings)|
+                        crate::native_output_topology::verify_unchanged_scanout_epoch(
+                            &topology,&timings,&current,&current_timings).is_ok());
+            if !restored {
+                std::mem::forget(resources);
+            }
+            return Err(error);
+        }
     }
     guard()?;
     drop(resources);
