@@ -1080,6 +1080,8 @@ pub struct QemuAuthenticatedWake<'a> {
     pub live:&'a crate::retained_gpu_layout::RetainedGpuLayout,
 }
 
+pub const QEMU_AUTH_WAKE_STREAM_FRAMES:u32=8;
+
 /// The bridge provides the scoped SHM update and an independent observer
 /// that must sample the new CRTC front before the client callback is sent.
 pub type QemuWakeRedraw<'a> = dyn FnMut(u64,crate::owned_shm::RetainedShmPixels,
@@ -1152,7 +1154,7 @@ pub fn qemu_replay_after_authenticated_sleep(
                 _=>return Err("wake authentication denied".into()),
             }
         };
-        let snapshot={
+        let mut snapshot={
             let cache=cache.lock().map_err(|_|"wake recovery backing poisoned")?;
             gate.begin_confirmed_scene_replay(&mut supervisor,auth,&lease,eligible(),topology,
                 &cache,live,scene).map_err(|e|format!("wake scene admission: {e:?}"))?;
@@ -1198,17 +1200,27 @@ pub fn qemu_replay_after_authenticated_sleep(
             Ok(())
         };
         let mut current=back.target;
-        let redraw_target=protected.original_fb;
+        let mut count=0u32;
+        let mut last_vblank=None::<u32>;
         let mut redraw=|slot,pixels:crate::owned_shm::RetainedShmPixels,
                         capture:&mut dyn FnMut()->Result<(),Box<dyn Error>>|
         ->Result<(),Box<dyn Error>> {
             use rustix::event::{poll,PollFd,PollFlags};
-            if current!=back.target ||
+            if count>=QEMU_AUTH_WAKE_STREAM_FRAMES ||
                !gate.permits_replayed_input(&lease,eligible(),topology) ||
                !back.events.ready_for_first_wake_flip(protected.crtc) {
                 return Err("scoped wake redraw requires an idle authenticated front".into());
             }
             verify(current)?;
+            // Select the inactive BO from verified kernel state, not from
+            // an assumed parity or a submitted-but-unconfirmed flip.
+            let (redraw_target,redraw_buffer)=if current==back.target {
+                (protected.original_fb,&mut *back.redraw_buffer)
+            } else if current==protected.original_fb {
+                (back.target,&mut *back.buffer)
+            } else {
+                return Err("scoped wake stream lost both owned framebuffer handles".into());
+            };
             let previous=snapshot.get(slot).filter(|window|window.visible)
                 .ok_or("redraw role was not part of the authenticated scene")?;
             let update=pixels.into_owned_pixels();
@@ -1226,7 +1238,7 @@ pub fn qemu_replay_after_authenticated_sleep(
                     width:w.rect.width as u32,height:w.rect.height as u32})
             }).collect::<Result<Vec<_>,_>>()?;
             {
-                let mut target=back.renderer.bind(back.redraw_buffer)?;
+                let mut target=back.renderer.bind(redraw_buffer)?;
                 let mut frame=back.renderer.render(&mut target,size.into(),Transform::Normal)?;
                 frame.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),&[Rectangle::from_size(size.into())])?;
                 draw_logical_output_scene(&mut frame,output,&windows)?;
@@ -1241,12 +1253,20 @@ pub fn qemu_replay_after_authenticated_sleep(
             let vblank=crate::native_drm_flip::wait_for_kms_page_flip_routed(
                 card,protected.crtc,Duration::from_secs(2),back.events)?;
             verify(redraw_target)?;
+            if last_vblank.is_some_and(|last| !(1..(1u32<<31)).contains(&vblank.wrapping_sub(last))) {
+                return Err("wake stream DRM event did not advance".into());
+            }
+            let previous_fb=current;
             current=redraw_target;
-            println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_FLIP connector={} crtc={} old_fb={} fb={} vblank={vblank}",
-                u32::from(protected.connector),u32::from(protected.crtc),
-                u32::from(back.target),u32::from(redraw_target));
+            println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_FLIP frame={} connector={} crtc={} old_fb={} fb={} vblank={vblank}",
+                count+1,u32::from(protected.connector),u32::from(protected.crtc),
+                u32::from(previous_fb),u32::from(redraw_target));
             capture()?;
-            verify(current)
+            verify(current)?;
+            snapshot=next;
+            last_vblank=Some(vblank);
+            count+=1;
+            Ok(())
         };
         let result=observe(&mut redraw);
         if result.is_err() {back.events.revoke();}

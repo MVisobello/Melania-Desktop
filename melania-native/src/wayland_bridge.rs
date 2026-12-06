@@ -6429,28 +6429,33 @@ fn probe_qemu_authenticated_wake_redraw(
     }
     state.qemu_wake_frame=Some(QemuWakeFrameSlot{role,size:(rect.width,rect.height),
         frame:None,failed:false});
+    use melania_native::native_gbm_scanout::QEMU_AUTH_WAKE_STREAM_FRAMES;
     let started=Instant::now();
     let result=(||->Result<(),Box<dyn Error>>{
-        while ready(state) && started.elapsed()<Duration::from_secs(5) {
+        let mut completed=0u32;
+        while ready(state) && started.elapsed()<Duration::from_secs(24) {
             // No listener accept or input dispatch. The known client may
-            // submit one SHM commit; the ordinary renderer remains revoked.
+            // have exactly one pending SHM commit at a time; the ordinary
+            // renderer remains revoked throughout.
             display.dispatch_clients(state)?;
             let slot=state.qemu_wake_frame.as_mut().ok_or("wake redraw slot disappeared")?;
             if slot.failed || !slot.role.is_alive() {return Err("unexpected wake redraw request".into());}
             if let Some(frame)=slot.frame.take() {
                 if !ready(state) {return Err("seat lost before scoped wake redraw".into());}
-                redraw(*id,frame.pixels,&mut ||wait_for_qemu_wake_capture(b'R',"AUTH_REDRAW"))?;
+                let stage=format!("AUTH_REDRAW_{}",completed+1);
+                redraw(*id,frame.pixels,&mut ||wait_for_qemu_wake_capture(b'R',&stage))?;
                 if !ready(state) {return Err("seat lost before wake callback".into());}
                 frame.buffer.release();
                 frame.callback.done(started.elapsed().as_millis() as u32);
                 display.flush_clients()?;
-                println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=true");
+                completed+=1;
+                println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE={completed}");
                 std::io::stdout().flush()?;
-                return Ok(());
+                if completed==QEMU_AUTH_WAKE_STREAM_FRAMES {return Ok(());}
             }
             std::thread::park_timeout(Duration::from_millis(10));
         }
-        Err("no exact scoped client SHM commit after wake input".into())
+        Err("scoped client SHM stream did not finish on the verified wake lease".into())
     })();
     state.qemu_wake_frame=None;
     result
