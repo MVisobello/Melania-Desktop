@@ -32,17 +32,17 @@ class DynamicPointerObserverBudget(unittest.TestCase):
             self.assertIsNotNone(match,path)
             budget=re.search(r"--timeout (\d+)",match.group("args"))
             self.assertIsNotNone(budget,path)
-            self.assertEqual(int(budget.group(1)),2050,path)
-        self.assertIn('timeout --signal=TERM --kill-after=10s 2050s',HOST)
+            self.assertEqual(int(budget.group(1)),2350,path)
+        self.assertIn('timeout --signal=TERM --kill-after=10s 2350s',HOST)
     def test_post_ready_drag_deadline_is_short_but_not_anchored_to_boot(self):
         module=runpy.run_path(str(ROOT/"scripts/inject-qemu-dynamic-pointer.py"))
         with patch.object(module["time"],"monotonic",return_value=1720):
-            self.assertEqual(module["gesture_deadline"](2050),1750)
-        with patch.object(module["time"],"monotonic",return_value=2036):
-            self.assertEqual(module["gesture_deadline"](2050),2050)
-        with patch.object(module["time"],"monotonic",return_value=2050):
+            self.assertEqual(module["gesture_deadline"](2350),1750)
+        with patch.object(module["time"],"monotonic",return_value=2336):
+            self.assertEqual(module["gesture_deadline"](2350),2350)
+        with patch.object(module["time"],"monotonic",return_value=2350):
             with self.assertRaises(TimeoutError):
-                module["gesture_deadline"](2050)
+                module["gesture_deadline"](2350)
 
     def test_late_edge_drop_and_alt_tab_input_still_observe_first_frame(self):
         for script in ("inject-qemu-edge-drop.py", "inject-qemu-alt-tab.py"):

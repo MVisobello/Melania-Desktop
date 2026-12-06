@@ -303,7 +303,7 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         self.assertTrue(any("POPUP_DONE" in call.args[1] for call in proof))
         self.assertEqual([call.args[2] for call in captures.call_args_list],[True,False])
         self.assertEqual([call.args[3] for call in captures.call_args_list],[2055,2057])
-        self.assertIn('--timeout 2050 > "$report/qmp-real-xdg-popup.log"',HOST)
+        self.assertIn('--timeout 2350 > "$report/qmp-real-xdg-popup.log"',HOST)
 
     def test_failed_popup_input_proof_releases_held_devices(self):
         fn=runpy.run_path(str(ROOT/"scripts/capture-qemu-real-xdg-popup.py"))["main"]
