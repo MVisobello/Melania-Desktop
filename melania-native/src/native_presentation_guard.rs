@@ -94,6 +94,15 @@ impl NativePresentationGuard {
         Ok(protected)
     }
 
+    /// Reacquisition for the disposable authenticated-wake presenter.
+    /// The caller's live Wayland guard remains revoked.
+    pub(crate) fn qemu_replay_successor(&self, verified:bool)->Result<Self,PresentationError> {
+        if self.protected_only {return Err(PresentationError::AlreadyStarted);}
+        let mut local=Self{phase:self.phase,epoch:self.epoch,owner:self.owner,protected_only:false};
+        local.arm_fresh_lease(verified)?;
+        Ok(local)
+    }
+
     pub fn phase(&self)->PresentationPhase {self.phase}
 
     /// A seat pause or libinput resume failure invalidates every outstanding

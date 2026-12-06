@@ -73,6 +73,7 @@ pub struct QemuProtectedWakeTarget {
     epoch: SleepEpoch,
     lease: PresentationToken,
     output: u32,
+    replay_crtc: Option<u32>,
 }
 
 impl QemuProtectedWakeTarget {
@@ -81,13 +82,17 @@ impl QemuProtectedWakeTarget {
     /// Only the KMS-side verified receipt may consume this. Never use as
     /// a way to issue an authentication-capable or normal presentation token.
     pub(crate) fn complete_verified(
-        self,gate:&mut SystemSleepGate,observed_connector:u32,
+        self,gate:&mut SystemSleepGate,observed_connector:u32,observed_crtc:u32,
     )->Result<bool,SleepGateError> {
         if self.output!=observed_connector {return Err(SleepGateError::UnexpectedOutput);}
         if gate.epoch!=self.epoch {return Err(SleepGateError::StaleEpoch);}
-        if self.lease.normal_generation().is_some() ||
-           !matches!(gate.phase,Phase::NeedCoverage{layout:None,..}) {
-            return Err(SleepGateError::WrongPhase);
+        match (&gate.phase,self.replay_crtc,self.lease.normal_generation()) {
+            (Phase::NeedCoverage{layout:None,..},None,None)=>{},
+            (Phase::NeedCoverage{layout:Some(layout),..},Some(crtc),Some(_))
+                if crtc==observed_crtc && layout.routes.len()==1 &&
+                    layout.routes[0].connector.get()==observed_connector &&
+                    layout.routes[0].crtc.get()==observed_crtc=>{},
+            _=>return Err(SleepGateError::WrongPhase),
         }
         gate.confirmed_protected_output(self.epoch,self.lease,observed_connector)
     }
@@ -246,7 +251,21 @@ impl SystemSleepGate {
             .map_err(|_|SleepGateError::StaleLease)?;
         self.fresh_lease(epoch,&local,seat_active,&[output])?;
         let lease=local.ticket(seat_active).ok_or(SleepGateError::StaleLease)?;
-        Ok(QemuProtectedWakeTarget{epoch,lease,output})
+        Ok(QemuProtectedWakeTarget{epoch,lease,output,replay_crtc:None})
+    }
+
+    /// A separate experiment may request normal-scene replay, but the
+    /// new local lease still starts in NeedCoverage, never authenticated.
+    pub(crate) fn qemu_fresh_authenticated_wake(
+        &mut self,epoch:SleepEpoch,revoked:&NativePresentationGuard,seat_active:bool,
+        topology:NonZeroU64,route:Route,
+    )->Result<(NativePresentationGuard,QemuProtectedWakeTarget),SleepGateError> {
+        let local=revoked.qemu_replay_successor(seat_active)
+            .map_err(|_|SleepGateError::StaleLease)?;
+        self.fresh_replay_lease(epoch,&local,seat_active,topology,&[route])?;
+        let lease=local.ticket(seat_active).ok_or(SleepGateError::StaleLease)?;
+        Ok((local,QemuProtectedWakeTarget{epoch,lease,output:route.connector.get(),
+            replay_crtc:Some(route.crtc.get())}))
     }
 
     /// Accept only a trusted, protected KMS receipt on the fresh route.
@@ -624,7 +643,7 @@ mod tests {
         assert_eq!(gate.fresh_replay_lease(epoch,&protected,true,NonZeroU64::MIN,&outputs()),
             Err(SleepGateError::StaleLease));
         let target=gate.qemu_fresh_protected_lease(epoch,&owner,true,19).unwrap();
-        assert_eq!(target.complete_verified(&mut gate,19),Ok(true));
+        assert_eq!(target.complete_verified(&mut gate,19,40),Ok(true));
         assert_eq!(gate.wake_auth_scope(&protected,true,NonZeroU64::MIN),Err(SleepGateError::WrongPhase));
         assert!(!gate.permits_replayed_input(&protected,true,NonZeroU64::MIN));
     }
@@ -637,7 +656,7 @@ mod tests {
         gate.resumed(epoch,None).unwrap();
         owner.revoke();
         let target=gate.qemu_fresh_protected_lease(epoch,&owner,true,19).unwrap();
-        assert_eq!(target.complete_verified(&mut gate,45),Err(SleepGateError::UnexpectedOutput));
+        assert_eq!(target.complete_verified(&mut gate,45,40),Err(SleepGateError::UnexpectedOutput));
         assert!(!gate.allows_ordinary_input());
 
         let (mut owner,old)=leased();
@@ -652,9 +671,35 @@ mod tests {
         foreign.resumed(foreign_epoch,None).unwrap();
         other.revoke();
         let real=foreign.qemu_fresh_protected_lease(foreign_epoch,&other,true,19).unwrap();
-        assert_eq!(target.complete_verified(&mut foreign,19),Err(SleepGateError::StaleLease));
-        assert_eq!(real.complete_verified(&mut foreign,19),Ok(true));
+        assert_eq!(target.complete_verified(&mut foreign,19,40),Err(SleepGateError::StaleLease));
+        assert_eq!(real.complete_verified(&mut foreign,19,40),Ok(true));
         assert!(!foreign.allows_ordinary_input());
+    }
+
+    #[test]
+    fn normal_replay_scope_needs_bound_protected_crtc_and_keeps_old_guard_revoked() {
+        let start=|| {
+            let (mut owner,old)=leased();
+            let mut gate=SystemSleepGate::default();
+            let epoch=gate.preparing(old,None).unwrap();
+            gate.resumed(epoch,None).unwrap();
+            owner.revoke();
+            (gate,owner,epoch)
+        };
+        let topology=NonZeroU64::MIN;
+        let route=outputs()[0];
+        let (mut gate,owner,epoch)=start();
+        let (isolated,target)=gate.qemu_fresh_authenticated_wake(epoch,&owner,true,topology,route).unwrap();
+        assert_eq!(target.complete_verified(&mut gate,19,82),Err(SleepGateError::WrongPhase));
+        assert_eq!(gate.wake_auth_scope(&isolated,true,topology),Err(SleepGateError::WrongPhase));
+
+        let (mut gate,owner,epoch)=start();
+        let (isolated,target)=gate.qemu_fresh_authenticated_wake(epoch,&owner,true,topology,route).unwrap();
+        assert_eq!(target.complete_verified(&mut gate,19,81),Ok(true));
+        assert!(gate.wake_auth_scope(&isolated,true,topology).is_ok());
+        assert!(!gate.permits_replayed_input(&isolated,true,topology));
+        assert!(owner.permanently_revoked());
+        assert!(owner.ticket(true).is_none());
     }
 
     #[test]
