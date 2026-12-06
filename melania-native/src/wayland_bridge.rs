@@ -92,7 +92,7 @@ use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSlee
 
 use melania_native::native_frame_budget;
 use melania_native::native_surface_output_wire::NativeOutputMembership;
-use melania_native::output_scale::{OutputScale120,SurfaceOutputAssignment};
+use melania_native::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput,SurfaceOutputAssignment};
 use melania_native::continuous_kms_stream::DirectGpuUpdate;
 use melania_native::retained_gpu_layout::{GpuRect,RetainedGpuLayout};
 use melania_native::native_explicit_acquire::{WaylandAcquireGate,cancel_acquire_transaction};
@@ -204,6 +204,87 @@ struct QemuWakeFrameSlot {
     failed:bool,
 }
 
+/// Geometry and Wayland role selected on submission, never inferred
+/// later from pointer motion or the compositor's mutable scene.
+struct DirectOutputMembershipUpdate {
+    role:WlSurface,
+    slot:u64,
+    assignment:SurfaceOutputAssignment,
+    client_buffer:bool,
+    first:bool,
+}
+
+struct DirectOutputLayout {
+    layout:ScaledDesktopLayout,
+    // Existing single-CRTC QEMU backend arranges physical-pixel windows.
+    // The logical multi-output presenter does not apply this conversion.
+    legacy_physical_scale:Option<OutputScale120>,
+}
+
+impl DirectOutputLayout {
+    fn assignment(&self,rect:GpuRect,previous:Option<u32>)->Result<SurfaceOutputAssignment,&'static str> {
+        let (x,y,w,h)=if let Some(scale)=self.legacy_physical_scale {
+            let [output]=self.layout.outputs() else {
+                return Err("physical-pixel direct placement requires exactly one output");
+            };
+            if (output.logical_x,output.logical_y)!=(0,0) || output.scale!=scale {
+                return Err("physical-pixel direct placement does not match the output origin or scale");
+            }
+            if rect.width<=0 || rect.height<=0 {return Err("invalid direct placement size");}
+            let project=|origin:i32,size:i32,extent:u32|->Result<Option<(i32,u32)>,&'static str> {
+                let left=i64::from(origin).max(0);
+                let right=(i64::from(origin)+i64::from(size)).min(i64::from(extent));
+                if left>=right {return Ok(None);}
+                let head=scale.physical_to_logical(left as f64).ok_or("invalid physical origin")?.floor();
+                let end=scale.physical_to_logical(right as f64).ok_or("invalid physical edge")?.ceil();
+                Ok(Some((head as i32,(end-head) as u32)))
+            };
+            let Some((x,w))=project(rect.x,rect.width,output.physical_width)? else {
+                return Ok(SurfaceOutputAssignment::default());
+            };
+            let Some((y,h))=project(rect.y,rect.height,output.physical_height)? else {
+                return Ok(SurfaceOutputAssignment::default());
+            };
+            (x,y,w,h)
+        } else {
+            (rect.x,rect.y,u32::try_from(rect.width).map_err(|_|"invalid logical width")?,
+                u32::try_from(rect.height).map_err(|_|"invalid logical height")?)
+        };
+        Ok(self.layout.surface_output_assignment(x,y,w,h,previous))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_output_layout_uses_committed_logical_geometry_at_a_mixed_scale_seam() {
+    let one=OutputScale120::new(120).unwrap();
+    let fractional=OutputScale120::new(180).unwrap();
+    let left=ScaledOutput{id:36,logical_x:0,logical_y:0,
+        physical_width:800,physical_height:600,scale:one};
+    let right=ScaledOutput{id:43,logical_x:800,logical_y:0,
+        physical_width:1200,physical_height:900,scale:fractional};
+    let mut layout=ScaledDesktopLayout::default();
+    layout.reconfigure(vec![right,left]).unwrap();
+    let mut direct=DirectOutputLayout{layout,legacy_physical_scale:None};
+    let spanning=GpuRect{x:790,y:10,width:20,height:30};
+    let route=direct.assignment(spanning,Some(43)).unwrap();
+    assert_eq!(route.entered,[36,43]);
+    assert_eq!(route.preferred,Some((43,fractional)));
+    let moved=direct.assignment(GpuRect{x:810,..spanning},Some(36)).unwrap();
+    assert_eq!(moved.entered,[43]);
+    assert_eq!(moved.preferred,Some((43,fractional)));
+    direct.legacy_physical_scale=Some(fractional);
+    assert!(direct.assignment(spanning,None).is_err());
+    let single=ScaledOutput{id:43,logical_x:0,physical_width:1280,..right};
+    direct.layout.reconfigure(vec![single]).unwrap();
+    let at_last_pixel=GpuRect{x:1279,y:0,width:1,height:1};
+    assert_eq!(direct.assignment(at_last_pixel,None).unwrap().entered,[43]);
+    assert!(direct.assignment(GpuRect{x:1280,..at_last_pixel},None).unwrap().entered.is_empty());
+}
+
+type ContinuousFlight=(PlannedSceneFrame,Vec<(WlSurface,wl_buffer::WlBuffer)>,
+    Option<DirectOutputMembershipUpdate>);
+
 struct BridgeState {
     qemu_wake_frame:Option<QemuWakeFrameSlot>,
     prepared_vt:PreparedVt,
@@ -282,7 +363,7 @@ struct BridgeState {
     // These globals are absent in the normal bridge; only the fixed-size,
     // one-output direct SHM proof can publish a matching 150% viewport.
     fractional_qemu:Option<(u32,FractionalScaleManagerState,ViewporterState)>,
-    verified_shm_output:Option<(u32,OutputScale120)>,
+    verified_shm_outputs:Option<DirectOutputLayout>,
     presented_output_membership:NativeOutputMembership,
     pixel_probe:bool,
     pixel_ready:bool,
@@ -301,7 +382,7 @@ struct BridgeState {
     persistent_shutdown_signal:Arc<AtomicBool>,
     continuous_worker:Option<ContinuousKmsWorker>,
     // Keep one pending wl_shm buffer per real client surface, not globally.
-    continuous_inflight:Option<(PlannedSceneFrame,Vec<(WlSurface,wl_buffer::WlBuffer)>)>,
+    continuous_inflight:Option<ContinuousFlight>,
     // Stage89: the token is minted at worker enqueue time. A frame ACK
     // after libseat/VT revocation must never release clients or callbacks.
     continuous_presentation_token:Option<PresentationToken>,
@@ -549,6 +630,54 @@ impl BridgeState {
         self.persistent_shutdown_requested || self.persistent_shutdown_signal.load(Ordering::Relaxed)
     }
 
+    fn stage_direct_output_membership(&self,slot:u64,update:&DirectGpuUpdate)
+        ->Result<Option<DirectOutputMembershipUpdate>,Box<dyn Error>> {
+        let Some(outputs)=self.verified_shm_outputs.as_ref() else {return Ok(None);};
+        let client_buffer=matches!(update,DirectGpuUpdate::Shm(_)|DirectGpuUpdate::ShmResize{..});
+        if !client_buffer && !matches!(update,DirectGpuUpdate::Move{..}|DirectGpuUpdate::Visibility{..}) {
+            return Ok(None);
+        }
+        let Some(role)=self.known_window_surfaces.get(slot) else {return Ok(None);};
+        let before=self.presented_output_membership.assignment(role);
+        if !client_buffer && before.is_none() {return Ok(None);}
+        let rect=self.direct_gpu_layout.geometry(slot).ok_or("missing submitted direct SHM placement")?;
+        let assignment=if self.direct_gpu_layout.is_visible(slot)==Some(true) {
+            outputs.assignment(rect,before.and_then(|route|route.preferred.map(|(head,_)|head)))?
+        } else { SurfaceOutputAssignment::default() };
+        if before==Some(&assignment) || (before.is_none() && assignment.entered.is_empty()) {
+            return Ok(None);
+        }
+        if before.is_none() && self.fractional_qemu.is_some() &&
+            ((rect.width,rect.height)!=(360,224) || self.presented_output_membership.mapped_count()>=2) {
+            return Err("fractional SHM submission geometry does not match the fixed viewport".into());
+        }
+        Ok(Some(DirectOutputMembershipUpdate{
+            role:role.clone(),slot,assignment,client_buffer,first:before.is_none(),
+        }))
+    }
+
+    fn publish_direct_output_membership(&mut self,update:DirectOutputMembershipUpdate)
+        ->Result<(),Box<dyn Error>> {
+        if self.known_window_surfaces.get(update.slot)!=Some(&update.role) || !update.role.is_alive() {
+            // Legitimate closing of a role while its old frame was in flight
+            // never grants membership to a replacement or dead object.
+            return Ok(());
+        }
+        let preferred=update.assignment.preferred;
+        let heads=update.assignment.entered.len();
+        self.presented_output_membership.publish_confirmed(&update.role,update.assignment)?;
+        let slot=update.slot;
+        println!("MELANIA_NATIVE_DIRECT_SHM_MEMBERSHIP_ACK slot={slot} heads={heads}");
+        if update.first {
+            let (connector,scale)=preferred.ok_or("first presented SHM membership has no head")?;
+            println!("MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot={slot} connector={connector} scale120={}",scale.numerator());
+            if self.fractional_qemu.is_some() {
+                println!("MELANIA_NATIVE_FRACTIONAL_SHM_KMS_ENTER={slot} logical=240x149 physical=360x224 scale120=180");
+            }
+        }
+        Ok(())
+    }
+
     fn try_submit_continuous_frame(&mut self)->Result<(),Box<dyn Error>> {
         if !self.continuous_kms_mode || self.continuous_inflight.is_some()
             || self.persistent_stop_pending() {
@@ -716,6 +845,7 @@ impl BridgeState {
             let mode_ready=self.native_x11_mode_pending.as_ref().is_some_and(|(id,target,_,_)|
                 *id==slot && self.direct_gpu_layout.geometry(slot)==Some(*target) &&
                 matches!(&dmabuf,DirectGpuUpdate::Move{..}|DirectGpuUpdate::Resize{..}|DirectGpuUpdate::ShmResize{..}));
+            let output_update=self.stage_direct_output_membership(slot,&dmabuf)?;
             let sent=self.direct_gpu_sender.as_ref().is_some_and(|sender|
                 sender.try_send((planned,slot,dmabuf)).is_ok());
             if !sent {
@@ -730,7 +860,7 @@ impl BridgeState {
             }
             self.continuous_presentation_token=Some(presentation_token);
             self.continuous_inflight=Some((
-                planned,self.continuous_client_ledger.take_for_presentation()
+                planned,self.continuous_client_ledger.take_for_presentation(),output_update
             ));
             self.direct_gpu_removal_inflight=if removal {Some(slot)} else {None};
             self.direct_gpu_move_inflight=movement;
@@ -779,7 +909,7 @@ impl BridgeState {
         }
         self.continuous_presentation_token=Some(presentation_token);
         self.continuous_inflight=Some((
-            planned,self.continuous_client_ledger.take_for_presentation()
+            planned,self.continuous_client_ledger.take_for_presentation(),None
         ));
         println!("MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED={} generation={}",
                  planned.ticket.sequence,planned.generation);
@@ -801,7 +931,7 @@ impl BridgeState {
             Ok(None)=>return Ok(()),
             Err(error)=>return Err(format!("continuous KMS worker disconnected: {error}").into()),
         };
-        let (planned,clients)=self.continuous_inflight.take()
+        let (planned,clients,mut output_update)=self.continuous_inflight.take()
             .ok_or("continuous KMS reply with no pending frame")?;
         let ticket=self.continuous_presentation_token.take()
             .ok_or("continuous KMS reply without a seat presentation token")?;
@@ -936,6 +1066,11 @@ impl BridgeState {
             self.continuous_close_frame_presented=true;
             println!("MELANIA_NATIVE_CONTINUOUS_CLOSE_FRAME13_CALLBACK=true");
         }
+        // A move/hide/show does not own a client buffer. Its membership
+        // still changes only on the matching visible KMS scene ticket.
+        if output_update.as_ref().is_some_and(|update|!update.client_buffer) {
+            self.publish_direct_output_membership(output_update.take().expect("checked scene update"))?;
+        }
         // Each surface is independently eligible for a callback. Newer
         // commits of A must not starve an already presented B.
         for completed in self.continuous_client_ledger.acknowledged(clients) {
@@ -999,30 +1134,8 @@ impl BridgeState {
             } else if is_gpu_client && self.explicit_syncobj.is_some() {
                 return Err("explicit GPU ACK has no matching release point".into());
             }
-            if is_shm_client && is_live &&
-                self.presented_output_membership.assignment(&completed.key).is_none() {
-                if let Some((connector,scale))=self.verified_shm_output {
-                    let id=self.known_window_surfaces.id_of(&completed.key)
-                        .ok_or("lost confirmed SHM toplevel")?;
-                    if self.direct_gpu_layout.is_visible(id)==Some(true) {
-                        if self.fractional_qemu.is_some() &&
-                            (!self.direct_gpu_layout.geometry(id).is_some_and(|rect|
-                                (rect.width,rect.height)==(360,224)) ||
-                                self.presented_output_membership.mapped_count()>=2) {
-                            return Err("fractional KMS ACK geometry does not match logical role".into());
-                        }
-                        // Publish only after the actual retained SHM frame
-                        // reached the acquired output, and before its callback.
-                        self.presented_output_membership.publish_confirmed(&completed.key,
-                            SurfaceOutputAssignment {
-                                entered:vec![connector],preferred:Some((connector,scale)),
-                            })?;
-                        println!("MELANIA_NATIVE_DIRECT_SHM_OUTPUT_ENTER slot={id} connector={connector} scale120={}",scale.numerator());
-                        if self.fractional_qemu.is_some() {
-                            println!("MELANIA_NATIVE_FRACTIONAL_SHM_KMS_ENTER={id} logical=240x149 physical=360x224 scale120=180");
-                        }
-                    }
-                }
+            if is_shm_client && output_update.as_ref().is_some_and(|update|update.role==completed.key) {
+                self.publish_direct_output_membership(output_update.take().expect("checked SHM update"))?;
             }
             if completed.notify_frame && is_live && !newer_gpu_update {
                 let delivered=complete_presented_frame(
@@ -1035,6 +1148,9 @@ impl BridgeState {
                 println!("MELANIA_NATIVE_CLIENT_DMABUF_KMS_ACKED={}",
                          self.continuous_frame_count);
             }
+        }
+        if output_update.is_some() {
+            return Err("confirmed direct SHM output update has no matching client receipt".into());
         }
         if self.gpu_resize_probe() && self.continuous_frame_count>=20 {
             if u64::from(self.frame_callback_count)!=self.continuous_frame_count-7 ||
@@ -6697,7 +6813,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         primary_selection:PrimarySelectionState::new::<BridgeState>(&handle),
         display_handle:handle.clone(),
         output_manager:OutputManagerState::new_with_xdg_output::<BridgeState>(&handle),
-        fractional_qemu:None,verified_shm_output:None,presented_output_membership:NativeOutputMembership::default(),
+        fractional_qemu:None,verified_shm_outputs:None,presented_output_membership:NativeOutputMembership::default(),
         output,
         pixel_probe:std::env::var("MELANIA_NATIVE_CLIENT_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),pixel_ready:false,
@@ -6961,10 +7077,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     PreparedVt::Armed if pending_vt_loss &&
                         state.continuous_client_ledger.waiting_len()==0 &&
                         state.continuous_frame_count==1 && state.frame_callback_count==1 &&
-                        state.continuous_inflight.as_ref().is_some_and(|(_,clients)|
+                        state.continuous_inflight.as_ref().is_some_and(|(_,clients,_)|
                             clients.len()==1 && state.known_window_surfaces.get(1)==Some(&clients[0].0))=>
                     {
-                        let (_,mut clients)=state.continuous_inflight.take().expect("checked one pending SHM client");
+                        let (_,mut clients,_)=state.continuous_inflight.take().expect("checked one pending SHM client");
                         state.vt_pending_shm=clients.pop();
                         println!("MELANIA_NATIVE_PENDING_VT_PAUSE_OBSERVED=true");
                         PreparedVt::PendingRevoked
@@ -7514,7 +7630,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let scale=OutputScale120::new(if fractional_shm {180}else{120})
             .map_err(|_|"invalid direct SHM scale")?;
         state.presented_output_membership.register(connector,state.output.clone())?;
-        state.verified_shm_output=Some((connector,scale));
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(vec![ScaledOutput{
+            id:connector,logical_x:0,logical_y:0,
+            physical_width:u32::try_from(advertised_mode.size.w)?,
+            physical_height:u32::try_from(advertised_mode.size.h)?,scale,
+        }]).map_err(|error|format!("invalid verified direct SHM output layout: {error:?}"))?;
+        state.verified_shm_outputs=Some(DirectOutputLayout{layout,legacy_physical_scale:Some(scale)});
         if fractional_shm {
             state.fractional_qemu=Some((connector,FractionalScaleManagerState::new::<BridgeState>(&handle),
                 ViewporterState::new::<BridgeState>(&handle)));
@@ -8211,7 +8333,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         .ok_or("missing inflight B surface for candidate")?;
                     if state.continuous_frame_count!=1 ||
                         state.continuous_presentation_token!=Some(epoch) ||
-                        state.continuous_inflight.as_ref().is_none_or(|(_,clients)|
+                        state.continuous_inflight.as_ref().is_none_or(|(_,clients,_)|
                             !clients.iter().any(|(surface,_)|surface==&role)) {
                         return Err("candidate receipt without a matching in-flight B frame".into());
                     }
