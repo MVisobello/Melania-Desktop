@@ -58,7 +58,9 @@ struct Client {
     viewporter:Option<wp_viewporter::WpViewporter>,
     fractions:[u32;2],
     fractional_probe:bool,
-    scaled_enter:[u32;2],
+    verify_output_membership:bool,
+    output_enters:[u32;2],
+    output_enter_error:bool,
     integer_output_scale:Option<i32>,
     fractional_pointer_started:bool,
     fractional_pointer_step:u8,
@@ -306,9 +308,15 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
     fn event(state:&mut Self,surface:&wl_surface::WlSurface,event:wl_surface::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>){
         if let wl_surface::Event::Enter{output}=event {
-            if state.fractional_probe && state.output.as_ref()==Some(&output) {
+            if state.verify_output_membership {
                 for (i,key) in [&state.first_surface,&state.second_surface].into_iter().enumerate() {
-                    if key.as_ref()==Some(surface) {state.scaled_enter[i]+=1;}
+                    if key.as_ref()==Some(surface) {
+                        if state.output.as_ref()!=Some(&output) || state.output_enters[i]!=0 ||
+                            state.frame_done_count!=i as u32 || state.buffer_released {
+                            state.output_enter_error=true;
+                        }
+                        state.output_enters[i]+=1;
+                    }
                 }
             }
         }
@@ -451,6 +459,7 @@ fn main()->Result<(),Box<dyn Error>> {
     let _registry=connection.display().get_registry(&qh,());
     let mut state=Client::default();
     let direct_shm_only=std::env::var("MELANIA_QEMU_EXPECT_SHM_ONLY_GPU").as_deref()==Ok("YES_QEMU_VM");
+    state.verify_output_membership=direct_shm_only;
     state.alternate_output=match std::env::var("MELANIA_QEMU_EXPECT_ALT_SHM_MODE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("1024x768") if direct_shm_only=>true,
@@ -511,8 +520,9 @@ fn main()->Result<(),Box<dyn Error>> {
         Some(state.seat.as_ref().ok_or("real wl_seat required for diagnostic pointer")?
             .get_pointer(&qh,()))
     }else{None};
-    if state.fractional_probe && state.integer_output_scale!=Some(2) {
-        return Err("wl_output did not advertise its integer fallback for 150%".into());
+    if state.verify_output_membership &&
+        state.integer_output_scale!=Some(if state.fractional_probe {2}else{1}) {
+        return Err("wl_output did not advertise the expected integer scale".into());
     }
     let compositor=state.compositor.take().ok_or("wl_compositor missing")?;
     let wm=state.wm.take().ok_or("xdg_wm_base missing")?;
@@ -558,9 +568,12 @@ fn main()->Result<(),Box<dyn Error>> {
         if state.xdg_acked {break;}
     }
     if !state.xdg_acked {return Err("second xdg configure not received".into());}
+    if state.verify_output_membership && (state.output_enters!=[0,0] || state.output_enter_error) {
+        return Err("unbuffered xdg role acquired output membership before presentation".into());
+    }
     if state.fractional_probe {
-        if state.fractions!=[180,180] || state.scaled_enter!=[0,0] {
-            return Err("expected fractional recommendation before buffer and enter only after presentation".into());
+        if state.fractions!=[180,180] {
+            return Err("expected fractional recommendation before first buffer".into());
         }
         println!("MELANIA_QEMU_FRACTIONAL_SHM_TWO_PREFERENCES=180,180");
     }
@@ -758,8 +771,9 @@ fn main()->Result<(),Box<dyn Error>> {
         if state.frame_done_count!=index {
             return Err("duplicate or premature Wayland callback in two-window mode".into());
         }
-        if state.fractional_probe && state.scaled_enter!=(if index==1 {[1,0]} else {[1,1]}) {
-            return Err("scaled Wayland buffer callback did not follow unique output enter".into());
+        if state.verify_output_membership &&
+            (state.output_enter_error || state.output_enters!=(if index==1 {[1,0]} else {[1,1]})) {
+            return Err("Wayland buffer callback did not follow unique verified output enter".into());
         }
         if state.live_mode_client_shm &&
             (state.live_mode_error || (index==2 && (!candidate_sent || !state.live_mode_frame_done || state.live_mode_phase!=2))) {
@@ -1039,6 +1053,7 @@ fn main()->Result<(),Box<dyn Error>> {
             return Err("SHM-only GPU session advertised DMA-BUF during presentation".into());
         }
         println!("MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true");
+        println!("MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true");
     }
     if state.fractional_probe {
         println!("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12");
