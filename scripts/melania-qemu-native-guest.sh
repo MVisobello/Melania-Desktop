@@ -1793,9 +1793,44 @@ print(("MELANIA_QEMU_XDG_LIVE_MODE_PRIVATE_IPC_PASS" if is_live
 PY_DUAL_PREVIEW
 }
 
+
+# Host these real Settings widgets in Xvfb; no third toplevel is added to
+# the native worker and the test never substitutes an emulated display IPC.
+probe_two_head_gtk_mode() {
+  local log="$1" endpoint='' binary=/mnt/melania-native/melania-gtk-display-fixture
+  [[ -x "$binary" ]] || fatal 'gtk_display_fixture_binary_missing'
+  for _ in $(seq 1 400); do
+    endpoint="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET=//p' "$log" | head -n 1)"
+    [[ -n "$endpoint" ]] && break
+    sleep .05
+  done
+  [[ -n "$endpoint" && -S "$endpoint" ]] || fatal 'gtk_display_fixture_endpoint_missing'
+  MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
+    timeout --signal=TERM --kill-after=3s 30s xvfb-run -a "$binary" --ignored --exact \
+      qemu_display_fixture::gtk_settings_keeps_live_native_display --nocapture
+}
+
+run_gtk_display_probe() (
+  local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
+  [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'gtk_display_fixture_one_head_baseline_missing'
+  trap 'printf "%s\n" detect > "$second/status" || true' EXIT
+  printf '%s\n' on > "$second/status"
+  [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'gtk_display_fixture_second_virtual_output_missing'
+  run_native_xdg_multihead_shm_probe 0 2 gtk
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'gtk_display_fixture_console_not_restored'
+  printf '%s\n' detect > "$second/status"
+  [[ "$(cat "$second/status")" == disconnected ]] || fatal 'gtk_display_fixture_connector_not_restored'
+  report 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_PASS=true'
+)
+
 run_native_xdg_multihead_shm_probe() (
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
-  local mode_control=live
+  local mode_control=live driver="${3:-ipc}"
   local -a server_environment=() client_environment=()
   if [[ "$manual" == 1 ]]; then
     [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_revert_fixture_scope_conflict'
@@ -1880,7 +1915,13 @@ run_native_xdg_multihead_shm_probe() (
       fatal 'native_xdg_multihead_logical_pointer_missing'
     ((done==1)) || report "${prefix}LOGICAL_COORDS=true"
   else
-    probe_two_head_private_mode "$dir/server.log" "$mode_control" >"$dir/mode-control.log" 2>&1 &
+    if [[ "$driver" == gtk ]]; then
+      [[ "$mode_control" == live-keep ]] || fatal 'gtk_display_invalid_fixture_scope'
+      probe_two_head_gtk_mode "$dir/server.log" >"$dir/mode-control.log" 2>&1 &
+    else
+      [[ "$driver" == ipc ]] || fatal 'native_xdg_multihead_invalid_fixture_driver'
+      probe_two_head_private_mode "$dir/server.log" "$mode_control" >"$dir/mode-control.log" 2>&1 &
+    fi
     control_pid=$!
     local live_code=0 control_code=0
     run_native_xdg_multihead_client || live_code=$?
@@ -1888,13 +1929,20 @@ run_native_xdg_multihead_shm_probe() (
     control_pid=''
     cat "$dir/mode-control.log"
     ((live_code==0 && control_code==0)) || fatal "native_xdg_multihead_live_client_or_control_failed_${live_code}_${control_code}"
-    grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_PRIVATE_IPC_PASS=true' "$dir/mode-control.log" &&
-      grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true' "$dir/server.log" ||
+    grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true' "$dir/server.log" ||
       fatal 'native_xdg_multihead_live_worker_request_missing'
+    if [[ "$driver" == gtk ]]; then
+      grep -Fqx 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_TRY=true' "$dir/mode-control.log" &&
+        grep -Fqx 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEEP=true' "$dir/mode-control.log" ||
+        fatal 'gtk_display_fixture_actions_not_verified'
+    else
+      grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_PRIVATE_IPC_PASS=true' "$dir/mode-control.log" ||
+        fatal 'native_xdg_multihead_live_private_ipc_missing'
+    fi
     if [[ "$manual" == 1 ]]; then
       grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true' "$dir/mode-control.log" ||
         fatal 'native_xdg_multihead_no_authenticated_manual_revert'
-    elif [[ "$manual" == 2 ]]; then
+    elif [[ "$manual" == 2 && "$driver" == ipc ]]; then
       grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_KEEP_PASS=true' "$dir/mode-control.log" &&
         grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_KEEP_IDLE_REPLAY_REJECTED=true' "$dir/mode-control.log" ||
         fatal 'native_xdg_multihead_no_authenticated_manual_keep'
@@ -2259,7 +2307,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
-      "${1:-}" == --dual-output-only ||
+      "${1:-}" == --gtk-display-only || "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
@@ -2279,6 +2327,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   elif [[ "$1" == --idle-vt-only ]]; then
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
+  elif [[ "$1" == --gtk-display-only ]]; then
+    run_gtk_display_probe
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
   elif [[ "$1" == --direct-shm-fractional ]]; then

@@ -5,6 +5,8 @@ mod settings_async;
 mod connectivity_controls;
 mod display_controls;
 mod display_preview;
+#[cfg(test)]
+mod qemu_display_fixture;
 mod display_catalog;
 mod xfce_catalog;
 mod xfce_defaults;
