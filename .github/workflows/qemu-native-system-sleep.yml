@@ -11,6 +11,8 @@ on:
       - melania-native/src/bin/melania-native-sleep-evidence.rs
       - scripts/run-qemu-native-sleep-evidence.sh
       - scripts/wake-qemu-native-sleep.py
+      - scripts/qemu-wake-ordinary-account.py
+      - melania-native/auth/pam-verifier.c
       - tests/test_qemu_native_sleep.py
       - .github/workflows/qemu-native-system-sleep.yml
   workflow_dispatch:
@@ -35,13 +37,19 @@ jobs:
         # comparison; it is not evidence of a working protected scanout.
         source: ${{ fromJSON(inputs.legacy_noble_bridge && '["kernel","logind","bridge"]' || '["kernel","logind"]') }}
         image: [noble]
+        wake: [disabled]
         include:
           # Compare the same strict pixel proof on a guest with the
           # upstream virtio-gpu suspend/resume hooks.
           - source: bridge
             image: forky
+            wake: disabled
+          - source: bridge
+            image: forky
+            wake: authenticated
           - source: logind
             image: forky
+            wake: disabled
     # Both Forky guests stopped logging at ACPI S3 entry on QEMU 8.2, even
     # without a compositor. Compare with the maintained newer QEMU/OVMF
     # packages while leaving the Noble controls on their original host.
@@ -73,10 +81,11 @@ jobs:
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-system-sleep
           MELANIA_QEMU_SLEEP_SOURCE: ${{ matrix.source }}
           MELANIA_QEMU_SLEEP_IMAGE: ${{ matrix.image }}
+          MELANIA_QEMU_SLEEP_AUTH: ${{ matrix.wake }}
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-${{ matrix.source }}-${{ matrix.image }}-suspend-evidence
+          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake == 'authenticated' && '-authenticated' || '' }}-suspend-evidence
           path: reports/qemu-system-sleep/
           if-no-files-found: warn

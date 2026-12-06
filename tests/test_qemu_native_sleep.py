@@ -102,6 +102,60 @@ class GuestReceiptTests(unittest.TestCase):
                     [line.replace(old, new) for line in lines], require_bridge=True)
 
 
+    def test_authenticated_receipt_requires_both_observer_barriers(self):
+        bridge = [
+            "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=1",
+            "MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true",
+            "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2",
+            "MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true",
+            "MELANIA_NATIVE_SLEEP_RESTORED_ROUTE_WITH_DRM_MASTER=true",
+            "MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true",
+            "MELANIA_NATIVE_SLEEP_RETAINED_SHM_STAGED=2",
+            "MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true",
+            "MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=4000000000",
+            "MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector=36",
+            "MELANIA_NATIVE_SLEEP_PROTECTED_FLIP_RECEIPT connector=36 crtc=39 old_fb=40 fb=41 vblank=0",
+            "MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector=36",
+            "MELANIA_NATIVE_SLEEP_PROTECTED_RECEIPT_CONSUMED=true",
+            "MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true",
+            "MELANIA_NATIVE_SLEEP_AUTH_PROTECTED_READY=true",
+            "MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
+            "MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true",
+            "MELANIA_NATIVE_SLEEP_AUTH_SCENE_PRESENTED=true",
+            "MELANIA_NATIVE_SLEEP_AUTH_SCENE_AWAITING_QMP=true",
+            "MELANIA_NATIVE_SLEEP_AUTH_SCENE_QMP_CAPTURE_CONFIRMED=true",
+            "MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true",
+            "MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
+        ]
+        lines = (RECEIPT[:1] + bridge + RECEIPT[2:4] +
+                 ["MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true"] + RECEIPT[4:])
+        self.assertTrue(wake.guest_receipt_complete(lines, require_bridge=True, require_authenticated=True))
+        self.assertFalse(wake.guest_receipt_complete(lines, require_bridge=True))
+        for marker in bridge[14:20]:
+            self.assertFalse(wake.guest_receipt_complete(
+                [line for line in lines if line != marker], require_bridge=True,
+                require_authenticated=True,
+            ))
+        i = lines.index("MELANIA_NATIVE_SLEEP_AUTH_SCENE_PRESENTED=true")
+        lines[i-1], lines[i] = lines[i], lines[i-1]
+        with self.assertRaises(RuntimeError):
+            wake.guest_receipt_complete(lines, require_bridge=True, require_authenticated=True)
+
+    def test_authenticated_ppm_requires_both_window_samples_and_background(self):
+        header = b"P6\n1280 800\n255\n"
+        pixels = bytearray(1280*800*3)
+        samples = ((340,232,(47,71,68)), (830,302,(64,102,111)), (20,20,(27,33,58)))
+        for x,y,rgb in samples:
+            i=3*(1280*y+x)
+            pixels[i:i+3] = bytes(rgb)
+        wake.require_authenticated_ppm(header + pixels)
+        for x,y,_ in samples:
+            bad = bytearray(pixels)
+            i=3*(1280*y+x)
+            bad[i:i+3] = bytes(3)
+            with self.assertRaises(ValueError):
+                wake.require_authenticated_ppm(header + bad)
+
     def test_protected_ppm_must_be_full_size_and_all_visible_pixels_black(self):
         image = b"P6\n1280 800\n255\n" + bytes(1280 * 800 * 3)
         wake.require_all_black_ppm(image)

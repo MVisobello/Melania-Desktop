@@ -42,6 +42,7 @@ PROTECTED_FLIP_RECEIPT = (
 
 def guest_receipt_complete(
     lines: list[str], require_logind: bool = False, require_bridge: bool = False,
+    require_authenticated: bool = False,
 ) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
@@ -50,6 +51,20 @@ def guest_receipt_complete(
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=")
            and line != "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0" for line in lines):
         raise RuntimeError("guest suspend probe exited unsuccessfully")
+    if require_authenticated and not require_bridge:
+        raise ValueError("authenticated capture requires the bridge")
+    wake_proof = (
+        r"MELANIA_NATIVE_SLEEP_AUTH_PROTECTED_READY=true",
+        r"MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
+        r"MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true",
+        r"MELANIA_NATIVE_SLEEP_AUTH_SCENE_PRESENTED=true",
+        r"MELANIA_NATIVE_SLEEP_AUTH_SCENE_AWAITING_QMP=true",
+        r"MELANIA_NATIVE_SLEEP_AUTH_SCENE_QMP_CAPTURE_CONFIRMED=true",
+    ) if require_authenticated else (
+        r"MELANIA_NATIVE_SLEEP_PROTECTED_RETAINED_SHM_MATCHED=2",
+        r"MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
+        r"MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true",
+    )
     patterns = (
         r"MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true",
         *((
@@ -68,15 +83,13 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_SLEEP_RETAINED_SHM_STAGED=2",
             r"MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true",
             r"MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=([0-9]+)",
-            r"MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true",
+            *((r"MELANIA_NATIVE_SLEEP_FRESH_PROTECTED_LEASE=true",) if not require_authenticated else ()),
             r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=1 connector=[1-9][0-9]*",
             PROTECTED_FLIP_RECEIPT,
             r"MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector=[1-9][0-9]*",
             r"MELANIA_NATIVE_SLEEP_PROTECTED_RECEIPT_CONSUMED=true",
             r"MELANIA_NATIVE_SLEEP_PROTECTED_COVERAGE_WITHOUT_UNLOCK=true",
-            r"MELANIA_NATIVE_SLEEP_PROTECTED_RETAINED_SHM_MATCHED=2",
-            r"MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
-            r"MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true",
+            *wake_proof,
             r"MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true",
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
         ) if require_bridge else (r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",)),
@@ -112,12 +125,13 @@ def guest_receipt_complete(
 
 def wait_for_guest_receipt(
     path: Path, deadline: float, require_logind: bool, require_bridge: bool,
+    require_authenticated: bool = False,
 ) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
         # Never decide on a marker that is still being written.
         lines = serial[:serial.rfind("\n") + 1].splitlines()
-        if guest_receipt_complete(lines, require_logind, require_bridge):
+        if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -130,6 +144,63 @@ def require_all_black_ppm(data: bytes) -> None:
     pixels = memoryview(data)[header.end():]
     if len(pixels) != 1280 * 800 * 3 or any(pixels):
         raise ValueError("QMP protected scanout has missing or non-black visible pixels")
+
+
+def require_authenticated_ppm(data: bytes) -> None:
+    header = re.match(rb"P6\s+(1280)\s+(800)\s+255\s", data)
+    if not header:
+        raise ValueError("authenticated QMP scanout is not a 1280x800 PPM")
+    pixels = memoryview(data)[header.end():]
+    if len(pixels) != 1280 * 800 * 3:
+        raise ValueError("authenticated QMP scanout has missing pixels")
+    # Same ordinary Wayland client commits as the pre-sleep GPU pair:
+    # independently sample the interior of both windows and background.
+    for x, y, expected in ((340,232,(47,71,68)), (830,302,(64,102,111)), (20,20,(27,33,58))):
+        offset = 3 * (1280 * y + x)
+        actual = tuple(pixels[offset:offset+3])
+        if any(abs(a-b) > 4 for a,b in zip(actual,expected)):
+            raise ValueError(f"authenticated wake pixel at ({x},{y}) is {actual}, expected {expected}")
+
+
+def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path) -> None:
+    deadline = time.monotonic() + 16
+    while time.monotonic() < deadline:
+        lines = serial.read_text(errors="replace").splitlines()
+        if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=",
+                                "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=")) for line in lines):
+            raise RuntimeError("guest ended before independent authenticated scene capture")
+        if "MELANIA_NATIVE_SLEEP_AUTH_SCENE_AWAITING_QMP=true" in lines:
+            break
+        time.sleep(0.10)
+    else:
+        raise TimeoutError("guest did not hold the authenticated scene for QMP")
+    if barrier.parent != qmp_path.parent or not barrier.is_socket():
+        raise RuntimeError("missing private authenticated capture barrier socket")
+    for attempt in range(10):
+        qmp(qmp_path, "screendump", {
+            "filename": str(output), "format": "ppm", "device": "sleep-gpu", "head": 0,
+        })
+        try:
+            require_authenticated_ppm(output.read_bytes())
+            break
+        except ValueError:
+            if attempt == 9:
+                raise
+            time.sleep(0.10)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        conn.connect(str(barrier))
+        conn.sendall(b"A")
+        ack_deadline = time.monotonic() + 4
+        while time.monotonic() < ack_deadline:
+            if "MELANIA_NATIVE_SLEEP_AUTH_SCENE_QMP_CAPTURE_CONFIRMED=true" in serial.read_text(
+                errors="replace"
+            ).splitlines():
+                break
+            time.sleep(0.08)
+        else:
+            raise TimeoutError("guest did not acknowledge the authenticated screenshot")
+    print("MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true", flush=True)
 
 
 def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path) -> None:
@@ -185,9 +256,12 @@ def main() -> None:
     proof = parser.add_mutually_exclusive_group()
     proof.add_argument("--require-logind", action="store_true")
     proof.add_argument("--require-bridge", action="store_true")
+    parser.add_argument("--require-authenticated", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
     args = parser.parse_args()
+    if args.require_authenticated and not args.require_bridge:
+        parser.error("authenticated proof requires the screen bridge")
     if args.require_bridge != (args.screen_socket is not None and args.screen_report is not None):
         parser.error("bridge proof requires both protected screenshot flags")
     if os.environ.get("MELANIA_QEMU_NATIVE_VM") != "YES_DISPOSABLE_QEMU":
@@ -245,7 +319,11 @@ def main() -> None:
     if args.require_bridge:
         capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
                                args.screen_report.resolve() / "protected-wake.ppm")
-    wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind, args.require_bridge)
+    if args.require_authenticated:
+        capture_authenticated_crtc(args.qmp,args.serial,args.screen_socket,
+                                   args.screen_report.resolve() / "authenticated-wake.ppm")
+    wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
+                           args.require_bridge, args.require_authenticated)
     if state() != "running":
         raise RuntimeError("guest no longer running after suspend receipt")
     # ACPI S5 is a separate capability: this fixture measures S3 only.

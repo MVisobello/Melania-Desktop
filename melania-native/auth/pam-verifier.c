@@ -16,6 +16,15 @@
 #define SERVICE "melania-native-lock"
 #define LIMIT 512
 
+// A disposable guest build can identify the rejected stage during
+// provisioning. Never print PAM text, input, names or environment data.
+#ifdef MELANIA_PAM_FIXTURE_DIAGNOSTICS
+#include <stdio.h>
+#define FIXTURE_STAGE(s) fputs("MELANIA_PAM_FIXTURE_STAGE=" s "\n", stderr)
+#else
+#define FIXTURE_STAGE(s) ((void)0)
+#endif
+
 struct credential {
     char text[LIMIT + 1];
     size_t size;
@@ -111,14 +120,18 @@ static bool verify(const char *user, struct credential *secret) {
     bool profile = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
                    st.st_uid == 0 && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
     if (fd >= 0) close(fd);
-    if (!profile) return false;
+    if (!profile) { FIXTURE_STAGE("profile"); return false; }
     int status = pam_start(SERVICE, user, &conv, &pam);
 #endif
-    if (status != PAM_SUCCESS || pam == NULL) return false;
+    if (status != PAM_SUCCESS || pam == NULL) { FIXTURE_STAGE("start"); return false; }
     status = pam_authenticate(pam, PAM_DISALLOW_NULL_AUTHTOK);
+    if (status != PAM_SUCCESS) FIXTURE_STAGE("authenticate");
     if (status == PAM_SUCCESS && (!secret->answered || !same_user(pam, user)))
         status = PAM_AUTH_ERR;
-    if (status == PAM_SUCCESS) status = pam_acct_mgmt(pam, PAM_DISALLOW_NULL_AUTHTOK);
+    if (status == PAM_SUCCESS) {
+        status = pam_acct_mgmt(pam, PAM_DISALLOW_NULL_AUTHTOK);
+        if (status != PAM_SUCCESS) FIXTURE_STAGE("account");
+    }
     if (status == PAM_SUCCESS && !same_user(pam, user)) status = PAM_AUTH_ERR;
     const bool success = status == PAM_SUCCESS;
     return pam_end(pam, status) == PAM_SUCCESS && success;
@@ -130,15 +143,17 @@ int main(int argc, char **argv) {
     // supervisor must spawn this under the locked session's ordinary UID.
     const uid_t uid = getuid();
     if (argc != 1 || uid == 0 || uid != geteuid() || getgid() != getegid() ||
-        isatty(STDIN_FILENO) || prctl(PR_SET_DUMPABLE, 0) != 0) return 1;
+        isatty(STDIN_FILENO) || prctl(PR_SET_DUMPABLE, 0) != 0) { FIXTURE_STAGE("identity"); return 1; }
 
     struct passwd entry, *resolved = NULL;
     char account[16384];
     if (getpwuid_r(uid, &entry, account, sizeof account, &resolved) != 0 ||
-        resolved == NULL || entry.pw_uid != uid || entry.pw_name[0] == '\0') return 1;
+        resolved == NULL || entry.pw_uid != uid || entry.pw_name[0] == '\0') { FIXTURE_STAGE("lookup"); return 1; }
 
     struct credential secret = {0};
-    const bool success = request(&secret) && verify(entry.pw_name, &secret);
+    const bool framed = request(&secret);
+    if (!framed) FIXTURE_STAGE("frame");
+    const bool success = framed && verify(entry.pw_name, &secret);
     explicit_bzero(&secret, sizeof secret);
     // No password, PAM prompt or status detail is printed. The exit code
     // is not a desktop unlock receipt; no live compositor consumes it.
