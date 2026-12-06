@@ -316,6 +316,7 @@ if [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
 fi
 if [[ "$guest_arg" == --native-xwayland-multihead ]]; then
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_DISTINCT_CRTC_COLORS=true' "$observer_log"
+  grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_REAL_MOVE_RESIZE=true' "$observer_log"
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_CLIPBOARD_BIDIRECTIONAL=true' "$observer_log"
 fi
 echo 'MELANIA_QEMU_FOCUSED_DIRECT_GPU_RESULT=PASS'

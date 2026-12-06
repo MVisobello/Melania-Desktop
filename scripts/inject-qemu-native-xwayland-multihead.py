@@ -19,7 +19,7 @@ WAYLAND = (31, 135, 204)
 LEFT_POINT, RIGHT_POINT = (225, 175), (710, 240)
 
 
-def click(socket: Path, head: int, point: tuple[int, int]) -> None:
+def position(socket: Path, head: int, point: tuple[int, int]) -> None:
     x, y = point
     if head == 1:
         x += MODES[0][0]
@@ -29,10 +29,18 @@ def click(socket: Path, head: int, point: tuple[int, int]) -> None:
         {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / (w - 1))}},
         {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / (h - 1))}},
     ])
-    time.sleep(0.20)
-    for down in (True, False):
-        events(socket, [{"type": "btn", "data": {"button": "left", "down": down}}])
-        time.sleep(0.20)
+    time.sleep(0.15)
+
+
+def left(socket: Path, down: bool) -> None:
+    events(socket, [{"type": "btn", "data": {"button": "left", "down": down}}])
+    time.sleep(0.15)
+
+
+def click(socket: Path, head: int, point: tuple[int, int]) -> None:
+    position(socket, head, point)
+    left(socket, True)
+    left(socket, False)
 
 
 def verify_head(socket: Path, output: Path, head: int, point: tuple[int, int],
@@ -98,9 +106,38 @@ def main() -> None:
     click(args.qmp, 0, LEFT_POINT)
     press(args.qmp, "f7")
     ack("MELANIA_QEMU_CLIP_X11_PEER_BYTES_VERIFIED=true")
+    press(args.qmp, "f9")
+    ack("MELANIA_QEMU_X11_MULTIHEAD_MOVE_ARMED=true")
+    position(args.qmp, 0, LEFT_POINT)
+    left(args.qmp, True)
+    ack("MELANIA_QEMU_X11_MULTIHEAD_MOVE_REQUEST=true")
+    ack("MELANIA_NATIVE_X11_GRAB_GRANTED=1 kind=Move")
+    # Keep the button held while sampling both actual outputs. The X11
+    # origin moves from (160,120) to (1490,120), which is (210,120) on head 1.
+    position(args.qmp, 1, (275, 175))
+    native_x11 = (250, 178)
+    wait_head(args.qmp, args.output.with_name("native-xwayland-head0-moved.ppm"), 0, LEFT_POINT, BACKGROUND)
+    wait_head(args.qmp, args.output.with_name("native-xwayland-head1-moved.ppm"), 1, native_x11, X11)
+    left(args.qmp, False)
+    click(args.qmp, 1, native_x11)
+    press(args.qmp, "f10")
+    ack("MELANIA_QEMU_X11_MULTIHEAD_RESIZE_ARMED=true")
+    position(args.qmp, 1, (483, 293))
+    left(args.qmp, True)
+    ack("MELANIA_QEMU_X11_MULTIHEAD_RESIZE_REQUEST=true")
+    ack("MELANIA_NATIVE_X11_GRAB_GRANTED=1 kind=Resize(BottomRight)")
+    # This pixel can only be red once the new client size is on head 1.
+    grown = (530, 326)
+    wait_head(args.qmp, args.output.with_name("native-xwayland-head1-before-resize.ppm"), 1, grown, BACKGROUND)
+    position(args.qmp, 1, (563, 333))
+    wait_head(args.qmp, args.output.with_name("native-xwayland-head1-resized.ppm"), 1, grown, X11)
+    wait_head(args.qmp, args.output.with_name("native-xwayland-head1-wayland-preserved.ppm"), 1, RIGHT_POINT, WAYLAND)
+    left(args.qmp, False)
+    print("MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_REAL_MOVE_RESIZE=true", flush=True)
+    click(args.qmp, 1, native_x11)
     press(args.qmp, "f8")
     ack("MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=1")
-    wait_head(args.qmp, args.output.with_name("native-xwayland-head0-retired.ppm"), 0, LEFT_POINT, BACKGROUND)
+    wait_head(args.qmp, args.output.with_name("native-xwayland-head1-retired.ppm"), 1, native_x11, BACKGROUND)
     wait_head(args.qmp, args.output.with_name("native-xwayland-head1-survivor.ppm"), 1, RIGHT_POINT, WAYLAND)
     click(args.qmp, 1, RIGHT_POINT)
     press(args.qmp, "f8")

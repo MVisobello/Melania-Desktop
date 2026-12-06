@@ -1314,7 +1314,7 @@ run_native_xwayland_clipboard_probe() (
   [[ -x "$server" && -x "$client" ]] && command -v Xwayland >/dev/null ||
     fatal 'native_xwayland_probe_dependencies_missing'
   local multi="${1:-0}" second=/sys/class/drm/card0-Virtual-2
-  local -a backend=()
+  local -a backend=() x11_environment=()
   if [[ "$multi" == 1 ]]; then
     [[ -w "$second/status" && "$(cat "$second/enabled")" == disabled ]] ||
       fatal 'native_xwayland_virtual_second_head_not_available'
@@ -1323,6 +1323,7 @@ run_native_xwayland_clipboard_probe() (
       MELANIA_NATIVE_READY_WAKE_QEMU=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU)
+    x11_environment+=(MELANIA_QEMU_X11_MULTIHEAD_GEOMETRY=YES_DISPOSABLE_QEMU)
   else
     backend+=(MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM
       MELANIA_NATIVE_CLIENT_DMABUF_KMS=YES_QEMU_VM
@@ -1373,7 +1374,7 @@ run_native_xwayland_clipboard_probe() (
   [[ "$xdisplay" =~ ^:[0-9]+$ && -S "$XDG_RUNTIME_DIR/$socket" ]] ||
     fatal 'native_xwayland_guest_sockets_missing'
   GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 DISPLAY="$xdisplay" \
-    timeout --signal=TERM --kill-after=3s 150s "$client" X11 > "$dir/x11.log" 2>&1 &
+    env "${x11_environment[@]}" timeout --signal=TERM --kill-after=3s 150s "$client" X11 > "$dir/x11.log" 2>&1 &
   xpid=$!
   wait_native_marker 35 "$dir/server.log" '^MELANIA_NATIVE_XWAYLAND_ROOT_ASSOCIATED=true$'
   wait_native_marker 25 "$dir/server.log" '^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=1 generation=[1-9][0-9]*$'
