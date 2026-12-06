@@ -79,6 +79,40 @@ pub fn exact_mode_key(mode:&Mode)->Option<ExactModeKey> {
     Some(ExactModeKey{width,height,refresh_millihz})
 }
 
+/// A mode label for each *acquired* connector in the same readback as
+/// the CRTC viewport. These labels describe the active kernel timings, not
+/// the EDID preference or an assumed 60 Hz. A caller must still verify that
+/// the live route has not changed before publishing the corresponding frame.
+pub struct ActiveOutputModes(std::collections::BTreeMap<u32,ExactModeKey>);
+
+impl ActiveOutputModes {
+    pub fn from_routes(
+        routes:&crate::native_output_topology::NativeOutputTopology,
+        timing:&[crate::native_output_topology::ActiveOutputTiming<Mode>],
+    )->Result<Self,&'static str> {
+        if routes.active.is_empty() || routes.active.len()!=timing.len() {
+            return Err("active connector modes do not match the acquired CRTC inventory");
+        }
+        let mut keys=std::collections::BTreeMap::new();
+        let mut used=std::collections::BTreeSet::new();
+        for route in &routes.active {
+            if !used.insert(u32::from(route.crtc)) {
+                return Err("two output modes use the same CRTC");
+            }
+            let mut matching=timing.iter().filter(|row|row.crtc==route.crtc);
+            let mode=matching.next().and_then(|row|exact_mode_key(&row.mode))
+                .ok_or("missing or invalid active output timing")?;
+            if matching.next().is_some() || (mode.width,mode.height)!=(route.width,route.height) ||
+                keys.insert(u32::from(route.connector),mode).is_some() {
+                return Err("output mode is ambiguous or has a different framebuffer size");
+            }
+        }
+        Ok(Self(keys))
+    }
+
+    pub fn get(&self,connector:u32)->Option<ExactModeKey> {self.0.get(&connector).copied()}
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ExactMode {
     pub key:ExactModeKey,

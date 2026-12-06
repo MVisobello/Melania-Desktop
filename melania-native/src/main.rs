@@ -1099,11 +1099,11 @@ fn qemu_multi_output_lease_phase(
             // dropping an independent wrapper can call DROP_MASTER on
             // this same DRM file and prevent the fixture's final detach.
             let mut previous_generation=0;
-            let mut seed=|outputs:&[melania_native::output_scale::ScaledOutput]|{
+            let mut seed=|outputs:&[melania_native::output_scale::ScaledOutput],modes:&melania_native::outputs::ActiveOutputModes|{
                 if !retain_across_disconnect {return Ok(None);}
                 let mut wire=wire.borrow_mut();
                 if wire.is_some() {return Err("duplicate Wayland hotplug client".into());}
-                let (client,pixels)=melania_native::native_surface_output_wire::QemuHotplugWire::start(outputs)
+                let (client,pixels)=melania_native::native_surface_output_wire::QemuHotplugWire::start(outputs,modes)
                     .map_err(|error|error.to_string())?;
                 **wire=Some(client);
                 Ok(Some(pixels))
