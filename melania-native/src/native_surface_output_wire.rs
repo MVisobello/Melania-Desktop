@@ -151,7 +151,9 @@ mod probe {
     use crate::output_scale::ScaledOutput;
     #[cfg(test)]
     use crate::output_scale::{OutputScale120,ScaledDesktopLayout};
-    use crate::owned_shm::{OwnedClientPixels,copy_bounded_client_shm};
+    use crate::continuous_kms_stream::{DirectGpuFrame,DirectGpuUpdate};
+    use crate::continuous_redraw::ContinuousRedraw;
+    use crate::owned_shm::{OwnedClientPixels,RetainedShmPixels,copy_retained_gpu_client_shm};
     use smithay::output::{Mode,PhysicalProperties,Scale,Subpixel};
     use smithay::reexports::wayland_server::{
         backend::ClientData,protocol::{wl_buffer,wl_callback::WlCallback},Client,Display,
@@ -188,7 +190,7 @@ mod probe {
         surface:Option<WlSurface>,
         commits:Vec<ViewportCommit>,
         capture:bool,
-        captured:Option<(wl_buffer::WlBuffer,OwnedClientPixels,Option<WlCallback>)>,
+        captured:Option<(wl_buffer::WlBuffer,Option<RetainedShmPixels>,Option<WlCallback>)>,
         failed:bool,
     }
     impl CompositorHandler for Server {
@@ -216,8 +218,8 @@ mod probe {
                         self.failed=true;
                         return;
                     }
-                    match with_buffer_contents(&buffer,copy_bounded_client_shm) {
-                        Ok(Ok(pixels))=>self.captured=Some((buffer,pixels,frames.pop())),
+                    match with_buffer_contents(&buffer,copy_retained_gpu_client_shm) {
+                        Ok(Ok(pixels))=>self.captured=Some((buffer,Some(pixels),frames.pop())),
                         _=>self.failed=true,
                     }
                 } else {
@@ -329,7 +331,7 @@ mod probe {
         queue:EventQueue<WireClient>,
         client:WireClient,
         commands:mpsc::Sender<ProbeCommand>,
-        responses:mpsc::Receiver<Result<Option<OwnedClientPixels>,String>>,
+        responses:mpsc::Receiver<Result<Option<RetainedShmPixels>,String>>,
         _surface:wl_surface::WlSurface,
         _viewport:wp_viewport::WpViewport,
         _scale:scale::WpFractionalScaleV1,
@@ -343,6 +345,7 @@ mod probe {
         reconnected:bool,
         redraw:Option<(client_buffer::WlBuffer,wl_shm_pool::WlShmPool,client_callback::WlCallback)>,
         redrawn:bool,
+        redraw_clock:ContinuousRedraw,
     }
 
     impl QemuHotplugWire {
@@ -393,11 +396,11 @@ mod probe {
                         display.dispatch_clients(&mut state)?;
                         match rx.try_recv() {
                             Ok(command)=>{
-                                let reply=(||->Result<Option<OwnedClientPixels>,String>{
+                                let reply=(||->Result<Option<RetainedShmPixels>,String>{
                                     if state.failed {return Err("invalid wire fixture commit".into());}
                                     match command {
-                                        ProbeCommand::FetchPixels=>state.captured.as_ref()
-                                            .map(|(_,pixels,_)|Some(pixels.clone()))
+                                        ProbeCommand::FetchPixels=>state.captured.as_mut()
+                                            .and_then(|(_,pixels,_)|pixels.take()).map(Some)
                                             .ok_or("Wayland client did not commit pixels".into()),
                                         ProbeCommand::Add(head)=>{
                                             let output=make(head);
@@ -420,8 +423,8 @@ mod probe {
                                             Ok(None)
                                         },
                                         ProbeCommand::Release(stamp)=>{
-                                            let (buffer,_,callback)=state.captured.take().ok_or("missing client buffer")?;
-                                            if callback.is_some()!=stamp.is_some() {
+                                            let (buffer,pixels,callback)=state.captured.take().ok_or("missing client buffer")?;
+                                            if pixels.is_some() || callback.is_some()!=stamp.is_some() {
                                                 return Err("wrong completion type for this client commit".into());
                                             }
                                             buffer.release();
@@ -470,13 +473,13 @@ mod probe {
             let this=Self{_connection:connection,queue,client,commands,responses,
                 _surface:surface,_viewport:viewport,_scale:scale,_buffer:buffer,_pool:pool,
                 left:left.id,right:right.id,scale120:0,released:false,withdrawn:false,reconnected:false,
-                redraw:None,redrawn:false};
+                redraw:None,redrawn:false,redraw_clock:ContinuousRedraw::default()};
             let pixels=this.request(ProbeCommand::FetchPixels)?.ok_or("missing client-owned source")?;
             if !this.client.events.is_empty() || this.client.releases!=0 {
                 return Err("Wayland fixture acquired membership or release before KMS".into());
             }
             println!("MELANIA_NATIVE_HOTPLUG_WIRE_CLIENT_SHM width=320 height=200 surface={}",this._surface.id().protocol_id());
-            Ok((this,pixels))
+            Ok((this,pixels.into_owned_pixels()))
         }
 
         fn pattern_buffer(client:&WireClient,q:&QueueHandle<WireClient>,swapped:bool)
@@ -495,7 +498,7 @@ mod probe {
             Ok((pool,buffer))
         }
 
-        fn commit_redraw(&mut self)->Result<OwnedClientPixels,String> {
+        fn commit_redraw(&mut self,generation:u64)->Result<DirectGpuFrame,String> {
             let q=self.queue.handle();
             let (pool,buffer)=Self::pattern_buffer(&self.client,&q,true).map_err(|e|e.to_string())?;
             if buffer.id()==self._buffer.id() || self.redraw.is_some() {
@@ -511,20 +514,29 @@ mod probe {
             }
             self.redraw=Some((buffer,pool,callback));
             println!("MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface={}",self._surface.id().protocol_id());
-            self.request(ProbeCommand::FetchPixels)?.ok_or("missing redrawn client pixels".into())
+            let pixels=self.request(ProbeCommand::FetchPixels)?.ok_or("missing redrawn client pixels")?;
+            self.redraw_clock.set_seat_active(true);
+            if !self.redraw_clock.scene_changed(generation) {
+                return Err("client redraw ticket already scheduled".into());
+            }
+            let frame=self.redraw_clock.next_frame().ok_or("missing scheduled redraw ticket")?;
+            Ok((frame,1,DirectGpuUpdate::Shm(pixels)))
         }
 
-        fn request(&self,command:ProbeCommand)->Result<Option<OwnedClientPixels>,String> {
+        fn request(&self,command:ProbeCommand)->Result<Option<RetainedShmPixels>,String> {
             self.commands.send(command).map_err(|e|e.to_string())?;
             self.responses.recv_timeout(Duration::from_millis(900)).map_err(|e|e.to_string())?
         }
 
-        pub fn presented(&mut self,frame:QemuPresentedOutputScene<'_>)->Result<Option<OwnedClientPixels>,String> {
+        pub fn presented(&mut self,frame:QemuPresentedOutputScene<'_>)->Result<Option<DirectGpuFrame>,String> {
             use WireEvent::{Enter,Leave,Preferred,Removed};
-            if frame.client_redraw {
+            if let Some(ticket)=frame.client_redraw {
                 if !self.reconnected || self.redraw.is_none() || self.redrawn ||
                     self.client.releases!=1 || !self.client.frame_done.is_empty() {
                     return Err("unexpected receipt for client redraw".into());
+                }
+                if ticket.generation!=frame.generation || !self.redraw_clock.presented(ticket) {
+                    return Err("stale KMS ticket for the live Wayland callback".into());
                 }
                 let stamp=u32::try_from(frame.generation).map_err(|e|e.to_string())?.saturating_mul(16);
                 self.request(ProbeCommand::Release(Some(stamp)))?;
@@ -595,7 +607,10 @@ mod probe {
                 self.reconnected=phase=="RECONNECTED";
                 println!("MELANIA_NATIVE_HOTPLUG_WIRE_{phase} surface={} scale120={}",
                     self._surface.id().protocol_id(),self.scale120);
-                if self.reconnected {return self.commit_redraw().map(Some);}
+                if self.reconnected {
+                    let generation=frame.generation.checked_add(1).ok_or("client redraw generation exhausted")?;
+                    return self.commit_redraw(generation).map(Some);
+                }
             }
             Ok(None)
         }
