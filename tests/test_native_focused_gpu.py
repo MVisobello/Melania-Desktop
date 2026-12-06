@@ -34,8 +34,15 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_RESIZE_VERIFIED=$index",case)
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_SHRINK_CLEARED=$index",case)
         self.assertIn("--retained-gpu-only",HOST)
-        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional]",CI)
+        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, native-xwayland-multihead, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional]",CI)
         self.assertIn("fail-fast: false",CI)
+
+    def test_native_xwayland_multihead_remains_distinct_from_single_head_case(self):
+        self.assertIn("run_native_xwayland_clipboard_probe 1", GUEST)
+        self.assertIn("MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_MULTIHEAD_PASS=true", HOST)
+        self.assertIn("MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_DISTINCT_CRTC_COLORS=true", HOST)
+        self.assertIn("MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_CLIPBOARD_BIDIRECTIONAL=true", HOST)
+        self.assertIn("MELANIA_NATIVE_XWAYLAND_GPU_BUFFER_QUEUED=shm root=true", GUEST)
 
     def test_alternate_boot_retains_real_client_and_kernel_acceptance(self):
         self.assertIn("virtio-vga,xres=1024,yres=768",HOST)

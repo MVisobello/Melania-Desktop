@@ -7412,10 +7412,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         _=>return Err("system sleep requires the isolated direct SHM guest".into()),
     };
 
+    let xwayland_multihead=direct_shm_only && integrated_kms && persistent_kms &&
+        std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+        std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
+        std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM") &&
+        std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_none();
     if direct_shm_only && (state.dynamic_window_mode || state.multi_window_mode ||
         state.managed_xdg_mode || state.gtk_layer_mode || state.layer_pixels_mode ||
-        trusted_ime_pid.is_some() || std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some()) {
-        return Err("retained SHM-only GPU proof requires plain XDG roots".into());
+        trusted_ime_pid.is_some() || (std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some() && !xwayland_multihead)) {
+        return Err("retained SHM-only GPU proof requires plain XDG roots or isolated 1x multihead XWayland".into());
     }
     let persistent_direct=direct_shm_only || native_frame_budget::persistent_direct_gpu_mode_matches(
         std::env::var("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU").ok().as_deref(),
@@ -7642,6 +7647,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_some()) {
         return Err("secondary output bootstrap is reserved to the isolated XDG multihead worker".into());
     }
+    if xwayland_multihead && !multihead_shm {
+        return Err("native multihead XWayland cannot fall back to another presenter".into());
+    }
     let mut multi_head_ready=None;
     let mut direct_shm_connector=None;
     if integrated_kms {
@@ -7736,6 +7744,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // Create the global only after its current/preferred mode is known.
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
     if let Some(ready)=multi_head_ready {
+        // Use the same kernel-confirmed logical extent for libinput,
+        // placement and authenticated pointer grabs. Keeping the old
+        // 1280x800 interaction bounds traps an X11/XDG drag on head 1.
+        let (width,height)=ready.viewport.size();
+        state.window_interaction=WindowInteraction::with_output(width,height)
+            .ok_or("worker-confirmed multihead interaction viewport is invalid")?;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_INTERACTION_VIEWPORT={width}x{height}");
         let mut layout=ScaledDesktopLayout::default();
         layout.reconfigure(ready.outputs)
             .map_err(|error|format!("invalid worker-confirmed multihead layout: {error:?}"))?;
@@ -9221,6 +9236,11 @@ impl BridgeState {
         if self.direct_gpu_clients.contains_resource(&buffer) {return;}
         let epoch=self.native_clipboard_epoch();
         let is_dma=smithay::wayland::dmabuf::get_dmabuf(&buffer).is_ok();
+        if is_dma && self.verified_shm_outputs.as_ref()
+            .is_some_and(|known|known.legacy_physical_scale.is_none()) {
+            self.release_unsampled_x11_buffer(buffer);
+            return;
+        }
         let source=if let Ok(dma)=smithay::wayland::dmabuf::get_dmabuf(&buffer) {
             let size=dma.size();
             if !self.client_dmabuf_epochs.admits(&buffer.id(),epoch) ||

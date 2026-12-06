@@ -183,6 +183,20 @@ mod tests {
     }
 
     #[test]
+    fn held_move_and_resize_can_cross_the_confirmed_monitor_boundary() {
+        let mut model=WindowInteraction::with_output(2304,768).unwrap();
+        let initial=WindowRect{x:160,y:120,width:280,height:180};
+        assert!(model.begin(1,initial,225.0,175.0,InteractionKind::Move));
+        let (_,moved)=model.motion(1555.0,175.0).unwrap();
+        assert_eq!(moved,WindowRect{x:1490,..initial});
+        assert_eq!(model.end(),Some(1));
+        assert!(model.begin(1,moved,1763.0,293.0,
+            InteractionKind::Resize(ResizeDirection::BottomRight)));
+        let (_,resized)=model.motion(1843.0,333.0).unwrap();
+        assert_eq!(resized,WindowRect{width:360,height:220,..moved});
+    }
+
+    #[test]
     fn resize_bottom_right_obeys_minimum_and_display_bounds() {
         let mut model=WindowInteraction::default();
         assert!(model.begin(2,WindowRect{x:650,y:190,..rect()},

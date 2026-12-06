@@ -7,6 +7,7 @@ on:
       - scripts/melania-vt-guest.py
       - scripts/inject-qemu-authenticated-resize.py
       - scripts/inject-qemu-fractional-pointer.py
+      - scripts/inject-qemu-native-xwayland-multihead.py
       - scripts/run-qemu-direct-gpu-focused.sh
       - .github/workflows/qemu-direct-gpu-focused.yml
   workflow_dispatch:
@@ -21,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional]
+        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, native-xwayland-multihead, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional]
     runs-on: ubuntu-24.04
     # Includes image download, compilation, package provisioning and the
     # bounded 1200-second retained/persistent/mixed guest sequence.
@@ -43,12 +44,12 @@ jobs:
             qemu-utils cloud-image-utils genisoimage curl
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-authenticated-resize-client --bin qemu-continuous-two-windows
       - name: Compile real GTK clipboard fixture
-        if: matrix.mode == 'native-xwayland-clipboard'
+        if: matrix.mode == 'native-xwayland-clipboard' || matrix.mode == 'native-xwayland-multihead'
         run: |
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgtk-4-dev
           cc -O2 -Wall -Wextra -Werror -std=c11 scripts/melania-qemu-clipboard-gtk.c \
             -o target/debug/melania-qemu-clipboard-gtk $(pkg-config --cflags --libs gtk4)
-          python3 -m py_compile scripts/inject-qemu-native-xwayland.py
+          python3 -m py_compile scripts/inject-qemu-native-xwayland.py scripts/inject-qemu-native-xwayland-multihead.py
       - name: Run the selected real GPU acceptance case
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
