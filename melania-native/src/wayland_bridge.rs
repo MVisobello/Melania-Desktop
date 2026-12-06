@@ -282,8 +282,12 @@ fn direct_output_layout_uses_committed_logical_geometry_at_a_mixed_scale_seam() 
     assert!(direct.assignment(GpuRect{x:1280,..at_last_pixel},None).unwrap().entered.is_empty());
 }
 
+struct DirectOutputFlight {
+    membership:Option<DirectOutputMembershipUpdate>,
+    multihead_geometry:Option<RetainedGpuLayout>,
+}
 type ContinuousFlight=(PlannedSceneFrame,Vec<(WlSurface,wl_buffer::WlBuffer)>,
-    Option<DirectOutputMembershipUpdate>);
+    Option<DirectOutputFlight>);
 
 struct BridgeState {
     qemu_wake_frame:Option<QemuWakeFrameSlot>,
@@ -332,6 +336,9 @@ struct BridgeState {
     direct_gpu_shm_waiting:Vec<(wl_buffer::WlBuffer,melania_native::owned_shm::RetainedShmPixels,Option<(i32,i32)>)>,
     direct_gpu_shm_inflight:Option<wl_buffer::WlBuffer>,
     direct_gpu_layout:RetainedGpuLayout,
+    // Speculative XDG updates live in direct_gpu_layout. An ordinary
+    // multihead pointer only hits the last matching real KMS scene.
+    confirmed_multihead_pointer_layout:Option<RetainedGpuLayout>,
     direct_gpu_move_inflight:Option<(u64,i32,i32)>,
     persistent_xdg_resize_receipt:Option<(u64,Serial,GpuRect,&'static str)>,
     direct_gpu_visibility_inflight:Option<(u64,bool)>,
@@ -854,7 +861,12 @@ impl BridgeState {
             let mode_ready=self.native_x11_mode_pending.as_ref().is_some_and(|(id,target,_,_)|
                 *id==slot && self.direct_gpu_layout.geometry(slot)==Some(*target) &&
                 matches!(&dmabuf,DirectGpuUpdate::Move{..}|DirectGpuUpdate::Resize{..}|DirectGpuUpdate::ShmResize{..}));
-            let output_update=self.stage_direct_output_membership(slot,&dmabuf)?;
+            let membership=self.stage_direct_output_membership(slot,&dmabuf)?;
+            let multihead_geometry=self.verified_shm_outputs.as_ref()
+                .filter(|known|known.legacy_physical_scale.is_none())
+                .map(|_|self.direct_gpu_layout.clone());
+            let output_flight=(membership.is_some() || multihead_geometry.is_some())
+                .then_some(DirectOutputFlight{membership,multihead_geometry});
             let sent=self.direct_gpu_sender.as_ref().is_some_and(|sender|
                 sender.try_send((planned,slot,dmabuf)).is_ok());
             if !sent {
@@ -869,7 +881,7 @@ impl BridgeState {
             }
             self.continuous_presentation_token=Some(presentation_token);
             self.continuous_inflight=Some((
-                planned,self.continuous_client_ledger.take_for_presentation(),output_update
+                planned,self.continuous_client_ledger.take_for_presentation(),output_flight
             ));
             self.direct_gpu_removal_inflight=if removal {Some(slot)} else {None};
             self.direct_gpu_move_inflight=movement;
@@ -940,7 +952,7 @@ impl BridgeState {
             Ok(None)=>return Ok(()),
             Err(error)=>return Err(format!("continuous KMS worker disconnected: {error}").into()),
         };
-        let (planned,clients,mut output_update)=self.continuous_inflight.take()
+        let (planned,clients,output_flight)=self.continuous_inflight.take()
             .ok_or("continuous KMS reply with no pending frame")?;
         let ticket=self.continuous_presentation_token.take()
             .ok_or("continuous KMS reply without a seat presentation token")?;
@@ -1074,6 +1086,13 @@ impl BridgeState {
             self.frame_callback_count=self.frame_callback_count.saturating_add(delivered);
             self.continuous_close_frame_presented=true;
             println!("MELANIA_NATIVE_CONTINUOUS_CLOSE_FRAME13_CALLBACK=true");
+        }
+        let mut output_update=None;
+        if let Some(output_flight)=output_flight {
+            if let Some(geometry)=output_flight.multihead_geometry {
+                self.confirmed_multihead_pointer_layout=Some(geometry);
+            }
+            output_update=output_flight.membership;
         }
         // A move/hide/show does not own a client buffer. Its membership
         // still changes only on the matching visible KMS scene ticket.
@@ -1799,7 +1818,11 @@ impl BridgeState {
         ->Option<(WlSurface,Point<f64,Logical>)>
     {
         if self.direct_gpu_sender.is_some() {
-            let (key,rect)=self.direct_gpu_layout.target_at(point.x,point.y)?;
+            let layout=if self.verified_shm_outputs.as_ref()
+                .is_some_and(|known|known.legacy_physical_scale.is_none()) {
+                self.confirmed_multihead_pointer_layout.as_ref()?
+            } else {&self.direct_gpu_layout};
+            let (key,rect)=layout.target_at(point.x,point.y)?;
             let surface=self.known_window_surfaces.get(key)?.clone();
             return Some((surface,(f64::from(rect.x),f64::from(rect.y)).into()));
         }
@@ -3382,6 +3405,7 @@ fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
     state.direct_gpu_pending.take();
     state.direct_gpu_clients.revoke();
     state.direct_gpu_shm_waiting.clear();
+    state.confirmed_multihead_pointer_layout=None;
     state.direct_gpu_shm_inflight.take();
     state.direct_gpu_removal_queue.revoke();
     state.direct_gpu_sender.take();
@@ -5901,7 +5925,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_keys+=1;
         }
         InputEvent::PointerMotion {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
+            if (state.focused.is_none() && state.confirmed_multihead_pointer_layout.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
@@ -5957,7 +5981,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_motions+=1;
         }
         InputEvent::PointerMotionAbsolute {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
+            if (state.focused.is_none() && state.confirmed_multihead_pointer_layout.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
@@ -6873,7 +6897,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         direct_gpu_shm_waiting:Vec::new(),direct_gpu_shm_inflight:None,
         direct_gpu_slots:Default::default(),direct_gpu_removal_inflight:None,
         direct_gpu_removal_queue:Default::default(),
-        direct_gpu_layout:Default::default(),direct_gpu_move_inflight:None,
+        direct_gpu_layout:Default::default(),confirmed_multihead_pointer_layout:None,direct_gpu_move_inflight:None,
         persistent_xdg_resize_receipt:None,
         direct_gpu_visibility_inflight:None,direct_gpu_selected:None,direct_gpu_raise_inflight:None,
         gpu_forwarded_left:None,gpu_forwarded_keys:BTreeSet::new(),gpu_resize_pending:None,gpu_resize_latest:None,

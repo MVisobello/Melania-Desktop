@@ -61,6 +61,7 @@ struct Client {
     verify_output_membership:bool,
     multihead_shm:bool,
     multihead_mixed_scale:bool,
+    multihead_pointer_probe:bool,
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
     output_enters:[u32;2],
     output_enter_error:bool,
@@ -158,7 +159,11 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
         };
         if let Some(step)=next {
             s.fractional_pointer_step=step;
-            println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP={step}");
+            if s.multihead_pointer_probe {
+                println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_STEP={step}");
+            } else {
+                println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP={step}");
+            }
             let _=std::io::stdout().flush();
         }
     }
@@ -484,6 +489,11 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>true,
         _=>return Err("invalid ordinary XDG mixed scale client opt-in".into()),
     };
+    state.multihead_pointer_probe=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale=>true,
+        _=>return Err("invalid ordinary XDG multihead pointer fixture opt-in".into()),
+    };
     state.alternate_output=match std::env::var("MELANIA_QEMU_EXPECT_ALT_SHM_MODE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("1024x768") if direct_shm_only=>true,
@@ -546,10 +556,10 @@ fn main()->Result<(),Box<dyn Error>> {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?
             .get_keyboard(&qh,()))
     } else {None};
-    if state.wake_input_probe && state.fractional_probe {
+    if state.wake_input_probe && (state.fractional_probe || state.multihead_pointer_probe) {
         return Err("wake and fractional pointer fixtures are mutually exclusive".into());
     }
-    let _diagnostic_pointer=if state.wake_input_probe || state.fractional_probe {
+    let _diagnostic_pointer=if state.wake_input_probe || state.fractional_probe || state.multihead_pointer_probe {
         Some(state.seat.as_ref().ok_or("real wl_seat required for diagnostic pointer")?
             .get_pointer(&qh,()))
     }else{None};
@@ -1100,12 +1110,18 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180");
         }
     }
-    if state.fractional_probe {
-        println!("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12");
+    if state.fractional_probe || state.multihead_pointer_probe {
+        if state.fractional_probe {
+            println!("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12");
+        }
         // Both independently painted toplevels remain alive for the host's
         // real USB-tablet motion and the client's actual protocol receipts.
         state.fractional_pointer_started=true;
-        println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true");
+        if state.multihead_pointer_probe {
+            println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_READY=true");
+        } else {
+            println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true");
+        }
         std::io::stdout().flush()?;
         let deadline=Instant::now()+Duration::from_secs(40);
         while state.fractional_pointer_step<6 && !state.fractional_pointer_error &&
@@ -1118,7 +1134,11 @@ fn main()->Result<(),Box<dyn Error>> {
             return Err(format!("fractional pointer delivery did not match both viewports at step {}",
                 state.fractional_pointer_step).into());
         }
-        println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true");
+        if state.multihead_pointer_probe {
+            println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_LOGICAL_COORDS=true");
+        } else {
+            println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true");
+        }
         std::io::stdout().flush()?;
     }
     println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_12_FRAMES_PASS=true");

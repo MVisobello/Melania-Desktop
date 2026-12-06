@@ -186,6 +186,11 @@ elif [[ "$guest_arg" == --direct-shm-fractional ]]; then
   python3 "$root/scripts/inject-qemu-fractional-pointer.py" \
     --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
+elif [[ "$guest_arg" == --dual-output-only ]]; then
+  observer_log="$report/qmp-native-multihead-pointer.log"
+  python3 "$root/scripts/inject-qemu-native-multihead-pointer.py" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+  drag_pid=$!
 elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   observer_log="$report/qmp-native-xwayland-clipboard.log"
   python3 "$root/scripts/inject-qemu-native-xwayland.py" \
@@ -217,6 +222,9 @@ drag_status=0
 if [[ -n "$drag_pid" ]]; then wait "$drag_pid"; drag_status=$?; fi
 set -e
 if [[ "$drag_status" != 0 ]]; then cat "$observer_log" "$serial"; exit 1; fi
+if [[ "$guest_arg" == --dual-output-only ]]; then
+  grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_QMP_NO_CLICK_PASS=true' "$observer_log"
+fi
 cat "$serial"
 # Preserve raw serial evidence; ttyS0 emits CRLF.
 normalized="$report/serial.normalized.log"
