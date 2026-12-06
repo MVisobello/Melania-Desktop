@@ -1319,8 +1319,9 @@ run_native_xwayland_clipboard_probe() (
     [[ -w "$second/status" && "$(cat "$second/enabled")" == disabled ]] ||
       fatal 'native_xwayland_virtual_second_head_not_available'
     printf '%s\n' on > "$second/status"
+    # XWayland owns a private control socket. The separate readiness-only
+    # experiment forbids control IPC; keep the normal live event loop here.
     backend+=(MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU
-      MELANIA_NATIVE_READY_WAKE_QEMU=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU)
     x11_environment+=(MELANIA_QEMU_X11_MULTIHEAD_GEOMETRY=YES_DISPOSABLE_QEMU)
