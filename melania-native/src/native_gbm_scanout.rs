@@ -1163,7 +1163,7 @@ pub fn qemu_replay_after_authenticated_sleep(
                 .into_parts();
             snapshot
         };
-        let textures=rebuild_logical_scene_textures(back.renderer,&snapshot)?;
+        let mut textures=rebuild_logical_scene_textures(back.renderer,&snapshot)?;
         let windows=snapshot.windows().iter().filter(|w|w.visible).map(|w|{
             let texture=textures.get(&w.id).ok_or("missing authenticated wake texture")?;
             Ok::<_,&str>(LogicalGpuWindow{texture,x:w.rect.x,y:w.rect.y,
@@ -1182,6 +1182,7 @@ pub fn qemu_replay_after_authenticated_sleep(
             draw_logical_output_scene(&mut frame,output,&windows)?;
             frame.finish()?.wait()?;
         }
+        drop(windows);
         if !crate::native_wake_scanout::present_first_wake_frame(back.card,back.events,gate,
             &lease,topology,&eligible,route,back.protected,back.timing,back.target)? ||
             !gate.permits_replayed_input(&lease,eligible(),topology) {
@@ -1231,9 +1232,21 @@ pub fn qemu_replay_after_authenticated_sleep(
             }
             let mut next=snapshot.clone();
             next.upsert(slot,previous.rect,update)?;
-            let textures=rebuild_logical_scene_textures(back.renderer,&next)?;
+            if !textures.contains_key(&slot) || textures.len()!=next.windows().len() {
+                return Err("retained wake texture map no longer matches the live roles".into());
+            }
+            // The new SHM backing is staged into only its own texture.
+            // Every unchanged role stays in the same post-wake EGL context.
+            // Publish the replacement to the cache only after the actual
+            // flip and verified front; a failure revokes this local lane.
+            let changed=next.get(slot).ok_or("verified wake role disappeared")?;
+            let upload_bytes=changed.pixels().data.len();
+            let candidate_texture=import_recovered_window_texture(back.renderer,changed)?;
+            let reused=textures.len()-1;
             let windows=next.windows().iter().filter(|w|w.visible).map(|w|{
-                let texture=textures.get(&w.id).ok_or("missing wake redraw texture")?;
+                let texture=if w.id==slot { &candidate_texture } else {
+                    textures.get(&w.id).ok_or("missing unchanged wake texture")?
+                };
                 Ok::<_,&str>(LogicalGpuWindow{texture,x:w.rect.x,y:w.rect.y,
                     width:w.rect.width as u32,height:w.rect.height as u32})
             }).collect::<Result<Vec<_>,_>>()?;
@@ -1263,7 +1276,11 @@ pub fn qemu_replay_after_authenticated_sleep(
                 u32::from(previous_fb),u32::from(redraw_target));
             capture()?;
             verify(current)?;
+            drop(windows);
+            textures.insert(slot,candidate_texture)
+                .ok_or("no previous texture when publishing the verified wake update")?;
             snapshot=next;
+            println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_UPLOAD frame={} slot={slot} bytes={upload_bytes} reused={reused}",count+1);
             last_vblank=Some(vblank);
             count+=1;
             Ok(())
@@ -3383,6 +3400,19 @@ pub fn draw_logical_output_scene(
     Ok(())
 }
 
+fn import_recovered_window_texture(
+    renderer:&mut GlesRenderer,window:&crate::retained_gpu_layout::RecoverableLogicalWindow,
+)->Result<smithay::backend::renderer::gles::GlesTexture,Box<dyn Error>> {
+    use smithay::backend::renderer::Texture;
+    let pixels=window.pixels();
+    let texture=renderer.import_memory(&pixels.data,window.format(),
+        (pixels.width as i32,pixels.height as i32).into(),false)?;
+    if (texture.width() as usize,texture.height() as usize)!=(pixels.width,pixels.height) {
+        return Err("recovered window texture dimensions changed".into());
+    }
+    Ok(texture)
+}
+
 /// Rebuild every retained CPU-backed window in the new renderer. Keep
 /// hidden windows as well, so showing them later does not require the
 /// client to commit another buffer. The map is returned only after all
@@ -3391,15 +3421,9 @@ pub fn rebuild_logical_scene_textures(
     renderer:&mut GlesRenderer,
     scene:&crate::retained_gpu_layout::RecoverableLogicalScene,
 )->Result<std::collections::BTreeMap<u64,smithay::backend::renderer::gles::GlesTexture>,Box<dyn Error>> {
-    use smithay::backend::renderer::Texture;
     let mut textures=std::collections::BTreeMap::new();
     for window in scene.windows() {
-        let pixels=window.pixels();
-        let texture=renderer.import_memory(&pixels.data,window.format(),
-            (pixels.width as i32,pixels.height as i32).into(),false)?;
-        if (texture.width() as usize,texture.height() as usize)!=(pixels.width,pixels.height) {
-            return Err("recovered window texture dimensions changed".into());
-        }
+        let texture=import_recovered_window_texture(renderer,window)?;
         if textures.insert(window.id,texture).is_some() {
             return Err("duplicate slot while rebuilding logical scene".into());
         }
