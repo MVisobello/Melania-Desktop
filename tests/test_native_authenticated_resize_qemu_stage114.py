@@ -1,5 +1,7 @@
 """Stage114: real QEMU USB/Wayland/GPU resize acceptance, not mock frames."""
+import runpy
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -41,6 +43,24 @@ class RealAuthenticatedResizeQemu114(unittest.TestCase):
             "MELANIA_NATIVE_SESSION_READY=false",
         ):
             self.assertIn(marker,GUEST)
+
+    def test_late_live_frame_gets_separate_bounded_gesture_window(self):
+        scope=runpy.run_path(str(ROOT/"scripts/inject-qemu-authenticated-resize.py"))
+        deadline=scope["finite_gesture_deadline"]
+        serial=Path("isolated-serial.log")
+        marker="MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true"
+        with patch.dict(deadline.__globals__, {"wait_marker": unittest.mock.Mock()}) as g:
+            with patch.object(scope["time"], "monotonic", return_value=1400.0):
+                self.assertEqual(deadline(serial,2350.0),1490.0)
+                g["wait_marker"].assert_called_once_with(serial,marker,2350.0)
+            with patch.object(scope["time"], "monotonic", return_value=2345.0):
+                self.assertEqual(deadline(serial,2350.0),2350.0)
+            with patch.object(scope["time"], "monotonic", return_value=2350.0):
+                with self.assertRaises(TimeoutError):
+                    deadline(serial,2350.0)
+        host_call=HOST.split('scripts/inject-qemu-authenticated-resize.py',1)[1]
+        host_call=host_call.split('auth_resize_inject_pid',1)[0]
+        self.assertIn('--timeout 2350',host_call)
 
     def test_qmp_checks_exact_edges_pixels_and_mouse_release(self):
         for marker in (

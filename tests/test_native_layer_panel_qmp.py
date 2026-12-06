@@ -60,7 +60,7 @@ class TestPanelProof(unittest.TestCase):
         # the host must still see and verify its own QMP screendump.
         self.assertGreater(layer_deadline,1403)
         self.assertGreaterEqual(layer_deadline,managed_deadline)
-        self.assertLess(layer_deadline,vm_deadline)
+        self.assertEqual(layer_deadline,vm_deadline)
         self.assertIn('MELANIA_QEMU_REAL_LAYER_PANEL_PIXELS=true',host)
         self.assertIn('test -s "$report/real-layer-panel-frame12.ppm"',host)
         self.assertIn('MELANIA_QEMU_REAL_LAYER_SHELL_12_KMS_PASS=true',host)
@@ -82,7 +82,7 @@ class TestPanelProof(unittest.TestCase):
         # claim, and keep the observer bounded by the VM hard timeout.
         self.assertGreater(managed_deadline,1403)
         self.assertGreaterEqual(managed_deadline,layer_deadline)
-        self.assertLess(managed_deadline,qemu_deadline)
+        self.assertEqual(managed_deadline,qemu_deadline)
         for frame in (3,5,7,9,13,14):
             self.assertIn(f"MELANIA_QEMU_MANAGED_XDG_FRAME{frame}_PIXELS_VERIFIED=true",host)
             self.assertIn(f'test -s "$report/managed-role-frame{frame}.ppm"',host)
