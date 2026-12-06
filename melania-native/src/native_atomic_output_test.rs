@@ -336,7 +336,7 @@ fn qemu_two_output_mode_timeout(
     };
     let mut before=Vec::new();
     let mut proposed=Vec::new();
-    let mut changed=false;
+    let mut requested_choice=None;
     for route in &baseline.active {
         guard()?;
         let info=card.get_connector(route.connector,false)?;
@@ -346,7 +346,7 @@ fn qemu_two_output_mode_timeout(
             card.get_framebuffer(route.original_fb)?.size()!=(u32::from(route.width),u32::from(route.height)) {
             return Err("two-output mode preview cannot atomically restore this baseline".into());
         }
-        let mode=if !changed && info.interface_id()==1 {
+        let mode=if requested_choice.is_none() && info.interface_id()==1 {
             let mode=info.modes().iter().filter_map(|mode|{
                 let key=crate::outputs::exact_mode_key(mode)?;
                 (mode.size()!=prior.size() && crate::kms_test::acceptable_test_mode(key.width,key.height))
@@ -379,7 +379,7 @@ fn qemu_two_output_mode_timeout(
                 return Err("display catalog substituted a timing or accepted a stale request".into());
             }
             println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CATALOG_EXACT=true");
-            changed=true;
+            requested_choice=Some(choice);
             exact
         } else {prior};
         let original=OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
@@ -387,7 +387,23 @@ fn qemu_two_output_mode_timeout(
         proposed.push(OutputMode{timing:mode,..original.clone()});
         before.push(original);
     }
-    if !changed {return Err("two-output preview requires a Virtual-1 route".into());}
+    let requested_choice=requested_choice.ok_or("two-output preview requires a Virtual-1 route")?;
+    let mut socket=crate::native_mode_preview_ipc::QemuPreviewSocket::open()?;
+    socket.announce();
+    {
+        use std::io::Write;
+        std::io::stdout().flush()?;
+    }
+    let selection_deadline=Instant::now()+Duration::from_secs(8);
+    let mut queued=None;
+    while queued.is_none() {
+        guard()?;
+        if Instant::now()>=selection_deadline {return Err("no live exact mode request arrived".into());}
+        socket.pump_catalog(&catalog,Some(epoch),&mut queued,|choice|choice==requested_choice)?;
+        if queued.is_none() {std::thread::sleep(Duration::from_millis(12));}
+    }
+    if queued!=Some(requested_choice) {return Err("unexpected queued mode preview".into());}
+    println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_IPC_ACCEPTED=true");
     use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput};
     let mut original_layout=ScaledDesktopLayout::default();
     let scale=OutputScale120::new(120).map_err(|_|"invalid disposable scale")?;
@@ -497,6 +513,10 @@ fn qemu_two_output_mode_timeout(
             return Err("two-output preview did not start its confirmation clock".into());
         };
         println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50");
+        {
+            use std::io::Write;
+            std::io::stdout().flush()?;
+        }
         let later_fronts=present_updated_preview_heads(card,&swapchains,&trial_layout,&mut *guard,|connector,fb|{
             let index=swapchains.iter().position(|(id,_)|*id==connector).ok_or("lost preview paint output")?;
             let (_,buffer,_)=resources.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost preview paint target")?;
@@ -512,9 +532,12 @@ fn qemu_two_output_mode_timeout(
         })?;
         exact_readback(Fronts::Expected(&later_fronts))?;
         println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_LAYOUT={desktop_width}x{desktop_height}");
+        let mut requested_revert=false;
         while preview.tick(Some(epoch),Instant::now())==PreviewState::AwaitingConfirmation(deadline) {
             guard()?;
             exact_readback(Fronts::Expected(&later_fronts))?;
+            socket.pump(&mut preview,Some(epoch),&mut requested_revert)?;
+            if requested_revert {return Err("timeout fixture received a manual revert".into());}
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
         }
         guard()?;
