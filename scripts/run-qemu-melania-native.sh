@@ -261,18 +261,20 @@ python3 "$root/scripts/capture-qemu-continuous-reopen.py" \
   --reopen "$report/continuous-reopen-frame14.ppm" --timeout 1900 \
   > "$report/qmp-continuous-reopen.log" 2>&1 &
 continuous_reopen_capture_pid=$!
+# These three observers share the VM readiness budget. The drag
+# itself has an additional bounded post-readiness deadline.
 python3 "$root/scripts/capture-qemu-continuous-dynamic.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/dynamic-window-frame12.ppm" --timeout 1680 \
+  --output "$report/dynamic-window-frame12.ppm" --timeout 2050 \
   > "$report/qmp-continuous-dynamic.log" 2>&1 &
 dynamic_capture_pid=$!
 python3 "$root/scripts/inject-qemu-dynamic-pointer.py" \
-  --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout 1680 \
+  --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout 2050 \
   > "$report/qmp-dynamic-pointer-input.log" 2>&1 &
 dynamic_pointer_input_pid=$!
 python3 "$root/scripts/capture-qemu-dynamic-pointer.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --output "$report/dynamic-pointer-frame13.ppm" --timeout 1680 \
+  --output "$report/dynamic-pointer-frame13.ppm" --timeout 2050 \
   > "$report/qmp-dynamic-pointer-frame13.log" 2>&1 &
 dynamic_pointer_capture_pid=$!
 python3 "$root/scripts/capture-qemu-real-xdg-popup.py" \

@@ -7,7 +7,9 @@ must remain live in the full QEMU acceptance process.
 """
 from pathlib import Path
 import re
+import runpy
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 HOST=(ROOT/"scripts/run-qemu-melania-native.sh").read_text()
@@ -30,8 +32,18 @@ class DynamicPointerObserverBudget(unittest.TestCase):
             self.assertIsNotNone(match,path)
             budget=re.search(r"--timeout (\d+)",match.group("args"))
             self.assertIsNotNone(budget,path)
-            self.assertGreaterEqual(int(budget.group(1)),1680,path)
+            self.assertEqual(int(budget.group(1)),2050,path)
         self.assertIn('timeout --signal=TERM --kill-after=10s 2050s',HOST)
+    def test_post_ready_drag_deadline_is_short_but_not_anchored_to_boot(self):
+        module=runpy.run_path(str(ROOT/"scripts/inject-qemu-dynamic-pointer.py"))
+        with patch.object(module["time"],"monotonic",return_value=1720):
+            self.assertEqual(module["gesture_deadline"](2050),1750)
+        with patch.object(module["time"],"monotonic",return_value=2036):
+            self.assertEqual(module["gesture_deadline"](2050),2050)
+        with patch.object(module["time"],"monotonic",return_value=2050):
+            with self.assertRaises(TimeoutError):
+                module["gesture_deadline"](2050)
+
     def test_late_edge_drop_and_alt_tab_input_still_observe_first_frame(self):
         for script in ("inject-qemu-edge-drop.py", "inject-qemu-alt-tab.py"):
             call = HOST.split(f'python3 "$root/scripts/{script}"', 1)[1].split(" 2>&1 &", 1)[0]
