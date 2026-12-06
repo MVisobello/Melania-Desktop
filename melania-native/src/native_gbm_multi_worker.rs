@@ -21,6 +21,39 @@ pub struct QemuMultiShmReady {
     pub viewport:GpuViewport,
 }
 
+/// One verified change to the same two Wayland globals. The worker does
+/// not release the matching stream frame before the bridge consumes it.
+pub struct QemuLiveModeNotice {
+    pub epoch:crate::native_presentation_guard::PresentationToken,
+    pub restored:bool,
+    pub outputs:Vec<(ScaledOutput,crate::outputs::ExactModeKey)>,
+    pub viewport:GpuViewport,
+    pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
+    pub observed:std::sync::mpsc::SyncSender<()>,
+}
+pub type QemuLiveModeLane=(crate::native_presentation_guard::PresentationToken,
+    std::sync::mpsc::SyncSender<QemuLiveModeNotice>);
+
+fn publish_live_mode(
+    lane:&QemuLiveModeLane,
+    receipt:&crate::native_atomic_output_test::LiveModeCohort,
+    layout:&crate::output_scale::ScaledDesktopLayout,
+    labels:&[(u32,crate::outputs::ExactModeKey)],viewport:GpuViewport,
+    scene:&RecoverableLogicalScene,restored:bool,
+)->Result<(),Box<dyn Error>> {
+    receipt.verify_layout(layout,labels)?;
+    let outputs=layout.outputs().iter().map(|head|{
+        let key=labels.iter().find(|(id,_)|*id==head.id).ok_or("missing verified head mode")?.1;
+        Ok::<_,&str>((*head,key))
+    }).collect::<Result<Vec<_>,_>>()?;
+    let rects=scene.windows().iter().map(|window|(window.id,window.rect)).collect();
+    let (observed,ack)=std::sync::mpsc::sync_channel(1);
+    lane.1.try_send(QemuLiveModeNotice{epoch:lane.0,restored,outputs,viewport,rects,observed})
+        .map_err(|_|"live Wayland mode notice lane is full or closed")?;
+    ack.recv_timeout(Duration::from_secs(2))?;
+    Ok(())
+}
+
 /// Wait at most one slice for actual DRM event readiness. Deadlines are
 /// enforced by the dispatcher; lack of POLLIN is never a presentation.
 fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
@@ -192,7 +225,8 @@ fn require_live_preview_request(
 
 fn preflight_qemu_live_scene(
     card:&DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
-    live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,mut guard:impl FnMut()->Result<(),String>,
+    live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,
+    mut guard:impl FnMut()->Result<(),String>,
 )->Result<Option<ExpiredLivePreview>,Box<dyn Error>> {
     let roundtrip=input.is_some();
     use crate::{native_atomic_output_test::{ActiveTarget,test_proposed_modes},
@@ -204,9 +238,11 @@ fn preflight_qemu_live_scene(
     }
     let mut desired=Vec::new();
     let mut labels=Vec::new();
+    let mut original_labels=Vec::new();
     for route in &topology.active {
         let before=timings.iter().find(|timing|timing.crtc==route.crtc)
             .ok_or("missing persistent live mode")?.mode;
+        original_labels.push((u32::from(route.connector),exact_mode_key(&before).ok_or("invalid original live timing")?));
         let connector=card.get_connector(route.connector,false)?;
         let mode=if connector.interface_id()==1 {
             let mut matching=connector.modes().iter().copied().filter(|mode|
@@ -222,6 +258,7 @@ fn preflight_qemu_live_scene(
     if desired.len()!=1 {return Err("live scene preflight requires only the Virtual-1 timing change".into());}
     let (layout,viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&labels)?;
     let candidate=live.stage_mode_layout(current,&layout,viewport)?;
+    let (_,original_viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&original_labels)?;
     let slots_per_head=if roundtrip {3} else {1};
     let bytes=labels.iter().map(|(_,key)|u64::from(key.width)*u64::from(key.height)*4*slots_per_head).sum::<u64>();
     if bytes>32*1024*1024 {return Err("candidate scanout exceeds its 32 MiB lower-bound budget".into());}
@@ -266,8 +303,11 @@ fn preflight_qemu_live_scene(
         let (stream,gpu)=(&mut *input.stream,input.gpu);
         let mut last=input.presented;
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
-            card,&targets,&desired,&candidate_slots,&mut guard,|lease,verify_fronts,deadline|{
+            card,&targets,&desired,&candidate_slots,&mut guard,|lease,verify_fronts,deadline,receipt|{
                 lease()?;
+                publish_live_mode(lane,receipt,&layout,&labels,viewport,&candidate,false)?;
+                lease()?;
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true");
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",last.sequence,last.generation);
                 acknowledge(stream,last)?;
                 let mut updated=candidate.clone();
@@ -332,6 +372,10 @@ fn preflight_qemu_live_scene(
                 if candidate_frames<2 {return Err("preview elapsed without fresh frames from both clients".into());}
                 expired=Some(ExpiredLivePreview{scene:updated.restore_mode_geometry(live)?,last});
                 Ok(fronts)
+            },|receipt|{
+                publish_live_mode(lane,receipt,current,&original_labels,original_viewport,live,true)?;
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true");
+                Ok(())
             }) {
             // Dropping a framebuffer still scanned out can issue RMFB
             // and disable that CRTC. On uncertain ownership, don't let
@@ -362,6 +406,7 @@ pub fn run_qemu_multi_shm_worker(
     stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -374,9 +419,9 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
     match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>crate::native_atomic_output_test::with_qemu_secondary_output(
-            &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,guard)),
+            &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,guard)),
         _=>Err("invalid disposable QEMU secondary output opt-in".into()),
     }
 }
@@ -385,6 +430,7 @@ fn run_active_multi_shm(
     mut stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -624,7 +670,7 @@ fn run_active_multi_shm(
                 }
                 let expired=preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,
                     preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity}),
-                    &mut guard)?;
+                    &mode_lane,&mut guard)?;
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight did not preserve the active scanouts".into());
                 }

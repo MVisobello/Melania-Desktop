@@ -79,6 +79,10 @@ impl NativeOutputMembership {
         }
     }
 
+    pub fn registered_output(&self,connector:u32)->Option<Output> {
+        self.outputs.get(&connector).cloned()
+    }
+
     pub fn assignment(&self,surface:&WlSurface)->Option<&SurfaceOutputAssignment> {
         self.surfaces.iter().find(|(role,_)|role==surface).map(|(_,route)|&route.confirmed)
     }

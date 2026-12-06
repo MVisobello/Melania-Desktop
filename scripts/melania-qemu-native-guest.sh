@@ -1878,6 +1878,8 @@ run_native_xdg_multihead_shm_probe() (
   awk '
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2$/ {candidate=NR; applies++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2$/ {restored=NR; restores++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true$/ {candidate_cohort=NR; candidate_cohorts++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true$/ {restore_cohort=NR; restore_cohorts++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=/ {
       split($1,key,"="); if (key[2]<3 || key[2]>10 || fresh[key[2]] || $2!="crtcs=2") bad=1
       fresh[key[2]]=NR; latest=NR; live_frames++
@@ -1887,9 +1889,16 @@ run_native_xdg_multihead_shm_probe() (
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 / {ack_two=NR}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=11 / {next_frame=NR}
     END {exit !(applies==1 && restores==1 && repaints==1 && live_frames==8 && !bad &&
-        candidate<ack_two && ack_two<fresh[3] && latest<restored && restored<repainted &&
+        candidate_cohorts==1 && restore_cohorts==1 && candidate<candidate_cohort &&
+        candidate_cohort<ack_two && ack_two<fresh[3] && latest<restore_cohort &&
+        restore_cohort<restored && restored<repainted &&
         repainted<next_frame && elapsed>=50000 && elapsed<=56000)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_live_mode_roundtrip_or_client_resume_failed'
+  grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=candidate viewport=2048x768' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=restored viewport=2304x768' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=candidate right_x=1024 before_frame=3' "$dir/client.log" &&
+    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=1280 before_frame=11' "$dir/client.log" ||
+    fatal 'native_xdg_multihead_wayland_current_mode_and_origin_missing'
   fi
   verify_persistent_exit_order "$dir/server.log"
   local -a modes=()

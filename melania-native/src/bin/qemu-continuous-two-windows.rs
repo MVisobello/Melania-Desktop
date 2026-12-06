@@ -63,6 +63,8 @@ struct Client {
     multihead_mixed_scale:bool,
     multihead_pointer_probe:bool,
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
+    paired_origins:Vec<(wl_output::WlOutput,(i32,i32))>,
+    paired_done:Vec<(wl_output::WlOutput,(i32,i32,i32),(i32,i32),u32)>,
     output_enters:[u32;2],
     output_enter_error:bool,
     integer_output_scale:Option<i32>,
@@ -364,8 +366,23 @@ impl Dispatch<wl_output::WlOutput,()> for Client {
                     state.live_mode_current=Some((width,height,refresh));
                 }
             }
+            wl_output::Event::Geometry{x,y,..} if state.multihead_shm=>{
+                if let Some((_,origin))=state.paired_origins.iter_mut().find(|(head,_)|head==output) {
+                    *origin=(x,y);
+                } else {state.paired_origins.push((output.clone(),(x,y)));}
+            }
             wl_output::Event::Scale{factor}=>state.integer_output_scale=Some(factor),
             wl_output::Event::Done=>{
+                if state.multihead_shm {
+                    let mode=state.multi_modes.iter().find(|(head,_)|head==output).map(|(_,mode)|*mode);
+                    let origin=state.paired_origins.iter().find(|(head,_)|head==output).map(|(_,origin)|*origin);
+                    if let (Some(mode),Some(origin))=(mode,origin) {
+                        if let Some((_,last_mode,last_origin,count))=state.paired_done.iter_mut()
+                            .find(|(head,_,_,_)|head==output) {
+                            *last_mode=mode; *last_origin=origin; *count=count.saturating_add(1);
+                        } else {state.paired_done.push((output.clone(),mode,origin,1));}
+                    }
+                }
                 if !state.live_mode_client_shm {return;}
                 match state.live_mode_current.take() {
                     Some((1024,768,refresh)) if state.live_mode_phase==0=>{
@@ -649,11 +666,36 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     let paced_mode_preview=state.multihead_shm &&
         std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let saved_heads=if paced_mode_preview {
+        let find=|mode,origin|state.paired_done.iter()
+            .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
+            .map(|(head,_,_,count)|(head.clone(),*count)).ok_or("missing original wl_output.done cohort");
+        Some([find((1280,800,74994),(0,0))?,find((1024,768,60004),(1280,0))?])
+    } else {None};
+    let mut previous_done=saved_heads.as_ref().map(|[a,b]|[a.1,b.1]).unwrap_or_default();
     for index in 1..=12u32 {
         // The real Wayland windows remain mapped. Produce frames on
         // both sides of the actual 50s native preview deadline.
         if paced_mode_preview && (4..=11).contains(&index) {
             std::thread::sleep(Duration::from_secs(if index==11 {19} else {5}));
+        }
+        if let Some(heads)=saved_heads.as_ref().filter(|_|matches!(index,3|11)) {
+            queue.roundtrip(&mut state)?;
+            let restore=index==11;
+            let left=if restore {(1280,800,74994)}else{(1024,768,60004)};
+            let seam=if restore {1280}else{1024};
+            let expected=[(left,(0,0)),((1024,768,60004),(seam,0))];
+            if state.paired_done.len()!=2 {return Err("live wl_output replaced an original global".into());}
+            for (i,(output,_)) in heads.iter().enumerate() {
+                let (_,mode,origin,done)=state.paired_done.iter().find(|(head,_,_,_)|head==output)
+                    .ok_or("live wl_output lost a bound head")?;
+                if (*mode,*origin)!=expected[i] || *done<=previous_done[i] {
+                    return Err(format!("wl_output did not publish the exact paired mode and origin before frame {index}: {mode:?} at {origin:?}").into());
+                }
+                previous_done[i]=*done;
+            }
+            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
+                if restore {"restored"}else{"candidate"});
         }
         let surface=if index%2==1 {&first} else {&second};
         if managed_role_pixels && matches!(index,3|5|7|9) {
