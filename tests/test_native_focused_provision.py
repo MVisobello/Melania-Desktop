@@ -21,10 +21,19 @@ case " $* " in
         printf '%s' "$((previous+1))" > "$COUNT"
         ;;
     *" install "*)
-        [[ "$MODE" != broken && ! ( "$MODE" == retry && "$(cat "$COUNT")" == 1 ) ]]
+        [[ "$MODE" != broken && ! ( "$MODE" == retry && "$(cat "$COUNT")" == 1 ) ]] &&
+        [[ "$MODE" != repair || -f "$COUNT.repaired" ]]
         exit $?
         ;;
 esac
+""",
+                "dpkg": """#!/usr/bin/env bash
+if [[ "$MODE" == repair ]]; then
+    case "$1" in
+        --audit) [[ -f "$COUNT.repaired" ]] || echo "incomplete fixture" ;;
+        --configure) touch "$COUNT.repaired" ;;
+    esac
+fi
 """,
                 "dpkg-query": """#!/usr/bin/env bash
 if [[ "$MODE" == missing ]]; then printf '%s' unpacked; else printf '%s' installed; fi
@@ -45,6 +54,13 @@ if [[ "$MODE" == missing ]]; then printf '%s' unpacked; else printf '%s' install
         self.assertEqual((result.returncode,count),(0,"2"))
         self.assertIn("PROVISION_REJECTED=1 phase=install",result.stderr)
         self.assertIn("PROVISION_READY=2",result.stdout)
+
+    def test_incomplete_transaction_finishes_before_apt_retry(self):
+        result,count=self.run_provision("repair","seatd")
+        self.assertEqual((result.returncode,count),(0,"2"))
+        self.assertIn("PROVISION_DPKG_RECOVERY=true",result.stdout)
+        self.assertIn("PROVISION_READY=2",result.stdout)
+        self.assertIn("incomplete fixture",result.stderr)
 
     def test_failed_or_unpacked_package_never_passes(self):
         for mode, phase in (("broken","install"),("missing","verify")):
