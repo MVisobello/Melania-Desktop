@@ -579,6 +579,22 @@ impl RecoverableLogicalScene {
         }
         Ok(next)
     }
+    /// Reposition preview content on the original geometry after expiry.
+    /// This first preview path accepts only same-sized redraws of the
+    /// existing roles. Carry the confirmed Arc pixels, not old content.
+    pub(crate) fn restore_mode_geometry(&self,original:&Self)->Result<Self,&'static str> {
+        if self.windows.len()!=original.windows.len() {return Err("preview changed its role inventory");}
+        let mut restored=self.clone();
+        for (next,before) in restored.windows.iter_mut().zip(&original.windows) {
+            if next.id!=before.id || next.visible!=before.visible ||
+                (next.rect.width,next.rect.height)!=(before.rect.width,before.rect.height) {
+                return Err("preview cannot restore changed role geometry");
+            }
+            next.rect=before.rect;
+        }
+        Ok(restored)
+    }
+
     pub fn upsert(&mut self,id:u64,rect:GpuRect,pixels:crate::owned_shm::OwnedClientPixels)
         ->Result<(),&'static str> {
         let valid_rect=|r:GpuRect|r.width>0 && r.height>0 &&
@@ -694,6 +710,22 @@ mod recoverable_scene_tests {
         assert_eq!(live.get(2).unwrap().rect,right);
         assert!(live.stage_mode_layout(&current,&candidate,GpuViewport::new(1707,170).unwrap()).is_err());
         assert_eq!(live.get(2).unwrap().rect,right);
+    }
+
+    #[test]
+    fn expired_mode_reuses_new_pixels_at_the_exact_original_geometry() {
+        let old=GpuRect{x:1300,y:190,width:20,height:30};
+        let trial=GpuRect{x:1050,..old};
+        let mut baseline=RecoverableLogicalScene::default();
+        baseline.upsert(1,old,pixels(1)).unwrap();
+        let mut candidate=baseline.clone();
+        candidate.upsert(1,trial,pixels(8)).unwrap();
+        let restored=candidate.restore_mode_geometry(&baseline).unwrap();
+        assert_eq!(restored.get(1).unwrap().rect,old);
+        assert!(std::ptr::eq(restored.get(1).unwrap().pixels(),candidate.get(1).unwrap().pixels()));
+        assert_ne!(restored.get(1).unwrap().pixels(),baseline.get(1).unwrap().pixels());
+        candidate.set_visible(1,false).unwrap();
+        assert!(candidate.restore_mode_geometry(&baseline).is_err());
     }
 
     #[test]

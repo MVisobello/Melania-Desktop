@@ -1670,6 +1670,7 @@ run_native_xdg_multihead_shm_probe() (
   [[ -n "$socket" ]] || fatal 'native_xdg_multihead_wayland_socket_missing'
   MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
   MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
+  MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
     timeout --signal=TERM --kill-after=3s 70s "$client" > "$dir/client.log" 2>&1 ||
     fatal 'native_xdg_multihead_client_failed'
@@ -1691,11 +1692,17 @@ run_native_xdg_multihead_shm_probe() (
   awk '
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2$/ {candidate=NR; applies++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2$/ {restored=NR; restores++}
-    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=3 crtcs=2$/ {live_frame=NR; live_frames++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=/ {
+      split($1,key,"="); if (key[2]<3 || key[2]>10 || fresh[key[2]] || $2!="crtcs=2") bad=1
+      fresh[key[2]]=NR; latest=NR; live_frames++
+    }
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_TIMEOUT_MS=/ {split($1,key,"="); elapsed=key[2]+0}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2$/ {repainted=NR; repaints++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 / {ack_two=NR}
-    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 / {new_frame=NR}
-    END {exit !(applies==1 && restores==1 && live_frames==1 && candidate<ack_two &&
-        ack_two<live_frame && live_frame<restored && restored<new_frame)}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=11 / {next_frame=NR}
+    END {exit !(applies==1 && restores==1 && repaints==1 && live_frames==8 && !bad &&
+        candidate<ack_two && ack_two<fresh[3] && latest<restored && restored<repainted &&
+        repainted<next_frame && elapsed>=50000 && elapsed<=56000)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_live_mode_roundtrip_or_client_resume_failed'
   verify_persistent_exit_order "$dir/server.log"
   local -a modes=()

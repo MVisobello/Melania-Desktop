@@ -306,7 +306,11 @@ pub(crate) fn qemu_live_scene_roundtrip(
     card:&DrmDeviceFd,targets:&[ActiveTarget],desired:&[(connector::Handle,Mode)],
     candidate_slots:&[(connector::Handle,[framebuffer::Handle;2])],
     mut guard:impl FnMut()->Result<(),String>,
-    mut present_live_frame:impl FnMut(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
+    mut present_live_frames:impl FnMut(
+        &mut dyn FnMut()->Result<(),String>,
+        &dyn Fn(&[framebuffer::Handle])->Result<(),Box<dyn Error>>,
+        std::time::Instant,
+    )->Result<Vec<framebuffer::Handle>,Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
     use crate::native_mode_preview::OutputOrientation;
@@ -358,7 +362,8 @@ pub(crate) fn qemu_live_scene_roundtrip(
         }
         Ok(())
     };
-    let restore_targets=|after_render:bool,emergency:bool|->Result<Vec<ActiveTarget>,Box<dyn Error>> {
+    let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool|
+        ->Result<Vec<ActiveTarget>,Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         check_inventory()?;
         let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
@@ -366,7 +371,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
             return Err("live roundtrip output inventory changed".into());
         }
         let mut restore=Vec::new();
-        for target in targets {
+        for (index,target) in targets.iter().enumerate() {
             let old=target.route;
             let expected=desired.iter().find(|(id,_)|*id==old.connector)
                 .or_else(||old_modes.iter().find(|(id,_)|*id==old.connector))
@@ -374,8 +379,9 @@ pub(crate) fn qemu_live_scene_roundtrip(
             let (_,slots)=candidate_slots.iter().find(|(id,_)|*id==old.connector)
                 .ok_or("live roundtrip missing connector swapchain")?;
             let allowed_front=|front|{
-                if emergency {front==target.owned_framebuffer || front==slots[0]}
-                else if after_render {front==slots[0]}
+                let owned=front==target.owned_framebuffer || slots.contains(&front);
+                owned && if emergency {true}
+                else if let Some(expected)=expected_fronts {expected.get(index)==Some(&front)}
                 else {front==target.owned_framebuffer}
             };
             let bound=live.active.iter().find(|head|head.connector==old.connector &&
@@ -399,17 +405,22 @@ pub(crate) fn qemu_live_scene_roundtrip(
             return Err("live roundtrip never observed both candidate events".into());
         }
         guard()?;
-        restore_targets(false,false)?;
+        restore_targets(None,false)?;
+        let visible=std::time::Instant::now();
+        let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2");
-        present_live_frame(&mut guard)?;
+        let verify_fronts=|fronts:&[framebuffer::Handle]| restore_targets(Some(fronts),false).map(|_|());
+        let fronts=present_live_frames(&mut guard,&verify_fronts,deadline)?;
         guard()?;
-        let restore=restore_targets(true,false)?;
+        let restore=restore_targets(Some(&fronts),false)?;
+        if std::time::Instant::now()<deadline {return Err("preview rolled back before its actual deadline".into());}
         if apply_qemu_modes(card,&restore,&old_modes,&mut guard)?.len()!=2 {
             return Err("live roundtrip never observed both restore events".into());
         }
         guard()?;
         check_baseline()?;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_TIMEOUT_MS={}",visible.elapsed().as_millis());
         Ok(())
     })();
     if work.is_err() {
@@ -420,7 +431,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
         let cleanup=(||->Result<(),Box<dyn Error>> {
             guard()?;
             if check_baseline().is_ok() {return Ok(());}
-            let restore=restore_targets(false,true)?;
+            let restore=restore_targets(None,true)?;
             test_targets(card,&restore,&old_modes,Commit::EmergencyRestore,&mut guard)?;
             check_baseline()
         })();
@@ -650,7 +661,7 @@ fn qemu_two_output_mode_timeout(
             use std::io::Write;
             std::io::stdout().flush()?;
         }
-        let later_fronts=present_updated_preview_heads(card,&swapchains,&trial_layout,&mut *guard,
+        let later_fronts=present_updated_preview_heads(card,&swapchains,&trial_layout,&mut *guard,3,
             "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP",|connector,fb|{
             let index=swapchains.iter().position(|(id,_)|*id==connector).ok_or("lost preview paint output")?;
             let (_,buffer,_)=resources.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost preview paint target")?;
@@ -725,7 +736,7 @@ pub(crate) fn present_updated_preview_heads(
     card:&DrmDeviceFd,swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
     desktop:&crate::output_scale::ScaledDesktopLayout,
     guard:&mut dyn FnMut()->Result<(),String>,
-    receipt_marker:&'static str,
+    generation:u64,receipt_marker:&'static str,
     mut render:impl FnMut(connector::Handle,framebuffer::Handle)->Result<(),Box<dyn Error>>,
 )->Result<Vec<framebuffer::Handle>,Box<dyn Error>> {
     use crate::native_output_dispatch::NativeMultiOutputFlips;
@@ -743,7 +754,7 @@ pub(crate) fn present_updated_preview_heads(
         guard()?;
         render(*connector,buffers[0])?;
         guard()?;
-        flips.queue(*connector,buffers[0],3,Duration::from_secs(3))?;
+        flips.queue(*connector,buffers[0],generation,Duration::from_secs(3))?;
     }
     let mut confirmed=BTreeSet::new();
     while confirmed.len()<swapchains.len() {
@@ -761,7 +772,7 @@ pub(crate) fn present_updated_preview_heads(
         }
         if !ready.contains(PollFlags::IN) {continue;}
         for receipt in flips.receive_ready()? {
-            if receipt.generation!=3 || !confirmed.insert(u32::from(receipt.connector)) ||
+            if receipt.generation!=generation || !confirmed.insert(u32::from(receipt.connector)) ||
                 !swapchains.iter().any(|(connector,buffers)|receipt.connector==*connector &&
                     receipt.framebuffer==buffers[0]) {
                 return Err("unrelated preview successor flip receipt".into());

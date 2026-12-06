@@ -629,7 +629,14 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_CONTINUOUS_DYNAMIC_SHRINK=400x240->320x192;280x200->220x180");
         std::io::stdout().flush()?;
     }
+    let paced_mode_preview=state.multihead_shm &&
+        std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     for index in 1..=12u32 {
+        // The real Wayland windows remain mapped. Produce frames on
+        // both sides of the actual 50s native preview deadline.
+        if paced_mode_preview && (4..=11).contains(&index) {
+            std::thread::sleep(Duration::from_secs(if index==11 {19} else {5}));
+        }
         let surface=if index%2==1 {&first} else {&second};
         if managed_role_pixels && matches!(index,3|5|7|9) {
             // A real client request (not a state-model fixture) changes the
