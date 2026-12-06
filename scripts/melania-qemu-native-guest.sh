@@ -1689,7 +1689,8 @@ run_dual_output_probe() (
   MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_VM_OBSERVE_ACTIVE_DISCONNECT=YES_DISPOSABLE_QEMU \
-    timeout --signal=TERM --kill-after=3s 16s "$binary" \
+  MELANIA_NATIVE_VM_REPLAY_ACTIVE_DISCONNECT_SCENE=YES_DISPOSABLE_QEMU \
+    timeout --signal=TERM --kill-after=3s 24s "$binary" \
       --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 &
   observer=$!
   (
@@ -1697,8 +1698,17 @@ run_dual_output_probe() (
       if grep -Eq '^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_ARMED connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+$' "$log"; then
         [[ "$(cat "$second/enabled")" == enabled ]] || exit 1
         printf '%s\n' off > "$second/status" || exit 1
-        [[ "$(cat "$second/status")" == disconnected ]]
-        exit $?
+        [[ "$(cat "$second/status")" == disconnected ]] || exit 1
+        break
+      fi
+      sleep .1
+    done
+    for _ in $(seq 1 80); do
+      if grep -Eq '^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD roles=2 pid=[0-9]+$' "$log"; then
+        [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
+           "$(cat "$second/enabled")" == disabled ]] || exit 2
+        printf '%s\n' on > "$second/status" || exit 3
+        exit 0
       fi
       sleep .1
     done
@@ -1713,9 +1723,17 @@ run_dual_output_probe() (
   [[ "$(grep -Ec '^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_OBSERVED connector=[0-9]+ primary=[0-9]+ old_fb_bound=(true|false)$' "$log")" == 1 &&
      "$(grep -Fxc 'MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true' "$log")" == 1 ]] ||
     fatal 'dual_output_active_disconnect_verified_receipt_missing'
-  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
-     "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_old_active_lease_cleanup_incomplete'
-  printf '%s\n' on > "$second/status" || fatal 'dual_output_active_virtual_reconnect_failed'
+  # Both independent scanout passes must be on the process that held
+  # the old scene. The guest supplies no pixels or retained state.
+  awk '
+    /^MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs=2$/ { if (!armed) before=NR; else after=NR }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_ARMED / { armed=NR }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_OBSERVED / { loss=NR }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true$/ { closed=NR }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD / { held=NR; original=$3 }
+    /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED / { replay=NR; recovered=$3 }
+    END { exit !(before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<after&&after<replay&&original==recovered) }
+  ' "$log" || fatal 'dual_output_same_process_scene_replay_missing'
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
      "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_active_reconnect_baseline_missing'
   local status=0
