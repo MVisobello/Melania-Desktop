@@ -1855,6 +1855,8 @@ run_dual_output_probe() (
       --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 || status=$?
   cat "$log"
   ((status==0)) || fatal "dual_output_atomic_mode_timeout_exit_$status"
+  grep -Fqx 'MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CATALOG_EXACT=true' "$log" ||
+    fatal 'dual_output_mode_catalog_did_not_select_the_exact_timing'
   awk '
     /^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CANDIDATE / {
       n++; modes[$2]=$5" "$6" "$7; route[$2]=$3; fb[$2]=$4

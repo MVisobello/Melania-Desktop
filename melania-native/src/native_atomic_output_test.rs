@@ -325,6 +325,15 @@ fn qemu_two_output_mode_timeout(
     if baseline.active.len()!=2 || timings.iter().any(|mode|mode.position!=(0,0)) {
         return Err("two-output preview requires exactly two independent zero-offset virtio routes".into());
     }
+    let mut authority=NativePresentationGuard::default();
+    authority.arm_initial(true).map_err(|error|format!("two-output lease: {error:?}"))?;
+    let epoch=ModePreviewEpoch{presentation:authority.ticket(true).ok_or("missing two-output epoch")?,
+        routing_revision:1};
+    let catalog=crate::native_display_catalog::NativeDisplayCatalog::inspect(card,epoch,&mut *guard)?;
+    use melania_control::display_catalog::{CatalogCommand,CatalogReply,DisplayChoice,Orientation};
+    let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
+        return Err("display catalog must report exactly both acquired heads".into());
+    };
     let mut before=Vec::new();
     let mut proposed=Vec::new();
     let mut changed=false;
@@ -344,8 +353,34 @@ fn qemu_two_output_mode_timeout(
                     .then_some((*mode,key))
             }).min_by_key(|(_,key)|(key.width.abs_diff(1024),key.height.abs_diff(768),key.refresh_millihz))
                 .ok_or("Virtual-1 lacks a different advertised trial mode")?.0;
+            // Exercise the same revision-qualified choice that the
+            // Settings client will make. Never accept a guessed mode or
+            // substitute another timing sharing the same rounded Hz.
+            let (id,number)= (0..2).find_map(|index| {
+                match catalog.describe(Some(epoch),CatalogCommand::Head{revision,index}) {
+                    CatalogReply::Head{connector,modes,..} if connector==u32::from(route.connector)=>
+                        Some((connector,modes)),
+                    _=>None,
+                }
+            }).ok_or("display catalog did not list the candidate output")?;
+            let timing_key=crate::outputs::exact_mode_key(&mode).ok_or("invalid exact catalog candidate")?;
+            let label=(0..number).find(|index|{
+                matches!(catalog.describe(Some(epoch),CatalogCommand::Mode{revision,connector:id,index:*index}),
+                    CatalogReply::Mode{width,height,refresh_millihz,..} if
+                    (width,height,refresh_millihz)==(timing_key.width,timing_key.height,timing_key.refresh_millihz))
+            }).ok_or("display catalog did not list the real trial mode")?;
+            let choice=DisplayChoice{revision,connector:id,mode:label,orientation:Orientation::Normal};
+            let Some((selected,exact))=catalog.select(Some(epoch),choice) else {
+                return Err("display catalog rejected the real candidate".into());
+            };
+            if selected!=route.connector || exact!=mode ||
+                catalog.select(None,choice).is_some() ||
+                catalog.select(Some(epoch),DisplayChoice{revision:revision.saturating_add(1),..choice}).is_some() {
+                return Err("display catalog substituted a timing or accepted a stale request".into());
+            }
+            println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CATALOG_EXACT=true");
             changed=true;
-            mode
+            exact
         } else {prior};
         let original=OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
             timing:prior,orientation:OutputOrientation::Normal};
@@ -439,11 +474,7 @@ fn qemu_two_output_mode_timeout(
         }
         Ok::<_,Box<dyn Error>>((plans,restore))
     };
-    let mut authority=NativePresentationGuard::default();
-    authority.arm_initial(true).map_err(|error|format!("two-output lease: {error:?}"))?;
-    let epoch=Some(ModePreviewEpoch{presentation:authority.ticket(true).ok_or("missing two-output epoch")?,
-        routing_revision:1});
-    let mut preview=NativeModePreview::new(epoch.unwrap(),1,before.clone(),proposed.clone(),Instant::now())
+    let mut preview=NativeModePreview::new(epoch,1,before.clone(),proposed.clone(),Instant::now())
         .map_err(|error|format!("invalid two-output preview: {error:?}"))?;
     let work=(||->Result<(),Box<dyn Error>>{
         let received=apply_qemu_modes(card,&targets,&new_modes,&mut *guard)?;
@@ -453,7 +484,7 @@ fn qemu_two_output_mode_timeout(
         for (crtc,vblank) in received {
             let target=targets.iter().find(|target|target.route.crtc==crtc).ok_or("uncorrelated preview CRTC event")?;
             if !preview.observe(&MultiOutputFlipReceipt{connector:target.route.connector,crtc,
-                framebuffer:target.owned_framebuffer,generation:1,vblank},epoch,now) {
+                framebuffer:target.owned_framebuffer,generation:1,vblank},Some(epoch),now) {
                 return Err("two-output preview did not accept actual candidate receipt".into());
             }
             let mode=shown.iter().find(|mode|mode.crtc==u32::from(crtc)).ok_or("missing shown mode")?;
@@ -461,7 +492,7 @@ fn qemu_two_output_mode_timeout(
             println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CANDIDATE connector={} crtc={} fb={} width={} height={} refresh_millihz={}",
                 mode.connector,mode.crtc,u32::from(target.owned_framebuffer),timing.width,timing.height,timing.refresh_millihz);
         }
-        let PreviewState::AwaitingConfirmation(deadline)=preview.verify_scanout(shown,epoch,now)
+        let PreviewState::AwaitingConfirmation(deadline)=preview.verify_scanout(shown,Some(epoch),now)
             .map_err(|error|format!("unverified two-output candidate: {error:?}"))? else {
             return Err("two-output preview did not start its confirmation clock".into());
         };
@@ -481,7 +512,7 @@ fn qemu_two_output_mode_timeout(
         })?;
         exact_readback(Fronts::Expected(&later_fronts))?;
         println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_LAYOUT={desktop_width}x{desktop_height}");
-        while preview.tick(epoch,Instant::now())==PreviewState::AwaitingConfirmation(deadline) {
+        while preview.tick(Some(epoch),Instant::now())==PreviewState::AwaitingConfirmation(deadline) {
             guard()?;
             exact_readback(Fronts::Expected(&later_fronts))?;
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
@@ -489,17 +520,17 @@ fn qemu_two_output_mode_timeout(
         guard()?;
         let (_,rollback)=exact_readback(Fronts::Expected(&later_fronts))?;
         let expired=Instant::now();
-        if expired<deadline || preview.confirm(1,epoch,expired).is_ok() {
+        if expired<deadline || preview.confirm(1,Some(epoch),expired).is_ok() {
             return Err("two-output preview allowed keep after the deadline".into());
         }
-        preview.begin_restore(2,epoch,expired).map_err(|error|format!("two-output rollback: {error:?}"))?;
+        preview.begin_restore(2,Some(epoch),expired).map_err(|error|format!("two-output rollback: {error:?}"))?;
         let events=apply_qemu_modes(card,&rollback,&old_modes,&mut *guard)?;
         let (restored,_)=exact_readback(Fronts::Baseline)?;
         let at=Instant::now();
         for (crtc,vblank) in events {
             let target=rollback.iter().find(|target|target.route.crtc==crtc).ok_or("uncorrelated rollback CRTC event")?;
             if !preview.observe(&MultiOutputFlipReceipt{connector:target.route.connector,crtc,
-                framebuffer:target.owned_framebuffer,generation:2,vblank},epoch,at) {
+                framebuffer:target.owned_framebuffer,generation:2,vblank},Some(epoch),at) {
                 return Err("two-output preview did not accept actual rollback receipt".into());
             }
             let mode=restored.iter().find(|mode|mode.crtc==u32::from(crtc)).ok_or("missing restored mode")?;
@@ -507,7 +538,7 @@ fn qemu_two_output_mode_timeout(
             println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_ROLLBACK connector={} crtc={} fb={} width={} height={} refresh_millihz={}",
                 mode.connector,mode.crtc,u32::from(target.owned_framebuffer),timing.width,timing.height,timing.refresh_millihz);
         }
-        if preview.verify_scanout(restored,epoch,at)!=Ok(PreviewState::Restored) {
+        if preview.verify_scanout(restored,Some(epoch),at)!=Ok(PreviewState::Restored) {
             return Err("two-output mode preview failed to verify the exact baseline".into());
         }
         println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_TIMEOUT_RESTORED outputs=2 elapsed_ms={}",
