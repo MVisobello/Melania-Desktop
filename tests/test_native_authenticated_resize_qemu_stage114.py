@@ -1,4 +1,5 @@
 """Stage114: real QEMU USB/Wayland/GPU resize acceptance, not mock frames."""
+import runpy
 import unittest
 from pathlib import Path
 
@@ -41,6 +42,14 @@ class RealAuthenticatedResizeQemu114(unittest.TestCase):
             "MELANIA_NATIVE_SESSION_READY=false",
         ):
             self.assertIn(marker,GUEST)
+
+    def test_late_real_ready_does_not_inherit_the_old_boot_timeout(self):
+        deadline=runpy.run_path(str(ROOT/"scripts/inject-qemu-authenticated-resize.py"))["gesture_deadline"]
+        self.assertEqual(deadline(2050, 1414), 1442)
+        self.assertEqual(deadline(2050, 2049), 2050)
+        with self.assertRaises(TimeoutError):
+            deadline(2050, 2050)
+        self.assertIn('--output "$report/authenticated-resize-frame2.ppm" --timeout 2050',HOST)
 
     def test_qmp_checks_exact_edges_pixels_and_mouse_release(self):
         for marker in (
