@@ -3943,7 +3943,7 @@ fn qemu_output_gpu_frames(
         return Err("multi-output smoke requires room for a cross-monitor move".into());
     }
     if verify_client_redraw && !recovering {return Err("client redraw requires a recovered scene".into());}
-    let positions=if verify_client_redraw {vec![saved_x,saved_x,seam-80,seam+10,seam+80]}
+    let positions=if verify_client_redraw {vec![saved_x,saved_x,seam-80,seam-80,seam+10,seam+80]}
         else if recovering {vec![saved_x,seam-80,seam+10,seam+80]}
         else {vec![saved_x,seam+10,seam+80]};
     let mut rollback=originals.into_iter().map(|(route,original,ids)|Restore{
@@ -3957,12 +3957,12 @@ fn qemu_output_gpu_frames(
         let mut presented_buffers=std::collections::BTreeMap::new();
         let mut preferred_output=None;
         let mut pending_redraw:Option<crate::continuous_kms_stream::DirectGpuFrame>=None;
-        let mut redrawn=false;
+        let mut redraws=0u8;
         let mut shm_presenter=crate::native_shm_multi_presenter::NativeShmMultiPresenter::default();
         for (index,x) in positions.into_iter().enumerate() {
         let generation=index as u64+1;
         let replacement=pending_redraw.take();
-        if replacement.is_some()!=(verify_client_redraw && generation==2) {
+        if replacement.is_some()!=(verify_client_redraw && matches!(generation,2|4)) {
             return Err("missing or misplaced post-reconnect client frame".into());
         }
         let epoch=flips.presentation_epoch().ok_or("lost multi-output presentation epoch")?;
@@ -3988,7 +3988,7 @@ fn qemu_output_gpu_frames(
             textures.insert(1,texture);
             Some((ticket,pending))
         } else {None};
-        let swapped=redrawn || staged.is_some();
+        let swapped=(redraws + u8::from(staged.is_some()))%2==1;
         // Keep the control window hidden while presenting just the new
         // client buffer; all other synthetic scene generations are unchanged.
         let second_visible=if recovering && (generation==1 || staged.is_some()) {previous_visible}
@@ -4135,13 +4135,19 @@ fn qemu_output_gpu_frames(
         // A newly copied client image and its geometry are one scene
         // transaction. The old visible backing survives a failed present.
         if client_redraw.is_some() {
-            if completed.len()!=1 || !completed.contains(&second) {
-                return Err("new client framebuffer was not presented on the returning head".into());
-            }
             guard()?;
-            redrawn=true;
-            let fb=presented_buffers.get(&second).ok_or("missing verified client framebuffer")?;
-            println!("MELANIA_NATIVE_HOTPLUG_CLIENT_REDRAW_KMS_ACK connector={second} fb={fb:?} generation={generation}");
+            if generation==2 && completed.len()==1 && completed.contains(&second) {
+                let fb=presented_buffers.get(&second).ok_or("missing verified client framebuffer")?;
+                println!("MELANIA_NATIVE_HOTPLUG_CLIENT_REDRAW_KMS_ACK connector={second} fb={fb:?} generation={generation}");
+            } else if generation==4 && completed.len()==2 && completed.contains(&first) && completed.contains(&second) {
+                for connector in [first,second] {
+                    let fb=presented_buffers.get(&connector).ok_or("missing verified spanning framebuffer")?;
+                    println!("MELANIA_NATIVE_HOTPLUG_CLIENT_SPAN_KMS_ACK connector={connector} fb={fb:?} generation={generation}");
+                }
+            } else {
+                return Err("new client framebuffer was not presented on every affected head".into());
+            }
+            redraws+=1;
         } else {
             scene.move_to(1,x,40)?;
             scene.set_visible(2,second_visible)?;
@@ -4168,13 +4174,13 @@ fn qemu_output_gpu_frames(
         }
         guard()?;
         pending_redraw=on_presented(presented)?;
-        if pending_redraw.is_some()!=(verify_client_redraw && generation==1) {
-            return Err("client redraw did not follow first presentation after reconnect".into());
+        if pending_redraw.is_some()!=(verify_client_redraw && matches!(generation,1|3)) {
+            return Err("client redraw did not follow the confirmed reconnect or spanning move".into());
         }
         previous_visible=second_visible;
         previous=Some(x);
         }
-        if redrawn!=verify_client_redraw {return Err("missing post-reconnect redraw proof".into());}
+        if redraws!=if verify_client_redraw {2}else{0} {return Err("missing post-reconnect redraw proof".into());}
         // The two kernel CRTCs remain acquired. Remove the right head
         // only from the desktop layout and render its actual CRTC blank.
         // This exercises retained-scene recovery on real scanout without
@@ -4215,7 +4221,7 @@ fn qemu_output_gpu_frames(
                     frame.finish()?.wait()?;
                     // Left: first patterned stripe at the relocated x.
                     // Right: old first stripe (seam+80 logical) must be black.
-                    let (x,y,wanted)=if rect.id==first {(seam-156,45,if redrawn {[0x20,0x90,0xe0]}else{[0xe0,0x80,0x20]})}
+                    let (x,y,wanted)=if rect.id==first {(seam-156,45,if redraws%2==1 {[0x20,0x90,0xe0]}else{[0xe0,0x80,0x20]})}
                         else if rect.id==second {(126,68,[0,0,0])}
                         else {return Err("unexpected recovery output".into());};
                     let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;

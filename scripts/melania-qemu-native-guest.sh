@@ -1752,8 +1752,14 @@ run_dual_output_probe() (
     /^MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface=[0-9]+$/ { commit=NR; commit_surface=$2 }
     /^MELANIA_NATIVE_HOTPLUG_CLIENT_REDRAW_KMS_ACK connector=[0-9]+ fb=framebuffer::Handle\([0-9]+\) generation=2$/ { redraw_ack=NR }
     /^MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_DONE surface=[0-9]+ generation=2$/ { done=NR; done_surface=$2 }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_SPAN_COMMIT surface=[0-9]+ generation=4$/ { span_commit=NR; span_surface=$2 }
+    /^MELANIA_NATIVE_HOTPLUG_CLIENT_SPAN_KMS_ACK connector=[0-9]+ fb=framebuffer::Handle\([0-9]+\) generation=4$/ {
+      if (!span_ack_first) span_ack_first=NR
+      span_ack_last=NR; span_ack_count++; span_heads[$2]++; span_buffers[$3]++
+    }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_SPAN_DONE surface=[0-9]+ generation=4$/ { span_done=NR; span_done_surface=$2 }
     /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED / { replay=NR; recovered=$3 }
-    END { exit !(shm&&shm<before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<commit&&commit<redraw_ack&&redraw_ack<done&&done<after&&after<replay&&first_surface==withdrawn_surface&&withdrawn_surface==reconnect_surface&&reconnect_surface==commit_surface&&commit_surface==done_surface&&original==recovered) }
+    END { exit !(shm&&shm<before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<commit&&commit<redraw_ack&&redraw_ack<done&&done<span_commit&&span_commit<span_ack_first&&span_ack_first<span_ack_last&&span_ack_last<span_done&&span_done<after&&after<replay&&first_surface==withdrawn_surface&&withdrawn_surface==reconnect_surface&&reconnect_surface==commit_surface&&commit_surface==done_surface&&done_surface==span_surface&&span_surface==span_done_surface&&span_ack_count==2&&length(span_heads)==2&&length(span_buffers)==2&&original==recovered) }
   ' "$log" || fatal 'dual_output_same_process_scene_replay_missing'
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
      "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_active_reconnect_baseline_missing'
