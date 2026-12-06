@@ -138,7 +138,7 @@ cleanup() {
   [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
   [[ -z "$relay_pid" ]] || kill -TERM "$relay_pid" 2>/dev/null || true
   [[ -z "$observer" ]] || kill -TERM "$observer" 2>/dev/null || true
-  if [[ -s "$work/client.log" ]]; then cat "$work/client.log" > /dev/ttyS0; fi
+  if [[ -s "$work/client.log" ]]; then sed '/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true$/d' "$work/client.log" > /dev/ttyS0; fi
   if [[ -s "$work/clock.log" && ! -f "$work/server_log_reported" ]]; then
     cat "$work/clock.log" > /dev/ttyS0
   fi
@@ -264,6 +264,13 @@ if [[ "$source_mode" == bridge ]]; then
     fail unexpected_client_callback_after_quiescence
   grep -Fqx 'MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true' "$work/clock.log" ||
     fail wake_did_not_remain_quiescent
+  if [[ "$sleep_auth" == authenticated ]]; then
+    wait "$client_pid" || fail restored_wayland_client_input_missing
+    client_pid=''
+    grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true' "$work/client.log" ||
+      fail wrong_restored_wayland_client_target
+    log 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true'
+  fi
   log 'MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true'
 fi
 awk -F= '/^MELANIA_NATIVE_(KERNEL_SLEEP_MIN|SLEEP_KERNEL_GAP)_NS=[0-9]+$/ {
@@ -371,6 +378,7 @@ if [[ "$source_mode" == bridge ]]; then
     [[ -s "$report/authenticated-wake.ppm" ]]
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true' "$report/qmp-wake.log"
     grep -Fqx 'MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true' "$report/serial.normalized.log"
+    grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true' "$report/serial.normalized.log"
   fi
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
