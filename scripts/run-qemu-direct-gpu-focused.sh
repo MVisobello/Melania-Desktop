@@ -32,6 +32,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1000
     proof=MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_CLIPBOARD_PASS=true
     focused=$proof ;;
+  native-xwayland-multihead)
+    guest_arg=--native-xwayland-multihead
+    vm_timeout=1000
+    proof=MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_MULTIHEAD_PASS=true
+    focused=$proof ;;
   prepared-vt)
     guest_arg=--prepared-vt-only
     vm_timeout=850
@@ -106,7 +111,7 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   payload+=("melania-auth-resize-client=$resize_client")
 fi
 extra_packages=''
-if [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
+if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --native-xwayland-multihead ]]; then
   gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
   [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
   payload+=("melania-clipboard-gtk=$gtk_clipboard")
@@ -187,6 +192,17 @@ elif [[ "$guest_arg" == --direct-shm-fractional ]]; then
   python3 "$root/scripts/inject-qemu-fractional-pointer.py" \
     --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
+elif [[ "$guest_arg" == --dual-output-only ]]; then
+  observer_log="$report/qmp-native-multihead-pointer.log"
+  python3 "$root/scripts/inject-qemu-native-multihead-pointer.py" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+  drag_pid=$!
+elif [[ "$guest_arg" == --native-xwayland-multihead ]]; then
+  observer_log="$report/qmp-native-xwayland-multihead.log"
+  python3 "$root/scripts/inject-qemu-native-xwayland-multihead.py" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
+    --output "$report/native-xwayland-multihead.ppm" > "$observer_log" 2>&1 &
+  drag_pid=$!
 elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   observer_log="$report/qmp-native-xwayland-clipboard.log"
   python3 "$root/scripts/inject-qemu-native-xwayland.py" \
@@ -197,8 +213,8 @@ fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --dual-output-only ]]; then
-  display_device=(-vga none -device virtio-vga,max_outputs=2)
+elif [[ "$guest_arg" == --dual-output-only || "$guest_arg" == --native-xwayland-multihead ]]; then
+  display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 set +e
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \
@@ -218,6 +234,9 @@ drag_status=0
 if [[ -n "$drag_pid" ]]; then wait "$drag_pid"; drag_status=$?; fi
 set -e
 if [[ "$drag_status" != 0 ]]; then cat "$observer_log" "$serial"; exit 1; fi
+if [[ "$guest_arg" == --dual-output-only ]]; then
+  grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_QMP_NO_CLICK_PASS=true' "$observer_log"
+fi
 cat "$serial"
 # Preserve raw serial evidence; ttyS0 emits CRLF.
 normalized="$report/serial.normalized.log"
@@ -295,5 +314,10 @@ fi
 if [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_TWO_REAL_CRTC_COLORS=true' "$observer_log"
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_CLIPBOARD_BIDIRECTIONAL=true' "$observer_log"
+fi
+if [[ "$guest_arg" == --native-xwayland-multihead ]]; then
+  grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_DISTINCT_CRTC_COLORS=true' "$observer_log"
+  grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_REAL_MOVE_RESIZE=true' "$observer_log"
+  grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_CLIPBOARD_BIDIRECTIONAL=true' "$observer_log"
 fi
 echo 'MELANIA_QEMU_FOCUSED_DIRECT_GPU_RESULT=PASS'

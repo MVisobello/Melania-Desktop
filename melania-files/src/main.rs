@@ -14,6 +14,25 @@ use std::{cell::{Cell, RefCell}, collections::BTreeSet, fs, path::{Path, PathBuf
 
 static NEXT_FILES_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
+// The nested compositor and its children share one log. Write the whole
+// record rather than a formatted prefix/value/newline across multiple
+// syscalls; another process can write between those pieces.
+fn report_files_tab_count(count:usize) {
+    use std::io::Write;
+    let record=format!("MELANIA_FILES_TAB_COUNT={count}\n");
+    let _=std::io::stderr().lock().write_all(record.as_bytes());
+    // The smoke fixture owns a separate precreated log so that even a
+    // partial record from another process cannot prefix this one.
+    if std::env::var_os("MELANIA_SMOKE_FILES_TABS").as_deref()==Some(std::ffi::OsStr::new("1")) {
+        if let Some(path)=std::env::var_os("MELANIA_SMOKE_FILES_TAB_LOG") {
+            if let Ok(mut log)=fs::OpenOptions::new().append(true).open(path) {
+                let _=log.write_all(record.as_bytes());
+            }
+        }
+    }
+}
+
+
 #[derive(Clone)]
 struct PendingTransfer { paths: Vec<PathBuf>, is_move: bool }
 
@@ -2851,7 +2870,7 @@ fn close_files_tab(notebook:&gtk::Notebook,strip:&GtkBox,
     notebook.remove_page(Some(index));
     sync_tab_highlights(notebook,headers,window);
     if std::env::var_os("MELANIA_SMOKE_FILES_TABS").is_some() {
-        eprintln!("MELANIA_FILES_TAB_COUNT={}",headers.borrow().len());
+        report_files_tab_count(headers.borrow().len());
     }
 }
 
@@ -3015,7 +3034,7 @@ fn append_file_page(
     notebook.set_current_page(notebook.page_num(&child));
     sync_tab_highlights(notebook,headers,window);
     if std::env::var_os("MELANIA_SMOKE_FILES_TABS").is_some() {
-        eprintln!("MELANIA_FILES_TAB_COUNT={}",headers.borrow().len());
+        report_files_tab_count(headers.borrow().len());
     }
 
     // The title label is owned by this page: retaining the page here can

@@ -507,7 +507,13 @@ class RealClientDmabufToKms(unittest.TestCase):
         helper=BRIDGE.split("fn gpu_raise_clicked(",1)[1].split("fn gpu_live_drag_probe(",1)[0]
         self.assertLess(helper.index("keyboard.set_focus("),helper.index("if !changed {return;}"))
         self.assertLess(helper.index("pointer.motion("),helper.index("DirectGpuUpdate::Raise"))
-        self.assertIn("self.direct_gpu_layout.target_at(point.x,point.y)",BRIDGE)
+        hit=BRIDGE.split("fn pointer_target(",1)[1].split("fn ",1)[0]
+        self.assertIn("} else {&self.direct_gpu_layout}",hit)
+        self.assertIn("self.confirmed_multihead_pointer_layout.as_ref()?",hit)
+        self.assertIn("layout.target_at(point.x,point.y)",hit)
+        completion=BRIDGE.split("fn poll_continuous_kms(",1)[1].split("fn begin_generation_proof(",1)[0]
+        self.assertLess(completion.index("self.continuous_redraw.presented(planned)"),
+                        completion.index("self.confirmed_multihead_pointer_layout=Some(geometry)"))
         self.assertIn("wl_keyboard::Event::Enter{surface,..}",CLIENT)
         self.assertIn("wl_pointer::Event::Enter{surface,surface_x,surface_y,..}",CLIENT)
         self.assertIn("MELANIA_QEMU_RETAINED_GPU_WAYLAND_FOCUS_VERIFIED=true",GUEST)
