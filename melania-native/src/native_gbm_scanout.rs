@@ -3674,6 +3674,7 @@ pub struct QemuPresentedOutputScene<'a> {
     pub withdrawn:Option<u32>,
     pub client_redraw:Option<crate::continuous_redraw::PlannedSceneFrame>,
     pub layout:&'a crate::output_scale::ScaledDesktopLayout,
+    pub modes:&'a crate::outputs::ActiveOutputModes,
     pub scene:&'a crate::retained_gpu_layout::RecoverableLogicalScene,
 }
 
@@ -3707,13 +3708,13 @@ pub fn qemu_surviving_output_gpu_frame(
     guard:impl FnMut()->Result<(),String>,
     on_presented:&mut QemuOutputPresented<'_>,
 )->Result<(),Box<dyn Error>> {
-    qemu_output_gpu_frames(card,scene,true,guard,on_presented,&mut |_|Ok(None),false)
+    qemu_output_gpu_frames(card,scene,true,guard,on_presented,&mut |_,_|Ok(None),false)
 }
 
 type QemuOutputPresented<'a>=dyn FnMut(QemuPresentedOutputScene<'_>)
     ->Result<Option<crate::continuous_kms_stream::DirectGpuFrame>,String>+'a;
 
-type QemuOutputClientSeed<'a>=dyn FnMut(&[crate::output_scale::ScaledOutput])
+type QemuOutputClientSeed<'a>=dyn FnMut(&[crate::output_scale::ScaledOutput],&crate::outputs::ActiveOutputModes)
     ->Result<Option<crate::owned_shm::OwnedClientPixels>,String>+'a;
 
 fn qemu_output_gpu_frames(
@@ -3782,6 +3783,7 @@ fn qemu_output_gpu_frames(
     let tested=crate::native_atomic_output_test::test_active_targets(&card,&trials,&mut guard)?;
     println!("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs={tested}");
     let mut flips=NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?;
+    let modes=flips.active_output_modes()?;
     if survivor_only {
         use crate::output_hotplug::{OutputTopology,RetainedPlacementRecovery,WindowRecovery};
         let output=*flips.scaled_layout().outputs().first().ok_or("lost surviving output")?;
@@ -3864,7 +3866,7 @@ fn qemu_output_gpu_frames(
             }
             guard()?;
             if on_presented(QemuPresentedOutputScene {
-                generation:1,withdrawn:None,client_redraw:None,layout:flips.scaled_layout(),scene,
+                generation:1,withdrawn:None,client_redraw:None,layout:flips.scaled_layout(),modes:&modes,scene,
             })?.is_some() {
                 return Err("survivor receipt cannot schedule a post-reconnect redraw".into());
             }
@@ -3898,7 +3900,7 @@ fn qemu_output_gpu_frames(
     flips.reconfigure_scaled_layout(logical)?;
     let recovering=scene.get(1).is_some();
     if !recovering {
-        let pixels=if let Some(source)=seed_client(flips.scaled_layout().outputs())? {
+        let pixels=if let Some(source)=seed_client(flips.scaled_layout().outputs(),&modes)? {
             guard()?;
             if (source.width,source.height,source.alpha)!=(320,200,crate::owned_shm::AlphaType::Opaque) {
                 return Err("client SHM geometry does not match the scanout oracle".into());
@@ -4157,7 +4159,7 @@ fn qemu_output_gpu_frames(
             scene.set_visible(2,second_visible)?;
         }
         let presented=QemuPresentedOutputScene {
-            generation,withdrawn:None,client_redraw,layout:flips.scaled_layout(),scene,
+            generation,withdrawn:None,client_redraw,layout:flips.scaled_layout(),modes:&modes,scene,
         };
         let assignment=presented.assignment(1,preferred_output.or(Some(first)))
             .ok_or("missing confirmed mixed DPI window")?;
@@ -4284,7 +4286,7 @@ fn qemu_output_gpu_frames(
                 .map_err(|e|format!("withdrawn desktop layout: {e:?}"))?;
             guard()?;
             if on_presented(QemuPresentedOutputScene {
-                generation,withdrawn:Some(second),client_redraw:None,layout:&active_only,scene:&diagnostic_scene,
+                generation,withdrawn:Some(second),client_redraw:None,layout:&active_only,modes:&modes,scene:&diagnostic_scene,
             })?.is_some() {
                 return Err("logical withdrawal cannot schedule a post-reconnect redraw".into());
             }

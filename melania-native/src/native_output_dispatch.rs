@@ -625,6 +625,17 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     pub fn layout(&self)->&crate::output_layout::OutputLayout { self.damage.layout() }
     pub fn scaled_layout(&self)->&crate::output_scale::ScaledDesktopLayout { &self.scaled_layout }
 
+    /// Compute Wayland labels from this dispatcher's acquired CRTC
+    /// timings. The same timing objects are checked at flip completion.
+    pub fn active_output_modes(&self)->Result<crate::outputs::ActiveOutputModes,&'static str> {
+        if self.revoked {return Err("cannot publish modes from a revoked scanout epoch");}
+        let routes=crate::native_output_topology::NativeOutputTopology {
+            active:self.outputs.iter().map(|output|output.route).collect(),
+        };
+        let timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+        crate::outputs::ActiveOutputModes::from_routes(&routes,&timings)
+    }
+
     /// Apply compositor-local placement/scale only, never a DRM modeset.
     /// A physical mode or connector change requires a new acquisition.
     /// All changed logical mappings require full repaint; old in-flight
