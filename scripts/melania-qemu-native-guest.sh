@@ -1313,6 +1313,26 @@ run_native_xwayland_clipboard_probe() (
   local dir server_pid='' xpid='' wpid='' log_pid='' socket='' xdisplay=''
   [[ -x "$server" && -x "$client" ]] && command -v Xwayland >/dev/null ||
     fatal 'native_xwayland_probe_dependencies_missing'
+  local multi="${1:-0}" second=/sys/class/drm/card0-Virtual-2
+  local -a backend=() x11_environment=()
+  if [[ "$multi" == 1 ]]; then
+    [[ -w "$second/status" && "$(cat "$second/enabled")" == disabled ]] ||
+      fatal 'native_xwayland_virtual_second_head_not_available'
+    printf '%s\n' on > "$second/status"
+    # XWayland owns a private control socket. The separate readiness-only
+    # experiment forbids control IPC; keep the normal live event loop here.
+    backend+=(MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU
+      MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU
+      MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU)
+    x11_environment+=(MELANIA_QEMU_X11_MULTIHEAD_GEOMETRY=YES_DISPOSABLE_QEMU)
+  else
+    backend+=(MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM
+      MELANIA_NATIVE_CLIENT_DMABUF_KMS=YES_QEMU_VM
+      MELANIA_NATIVE_CLIENT_DMABUF_DOUBLE_GPU=YES_QEMU_VM
+      MELANIA_NATIVE_DIRECT_CLIENT_GBM=YES_QEMU_VM
+      MELANIA_NATIVE_PERSISTENT_DIRECT_GPU=YES_DISPOSABLE_QEMU
+      MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM)
+  fi
   dir="$(mktemp -d -t melania-native-xwayland-XXXXXX)"
   trap 'for pid in "$xpid" "$wpid" "$server_pid" "$log_pid"; do
           if [[ -n "$pid" ]]; then kill -TERM "$pid" 2>/dev/null || true; fi
@@ -1337,22 +1357,16 @@ run_native_xwayland_clipboard_probe() (
   MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
   MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
   MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
-  MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM \
-  MELANIA_NATIVE_CLIENT_DMABUF_KMS=YES_QEMU_VM \
-  MELANIA_NATIVE_CLIENT_DMABUF_DOUBLE_GPU=YES_QEMU_VM \
-  MELANIA_NATIVE_DIRECT_CLIENT_GBM=YES_QEMU_VM \
   MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
   MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
-  MELANIA_NATIVE_PERSISTENT_DIRECT_GPU=YES_DISPOSABLE_QEMU \
-  MELANIA_NATIVE_GPU_ROLLING_RETIRE=YES_QEMU_VM \
   MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
   MELANIA_NATIVE_PERSISTENT_GPU_RESIZE=YES_QEMU_VM \
   MELANIA_NATIVE_XWAYLAND=YES_QEMU_VM \
   MELANIA_NATIVE_XWAYLAND_WIRE_TEST=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
-    "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+    env "${backend[@]}" "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
   server_pid=$!
   wait_native_marker 45 "$dir/server.log" '^MELANIA_NATIVE_XWAYLAND_READY DISPLAY=:[0-9]+$'
   wait_native_marker 15 "$dir/server.log" '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=[[:alnum:]-]+$'
@@ -1361,7 +1375,7 @@ run_native_xwayland_clipboard_probe() (
   [[ "$xdisplay" =~ ^:[0-9]+$ && -S "$XDG_RUNTIME_DIR/$socket" ]] ||
     fatal 'native_xwayland_guest_sockets_missing'
   GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 DISPLAY="$xdisplay" \
-    timeout --signal=TERM --kill-after=3s 150s "$client" X11 > "$dir/x11.log" 2>&1 &
+    env "${x11_environment[@]}" timeout --signal=TERM --kill-after=3s 150s "$client" X11 > "$dir/x11.log" 2>&1 &
   xpid=$!
   wait_native_marker 35 "$dir/server.log" '^MELANIA_NATIVE_XWAYLAND_ROOT_ASSOCIATED=true$'
   wait_native_marker 25 "$dir/server.log" '^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=1 generation=[1-9][0-9]*$'
@@ -1370,7 +1384,11 @@ run_native_xwayland_clipboard_probe() (
   wpid=$!
   wait_native_marker 30 "$dir/wayland.log" '^MELANIA_QEMU_CLIP_WAYLAND_CLIENT_READY=true$'
   wait_native_marker 25 "$dir/server.log" '^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 generation=[1-9][0-9]*$'
-  report 'MELANIA_QEMU_NATIVE_XWAYLAND_TWO_WINDOWS_READY=true'
+  if [[ "$multi" == 1 ]]; then
+    report 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_WINDOWS_READY=true'
+  else
+    report 'MELANIA_QEMU_NATIVE_XWAYLAND_TWO_WINDOWS_READY=true'
+  fi
   wait "$xpid" || fatal 'native_xwayland_gtk_client_failed'
   xpid=''
   wait "$wpid" || fatal 'native_wayland_gtk_client_failed'
@@ -1384,7 +1402,17 @@ run_native_xwayland_clipboard_probe() (
     grep -Fxq 'MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=1' "$dir/server.log" ||
     fatal 'native_xwayland_bidirectional_bytes_or_role_removal_missing'
   verify_persistent_exit_order "$dir/server.log"
-  report 'MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_CLIPBOARD_PASS=true'
+  if [[ "$multi" == 1 ]]; then
+    grep -Fxq 'MELANIA_NATIVE_XWAYLAND_GPU_BUFFER_QUEUED=shm root=true' "$dir/server.log" &&
+      grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$dir/server.log" &&
+      grep -Fxq 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" ||
+      fatal 'native_xwayland_multihead_missing_two_head_or_shm_evidence'
+    [[ "$(cat "$second/enabled")" == disabled ]] || fatal 'native_xwayland_secondary_not_rolled_back'
+    printf '%s\n' detect > "$second/status"
+    report 'MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_MULTIHEAD_PASS=true'
+  else
+    report 'MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_CLIPBOARD_PASS=true'
+  fi
 )
 
 # Stage105c: prepare on the active VT, then genuinely switch away/back
@@ -2099,7 +2127,7 @@ file "$binary" || true
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
-      "${1:-}" == --native-xwayland-clipboard-only ||
+      "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
@@ -2168,6 +2196,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_persistent_resize_probe dmabuf
   elif [[ "$1" == --native-xwayland-clipboard-only ]]; then
     run_native_xwayland_clipboard_probe
+  elif [[ "$1" == --native-xwayland-multihead ]]; then
+    run_native_xwayland_clipboard_probe 1
   elif [[ "$1" == --retained-gpu-only ]]; then
     run_retained_gpu_probe
     run_persistent_direct_gpu_probe
