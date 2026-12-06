@@ -1849,6 +1849,35 @@ run_dual_output_probe() (
      "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_active_reconnect_baseline_missing'
   local status=0
   MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_VM_DUAL_MODE_TIMEOUT=YES_DISPOSABLE_QEMU \
+    timeout --signal=TERM --kill-after=3s 80s "$binary" \
+      --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 || status=$?
+  cat "$log"
+  ((status==0)) || fatal "dual_output_atomic_mode_timeout_exit_$status"
+  awk '
+    /^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CANDIDATE / {
+      n++; modes[$2]=$5" "$6" "$7; route[$2]=$3; fb[$2]=$4
+    }
+    /^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50$/ {
+      visible=NR; if (n!=2) bad=1
+    }
+    /^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_ROLLBACK / {
+      m++; if (!visible || !($2 in modes) || route[$2]!=$3 || fb[$2]==$4 || restored[$2]++) bad=1
+      if (modes[$2]!=$5" "$6" "$7) changed++
+    }
+    /^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_TIMEOUT_RESTORED outputs=2 elapsed_ms=[0-9]+$/ {
+      split($3, time, "=")
+      if (!visible || m!=2 || time[2]<50000 || time[2]>56000) bad=1
+      expired=NR
+    }
+    /^MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true$/ { detached=NR }
+    END { exit !(n==2 && m==2 && changed==1 && visible<expired && expired<detached && !bad) }
+  ' "$log" || fatal 'dual_output_atomic_mode_timeout_evidence_missing'
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'dual_output_atomic_mode_timeout_did_not_restore_console'
+  status=0
+  MELANIA_NATIVE_VM_MULTI_OUTPUT_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_VM_MULTI_OUTPUT_REACQUIRE=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_VM_BOOTSTRAP_SECONDARY=YES_DISPOSABLE_QEMU \
     timeout --signal=TERM --kill-after=3s 30s "$binary" \

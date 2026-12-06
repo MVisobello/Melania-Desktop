@@ -76,7 +76,8 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     focused=MELANIA_QEMU_FOCUSED_DUAL_IDLE_VT_PASS=true ;;
   dual-output)
     guest_arg=--dual-output-only
-    vm_timeout=850
+    # Keep cloud provisioning separate from the real 50-second preview.
+    vm_timeout=940
     proof=MELANIA_NATIVE_MULTI_OUTPUT_QEMU_REACQUIRE_PASS=true
     focused=MELANIA_QEMU_FOCUSED_DUAL_OUTPUT_PASS=true ;;
   pending-vt)
