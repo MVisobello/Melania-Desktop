@@ -1,0 +1,14 @@
+# virtio connector-loss observation
+
+The dual-output QEMU guest temporarily forces its inactive `Virtual-2`
+connector off while the compositor owns the DRM descriptor. The observer
+independently checks the kernel connector handle and disconnect state,
+compares the surviving console route and full timings, then closes the
+libseat lease without rendering or modesetting on that lease. The guest
+forces the connector back on only after the verified close. A new process
+then runs the existing dual-output KMS and retained scene proofs.
+
+This is a kernel-observed transition on disposable virtio hardware, not a
+physical cable event, active-CRTC hot-removal, or live Wayland hotplug.
+The normal renderer's fail-closed event guard and default session are
+unchanged.
