@@ -67,6 +67,14 @@ pub fn read_finite_exact_guarded(
     }
 }
 
+/// Only a boundary before the first byte can yield control to a
+/// modeset. Header/payload progress remains private to one frame reader.
+pub(crate) enum FrameBoundary<C> {
+    Closed,
+    Control(C),
+    Started(PersistentFrameRead),
+}
+
 pub struct PersistentFrameRead {
     deadline:Instant,
 }
@@ -92,8 +100,25 @@ impl PersistentFrameRead {
         stream:&mut UnixStream,
         header:&mut [u8;32],
         timeout:Duration,
-        mut guard:impl FnMut()->io::Result<()>,
+        guard:impl FnMut()->io::Result<()>,
     )->io::Result<Option<Self>> {
+        match Self::begin_or_control(stream,header,timeout,guard,||Ok(None::<()>))? {
+            FrameBoundary::Closed=>Ok(None),
+            FrameBoundary::Started(read)=>Ok(Some(read)),
+            FrameBoundary::Control(())=>unreachable!("no control request source"),
+        }
+    }
+
+    /// The nonblocking control source may return one typed request before
+    /// reading any bytes of the next frame, never between its header and
+    /// payload. The same ownership guard also runs during a partial read.
+    /// The compositor may stay idle indefinitely; both guards continue to
+    /// be serviced at the existing 250ms watchdog cadence.
+    pub(crate) fn begin_or_control<C>(
+        stream:&mut UnixStream,header:&mut [u8;32],timeout:Duration,
+        mut guard:impl FnMut()->io::Result<()>,
+        mut control:impl FnMut()->io::Result<Option<C>>,
+    )->io::Result<FrameBoundary<C>> {
         if timeout.is_zero() || timeout>MAX_PARTIAL_FRAME_TIME {
             return Err(Error::new(ErrorKind::InvalidInput,
                 "persistent KMS frame deadline must be bounded and nonzero"));
@@ -101,10 +126,17 @@ impl PersistentFrameRead {
         stream.set_read_timeout(Some(IDLE_OWNERSHIP_POLL))?;
         loop {
             guard()?;
+            if let Some(command)=control()? {
+                // A notification is not proof of a lease or presentation.
+                // Recheck after polling it and before yielding the CRTC.
+                guard()?;
+                stream.set_read_timeout(None)?;
+                return Ok(FrameBoundary::Control(command));
+            }
             match stream.read(&mut header[..1]) {
                 Ok(0)=> {
                     stream.set_read_timeout(None)?;
-                    return Ok(None);
+                    return Ok(FrameBoundary::Closed);
                 },
                 Ok(1)=>break,
                 Ok(_)=>unreachable!("single-byte slice"),
@@ -118,7 +150,7 @@ impl PersistentFrameRead {
                 "persistent KMS partial-frame deadline overflow"))?;
         let reader=Self{deadline};
         reader.read_exact_before_deadline_guarded(stream,&mut header[1..],&mut guard)?;
-        Ok(Some(reader))
+        Ok(FrameBoundary::Started(reader))
     }
 
     /// Complete the same started frame, WITHOUT extending its deadline when
@@ -197,6 +229,57 @@ mod tests {
         h[20..28].copy_from_slice(&3u64.to_le_bytes());
         h[28..32].copy_from_slice(&16u32.to_le_bytes());
         h
+    }
+
+    #[test]
+    fn boundary_control_does_not_consume_a_waiting_frame() {
+        let (mut reader,mut writer)=UnixStream::pair().unwrap();
+        writer.write_all(&header()).unwrap();
+        writer.write_all(&[0x72;16]).unwrap();
+        let mut h=[0;32];
+        let event=PersistentFrameRead::begin_or_control(
+            &mut reader,&mut h,Duration::from_secs(1),||Ok(()),||Ok(Some(7)),
+        ).unwrap();
+        assert!(matches!(event,FrameBoundary::Control(7)));
+        assert_eq!(h,[0;32]);
+        assert_eq!(reader.read_timeout().unwrap(),None);
+        let pending=PersistentFrameRead::begin(
+            &mut reader,&mut h,Duration::from_secs(1),
+        ).unwrap().unwrap();
+        assert_eq!(h,header());
+        let mut data=[0;16];
+        pending.read_payload(&mut reader,&mut data).unwrap();
+        assert_eq!(data,[0x72;16]);
+    }
+
+    #[test]
+    fn control_cannot_interrupt_a_started_frame() {
+        let (mut reader,mut writer)=UnixStream::pair().unwrap();
+        writer.write_all(b"M").unwrap();
+        let mut polls=0;
+        let result=PersistentFrameRead::begin_or_control(
+            &mut reader,&mut [0;32],Duration::from_millis(65),||Ok(()),||{
+                polls+=1;
+                Ok((polls>1).then_some(7))
+            },
+        );
+        assert!(matches!(result,Err(error) if error.kind()==ErrorKind::TimedOut));
+        assert_eq!(polls,1);
+    }
+
+    #[test]
+    fn boundary_control_rechecks_ownership_after_polling() {
+        let (mut reader,_writer)=UnixStream::pair().unwrap();
+        let mut checks=0;
+        let result=PersistentFrameRead::begin_or_control(
+            &mut reader,&mut [0;32],Duration::from_secs(1),||{
+                checks+=1;
+                if checks==2 {return Err(Error::new(ErrorKind::PermissionDenied,"lease revoked"));}
+                Ok(())
+            },||Ok(Some(7)),
+        );
+        assert_eq!(checks,2);
+        assert!(matches!(result,Err(error) if error.kind()==ErrorKind::PermissionDenied));
     }
 
     #[test]

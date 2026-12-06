@@ -298,6 +298,150 @@ fn test_targets(
     Ok((targets.len(),receipts))
 }
 
+/// Run one real candidate-and-restore transaction while the isolated
+/// persistent worker is between client frames. Both candidate BOs
+/// already contain that worker's retained scene; none of them become an
+/// ordinary dispatcher front, and the original swapchain stays pinned.
+pub(crate) fn qemu_live_scene_roundtrip(
+    card:&DrmDeviceFd,targets:&[ActiveTarget],desired:&[(connector::Handle,Mode)],
+    candidate_slots:&[(connector::Handle,[framebuffer::Handle;2])],
+    mut guard:impl FnMut()->Result<(),String>,
+    mut present_live_frames:impl FnMut(
+        &mut dyn FnMut()->Result<(),String>,
+        &dyn Fn(&[framebuffer::Handle])->Result<(),Box<dyn Error>>,
+        std::time::Instant,
+    )->Result<Vec<framebuffer::Handle>,Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+    use crate::native_mode_preview::OutputOrientation;
+    if targets.len()!=2 || desired.len()!=1 || candidate_slots.len()!=targets.len() {
+        return Err("isolated live roundtrip requires one mode change over two scanouts".into());
+    }
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let resources=card.resource_handles()?;
+    let (baseline,base_timings)=inspect_stable_active_outputs_with_timings(card)?;
+    let check_inventory=||->Result<(),Box<dyn Error>> {
+        let live=card.resource_handles()?;
+        if live.connectors()!=resources.connectors() || live.crtcs()!=resources.crtcs() ||
+            live.encoders()!=resources.encoders() {
+            return Err("live roundtrip kernel resource inventory changed".into());
+        }
+        Ok(())
+    };
+    if baseline.active.len()!=targets.len() || targets.iter().any(|target|
+        !baseline.active.contains(&target.route) ||
+        read_orientation(card,target.route).ok()!=Some(OutputOrientation::Normal)) {
+        return Err("live roundtrip targets do not match the acquired unrotated fronts".into());
+    }
+    let old_modes=targets.iter().map(|target|{
+        let old=base_timings.iter().find(|mode|mode.crtc==target.route.crtc && mode.position==(0,0))
+            .ok_or("live roundtrip missing original CRTC mode")?;
+        Ok::<_,&str>((target.route.connector,old.mode))
+    }).collect::<Result<Vec<_>,_>>()?;
+    // Refuse to touch KMS if rollback cannot be requested exactly too.
+    // The full timing equality rejects a merely equal resolution or rate.
+    for &(id,mode) in &old_modes {
+        let c=card.get_connector(id,false)?;
+        if c.state()!=connector::State::Connected || !c.modes().contains(&mode) {
+            return Err("live roundtrip original mode is no longer exactly available".into());
+        }
+    }
+    if desired.iter().any(|(id,mode)|!old_modes.iter().any(|(owner,before)|owner==id && before!=mode)) {
+        return Err("live roundtrip target is missing or does not change mode".into());
+    }
+    let check_baseline=||->Result<(),Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        check_inventory()?;
+        let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&baseline,&base_timings,&live,&timings)?;
+        for route in live.active {
+            if read_orientation(card,route)?!=OutputOrientation::Normal {
+                return Err("live roundtrip restored a foreign orientation".into());
+            }
+        }
+        Ok(())
+    };
+    let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool|
+        ->Result<Vec<ActiveTarget>,Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        check_inventory()?;
+        let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        if live.active.len()!=targets.len() {
+            return Err("live roundtrip output inventory changed".into());
+        }
+        let mut restore=Vec::new();
+        for (index,target) in targets.iter().enumerate() {
+            let old=target.route;
+            let expected=desired.iter().find(|(id,_)|*id==old.connector)
+                .or_else(||old_modes.iter().find(|(id,_)|*id==old.connector))
+                .ok_or("live roundtrip missing candidate mode")?.1;
+            let (_,slots)=candidate_slots.iter().find(|(id,_)|*id==old.connector)
+                .ok_or("live roundtrip missing connector swapchain")?;
+            let allowed_front=|front|{
+                let owned=front==target.owned_framebuffer || slots.contains(&front);
+                owned && if emergency {true}
+                else if let Some(expected)=expected_fronts {expected.get(index)==Some(&front)}
+                else {front==target.owned_framebuffer}
+            };
+            let bound=live.active.iter().find(|head|head.connector==old.connector &&
+                head.crtc==old.crtc && head.original_encoder==old.original_encoder &&
+                allowed_front(head.original_fb) &&
+                (head.width,head.height)==expected.size())
+                .ok_or("live roundtrip will not restore over a foreign scanout")?;
+            if !timings.iter().any(|mode|
+                mode.crtc==bound.crtc && mode.position==(0,0) && mode.mode==expected) ||
+                read_orientation(card,*bound)?!=OutputOrientation::Normal {
+                return Err("live roundtrip candidate no longer matches exact KMS readback".into());
+            }
+            restore.push(ActiveTarget{route:*bound,owned_framebuffer:old.original_fb});
+        }
+        Ok(restore)
+    };
+    let work=(||->Result<(),Box<dyn Error>> {
+        guard()?;
+        check_baseline()?;
+        if apply_qemu_modes(card,targets,desired,&mut guard)?.len()!=2 {
+            return Err("live roundtrip never observed both candidate events".into());
+        }
+        guard()?;
+        restore_targets(None,false)?;
+        let visible=std::time::Instant::now();
+        let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2");
+        let verify_fronts=|fronts:&[framebuffer::Handle]| restore_targets(Some(fronts),false).map(|_|());
+        let fronts=present_live_frames(&mut guard,&verify_fronts,deadline)?;
+        guard()?;
+        let restore=restore_targets(Some(&fronts),false)?;
+        if std::time::Instant::now()<deadline {return Err("preview rolled back before its actual deadline".into());}
+        if apply_qemu_modes(card,&restore,&old_modes,&mut guard)?.len()!=2 {
+            return Err("live roundtrip never observed both restore events".into());
+        }
+        guard()?;
+        check_baseline()?;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_TIMEOUT_MS={}",visible.elapsed().as_millis());
+        Ok(())
+    })();
+    if work.is_err() {
+        // An event can fail after commit. If the lease is still ours and
+        // both candidate heads match exactly, restore both together even
+        // without an event. Never perform emergency writes on a foreign
+        // route or infer success from the cleanup path.
+        let cleanup=(||->Result<(),Box<dyn Error>> {
+            guard()?;
+            if check_baseline().is_ok() {return Ok(());}
+            let restore=restore_targets(None,true)?;
+            test_targets(card,&restore,&old_modes,Commit::EmergencyRestore,&mut guard)?;
+            check_baseline()
+        })();
+        if let Err(cleanup)=cleanup {
+            return Err(format!("live roundtrip did not safely settle: {work:?}; cleanup: {cleanup}").into());
+        }
+    }
+    work
+}
+
 /// Exercise a real two-CRTC preview and expiry on the dedicated QEMU
 /// console, before starting the private scene probe. Not the live shell:
 /// exposing a Settings endpoint requires the persistent worker to adopt
@@ -517,7 +661,8 @@ fn qemu_two_output_mode_timeout(
             use std::io::Write;
             std::io::stdout().flush()?;
         }
-        let later_fronts=present_updated_preview_heads(card,&swapchains,&trial_layout,&mut *guard,|connector,fb|{
+        let later_fronts=present_updated_preview_heads(card,&swapchains,&trial_layout,&mut *guard,3,
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP",|connector,fb|{
             let index=swapchains.iter().position(|(id,_)|*id==connector).ok_or("lost preview paint output")?;
             let (_,buffer,_)=resources.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost preview paint target")?;
             let (w,h)=proposed[index].timing.size();
@@ -587,10 +732,11 @@ fn qemu_two_output_mode_timeout(
 /// A new mode must permit ordinary per-head presentation, not merely a
 /// static successful modeset. Capture the already-verified modeset front
 /// as the baseline, then render and flip to separately owned back BOs.
-fn present_updated_preview_heads(
+pub(crate) fn present_updated_preview_heads(
     card:&DrmDeviceFd,swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
     desktop:&crate::output_scale::ScaledDesktopLayout,
     guard:&mut dyn FnMut()->Result<(),String>,
+    generation:u64,receipt_marker:&'static str,
     mut render:impl FnMut(connector::Handle,framebuffer::Handle)->Result<(),Box<dyn Error>>,
 )->Result<Vec<framebuffer::Handle>,Box<dyn Error>> {
     use crate::native_output_dispatch::NativeMultiOutputFlips;
@@ -608,7 +754,7 @@ fn present_updated_preview_heads(
         guard()?;
         render(*connector,buffers[0])?;
         guard()?;
-        flips.queue(*connector,buffers[0],3,Duration::from_secs(3))?;
+        flips.queue(*connector,buffers[0],generation,Duration::from_secs(3))?;
     }
     let mut confirmed=BTreeSet::new();
     while confirmed.len()<swapchains.len() {
@@ -626,12 +772,12 @@ fn present_updated_preview_heads(
         }
         if !ready.contains(PollFlags::IN) {continue;}
         for receipt in flips.receive_ready()? {
-            if receipt.generation!=3 || !confirmed.insert(u32::from(receipt.connector)) ||
+            if receipt.generation!=generation || !confirmed.insert(u32::from(receipt.connector)) ||
                 !swapchains.iter().any(|(connector,buffers)|receipt.connector==*connector &&
                     receipt.framebuffer==buffers[0]) {
                 return Err("unrelated preview successor flip receipt".into());
             }
-            println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP connector={} crtc={} fb={}",
+            println!("{receipt_marker} connector={} crtc={} fb={}",
                 u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer));
         }
     }
