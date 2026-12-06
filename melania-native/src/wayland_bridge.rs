@@ -6379,6 +6379,67 @@ fn read_qemu_wake_credential(mut channel:fs::File)
     secret.ok_or_else(||"invalid disposable wake credential".into())
 }
 
+/// QEMU-only: prove the restarted libinput context receives fresh
+/// hardware events after the authenticated frame. Never dispatch them to
+/// Wayland here: old focus, serials and client admission remain revoked.
+fn probe_qemu_authenticated_wake_input(
+    mut probe:libinput::Libinput,
+    eligible:impl Fn()->bool,
+)->Result<(),Box<dyn Error>> {
+    use libinput::event::{
+        keyboard::{KeyState as DeviceKeyState,KeyboardEvent as LibinputKeyboard,KeyboardEventTrait},
+        pointer::{ButtonState as DeviceButtonState,PointerEvent as LibinputPointer},
+    };
+    if !eligible() {return Err("wake libinput lost the new DRM lease".into());}
+    if probe.resume().is_err() {
+        probe.suspend();
+        return Err("authenticated wake failed to resume libinput".into());
+    }
+    let result=(||->Result<(),Box<dyn Error>> {
+        // Device-added and residual events have no authority over this probe.
+        probe.dispatch()?;
+        for _ in &mut probe {}
+        let started=Instant::now();
+        println!("MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true");
+        std::io::stdout().flush()?;
+        let (mut keyboard,mut absolute,mut click)=(0u8,false,0u8);
+        while started.elapsed()<Duration::from_secs(8) {
+            if !eligible() {return Err("authenticated wake input lost the seat".into());}
+            probe.dispatch()?;
+            for event in &mut probe {
+                match event {
+                    libinput::Event::Keyboard(LibinputKeyboard::Key(key)) if key.key()==67=>{
+                        keyboard=match (keyboard,key.key_state()) {
+                            (0,DeviceKeyState::Pressed)=>1,
+                            (1,DeviceKeyState::Released)=>2,
+                            (current,_)=>current,
+                        };
+                    },
+                    libinput::Event::Pointer(LibinputPointer::MotionAbsolute(_))=>absolute=true,
+                    libinput::Event::Pointer(LibinputPointer::Button(button))
+                        if absolute && button.button()==0x110=>{
+                        click=match (click,button.button_state()) {
+                            (0,DeviceButtonState::Pressed)=>1,
+                            (1,DeviceButtonState::Released)=>2,
+                            (current,_)=>current,
+                        };
+                    },
+                    _=>{},
+                }
+            }
+            if keyboard==2 && absolute && click==2 {
+                println!("MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true");
+                std::io::stdout().flush()?;
+                return Ok(());
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        Err("no fresh QEMU keyboard and pointer events after authenticated wake".into())
+    })();
+    probe.suspend();
+    result
+}
+
 /// Only two idle test clients may cross the preparation boundary. Their
 /// ordinary input and frames remain suspended after wake; only a separate
 /// fresh, protected scanout may run.
@@ -7591,7 +7652,16 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                     wait_for_qemu_sleep_capture()?;
                                     read_qemu_wake_credential(channel)
                                 },
-                                ||wait_for_qemu_wake_capture(b'A',"AUTH_SCENE"),
+                                ||{
+                                    wait_for_qemu_wake_capture(b'A',"AUTH_SCENE")?;
+                                    if std::env::var("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").as_deref()
+                                        ==Ok("YES_DISPOSABLE_QEMU") {
+                                        probe_qemu_authenticated_wake_input(resume_input_context.clone(),
+                                            ||session.is_active() && !state.gpu_watch.revoked() &&
+                                                owner.verify_identity().is_ok())?;
+                                    }
+                                    Ok(())
+                                },
                             )?;
                         } else {
                             let output=u32::from(fresh_route.0.single_active()?.connector);

@@ -1183,7 +1183,14 @@ pub fn qemu_replay_after_authenticated_sleep(
         // The host may independently check real CRTC pixels with both
         // framebuffers still pinned. No client input is opened on this path.
         observe()?;
-        if !eligible() {return Err("wake route revoked before authenticated capture".into());}
+        crate::native_drm_master::verify_drm_master(back.card.as_fd())?;
+        if !eligible() || !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+            back.card,back.protected.crtc,back.protected.connector,back.protected.original_encoder,
+            back.target,back.timing.mode.size(),back.timing.mode,back.timing.position,
+        )? {
+            return Err("wake route or authenticated front changed during observation".into());
+        }
+        crate::native_drm_master::verify_drm_master(back.card.as_fd())?;
         Ok(())
     });
     // The local test lease isn't the regular Wayland guard. Restore the

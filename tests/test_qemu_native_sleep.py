@@ -1,6 +1,8 @@
 """Receipt parsing tests; real QEMU S3 is required separately in CI."""
 import importlib.util
+import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location(
@@ -140,6 +142,29 @@ class GuestReceiptTests(unittest.TestCase):
         lines[i-1], lines[i] = lines[i], lines[i-1]
         with self.assertRaises(RuntimeError):
             wake.guest_receipt_complete(lines, require_bridge=True, require_authenticated=True)
+
+    def test_usb_probe_waits_for_guest_ready_and_sends_fresh_key_and_click(self):
+        with tempfile.TemporaryDirectory() as work:
+            serial = Path(work) / "serial"
+            serial.write_text("MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true\n")
+            events = []
+
+            def qmp_fake(path, request, arguments):
+                self.assertEqual(request, "input-send-event")
+                events.extend(arguments["events"])
+                if len(events) == 6:
+                    with serial.open("a") as out:
+                        out.write("MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true\n")
+
+            with patch.object(wake, "qmp", qmp_fake):
+                wake.probe_authenticated_usb(Path(work) / "qmp", serial)
+            self.assertEqual([x["type"] for x in events], ["key","key","abs","abs","btn","btn"])
+            self.assertEqual([x["data"]["down"] for x in (events[0],events[1],events[4],events[5])],
+                             [True,False,True,False])
+            serial.write_text("MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=1\n")
+            with patch.object(wake, "qmp") as qmp_not_ready, self.assertRaises(RuntimeError):
+                wake.probe_authenticated_usb(Path(work) / "qmp", serial)
+            qmp_not_ready.assert_not_called()
 
     def test_authenticated_ppm_requires_both_window_samples_and_background(self):
         header = b"P6\n1280 800\n255\n"
