@@ -1733,9 +1733,12 @@ run_dual_output_probe() (
     /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD / { held=NR; original=$3 }
     /^MELANIA_NATIVE_HOTPLUG_SURVIVOR_SCANOUT_ACK / { scan=NR }
     /^MELANIA_NATIVE_CONFIRMED_OUTPUT_SCENE generation=1 outputs=1 head=[0-9]+ scale120=120$/ { if (scan&&!survivor) handoff=NR }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_CLIENT_SHM / { shm=NR; first_surface=$4 }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_WITHDRAWN surface=[0-9]+ scale120=120$/ { withdraw=NR; withdrawn_surface=$2 }
     /^MELANIA_NATIVE_HOTPLUG_SURVIVOR_LEASE_CLOSED=true$/ { survivor=NR }
+    /^MELANIA_NATIVE_HOTPLUG_WIRE_RECONNECTED surface=[0-9]+ scale120=180$/ { reconnect=NR; reconnect_surface=$2 }
     /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED / { replay=NR; recovered=$3 }
-    END { exit !(before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<scan&&scan<handoff&&handoff<survivor&&survivor<after&&after<replay&&original==recovered) }
+    END { exit !(shm&&shm<before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<after&&after<replay&&first_surface==withdrawn_surface&&withdrawn_surface==reconnect_surface&&original==recovered) }
   ' "$log" || fatal 'dual_output_same_process_scene_replay_missing'
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
      "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_active_reconnect_baseline_missing'

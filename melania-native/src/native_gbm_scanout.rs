@@ -3690,8 +3690,9 @@ pub fn qemu_multi_output_gpu_frames(
     scene:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
     guard:impl FnMut()->Result<(),String>,
     on_presented:&mut dyn FnMut(QemuPresentedOutputScene<'_>)->Result<(),String>,
+    seed_client:&mut QemuOutputClientSeed<'_>,
 )->Result<(),Box<dyn Error>> {
-    qemu_output_gpu_frames(card,scene,false,guard,on_presented)
+    qemu_output_gpu_frames(card,scene,false,guard,on_presented,seed_client)
 }
 
 pub fn qemu_surviving_output_gpu_frame(
@@ -3700,8 +3701,11 @@ pub fn qemu_surviving_output_gpu_frame(
     guard:impl FnMut()->Result<(),String>,
     on_presented:&mut dyn FnMut(QemuPresentedOutputScene<'_>)->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    qemu_output_gpu_frames(card,scene,true,guard,on_presented)
+    qemu_output_gpu_frames(card,scene,true,guard,on_presented,&mut |_|Ok(None))
 }
+
+type QemuOutputClientSeed<'a>=dyn FnMut(&[crate::output_scale::ScaledOutput])
+    ->Result<Option<crate::owned_shm::OwnedClientPixels>,String>+'a;
 
 fn qemu_output_gpu_frames(
     card:DrmDeviceFd,
@@ -3709,6 +3713,7 @@ fn qemu_output_gpu_frames(
     survivor_only:bool,
     mut guard:impl FnMut()->Result<(),String>,
     on_presented:&mut dyn FnMut(QemuPresentedOutputScene<'_>)->Result<(),String>,
+    seed_client:&mut QemuOutputClientSeed<'_>,
 )->Result<(),Box<dyn Error>> {
     use rustix::event::{poll,PollFd,PollFlags};
     use crate::native_output_dispatch::{NativeMultiOutputFlips,MultiOutputSceneBarrier};
@@ -3881,17 +3886,26 @@ fn qemu_output_gpu_frames(
     flips.reconfigure_scaled_layout(logical)?;
     let recovering=scene.get(1).is_some();
     if !recovering {
-        let mut pattern=Vec::with_capacity(320*200*4);
-        for _ in 0..200 {
-            for x in 0..320 {
-                let bgra=if (x/20)%2==0 {[0x20,0x80,0xe0,0xff]}
-                    else {[0xe0,0x90,0x20,0xff]};
-                pattern.extend_from_slice(&bgra);
+        let pixels=if let Some(source)=seed_client(flips.scaled_layout().outputs())? {
+            guard()?;
+            if (source.width,source.height,source.alpha)!=(320,200,crate::owned_shm::AlphaType::Opaque) {
+                return Err("client SHM geometry does not match the scanout oracle".into());
             }
-        }
-        scene.upsert(1,crate::retained_gpu_layout::GpuRect{x:seam-80,y:40,width:160,height:100},
+            source
+        } else {
+            let mut pattern=Vec::with_capacity(320*200*4);
+            for _ in 0..200 {
+                for x in 0..320 {
+                    let bgra=if (x/20)%2==0 {[0x20,0x80,0xe0,0xff]}
+                        else {[0xe0,0x90,0x20,0xff]};
+                    pattern.extend_from_slice(&bgra);
+                }
+            }
             crate::owned_shm::OwnedClientPixels{width:320,height:200,
-                alpha:crate::owned_shm::AlphaType::Opaque,data:pattern})?;
+                alpha:crate::owned_shm::AlphaType::Opaque,data:pattern}
+        };
+        scene.upsert(1,crate::retained_gpu_layout::GpuRect{x:seam-80,y:40,width:160,height:100},
+            pixels)?;
         // A second, differently sized texture overlaps the moving window.
         // Raise the first above it and preserve the non-default stack.
         scene.upsert(2,crate::retained_gpu_layout::GpuRect{x:seam+20,y:80,width:120,height:80},

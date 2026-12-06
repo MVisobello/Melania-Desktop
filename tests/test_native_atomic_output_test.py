@@ -61,7 +61,7 @@ class NativeAtomicOutputTest(unittest.TestCase):
         reconnect = active.index('on > "$second/status"', ensure_disabled)
         self.assertLess(held, reconnect)
         self.assertIn('$(cat "$second/enabled")" == enabled', active[:held])
-        self.assertIn('closed<held&&held<scan&&scan<handoff&&handoff<survivor&&survivor<after&&after<replay&&original==recovered', active)
+        self.assertIn('closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<after&&after<replay', active)
 
     def test_hotplug_replay_restarts_seat_but_preserves_owned_scene(self):
         main = (ROOT / "melania-native/src/main.rs").read_text()
