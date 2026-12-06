@@ -797,7 +797,12 @@ impl BridgeState {
                         _=>return Err("unexpected queued resize buffer".into()),
                     }
                 } else {
-                    self.direct_gpu_layout.update_buffer(slot,width,height)?;
+                    if let Some(outputs)=self.verified_shm_outputs.as_ref()
+                        .filter(|known|known.legacy_physical_scale.is_none()) {
+                        self.direct_gpu_layout.place_multihead_buffer(slot,width,height,outputs.layout.outputs())?;
+                    } else {
+                        self.direct_gpu_layout.update_buffer(slot,width,height)?;
+                    }
                     update
                 };
                 // Only the exact selected update enters the ACK ledger.
@@ -6469,6 +6474,40 @@ fn stage_embedded_kms(
     }
 }
 
+fn stage_embedded_multi_shm(
+    owner:&OwnedSeatCard,card_path:&Path,
+)->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady),Box<dyn Error>> {
+    let presenter_fd=owner.duplicate_live_fd()?;
+    let identity_fd=owner.duplicate_live_fd()?;
+    let identity=owner.identity();
+    let path=card_path.to_owned();
+    let (sender,receiver)=UnixStream::pair()?;
+    sender.set_read_timeout(Some(Duration::from_secs(8)))?;
+    sender.set_write_timeout(Some(Duration::from_secs(7)))?;
+    let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
+    let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
+    let worker=ContinuousKmsWorker::spawn_direct(sender)?;
+    let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
+        let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,||
+            melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &path,&identity_fd,Some(identity)).map(|_|()))
+            .map_err(EmbeddedKmsFailure::from_error)
+    })?;
+    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready)),
+        Err(error)=>{
+            drop(gpu_tx);
+            drop(worker);
+            match presenter.join() {
+                Ok(Err(failure))=>Err(failure.to_string().into()),
+                Ok(Ok(()))=>Err(format!("multihead compositor startup missed both scanout receipts: {error}").into()),
+                Err(_)=>Err("multihead compositor worker panicked before its first presentation".into()),
+            }
+        }
+    }
+}
+
 // Retain resource identity and order, not a count that could silently
 // admit a substitute role. Only this bounded copied-SHM scene is eligible.
 fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,WlSurface)>,Box<dyn Error>> {
@@ -7537,6 +7576,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").is_none()=>true,
         _=>return Err("fractional SHM requires the isolated one-output fixed-size QEMU presenter".into()),
     };
+    let multihead_shm=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if integrated_kms && persistent_kms && direct_shm_only &&
+            !fractional_shm && !mode_roundtrip && !prepared_vt_enabled && !qemu_system_sleep &&
+            !client_dmabuf_probe && !explicit_sync_probe && trusted_lock_pid.is_none() &&
+            !state.lock_input_probe=>true,
+        _=>return Err("multihead SHM requires the isolated persistent native XDG mode".into()),
+    };
+    if !multihead_shm && std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").is_some() {
+        return Err("secondary output bootstrap is reserved to the isolated XDG multihead worker".into());
+    }
+    let mut multi_head_ready=None;
     let mut direct_shm_connector=None;
     if integrated_kms {
         if !session.is_active() || !state.lifecycle.seat_active() {
@@ -7552,7 +7603,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
         let mut mode_receipts=None;
         let mut sleep_restore=None;
-        if prepared_vt_enabled || direct_shm_only {
+        if !multihead_shm && (prepared_vt_enabled || direct_shm_only) {
             let route=read_vt_route(owner)?;
             if direct_shm_only {
                 let active=route.0.single_active()?;
@@ -7613,7 +7664,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WAYLAND_EXPLICIT_SYNC_GLOBAL_READY=true");
             }
         }
-        let staged=stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore)?;
+        let staged=if multihead_shm {
+            let (staged,ready)=stage_embedded_multi_shm(owner,card_path)?;
+            state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
+            multi_head_ready=Some(ready);
+            staged
+        } else {
+            stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore)?
+        };
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
         integrated_thread=Some(staged.presenter);
@@ -7622,6 +7680,32 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     }
     // Create the global only after its current/preferred mode is known.
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
+    if let Some(ready)=multi_head_ready {
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure(ready.outputs)
+            .map_err(|error|format!("invalid worker-confirmed multihead layout: {error:?}"))?;
+        let mut ordered=layout.outputs().to_vec();
+        ordered.sort_unstable_by_key(|head|head.logical_x);
+        for (index,head) in ordered.into_iter().enumerate() {
+            let key=ready.modes.get(head.id).ok_or("worker-confirmed head lacks a kernel mode")?;
+            let output=if index==0 {state.output.clone()} else {
+                Output::new(format!("Melania-{}",head.id),PhysicalProperties{
+                    size:(0,0).into(),subpixel:Subpixel::Unknown,
+                    make:"Melania".into(),model:"Native KMS output".into(),
+                })
+            };
+            let mode=Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
+                refresh:i32::try_from(key.refresh_millihz)?};
+            output.change_current_state(Some(mode),Some(Transform::Normal),Some(Scale::Integer(1)),
+                Some((head.logical_x,head.logical_y).into()));
+            output.set_preferred(mode);
+            state.presented_output_membership.register(head.id,output.clone())?;
+            output.create_global::<BridgeState>(&handle);
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector={} size={}x{} refresh_millihz={}",
+                head.id,key.width,key.height,key.refresh_millihz);
+        }
+        state.verified_shm_outputs=Some(DirectOutputLayout{layout,legacy_physical_scale:None});
+    } else {
     state.output.change_current_state(Some(advertised_mode),Some(Transform::Normal),
         fractional_shm.then_some(Scale::Fractional(1.5)),Some((0,0).into()));
     state.output.set_preferred(advertised_mode);
@@ -7641,6 +7725,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             state.fractional_qemu=Some((connector,FractionalScaleManagerState::new::<BridgeState>(&handle),
                 ViewporterState::new::<BridgeState>(&handle)));
         }
+    }
     }
     if std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") {
         if !persistent_direct || !state.persistent_gpu_resize() ||

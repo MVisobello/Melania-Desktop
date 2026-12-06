@@ -59,6 +59,8 @@ struct Client {
     fractions:[u32;2],
     fractional_probe:bool,
     verify_output_membership:bool,
+    multihead_shm:bool,
+    multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
     output_enters:[u32;2],
     output_enter_error:bool,
     integer_output_scale:Option<i32>,
@@ -311,7 +313,11 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
             if state.verify_output_membership {
                 for (i,key) in [&state.first_surface,&state.second_surface].into_iter().enumerate() {
                     if key.as_ref()==Some(surface) {
-                        if state.output.as_ref()!=Some(&output) || state.output_enters[i]!=0 ||
+                        let valid=if state.multihead_shm {
+                            let expected=if i==0 {(1280,800)} else {(1024,768)};
+                            state.multi_modes.iter().any(|(head,(w,h,_))|head==&output&&(*w,*h)==expected)
+                        } else {state.output.as_ref()==Some(&output)};
+                        if !valid || state.output_enters[i]!=0 ||
                             state.frame_done_count!=i as u32 || state.buffer_released {
                             state.output_enter_error=true;
                         }
@@ -332,7 +338,7 @@ impl Dispatch<fraction::WpFractionalScaleV1,usize> for Client {
     }
 }
 impl Dispatch<wl_output::WlOutput,()> for Client {
-    fn event(state:&mut Self,_:&wl_output::WlOutput,event:wl_output::Event,
+    fn event(state:&mut Self,output:&wl_output::WlOutput,event:wl_output::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
         match event {
             wl_output::Event::Mode{flags,width,height,refresh} if refresh>0=>{
@@ -343,7 +349,14 @@ impl Dispatch<wl_output::WlOutput,()> for Client {
                     state.output_mode_received=true;
                     if current {state.current_refresh_millihz=Some(refresh);}
                 }
-                if current {state.live_mode_current=Some((width,height,refresh));}
+                if current {
+                    if state.multihead_shm {
+                        if let Some((_,mode))=state.multi_modes.iter_mut().find(|(head,_)|head==output) {
+                            *mode=(width,height,refresh);
+                        } else {state.multi_modes.push((output.clone(),(width,height,refresh)));}
+                    }
+                    state.live_mode_current=Some((width,height,refresh));
+                }
             }
             wl_output::Event::Scale{factor}=>state.integer_output_scale=Some(factor),
             wl_output::Event::Done=>{
@@ -460,6 +473,11 @@ fn main()->Result<(),Box<dyn Error>> {
     let mut state=Client::default();
     let direct_shm_only=std::env::var("MELANIA_QEMU_EXPECT_SHM_ONLY_GPU").as_deref()==Ok("YES_QEMU_VM");
     state.verify_output_membership=direct_shm_only;
+    state.multihead_shm=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if direct_shm_only=>true,
+        _=>return Err("invalid ordinary XDG multihead client opt-in".into()),
+    };
     state.alternate_output=match std::env::var("MELANIA_QEMU_EXPECT_ALT_SHM_MODE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("1024x768") if direct_shm_only=>true,
@@ -508,6 +526,15 @@ fn main()->Result<(),Box<dyn Error>> {
         if state.alternate_output {println!("MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768");}
         println!("MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ={}",
             state.current_refresh_millihz.ok_or("SHM-only client never received current wl_output mode")?);
+    }
+    if state.multihead_shm {
+        if state.multi_modes.len()!=2 || !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1280,800)) ||
+            !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1024,768)) {
+            return Err("ordinary XDG client did not see two independent current modes".into());
+        }
+        for (_, (width,height,refresh)) in &state.multi_modes {
+            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size={width}x{height} refresh_millihz={refresh}");
+        }
     }
     let _keyboard=if state.alt_tab_probe || state.tab_probe || state.hover_focus_probe || state.wake_input_probe {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?
@@ -1054,6 +1081,9 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         println!("MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true");
         println!("MELANIA_QEMU_DIRECT_SHM_TWO_OUTPUT_ENTERS_BEFORE_CALLBACKS=true");
+        if state.multihead_shm {
+            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true");
+        }
     }
     if state.fractional_probe {
         println!("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12");

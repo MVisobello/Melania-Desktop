@@ -101,6 +101,36 @@ impl RetainedGpuLayout {
         self.rects.insert(slot,rect);
         Ok(rect)
     }
+    /// Initial placement for the two-head SHM experiment. Assign new
+    /// roles alternately to confirmed heads in west-to-east order, and
+    /// leave later client resizes and drags on the committed placement.
+    pub fn place_multihead_buffer(&mut self,slot:u64,width:i32,height:i32,
+        outputs:&[crate::output_scale::ScaledOutput])->Result<GpuRect,&'static str> {
+        if self.geometry(slot).is_some() {return self.update_buffer(slot,width,height);}
+        if outputs.len()!=2 || slot==0 {return Err("invalid two-head SHM placement inventory");}
+        let mut heads=[outputs[0],outputs[1]];
+        heads.sort_unstable_by_key(|head|(head.logical_x,head.id));
+        let head=heads[((slot-1)%2) as usize].logical_rect().ok_or("invalid SHM placement head")?;
+        let (x,y)=retained_gpu_position(slot).ok_or("unallocated SHM placement role")?;
+        let right=i32::try_from(head.width).map_err(|_|"invalid SHM head width")?
+            .checked_sub(width).and_then(|edge|edge.checked_sub(DECORATION_MARGIN))
+            .ok_or("SHM width overflow")?;
+        let bottom=i32::try_from(head.height).map_err(|_|"invalid SHM head height")?
+            .checked_sub(height).and_then(|edge|edge.checked_sub(DECORATION_MARGIN))
+            .ok_or("SHM height overflow")?;
+        if right<DECORATION_MARGIN || bottom<DECORATION_MARGIN {
+            return Err("new XDG window does not fit its target SHM head");
+        }
+        let x=head.x.checked_add(x.clamp(DECORATION_MARGIN,right)).ok_or("SHM output x overflow")?;
+        let y=head.y.checked_add(y.clamp(DECORATION_MARGIN,bottom)).ok_or("SHM output y overflow")?;
+        let expected=GpuRect{x,y,width,height};
+        if self.viewport.fit(x,y,width,height)!=Some(expected) {
+            return Err("initial SHM window exceeds the acquired desktop viewport");
+        }
+        self.update_buffer(slot,width,height)?;
+        self.move_to(slot,x,y)?;
+        Ok(expected)
+    }
     pub fn geometry(&self,slot:u64)->Option<GpuRect> {self.rects.get(&slot).copied()}
     pub fn move_to(&mut self,slot:u64,x:i32,y:i32)->Result<bool,&'static str> {
         let old=self.geometry(slot).ok_or("unknown GPU surface")?;
