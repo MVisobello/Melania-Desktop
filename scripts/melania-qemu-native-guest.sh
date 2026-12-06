@@ -1770,7 +1770,7 @@ if kind == "live-revert":
     if request(f"MODE REVERT {generation+1}\n") != "MODE REJECTED":
         raise RuntimeError("stale revert generation accepted")
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
-    if request(f"MODE REVERT {generation}\n") != "MODE ACCEPTED":
+    if request(f"MODE REVERT {generation}\n") != "MODE OK":
         raise RuntimeError("current same-UID revert request was not accepted")
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_MANUAL_REVERT_MS=\d+$")
     print("MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true", flush=True)
