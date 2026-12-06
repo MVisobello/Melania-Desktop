@@ -74,6 +74,13 @@ impl DrmFlipEventRouter {
         Ok(())
     }
 
+    /// The wake presenter needs an exclusively idle, bound router before
+    /// attempting the ioctl, not just at the later event-arm step.
+    pub(crate) fn ready_for_first_wake_flip(&self, crtc: crtc::Handle) -> bool {
+        !self.poisoned && self.events.is_empty() && self.armed_crtcs.is_empty()
+            && self.owned_crtcs.as_ref().is_some_and(|owned| owned.contains(&crtc))
+    }
+
     /// Mark a successful page_flip(EVENT) ioctl on this owned CRTC. Call this
     /// immediately after the ioctl succeeds and BEFORE reading any DRM events.
     /// A second submission before consuming the first event is unsafe.
