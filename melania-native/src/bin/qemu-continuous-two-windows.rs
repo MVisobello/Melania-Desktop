@@ -406,7 +406,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 Some(std::path::PathBuf::from(path)),
         _=>return Err("resource workload requires the disposable SHM-only alternate mode".into()),
     };
-    let steady_resource_sample=match std::env::var("MELANIA_QEMU_RESOURCE_STEADY") {
+    let steady_resource_sample=match std::env::var("MELANIA_QEMU_RESOURCE_STEADY").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if resource_gate.is_some()=>true,
         _=>return Err("steady resource sample requires the isolated timed workload".into()),
