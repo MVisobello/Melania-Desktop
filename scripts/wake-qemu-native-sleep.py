@@ -146,7 +146,7 @@ def require_all_black_ppm(data: bytes) -> None:
         raise ValueError("QMP protected scanout has missing or non-black visible pixels")
 
 
-def require_authenticated_ppm(data: bytes) -> None:
+def require_authenticated_ppm(data: bytes, *, redraw: bool = False) -> None:
     header = re.match(rb"P6\s+(1280)\s+(800)\s+255\s", data)
     if not header:
         raise ValueError("authenticated QMP scanout is not a 1280x800 PPM")
@@ -155,21 +155,26 @@ def require_authenticated_ppm(data: bytes) -> None:
         raise ValueError("authenticated QMP scanout has missing pixels")
     # Same ordinary Wayland client commits as the pre-sleep GPU pair:
     # independently sample the interior of both windows and background.
-    for x, y, expected in ((340,232,(47,71,68)), (830,302,(64,102,111)), (20,20,(27,33,58))):
+    right = (211,93,167) if redraw else (64,102,111)
+    for x, y, expected in ((340,232,(47,71,68)), (830,302,right), (20,20,(27,33,58))):
         offset = 3 * (1280 * y + x)
         actual = tuple(pixels[offset:offset+3])
         if any(abs(a-b) > 4 for a,b in zip(actual,expected)):
             raise ValueError(f"authenticated wake pixel at ({x},{y}) is {actual}, expected {expected}")
 
 
-def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path) -> None:
+def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path,
+                               output: Path, *, redraw: bool = False) -> None:
+    stage = "AUTH_REDRAW" if redraw else "AUTH_SCENE"
+    awaiting = f"MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true"
+    confirmed = f"MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true"
     deadline = time.monotonic() + 16
     while time.monotonic() < deadline:
         lines = serial.read_text(errors="replace").splitlines()
         if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=",
                                 "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=")) for line in lines):
             raise RuntimeError("guest ended before independent authenticated scene capture")
-        if "MELANIA_NATIVE_SLEEP_AUTH_SCENE_AWAITING_QMP=true" in lines:
+        if awaiting in lines:
             break
         time.sleep(0.10)
     else:
@@ -181,7 +186,7 @@ def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path, outp
             "filename": str(output), "format": "ppm", "device": "sleep-gpu", "head": 0,
         })
         try:
-            require_authenticated_ppm(output.read_bytes())
+            require_authenticated_ppm(output.read_bytes(), redraw=redraw)
             break
         except ValueError:
             if attempt == 9:
@@ -190,17 +195,48 @@ def capture_authenticated_crtc(qmp_path: Path, serial: Path, barrier: Path, outp
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(2)
         conn.connect(str(barrier))
-        conn.sendall(b"A")
+        conn.sendall(b"R" if redraw else b"A")
         ack_deadline = time.monotonic() + 4
         while time.monotonic() < ack_deadline:
-            if "MELANIA_NATIVE_SLEEP_AUTH_SCENE_QMP_CAPTURE_CONFIRMED=true" in serial.read_text(
+            if confirmed in serial.read_text(
                 errors="replace"
             ).splitlines():
                 break
             time.sleep(0.08)
         else:
             raise TimeoutError("guest did not acknowledge the authenticated screenshot")
-    print("MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true", flush=True)
+    print("MELANIA_QEMU_AUTHENTICATED_CRTC_REDRAW=true" if redraw else
+          "MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true", flush=True)
+
+
+def probe_authenticated_usb(qmp_path: Path, serial: Path) -> None:
+    def wait(marker: str, budget: float) -> None:
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline:
+            text = serial.read_text(errors="replace")
+            lines = text[:text.rfind("\n") + 1].splitlines()
+            if marker in lines:
+                return
+            if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=",
+                                    "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=")) for line in lines):
+                raise RuntimeError("guest ended before authenticated input receipt")
+            time.sleep(0.06)
+        raise TimeoutError("no authenticated guest input receipt: " + marker)
+
+    wait("MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true", 5)
+    def event(tag: str, data: dict) -> None:
+        qmp(qmp_path,"input-send-event",{"events":[{"type":tag,"data":data}]})
+    # Click the visible interior of retained window B at (830,302).
+    qmp(qmp_path,"input-send-event",{"events":[
+        {"type":"abs","data":{"axis":"x","value":21247}},
+        {"type":"abs","data":{"axis":"y","value":12370}},
+    ]})
+    for down in (True,False):
+        event("btn",{"down":down,"button":"left"})
+    for down in (True,False):
+        event("key",{"down":down,"key":{"type":"qcode","data":"f9"}})
+    wait("MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true", 6)
+    print("MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
 
 
 def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path) -> None:
@@ -257,9 +293,12 @@ def main() -> None:
     proof.add_argument("--require-logind", action="store_true")
     proof.add_argument("--require-bridge", action="store_true")
     parser.add_argument("--require-authenticated", action="store_true")
+    parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
     args = parser.parse_args()
+    if args.require_input and not args.require_authenticated:
+        parser.error("USB wake proof requires authenticated scanout")
     if args.require_authenticated and not args.require_bridge:
         parser.error("authenticated proof requires the screen bridge")
     if args.require_bridge != (args.screen_socket is not None and args.screen_report is not None):
@@ -322,6 +361,10 @@ def main() -> None:
     if args.require_authenticated:
         capture_authenticated_crtc(args.qmp,args.serial,args.screen_socket,
                                    args.screen_report.resolve() / "authenticated-wake.ppm")
+    if args.require_input:
+        probe_authenticated_usb(args.qmp,args.serial)
+        capture_authenticated_crtc(args.qmp,args.serial,args.screen_socket,
+                                   args.screen_report.resolve() / "authenticated-redraw.ppm", redraw=True)
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
                            args.require_bridge, args.require_authenticated)
     if state() != "running":
