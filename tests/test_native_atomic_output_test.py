@@ -10,7 +10,7 @@ GUEST = (ROOT / "scripts/melania-qemu-native-guest.sh").read_text()
 
 class NativeAtomicOutputTest(unittest.TestCase):
     def test_one_test_only_for_complete_inventory_with_exact_existing_modes(self):
-        preflight = PREFLIGHT.split('pub fn with_qemu_secondary_output(', 1)[0]
+        preflight = PREFLIGHT.split('fn qemu_two_output_mode_timeout(', 1)[0]
         for marker in ("before.active.len()!=targets.len()", "target.route==*route", "trial_ids.insert",
                        "route.original_fb==target.owned_framebuffer", "PlaneType::Primary",
                        'b"MODE_ID"', 'b"ACTIVE"', 'b"CRTC_ID"',
@@ -18,7 +18,10 @@ class NativeAtomicOutputTest(unittest.TestCase):
                        "verify_unchanged_scanout_epoch", "unchanged_since(&baseline)"):
             self.assertIn(marker, preflight)
         test = preflight.index("card.atomic_commit(AtomicCommitFlags::TEST_ONLY")
-        apply = preflight.index("card.atomic_commit(AtomicCommitFlags::PAGE_FLIP_EVENT")
+        apply = preflight.index("card.atomic_commit(flags,request)")
+        self.assertIn("Commit::Present=>AtomicCommitFlags::PAGE_FLIP_EVENT|AtomicCommitFlags::ALLOW_MODESET", preflight)
+        self.assertLess(apply, preflight.index("for &crtc in &crtcs {router.arm_flip(crtc)?;}"))
+        self.assertLess(preflight.index("router.arm_flip(crtc)?"), preflight.index("wait_for_kms_page_flip_routed("))
         self.assertLess(test, preflight.index("verify_unchanged_scanout_epoch", test))
         self.assertLess(preflight.index("verify_unchanged_scanout_epoch", test), apply)
         self.assertEqual(preflight.count("card.atomic_commit("), 2)
@@ -26,6 +29,39 @@ class NativeAtomicOutputTest(unittest.TestCase):
         multi = GBM.split("pub fn qemu_multi_output_gpu_frames(", 1)[1]
         self.assertLess(multi.index("test_active_targets"), multi.index("NativeMultiOutputFlips::capture"))
         self.assertIn("MELANIA_NATIVE_ATOMIC_TARGETS_TEST_ONLY_PASS outputs=1", GUEST)
+
+    def test_two_output_timeout_requires_real_pairs_and_full_window(self):
+        check_section = GUEST.split("MELANIA_NATIVE_VM_DUAL_MODE_TIMEOUT=YES_DISPOSABLE_QEMU", 1)[1]
+        awk = check_section.split("  awk '", 1)[1].split("\n  '", 1)[0]
+        events = [
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CANDIDATE connector=36 crtc=35 fb=54 width=1024 height=768 refresh_millihz=60004",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CANDIDATE connector=43 crtc=42 fb=55 width=1024 height=768 refresh_millihz=60004",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP connector=36 crtc=35 fb=56",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP connector=43 crtc=42 fb=57",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_LAYOUT=2048x768",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_ROLLBACK connector=36 crtc=35 fb=31 width=1280 height=800 refresh_millihz=74994",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_ROLLBACK connector=43 crtc=42 fb=53 width=1024 height=768 refresh_millihz=60004",
+            "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_TIMEOUT_RESTORED outputs=2 elapsed_ms=50011",
+            "MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true",
+        ]
+
+        def check(lines):
+            return subprocess.run(["awk", awk], input="\n".join(lines)+"\n",
+                                  text=True, capture_output=True, check=False).returncode
+
+        self.assertEqual(check(events), 0)
+        self.assertNotEqual(check(events[:1]+events[2:]), 0)
+        self.assertNotEqual(check(events[:4]+[events[3]]+events[5:]), 0)
+        self.assertNotEqual(check(events[:4]+events[5:]), 0)
+        self.assertNotEqual(check(events[:4]+events[5:6]+events[4:5]+events[6:]), 0)
+        for index, key, wrong in ((7, "crtc=42", "crtc=44"), (7, "fb=53", "fb=55"),
+                                  (8, "50011", "49999"), (7, "width=1024", "width=1280"),
+                                  (4, "fb=57", "fb=55"), (7, "fb=53", "fb=57"),
+                                  (5, "2048x768", "2304x768")):
+            broken = events.copy()
+            broken[index] = broken[index].replace(key, wrong)
+            self.assertNotEqual(check(broken), 0)
 
     def test_disposable_secondary_modesets_and_restores_only_the_owned_route(self):
         fixture = PREFLIGHT.split("pub fn with_qemu_secondary_output(", 1)[1]

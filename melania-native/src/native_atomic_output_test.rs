@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeSet,error::Error,os::fd::AsFd};
 use drm::{ClientCapability,Device as _,control::{
-    atomic::AtomicModeReq, connector, framebuffer, property, AtomicCommitFlags, Device as ControlDevice, Mode,
+    atomic::AtomicModeReq, connector, crtc, framebuffer, property, AtomicCommitFlags, Device as ControlDevice, Mode,
     PlaneType, ResourceHandle,
 }};
 use smithay::backend::drm::DrmDeviceFd;
@@ -80,7 +80,7 @@ impl Drop for TrialModeBlobs<'_> {
 pub fn test_active_targets(
     card:&DrmDeviceFd,targets:&[ActiveTarget],guard:impl FnMut()->Result<(),String>,
 )->Result<usize,Box<dyn Error>> {
-    Ok(test_targets(card,targets,&[],false,guard)?.0)
+    Ok(test_targets(card,targets,&[],Commit::TestOnly,guard)?.0)
 }
 
 /// A subset of active connectors may request a different resolution or
@@ -90,7 +90,7 @@ pub fn test_proposed_modes(
     guard:impl FnMut()->Result<(),String>,
 )->Result<usize,Box<dyn Error>> {
     if desired.is_empty() {return Err("no proposed DRM output modes".into());}
-    Ok(test_targets(card,targets,desired,false,guard)?.0)
+    Ok(test_targets(card,targets,desired,Commit::TestOnly,guard)?.0)
 }
 
 /// Used only by libseat/udev-gated disposable QEMU transactions.
@@ -100,8 +100,22 @@ pub(crate) fn apply_qemu_mode(
     card:&DrmDeviceFd,target:ActiveTarget,mode:Mode,guard:impl FnMut()->Result<(),String>,
 )->Result<u32,Box<dyn Error>> {
     let desired=[(target.route.connector,mode)];
-    test_targets(card,&[target],&desired,true,guard)?.1
-        .ok_or_else(||"missing atomic modeset vblank".into())
+    let receipts=apply_qemu_modes(card,&[target],&desired,guard)?;
+    match receipts.as_slice() {
+        [(_,vblank)]=>Ok(*vblank),
+        _=>Err("missing atomic modeset vblank".into()),
+    }
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Commit {TestOnly,Present,EmergencyRestore}
+
+fn apply_qemu_modes(
+    card:&DrmDeviceFd,targets:&[ActiveTarget],desired:&[(connector::Handle,Mode)],
+    guard:impl FnMut()->Result<(),String>,
+)->Result<Vec<(crtc::Handle,u32)>,Box<dyn Error>> {
+    if desired.is_empty() {return Err("no exact modes in atomic preview".into());}
+    Ok(test_targets(card,targets,desired,Commit::Present,guard)?.1)
 }
 
 pub(crate) fn read_orientation(
@@ -136,8 +150,8 @@ fn primary_plane(
 
 fn test_targets(
     card:&DrmDeviceFd,targets:&[ActiveTarget],desired:&[(connector::Handle,Mode)],
-    apply:bool,mut guard:impl FnMut()->Result<(),String>,
-)->Result<(usize,Option<u32>),Box<dyn Error>> {
+    commit:Commit,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(usize,Vec<(crtc::Handle,u32)>),Box<dyn Error>> {
     guard()?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     // This changes the descriptor's supported ioctl API, not output state.
@@ -237,21 +251,395 @@ fn test_targets(
     }
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     guard()?;
-    let vblank=if apply {
-        let [target]=targets else {return Err("QEMU preview requires one real CRTC".into());};
-        let crtc=target.route.crtc;
+    let mut receipts=Vec::new();
+    if commit!=Commit::TestOnly {
+        use std::time::{Duration,Instant};
+        // All heads are armed before reading the shared DRM event batch.
+        // Every target got a different framebuffer, so every CRTC must
+        // signal a completion even if only one of its timings changed.
+        let crtcs=targets.iter().map(|target|target.route.crtc).collect::<Vec<_>>();
         let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
-        router.bind_active_crtcs(&[crtc])?;
-        card.atomic_commit(AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::ALLOW_MODESET,request)?;
-        router.arm_flip(crtc)?;
-        let frame=crate::native_drm_flip::wait_for_kms_page_flip_routed(
-            card,crtc,std::time::Duration::from_secs(3),&mut router)?;
+        router.bind_active_crtcs(&crtcs)?;
+        let flags=match commit {
+            Commit::Present=>AtomicCommitFlags::PAGE_FLIP_EVENT|AtomicCommitFlags::ALLOW_MODESET,
+            _=>AtomicCommitFlags::ALLOW_MODESET,
+        };
+        card.atomic_commit(flags,request)?;
+        if commit==Commit::Present {
+            for &crtc in &crtcs {router.arm_flip(crtc)?;}
+            let deadline=Instant::now()+Duration::from_secs(3);
+            for &crtc in &crtcs {
+                guard()?;
+                let frame=crate::native_drm_flip::wait_for_kms_page_flip_routed(
+                    card,crtc,deadline.saturating_duration_since(Instant::now()),&mut router)?;
+                receipts.push((crtc,frame));
+            }
+        }
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
-        Some(frame)
-    } else {None};
+        let (live,modes)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        if live.active.len()!=targets.len() {
+            return Err("atomic modeset changed the acquired output inventory".into());
+        }
+        for target in targets {
+            let route=target.route;
+            let old=before_modes.iter().find(|mode|mode.crtc==route.crtc).ok_or("lost original timing")?;
+            let timing=desired.iter().find(|(connector,_)|*connector==route.connector)
+                .map_or(old.mode,|(_,mode)|*mode);
+            if !live.active.iter().any(|head|head.connector==route.connector && head.crtc==route.crtc &&
+                head.original_encoder==route.original_encoder && head.original_fb==target.owned_framebuffer &&
+                (head.width,head.height)==timing.size()) ||
+                !modes.iter().any(|mode|mode.crtc==route.crtc && mode.mode==timing && mode.position==(0,0)) {
+                return Err("atomic modeset receipt does not match exact live timing, encoder and framebuffer".into());
+            }
+        }
+    }
     blobs.close()?;
-    Ok((targets.len(),vblank))
+    Ok((targets.len(),receipts))
+}
+
+/// Exercise a real two-CRTC preview and expiry on the dedicated QEMU
+/// console, before starting the private scene probe. Not the live shell:
+/// exposing a Settings endpoint requires the persistent worker to adopt
+/// the new buffers/layout after the same kernel receipts.
+fn qemu_two_output_mode_timeout(
+    card:&DrmDeviceFd,guard:&mut dyn FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::{
+        native_mode_preview::{ModePreviewEpoch,NativeModePreview,OutputMode,OutputOrientation,PreviewState},
+        native_output_dispatch::MultiOutputFlipReceipt,
+        native_presentation_guard::NativePresentationGuard,
+    };
+    use smithay::backend::{
+        allocator::{dmabuf::DmabufAllocator,gbm::{GbmAllocator,GbmBufferFlags,GbmDevice},Allocator,Fourcc,Modifier},
+        drm::gbm::framebuffer_from_dmabuf,
+        egl::{EGLContext,EGLDisplay},
+        renderer::{gles::GlesRenderer,Bind,Color32F,Frame,Renderer},
+    };
+    use smithay::utils::{Rectangle,Transform};
+    use std::time::{Duration,Instant};
+
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let (baseline,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    if baseline.active.len()!=2 || timings.iter().any(|mode|mode.position!=(0,0)) {
+        return Err("two-output preview requires exactly two independent zero-offset virtio routes".into());
+    }
+    let mut authority=NativePresentationGuard::default();
+    authority.arm_initial(true).map_err(|error|format!("two-output lease: {error:?}"))?;
+    let epoch=ModePreviewEpoch{presentation:authority.ticket(true).ok_or("missing two-output epoch")?,
+        routing_revision:1};
+    let catalog=crate::native_display_catalog::NativeDisplayCatalog::inspect(card,epoch,&mut *guard)?;
+    use melania_control::display_catalog::{CatalogCommand,CatalogReply,DisplayChoice,Orientation};
+    let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
+        return Err("display catalog must report exactly both acquired heads".into());
+    };
+    let mut before=Vec::new();
+    let mut proposed=Vec::new();
+    let mut requested_choice=None;
+    for route in &baseline.active {
+        guard()?;
+        let info=card.get_connector(route.connector,false)?;
+        let prior=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing original timing")?.mode;
+        if info.interface()!=connector::Interface::Virtual || !info.modes().contains(&prior) ||
+            read_orientation(card,*route)?!=OutputOrientation::Normal ||
+            card.get_framebuffer(route.original_fb)?.size()!=(u32::from(route.width),u32::from(route.height)) {
+            return Err("two-output mode preview cannot atomically restore this baseline".into());
+        }
+        let mode=if requested_choice.is_none() && info.interface_id()==1 {
+            let mode=info.modes().iter().filter_map(|mode|{
+                let key=crate::outputs::exact_mode_key(mode)?;
+                (mode.size()!=prior.size() && crate::kms_test::acceptable_test_mode(key.width,key.height))
+                    .then_some((*mode,key))
+            }).min_by_key(|(_,key)|(key.width.abs_diff(1024),key.height.abs_diff(768),key.refresh_millihz))
+                .ok_or("Virtual-1 lacks a different advertised trial mode")?.0;
+            // Exercise the same revision-qualified choice that the
+            // Settings client will make. Never accept a guessed mode or
+            // substitute another timing sharing the same rounded Hz.
+            let (id,number)= (0..2).find_map(|index| {
+                match catalog.describe(Some(epoch),CatalogCommand::Head{revision,index}) {
+                    CatalogReply::Head{connector,modes,..} if connector==u32::from(route.connector)=>
+                        Some((connector,modes)),
+                    _=>None,
+                }
+            }).ok_or("display catalog did not list the candidate output")?;
+            let timing_key=crate::outputs::exact_mode_key(&mode).ok_or("invalid exact catalog candidate")?;
+            let label=(0..number).find(|index|{
+                matches!(catalog.describe(Some(epoch),CatalogCommand::Mode{revision,connector:id,index:*index}),
+                    CatalogReply::Mode{width,height,refresh_millihz,..} if
+                    (width,height,refresh_millihz)==(timing_key.width,timing_key.height,timing_key.refresh_millihz))
+            }).ok_or("display catalog did not list the real trial mode")?;
+            let choice=DisplayChoice{revision,connector:id,mode:label,orientation:Orientation::Normal};
+            let Some((selected,exact))=catalog.select(Some(epoch),choice) else {
+                return Err("display catalog rejected the real candidate".into());
+            };
+            if selected!=route.connector || exact!=mode ||
+                catalog.select(None,choice).is_some() ||
+                catalog.select(Some(epoch),DisplayChoice{revision:revision.saturating_add(1),..choice}).is_some() {
+                return Err("display catalog substituted a timing or accepted a stale request".into());
+            }
+            println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CATALOG_EXACT=true");
+            requested_choice=Some(choice);
+            exact
+        } else {prior};
+        let original=OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
+            timing:prior,orientation:OutputOrientation::Normal};
+        proposed.push(OutputMode{timing:mode,..original.clone()});
+        before.push(original);
+    }
+    let requested_choice=requested_choice.ok_or("two-output preview requires a Virtual-1 route")?;
+    let mut socket=crate::native_mode_preview_ipc::QemuPreviewSocket::open()?;
+    socket.announce();
+    {
+        use std::io::Write;
+        std::io::stdout().flush()?;
+    }
+    let selection_deadline=Instant::now()+Duration::from_secs(8);
+    let mut queued=None;
+    while queued.is_none() {
+        guard()?;
+        if Instant::now()>=selection_deadline {return Err("no live exact mode request arrived".into());}
+        socket.pump_catalog(&catalog,Some(epoch),&mut queued,|choice|choice==requested_choice)?;
+        if queued.is_none() {std::thread::sleep(Duration::from_millis(12));}
+    }
+    if queued!=Some(requested_choice) {return Err("unexpected queued mode preview".into());}
+    println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_IPC_ACCEPTED=true");
+    use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput};
+    let mut original_layout=ScaledDesktopLayout::default();
+    let scale=OutputScale120::new(120).map_err(|_|"invalid disposable scale")?;
+    let planned_heads=crate::native_output_probe_plan::plan_extended_output_layout(&baseline)?;
+    original_layout.reconfigure(planned_heads.iter().map(|head|ScaledOutput{
+        id:head.id,logical_x:head.x,logical_y:head.y,physical_width:head.width,physical_height:head.height,scale,
+    }).collect()).map_err(|_|"invalid original two-output desktop")?;
+    let mode_labels=proposed.iter().map(|mode|Ok((mode.connector,
+        crate::outputs::exact_mode_key(&mode.timing).ok_or("invalid exact candidate mode")?)))
+        .collect::<Result<Vec<_>,&str>>()?;
+    let (trial_layout,trial_viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(
+        &original_layout,&mode_labels)?;
+    let (desktop_width,desktop_height)=trial_viewport.size();
+
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+        GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
+    let egl=unsafe {EGLDisplay::new(gbm.clone())}?;
+    let context=EGLContext::new(&egl)?;
+    let mut renderer=unsafe {GlesRenderer::new(context)}?;
+    let mut resources=Vec::new();
+    let mut targets=Vec::new();
+    let mut swapchains=Vec::new();
+    for (index,(route,mode)) in baseline.active.iter().zip(&proposed).enumerate() {
+        let (w,h)=mode.timing.size();
+        crate::renderer::validate_gbm_output_dimensions(u32::from(w),u32::from(h),3)?;
+        let mut handles=Vec::new();
+        // Pin the first real modeset front and a normal two-BO swapchain
+        // until rollback. The diagnostic owns all three for this preview.
+        for slot in 0..3 {
+            guard()?;
+            let mut buffer=allocator.create_buffer(u32::from(w),u32::from(h),Fourcc::Argb8888,&[Modifier::Linear])?;
+            let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+            if slot==0 {
+                let size=(i32::from(w),i32::from(h));
+                let mut target=renderer.bind(&mut buffer)?;
+                let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+                let color=if index==0 {Color32F::new(0.1,0.3,0.6,1.0)}
+                    else {Color32F::new(0.2,0.5,0.3,1.0)};
+                frame.clear(color,&[Rectangle::from_size(size.into())])?;
+                frame.finish()?.wait()?;
+            }
+            handles.push(*fb.as_ref());
+            resources.push((*fb.as_ref(),buffer,fb));
+        }
+        let [first,next,back]=handles.as_slice() else {return Err("missing owned candidate buffers".into());};
+        targets.push(ActiveTarget{route:*route,owned_framebuffer:*first});
+        swapchains.push((route.connector,[*next,*back]));
+    }
+    let old_modes=baseline.active.iter().zip(&before).map(|(route,mode)|(route.connector,mode.timing)).collect::<Vec<_>>();
+    let new_modes=baseline.active.iter().zip(&proposed).map(|(route,mode)|(route.connector,mode.timing)).collect::<Vec<_>>();
+    #[derive(Clone,Copy)]
+    enum Fronts<'a> {Baseline,Expected(&'a [framebuffer::Handle]),AnyPreview}
+    let exact_readback=|fronts:Fronts<'_>| {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (current,modes)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        if current.active.len()!=2 {
+            return Err("two-output mode preview lost its output inventory".into());
+        }
+        let mut plans=Vec::new();
+        let mut restore=Vec::new();
+        for (index,route) in baseline.active.iter().enumerate() {
+            let expected_mode=if matches!(fronts,Fronts::Baseline) {before[index].timing}
+                else {proposed[index].timing};
+            let live=current.active.iter().find(|head|{
+                if head.connector!=route.connector || head.crtc!=route.crtc ||
+                    head.original_encoder!=route.original_encoder {return false;}
+                match fronts {
+                    Fronts::Baseline=>head.original_fb==route.original_fb,
+                    Fronts::Expected(fbs)=>fbs.get(index)==Some(&head.original_fb),
+                    Fronts::AnyPreview=>head.original_fb==targets[index].owned_framebuffer ||
+                        swapchains[index].1.contains(&head.original_fb),
+                }
+            }).ok_or("two-output mode preview found a foreign route or framebuffer")?;
+            let timing=modes.iter().find(|mode|mode.crtc==live.crtc && mode.mode==expected_mode &&
+                mode.position==(0,0)).ok_or("two-output mode preview timing changed")?;
+            let orientation=read_orientation(card,*live)?;
+            if orientation!=OutputOrientation::Normal {
+                return Err("two-output mode preview orientation changed".into());
+            }
+            plans.push(OutputMode{connector:u32::from(live.connector),crtc:u32::from(live.crtc),
+                timing:timing.mode,orientation});
+            restore.push(ActiveTarget{route:*live,owned_framebuffer:route.original_fb});
+        }
+        Ok::<_,Box<dyn Error>>((plans,restore))
+    };
+    let mut preview=NativeModePreview::new(epoch,1,before.clone(),proposed.clone(),Instant::now())
+        .map_err(|error|format!("invalid two-output preview: {error:?}"))?;
+    let work=(||->Result<(),Box<dyn Error>>{
+        let received=apply_qemu_modes(card,&targets,&new_modes,&mut *guard)?;
+        let initial_fronts=targets.iter().map(|target|target.owned_framebuffer).collect::<Vec<_>>();
+        let (shown,_)=exact_readback(Fronts::Expected(&initial_fronts))?;
+        let now=Instant::now();
+        for (crtc,vblank) in received {
+            let target=targets.iter().find(|target|target.route.crtc==crtc).ok_or("uncorrelated preview CRTC event")?;
+            if !preview.observe(&MultiOutputFlipReceipt{connector:target.route.connector,crtc,
+                framebuffer:target.owned_framebuffer,generation:1,vblank},Some(epoch),now) {
+                return Err("two-output preview did not accept actual candidate receipt".into());
+            }
+            let mode=shown.iter().find(|mode|mode.crtc==u32::from(crtc)).ok_or("missing shown mode")?;
+            let timing=crate::outputs::exact_mode_key(&mode.timing).ok_or("candidate timing not exact")?;
+            println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_CANDIDATE connector={} crtc={} fb={} width={} height={} refresh_millihz={}",
+                mode.connector,mode.crtc,u32::from(target.owned_framebuffer),timing.width,timing.height,timing.refresh_millihz);
+        }
+        let PreviewState::AwaitingConfirmation(deadline)=preview.verify_scanout(shown,Some(epoch),now)
+            .map_err(|error|format!("unverified two-output candidate: {error:?}"))? else {
+            return Err("two-output preview did not start its confirmation clock".into());
+        };
+        println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50");
+        {
+            use std::io::Write;
+            std::io::stdout().flush()?;
+        }
+        let later_fronts=present_updated_preview_heads(card,&swapchains,&trial_layout,&mut *guard,|connector,fb|{
+            let index=swapchains.iter().position(|(id,_)|*id==connector).ok_or("lost preview paint output")?;
+            let (_,buffer,_)=resources.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost preview paint target")?;
+            let (w,h)=proposed[index].timing.size();
+            let size=(i32::from(w),i32::from(h));
+            let color=if index==0 {Color32F::new(0.3,0.1,0.55,1.0)}
+                else {Color32F::new(0.48,0.4,0.2,1.0)};
+            let mut target=renderer.bind(buffer)?;
+            let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+            frame.clear(color,&[Rectangle::from_size(size.into())])?;
+            frame.finish()?.wait()?;
+            Ok(())
+        })?;
+        exact_readback(Fronts::Expected(&later_fronts))?;
+        println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_LAYOUT={desktop_width}x{desktop_height}");
+        let mut requested_revert=false;
+        while preview.tick(Some(epoch),Instant::now())==PreviewState::AwaitingConfirmation(deadline) {
+            guard()?;
+            exact_readback(Fronts::Expected(&later_fronts))?;
+            socket.pump(&mut preview,Some(epoch),&mut requested_revert)?;
+            if requested_revert {return Err("timeout fixture received a manual revert".into());}
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+        }
+        guard()?;
+        let (_,rollback)=exact_readback(Fronts::Expected(&later_fronts))?;
+        let expired=Instant::now();
+        if expired<deadline || preview.confirm(1,Some(epoch),expired).is_ok() {
+            return Err("two-output preview allowed keep after the deadline".into());
+        }
+        preview.begin_restore(2,Some(epoch),expired).map_err(|error|format!("two-output rollback: {error:?}"))?;
+        let events=apply_qemu_modes(card,&rollback,&old_modes,&mut *guard)?;
+        let (restored,_)=exact_readback(Fronts::Baseline)?;
+        let at=Instant::now();
+        for (crtc,vblank) in events {
+            let target=rollback.iter().find(|target|target.route.crtc==crtc).ok_or("uncorrelated rollback CRTC event")?;
+            if !preview.observe(&MultiOutputFlipReceipt{connector:target.route.connector,crtc,
+                framebuffer:target.owned_framebuffer,generation:2,vblank},Some(epoch),at) {
+                return Err("two-output preview did not accept actual rollback receipt".into());
+            }
+            let mode=restored.iter().find(|mode|mode.crtc==u32::from(crtc)).ok_or("missing restored mode")?;
+            let timing=crate::outputs::exact_mode_key(&mode.timing).ok_or("original timing not exact")?;
+            println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_ROLLBACK connector={} crtc={} fb={} width={} height={} refresh_millihz={}",
+                mode.connector,mode.crtc,u32::from(target.owned_framebuffer),timing.width,timing.height,timing.refresh_millihz);
+        }
+        if preview.verify_scanout(restored,Some(epoch),at)!=Ok(PreviewState::Restored) {
+            return Err("two-output mode preview failed to verify the exact baseline".into());
+        }
+        println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_TIMEOUT_RESTORED outputs=2 elapsed_ms={}",
+            at.duration_since(now).as_millis());
+        Ok(())
+    })();
+    // If the event/readback path failed, do not claim a presentation. If
+    // both live routes are exactly our candidate, restore them together;
+    // never mutate a foreign/revoked route or wait for an ambiguous event.
+    let cleanup=(||->Result<(),Box<dyn Error>>{
+        guard()?;
+        if exact_readback(Fronts::Baseline).is_ok() {return Ok(());}
+        let (_,rollback)=exact_readback(Fronts::AnyPreview)?;
+        test_targets(card,&rollback,&old_modes,Commit::EmergencyRestore,&mut *guard)?;
+        exact_readback(Fronts::Baseline)?;
+        Ok(())
+    })();
+    drop(resources);
+    cleanup.map_err(|error|format!("two-output mode preview cleanup: {error}; proof: {work:?}"))?;
+    work
+}
+
+/// A new mode must permit ordinary per-head presentation, not merely a
+/// static successful modeset. Capture the already-verified modeset front
+/// as the baseline, then render and flip to separately owned back BOs.
+fn present_updated_preview_heads(
+    card:&DrmDeviceFd,swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    desktop:&crate::output_scale::ScaledDesktopLayout,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    mut render:impl FnMut(connector::Handle,framebuffer::Handle)->Result<(),Box<dyn Error>>,
+)->Result<Vec<framebuffer::Handle>,Box<dyn Error>> {
+    use crate::native_output_dispatch::NativeMultiOutputFlips;
+    use rustix::event::{poll,PollFd,PollFlags};
+    use std::time::{Duration,Instant};
+    guard()?;
+    let mut flips=NativeMultiOutputFlips::capture_qemu(card,swapchains)?;
+    if flips.scaled_layout().outputs()!=desktop.outputs() {
+        return Err("recaptured mode layout does not match the staged logical desktop".into());
+    }
+    if !flips.verify_quiescent_topology()? {
+        return Err("preview scanout not quiescent before successor frame".into());
+    }
+    for (connector,buffers) in swapchains {
+        guard()?;
+        render(*connector,buffers[0])?;
+        guard()?;
+        flips.queue(*connector,buffers[0],3,Duration::from_secs(3))?;
+    }
+    let mut confirmed=BTreeSet::new();
+    while confirmed.len()<swapchains.len() {
+        guard()?;
+        flips.check_deadlines(Instant::now())?;
+        let mut fd=[PollFd::new(card,PollFlags::IN)];
+        match poll(&mut fd,50) {
+            Ok(_)=>{},
+            Err(error) if error==rustix::io::Errno::INTR=>continue,
+            Err(error)=>return Err(error.into()),
+        }
+        let ready=fd[0].revents();
+        if ready.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+            return Err("preview scanout lost its DRM event source".into());
+        }
+        if !ready.contains(PollFlags::IN) {continue;}
+        for receipt in flips.receive_ready()? {
+            if receipt.generation!=3 || !confirmed.insert(u32::from(receipt.connector)) ||
+                !swapchains.iter().any(|(connector,buffers)|receipt.connector==*connector &&
+                    receipt.framebuffer==buffers[0]) {
+                return Err("unrelated preview successor flip receipt".into());
+            }
+            println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP connector={} crtc={} fb={}",
+                u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer));
+        }
+    }
+    guard()?;
+    if !flips.verify_quiescent_topology()? {
+        return Err("preview successor frame did not leave two verified fronts".into());
+    }
+    Ok(swapchains.iter().map(|(_,buffers)|buffers[0]).collect())
 }
 
 /// Give the disposable two-scanout virtio guest an active second CRTC.
@@ -271,6 +659,12 @@ pub fn with_qemu_secondary_output(
         renderer::{gles::GlesRenderer,Bind,Color32F,Frame,Renderer},
     };
     use smithay::utils::{Rectangle,Transform};
+    let mode_timeout=match std::env::var("MELANIA_NATIVE_VM_DUAL_MODE_TIMEOUT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if !observe_active_disconnect && !retain_across_disconnect &&
+            std::env::args_os().nth(1).is_some_and(|arg|arg=="--experimental-multi-output-gbm-kms")=>true,
+        _=>return Err("two-output mode timeout requires the dedicated virtual KMS command".into()),
+    };
     guard()?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     card.set_client_capability(ClientCapability::Atomic,true)?;
@@ -477,6 +871,7 @@ pub fn with_qemu_secondary_output(
         guard()?;
         verify_lower(true)?;
         println!("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_ACTIVE={}",u32::from(second));
+        if mode_timeout {qemu_two_output_mode_timeout(card,guard)?;}
         run(guard)
     })();
     let restored=(||->Result<(),Box<dyn Error>> {

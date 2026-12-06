@@ -1,0 +1,127 @@
+//! Inspect only acquired, exactly identified KMS routes. A catalog
+//! selects full advertised timings, but never authorizes or applies KMS.
+use crate::{
+    native_mode_preview::{ModePreviewEpoch,OutputOrientation},
+    native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch},
+    outputs::{exact_mode_key,ExactModeKey},
+};
+use drm::control::{self,connector,Device as ControlDevice,Mode};
+use melania_control::display_catalog::{CatalogCommand,CatalogReply,DisplayChoice,Orientation,MAX_HEADS,MAX_MODES};
+use smithay::backend::drm::DrmDeviceFd;
+use std::{collections::BTreeMap,error::Error,os::fd::AsFd,sync::atomic::{AtomicU64,Ordering}};
+
+const MAX_DRM_MODES:usize=512;
+static REVISION:AtomicU64=AtomicU64::new(1);
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct Candidate<M>{key:ExactModeKey,timing:M}
+
+fn unambiguous_modes<M:Copy+Eq>(
+    advertised:impl IntoIterator<Item=Candidate<M>>,
+)->Result<Vec<Candidate<M>>,&'static str> {
+    let mut modes:BTreeMap<ExactModeKey,Option<M>>=BTreeMap::new();
+    for candidate in advertised {
+        modes.entry(candidate.key).and_modify(|previous|{
+            if previous.is_some_and(|mode|mode!=candidate.timing) {*previous=None;}
+        }).or_insert(Some(candidate.timing));
+    }
+    let modes=modes.into_iter().filter_map(|(key,value)|value.map(|timing|Candidate{key,timing}))
+        .collect::<Vec<_>>();
+    if modes.is_empty() || modes.len()>usize::from(MAX_MODES) {
+        return Err("unsupported display mode catalog size");
+    }
+    Ok(modes)
+}
+
+struct Head {
+    id:connector::Handle,
+    current:u8,
+    modes:Vec<Candidate<Mode>>,
+}
+
+pub(crate) struct NativeDisplayCatalog {
+    epoch:ModePreviewEpoch,
+    revision:u64,
+    heads:Vec<Head>,
+}
+
+impl NativeDisplayCatalog {
+    pub(crate) fn inspect(
+        card:&DrmDeviceFd,epoch:ModePreviewEpoch,mut guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (topology,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        if topology.active.is_empty() || topology.active.len()>usize::from(MAX_HEADS) {
+            return Err("unsupported active connector inventory for Settings".into());
+        }
+        let mut heads=Vec::new();
+        for route in &topology.active {
+            guard()?;
+            let info=card.get_connector(route.connector,false)?;
+            if info.state()!=connector::State::Connected || info.current_encoder()!=Some(route.original_encoder) ||
+                info.modes().len()>MAX_DRM_MODES ||
+                crate::native_atomic_output_test::read_orientation(card,*route)?!=OutputOrientation::Normal {
+                return Err("connected unrotated mode inventory could not be verified".into());
+            }
+            let candidates=unambiguous_modes(info.modes().iter().filter_map(|timing|{
+                let key=exact_mode_key(timing)?;
+                crate::renderer::validate_gbm_output_dimensions(u32::from(key.width),u32::from(key.height),2).ok()?;
+                Some(Candidate{key,timing:*timing})
+            }))?;
+            let mode=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing current CRTC timing")?;
+            let current=candidates.iter().position(|candidate|candidate.timing==mode.mode)
+                .ok_or("current timing is absent or ambiguous in display catalog")?;
+            heads.push(Head{id:route.connector,current:u8::try_from(current)?,modes:candidates});
+        }
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (after,after_timings)=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&topology,&timings,&after,&after_timings)?;
+        let revision=REVISION.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1))
+            .map_err(|_|"display catalog revisions exhausted")?;
+        heads.sort_unstable_by_key(|head|u32::from(head.id));
+        Ok(Self{epoch,revision,heads})
+    }
+
+    pub(crate) fn describe(&self,active:Option<ModePreviewEpoch>,request:CatalogCommand)->CatalogReply {
+        if active!=Some(self.epoch) {return CatalogReply::Rejected;}
+        let head_by_index=|index:u8|self.heads.get(usize::from(index));
+        let head_by_id=|id:u32|self.heads.iter().find(|head|u32::from(head.id)==id);
+        match request {
+            CatalogCommand::List=>CatalogReply::Catalog{revision:self.revision,heads:self.heads.len() as u8},
+            CatalogCommand::Head{revision,index} if revision==self.revision=>
+                head_by_index(index).map_or(CatalogReply::Rejected,|head|CatalogReply::Head{
+                    revision,connector:u32::from(head.id),current:head.current,
+                    modes:head.modes.len() as u8,orientations:1}),
+            CatalogCommand::Mode{revision,connector,index} if revision==self.revision=>
+                head_by_id(connector).and_then(|head|head.modes.get(usize::from(index)))
+                    .map_or(CatalogReply::Rejected,|candidate|CatalogReply::Mode{revision,connector,index,
+                        width:candidate.key.width,height:candidate.key.height,
+                        refresh_millihz:candidate.key.refresh_millihz}),
+            _=>CatalogReply::Rejected,
+        }
+    }
+
+    pub(crate) fn select(&self,active:Option<ModePreviewEpoch>,choice:DisplayChoice)
+        ->Option<(connector::Handle,control::Mode)> {
+        if active!=Some(self.epoch) || self.revision!=choice.revision || choice.orientation!=Orientation::Normal {
+            return None;
+        }
+        let head=self.heads.iter().find(|head|u32::from(head.id)==choice.connector)?;
+        if head.current==choice.mode {return None;}
+        Some((head.id,head.modes.get(usize::from(choice.mode))?.timing))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ambiguous_labels_are_not_silently_substituted() {
+        let c=|refresh_millihz,timing|Candidate{key:ExactModeKey{width:1280,height:800,refresh_millihz},timing};
+        assert_eq!(unambiguous_modes([c(59940,1),c(60000,2),c(59940,3),c(60000,2)]).unwrap(),
+            [c(60000,2)]);
+        assert!(unambiguous_modes([c(59940,1),c(59940,3),c(59940,1)]).is_err());
+    }
+}

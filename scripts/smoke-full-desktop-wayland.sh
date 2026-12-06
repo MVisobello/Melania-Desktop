@@ -45,6 +45,7 @@ cleanup(){
     wait "$PID" 2>/dev/null || true
   fi
   cp "$TEMP/compositor.log" reports/wayland-full-compositor.log 2>/dev/null || true
+  cp "$TEMP/files-tab.log" reports/wayland-full-files-tab.log 2>/dev/null || true
   cp "$TEMP/windows.log" reports/wayland-full-windows.log 2>/dev/null || true
   rm -rf "$TEMP"
 }
@@ -53,6 +54,8 @@ trap cleanup EXIT
 # screenshot so its icon sizes and real layout can be visually reviewed.
 export MELANIA_PROFILE_FILES=1
 export MELANIA_SMOKE_FILES_TABS=1
+export MELANIA_SMOKE_FILES_TAB_LOG="$TEMP/files-tab.log"
+(umask 077; : >"$MELANIA_SMOKE_FILES_TAB_LOG")
 export MELANIA_PROFILE_SETTINGS=1
 export MELANIA_SMOKE_SETTINGS_LAZY=1
 export MELANIA_SMOKE_SETTINGS_SERVICES=1
@@ -520,38 +523,42 @@ target/debug/melania-winctl activate "$FILES_ID" >/dev/null
 xdotool windowfocus --sync "$HOST_WINDOW"
 # The session can already have a local and a GVfs probe tab; assert
 # changes relative to its actual current count instead of assuming one tab.
-initial_tabs="$(grep -oE 'MELANIA_FILES_TAB_COUNT=[0-9]+' "$TEMP/compositor.log" | tail -1 | cut -d= -f2)"
+initial_tabs="$(sed -nE 's/^MELANIA_FILES_TAB_COUNT=([0-9]+)$/\1/p' "$MELANIA_SMOKE_FILES_TAB_LOG" | tail -1)"
 [[ "$initial_tabs" =~ ^[0-9]+$ ]] && (( initial_tabs >= 1 )) || {
   echo 'FAIL: initial real GTK tab count unavailable' >&2; exit 1;
 }
-for delta in 1 2; do
-  expected=$((initial_tabs+delta))
-  xdotool key --clearmodifiers ctrl+t
-  observed=0
+wait_tab_count_after() {
+  local expected="$1" after_line="$2" i
   for i in $(seq 1 45); do
-    if grep -q "MELANIA_FILES_TAB_COUNT=$expected$" "$TEMP/compositor.log"; then
-      observed=1; break
+    if awk -v after="$after_line" -v expected="$expected" '
+        NR>after && $0=="MELANIA_FILES_TAB_COUNT=" expected {found=1}
+        END {exit !found}
+      ' "$MELANIA_SMOKE_FILES_TAB_LOG"; then
+      return 0
     fi
     sleep .1
   done
-  [[ "$observed" == 1 ]] || {
+  return 1
+}
+for delta in 1 2; do
+  expected=$((initial_tabs+delta))
+  before_action=$(wc -l <"$MELANIA_SMOKE_FILES_TAB_LOG")
+  xdotool key --clearmodifiers ctrl+t
+  if ! wait_tab_count_after "$expected" "$before_action"; then
     echo "FAIL: real GTK Ctrl+T did not create Files tab $expected" >&2
     tail -80 "$TEMP/compositor.log" >&2
     exit 1
-  }
+  fi
 done
 sleep .35
 scrot -z -o reports/nested-wayland-files-tabs.png
 test -s reports/nested-wayland-files-tabs.png || {
   echo 'FAIL: missing screenshot of real multiple-tab GTK file manager' >&2; exit 1;
 }
+before_action=$(wc -l <"$MELANIA_SMOKE_FILES_TAB_LOG")
 xdotool key --clearmodifiers ctrl+w
 expected_after_close=$((initial_tabs+1))
-for i in $(seq 1 45); do
-  [[ "$(grep -c "MELANIA_FILES_TAB_COUNT=$expected_after_close$" "$TEMP/compositor.log")" -ge 2 ]] && break
-  sleep .1
-done
-[[ "$(grep -c "MELANIA_FILES_TAB_COUNT=$expected_after_close$" "$TEMP/compositor.log")" -ge 2 ]] || {
+wait_tab_count_after "$expected_after_close" "$before_action" || {
   echo 'FAIL: real GTK Ctrl+W did not close the active tab' >&2
   tail -80 "$TEMP/compositor.log" >&2
   exit 1
@@ -620,19 +627,16 @@ print("PASS: actual GTK desktop wallpaper changed live from XDG preferences",dif
 PYWALLCHECK
 fi
 # Exercise real GTK closed-tab history after the earlier Ctrl+W test. The
-# existing two Ctrl+T inputs produced the n+2 count once; restoring adds it
-# a second time, proving the source tab was recreated in the live client.
+# GTK must publish a new n+2 count after the actual shortcut, not merely
+# match one of the earlier Ctrl+T records.
 target/debug/melania-winctl activate "$FILES_ID" >/dev/null
 xdotool windowfocus --sync "$HOST_WINDOW"
+before_action=$(wc -l <"$MELANIA_SMOKE_FILES_TAB_LOG")
 xdotool key --clearmodifiers ctrl+shift+t
 restored_count=$((initial_tabs+2))
-for i in $(seq 1 45); do
-  [[ "$(grep -c "MELANIA_FILES_TAB_COUNT=$restored_count$" "$TEMP/compositor.log")" -ge 2 ]] && break
-  sleep .1
-done
-[[ "$(grep -c "MELANIA_FILES_TAB_COUNT=$restored_count$" "$TEMP/compositor.log")" -ge 2 ]] || {
+wait_tab_count_after "$restored_count" "$before_action" || {
   echo 'FAIL: Ctrl+Shift+T did not reopen the last closed tab in real GTK' >&2
-  grep MELANIA_FILES_TAB_COUNT "$TEMP/compositor.log" | tail -15 >&2
+  grep MELANIA_FILES_TAB_COUNT "$MELANIA_SMOKE_FILES_TAB_LOG" | tail -15 >&2
   exit 1
 }
 # Ctrl+N must create a distinct GTK toplevel (not another Notebook page).
@@ -655,7 +659,7 @@ echo 'PASS: real GTK Ctrl+Shift+T reopened a closed tab and Ctrl+N created a sec
 # Real Xvfb mouse drag proof: wait for the second Files window's first tab.
 ready=0
 for i in $(seq 1 45); do
-  count=$(grep -cF 'MELANIA_FILES_TAB_COUNT=1' "$TEMP/compositor.log" || true)
+  count=$(grep -cxF 'MELANIA_FILES_TAB_COUNT=1' "$MELANIA_SMOKE_FILES_TAB_LOG" || true)
   if (( count >= 2 )); then ready=1; break; fi
   sleep .1
 done

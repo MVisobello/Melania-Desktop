@@ -49,6 +49,29 @@ impl QemuPreviewSocket {
         println!("MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET={}",self.cleanup.0.display());
     }
 
+    /// Read exact modes and queue one explicitly selected request without
+    /// blocking Wayland or letting a second request race this preview.
+    pub(crate) fn pump_catalog(
+        &mut self,catalog:&crate::native_display_catalog::NativeDisplayCatalog,
+        epoch:Option<ModePreviewEpoch>,
+        queued:&mut Option<melania_control::display_catalog::DisplayChoice>,
+        mut admit:impl FnMut(melania_control::display_catalog::DisplayChoice)->bool,
+    )->io::Result<()> {
+        use melania_control::display_catalog::{CatalogCommand,CatalogReply};
+        let uid=self.uid;
+        self.poller.pump_typed(&self.listener,CatalogCommand::parse,||CatalogReply::Rejected.wire(),
+            |stream|peer_uid(stream)==Some(uid),|command|{
+                match command {
+                    CatalogCommand::Try(choice) if queued.is_none() &&
+                        catalog.select(epoch,choice).is_some() && admit(choice)=>{
+                        *queued=Some(choice);
+                        CatalogReply::Queued
+                    },
+                    ask=>catalog.describe(epoch,ask),
+                }.wire()
+            })
+    }
+
     pub fn pump<M:Eq>(&mut self,preview:&mut NativeModePreview<M>,epoch:Option<ModePreviewEpoch>,
         requested_revert:&mut bool,
     )->io::Result<()> {

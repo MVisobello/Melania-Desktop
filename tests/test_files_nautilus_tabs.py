@@ -74,7 +74,11 @@ class FilesNautilusTabs(unittest.TestCase):
                        'scrot -z -o reports/nested-wayland-files-tabs.png'):
             self.assertIn(marker,SMOKE)
         self.assertIn('reports/nested-wayland-files-tabs.png',CI)
-        self.assertIn('eprintln!("MELANIA_FILES_TAB_COUNT={}"',FILES)
+        self.assertIn('fn report_files_tab_count(count:usize)',FILES)
+        self.assertIn('log.write_all(record.as_bytes())',FILES)
+        self.assertIn('MELANIA_SMOKE_FILES_TAB_LOG',FILES)
+        self.assertIn('MELANIA_SMOKE_FILES_TAB_LOG',SMOKE)
+        self.assertIn('NR>after && $0=="MELANIA_FILES_TAB_COUNT=" expected',SMOKE)
 
     def test_graphic_is_nautilus_like_in_all_three_themes(self):
         for marker in ("files-tab-rail","files-top-tab.files-tab-active",

@@ -5,6 +5,7 @@
 use std::{fmt, io::{self, BufRead, BufReader, Read, Write}, os::unix::net::UnixStream, path::Path, time::Duration};
 
 pub mod display_mode;
+pub mod display_catalog;
 
 pub const SOCKET_ENV: &str = "MELANIA_CONTROL_SOCKET";
 /// Separate per-session, user-only datagram endpoint used exclusively for
