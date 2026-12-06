@@ -463,7 +463,7 @@ mod probe {
             let scale=client.manager.as_ref().ok_or("missing wire fractional manager")?
                 .get_fractional_scale(&surface,&q,());
             let viewport=client.viewporter.as_ref().ok_or("missing wire viewporter")?.get_viewport(&surface,&q,());
-            let (pool,buffer)=Self::pattern_buffer(&client,&q,false)?;
+            let (pool,buffer)=Self::pattern_buffer(&client,&q,0)?;
             viewport.set_destination(160,100);
             surface.set_buffer_scale(1);
             surface.attach(Some(&buffer),0,0);
@@ -482,16 +482,19 @@ mod probe {
             Ok((this,pixels.into_owned_pixels()))
         }
 
-        fn pattern_buffer(client:&WireClient,q:&QueueHandle<WireClient>,swapped:bool)
+        fn pattern_buffer(client:&WireClient,q:&QueueHandle<WireClient>,pattern:u8)
             ->Result<(wl_shm_pool::WlShmPool,client_buffer::WlBuffer),Box<dyn std::error::Error>> {
             let mut file=std::fs::File::from(
                 smithay::reexports::rustix::fs::memfd_create(c"melania-hotplug-wayland",
                     smithay::reexports::rustix::fs::MemfdFlags::CLOEXEC)?);
             let mut row=Vec::with_capacity(320*4);
-            for x in 0..320 {
-                row.extend_from_slice(if ((x/20)%2==0)^swapped {&[0x20,0x80,0xe0,0xff]}
-                    else {&[0xe0,0x90,0x20,0xff]});
-            }
+            let (a,b)=match pattern {
+                0=>([0x20,0x80,0xe0,0xff],[0xe0,0x90,0x20,0xff]),
+                1=>([0xe0,0x90,0x20,0xff],[0x20,0x80,0xe0,0xff]),
+                2=>([0xa0,0x24,0xb0,0xff],[0x44,0xcc,0xc0,0xff]),
+                _=>return Err("unexpected client pattern".into()),
+            };
+            for x in 0..320 {row.extend_from_slice(if (x/20)%2==0 {&a}else{&b});}
             for _ in 0..200 {file.write_all(&row)?;}
             let pool=client.shm.as_ref().ok_or("missing wire wl_shm")?.create_pool(file.as_fd(),320*200*4,q,());
             let buffer=pool.create_buffer(0,320,200,320*4,wl_shm::Format::Xrgb8888,q,());
@@ -500,7 +503,7 @@ mod probe {
 
         fn commit_redraw(&mut self,generation:u64)->Result<DirectGpuFrame,String> {
             let q=self.queue.handle();
-            let (pool,buffer)=Self::pattern_buffer(&self.client,&q,self.redraws==0).map_err(|e|e.to_string())?;
+            let (pool,buffer)=Self::pattern_buffer(&self.client,&q,self.redraws+1).map_err(|e|e.to_string())?;
             if buffer.id()==self._buffer.id() || self.redraw.is_some() {
                 return Err("redraw needs a new Wayland buffer".into());
             }

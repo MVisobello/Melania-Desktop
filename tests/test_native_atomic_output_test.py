@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,7 +62,45 @@ class NativeAtomicOutputTest(unittest.TestCase):
         reconnect = active.index('on > "$second/status"', ensure_disabled)
         self.assertLess(held, reconnect)
         self.assertIn('$(cat "$second/enabled")" == enabled', active[:held])
-        self.assertIn('closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<commit&&commit<redraw_ack&&redraw_ack<done&&done<after&&after<replay', active)
+        self.assertIn('closed<held&&held<scan&&scan<handoff&&handoff<withdraw&&withdraw<survivor&&survivor<reconnect&&reconnect<commit&&commit<redraw_ack&&redraw_ack<done&&done<span_commit&&span_commit<span_ack_first&&span_ack_first<span_ack_last&&span_ack_last<span_done&&span_done<after&&after<replay', active)
+
+    def test_spanning_client_proof_requires_distinct_heads_before_same_surface_callback(self):
+        active = GUEST.split('MELANIA_NATIVE_VM_REPLAY_ACTIVE_DISCONNECT_SCENE=YES_DISPOSABLE_QEMU', 1)[1]
+        awk = active.split("  awk '", 1)[1].split("\n  '", 1)[0]
+        events = [
+            "MELANIA_NATIVE_HOTPLUG_WIRE_CLIENT_SHM width=320 height=200 surface=9",
+            "MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs=2",
+            "MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_ARMED connector=43",
+            "MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_OBSERVED connector=43",
+            "MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true",
+            "MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD roles=2 pid=55",
+            "MELANIA_NATIVE_HOTPLUG_SURVIVOR_SCANOUT_ACK connector=36",
+            "MELANIA_NATIVE_CONFIRMED_OUTPUT_SCENE generation=1 outputs=1 head=36 scale120=120",
+            "MELANIA_NATIVE_HOTPLUG_WIRE_WITHDRAWN surface=9 scale120=120",
+            "MELANIA_NATIVE_HOTPLUG_SURVIVOR_LEASE_CLOSED=true",
+            "MELANIA_NATIVE_HOTPLUG_WIRE_RECONNECTED surface=9 scale120=180",
+            "MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_COMMIT surface=9",
+            "MELANIA_NATIVE_HOTPLUG_CLIENT_REDRAW_KMS_ACK connector=43 fb=framebuffer::Handle(54) generation=2",
+            "MELANIA_NATIVE_HOTPLUG_WIRE_REDRAW_DONE surface=9 generation=2",
+            "MELANIA_NATIVE_HOTPLUG_WIRE_SPAN_COMMIT surface=9 generation=4",
+            "MELANIA_NATIVE_HOTPLUG_CLIENT_SPAN_KMS_ACK connector=36 fb=framebuffer::Handle(51) generation=4",
+            "MELANIA_NATIVE_HOTPLUG_CLIENT_SPAN_KMS_ACK connector=43 fb=framebuffer::Handle(53) generation=4",
+            "MELANIA_NATIVE_HOTPLUG_WIRE_SPAN_DONE surface=9 generation=4",
+            "MELANIA_NATIVE_MULTI_OUTPUT_GPU_PROOF_PASS outputs=2",
+            "MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED roles=2 pid=55",
+        ]
+
+        def check(lines):
+            return subprocess.run(["awk", awk], input="\n".join(lines)+"\n",
+                                  text=True, capture_output=True, check=False)
+
+        self.assertEqual(check(events).returncode, 0)
+        self.assertNotEqual(check(events[:16]+events[17:]).returncode, 0)
+        self.assertNotEqual(check(events[:16]+[events[15]]+events[17:]).returncode, 0)
+        self.assertNotEqual(check(events[:16]+[events[17], events[16]]+events[18:]).returncode, 0)
+        changed = events.copy()
+        changed[17] = changed[17].replace("surface=9", "surface=10")
+        self.assertNotEqual(check(changed).returncode, 0)
 
     def test_hotplug_replay_restarts_seat_but_preserves_owned_scene(self):
         main = (ROOT / "melania-native/src/main.rs").read_text()

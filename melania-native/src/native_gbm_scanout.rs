@@ -3633,10 +3633,14 @@ pub fn verify_gpu_recovery_backing_offscreen(
 /// Exact color oracle for this synthetic scene. Avoid sampling filtering
 /// boundaries or deriving the expected pixels with the compositor projection.
 fn qemu_mixed_dpi_scanout_samples(
-    output:crate::output_scale::ScaledOutput,window_x:i32,seam:i32,swapped:bool,
+    output:crate::output_scale::ScaledOutput,window_x:i32,seam:i32,pattern:u8,
 )->Result<[(i32,i32,[u8;3]);4],&'static str> {
-    let (mut a,mut b)=([0xe0,0x80,0x20],[0x20,0x90,0xe0]);
-    if swapped {std::mem::swap(&mut a,&mut b);}
+    let (a,b)=match pattern {
+        0=>([0xe0,0x80,0x20],[0x20,0x90,0xe0]),
+        1=>([0x20,0x90,0xe0],[0xe0,0x80,0x20]),
+        2=>([0xb0,0x24,0xa0],[0xc0,0xcc,0x44]),
+        _=>return Err("unexpected scanout oracle pattern"),
+    };
     match (output.logical_x,output.scale.numerator()) {
         (0,120) => {
             let w=output.physical_width as i32;
@@ -3988,7 +3992,7 @@ fn qemu_output_gpu_frames(
             textures.insert(1,texture);
             Some((ticket,pending))
         } else {None};
-        let swapped=(redraws + u8::from(staged.is_some()))%2==1;
+        let pattern=redraws+u8::from(staged.is_some());
         // Keep the control window hidden while presenting just the new
         // client buffer; all other synthetic scene generations are unchanged.
         let second_visible=if recovering && (generation==1 || staged.is_some()) {previous_visible}
@@ -4037,7 +4041,7 @@ fn qemu_output_gpu_frames(
                 frame.finish()?.wait()?;
                 // This is the exact BO submitted below, not a stand-in
                 // offscreen target. The oracle is independent of projection.
-                let samples=qemu_mixed_dpi_scanout_samples(rect,x,seam,swapped)?;
+                let samples=qemu_mixed_dpi_scanout_samples(rect,x,seam,pattern)?;
                 for (px,py,wanted) in samples {
                     let actual=sample_direct_gpu_pixel(&mut renderer,px,py)?;
                     if !actual.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
@@ -4221,7 +4225,7 @@ fn qemu_output_gpu_frames(
                     frame.finish()?.wait()?;
                     // Left: first patterned stripe at the relocated x.
                     // Right: old first stripe (seam+80 logical) must be black.
-                    let (x,y,wanted)=if rect.id==first {(seam-156,45,if redraws%2==1 {[0x20,0x90,0xe0]}else{[0xe0,0x80,0x20]})}
+                    let (x,y,wanted)=if rect.id==first {(seam-156,45,match redraws {2=>[0xb0,0x24,0xa0],1=>[0x20,0x90,0xe0],_=>[0xe0,0x80,0x20]})}
                         else if rect.id==second {(126,68,[0,0,0])}
                         else {return Err("unexpected recovery output".into());};
                     let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
