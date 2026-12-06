@@ -529,6 +529,14 @@ pub struct ConfirmedShmReplay {
     layout:RetainedGpuLayout,
 }
 
+impl std::fmt::Debug for ConfirmedShmReplay {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("ConfirmedShmReplay")
+            .field("window_count",&self.snapshot.windows().len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ConfirmedShmReplay {
     pub fn into_parts(self)->(RecoverableLogicalScene,RetainedGpuLayout) {
         (self.snapshot,self.layout)

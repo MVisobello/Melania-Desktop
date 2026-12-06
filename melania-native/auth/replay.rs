@@ -114,6 +114,12 @@ impl ReplayGate {
         Ok(())
     }
 
+    /// Recheck expiry before handing any retained pixels to the renderer,
+    /// not merely before recording its first queued frame.
+    pub fn check_handoff_window(&mut self,current:ReplayScope)->Result<(),ReplayError> {
+        self.check(current)
+    }
+
     pub fn queue(
         &mut self, current: ReplayScope, next: Presentation,
     ) -> Result<ReplayTicket, ReplayError> {
