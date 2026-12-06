@@ -56,23 +56,26 @@ class NativeAtomicOutputTest(unittest.TestCase):
         self.assertNotIn(".page_flip(", observer)
         active = GUEST.split('MELANIA_NATIVE_VM_REPLAY_ACTIVE_DISCONNECT_SCENE=YES_DISPOSABLE_QEMU', 1)[1]
         arm = active.index('ACTIVE_VIRTUAL_DISCONNECT_ARMED')
-        held = active.index('ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD', arm)
+        held = active.index('HOTPLUG_SURVIVOR_LEASE_CLOSED', arm)
         ensure_disabled = active.index('== disabled ]] || exit 2', held)
         reconnect = active.index('on > "$second/status"', ensure_disabled)
         self.assertLess(held, reconnect)
         self.assertIn('$(cat "$second/enabled")" == enabled', active[:held])
-        self.assertIn('closed<held&&held<after&&after<replay&&original==recovered', active)
+        self.assertIn('closed<held&&held<scan&&scan<survivor&&survivor<after&&after<replay&&original==recovered', active)
 
     def test_hotplug_replay_restarts_seat_but_preserves_owned_scene(self):
         main = (ROOT / "melania-native/src/main.rs").read_text()
         wrapper = main.split("fn experimental_multi_output_gbm_kms_scanout(", 1)[1].split(
             "type QemuMultiOutputBaseline", 1
         )[0]
-        self.assertEqual(wrapper.count("qemu_multi_output_lease_phase("), 2)
+        self.assertEqual(wrapper.count("qemu_multi_output_lease_phase("), 3)
         self.assertNotIn("LibSeatSession::new", wrapper)
         held = wrapper.index("DISCONNECT_SCENE_HELD")
-        fresh = wrapper.index("qemu_multi_output_lease_phase(", held)
+        survivor = wrapper.index("qemu_multi_output_lease_phase(", held)
+        closed = wrapper.index("HOTPLUG_SURVIVOR_LEASE_CLOSED", survivor)
+        fresh = wrapper.index("qemu_multi_output_lease_phase(", closed)
         self.assertLess(wrapper.index("let saved=retained_scene.clone()"), held)
+        self.assertIn('status)?.trim()!="disconnected"', wrapper[survivor:closed])
         self.assertLess(fresh, wrapper.index("std::ptr::eq(before.pixels(),after.pixels())"))
         self.assertLess(fresh, wrapper.index("DISCONNECT_SCENE_REPLAYED"))
 

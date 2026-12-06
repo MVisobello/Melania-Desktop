@@ -43,3 +43,11 @@ card identity and console baseline, then rebuild and present the old
 window contents. The same process verifies role IDs, positions, stacking,
 visibility and pixel-allocation identity. These are fixture roles, not
 live Wayland clients; no Wayland reconnection is inferred.
+
+The intermediate survivor check now explicitly keeps Virtual-2 disconnected.
+A separate fresh DRM lease draws a relocated copy of the retained window
+on the surviving CRTC; both colored stripes and an outside background
+sample must match the BO tied to the real page-flip receipt. The hidden
+role remains hidden. After the survivor lease restores the console and
+closes, the guest may reconnect Virtual-2 and run the original dual-output
+replay. This is still a bounded fixture, not a live desktop session.

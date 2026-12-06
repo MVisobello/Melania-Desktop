@@ -1704,7 +1704,7 @@ run_dual_output_probe() (
       sleep .1
     done
     for _ in $(seq 1 80); do
-      if grep -Eq '^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD roles=2 pid=[0-9]+$' "$log"; then
+      if grep -Fqx 'MELANIA_NATIVE_HOTPLUG_SURVIVOR_LEASE_CLOSED=true' "$log"; then
         [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
            "$(cat "$second/enabled")" == disabled ]] || exit 2
         printf '%s\n' on > "$second/status" || exit 3
@@ -1731,8 +1731,10 @@ run_dual_output_probe() (
     /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_OBSERVED / { loss=NR }
     /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_LEASE_CLOSED=true$/ { closed=NR }
     /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD / { held=NR; original=$3 }
+    /^MELANIA_NATIVE_HOTPLUG_SURVIVOR_SCANOUT_ACK / { scan=NR }
+    /^MELANIA_NATIVE_HOTPLUG_SURVIVOR_LEASE_CLOSED=true$/ { survivor=NR }
     /^MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_REPLAYED / { replay=NR; recovered=$3 }
-    END { exit !(before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<after&&after<replay&&original==recovered) }
+    END { exit !(before&&before<armed&&armed<loss&&loss<closed&&closed<held&&held<scan&&scan<survivor&&survivor<after&&after<replay&&original==recovered) }
   ' "$log" || fatal 'dual_output_same_process_scene_replay_missing'
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
      "$(cat "$second/enabled")" == disabled ]] || fatal 'dual_output_active_reconnect_baseline_missing'

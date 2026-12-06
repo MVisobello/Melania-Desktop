@@ -927,7 +927,7 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
     let mut original_node=None;
     let mut original_topology=None;
     qemu_multi_output_lease_phase(bootstrap_secondary,cycles,observe_disconnect,
-        observe_active_disconnect,retain_across_disconnect,&mut retained_scene,&mut original_node,&mut original_topology)?;
+        observe_active_disconnect,retain_across_disconnect,false,&mut retained_scene,&mut original_node,&mut original_topology)?;
     if retain_across_disconnect {
         use std::{io::Write,time::Instant};
         // The helper has returned: the old libseat session, event loop and
@@ -937,13 +937,29 @@ fn experimental_multi_output_gbm_kms_scanout()->Result<(),Box<dyn Error>> {
         if saved.windows().len()!=2 {return Err("missing owned retained scene at active disconnect".into());}
         println!("MELANIA_NATIVE_ACTIVE_VIRTUAL_DISCONNECT_SCENE_HELD roles=2 pid={}",std::process::id());
         std::io::stdout().flush()?;
-        let deadline=Instant::now()+Duration::from_secs(8);
         let status=Path::new("/sys/class/drm/card0-Virtual-2/status");
+        if fs::read_to_string(status)?.trim()!="disconnected" {
+            return Err("survivor scanout requires the secondary to stay disconnected".into());
+        }
+        // Keep the protected desktop scene intact for the returned layout.
+        // The intermediate layout is a separately staged copy sharing the
+        // exact owned pixel allocations, not newly generated content.
+        let mut on_survivor=saved.clone();
+        qemu_multi_output_lease_phase(false,1,false,false,false,true,&mut on_survivor,
+            &mut original_node,&mut original_topology)?;
+        if fs::read_to_string(status)?.trim()!="disconnected" ||
+            on_survivor.get(1).zip(saved.get(1)).is_none_or(|(moved,old)|
+                moved.rect==old.rect || !std::ptr::eq(moved.pixels(),old.pixels())) {
+            return Err("retained window did not move while secondary was disconnected".into());
+        }
+        println!("MELANIA_NATIVE_HOTPLUG_SURVIVOR_LEASE_CLOSED=true");
+        std::io::stdout().flush()?;
+        let deadline=Instant::now()+Duration::from_secs(8);
         while fs::read_to_string(status)?.trim()!="connected" {
             if Instant::now()>=deadline {return Err("virtual connector did not return after lease close".into());}
             std::thread::sleep(Duration::from_millis(25));
         }
-        qemu_multi_output_lease_phase(true,1,false,false,false,&mut retained_scene,
+        qemu_multi_output_lease_phase(true,1,false,false,false,false,&mut retained_scene,
             &mut original_node,&mut original_topology)?;
         if saved.windows().len()!=retained_scene.windows().len() ||
             saved.windows().iter().zip(retained_scene.windows()).any(|(before,after)|
@@ -964,7 +980,7 @@ type QemuMultiOutputBaseline=(
 
 fn qemu_multi_output_lease_phase(
     bootstrap_secondary:bool,cycles:usize,observe_disconnect:bool,observe_active_disconnect:bool,
-    retain_across_disconnect:bool,retained_scene:&mut melania_native::retained_gpu_layout::RecoverableLogicalScene,
+    retain_across_disconnect:bool,survivor_only:bool,retained_scene:&mut melania_native::retained_gpu_layout::RecoverableLogicalScene,
     original_node:&mut Option<melania_native::native_drm_node_identity::DrmNodeIdentity>,
     original_topology:&mut Option<QemuMultiOutputBaseline>,
 )->Result<(),Box<dyn Error>> {
@@ -1085,6 +1101,9 @@ fn qemu_multi_output_lease_phase(
                 if observe_active_disconnect {
                     return Ok(());
                 }
+            } else if survivor_only {
+                melania_native::native_gbm_scanout::qemu_surviving_output_gpu_frame(
+                    card.clone(),retained_scene,&mut guard)?;
             } else {
                 render(&mut guard)?;
             }
