@@ -929,7 +929,8 @@ impl QemuProtectedWakeReceipt<'_> {
     pub fn confirm(
         self, gate:&mut crate::native_system_sleep::SystemSleepGate,
     )->Result<bool,crate::native_system_sleep::SleepGateError> {
-        self.target.complete_verified(gate,u32::from(self.confirmed.connector))
+        self.target.complete_verified(gate,u32::from(self.confirmed.connector),
+            u32::from(self.confirmed.crtc))
     }
 }
 
@@ -942,6 +943,26 @@ pub fn qemu_protect_after_system_sleep(
     expected:&QemuSleepRoute,
     wake_target:crate::native_system_sleep::QemuProtectedWakeTarget,
     confirm:impl for<'frame> FnOnce(QemuProtectedWakeReceipt<'frame>)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    with_qemu_protected_scanout(fd,expected,wake_target,|receipt,_|confirm(receipt))
+}
+
+struct WakeBackBuffer<'a> {
+    card:&'a DrmDeviceFd,
+    renderer:&'a mut GlesRenderer,
+    buffer:&'a mut smithay::backend::allocator::dmabuf::Dmabuf,
+    target:framebuffer::Handle,
+    protected:crate::native_output_topology::ActiveOutputRoute,
+    timing:crate::native_output_topology::ActiveOutputTiming<control::Mode>,
+    events:&'a mut crate::native_drm_flip::DrmFlipEventRouter,
+}
+
+fn with_qemu_protected_scanout(
+    fd:OwnedFd,
+    expected:&QemuSleepRoute,
+    wake_target:crate::native_system_sleep::QemuProtectedWakeTarget,
+    confirm:impl for<'frame> FnOnce(QemuProtectedWakeReceipt<'frame>,WakeBackBuffer<'frame>)
+        ->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     crate::native_drm_master::verify_drm_master(fd.as_fd())?;
     let card=DrmDeviceFd::new(DeviceFd::from(fd));
@@ -1021,7 +1042,16 @@ pub fn qemu_protect_after_system_sleep(
             u32::from(confirmed.connector),u32::from(confirmed.crtc),u32::from(fbs[0]),
             u32::from(confirmed.front),confirmed.vblank);
         println!("MELANIA_NATIVE_SLEEP_BLACK_SCANOUT_ACK=2 connector={}",u32::from(confirmed.connector));
-        confirm(QemuProtectedWakeReceipt{target:wake_target,confirmed:&confirmed})?;
+        let protected=crate::native_output_topology::ActiveOutputRoute{
+            original_fb:confirmed.front,..route
+        };
+        let timing=crate::native_output_topology::ActiveOutputTiming{
+            crtc:route.crtc,mode,position:original.position(),
+        };
+        confirm(QemuProtectedWakeReceipt{target:wake_target,confirmed:&confirmed},WakeBackBuffer{
+            card:&card,renderer:&mut renderer,buffer:&mut buffers[0],target:fbs[0],
+            protected,timing,events:&mut events,
+        })?;
         Ok(())
     })();
     let restored=rollback.restore();
@@ -1033,6 +1063,131 @@ pub fn qemu_protect_after_system_sleep(
     }
     println!("MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true");
     Ok(())
+}
+
+/// Inputs to the isolated authenticated continuation. The credential
+/// supplier must wait for independent black capture, then read the
+/// disposable account's secret from a private, bounded stream.
+pub struct QemuAuthenticatedWake<'a> {
+    pub gate:&'a mut crate::native_system_sleep::SystemSleepGate,
+    pub epoch:crate::native_system_sleep::SleepEpoch,
+    pub revoked:&'a crate::native_presentation_guard::NativePresentationGuard,
+    pub topology:std::num::NonZeroU64,
+    pub scene:crate::retained_gpu_layout::ConfirmedShmReplay,
+    pub cache:&'a crate::retained_gpu_layout::SharedShmRecovery,
+    pub live:&'a crate::retained_gpu_layout::RetainedGpuLayout,
+}
+
+/// Keep both real GBM buffers and the DRM event owner alive from black
+/// coverage through PAM and the first verified desktop frame. Never
+/// rearm ordinary input in this disposable fixture.
+pub fn qemu_replay_after_authenticated_sleep(
+    fd:OwnedFd, expected:&QemuSleepRoute, request:QemuAuthenticatedWake<'_>,
+    eligible:impl Fn()->bool,
+    credential:impl FnOnce()->Result<crate::native_wake_auth::Password,Box<dyn Error>>,
+    observe:impl FnOnce()->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    use crate::{native_wake_auth::{AttemptStatus,WakeAuthSupervisor,replay::Route},
+        output_scale::{OutputScale120,ScaledOutput}};
+    use std::num::NonZeroU32;
+    let active=expected.0.single_active()?;
+    let route=Route{
+        connector:NonZeroU32::new(u32::from(active.connector)).ok_or("invalid wake connector")?,
+        crtc:NonZeroU32::new(u32::from(active.crtc)).ok_or("invalid wake CRTC")?,
+        // The isolated output route is tied to this unique topology; the
+        // live presenter independently verifies the full kernel timing.
+        mode:request.topology,
+    };
+    let QemuAuthenticatedWake{gate,epoch,revoked,topology,scene,cache,live}=request;
+    let (lease,target)=gate.qemu_fresh_authenticated_wake(epoch,revoked,eligible(),topology,route)
+        .map_err(|e|format!("wake replay lease: {e:?}"))?;
+    let result=with_qemu_protected_scanout(fd,expected,target,|receipt,back|{
+        if !eligible() ||
+           !receipt.confirm(gate).map_err(|e|format!("wake replay coverage: {e:?}"))? ||
+           gate.allows_ordinary_input() {
+            return Err("authenticated wake did not enter the protected phase".into());
+        }
+        let scope=gate.wake_auth_scope(&lease,eligible(),topology)
+            .map_err(|e|format!("wake authentication scope: {e:?}"))?;
+        let mut supervisor=WakeAuthSupervisor::default();
+        let card=back.card;
+        let protected=back.protected;
+        let timing=back.timing;
+        let verify_black_front=||->Result<(),Box<dyn Error>> {
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            if !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                card,protected.crtc,protected.connector,protected.original_encoder,
+                protected.original_fb,timing.mode.size(),timing.mode,timing.position,
+            )? {return Err("wake authentication lost the protected front".into());}
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            if !eligible() {return Err("wake lease revoked during authentication".into());}
+            Ok(())
+        };
+        verify_black_front()?;
+        println!("MELANIA_NATIVE_SLEEP_AUTH_PROTECTED_READY=true");
+        std::io::stdout().flush()?;
+        let password=credential()?;
+        verify_black_front()?;
+        supervisor.begin(scope,password)?;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let auth=loop {
+            if Instant::now()>=deadline ||
+                gate.wake_auth_scope(&lease,eligible(),topology).ok()!=Some(scope) {
+                supervisor.revoke();
+                return Err("wake authentication expired or its lease was revoked".into());
+            }
+            verify_black_front()?;
+            match supervisor.poll(scope) {
+                AttemptStatus::Verified(receipt)=>break receipt,
+                AttemptStatus::Waiting=>thread::sleep(Duration::from_millis(20)),
+                _=>return Err("wake authentication denied".into()),
+            }
+        };
+        let snapshot={
+            let cache=cache.lock().map_err(|_|"wake recovery backing poisoned")?;
+            gate.begin_confirmed_scene_replay(&mut supervisor,auth,&lease,eligible(),topology,
+                &cache,live,scene).map_err(|e|format!("wake scene admission: {e:?}"))?;
+            let (snapshot,_layout)=gate.take_confirmed_scene_for_renderer(
+                &lease,eligible(),topology,&cache,live).map_err(|e|format!("wake render handoff: {e:?}"))?
+                .into_parts();
+            snapshot
+        };
+        let textures=rebuild_logical_scene_textures(back.renderer,&snapshot)?;
+        let windows=snapshot.windows().iter().filter(|w|w.visible).map(|w|{
+            let texture=textures.get(&w.id).ok_or("missing authenticated wake texture")?;
+            Ok::<_,&str>(LogicalGpuWindow{texture,x:w.rect.x,y:w.rect.y,
+                width:w.rect.width as u32,height:w.rect.height as u32})
+        }).collect::<Result<Vec<_>,_>>()?;
+        if windows.len()!=2 {return Err("wake proof requires two visible retained windows".into());}
+        let (w,h)=back.timing.mode.size();
+        let size=(i32::from(w),i32::from(h));
+        let output=ScaledOutput{id:route.connector.get(),logical_x:0,logical_y:0,
+            physical_width:u32::from(w),physical_height:u32::from(h),
+            scale:OutputScale120::new(120).map_err(|e|format!("wake output scale: {e:?}"))?};
+        {
+            let mut target=back.renderer.bind(back.buffer)?;
+            let mut frame=back.renderer.render(&mut target,size.into(),Transform::Normal)?;
+            frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+            draw_logical_output_scene(&mut frame,output,&windows)?;
+            frame.finish()?.wait()?;
+        }
+        if !crate::native_wake_scanout::present_first_wake_frame(back.card,back.events,gate,
+            &lease,topology,&eligible,route,back.protected,back.timing,back.target)? ||
+            !gate.permits_replayed_input(&lease,eligible(),topology) {
+            return Err("wake scene did not reach the originally protected CRTC".into());
+        }
+        println!("MELANIA_NATIVE_SLEEP_AUTH_SCENE_PRESENTED=true");
+        std::io::stdout().flush()?;
+        // The host may independently check real CRTC pixels with both
+        // framebuffers still pinned. No client input is opened on this path.
+        observe()?;
+        if !eligible() {return Err("wake route revoked before authenticated capture".into());}
+        Ok(())
+    });
+    // The local test lease isn't the regular Wayland guard. Restore the
+    // console even on failure; never let the probe authorize future input.
+    gate.fail_closed();
+    result
 }
 
 /// Stage109: a REAL Wayland scene drawn on the GPU and submitted to KMS.
