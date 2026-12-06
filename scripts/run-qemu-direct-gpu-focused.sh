@@ -227,7 +227,7 @@ fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --dual-output-only || "$guest_arg" == --native-xwayland-multihead ]]; then
+elif [[ "$guest_arg" == --dual-output-only || "$guest_arg" == --gtk-display-only || "$guest_arg" == --native-xwayland-multihead ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 set +e
