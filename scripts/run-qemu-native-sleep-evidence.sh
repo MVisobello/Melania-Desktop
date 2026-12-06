@@ -91,6 +91,11 @@ case "$guest_image" in
     ;;
   *) echo 'Unknown disposable guest image' >&2; exit 78 ;;
 esac
+if [[ "$sleep_auth" == authenticated ]]; then
+  vm_options+=(-device qemu-xhci,id=wake-usb
+               -device usb-kbd,bus=wake-usb.0 -device usb-tablet,bus=wake-usb.0)
+  qmp_flags+=(--require-input)
+fi
 if [[ "$source_mode" == bridge || "$guest_image" == forky ]]; then
   screen_socket="$work/sleep-proof.sock"
   vm_options+=(-device virtio-serial-pci,id=sleep-proof-bus
@@ -183,6 +188,7 @@ if [[ "$source_mode" == bridge ]]; then
     bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py)
     client_timeout=65
     socket_retries=400
+    export MELANIA_QEMU_SLEEP_POST_AUTH_INPUT=YES_DISPOSABLE_QEMU
   fi
   LIBSEAT_BACKEND=seatd MELANIA_KMS_TEST_ONLY=YES_QEMU_VM MELANIA_EXPERIMENTAL_SEAT=1 \
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
@@ -363,6 +369,8 @@ if [[ "$source_mode" == bridge ]]; then
     grep -Fqx 'MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true' "$report/serial.normalized.log"
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true' "$report/qmp-wake.log"
     [[ -s "$report/authenticated-wake.ppm" ]]
+    grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true' "$report/qmp-wake.log"
+    grep -Fqx 'MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true' "$report/serial.normalized.log"
   fi
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
