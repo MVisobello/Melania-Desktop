@@ -154,6 +154,42 @@ struct ExpiredLivePreview {
     last:FrameIdentity,
 }
 
+/// Expose a private command endpoint for one actual QEMU run. Only
+/// the exact advertised fixture mode, on the pinned active connector,
+/// can trigger an atomic preview. This is not exported to desktop apps.
+fn require_live_preview_request(
+    card:&DrmDeviceFd,target:(connector::Handle,control::Mode),
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<(crate::native_mode_preview_ipc::QemuPreviewSocket,u64),Box<dyn Error>> {
+    use crate::{native_display_catalog::NativeDisplayCatalog,native_mode_preview::ModePreviewEpoch,
+        native_mode_preview_ipc::QemuPreviewSocket,native_presentation_guard::NativePresentationGuard};
+    use melania_control::display_catalog::{CatalogCommand,CatalogReply};
+    guard()?;
+    let mut lease=NativePresentationGuard::default();
+    lease.arm_initial(true).map_err(|e|format!("preview seat token: {e:?}"))?;
+    let epoch=ModePreviewEpoch{presentation:lease.ticket(true).ok_or("missing live mode lease")?,routing_revision:1};
+    let catalog=NativeDisplayCatalog::inspect(card,epoch,&mut guard)?;
+    let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
+        return Err("live worker did not acquire a valid two-head catalog".into());
+    };
+    let mut endpoint=QemuPreviewSocket::open()?;
+    endpoint.announce_live_timeout_fixture();
+    std::io::stdout().flush()?;
+    let deadline=Instant::now()+Duration::from_secs(8);
+    let mut chosen=None;
+    loop {
+        guard()?;
+        if Instant::now()>=deadline {return Err("no exact live worker preview request arrived".into());}
+        endpoint.pump_catalog(&catalog,Some(epoch),&mut chosen,|choice|catalog.select(Some(epoch),choice)==Some(target))?;
+        if let Some(choice)=chosen {
+            if catalog.select(Some(epoch),choice)!=Some(target) {return Err("live worker choice no longer matched exact timing".into());}
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true");
+            return Ok((endpoint,revision));
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+}
+
 fn preflight_qemu_live_scene(
     card:&DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
     live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,mut guard:impl FnMut()->Result<(),String>,
@@ -226,6 +262,7 @@ fn preflight_qemu_live_scene(
     guard()?;
     let mut expired=None;
     if let Some(input)=input.as_mut() {
+        let (mut preview_socket,generation)=require_live_preview_request(card,desired[0],&mut guard)?;
         let (stream,gpu)=(&mut *input.stream,input.gpu);
         let mut last=input.presented;
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
@@ -240,6 +277,7 @@ fn preflight_qemu_live_scene(
                     let Some((identity,(_,role,update)))=read_next_frame(stream,gpu,Some(last),Some(deadline),||{
                         lease().map_err(io::Error::other)?;
                         verify_fronts(&fronts).map_err(|error|io::Error::other(error.to_string()))?;
+                        preview_socket.pump_live_timeout_status(generation,deadline)?;
                         Ok(())
                     })? else {break;};
                     let DirectGpuUpdate::Shm(pixels)=update else {return Err("preview expected a new real SHM commit".into());};

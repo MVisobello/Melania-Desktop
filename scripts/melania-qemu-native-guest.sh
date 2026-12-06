@@ -1661,8 +1661,117 @@ run_prepared_vt_probe() (
 # QEMU 8.2 only advertises output 0 by default on a headless virtio-gpu.
 # Force the test connector inside the disposable guest; the kernel and
 # compositor must still create two independent active CRTC routes.
+probe_two_head_private_mode() {
+  python3 - "$1" "$2" <<'PY_DUAL_PREVIEW'
+import os
+import re
+import socket
+import stat
+import sys
+import time
+from pathlib import Path
+
+log = Path(sys.argv[1])
+kind = sys.argv[2]
+if kind not in {"live", "console"}:
+    raise RuntimeError("invalid test probe scope")
+
+
+def wait_for(pattern):
+    until = time.monotonic() + 10
+    while time.monotonic() < until:
+        match = re.search(pattern, log.read_text(errors="replace"), re.MULTILINE)
+        if match:
+            return match
+        time.sleep(0.05)
+    raise RuntimeError(f"missing live display preview evidence: {pattern}")
+
+
+socket_label = ("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET"
+                if kind == "live" else "MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET")
+path = Path(wait_for(fr"^{socket_label}=(.+)$")[1])
+runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+metadata = path.lstat()
+directory = runtime.lstat()
+if (not path.is_absolute() or path.parent != runtime
+        or not stat.S_ISDIR(directory.st_mode) or stat.S_IMODE(directory.st_mode) != 0o700
+        or directory.st_uid != os.geteuid() or metadata.st_uid != directory.st_uid
+        or not stat.S_ISSOCK(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600):
+    raise RuntimeError("expected the private native display socket")
+
+
+def request(text):
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(2)
+        peer.connect(str(path))
+        peer.sendall(text.encode("ascii"))
+        peer.shutdown(socket.SHUT_WR)
+        with peer.makefile("rb") as stream:
+            reply = stream.read(81)
+    if len(reply) > 80 or not reply.endswith(b"\n") or reply.count(b"\n") != 1:
+        raise RuntimeError("malformed display socket response")
+    return reply.decode("ascii").strip()
+
+
+catalog = request("DISP LIST\n").split()
+if catalog[:2] != ["DISP", "CATALOG"] or len(catalog) != 4 or int(catalog[3]) != 2:
+    raise RuntimeError("catalog did not report two acquired outputs")
+revision = int(catalog[2])
+
+
+def read_mode(connector, index):
+    items = request(f"DISP MODE {revision} {connector} {index}\n").split()
+    if len(items) != 8 or items[:2] != ["DISP", "MODE"] or list(map(int, items[2:5])) != [revision, connector, index]:
+        raise RuntimeError("catalog changed while reading a mode")
+    return tuple(map(int, items[5:]))
+
+
+primary = None
+for index in range(2):
+    row = request(f"DISP HEAD {revision} {index}\n").split()
+    if len(row) != 7 or row[:2] != ["DISP", "HEAD"] or int(row[2]) != revision:
+        raise RuntimeError("catalog changed while reading an output")
+    connector, current, count, orientations = map(int, row[3:])
+    if not 0 <= current < count <= 128 or orientations != 1:
+        raise RuntimeError("invalid active display catalog")
+    if read_mode(connector, current)[:2] == (1280, 800):
+        if primary is not None:
+            raise RuntimeError("primary output was ambiguous")
+        primary = connector, count
+if primary is None:
+    raise RuntimeError("catalog did not report the actual primary timing")
+connector, count = primary
+labels = [(index, read_mode(connector, index)) for index in range(count)]
+candidate = min((rate, index) for index, (width, height, rate) in labels if (width, height) == (1024, 768))[1]
+if request(f"DISP TRY {revision+1} {connector} {candidate} 0\n") != "DISP REJECTED":
+    raise RuntimeError("stale revision accepted")
+if request(f"DISP TRY {revision} {connector} {candidate} 0\n") != "DISP QUEUED":
+    raise RuntimeError("verified user choice was not queued")
+wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2$" if kind == "live"
+         else r"^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50$")
+
+
+def status():
+    answer = request("MODE STATUS\n").split()
+    if answer[:2] != ["MODE", "PREVIEW"] or len(answer) != 4:
+        raise RuntimeError("verified KMS preview did not publish its deadline")
+    return tuple(map(int, answer[2:]))
+
+
+generation, first = status()
+if request(f"MODE KEEP {generation+1}\n") != "MODE REJECTED":
+    raise RuntimeError("unrelated preview generation accepted")
+time.sleep(0.35)
+new_generation, second = status()
+if not (0 < second < first <= 50_000 and generation > 0 and generation == new_generation):
+    raise RuntimeError("reconnected client did not see the same decreasing deadline")
+print(("MELANIA_QEMU_XDG_LIVE_MODE_PRIVATE_IPC_PASS" if kind == "live"
+       else "MELANIA_QEMU_TWO_OUTPUT_PREVIEW_PRIVATE_IPC_PASS") + "=true", flush=True)
+PY_DUAL_PREVIEW
+}
+
 run_native_xdg_multihead_shm_probe() (
-  local dir server_pid='' client_pid='' socket='' sequence mixed="${1:-0}"
+  local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}"
   local -a server_environment=() client_environment=()
   if [[ "$mixed" == 1 ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
@@ -1677,7 +1786,7 @@ run_native_xdg_multihead_shm_probe() (
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'native_xdg_multihead_binaries_missing'
   dir="$(mktemp -d -t melania-xdg-multihead-XXXXXX)"
-  trap 'if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
+  trap 'if [[ -n "$control_pid" ]]; then kill -TERM "$control_pid" 2>/dev/null || true; fi; if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
@@ -1738,7 +1847,17 @@ run_native_xdg_multihead_shm_probe() (
       fatal 'native_xdg_multihead_logical_pointer_missing'
     ((done==1)) || report "${prefix}LOGICAL_COORDS=true"
   else
-    run_native_xdg_multihead_client || fatal 'native_xdg_multihead_client_failed'
+    probe_two_head_private_mode "$dir/server.log" live >"$dir/mode-control.log" 2>&1 &
+    control_pid=$!
+    local live_code=0 control_code=0
+    run_native_xdg_multihead_client || live_code=$?
+    wait "$control_pid" || control_code=$?
+    control_pid=''
+    cat "$dir/mode-control.log"
+    ((live_code==0 && control_code==0)) || fatal "native_xdg_multihead_live_client_or_control_failed_${live_code}_${control_code}"
+    grep -Fqx 'MELANIA_QEMU_XDG_LIVE_MODE_PRIVATE_IPC_PASS=true' "$dir/mode-control.log" &&
+      grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true' "$dir/server.log" ||
+      fatal 'native_xdg_multihead_live_worker_request_missing'
   fi
   for _ in $(seq 1 300); do
     [[ "$(grep -c '^MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=' "$dir/server.log" || true)" == 2 ]] && break
@@ -1952,105 +2071,7 @@ run_dual_output_probe() (
     timeout --signal=TERM --kill-after=3s 80s "$binary" \
       --experimental-multi-output-gbm-kms < /dev/tty1 > "$log" 2>&1 &
   local preview_pid=$! preview_ipc_status=0
-  python3 - "$log" <<'PY_DUAL_PREVIEW' || preview_ipc_status=$?
-import os
-import re
-import socket
-import stat
-import sys
-import time
-from pathlib import Path
-
-log = Path(sys.argv[1])
-
-
-def wait_for(pattern):
-    until = time.monotonic() + 10
-    while time.monotonic() < until:
-        match = re.search(pattern, log.read_text(errors="replace"), re.MULTILINE)
-        if match:
-            return match
-        time.sleep(0.05)
-    raise RuntimeError(f"missing live display preview evidence: {pattern}")
-
-
-path = Path(wait_for(r"^MELANIA_NATIVE_QEMU_MODE_PREVIEW_SOCKET=(.+)$")[1])
-runtime = Path(os.environ["XDG_RUNTIME_DIR"])
-metadata = path.lstat()
-directory = runtime.lstat()
-if (not path.is_absolute() or path.parent != runtime
-        or not stat.S_ISDIR(directory.st_mode) or stat.S_IMODE(directory.st_mode) != 0o700
-        or directory.st_uid != os.geteuid() or metadata.st_uid != directory.st_uid
-        or not stat.S_ISSOCK(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600):
-    raise RuntimeError("expected the private native display socket")
-
-
-def request(text):
-    with socket.socket(socket.AF_UNIX) as peer:
-        peer.settimeout(2)
-        peer.connect(str(path))
-        peer.sendall(text.encode("ascii"))
-        peer.shutdown(socket.SHUT_WR)
-        with peer.makefile("rb") as stream:
-            reply = stream.read(81)
-    if len(reply) > 80 or not reply.endswith(b"\n") or reply.count(b"\n") != 1:
-        raise RuntimeError("malformed display socket response")
-    return reply.decode("ascii").strip()
-
-
-catalog = request("DISP LIST\n").split()
-if catalog[:2] != ["DISP", "CATALOG"] or len(catalog) != 4 or int(catalog[3]) != 2:
-    raise RuntimeError("catalog did not report two acquired outputs")
-revision = int(catalog[2])
-
-
-def read_mode(connector, index):
-    items = request(f"DISP MODE {revision} {connector} {index}\n").split()
-    if len(items) != 8 or items[:2] != ["DISP", "MODE"] or list(map(int, items[2:5])) != [revision, connector, index]:
-        raise RuntimeError("catalog changed while reading a mode")
-    return tuple(map(int, items[5:]))
-
-
-primary = None
-for index in range(2):
-    row = request(f"DISP HEAD {revision} {index}\n").split()
-    if len(row) != 7 or row[:2] != ["DISP", "HEAD"] or int(row[2]) != revision:
-        raise RuntimeError("catalog changed while reading an output")
-    connector, current, count, orientations = map(int, row[3:])
-    if not 0 <= current < count <= 128 or orientations != 1:
-        raise RuntimeError("invalid active display catalog")
-    if read_mode(connector, current)[:2] == (1280, 800):
-        if primary is not None:
-            raise RuntimeError("primary output was ambiguous")
-        primary = connector, count
-if primary is None:
-    raise RuntimeError("catalog did not report the actual primary timing")
-connector, count = primary
-labels = [(index, read_mode(connector, index)) for index in range(count)]
-candidate = min((rate, index) for index, (width, height, rate) in labels if (width, height) == (1024, 768))[1]
-if request(f"DISP TRY {revision+1} {connector} {candidate} 0\n") != "DISP REJECTED":
-    raise RuntimeError("stale revision accepted")
-if request(f"DISP TRY {revision} {connector} {candidate} 0\n") != "DISP QUEUED":
-    raise RuntimeError("verified user choice was not queued")
-wait_for(r"^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50$")
-
-
-def status():
-    answer = request("MODE STATUS\n").split()
-    if answer[:2] != ["MODE", "PREVIEW"] or len(answer) != 4:
-        raise RuntimeError("verified KMS preview did not publish its deadline")
-    return tuple(map(int, answer[2:]))
-
-
-generation, first = status()
-if request(f"MODE KEEP {generation+1}\n") != "MODE REJECTED":
-    raise RuntimeError("unrelated preview generation accepted")
-time.sleep(0.35)
-new_generation, second = status()
-if not (0 < second < first <= 50_000 and generation > 0 and generation == new_generation):
-    raise RuntimeError("reconnected client did not see the same decreasing deadline")
-print("MELANIA_QEMU_TWO_OUTPUT_PREVIEW_PRIVATE_IPC_PASS=true", flush=True)
-PY_DUAL_PREVIEW
+  probe_two_head_private_mode "$log" console || preview_ipc_status=$?
   wait "$preview_pid" || status=$?
   cat "$log"
   ((status==0 && preview_ipc_status==0)) || fatal "dual_output_atomic_mode_timeout_exit_${status}_${preview_ipc_status}"
