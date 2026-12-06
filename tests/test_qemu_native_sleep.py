@@ -199,20 +199,24 @@ class GuestReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             wake.require_authenticated_ppm(header + pixels, redraw_frame=1)
 
-    def test_authenticated_stream_rejects_repeated_front_or_out_of_order_callback(self):
+    def test_authenticated_stream_rejects_stale_front_and_uploads(self):
         lines = []
         for n in range(1, 9):
             old, new = (46,48) if n % 2 else (48,46)
             lines += [
                 f"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_FLIP frame={n} connector=41 crtc=40 old_fb={old} fb={new} vblank={400+3*n}",
+                f"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_UPLOAD frame={n} slot=2 bytes=322560 reused=1",
                 f"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE={n}",
             ]
         wake.require_authenticated_stream("\n".join(lines))
         mutations = [
-            [*lines[:2], lines[2].replace("old_fb=48 fb=46", "old_fb=46 fb=48"), *lines[3:]],
-            [lines[1], lines[0], *lines[2:]],
-            [*lines[:4], lines[4].replace("vblank=409", "vblank=406"), *lines[5:]],
-            lines[:-2],
+            [*lines[:3], lines[3].replace("old_fb=48 fb=46", "old_fb=46 fb=48"), *lines[4:]],
+            [lines[2], lines[0], lines[1], *lines[3:]],
+            [*lines[:6], lines[6].replace("vblank=409", "vblank=406"), *lines[7:]],
+            [lines[0], lines[1].replace("bytes=322560 reused=1", "bytes=645120 reused=0"), *lines[2:]],
+            [lines[0], lines[1].replace("slot=2","slot=1"), *lines[2:]],
+            [lines[0], *lines[2:]],
+            lines[:-3],
         ]
         for invalid in mutations:
             with self.assertRaises(ValueError):
