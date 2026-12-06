@@ -1657,6 +1657,7 @@ run_native_xdg_multihead_shm_probe() (
   MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
     "$server" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
   server_pid=$!
@@ -1687,6 +1688,13 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'native_xdg_multihead_missing_independent_output_or_client_receipt'
   grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=1024x768 outputs=2 test_only=1 fronts_preserved=1' "$dir/server.log" ||
     fatal 'native_xdg_multihead_live_clients_failed_mode_test_only'
+  awk '
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2$/ {candidate=NR; applies++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2$/ {restored=NR; restores++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 / {ack_two=NR}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 / {new_frame=NR}
+    END {exit !(applies==1 && restores==1 && candidate<restored && restored<ack_two && ack_two<new_frame)}
+  ' "$dir/server.log" || fatal 'native_xdg_multihead_live_mode_roundtrip_or_client_resume_failed'
   verify_persistent_exit_order "$dir/server.log"
   local -a modes=()
   mapfile -t modes < <(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=[0-9][0-9]* //p' "$dir/server.log")

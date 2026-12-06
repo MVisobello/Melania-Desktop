@@ -298,6 +298,127 @@ fn test_targets(
     Ok((targets.len(),receipts))
 }
 
+/// Run one real candidate-and-restore transaction while the isolated
+/// persistent worker is between client frames. Both candidate BOs
+/// already contain that worker's retained scene; none of them become an
+/// ordinary dispatcher front, and the original swapchain stays pinned.
+pub(crate) fn qemu_live_scene_roundtrip(
+    card:&DrmDeviceFd,targets:&[ActiveTarget],desired:&[(connector::Handle,Mode)],
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+    use crate::native_mode_preview::OutputOrientation;
+    if targets.len()!=2 || desired.len()!=1 {
+        return Err("isolated live roundtrip requires one mode change over two scanouts".into());
+    }
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let resources=card.resource_handles()?;
+    let (baseline,base_timings)=inspect_stable_active_outputs_with_timings(card)?;
+    let check_inventory=||->Result<(),Box<dyn Error>> {
+        let live=card.resource_handles()?;
+        if live.connectors()!=resources.connectors() || live.crtcs()!=resources.crtcs() ||
+            live.encoders()!=resources.encoders() {
+            return Err("live roundtrip kernel resource inventory changed".into());
+        }
+        Ok(())
+    };
+    if baseline.active.len()!=targets.len() || targets.iter().any(|target|
+        !baseline.active.contains(&target.route) ||
+        read_orientation(card,target.route).ok()!=Some(OutputOrientation::Normal)) {
+        return Err("live roundtrip targets do not match the acquired unrotated fronts".into());
+    }
+    let old_modes=targets.iter().map(|target|{
+        let old=base_timings.iter().find(|mode|mode.crtc==target.route.crtc && mode.position==(0,0))
+            .ok_or("live roundtrip missing original CRTC mode")?;
+        Ok::<_,&str>((target.route.connector,old.mode))
+    }).collect::<Result<Vec<_>,_>>()?;
+    // Refuse to touch KMS if rollback cannot be requested exactly too.
+    // The full timing equality rejects a merely equal resolution or rate.
+    for &(id,mode) in &old_modes {
+        let c=card.get_connector(id,false)?;
+        if c.state()!=connector::State::Connected || !c.modes().contains(&mode) {
+            return Err("live roundtrip original mode is no longer exactly available".into());
+        }
+    }
+    if desired.iter().any(|(id,mode)|!old_modes.iter().any(|(owner,before)|owner==id && before!=mode)) {
+        return Err("live roundtrip target is missing or does not change mode".into());
+    }
+    let check_baseline=||->Result<(),Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        check_inventory()?;
+        let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&baseline,&base_timings,&live,&timings)?;
+        for route in live.active {
+            if read_orientation(card,route)?!=OutputOrientation::Normal {
+                return Err("live roundtrip restored a foreign orientation".into());
+            }
+        }
+        Ok(())
+    };
+    let restore_targets=||->Result<Vec<ActiveTarget>,Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        check_inventory()?;
+        let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        if live.active.len()!=targets.len() {
+            return Err("live roundtrip output inventory changed".into());
+        }
+        let mut restore=Vec::new();
+        for target in targets {
+            let old=target.route;
+            let expected=desired.iter().find(|(id,_)|*id==old.connector)
+                .or_else(||old_modes.iter().find(|(id,_)|*id==old.connector))
+                .ok_or("live roundtrip missing candidate mode")?.1;
+            let bound=live.active.iter().find(|head|head.connector==old.connector &&
+                head.crtc==old.crtc && head.original_encoder==old.original_encoder &&
+                head.original_fb==target.owned_framebuffer &&
+                (head.width,head.height)==expected.size())
+                .ok_or("live roundtrip will not restore over a foreign scanout")?;
+            if !timings.iter().any(|mode|
+                mode.crtc==bound.crtc && mode.position==(0,0) && mode.mode==expected) ||
+                read_orientation(card,*bound)?!=OutputOrientation::Normal {
+                return Err("live roundtrip candidate no longer matches exact KMS readback".into());
+            }
+            restore.push(ActiveTarget{route:*bound,owned_framebuffer:old.original_fb});
+        }
+        Ok(restore)
+    };
+    let work=(||->Result<(),Box<dyn Error>> {
+        guard()?;
+        check_baseline()?;
+        if apply_qemu_modes(card,targets,desired,&mut guard)?.len()!=2 {
+            return Err("live roundtrip never observed both candidate events".into());
+        }
+        guard()?;
+        let restore=restore_targets()?;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2");
+        if apply_qemu_modes(card,&restore,&old_modes,&mut guard)?.len()!=2 {
+            return Err("live roundtrip never observed both restore events".into());
+        }
+        guard()?;
+        check_baseline()?;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
+        Ok(())
+    })();
+    if work.is_err() {
+        // An event can fail after commit. If the lease is still ours and
+        // both candidate heads match exactly, restore both together even
+        // without an event. Never perform emergency writes on a foreign
+        // route or infer success from the cleanup path.
+        let cleanup=(||->Result<(),Box<dyn Error>> {
+            guard()?;
+            if check_baseline().is_ok() {return Ok(());}
+            let restore=restore_targets()?;
+            test_targets(card,&restore,&old_modes,Commit::EmergencyRestore,&mut guard)?;
+            check_baseline()
+        })();
+        if let Err(cleanup)=cleanup {
+            return Err(format!("live roundtrip did not safely settle: {work:?}; cleanup: {cleanup}").into());
+        }
+    }
+    work
+}
+
 /// Exercise a real two-CRTC preview and expiry on the dedicated QEMU
 /// console, before starting the private scene probe. Not the live shell:
 /// exposing a Settings endpoint requires the persistent worker to adopt

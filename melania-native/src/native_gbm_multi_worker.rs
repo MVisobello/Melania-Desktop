@@ -85,9 +85,11 @@ fn acknowledge(stream:&mut UnixStream,identity:FrameIdentity)->io::Result<()> {
 /// Prove that the current live SHM scene can populate a candidate
 /// timing on both heads. TEST_ONLY must not touch the live front, the
 /// ordinary dispatcher, Wayland's output state or a client frame ACK.
+/// A separate VM opt-in exercises an actual roundtrip with the same
+/// candidate BOs and exact original fronts; it has no Settings UI.
 fn preflight_qemu_live_scene(
     card:&DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
-    live:&RecoverableLogicalScene,mut guard:impl FnMut()->Result<(),String>,
+    live:&RecoverableLogicalScene,roundtrip:bool,mut guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     use crate::{native_atomic_output_test::{ActiveTarget,test_proposed_modes},
         outputs::exact_mode_key};
@@ -175,6 +177,10 @@ fn preflight_qemu_live_scene(
         return Err("kernel did not test both live candidate heads".into());
     }
     guard()?;
+    if roundtrip {
+        crate::native_atomic_output_test::qemu_live_scene_roundtrip(card,&targets,&desired,&mut guard)?;
+    }
+    guard()?;
     drop(resources);
     Ok(())
 }
@@ -226,6 +232,11 @@ fn run_active_multi_shm(
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
         _=>return Err("live preflight requires the isolated multihead pixel fixture".into()),
+    };
+    let preview_roundtrip=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if preview_preflight=>true,
+        _=>return Err("live roundtrip requires the isolated multihead preflight".into()),
     };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
@@ -412,7 +423,7 @@ fn run_active_multi_shm(
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight found outstanding client scanout".into());
                 }
-                preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,&mut guard)?;
+                preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,preview_roundtrip,&mut guard)?;
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight did not preserve the active scanouts".into());
                 }
