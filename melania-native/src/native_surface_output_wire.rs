@@ -26,12 +26,26 @@ impl NativeSurfaceOutputs {
         &mut self,surface:&WlSurface,outputs:&BTreeMap<u32,Output>,
         next:SurfaceOutputAssignment,
     )->Result<(),&'static str> {
+        self.validate_assignment(surface,outputs,&next)?;
+        self.emit_assignment(surface,outputs,next);
+        Ok(())
+    }
+
+    fn validate_assignment(
+        &self,surface:&WlSurface,outputs:&BTreeMap<u32,Output>,next:&SurfaceOutputAssignment,
+    )->Result<(),&'static str> {
         if !surface.is_alive() {return Err("cannot publish output assignment for a dead surface");}
         if next.entered.windows(2).any(|pair|pair[0]>=pair[1]) ||
             next.preferred.map_or(!next.entered.is_empty(),|(id,_)|!next.entered.contains(&id)) ||
             self.confirmed.entered.iter().chain(&next.entered).any(|id|!outputs.contains_key(id)) {
             return Err("output assignment does not match the live protocol inventory");
         }
+        Ok(())
+    }
+
+    fn emit_assignment(
+        &mut self,surface:&WlSurface,outputs:&BTreeMap<u32,Output>,next:SurfaceOutputAssignment,
+    ) {
         for id in self.confirmed.entered.iter().filter(|id|!next.entered.contains(id)) {
             outputs[id].leave(surface);
         }
@@ -45,8 +59,32 @@ impl NativeSurfaceOutputs {
                 data.set_preferred_scale(f64::from(scale.numerator())/120.0)));
         }
         self.confirmed=next;
-        Ok(())
     }
+}
+
+/// Validate every affected surface before emitting any leave/enter event.
+/// The caller supplies the complete confirmed scene on the Wayland thread,
+/// after the surviving renderer receipt, with the old Output still alive.
+/// On success the caller can then remove the retired wl_output global.
+/// On failure it must keep that global and all old surface assignments.
+pub fn publish_confirmed_withdrawal(
+    retiring:u32,outputs:&BTreeMap<u32,Output>,
+    updates:&mut [(&WlSurface,&mut NativeSurfaceOutputs,SurfaceOutputAssignment)],
+)->Result<(),&'static str> {
+    if !outputs.contains_key(&retiring) {return Err("withdrawn protocol output is not registered");}
+    let mut seen=Vec::with_capacity(updates.len());
+    for (surface,routing,next) in updates.iter() {
+        let id=surface.id();
+        if seen.contains(&id) || next.entered.contains(&retiring) {
+            return Err("duplicate surface or retiring output in confirmed withdrawal");
+        }
+        seen.push(id);
+        routing.validate_assignment(surface,outputs,next)?;
+    }
+    for (surface,routing,next) in updates.iter_mut() {
+        routing.emit_assignment(surface,outputs,std::mem::take(next));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -131,12 +169,12 @@ mod tests {
         manager:Option<manager::WpFractionalScaleManagerV1>,
         viewporter:Option<wp_viewporter::WpViewporter>,
         shm:Option<wl_shm::WlShm>,
-        outputs:Vec<(wl_output::WlOutput,Option<u32>)>,
+        outputs:Vec<(wl_output::WlOutput,Option<u32>,u32)>,
         events:Vec<WireEvent>,
         releases:usize,
     }
     #[derive(Debug,PartialEq,Eq)]
-    enum WireEvent{Enter(u32),Leave(u32),Preferred(u32)}
+    enum WireEvent{Enter(u32),Leave(u32),Preferred(u32),Removed(u32)}
     impl Dispatch<wl_registry::WlRegistry,()> for WireClient {
         fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
             if let wl_registry::Event::Global{name,interface,version}=e {
@@ -145,8 +183,12 @@ mod tests {
                     "wp_fractional_scale_manager_v1"=>s.manager=Some(r.bind(name,1,q,())),
                     "wp_viewporter"=>s.viewporter=Some(r.bind(name,1,q,())),
                     "wl_shm"=>s.shm=Some(r.bind(name,1,q,())),
-                    "wl_output"=>s.outputs.push((r.bind(name,version.min(4),q,()),None)),
+                    "wl_output"=>s.outputs.push((r.bind(name,version.min(4),q,()),None,name)),
                     _=>{},
+                }
+            } else if let wl_registry::Event::GlobalRemove{name}=e {
+                if let Some((_,Some(id),_))=s.outputs.iter().find(|(_,_,global)|*global==name) {
+                    s.events.push(WireEvent::Removed(*id));
                 }
             }
         }
@@ -156,7 +198,7 @@ mod tests {
         fn event(s:&mut Self,o:&wl_output::WlOutput,e:wl_output::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
             if let wl_output::Event::Name{name}=e {
                 let id=name.strip_prefix("MELANIA-SCALE-").unwrap().parse().unwrap();
-                s.outputs.iter_mut().find(|(output,_)|output==o).unwrap().1=Some(id);
+                s.outputs.iter_mut().find(|(output,_,_)|output==o).unwrap().1=Some(id);
             }
         }
     }
@@ -173,7 +215,7 @@ mod tests {
     impl Dispatch<wl_surface::WlSurface,()> for WireClient {
         fn event(s:&mut Self,_:&wl_surface::WlSurface,e:wl_surface::Event,_:&(),_:&Connection,_:&QueueHandle<Self>) {
             let id=|output:&wl_output::WlOutput|
-                s.outputs.iter().find(|(o,_)|o==output).and_then(|(_,id)|*id)
+                s.outputs.iter().find(|(o,_,_)|o==output).and_then(|(_,id,_)|*id)
                     .expect("known output name");
             let event=match e {
                 wl_surface::Event::Enter{output}=>WireEvent::Enter(id(&output)),
@@ -189,7 +231,7 @@ mod tests {
         }
     }
 
-    enum Command{Move(i32),ReportCommits,Stop}
+    enum Command{Move(i32),Withdraw,Reconnect,ReportCommits,Stop}
 
     // Wire test, not a graphics test. The enclosing native KMS fixture
     // separately proves that these two scales can be drawn and presented.
@@ -210,8 +252,9 @@ mod tests {
                 surface:None,commits:Vec::new(),
             };
             let mut outputs=BTreeMap::new();
+            let mut globals=BTreeMap::new();
             let mut geometry=Vec::new();
-            for (id,x,w,h,units) in [(1,0,800,600,120),(2,800,1200,900,180)] {
+            let make_output=|id:u32,x:i32,w:i32,h:i32,units:u32| {
                 let output=Output::new(format!("MELANIA-SCALE-{id}"),PhysicalProperties{
                     size:(0,0).into(),subpixel:Subpixel::Unknown,
                     make:"Melania".into(),model:"Wayland test output".into(),
@@ -219,11 +262,15 @@ mod tests {
                 let mode=Mode{size:(w,h).into(),refresh:60_000};
                 output.change_current_state(Some(mode),None,Some(Scale::Fractional(f64::from(units)/120.0)),Some((x,0).into()));
                 output.set_preferred(mode);
-                output.create_global::<Server>(&handle);
-                outputs.insert(id,output);
-                geometry.push(ScaledOutput{id,logical_x:x,logical_y:0,
+                (output,ScaledOutput{id,logical_x:x,logical_y:0,
                     physical_width:w as u32,physical_height:h as u32,
-                    scale:OutputScale120::new(units).unwrap()});
+                    scale:OutputScale120::new(units).unwrap()})
+            };
+            for (id,x,w,h,units) in [(1,0,800,600,120),(2,800,1200,900,180)] {
+                let (output,rect)=make_output(id,x,w,h,units);
+                globals.insert(id,output.create_global::<Server>(&handle));
+                outputs.insert(id,output);
+                geometry.push(rect);
             }
             let mut layout=ScaledDesktopLayout::default();
             layout.reconfigure(geometry).unwrap();
@@ -237,6 +284,33 @@ mod tests {
                         let next=layout.surface_output_assignment(x,10,160,100,
                             routing.confirmed().preferred.map(|(id,_)|id));
                         routing.publish_confirmed(state.surface.as_ref().unwrap(),&outputs,next).unwrap();
+                        display.flush_clients().unwrap();
+                        response.send(Vec::new()).unwrap();
+                    },
+                    Ok(Command::Withdraw)=>{
+                        let surface=state.surface.as_ref().unwrap();
+                        let rejected=routing.confirmed().clone();
+                        assert!(publish_confirmed_withdrawal(2,&outputs,&mut [
+                            (surface,&mut routing,rejected)
+                        ]).is_err());
+                        assert_eq!(routing.confirmed().entered,vec![2]);
+                        layout.reconfigure(vec![make_output(1,0,800,600,120).1]).unwrap();
+                        let next=layout.surface_output_assignment(640,10,160,100,None);
+                        publish_confirmed_withdrawal(2,&outputs,&mut [
+                            (surface,&mut routing,next)
+                        ]).unwrap();
+                        // Same socket and surface; remove only after the
+                        // original wl_output object has emitted leave.
+                        handle.remove_global::<Server>(globals.remove(&2).unwrap());
+                        outputs.remove(&2).unwrap();
+                        display.flush_clients().unwrap();
+                        response.send(Vec::new()).unwrap();
+                    },
+                    Ok(Command::Reconnect)=>{
+                        let (output,right)=make_output(2,800,1200,900,180);
+                        globals.insert(2,output.create_global::<Server>(&handle));
+                        outputs.insert(2,output);
+                        layout.reconfigure(vec![make_output(1,0,800,600,120).1,right]).unwrap();
                         display.flush_clients().unwrap();
                         response.send(Vec::new()).unwrap();
                     },
@@ -296,6 +370,31 @@ mod tests {
         assert_eq!(replies.recv_timeout(Duration::from_secs(2)).unwrap(),
             vec![((240,150),Some((160,100)),1,true)]);
         assert_eq!(client.releases,1);
+        commands.send(Command::Withdraw).unwrap();
+        replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert_eq!(std::mem::take(&mut client.events),
+            vec![Leave(2),Enter(1),Preferred(120),WireEvent::Removed(2)]);
+        commands.send(Command::Reconnect).unwrap();
+        replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert!(client.events.is_empty());
+        assert_eq!(client.outputs.len(),3);
+        assert_ne!(client.outputs[1].0,client.outputs[2].0);
+        commands.send(Command::Move(810)).unwrap();
+        replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert_eq!(std::mem::take(&mut client.events),vec![Leave(1),Enter(2),Preferred(180)]);
+        // The socket has not reconnected: the original SHM objects and
+        // surface can commit again after the new output global arrives.
+        surface.attach(Some(&buffer),0,0);
+        surface.damage_buffer(0,0,w,h);
+        surface.commit();
+        queue.roundtrip(&mut client).unwrap();
+        commands.send(Command::ReportCommits).unwrap();
+        assert_eq!(replies.recv_timeout(Duration::from_secs(2)).unwrap().len(),2);
+        assert_eq!(client.releases,2);
         commands.send(Command::Stop).unwrap();
         start.join().unwrap();
     }
