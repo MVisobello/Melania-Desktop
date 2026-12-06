@@ -54,6 +54,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
     focused=MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true ;;
+  direct-shm-fractional)
+    guest_arg=--direct-shm-fractional
+    vm_timeout=850
+    proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
+    focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_FRACTIONAL_PASS=true ;;
   direct-shm-alt-boot)
     guest_arg=--direct-shm-alt-boot
     vm_timeout=850
@@ -89,7 +94,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot ]]; then
+if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -176,6 +181,11 @@ elif [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persis
     --start 200,160 --end 160,130 --geometry 120,90,400,254 --new-pixel 135,105 \
     > "$observer_log" 2>&1 &
   drag_pid=$!
+elif [[ "$guest_arg" == --direct-shm-fractional ]]; then
+  observer_log="$report/qmp-fractional-pointer.log"
+  python3 "$root/scripts/inject-qemu-fractional-pointer.py" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+  drag_pid=$!
 elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   observer_log="$report/qmp-native-xwayland-clipboard.log"
   python3 "$root/scripts/inject-qemu-native-xwayland.py" \
@@ -221,6 +231,10 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
     exit 1
   fi
 done
+if [[ "$guest_arg" == --direct-shm-fractional ]]; then
+  grep -qxF 'MELANIA_QEMU_FRACTIONAL_QMP_POINTER_NO_CLICK=true' "$observer_log"
+  grep -qxF 'MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true' "$normalized"
+fi
 if [[ "$guest_arg" == --direct-shm-only ]]; then
   grep -qxF 'MELANIA_NATIVE_RETAINED_MODE_FRAME_TEST_ONLY_PASS=1024x768 front_unchanged=true windows=2' "$normalized"
   grep -qxE 'MELANIA_NATIVE_RETAINED_MODE_RENDERED_WHILE_ACTIVE fb=[1-9][0-9]* front=[1-9][0-9]*' "$normalized"

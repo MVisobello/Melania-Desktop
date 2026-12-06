@@ -34,7 +34,7 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_RESIZE_VERIFIED=$index",case)
         self.assertIn("MELANIA_NATIVE_RETAINED_GPU_SHRINK_CLEARED=$index",case)
         self.assertIn("--retained-gpu-only",HOST)
-        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot]",CI)
+        self.assertIn("mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional]",CI)
         self.assertIn("fail-fast: false",CI)
 
     def test_alternate_boot_retains_real_client_and_kernel_acceptance(self):
@@ -44,6 +44,18 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_QEMU_DIRECT_SHM_ALT_CLIENT_SIZE=1024x768",GUEST)
         self.assertIn("direct_SHM_missing_kernel_receipt_",GUEST)
         self.assertIn("direct_SHM_missing_distinct_atomic_mode_test",GUEST)
+
+    def test_fractional_shm_fixture_checks_real_protocol_and_per_role_flip(self):
+        self.assertIn("run_direct_shm_only_probe 1280x800 1",GUEST)
+        self.assertIn("MELANIA_NATIVE_DIRECT_SHM_FRACTIONAL_QEMU=YES_DISPOSABLE_QEMU",GUEST)
+        self.assertIn("MELANIA_QEMU_FOCUSED_DIRECT_SHM_FRACTIONAL_PASS=true",HOST)
+        self.assertIn("MELANIA_QEMU_FRACTIONAL_SHM_TWO_PREFERENCES=180,180",GUEST)
+        self.assertIn("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12",GUEST)
+        self.assertIn("fractional_SHM_missing_unique_output_enter_",GUEST)
+        self.assertIn("fractional_SHM_missing_real_pointer_local_coordinates",GUEST)
+        self.assertIn("MELANIA_QEMU_FRACTIONAL_QMP_POINTER_NO_CLICK=true",HOST)
+        self.assertIn("inject-qemu-fractional-pointer.py",HOST)
+        self.assertIn("direct_SHM_missing_kernel_receipt_",GUEST)
 
     def test_persistent_resize_proves_guest_and_host_independently(self):
         case=GUEST.split("run_persistent_resize_probe() (",1)[1].split("\n)",1)[0]

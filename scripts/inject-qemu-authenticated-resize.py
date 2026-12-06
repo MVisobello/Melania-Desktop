@@ -8,6 +8,7 @@ EXIT="MELANIA_QEMU_NATIVE_GUEST_EXIT="
 BG=(27,33,58)
 PIXEL=(46,175,219)
 W,H=1280,800
+FINITE_GESTURE_SECONDS=90
 
 def wait_marker(serial:Path,needle:str,deadline:float)->str:
     while time.monotonic()<deadline:
@@ -18,6 +19,13 @@ def wait_marker(serial:Path,needle:str,deadline:float)->str:
             raise RuntimeError("guest exited before "+needle)
         time.sleep(.08)
     raise TimeoutError("missing live QEMU marker: "+needle)
+
+def finite_gesture_deadline(serial:Path,boot_deadline:float)->float:
+    wait_marker(serial,"MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true",boot_deadline)
+    ready=time.monotonic()
+    if ready>=boot_deadline:
+        raise TimeoutError("VM deadline expired before authenticated resize input")
+    return min(boot_deadline,ready+FINITE_GESTURE_SECONDS)
 
 def qmp(qmp_path:Path,command:dict)->None:
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
@@ -173,7 +181,7 @@ def main()->int:
     deadline=time.monotonic()+args.timeout
     if args.persistent_transport:
         return persistent_resize(args, deadline)
-    wait_marker(args.serial,"MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true",deadline)
+    deadline=finite_gesture_deadline(args.serial,deadline)
     tablet(args.qmp,200,160)
     time.sleep(.18)
     tablet(args.qmp,200,160,"press")
