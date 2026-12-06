@@ -90,19 +90,20 @@ fn next_direct_frame(
     stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
     previous:Option<FrameIdentity>,guard:impl FnMut()->io::Result<()>,
 )->Result<Option<(FrameIdentity,DirectGpuFrame)>,Box<dyn Error>> {
-    read_next_frame(stream,gpu,previous,None,guard)
+    read_next_frame(stream,gpu,previous,None,||false,guard)
 }
 
-// At expiry only the boundary before a frame can stop the reader
+// Revert and expiry may only stop the reader at the boundary before a frame
 // without losing bytes. A partial input still retains its own guard.
 fn read_next_frame(
     stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
-    previous:Option<FrameIdentity>,expiry:Option<Instant>,mut guard:impl FnMut()->io::Result<()>,
+    previous:Option<FrameIdentity>,expiry:Option<Instant>,requested:impl Fn()->bool,
+    mut guard:impl FnMut()->io::Result<()>,
 )->Result<Option<(FrameIdentity,DirectGpuFrame)>,Box<dyn Error>> {
     let mut header=[0u8;32];
     let read=match PersistentFrameRead::begin_or_control(
         stream,&mut header,MAX_PARTIAL_FRAME_TIME,&mut guard,
-        ||Ok(expiry.is_some_and(|deadline|Instant::now()>=deadline).then_some(())),
+        ||Ok(expiry.is_some_and(|deadline|requested() || Instant::now()>=deadline).then_some(())),
     )? {
         FrameBoundary::Started(read)=>read,
         FrameBoundary::Control(())=>return Ok(None),
@@ -229,7 +230,7 @@ fn preflight_qemu_live_scene(
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<Option<ExpiredLivePreview>,Box<dyn Error>> {
     let roundtrip=input.is_some();
-    use crate::{native_atomic_output_test::{ActiveTarget,test_proposed_modes},
+    use crate::{native_atomic_output_test::{ActiveTarget,LiveModeRevert,test_proposed_modes},
         outputs::exact_mode_key};
     guard()?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
@@ -313,11 +314,13 @@ fn preflight_qemu_live_scene(
                 let mut updated=candidate.clone();
                 let mut fronts=targets.iter().map(|target|target.owned_framebuffer).collect::<Vec<_>>();
                 let mut candidate_frames=0u32;
+                let requested=std::cell::Cell::new(None);
                 loop {
-                    let Some((identity,(_,role,update)))=read_next_frame(stream,gpu,Some(last),Some(deadline),||{
+                    let Some((identity,(_,role,update)))=read_next_frame(stream,gpu,Some(last),Some(deadline),
+                        ||requested.get().is_some(),||{
                         lease().map_err(io::Error::other)?;
                         verify_fronts(&fronts).map_err(|error|io::Error::other(error.to_string()))?;
-                        preview_socket.pump_live_timeout_status(generation,deadline)?;
+                        preview_socket.pump_live_status(generation,deadline,&requested)?;
                         Ok(())
                     })? else {break;};
                     let DirectGpuUpdate::Shm(pixels)=update else {return Err("preview expected a new real SHM commit".into());};
@@ -371,7 +374,8 @@ fn preflight_qemu_live_scene(
                 }
                 if candidate_frames<2 {return Err("preview elapsed without fresh frames from both clients".into());}
                 expired=Some(ExpiredLivePreview{scene:updated.restore_mode_geometry(live)?,last});
-                Ok(fronts)
+                let reason=requested.get().map_or(LiveModeRevert::Expired,LiveModeRevert::Requested);
+                Ok((fronts,reason))
             },|receipt|{
                 publish_live_mode(lane,receipt,current,&original_labels,original_viewport,live,true)?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true");

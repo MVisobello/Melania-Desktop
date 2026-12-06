@@ -666,6 +666,8 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     let paced_mode_preview=state.multihead_shm &&
         std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let manual_mode_revert=paced_mode_preview &&
+        std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_REVERT").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let saved_heads=if paced_mode_preview {
         let find=|mode,origin|state.paired_done.iter()
             .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
@@ -677,7 +679,10 @@ fn main()->Result<(),Box<dyn Error>> {
         // The real Wayland windows remain mapped. Produce frames on
         // both sides of the actual 50s native preview deadline.
         if paced_mode_preview && (4..=11).contains(&index) {
-            std::thread::sleep(Duration::from_secs(if index==11 {19} else {5}));
+            let pace=if manual_mode_revert {
+                Duration::from_millis(if index==11 {3000}else{350})
+            } else {Duration::from_secs(if index==11 {19}else{5})};
+            std::thread::sleep(pace);
         }
         if let Some(heads)=saved_heads.as_ref().filter(|_|matches!(index,3|11)) {
             queue.roundtrip(&mut state)?;

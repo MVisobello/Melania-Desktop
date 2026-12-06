@@ -53,18 +53,27 @@ impl QemuPreviewSocket {
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET={}",self.cleanup.0.display());
     }
 
-    /// The live timeout fixture exposes only observation, not Keep or
-    /// Revert. A caller never owns the timer or the active KMS request.
-    pub(crate) fn pump_live_timeout_status(&mut self,generation:u64,deadline:Instant)->io::Result<()> {
+    /// Revert is an authenticated request to stop at the next complete
+    /// frame boundary. It neither owns the clock nor reports that KMS
+    /// already finished restoring. Keep requires adopting live buffers
+    /// and remains deliberately unavailable in this isolated worker.
+    pub(crate) fn pump_live_status(&mut self,generation:u64,deadline:Instant,
+        requested:&std::cell::Cell<Option<Instant>>)->io::Result<()> {
         let uid=self.uid;
         self.poller.pump_typed(&self.listener,ModeCommand::parse,||ModeReply::Rejected.wire(),
             |stream|peer_uid(stream)==Some(uid),|command|{
-                let remaining=deadline.saturating_duration_since(Instant::now());
+                let now=Instant::now();
+                let remaining=deadline.saturating_duration_since(now);
+                let live=generation!=0 && !remaining.is_zero() && requested.get().is_none();
                 match command {
-                    ModeCommand::Status if generation!=0 && !remaining.is_zero()=>{
+                    ModeCommand::Status if live=>{
                         ModeReply::Preview{generation,remaining_ms:remaining.as_nanos().div_ceil(1_000_000) as u64}
                     },
                     ModeCommand::Status=>ModeReply::Idle,
+                    ModeCommand::Revert(id) if live && id==generation=>{
+                        requested.set(Some(now));
+                        ModeReply::Accepted
+                    },
                     _=>ModeReply::Rejected,
                 }.wire()
             })

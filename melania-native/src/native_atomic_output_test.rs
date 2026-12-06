@@ -377,6 +377,12 @@ mod live_mode_cohort_tests {
     }
 }
 
+#[derive(Clone,Copy)]
+pub(crate) enum LiveModeRevert {
+    Expired,
+    Requested(std::time::Instant),
+}
+
 /// Run one real candidate-and-restore transaction while the isolated
 /// persistent worker is between client frames. Both candidate BOs
 /// already contain that worker's retained scene; none of them become an
@@ -390,7 +396,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
         &dyn Fn(&[framebuffer::Handle])->Result<(),Box<dyn Error>>,
         std::time::Instant,
         &LiveModeCohort,
-    )->Result<Vec<framebuffer::Handle>,Box<dyn Error>>,
+    )->Result<(Vec<framebuffer::Handle>,LiveModeRevert),Box<dyn Error>>,
     mut restored:impl FnMut(&LiveModeCohort)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
@@ -494,10 +500,14 @@ pub(crate) fn qemu_live_scene_roundtrip(
         let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2");
         let verify_fronts=|fronts:&[framebuffer::Handle]| restore_targets(Some(fronts),false).map(|_|());
-        let fronts=present_live_frames(&mut guard,&verify_fronts,deadline,&candidate)?;
+        let (fronts,reason)=present_live_frames(&mut guard,&verify_fronts,deadline,&candidate)?;
         guard()?;
         let restore=restore_targets(Some(&fronts),false)?;
-        if std::time::Instant::now()<deadline {return Err("preview rolled back before its actual deadline".into());}
+        match reason {
+            LiveModeRevert::Expired if std::time::Instant::now()>=deadline=>{},
+            LiveModeRevert::Requested(accepted) if accepted>=visible && accepted<deadline=>{},
+            _=>return Err("live preview rollback lacks expiry or a timely same-generation request".into()),
+        }
         let restored_events=apply_qemu_modes(card,&restore,&old_modes,&mut guard)?;
         guard()?;
         check_baseline()?;
@@ -505,7 +515,8 @@ pub(crate) fn qemu_live_scene_roundtrip(
         guard()?;
         restored(&receipt)?;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
-        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_TIMEOUT_MS={}",visible.elapsed().as_millis());
+        let cause=match reason {LiveModeRevert::Expired=>"TIMEOUT",LiveModeRevert::Requested(_)=>"MANUAL_REVERT"};
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_{cause}_MS={}",visible.elapsed().as_millis());
         Ok(())
     })();
     if work.is_err() {
