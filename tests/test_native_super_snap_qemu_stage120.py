@@ -52,6 +52,19 @@ class SuperSnapRealKms(unittest.TestCase):
         self.assertIn('Some(RightThird) 427x800 at 853,0',G)
         self.assertIn('Some(RightThird) 427x800 at 853,0',Q)
 
+    def test_late_readiness_preserves_bounded_gesture_budget(self):
+        module=runpy.run_path(str(ROOT/"scripts/inject-qemu-super-snap.py"))
+        fn=module["gesture_deadline"]
+        with patch.object(module["time"],"monotonic",return_value=1370):
+            self.assertEqual(fn(2350),1420)
+        with patch.object(module["time"],"monotonic",return_value=2341):
+            self.assertEqual(fn(2350),2350)
+        with patch.object(module["time"],"monotonic",return_value=2350):
+            with self.assertRaises(TimeoutError):
+                fn(2350)
+        observer=H.split('python3 "$root/scripts/inject-qemu-super-snap.py"',1)[1]
+        self.assertIn('--timeout 2350',observer.split('snap_inject_pid=',1)[0])
+
     def test_real_usb_shift_chord_modifier_order(self):
         # Mock ONLY the USB emitter; DRM/KMS proof is still mandatory QEMU.
         fn=runpy.run_path(str(ROOT/"scripts/inject-qemu-super-snap.py"))["chord_shift"]
