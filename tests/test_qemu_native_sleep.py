@@ -181,6 +181,24 @@ class GuestReceiptTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 wake.require_authenticated_ppm(header + bad)
 
+    def test_redraw_rejects_stale_front_and_requires_unchanged_other_window(self):
+        header = b"P6\n1280 800\n255\n"
+        pixels = bytearray(1280*800*3)
+        for x,y,rgb in ((340,232,(47,71,68)), (830,302,(64,102,111)), (20,20,(27,33,58))):
+            i = 3*(1280*y+x)
+            pixels[i:i+3] = bytes(rgb)
+        with self.assertRaises(ValueError):
+            wake.require_authenticated_ppm(header + pixels, redraw=True)
+        i = 3*(1280*302+830)
+        pixels[i:i+3] = bytes((211,93,167))
+        wake.require_authenticated_ppm(header + pixels, redraw=True)
+        with self.assertRaises(ValueError):
+            wake.require_authenticated_ppm(header + pixels)
+        i = 3*(1280*232+340)
+        pixels[i:i+3] = bytes((211,93,167))
+        with self.assertRaises(ValueError):
+            wake.require_authenticated_ppm(header + pixels, redraw=True)
+
     def test_protected_ppm_must_be_full_size_and_all_visible_pixels_black(self):
         image = b"P6\n1280 800\n255\n" + bytes(1280 * 800 * 3)
         wake.require_all_black_ppm(image)

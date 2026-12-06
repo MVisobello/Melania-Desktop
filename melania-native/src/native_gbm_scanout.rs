@@ -952,6 +952,7 @@ struct WakeBackBuffer<'a> {
     renderer:&'a mut GlesRenderer,
     buffer:&'a mut smithay::backend::allocator::dmabuf::Dmabuf,
     target:framebuffer::Handle,
+    redraw_buffer:&'a mut smithay::backend::allocator::dmabuf::Dmabuf,
     protected:crate::native_output_topology::ActiveOutputRoute,
     timing:crate::native_output_topology::ActiveOutputTiming<control::Mode>,
     events:&'a mut crate::native_drm_flip::DrmFlipEventRouter,
@@ -1048,9 +1049,10 @@ fn with_qemu_protected_scanout(
         let timing=crate::native_output_topology::ActiveOutputTiming{
             crtc:route.crtc,mode,position:original.position(),
         };
+        let [first,second]=&mut buffers;
         confirm(QemuProtectedWakeReceipt{target:wake_target,confirmed:&confirmed},WakeBackBuffer{
-            card:&card,renderer:&mut renderer,buffer:&mut buffers[0],target:fbs[0],
-            protected,timing,events:&mut events,
+            card:&card,renderer:&mut renderer,buffer:first,target:fbs[0],
+            redraw_buffer:second,protected,timing,events:&mut events,
         })?;
         Ok(())
     })();
@@ -1078,6 +1080,11 @@ pub struct QemuAuthenticatedWake<'a> {
     pub live:&'a crate::retained_gpu_layout::RetainedGpuLayout,
 }
 
+/// The bridge provides the scoped SHM update and an independent observer
+/// that must sample the new CRTC front before the client callback is sent.
+pub type QemuWakeRedraw<'a> = dyn FnMut(u64,crate::owned_shm::RetainedShmPixels,
+    &mut dyn FnMut()->Result<(),Box<dyn Error>>)->Result<(),Box<dyn Error>>+'a;
+
 /// Keep both real GBM buffers and the DRM event owner alive from black
 /// coverage through PAM and the first verified desktop frame. Never
 /// rearm ordinary input in this disposable fixture.
@@ -1085,7 +1092,7 @@ pub fn qemu_replay_after_authenticated_sleep(
     fd:OwnedFd, expected:&QemuSleepRoute, request:QemuAuthenticatedWake<'_>,
     eligible:impl Fn()->bool,
     credential:impl FnOnce()->Result<crate::native_wake_auth::Password,Box<dyn Error>>,
-    observe:impl FnOnce()->Result<(),Box<dyn Error>>,
+    observe:impl FnOnce(&mut QemuWakeRedraw<'_>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use crate::{native_wake_auth::{AttemptStatus,WakeAuthSupervisor,replay::Route},
         output_scale::{OutputScale120,ScaledOutput}};
@@ -1180,17 +1187,71 @@ pub fn qemu_replay_after_authenticated_sleep(
         }
         println!("MELANIA_NATIVE_SLEEP_AUTH_SCENE_PRESENTED=true");
         std::io::stdout().flush()?;
-        // The host may independently check real CRTC pixels with both
-        // framebuffers still pinned. No client input is opened on this path.
-        observe()?;
-        crate::native_drm_master::verify_drm_master(back.card.as_fd())?;
-        if !eligible() || !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
-            back.card,back.protected.crtc,back.protected.connector,back.protected.original_encoder,
-            back.target,back.timing.mode.size(),back.timing.mode,back.timing.position,
-        )? {
-            return Err("wake route or authenticated front changed during observation".into());
-        }
-        crate::native_drm_master::verify_drm_master(back.card.as_fd())?;
+        let verify=|front|->Result<(),Box<dyn Error>>{
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            if !eligible() || !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                card,protected.crtc,protected.connector,protected.original_encoder,
+                front,timing.mode.size(),timing.mode,timing.position,
+            )? {return Err("wake route or authenticated front changed during observation".into());}
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            if !eligible() {return Err("wake lease lost during verification".into());}
+            Ok(())
+        };
+        let mut current=back.target;
+        let redraw_target=protected.original_fb;
+        let mut redraw=|slot,pixels:crate::owned_shm::RetainedShmPixels,
+                        capture:&mut dyn FnMut()->Result<(),Box<dyn Error>>|
+        ->Result<(),Box<dyn Error>> {
+            use rustix::event::{poll,PollFd,PollFlags};
+            if current!=back.target ||
+               !gate.permits_replayed_input(&lease,eligible(),topology) ||
+               !back.events.ready_for_first_wake_flip(protected.crtc) {
+                return Err("scoped wake redraw requires an idle authenticated front".into());
+            }
+            verify(current)?;
+            let previous=snapshot.get(slot).filter(|window|window.visible)
+                .ok_or("redraw role was not part of the authenticated scene")?;
+            let update=pixels.into_owned_pixels();
+            let old=previous.pixels();
+            if (update.width,update.height,update.alpha)!=(old.width,old.height,old.alpha) ||
+               update.data==old.data {
+                return Err("redraw did not replace the exact prior role with fresh pixels".into());
+            }
+            let mut next=snapshot.clone();
+            next.upsert(slot,previous.rect,update)?;
+            let textures=rebuild_logical_scene_textures(back.renderer,&next)?;
+            let windows=next.windows().iter().filter(|w|w.visible).map(|w|{
+                let texture=textures.get(&w.id).ok_or("missing wake redraw texture")?;
+                Ok::<_,&str>(LogicalGpuWindow{texture,x:w.rect.x,y:w.rect.y,
+                    width:w.rect.width as u32,height:w.rect.height as u32})
+            }).collect::<Result<Vec<_>,_>>()?;
+            {
+                let mut target=back.renderer.bind(back.redraw_buffer)?;
+                let mut frame=back.renderer.render(&mut target,size.into(),Transform::Normal)?;
+                frame.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),&[Rectangle::from_size(size.into())])?;
+                draw_logical_output_scene(&mut frame,output,&windows)?;
+                frame.finish()?.wait()?;
+            }
+            verify(current)?;
+            if poll(&mut [PollFd::new(card,PollFlags::IN)],0)?!=0 {
+                return Err("wake redraw requires a quiet DRM event queue".into());
+            }
+            card.page_flip(protected.crtc,redraw_target,PageFlipFlags::EVENT,None)?;
+            back.events.arm_flip(protected.crtc)?;
+            let vblank=crate::native_drm_flip::wait_for_kms_page_flip_routed(
+                card,protected.crtc,Duration::from_secs(2),back.events)?;
+            verify(redraw_target)?;
+            current=redraw_target;
+            println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_FLIP connector={} crtc={} old_fb={} fb={} vblank={vblank}",
+                u32::from(protected.connector),u32::from(protected.crtc),
+                u32::from(back.target),u32::from(redraw_target));
+            capture()?;
+            verify(current)
+        };
+        let result=observe(&mut redraw);
+        if result.is_err() {back.events.revoke();}
+        result?;
+        verify(current)?;
         Ok(())
     });
     // The local test lease isn't the regular Wayland guard. Restore the

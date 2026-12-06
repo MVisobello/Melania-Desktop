@@ -185,7 +185,23 @@ impl PreparedVt {
     }
 }
 
+struct QemuWakeFrame {
+    buffer:wl_buffer::WlBuffer,
+    callback:WlCallback,
+    pixels:melania_native::owned_shm::RetainedShmPixels,
+}
+
+// Only active inside a disposable, authenticated S3 scope. This is not
+// a token for the regular client queues, nor does it readmit the seat.
+struct QemuWakeFrameSlot {
+    role:WlSurface,
+    size:(i32,i32),
+    frame:Option<QemuWakeFrame>,
+    failed:bool,
+}
+
 struct BridgeState {
+    qemu_wake_frame:Option<QemuWakeFrameSlot>,
     prepared_vt:PreparedVt,
     // Preserve only copied SHM client ownership, never a DRM/scheduler
     // ticket. This is replayed after check of the entirely fresh route.
@@ -3518,6 +3534,31 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
+        if let Some(slot)=self.qemu_wake_frame.as_mut() {
+            let (assignment,mut callbacks)=with_states(surface,|states|{
+                let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                let attrs=attrs.current();
+                (attrs.buffer.take(),std::mem::take(&mut attrs.frame_callbacks))
+            });
+            if assignment.is_none() && callbacks.is_empty() {return;}
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
+                if !slot.failed && slot.frame.is_none() && &slot.role==surface && callbacks.len()==1 {
+                    let image=with_buffer_contents(&buffer,|ptr,len,meta|{
+                        if (meta.width,meta.height)!=slot.size {return None;}
+                        melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,meta).ok()
+                    }).ok().flatten();
+                    if let Some(pixels)=image {
+                        slot.frame=Some(QemuWakeFrame{buffer,callback:callbacks.pop().unwrap(),pixels});
+                        return;
+                    }
+                }
+                // Refuse the bounded attempt. No callback or scanout ACK
+                // is emitted for rejected input or after a failed flip.
+                buffer.release();
+            }
+            slot.failed=true;
+            return;
+        }
         if self.lock_wire_surface.as_ref().is_some_and(|role|role.wl_surface()==surface){
             // The role is configured by Smithay. Consume only the test SHM
             // buffer; do not treat it as scanout or forward it to a desktop.
@@ -6263,7 +6304,7 @@ fn read_qemu_wake_credential(mut channel:fs::File)
 fn probe_qemu_authenticated_wake_input(
     mut probe:libinput::Libinput,state:&mut BridgeState,display:&mut Display<BridgeState>,
     retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,
-)->Result<(),Box<dyn Error>> {
+)->Result<WlSurface,Box<dyn Error>> {
     use libinput::event::{
         keyboard::{KeyState as DeviceKeyState,KeyboardEvent as LibinputKeyboard,KeyboardEventTrait},
         pointer::{ButtonState as DeviceButtonState,PointerEvent as LibinputPointer,PointerEventTrait},
@@ -6279,7 +6320,7 @@ fn probe_qemu_authenticated_wake_input(
         probe.suspend();
         return Err("authenticated wake failed to resume libinput".into());
     }
-    let result=(||->Result<(),Box<dyn Error>> {
+    let result=(||->Result<WlSurface,Box<dyn Error>> {
         probe.dispatch()?;
         for _ in &mut probe {}
         let started=Instant::now();
@@ -6358,7 +6399,7 @@ fn probe_qemu_authenticated_wake_input(
                 display.flush_clients()?;
                 println!("MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true");
                 std::io::stdout().flush()?;
-                return Ok(());
+                return pointed.ok_or_else(||"wake input lost its target".into());
             }
             std::thread::park_timeout(Duration::from_millis(10));
         }
@@ -6367,6 +6408,51 @@ fn probe_qemu_authenticated_wake_input(
     probe.suspend();
     revoke_wayland_input_for_lost_seat(state);
     display.flush_clients()?;
+    result
+}
+
+fn probe_qemu_authenticated_wake_redraw(
+    state:&mut BridgeState,display:&mut Display<BridgeState>,role:WlSurface,
+    retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,
+    redraw:&mut melania_native::native_gbm_scanout::QemuWakeRedraw<'_>,
+)->Result<(),Box<dyn Error>> {
+    let (id,_) = retained.iter().find(|(_,candidate)|candidate==&role)
+        .ok_or("post-wake input target is no longer retained")?;
+    let rect=state.direct_gpu_layout.geometry(*id).ok_or("wake redraw missing role geometry")?;
+    let ready=|state:&BridgeState|->bool {
+        eligible() && !state.gpu_watch.revoked() && !state.lifecycle.seat_active() &&
+        state.native_presentation_guard.permanently_revoked() &&
+        vt_live_shm_roles(state,2,true).is_ok_and(|roles| roles==retained)
+    };
+    if !ready(state) || state.qemu_wake_frame.is_some() {
+        return Err("scoped wake redraw requires a fresh lease and exact retained roles".into());
+    }
+    state.qemu_wake_frame=Some(QemuWakeFrameSlot{role,size:(rect.width,rect.height),
+        frame:None,failed:false});
+    let started=Instant::now();
+    let result=(||->Result<(),Box<dyn Error>>{
+        while ready(state) && started.elapsed()<Duration::from_secs(5) {
+            // No listener accept or input dispatch. The known client may
+            // submit one SHM commit; the ordinary renderer remains revoked.
+            display.dispatch_clients(state)?;
+            let slot=state.qemu_wake_frame.as_mut().ok_or("wake redraw slot disappeared")?;
+            if slot.failed || !slot.role.is_alive() {return Err("unexpected wake redraw request".into());}
+            if let Some(frame)=slot.frame.take() {
+                if !ready(state) {return Err("seat lost before scoped wake redraw".into());}
+                redraw(*id,frame.pixels,&mut ||wait_for_qemu_wake_capture(b'R',"AUTH_REDRAW"))?;
+                if !ready(state) {return Err("seat lost before wake callback".into());}
+                frame.buffer.release();
+                frame.callback.done(started.elapsed().as_millis() as u32);
+                display.flush_clients()?;
+                println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=true");
+                std::io::stdout().flush()?;
+                return Ok(());
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        Err("no exact scoped client SHM commit after wake input".into())
+    })();
+    state.qemu_wake_frame=None;
     result
 }
 
@@ -6445,6 +6531,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             client.get_data::<BridgeClientState>().is_some_and(|data|data.kernel_peer_pid==Some(pid))
         }));
     let mut state=BridgeState{
+        qemu_wake_frame:None,
         compositor:CompositorState::new::<BridgeState>(&handle),
         native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
         native_x11_clipboard_revision:0,native_x11_clipboard_offer:None,
@@ -7575,13 +7662,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                     wait_for_qemu_sleep_capture()?;
                                     read_qemu_wake_credential(channel)
                                 },
-                                ||{
+                                |redraw|{
                                     wait_for_qemu_wake_capture(b'A',"AUTH_SCENE")?;
                                     if std::env::var("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").as_deref()
                                         ==Ok("YES_DISPOSABLE_QEMU") {
-                                        probe_qemu_authenticated_wake_input(resume_input_context.clone(),
-                                            &mut state,&mut display,&roles,
-                                            ||session.is_active() && owner.verify_identity().is_ok())?;
+                                        let eligible=||session.is_active() && owner.verify_identity().is_ok();
+                                        let target=probe_qemu_authenticated_wake_input(resume_input_context.clone(),
+                                            &mut state,&mut display,&roles,&eligible)?;
+                                        probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
+                                            &roles,eligible,redraw)?;
                                     }
                                     Ok(())
                                 },

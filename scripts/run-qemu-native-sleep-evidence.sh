@@ -138,7 +138,7 @@ cleanup() {
   [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
   [[ -z "$relay_pid" ]] || kill -TERM "$relay_pid" 2>/dev/null || true
   [[ -z "$observer" ]] || kill -TERM "$observer" 2>/dev/null || true
-  if [[ -s "$work/client.log" ]]; then sed '/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true$/d' "$work/client.log" > /dev/ttyS0; fi
+  if [[ -s "$work/client.log" ]]; then sed -e '/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true$/d' -e '/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=true$/d' "$work/client.log" > /dev/ttyS0; fi
   if [[ -s "$work/clock.log" && ! -f "$work/server_log_reported" ]]; then
     cat "$work/clock.log" > /dev/ttyS0
   fi
@@ -270,6 +270,9 @@ if [[ "$source_mode" == bridge ]]; then
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true' "$work/client.log" ||
       fail wrong_restored_wayland_client_target
     log 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true'
+    [[ "$(grep -Fxc 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=true' "$work/client.log")" == 1 ]] ||
+      fail missing_scoped_wayland_redraw_callback
+    log 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=true'
   fi
   log 'MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true'
 fi
@@ -379,6 +382,10 @@ if [[ "$source_mode" == bridge ]]; then
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true' "$report/qmp-wake.log"
     grep -Fqx 'MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true' "$report/serial.normalized.log"
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true' "$report/serial.normalized.log"
+    grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_CRTC_REDRAW=true' "$report/qmp-wake.log"
+    grep -Fqx 'MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=true' "$report/serial.normalized.log"
+    grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=true' "$report/serial.normalized.log"
+    [[ -s "$report/authenticated-redraw.ppm" ]]
   fi
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
