@@ -68,16 +68,32 @@ pub const MODE_SOCKET_ENV:&str="MELANIA_DISPLAY_PREVIEW_SOCKET";
 /// One bounded request on a fresh same-session socket. Caller should run
 /// this away from the UI thread, with at most one outstanding connection.
 pub fn request(path:&std::path::Path,command:ModeCommand)->std::io::Result<ModeReply> {
-    let runtime=std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(||
-        std::io::Error::other("missing display preview runtime directory"))?;
-    request_at(std::path::Path::new(&runtime),path,command)
+    request_text(path,&command.wire(),crate::MAX_COMMAND).and_then(|line|
+        ModeReply::parse(&line).ok_or_else(||std::io::Error::other("invalid display preview reply")))
 }
 
+pub(crate) fn request_text(path:&std::path::Path,wire:&str,response_limit:usize)
+    ->std::io::Result<String> {
+    let runtime=std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(||
+        std::io::Error::other("missing display preview runtime directory"))?;
+    exchange_at(std::path::Path::new(&runtime),path,wire,response_limit)
+}
+
+#[cfg(test)]
 fn request_at(runtime:&std::path::Path,path:&std::path::Path,command:ModeCommand)
     ->std::io::Result<ModeReply> {
+    exchange_at(runtime,path,&command.wire(),crate::MAX_COMMAND).and_then(|line|
+        ModeReply::parse(&line).ok_or_else(||std::io::Error::other("invalid display preview reply")))
+}
+
+fn exchange_at(runtime:&std::path::Path,path:&std::path::Path,wire:&str,response_limit:usize)
+    ->std::io::Result<String> {
     use std::{io::{self,Read,Write},net::Shutdown,os::unix::{fs::{FileTypeExt,MetadataExt,PermissionsExt},
         net::UnixStream},time::Duration};
     let err=||io::Error::other("invalid display preview endpoint");
+    if wire.len()>crate::MAX_COMMAND || !(1..=128).contains(&response_limit) {
+        return Err(io::Error::other("display IPC message is too large"));
+    }
     let name=path.file_name().and_then(|name|name.to_str()).ok_or_else(err)?;
     let pid=name.strip_prefix("melania-").and_then(|name|name.strip_suffix("-display-preview.sock"))
         .filter(|s|!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit())).ok_or_else(err)?;
@@ -91,13 +107,12 @@ fn request_at(runtime:&std::path::Path,path:&std::path::Path,command:ModeCommand
     let mut stream=UnixStream::connect(path)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    stream.write_all(command.wire().as_bytes())?;
+    stream.write_all(wire.as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
     let mut bytes=Vec::new();
-    stream.take((crate::MAX_COMMAND+1) as u64).read_to_end(&mut bytes)?;
-    let reply=std::str::from_utf8(&bytes).ok().and_then(ModeReply::parse)
-        .ok_or_else(||io::Error::other("invalid display preview reply"))?;
-    Ok(reply)
+    stream.take((response_limit+1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len()>response_limit {return Err(io::Error::other("display IPC reply is too large"));}
+    String::from_utf8(bytes).map_err(|error|io::Error::new(io::ErrorKind::InvalidData,error))
 }
 
 #[cfg(test)]

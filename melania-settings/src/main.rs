@@ -5,6 +5,7 @@ mod settings_async;
 mod connectivity_controls;
 mod display_controls;
 mod display_preview;
+mod display_catalog;
 mod xfce_catalog;
 mod xfce_defaults;
 mod xfce_autostart;

@@ -115,6 +115,14 @@ impl CatalogReply {
     }
 }
 
+/// Reuse the private compositor endpoint and authenticate its path before
+/// sending. A compositor that only implements confirmation replies won't
+/// be mistaken for an implementation that accepts catalog TRY requests.
+pub fn request(path:&std::path::Path,command:CatalogCommand)->std::io::Result<CatalogReply> {
+    let line=crate::display_mode::request_text(path,&command.wire(),MAX_CATALOG_REPLY)?;
+    CatalogReply::parse(&line).ok_or_else(||std::io::Error::other("invalid display catalog reply"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
