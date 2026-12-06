@@ -1675,6 +1675,9 @@ run_dual_output_probe() (
      "$(grep -Ec '^MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation=[0-9]+ head=[0-9]+ scale120=180 entered=2$' "$log")" == 1 &&
      "$(grep -Ec '^MELANIA_NATIVE_MIXED_DPI_CONFIRMED_ASSIGNMENT generation=[0-9]+ head=[0-9]+ scale120=180 entered=1$' "$log")" == 5 ]] ||
     fatal 'dual_output_confirmed_window_scale_assignment_missing'
+  [[ "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_ACK connector=[0-9]+ ' "$log")" == 4 &&
+     "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_GPU_PASS surviving=[0-9]+ withdrawn=[0-9]+$' "$log")" == 2 ]] ||
+    fatal 'dual_output_retained_logical_withdrawal_scanout_missing'
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
   restored=1
   for _ in $(seq 1 100); do

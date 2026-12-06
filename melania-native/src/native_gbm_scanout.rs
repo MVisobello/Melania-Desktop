@@ -3850,6 +3850,101 @@ pub fn qemu_multi_output_gpu_frames(
         previous_visible=second_visible;
         previous=Some(x);
         }
+        // The two kernel CRTCs remain acquired. Remove the right head
+        // only from the desktop layout and render its actual CRTC blank.
+        // This exercises retained-scene recovery on real scanout without
+        // pretending that a physical connector was unplugged.
+        if topology.active.len()==2 {
+            use crate::output_hotplug::{OutputTopology,RetainedPlacementRecovery,WindowRecovery};
+            let left=flips.scaled_layout().logical().get(first).ok_or("lost surviving logical output")?;
+            let right=flips.scaled_layout().logical().get(second).ok_or("lost withdrawn logical output")?;
+            let mut routing=OutputTopology::default();
+            routing.replace_all(&[left,right]).map_err(|e|format!("retained recovery baseline: {e:?}"))?;
+            let generation=last_generation+1;
+            let plan=RetainedPlacementRecovery::stage(&routing,last_generation,&[left],scene)
+                .map_err(|e|format!("stage retained topology recovery: {e:?}"))?;
+            let moved=plan.candidate().get(1).ok_or("relocated window missing")?;
+            if !moved.visible || (moved.rect.x,moved.rect.y)!=(seam-160,40) ||
+                plan.candidate().get(2).is_none_or(|window|window.visible) ||
+                !std::ptr::eq(moved.pixels(),scene.get(1).ok_or("missing original window")?.pixels()) {
+                return Err("retained placement changed pixels, visibility or expected geometry".into());
+            }
+            // Render from the already-uploaded patterned texture. The
+            // last pre-transition frame is still visible until real flips.
+            let windows=[LogicalGpuWindow{
+                texture:textures.get(&1).ok_or("missing recovery texture")?,
+                x:moved.rect.x,y:moved.rect.y,width:160,height:100,
+            }];
+            for d in [left,right] {flips.invalidate_logical(d.x,d.y,d.width,d.height);}
+            let mut samples=std::collections::BTreeMap::new();
+            let count=flips.render_dirty_outputs(generation,Duration::from_secs(3),|rect,fb,_|{
+                guard()?;
+                let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
+                    .ok_or("missing topology-recovery GBM buffer")?;
+                let size=(rect.physical_width as i32,rect.physical_height as i32);
+                let result=(||->Result<(),Box<dyn Error>>{
+                    let mut target=renderer.bind(buffer)?;
+                    let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+                    frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+                    if rect.id==first {draw_logical_output_scene(&mut frame,rect,&windows)?;}
+                    frame.finish()?.wait()?;
+                    // Left: first patterned stripe at the relocated x.
+                    // Right: old first stripe (seam+80 logical) must be black.
+                    let (x,y,wanted)=if rect.id==first {(seam-156,45,[0xe0,0x80,0x20])}
+                        else if rect.id==second {(126,68,[0,0,0])}
+                        else {return Err("unexpected recovery output".into());};
+                    let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
+                    if !actual.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
+                        return Err(format!("retained recovery pixels connector={} {actual:?} expected {wanted:?}",rect.id).into());
+                    }
+                    Ok(())
+                })();
+                result.map_err(|e|e.to_string())?;
+                guard()?;
+                if samples.insert(rect.id,fb).is_some() {return Err("duplicate topology-recovery scanout".into());}
+                rollback.iter_mut().find(|r|r.owned_fbs.contains(&fb))
+                    .ok_or("missing recovery rollback owner")?.submitted=true;
+                Ok(())
+            })?;
+            if count!=2 {return Err("logical withdrawal did not redraw both real CRTCs".into());}
+            let mut barrier=MultiOutputSceneBarrier::new(generation,[first,second])?;
+            while !barrier.ready() {
+                guard()?;
+                flips.check_deadlines(Instant::now())?;
+                let mut fds=[PollFd::new(&card,PollFlags::IN)];
+                poll(&mut fds,100)?;
+                let flags=fds[0].revents();
+                if flags.intersects(PollFlags::ERR|PollFlags::HUP|PollFlags::NVAL) {
+                    return Err("topology-recovery DRM event FD lost".into());
+                }
+                guard()?;
+                if !flags.contains(PollFlags::IN) {continue;}
+                for receipt in flips.receive_ready()? {
+                    let id=u32::from(receipt.connector);
+                    if samples.remove(&id)!=Some(receipt.framebuffer) || !barrier.observe(&receipt) {
+                        return Err("retained recovery received a foreign scanout".into());
+                    }
+                    println!("MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_ACK connector={id} fb={:?} generation={generation}",
+                        receipt.framebuffer);
+                }
+            }
+            guard()?;
+            if !samples.is_empty() || !flips.verify_quiescent_topology()? {
+                return Err("retained recovery lost verified topology before publication".into());
+            }
+            // Preserve the saved running scene for the surrounding VT
+            // roundtrip; the isolated layout recovery owns its local copy.
+            let mut diagnostic_scene=scene.clone();
+            let recovered=plan.publish(&mut routing,last_generation,&mut diagnostic_scene)
+                .map_err(|e|format!("publish retained diagnostic recovery: {e:?}"))?;
+            if !matches!(recovered.iter().find(|change|matches!(change,
+                WindowRecovery::Relocate{window,..} if window.id==1)),
+                Some(WindowRecovery::Relocate {output,..}) if *output==first) ||
+                routing.layout().outputs()!=[left] {
+                return Err("retained topology receipt did not move onto surviving head".into());
+            }
+            println!("MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_GPU_PASS surviving={first} withdrawn={second}");
+        }
         println!("MELANIA_NATIVE_MULTI_OUTPUT_RETAINED_TEXTURE_REUSED=true");
         guard()?;
         Ok(())
