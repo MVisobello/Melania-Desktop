@@ -359,7 +359,7 @@ impl SystemSleepGate {
     }
 
     /// Backend-only admission before submitting real normal-scene scanout.
-    pub fn queue_replay_frame(
+    pub(crate) fn queue_replay_frame(
         &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
         frame:Presentation,
     )->Result<ReplayTicket,SleepGateError> {
@@ -369,9 +369,16 @@ impl SystemSleepGate {
         replay.queue(scope,frame).map_err(SleepGateError::Replay)
     }
 
-    /// Backend-only evidence after matching DRM page-flip and actual readback.
-    /// Even the final receipt does not re-arm an unrelated Wayland input gate.
-    pub fn confirm_replay_frame(
+    /// Only a live DRM presenter can deliver evidence for normal input.
+    pub(crate) fn confirm_replay_frame(
+        &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
+        receipt:crate::native_wake_scanout::WakeScanoutReceipt<'_>,
+    )->Result<bool,SleepGateError> {
+        let (ticket,readback)=receipt.into_verified_parts();
+        self.complete_verified_replay(guard,seat_active,topology,ticket,readback)
+    }
+
+    fn complete_verified_replay(
         &mut self,guard:&NativePresentationGuard,seat_active:bool,topology:NonZeroU64,
         ticket:ReplayTicket,readback:Presentation,
     )->Result<bool,SleepGateError> {
@@ -577,11 +584,11 @@ mod tests {
         let [a,b]=outputs();
         let frame=presented(a,90);
         let receipt=gate.queue_replay_frame(&owner,true,scope.topology,frame).unwrap();
-        assert!(!gate.confirm_replay_frame(&owner,true,scope.topology,receipt,frame).unwrap());
+        assert!(!gate.complete_verified_replay(&owner,true,scope.topology,receipt,frame).unwrap());
         assert!(!gate.permits_replayed_input(&owner,true,scope.topology));
         let frame=presented(b,91);
         let receipt=gate.queue_replay_frame(&owner,true,scope.topology,frame).unwrap();
-        assert!(gate.confirm_replay_frame(&owner,true,scope.topology,receipt,frame).unwrap());
+        assert!(gate.complete_verified_replay(&owner,true,scope.topology,receipt,frame).unwrap());
         assert!(!gate.allows_ordinary_input());
         assert!(gate.permits_replayed_input(&owner,true,scope.topology));
         owner.revoke();
