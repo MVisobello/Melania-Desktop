@@ -179,12 +179,12 @@ impl ScaledDesktopLayout {
         self.reconfigure_projected(projections)
     }
 
-    pub(crate) fn projections(&self)->&[ScanoutProjection] {&self.projections}
+    pub fn projections(&self)->&[ScanoutProjection] {&self.projections}
 
     /// Install one complete set of raw-to-upright mappings. A half-turn
     /// can change the pixels of a scene without changing any logical rect.
     /// Advance the same layout revision checked by a prepared scene.
-    pub(crate) fn reconfigure_projected(&mut self,mut projections:Vec<ScanoutProjection>)
+    pub fn reconfigure_projected(&mut self,mut projections:Vec<ScanoutProjection>)
         ->Result<bool,crate::output_layout::LayoutError> {
         use crate::output_layout::{LayoutError,MAX_LAYOUT_OUTPUTS};
         if projections.len()>MAX_LAYOUT_OUTPUTS {return Err(LayoutError::CapacityExceeded);}
