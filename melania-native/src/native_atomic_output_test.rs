@@ -652,6 +652,10 @@ fn qemu_two_output_mode_timeout(
         if queued.is_none() {std::thread::sleep(Duration::from_millis(12));}
     }
     if queued!=Some(requested_choice) {return Err("unexpected queued mode preview".into());}
+    let (selected,timing)=catalog.revalidate_choice(card,Some(epoch),requested_choice,&mut *guard)?;
+    if !proposed.iter().any(|mode|mode.connector==u32::from(selected) && mode.timing==timing) {
+        return Err("queued resolution no longer matches the staged mode".into());
+    }
     println!("MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_IPC_ACCEPTED=true");
     use crate::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput};
     let mut original_layout=ScaledDesktopLayout::default();

@@ -10,12 +10,14 @@ const POLL:Duration=Duration::from_millis(850);
 #[derive(Default)]
 struct State {
     active:Option<(u64,Instant)>,
+    applying:bool,
     pending:bool,
     next_poll:Option<Instant>,
 }
 
 impl State {
     fn status(&mut self,reply:ModeReply,started:Instant,now:Instant) {
+        self.applying=reply==ModeReply::Pending;
         self.active=match reply {
             ModeReply::Preview{generation,remaining_ms}=>started.checked_add(Duration::from_millis(remaining_ms))
                 .filter(|end|*end>now)
@@ -103,11 +105,11 @@ fn append_mode_preview_with(
         });
     }
 
-    let (weak_page,weak_banner,weak_countdown,weak_keep,weak_revert)=
-        (page.downgrade(),banner.downgrade(),countdown.downgrade(),keep.downgrade(),revert.downgrade());
+    let (weak_page,weak_banner,weak_countdown,weak_keep,weak_revert,weak_row,weak_title)=
+        (page.downgrade(),banner.downgrade(),countdown.downgrade(),keep.downgrade(),revert.downgrade(),row.downgrade(),title.downgrade());
     glib::timeout_add_local(Duration::from_millis(100),move ||{
-        let (Some(page),Some(banner),Some(countdown),Some(keep),Some(revert))=
-            (weak_page.upgrade(),weak_banner.upgrade(),weak_countdown.upgrade(),weak_keep.upgrade(),weak_revert.upgrade())
+        let (Some(page),Some(banner),Some(countdown),Some(keep),Some(revert),Some(row),Some(title))=
+            (weak_page.upgrade(),weak_banner.upgrade(),weak_countdown.upgrade(),weak_keep.upgrade(),weak_revert.upgrade(),weak_row.upgrade(),weak_title.upgrade())
             else {return glib::ControlFlow::Break;};
         let now=Instant::now();
         let mut state=state.borrow_mut();
@@ -120,6 +122,7 @@ fn append_mode_preview_with(
                     // An accepted Revert is an acknowledgement, NOT proof
                     // that the backend already presented the old mode.
                     state.active=None;
+                    state.applying=false;
                     state.next_poll=None;
                 },
             }
@@ -127,7 +130,14 @@ fn append_mode_preview_with(
         let visible=state.active.filter(|(_,end)|*end>now);
         if let Some((_,end))=visible {
             let seconds=end.saturating_duration_since(now).as_nanos().div_ceil(1_000_000_000);
+            title.set_text("Mantenere le nuove impostazioni dello schermo?");
             countdown.set_text(&format!("Ripristino automatico tra {seconds} s"));
+            row.set_visible(true);
+            banner.set_visible(true);
+        } else if state.applying {
+            title.set_text("Applicazione delle impostazioni dello schermo…");
+            countdown.set_text("La conferma sarà disponibile dopo il cambio.");
+            row.set_visible(false);
             banner.set_visible(true);
         } else {
             banner.set_visible(false);
@@ -157,6 +167,18 @@ mod tests {
         assert_eq!(state.generation(start+Duration::from_secs(50)),None);
         state.status(ModeReply::Preview{generation:4,remaining_ms:50000},later,later);
         assert_eq!(state.active,Some((4,later+Duration::from_secs(50))));
+    }
+
+    #[test]
+    fn pending_change_does_not_make_a_decision_or_timer_available() {
+        let now=Instant::now();
+        let mut state=State::default();
+        state.status(ModeReply::Pending,now,now);
+        assert!(state.applying);
+        assert_eq!(state.generation(now),None);
+        state.status(ModeReply::Preview{generation:7,remaining_ms:50000},now,now);
+        assert!(!state.applying);
+        assert_eq!(state.generation(now),Some(7));
     }
 
     fn find_button(host:&gtk::Widget,label:&str)->Option<Button> {

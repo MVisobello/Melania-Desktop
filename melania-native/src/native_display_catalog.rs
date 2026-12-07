@@ -2,7 +2,8 @@
 //! selects full advertised timings, but never authorizes or applies KMS.
 use crate::{
     native_mode_preview::{ModePreviewEpoch,OutputOrientation},
-    native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch},
+    native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch,
+        verify_restored_output_timings,ActiveOutputRoute,ActiveOutputTiming},
     outputs::{exact_mode_key,ExactModeKey},
 };
 use drm::control::{self,connector,Device as ControlDevice,Mode};
@@ -43,6 +44,16 @@ pub(crate) struct NativeDisplayCatalog {
     epoch:ModePreviewEpoch,
     revision:u64,
     heads:Vec<Head>,
+    routes:Vec<ActiveOutputRoute>,
+    timings:Vec<ActiveOutputTiming<Mode>>,
+}
+
+fn same_catalog_routes(before:&[ActiveOutputRoute],after:&[ActiveOutputRoute])->bool {
+    use crate::native_output_topology::validate_active_routes;
+    validate_active_routes(before).is_ok() && validate_active_routes(after).is_ok() &&
+        before.len()==after.len() && before.iter().all(|route|after.iter().any(|actual|
+            (route.connector,route.original_encoder,route.crtc,route.width,route.height)==
+            (actual.connector,actual.original_encoder,actual.crtc,actual.width,actual.height)))
 }
 
 impl NativeDisplayCatalog {
@@ -81,7 +92,7 @@ impl NativeDisplayCatalog {
         let revision=REVISION.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1))
             .map_err(|_|"display catalog revisions exhausted")?;
         heads.sort_unstable_by_key(|head|u32::from(head.id));
-        Ok(Self{epoch,revision,heads})
+        Ok(Self{epoch,revision,heads,routes:topology.active,timings})
     }
 
     pub(crate) fn describe(&self,active:Option<ModePreviewEpoch>,request:CatalogCommand)->CatalogReply {
@@ -103,6 +114,47 @@ impl NativeDisplayCatalog {
         }
     }
 
+    /// Consume a queued choice only at a quiescent frame boundary. A
+    /// catalog may outlive ordinary page flips, but not a route/mode
+    /// change, lease change, rotation or removal of the exact timing.
+    /// This readback is not a substitute for the later atomic TEST_ONLY.
+    pub(crate) fn revalidate_choice(&self,card:&DrmDeviceFd,active:Option<ModePreviewEpoch>,
+        choice:DisplayChoice,mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(connector::Handle,Mode),Box<dyn Error>> {
+        let (connector,mode)=self.select(active,choice).ok_or("display choice is no longer current")?;
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (topology,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        if !same_catalog_routes(&self.routes,&topology.active) {
+            return Err("display catalog routes changed before preview admission".into());
+        }
+        verify_restored_output_timings(&self.timings,&timings)?;
+        for route in &topology.active {
+            guard()?;
+            if crate::native_atomic_output_test::read_orientation(card,*route)?!=OutputOrientation::Normal {
+                return Err("display orientation changed before preview admission".into());
+            }
+        }
+        let info=card.get_connector(connector,false)?;
+        let route=topology.active.iter().find(|route|route.connector==connector).ok_or("chosen display disappeared")?;
+        if info.state()!=connector::State::Connected || info.current_encoder()!=Some(route.original_encoder) ||
+            info.modes().len()>MAX_DRM_MODES {
+            return Err("chosen display no longer advertises a bounded active mode set".into());
+        }
+        let key=exact_mode_key(&mode).ok_or("chosen display mode lost its timing")?;
+        // A newly ambiguous advertised timing is not the selected row even
+        // if the old mode still appears in the list.
+        let mut matching=info.modes().iter().filter(|timing|exact_mode_key(timing)==Some(key));
+        if matching.next()!=Some(&mode) || matching.any(|timing|timing!=&mode) {
+            return Err("chosen display mode is missing or newly ambiguous".into());
+        }
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (after,after_timings)=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&topology,&timings,&after,&after_timings)?;
+        Ok((connector,mode))
+    }
+
     pub(crate) fn select(&self,active:Option<ModePreviewEpoch>,choice:DisplayChoice)
         ->Option<(connector::Handle,control::Mode)> {
         if active!=Some(self.epoch) || self.revision!=choice.revision || choice.orientation!=Orientation::Normal {
@@ -117,6 +169,22 @@ impl NativeDisplayCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_survives_front_swaps_but_not_changes_to_its_acquired_routes() {
+        use drm::control::from_u32;
+        let route=ActiveOutputRoute {connector:from_u32(36).unwrap(),crtc:from_u32(35).unwrap(),
+            original_encoder:from_u32(34).unwrap(),original_fb:from_u32(37).unwrap(),width:1280,height:800};
+        let second=ActiveOutputRoute {connector:from_u32(43).unwrap(),crtc:from_u32(42).unwrap(),
+            original_encoder:from_u32(41).unwrap(),original_fb:from_u32(44).unwrap(),..route};
+        let next=ActiveOutputRoute {original_fb:from_u32(99).unwrap(),..route};
+        assert!(same_catalog_routes(&[route,second],&[second,next]));
+        assert!(!same_catalog_routes(&[route,second],&[route]));
+        assert!(!same_catalog_routes(&[route,second],&[route,route]));
+        assert!(!same_catalog_routes(&[route,second],&[second,ActiveOutputRoute{
+            original_encoder:from_u32(98).unwrap(),..next}]));
+        assert!(!same_catalog_routes(&[route,second],&[second,ActiveOutputRoute{width:1281,..next}]));
+    }
+
     #[test]
     fn ambiguous_labels_are_not_silently_substituted() {
         let c=|refresh_millihz,timing|Candidate{key:ExactModeKey{width:1280,height:800,refresh_millihz},timing};

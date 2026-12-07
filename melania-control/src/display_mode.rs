@@ -30,12 +30,13 @@ impl ModeCommand {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ModeReply { Preview { generation:u64, remaining_ms:u64 }, Idle, Accepted, Rejected }
+pub enum ModeReply { Preview { generation:u64, remaining_ms:u64 }, Pending, Idle, Accepted, Rejected }
 
 impl ModeReply {
     pub fn wire(self)->String {
         match self {
             Self::Preview{generation,remaining_ms}=>format!("MODE PREVIEW {generation} {remaining_ms}\n"),
+            Self::Pending=>"MODE PENDING\n".into(),
             Self::Idle=>"MODE IDLE\n".into(),
             Self::Accepted=>"MODE OK\n".into(),
             Self::Rejected=>"MODE REJECTED\n".into(),
@@ -46,6 +47,7 @@ impl ModeReply {
         if line.len()>crate::MAX_COMMAND {return None;}
         let line=line.strip_suffix('\n')?;
         match line.split(' ').collect::<Vec<_>>().as_slice() {
+            ["MODE","PENDING"]=>Some(Self::Pending),
             ["MODE","IDLE"]=>Some(Self::Idle),
             ["MODE","OK"]=>Some(Self::Accepted),
             ["MODE","REJECTED"]=>Some(Self::Rejected),
