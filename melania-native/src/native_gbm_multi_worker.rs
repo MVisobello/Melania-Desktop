@@ -39,6 +39,7 @@ pub type QemuVerifiedOutput=(ScaledOutput,crate::outputs::ExactModeKey,OutputOri
 
 pub struct QemuMultiShmReady {
     pub projections:Vec<crate::output_scale::ScanoutProjection>,
+    pub absolute_output_names:Option<crate::native_absolute_output::AbsoluteOutputNames>,
     pub modes:ActiveOutputModes,
     pub viewport:GpuViewport,
     pub live_half_turn_connector:Option<u32>,
@@ -1398,8 +1399,23 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PORTRAIT_BOOT orientation={orientation:?} logical={}x{} mode={}x{} refresh_millihz={}",
                 head.width,head.height,key.width,key.height,key.refresh_millihz);
         }
+        let absolute_output_names=if std::env::var("MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE")
+            .as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+            guard()?;
+            let names=topology.active.iter().map(|route|->Result<_,Box<dyn Error>> {
+                let info=card.get_connector(route.connector,false)?;
+                if info.state()!=connector::State::Connected || info.current_encoder()!=Some(route.original_encoder) {
+                    return Err("named input inventory changed before exposing outputs".into());
+                }
+                Ok((format!("{}-{}",info.interface().as_str(),info.interface_id()),u32::from(route.connector)))
+            }).collect::<Result<Vec<_>,_>>()?;
+            if !flips.verify_quiescent_topology()? {
+                return Err("named input inventory does not match the boot scanout".into());
+            }
+            Some(crate::native_absolute_output::AbsoluteOutputNames::from_verified_connectors(names)?)
+        } else {None};
         ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
-            modes,viewport,live_half_turn_connector:half.map(|head|u32::from(head.connector)),
+            absolute_output_names,modes,viewport,live_half_turn_connector:half.map(|head|u32::from(head.connector)),
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
