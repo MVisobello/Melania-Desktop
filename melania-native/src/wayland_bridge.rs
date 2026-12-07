@@ -8043,14 +8043,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .ok_or("worker-confirmed multihead interaction viewport is invalid")?;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_INTERACTION_VIEWPORT={width}x{height}");
         let mut layout=ScaledDesktopLayout::default();
-        layout.reconfigure(ready.outputs)
+        layout.reconfigure_projected(ready.projections)
             .map_err(|error|format!("invalid worker-confirmed multihead layout: {error:?}"))?;
         let mut ordered=layout.outputs().to_vec();
         ordered.sort_unstable_by_key(|head|head.logical_x);
         for (index,head) in ordered.into_iter().enumerate() {
             let key=ready.modes.get(head.id).ok_or("worker-confirmed head lacks a kernel mode")?;
-            let orientation=if ready.rotated_right==Some(head.id) {DisplayOrientation::Degrees180}
-                else {DisplayOrientation::Normal};
+            let orientation=layout.projections().iter().find(|projection|projection.native_head().id==head.id)
+                .ok_or("worker-confirmed head lacks a scanout projection")?.orientation();
             multi_mode_bridge.base.push((head,key,orientation));
             let output=if index==0 {state.output.clone()} else {
                 Output::new(format!("Melania-{}",head.id),PhysicalProperties{
@@ -8062,7 +8062,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 refresh:i32::try_from(key.refresh_millihz)?};
             let scale=if head.scale.numerator()==120 {Scale::Integer(1)}
                 else {Scale::Fractional(f64::from(head.scale.numerator())/120.0)};
-            let transform=live_transform(orientation).ok_or("unsupported worker boot orientation")?;
+            // The disposable boot case supports portrait; live admission
+            // still accepts only its previously verified rotations.
+            let transform=match orientation {
+                DisplayOrientation::Normal=>Transform::Normal,
+                DisplayOrientation::Degrees90=>Transform::_90,
+                DisplayOrientation::Degrees180=>Transform::_180,
+                DisplayOrientation::Degrees270=>Transform::_270,
+            };
             output.change_current_state(Some(mode),Some(transform),Some(scale),
                 Some((head.logical_x,head.logical_y).into()));
             output.set_preferred(mode);
