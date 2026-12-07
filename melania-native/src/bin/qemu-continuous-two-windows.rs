@@ -698,7 +698,18 @@ fn main()->Result<(),Box<dyn Error>> {
             let restore=index==11 && !manual_mode_keep;
             let kept=index==11 && manual_mode_keep;
             let left=if restore || preview_secondary {(1280,800,74994)}else{(1024,768,60004)};
-            let right=if preview_secondary && !restore {(1280,800,74994)}else{(1024,768,60004)};
+            let right=if preview_secondary && !restore {
+                let report=std::env::var_os("MELANIA_QEMU_SECONDARY_CHOICE_FILE")
+                    .ok_or("missing GTK secondary choice receipt path")?;
+                let text=std::fs::read_to_string(report)?;
+                let fields=text.split_whitespace().map(str::parse::<i32>).collect::<Result<Vec<_>,_>>()?;
+                let [connector,w,h,hz]=fields.as_slice() else {return Err("invalid GTK secondary choice receipt".into());};
+                if *connector<=0 || !(640..=1600).contains(w) || !(480..=1200).contains(h) ||
+                    (*w,*h)==(1024,768) || *hz<=0 {
+                    return Err("invalid advertised GTK secondary timing".into());
+                }
+                (*w,*h,*hz)
+            } else {(1024,768,60004)};
             let seam=if restore || preview_secondary {1280}else{1024};
             let expected=[(left,(0,0)),(right,(seam,0))];
             if state.paired_done.len()!=2 {return Err("live wl_output replaced an original global".into());}

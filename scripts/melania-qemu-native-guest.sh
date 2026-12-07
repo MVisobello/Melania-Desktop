@@ -1805,7 +1805,7 @@ PY_DUAL_PREVIEW
 # Host these real Settings widgets in Xvfb; no third toplevel is added to
 # the native worker and the test never substitutes an emulated display IPC.
 probe_two_head_gtk_mode() {
-  local log="$1" side="$2" endpoint='' binary=/mnt/melania-native/melania-gtk-display-fixture
+  local log="$1" side="$2" receipt="$3" endpoint='' binary=/mnt/melania-native/melania-gtk-display-fixture
   [[ -x "$binary" ]] || fatal 'gtk_display_fixture_binary_missing'
   for _ in $(seq 1 400); do
     endpoint="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET=//p' "$log" | head -n 1)"
@@ -1814,7 +1814,8 @@ probe_two_head_gtk_mode() {
   done
   [[ -n "$endpoint" && -S "$endpoint" ]] || fatal 'gtk_display_fixture_endpoint_missing'
   MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU \
-  MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT="$side" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
+  MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT="$side" \
+  MELANIA_QEMU_SECONDARY_CHOICE_FILE="$receipt" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
     timeout --signal=TERM --kill-after=3s 30s xvfb-run -a "$binary" --ignored --exact \
       qemu_display_fixture::gtk_settings_keeps_live_native_display --nocapture
 }
@@ -1845,8 +1846,6 @@ run_native_xdg_multihead_shm_probe() (
   if [[ "$side" == secondary ]]; then
     [[ "$driver" == gtk && "$manual" == 2 && "$mixed" == 0 ]] ||
       fatal 'secondary_display_selection_fixture_scope_conflict'
-    candidate_size=1280x800
-    candidate_viewport=2560x800
     candidate_seam=1280
   elif [[ "$side" != primary ]]; then
     fatal 'unknown_display_selection_fixture_head'
@@ -1877,6 +1876,10 @@ run_native_xdg_multihead_shm_probe() (
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'native_xdg_multihead_binaries_missing'
   dir="$(mktemp -d -t melania-xdg-multihead-XXXXXX)"
+  local secondary_choice="$dir/secondary-choice"
+  if [[ "$side" == secondary ]]; then
+    client_environment+=(MELANIA_QEMU_SECONDARY_CHOICE_FILE="$secondary_choice")
+  fi
   trap 'if [[ -n "$control_pid" ]]; then kill -TERM "$control_pid" 2>/dev/null || true; fi; if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
@@ -1940,7 +1943,7 @@ run_native_xdg_multihead_shm_probe() (
   else
     if [[ "$driver" == gtk ]]; then
       [[ "$mode_control" == live-keep ]] || fatal 'gtk_display_invalid_fixture_scope'
-      probe_two_head_gtk_mode "$dir/server.log" "$side" >"$dir/mode-control.log" 2>&1 &
+      probe_two_head_gtk_mode "$dir/server.log" "$side" "$secondary_choice" >"$dir/mode-control.log" 2>&1 &
     else
       [[ "$driver" == ipc ]] || fatal 'native_xdg_multihead_invalid_fixture_driver'
       probe_two_head_private_mode "$dir/server.log" "$mode_control" >"$dir/mode-control.log" 2>&1 &
@@ -1986,6 +1989,22 @@ run_native_xdg_multihead_shm_probe() (
     grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true' "$dir/client.log" ||
     fatal 'native_xdg_multihead_missing_independent_output_or_client_receipt'
   if [[ "$mixed" != 1 ]]; then
+  if [[ "$side" == secondary ]]; then
+    local expected_connector width height rate extra secondary_connector
+    read -r expected_connector width height rate extra < "$secondary_choice" ||
+      fatal 'secondary_settings_choice_receipt_missing'
+    [[ -z "$extra" && "$expected_connector" =~ ^[1-9][0-9]*$ &&
+       "$width" =~ ^[1-9][0-9]{2,3}$ && "$height" =~ ^[1-9][0-9]{2,3}$ &&
+       "$rate" =~ ^[1-9][0-9]*$ ]] || fatal 'secondary_settings_choice_receipt_invalid'
+    ((width>=640 && width<=1600 && height>=480 && height<=1200)) ||
+      fatal 'secondary_settings_choice_out_of_scope'
+    secondary_connector="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=\([1-9][0-9]*\) size=1024x768 refresh_millihz=60004$/\1/p' "$dir/server.log")"
+    [[ "$expected_connector" == "$secondary_connector" ]] &&
+      grep -Fqx "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_SELECTION connector=$expected_connector size=${width}x${height} refresh_millihz=$rate" "$dir/server.log" ||
+      fatal 'secondary_settings_choice_did_not_apply_the_exact_right_head_timing'
+    candidate_size="${width}x${height}"
+    candidate_viewport="$((1280+width))x$((height<800 ? height : 800))"
+  fi
   grep -Fqx "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=$candidate_size outputs=2 test_only=1 fronts_preserved=1" "$dir/server.log" ||
     fatal 'native_xdg_multihead_live_clients_failed_mode_test_only'
   awk -v manual="$manual" '

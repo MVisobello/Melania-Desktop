@@ -41,6 +41,25 @@ fn model(picker: &DropDown) -> Option<StringList> {
     picker.model()?.downcast().ok()
 }
 
+// Parse the exact user-visible row; do not infer a rate from its size.
+fn timing_label(label:&str)->Option<(u32,u32,u32)> {
+    let (size,rate)=label.strip_suffix(" Hz")?.split_once(" · ")?;
+    let (width,height)=size.split_once(" × ")?;
+    let (whole,fraction)=rate.split_once(',').unwrap_or((rate,""));
+    if fraction.len()>3 {return None;}
+    let whole=whole.parse::<u32>().ok()?;
+    let milli=format!("{fraction:0<3}").parse::<u32>().ok()?;
+    Some((width.parse().ok()?,height.parse().ok()?,whole.checked_mul(1000)?.checked_add(milli)?))
+}
+
+#[test]
+fn secondary_selection_reads_exact_modelines_from_settings_labels() {
+    assert_eq!(timing_label("800 × 600 · 60,317 Hz"),Some((800,600,60317)));
+    assert_eq!(timing_label("640 × 480 · 60 Hz"),Some((640,480,60000)));
+    assert_eq!(timing_label("1024 × 768 · 60,004 Hz (attuale)"),None);
+    assert_eq!(timing_label("1280 × 800 · 60,1111 Hz"),None);
+}
+
 #[test]
 #[ignore = "requires Xvfb, the real two-head QEMU worker and its private socket"]
 fn gtk_settings_keeps_live_native_display() {
@@ -71,9 +90,9 @@ fn gtk_settings_keeps_live_native_display() {
     let revert = button("Ripristina");
 
     let loaded = || mode.is_mapped() && mode.is_sensitive() && model(&mode).is_some_and(|m| m.n_items() > 0);
-    let (current_prefix, exact_target, side) = match std::env::var("MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT").as_deref() {
-        Ok("secondary") => ("1024 × 768 · ", "1280 × 800 · 74,994 Hz", "secondary"),
-        Ok("primary") => ("1280 × 800 · ", "1024 × 768 · 60,004 Hz", "primary"),
+    let (current_prefix, side) = match std::env::var("MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT").as_deref() {
+        Ok("secondary") => ("1024 × 768 · ", "secondary"),
+        Ok("primary") => ("1280 × 800 · ", "primary"),
         _ => panic!("missing scoped fixture output"),
     };
     let correct_head = || {
@@ -89,9 +108,29 @@ fn gtk_settings_keeps_live_native_display() {
     }
 
     let rows = model(&mode).unwrap();
-    let choice = (0..rows.n_items()).find(|index| {
-        rows.string(*index).as_deref() == Some(exact_target)
-    }).unwrap_or_else(|| panic!("missing actual {exact_target} in Settings for {side}"));
+    let mut available=Vec::new();
+    for index in 0..rows.n_items() {
+        let Some(label)=rows.string(index) else {continue;};
+        let Some((w,h,rate))=timing_label(&label) else {continue;};
+        available.push((index,w,h,rate));
+    }
+    let choice=if side=="secondary" {
+        let &(index,w,h,rate)=available.iter().filter(|&(_,w,h,rate)|
+            (*w,*h)!=(1024,768) && (640..=1600).contains(w) && (480..=1200).contains(h) && *rate>0)
+            .min_by_key(|&&(_,w,h,rate)|(w.abs_diff(800)+h.abs_diff(600),rate.abs_diff(60000),rate))
+            .unwrap_or_else(||panic!("no suitable advertised secondary timing: {available:?}"));
+        let head_label=model(&head).and_then(|m|m.string(head.selected())).unwrap();
+        let connector=head_label.rsplit_once(' ').unwrap().1.parse::<u32>().unwrap();
+        let receipt=PathBuf::from(std::env::var_os("MELANIA_QEMU_SECONDARY_CHOICE_FILE").unwrap());
+        // This is the intended GTK selection, written before the click,
+        // not an expectation derived from what KMS later applies.
+        std::fs::write(receipt,format!("{connector} {w} {h} {rate}\n")).unwrap();
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_EXPECTED connector={connector} size={w}x{h} refresh_millihz={rate}");
+        index
+    } else {
+        available.iter().find(|&&(_,w,h,rate)|(w,h,rate)==(1024,768,60004))
+            .expect("exact primary fixture timing").0
+    };
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_SELECTED={side}");
     mode.set_selected(choice);
     spin("different resolution can be tried", || apply.is_mapped() && apply.is_sensitive());

@@ -261,20 +261,31 @@ fn preflight_qemu_live_scene(
         original_labels.push((u32::from(route.connector),exact_mode_key(&before).ok_or("invalid original live timing")?));
         let info=card.get_connector(route.connector,false)?;
         if info.interface()!=connector::Interface::Virtual {return Err("fixture requires only virtual heads".into());}
-        // Retain a small isolated allowlist, not a permission to select
-        // unsupported or unbudgeted modes on a physical session.
-        let (size,hz)=match info.interface_id() {
-            1=>((1024,768),60004),
-            2=>((1280,800),74994),
+        if info.modes().len()>512 {return Err("unbounded fixture mode inventory".into());}
+        match info.interface_id() {
+            1=>{
+                // Preserve the certified diagnostic incumbent.
+                let mut matching=info.modes().iter().copied().filter(|mode|
+                    mode.size()==(1024,768) && mode!=&before &&
+                    exact_mode_key(mode).is_some_and(|key|key.refresh_millihz==60004));
+                if let Some(exact)=matching.next() {
+                    if matching.any(|mode|mode!=exact) {return Err("ambiguous primary scene timing".into());}
+                    let target=(route.connector,exact);
+                    primary=Some(target);
+                    supported.push(target);
+                }
+            },
+            2=>{
+                // This head may expose a different EDID. Allow only safe
+                // advertised sizes with an actual dimension change. The
+                // catalog independently disallows ambiguous timing labels.
+                supported.extend(info.modes().iter().copied().filter(|mode|{
+                    let (w,h)=mode.size();
+                    mode.size()!=before.size() && (640..=1600).contains(&w)
+                        && (480..=1200).contains(&h) && exact_mode_key(mode).is_some()
+                }).map(|mode|(route.connector,mode)));
+            },
             _=>return Err("unrelated virtual head in the fixture".into()),
-        };
-        let mut matching=info.modes().iter().copied().filter(|mode|
-            mode.size()==size && mode!=&before && exact_mode_key(mode).is_some_and(|key|key.refresh_millihz==hz));
-        if let Some(exact)=matching.next() {
-            if matching.any(|mode|mode!=exact) {return Err("ambiguous selectable scene timing".into());}
-            let target=(route.connector,exact);
-            if info.interface_id()==1 {primary=Some(target);}
-            supported.push(target);
         }
     }
     let mut endpoint=None;
