@@ -19,6 +19,7 @@ pub struct QemuMultiShmReady {
     pub outputs:Vec<ScaledOutput>,
     pub modes:ActiveOutputModes,
     pub viewport:GpuViewport,
+    pub rotated_right:Option<u32>,
 }
 
 /// One verified change to the same two Wayland globals. The worker does
@@ -790,6 +791,22 @@ fn run_active_multi_shm(
         }
         _=>return Err("invalid isolated native XDG mixed-scale opt-in".into()),
     }
+    let rotated_right=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && !preview_preflight=>{
+            let right=flips.scaled_layout().outputs().iter().max_by_key(|head|head.logical_x)
+                .ok_or("rotated fixture has no right head")?;
+            let route=topology.active.iter().find(|route|u32::from(route.connector)==right.id)
+                .ok_or("rotated fixture has no right connector")?;
+            let descriptor=card.get_connector(route.connector,false)?;
+            if descriptor.interface()!=connector::Interface::Virtual || descriptor.interface_id()!=2 ||
+                right.scale.numerator()!=180 {
+                return Err("isolated rotation requires Virtual-2 at 150%".into());
+            }
+            Some(right.id)
+        },
+        _=>return Err("non-normal output requires an isolated, non-preview QEMU worker".into()),
+    };
     let outputs=flips.scaled_layout().outputs().to_vec();
     let modes=flips.active_output_modes()?;
     let logical:Vec<_>=outputs.iter().map(|output|output.logical_rect().ok_or("invalid live logical extent"))
@@ -831,7 +848,10 @@ fn run_active_multi_shm(
                 let mut target=renderer.bind(buffer)?;
                 let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
                 frame.clear(Color32F::new(0.08,0.12,0.18,1.0),&[Rectangle::from_size(size.into())])?;
-                draw_logical_output_scene(&mut frame,output,&windows)?;
+                let orientation=if rotated_right==Some(output.id) {
+                    crate::native_mode_preview::OutputOrientation::Degrees180
+                } else {crate::native_mode_preview::OutputOrientation::Normal};
+                draw_oriented_logical_output_scene(&mut frame,output,orientation,&windows)?;
                 frame.finish()?.wait()?;
                 if let Some((sequence,role))=oracle {
                     let window=candidate.get(role).ok_or("missing client role for real scanout pixel check")?;
@@ -848,10 +868,19 @@ fn run_active_multi_shm(
                     let head=output.logical_rect().ok_or("missing client pixel-check output")?;
                     let logical_x=rect.x+rect.width/2-head.x;
                     let logical_y=rect.y+rect.height/2-head.y;
-                    let x=output.scale.logical_to_physical(f64::from(logical_x))
-                        .map_err(|_|"invalid client sample x")?;
-                    let y=output.scale.logical_to_physical(f64::from(logical_y))
-                        .map_err(|_|"invalid client sample y")?;
+                    let (x,y)=if rotated_right==Some(output.id) {
+                        let map=crate::output_scale::ScanoutProjection::new(output,orientation)
+                            .ok_or("invalid rotated visible sample geometry")?;
+                        let (x,y)=map.desktop_to_scanout(f64::from(rect.x)+f64::from(rect.width)/2.0,
+                            f64::from(rect.y)+f64::from(rect.height)/2.0)
+                            .ok_or("rotated visible sample is outside the right output")?;
+                        (x.floor() as i32,y.floor() as i32)
+                    } else {
+                        (output.scale.logical_to_physical(f64::from(logical_x))
+                            .map_err(|_|"invalid client sample x")?,
+                        output.scale.logical_to_physical(f64::from(logical_y))
+                            .map_err(|_|"invalid client sample y")?)
+                    };
                     if x<0 || y<0 || x>=size.0 || y>=size.1 {
                         return Err("target CRTC does not contain its client test pixel".into());
                     }
@@ -860,6 +889,10 @@ fn run_active_multi_shm(
                         (25+(sequence*43)%210) as u8];
                     if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=4) {
                         return Err(format!("native XDG scanout pixel {sequence}: {actual:?} expected {expected:?}").into());
+                    }
+                    if rotated_right==Some(output.id) {
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_VISIBLE sequence={sequence} connector={} fb={} x={x} y={y}",
+                            output.id,u32::from(fb));
                     }
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={sequence} connector={} fb={}",
                         output.id,u32::from(fb));
@@ -898,7 +931,7 @@ fn run_active_multi_shm(
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
             Some(LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,&mut guard)?)
         } else {None};
-        ready.send(QemuMultiShmReady{outputs,modes,viewport})
+        ready.send(QemuMultiShmReady{outputs,modes,viewport,rotated_right})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();

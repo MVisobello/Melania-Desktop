@@ -7972,7 +7972,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 refresh:i32::try_from(key.refresh_millihz)?};
             let scale=if head.scale.numerator()==120 {Scale::Integer(1)}
                 else {Scale::Fractional(f64::from(head.scale.numerator())/120.0)};
-            output.change_current_state(Some(mode),Some(Transform::Normal),Some(scale),
+            let transform=if ready.rotated_right==Some(head.id) {Transform::_180} else {Transform::Normal};
+            output.change_current_state(Some(mode),Some(transform),Some(scale),
                 Some((head.logical_x,head.logical_y).into()));
             output.set_preferred(mode);
             state.presented_output_membership.register(head.id,output.clone())?;

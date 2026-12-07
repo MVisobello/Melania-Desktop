@@ -65,6 +65,7 @@ struct Client {
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
     original_membership_outputs:[Option<wl_output::WlOutput>;2],
     paired_origins:Vec<(wl_output::WlOutput,(i32,i32))>,
+    paired_transforms:Vec<(wl_output::WlOutput,wl_output::Transform)>,
     paired_done:Vec<(wl_output::WlOutput,(i32,i32,i32),(i32,i32),u32)>,
     output_enters:[u32;2],
     output_enter_error:bool,
@@ -369,7 +370,12 @@ impl Dispatch<wl_output::WlOutput,()> for Client {
                     state.live_mode_current=Some((width,height,refresh));
                 }
             }
-            wl_output::Event::Geometry{x,y,..} if state.multihead_shm=>{
+            wl_output::Event::Geometry{x,y,transform,..} if state.multihead_shm=>{
+                if let wayland_client::WEnum::Value(value)=transform {
+                    if let Some((_,old))=state.paired_transforms.iter_mut().find(|(head,_)|head==output) {
+                        *old=value;
+                    } else {state.paired_transforms.push((output.clone(),value));}
+                }
                 if let Some((_,origin))=state.paired_origins.iter_mut().find(|(head,_)|head==output) {
                     *origin=(x,y);
                 } else {state.paired_origins.push((output.clone(),(x,y)));}
@@ -576,6 +582,15 @@ fn main()->Result<(),Box<dyn Error>> {
                 .find(|(_,mode,pos,_)|*mode==expected && *pos==(origin,0))
                 .ok_or("missing original verified multihead output proxy")?;
             state.original_membership_outputs[index]=Some(output.clone());
+        }
+        if std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+            for (i,wanted) in [wl_output::Transform::Normal,wl_output::Transform::_180].into_iter().enumerate() {
+                let bound=state.original_membership_outputs[i].as_ref().ok_or("rotated head lost original global")?;
+                if !state.paired_transforms.iter().any(|(output,transform)|output==bound && *transform==wanted) {
+                    return Err("real Wayland outputs did not advertise the expected per-head transform".into());
+                }
+            }
+            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_180=true");
         }
         for (_, (width,height,refresh)) in &state.multi_modes {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size={width}x{height} refresh_millihz={refresh}");

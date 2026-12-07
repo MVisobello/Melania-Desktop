@@ -1859,6 +1859,9 @@ run_gtk_display_probe() (
 run_native_xdg_multihead_shm_probe() (
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
+  local rotated="${7:-no}"
+  [[ "$rotated" == no || ( "$rotated" == YES_DISPOSABLE_QEMU && "$mixed" == 1 ) ]] ||
+    fatal 'invalid_native_multihead_rotation_fixture'
   local candidate_size=1024x768 candidate_viewport=2048x768 candidate_seam=1024
   if [[ "$side" == secondary ]]; then
     [[ "$driver" == gtk && "$manual" == 2 && "$mixed" == 0 ]] ||
@@ -1897,8 +1900,13 @@ run_native_xdg_multihead_shm_probe() (
   fi
   if [[ "$mixed" == 1 ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
-    client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU
-      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
+    client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
+    if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
+      server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
+      client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
+    else
+      client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
+    fi
   else
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
@@ -1947,7 +1955,9 @@ run_native_xdg_multihead_shm_probe() (
     MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
       env "${client_environment[@]}" timeout --signal=TERM --kill-after=3s 100s "$client" > "$dir/client.log" 2>&1
   }
-  if [[ "$mixed" == 1 ]]; then
+  if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
+    run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
+  elif [[ "$mixed" == 1 ]]; then
     local ready=0 last=0 done=0 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
     run_native_xdg_multihead_client &
     client_pid=$!
@@ -2220,6 +2230,29 @@ run_native_xdg_multihead_shm_probe() (
     }
     END {exit !(head[0] && head[1] && head[0]!=head[1] && crtc[0]!=crtc[1] && !bad)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_clients_did_not_present_on_distinct_crtcs'
+  if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
+    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_180=true' "$dir/client.log" ||
+      fatal 'rotated_right_wayland_metadata_missing'
+    awk '
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_VISIBLE / {
+        split($2,s,"="); split($3,c,"="); split($4,f,"=")
+        if (s[2]%2 || !c[2] || !f[2] || expected[s[2]]) bad=1
+        expected[s[2]]=c[2] ":" f[2]; rotated[s[2]]=NR; total++
+      }
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT / {
+        split($2,s,"="); split($4,c,"="); split($6,f,"=")
+        if (s[2]%2==0) {
+          if (expected[s[2]]!=c[2] ":" f[2] || rotated[s[2]]>=NR) bad=1
+          seen[s[2]]++
+        }
+      }
+      END {
+        for (i=2;i<=12;i+=2) if (seen[i]!=1) bad=1
+        exit !(total==6 && !bad)
+      }
+    ' "$dir/server.log" || fatal 'rotated_right_framebuffers_not_presented_to_owned_output'
+    report 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_ROTATED_RIGHT_VISIBLE_PASS=true'
+  fi
   if [[ "$mixed" == 1 ]]; then
     grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$dir/client.log" ||
       fatal 'native_xdg_multihead_distinct_fractional_preferences_missing'
@@ -2440,6 +2473,7 @@ run_dual_output_probe() (
   run_native_xdg_multihead_shm_probe 0 1
   run_native_xdg_multihead_shm_probe 0 2
   run_native_xdg_multihead_shm_probe 1
+  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no YES_DISPOSABLE_QEMU
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
   restored=1
   for _ in $(seq 1 100); do
