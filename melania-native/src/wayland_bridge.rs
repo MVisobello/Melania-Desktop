@@ -6631,7 +6631,7 @@ fn live_display_keep_rearm_rejects_replayed_revision() {
 }
 
 type LiveWaylandOutput=melania_native::native_gbm_scanout::QemuVerifiedOutput;
-type DisplayOrientation=melania_native::native_mode_preview::OutputOrientation;
+use melania_native::native_mode_preview::OutputOrientation as DisplayOrientation;
 
 fn live_transform(orientation:DisplayOrientation)->Option<Transform> {
     match orientation {
