@@ -79,7 +79,7 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_DUAL_IDLE_VT_SHM_ROUNDTRIP_PASS=true
     focused=MELANIA_QEMU_FOCUSED_DUAL_IDLE_VT_PASS=true ;;
-  gtk-display|gtk-display-secondary|gtk-display-late|gtk-display-idle|gtk-display-rearm)
+  gtk-display|gtk-display-secondary|gtk-display-late|gtk-display-idle|gtk-display-rearm|gtk-display-repeat)
     guest_arg=--gtk-display-only
     gtk_side=primary
     if [[ "${MELANIA_QEMU_FOCUSED_MODE:-}" == gtk-display-secondary ]]; then
@@ -91,6 +91,8 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
       guest_arg=--gtk-display-idle-only
     elif [[ "${MELANIA_QEMU_FOCUSED_MODE:-}" == gtk-display-rearm ]]; then
       guest_arg=--gtk-display-rearm-only
+    elif [[ "${MELANIA_QEMU_FOCUSED_MODE:-}" == gtk-display-repeat ]]; then
+      guest_arg=--gtk-display-repeat-only
     fi
     vm_timeout=1200
     if [[ "$guest_arg" == --gtk-display-idle-only ]]; then
@@ -125,7 +127,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only) ]]; then
+if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only) ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -142,7 +144,7 @@ if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --nati
   payload+=("melania-clipboard-gtk=$gtk_clipboard")
   extra_packages=$'  - xwayland\n  - libgtk-4-1'
 fi
-if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only) ]]; then
+if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only) ]]; then
   gtk_display="$root/target/debug/melania-gtk-display-fixture"
   [[ -x "$gtk_display" ]] || { echo 'Build the real GTK Settings test harness first' >&2; exit 78; }
   payload+=("melania-gtk-display-fixture=$gtk_display")
@@ -244,7 +246,7 @@ fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only) || "$guest_arg" == --native-xwayland-multihead ]]; then
+elif [[ "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only) || "$guest_arg" == --native-xwayland-multihead ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 set +e
@@ -282,7 +284,7 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
     exit 1
   fi
 done
-if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only) ]]; then
+if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only) ]]; then
   if [[ "$guest_arg" == --gtk-display-idle-only ]]; then
     grep -Fq 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_IDLE_OBSERVED=true' "$normalized"
     grep -Fxq 'MELANIA_QEMU_NATIVE_DISPLAY_IDLE_UNCHANGED_AFTER_12=true' "$normalized"
@@ -291,6 +293,10 @@ if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secon
     grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOUNDARY_PREVIEW_AFTER=4' "$normalized"
     grep -Fxq 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=1280 before_frame=11' "$normalized"
   else
+  if [[ "$guest_arg" == --gtk-display-repeat-only ]]; then
+    grep -Fxq 'MELANIA_QEMU_GTK_NATIVE_REPEAT_SEQUENCE_PASS=true' "$normalized"
+    grep -Fxq 'MELANIA_QEMU_XDG_REPEATED_PREVIEW_SAME_PROXIES=true' "$normalized"
+  fi
   grep -Fq 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_TRY=true' "$normalized"
   grep -Fq 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEEP=true' "$normalized"
   grep -Fxq "MELANIA_QEMU_GTK_NATIVE_DISPLAY_HEAD_PASS=$gtk_side" "$normalized"

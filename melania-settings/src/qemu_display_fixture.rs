@@ -147,13 +147,14 @@ fn gtk_settings_keeps_live_native_display() {
     spin("different resolution can be tried", || apply.is_mapped() && apply.is_sensitive());
     use melania_control::display_catalog::{self,CatalogCommand,CatalogReply};
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
-    let rearm=late_kind.as_deref()==Ok("REARM_AFTER_REVERT");
+    let repeat=late_kind.as_deref()==Ok("REPEAT_RESTORE_KEEP");
+    let rearm=repeat || late_kind.as_deref()==Ok("REARM_AFTER_REVERT");
     let old_revision=if rearm {
         let CatalogReply::Catalog{revision,heads:2}=display_catalog::request(&path,CatalogCommand::List).unwrap()
             else {panic!("missing original display catalog before Revert");};
         Some(revision)
     } else {None};
-    if matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT")) {
+    if rearm || late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") {
         spin("four normal scanouts finish before Settings issues its request", ||
             saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=4 generation=4"));
         println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_REQUEST_AFTER_FOUR_ACKS=true");
@@ -162,8 +163,11 @@ fn gtk_settings_keeps_live_native_display() {
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_TRY=true");
 
     const LAST_PREVIEW: &str = "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2";
+    let first_decision_frame=if repeat {
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=6 crtcs=2"
+    } else {LAST_PREVIEW};
     spin("both confirmation actions plus two active windows", || {
-        keep.is_mapped() && keep.is_sensitive() && revert.is_mapped() && saw(LAST_PREVIEW)
+        keep.is_mapped() && keep.is_sensitive() && revert.is_mapped() && saw(first_decision_frame)
     });
     if let Some(old)=old_revision {
         revert.emit_clicked();
@@ -180,8 +184,25 @@ fn gtk_settings_keeps_live_native_display() {
             CatalogReply::Head{revision:seen,..} if seen==revision));
         assert_eq!(request(&path, ModeCommand::Status).unwrap(),ModeReply::Idle);
         println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_REARMED=true");
-        window.close();
-        return;
+        if !repeat {
+            window.close();
+            return;
+        }
+        let refresh=button("Aggiorna monitor");
+        spin("the reverted state closes the first dialog and resumes ordinary frame 7", ||
+            !keep.is_mapped() && refresh.is_sensitive() &&
+                saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=7 generation=7"));
+        refresh.emit_clicked();
+        spin("the fresh catalog shows the original current timing again",correct_head);
+        let fresh=model(&mode).unwrap();
+        let second=(0..fresh.n_items()).find(|index|fresh.string(*index).is_some_and(|label|
+            timing_label(&label)==Some((1024,768,60004)))).expect("fresh exact timing after Revert");
+        mode.set_selected(second);
+        spin("the refreshed GTK mode is selectable again",||apply.is_mapped() && apply.is_sensitive());
+        apply.emit_clicked();
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_SECOND_TRY_REVISION={revision}");
+        spin("second confirmation follows true KMS frames",||
+            keep.is_mapped() && keep.is_sensitive() && revert.is_mapped() && saw(LAST_PREVIEW));
     }
     keep.emit_clicked();
     const ADOPTED: &str = "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2";

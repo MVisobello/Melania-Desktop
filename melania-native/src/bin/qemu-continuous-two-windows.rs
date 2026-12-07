@@ -688,10 +688,11 @@ fn main()->Result<(),Box<dyn Error>> {
         return Err("secondary fixture requires the paced confirmed mode".into());
     }
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
-    let late_preview=matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
+    let repeat_mode=late_kind.as_deref()==Ok("REPEAT_RESTORE_KEEP");
+    let late_preview=repeat_mode || matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
     if late_preview && (preview_secondary ||
         (late_kind.as_deref()==Ok("REARM_AFTER_REVERT") && !manual_mode_revert) ||
-        (late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") && !manual_mode_keep)) {
+        ((late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") || repeat_mode) && !manual_mode_keep)) {
         return Err("late Settings fixture requires the declared primary mode decision".into());
     }
     let first_candidate=if late_preview {5} else {3};
@@ -730,23 +731,24 @@ fn main()->Result<(),Box<dyn Error>> {
             } else {Duration::from_secs(if index==11 {19}else{5})};
             std::thread::sleep(pace);
         }
-        if let Some(heads)=saved_heads.as_ref().filter(|_|paced_mode_preview && (index==first_candidate || index==11)) {
-            if late_preview && index==first_candidate {
-                // Both windows already received ordinary ACKs through 4.
-                // Do not submit a new frame until Settings actually changes
-                // the observed output; idle must keep the command socket live.
+        if let Some(heads)=saved_heads.as_ref().filter(|_|paced_mode_preview &&
+            (index==first_candidate || index==11 || (repeat_mode && matches!(index,7|8)))) {
+            if late_preview && (index==first_candidate || (repeat_mode && matches!(index,7|8))) {
+                // The verified Wayland transition, not a local sleep,
+                // releases the next app frame after each control decision.
                 let end=Instant::now()+Duration::from_secs(22);
+                let wanted=if repeat_mode && index==7 {(1280,800,74994)}else{(1024,768,60004)};
                 loop {
                     queue.roundtrip(&mut state)?;
                     if state.paired_done.iter().any(|(output,mode,origin,count)|
-                        output==&heads[0].0 && (*mode,*origin)==((1024,768,60004),(0,0))
+                        output==&heads[0].0 && (*mode,*origin)==(wanted,(0,0))
                             && *count>previous_done[0]) {break;}
-                    if Instant::now()>=end {return Err("late live preview never updated the real output".into());}
+                    if Instant::now()>=end {return Err(format!("late live preview never updated the real output before frame {index}").into());}
                     thread::sleep(Duration::from_millis(40));
                 }
             }
             queue.roundtrip(&mut state)?;
-            let restore=index==11 && !manual_mode_keep;
+            let restore=(index==11 && !manual_mode_keep) || (repeat_mode && index==7);
             let kept=index==11 && manual_mode_keep;
             let left=if restore || preview_secondary {(1280,800,74994)}else{(1024,768,60004)};
             let right=if preview_secondary && !restore {
@@ -777,6 +779,9 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
                 if kept {"kept"}else if restore {"restored"}else{"candidate"});
+            if repeat_mode && kept {
+                println!("MELANIA_QEMU_XDG_REPEATED_PREVIEW_SAME_PROXIES=true");
+            }
             if preview_secondary && kept {
                 println!("MELANIA_QEMU_XDG_SECONDARY_ONLY_KEEP_SAME_PROXIES=true");
             }
