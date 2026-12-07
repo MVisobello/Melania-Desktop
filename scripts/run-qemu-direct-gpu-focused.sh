@@ -37,6 +37,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1000
     proof=MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_MULTIHEAD_PASS=true
     focused=$proof ;;
+  native-xwayland-mixed)
+    guest_arg=--native-xwayland-mixed
+    vm_timeout=1000
+    proof=MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_MIXED_PASS=true
+    focused=$proof ;;
   prepared-vt)
     guest_arg=--prepared-vt-only
     vm_timeout=850
@@ -178,7 +183,7 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   payload+=("melania-auth-resize-client=$resize_client")
 fi
 extra_packages=''
-if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --native-xwayland-multihead ]]; then
+if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
   [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
   payload+=("melania-clipboard-gtk=$gtk_clipboard")
@@ -275,11 +280,13 @@ elif [[ "$guest_arg" == --dual-output-only ]]; then
   python3 "$root/scripts/inject-qemu-native-multihead-pointer.py" \
     --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
-elif [[ "$guest_arg" == --native-xwayland-multihead ]]; then
+elif [[ "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   observer_log="$report/qmp-native-xwayland-multihead.log"
+  observer_flags=()
+  if [[ "$guest_arg" == --native-xwayland-mixed ]]; then observer_flags+=(--mixed-scale); fi
   python3 "$root/scripts/inject-qemu-native-xwayland-multihead.py" \
     --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
-    --output "$report/native-xwayland-multihead.ppm" > "$observer_log" 2>&1 &
+    --output "$report/native-xwayland-multihead.ppm" "${observer_flags[@]}" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   observer_log="$report/qmp-native-xwayland-clipboard.log"
@@ -291,7 +298,7 @@ fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead ]]; then
+elif [[ "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 set +e
@@ -453,9 +460,12 @@ if [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_TWO_REAL_CRTC_COLORS=true' "$observer_log"
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_CLIPBOARD_BIDIRECTIONAL=true' "$observer_log"
 fi
-if [[ "$guest_arg" == --native-xwayland-multihead ]]; then
+if [[ "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_DISTINCT_CRTC_COLORS=true' "$observer_log"
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_REAL_MOVE_RESIZE=true' "$observer_log"
   grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_CLIPBOARD_BIDIRECTIONAL=true' "$observer_log"
+  if [[ "$guest_arg" == --native-xwayland-mixed ]]; then
+    grep -Fxq 'MELANIA_QEMU_NATIVE_XWAYLAND_MIXED_INPUT_AND_SCANOUT=true' "$observer_log"
+  fi
 fi
 echo 'MELANIA_QEMU_FOCUSED_DIRECT_GPU_RESULT=PASS'

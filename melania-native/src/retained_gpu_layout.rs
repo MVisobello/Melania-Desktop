@@ -350,6 +350,15 @@ impl ConfirmedPointerScene {
         PendingPointerScene{revision:self.revision,layout:layout.clone()}
     }
 
+    /// A repaint in the current topology can receive a press before its
+    /// ACK only if it preserves the exact last visible hit. Even matching
+    /// rectangles from a previous mode/seat revision are not eligible.
+    pub fn stable_target_while_pending(&self,frame:&PendingPointerScene,x:f64,y:f64)->bool {
+        !self.revoked && frame.revision==self.revision &&
+            self.current().is_some_and(|confirmed|
+                unchanged_pointer_target(confirmed,&frame.layout,x,y))
+    }
+
     pub fn confirm_frame(&mut self,frame:PendingPointerScene)->bool {
         if self.revoked || frame.revision!=self.revision {return false;}
         self.layout=Some(frame.layout);
@@ -388,6 +397,10 @@ mod confirmed_pointer_scene_tests {
         let candidate=right_window(GpuViewport::new(1792,683).unwrap(),1340);
         assert!(pointer.current().is_none());
         assert!(pointer.confirm_frame(pointer.stage(&normal)));
+        let before_mode=pointer.stage(&normal);
+        assert!(pointer.stable_target_while_pending(&before_mode,1600.0,100.0));
+        pointer.confirm_mode(normal.clone()).unwrap();
+        assert!(!pointer.stable_target_while_pending(&before_mode,1600.0,100.0));
         let old_ack=pointer.stage(&normal);
         pointer.confirm_mode(candidate.clone()).unwrap();
         assert!(!pointer.confirm_frame(old_ack));
@@ -404,10 +417,39 @@ mod confirmed_pointer_scene_tests {
         assert_eq!(pointer.current().unwrap().geometry(2),next.geometry(2));
         let after_pause=pointer.stage(&next);
         pointer.revoke();
+        assert!(!pointer.stable_target_while_pending(&after_pause,1600.0,100.0));
         assert!(!pointer.confirm_frame(after_pause));
         assert!(pointer.current().is_none());
         assert!(pointer.confirm_mode(normal).is_err());
     }
+}
+
+/// A queued SHM repaint may replace pixels without changing what the
+/// pointer can select. Only that stable, visible role may receive a press
+/// before the pending kernel frame ACK, never a speculative geometry.
+pub fn unchanged_pointer_target(confirmed:&RetainedGpuLayout,pending:&RetainedGpuLayout,
+    x:f64,y:f64)->bool {
+    confirmed.target_at(x,y).is_some_and(|target|pending.target_at(x,y)==Some(target))
+}
+
+#[cfg(test)]
+#[test]
+fn unchanged_pointer_target_accepts_repaint_not_move_hide_or_raise() {
+    let mut before=RetainedGpuLayout::default();
+    before.update_buffer(1,280,180).unwrap();
+    let mut after=before.clone();
+    after.update_buffer(1,280,180).unwrap();
+    assert!(unchanged_pointer_target(&before,&after,225.0,175.0));
+    assert!(!unchanged_pointer_target(&before,&after,10.0,10.0));
+    after.move_to(1,163,120).unwrap();
+    assert!(!unchanged_pointer_target(&before,&after,225.0,175.0));
+    let mut hidden=before.clone();
+    hidden.set_visible(1,false).unwrap();
+    assert!(!unchanged_pointer_target(&before,&hidden,225.0,175.0));
+    let mut covered=before.clone();
+    covered.update_buffer(2,280,180).unwrap();
+    covered.move_to(2,160,120).unwrap();
+    assert!(!unchanged_pointer_target(&before,&covered,225.0,175.0));
 }
 
 #[cfg(test)]
