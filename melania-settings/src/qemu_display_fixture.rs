@@ -134,6 +134,11 @@ fn gtk_settings_keeps_live_native_display() {
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_SELECTED={side}");
     mode.set_selected(choice);
     spin("different resolution can be tried", || apply.is_mapped() && apply.is_sensitive());
+    if std::env::var("MELANIA_QEMU_LATE_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+        spin("four normal scanouts finish before Settings issues its request", ||
+            saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=4 generation=4"));
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_REQUEST_AFTER_FOUR_ACKS=true");
+    }
     apply.emit_clicked();
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_TRY=true");
 

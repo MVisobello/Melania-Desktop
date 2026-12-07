@@ -99,17 +99,35 @@ fn next_direct_frame(
 fn read_next_frame(
     stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
     previous:Option<FrameIdentity>,expiry:Option<Instant>,requested:impl Fn()->bool,
-    mut guard:impl FnMut()->io::Result<()>,
+    guard:impl FnMut()->io::Result<()>,
 )->Result<Option<(FrameIdentity,DirectGpuFrame)>,Box<dyn Error>> {
+    match read_frame_event(stream,gpu,previous,guard,||
+        Ok(expiry.is_some_and(|deadline|requested() || Instant::now()>=deadline).then_some(())))? {
+        ReadEvent::Frame(identity,frame)=>Ok(Some((identity,frame))),
+        ReadEvent::Control(())=>Ok(None),
+        ReadEvent::Closed if expiry.is_none()=>Ok(None),
+        ReadEvent::Closed=>Err("client disconnected while two-head preview was active".into()),
+    }
+}
+
+enum ReadEvent<C> {
+    Frame(FrameIdentity,DirectGpuFrame),
+    Control(C),
+    Closed,
+}
+
+fn read_frame_event<C>(
+    stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
+    previous:Option<FrameIdentity>,mut guard:impl FnMut()->io::Result<()>,
+    control:impl FnMut()->io::Result<Option<C>>,
+)->Result<ReadEvent<C>,Box<dyn Error>> {
     let mut header=[0u8;32];
     let read=match PersistentFrameRead::begin_or_control(
-        stream,&mut header,MAX_PARTIAL_FRAME_TIME,&mut guard,
-        ||Ok(expiry.is_some_and(|deadline|requested() || Instant::now()>=deadline).then_some(())),
+        stream,&mut header,MAX_PARTIAL_FRAME_TIME,&mut guard,control,
     )? {
         FrameBoundary::Started(read)=>read,
-        FrameBoundary::Control(())=>return Ok(None),
-        FrameBoundary::Closed if expiry.is_none()=>return Ok(None),
-        FrameBoundary::Closed=>return Err("client disconnected while two-head preview was active".into()),
+        FrameBoundary::Control(command)=>return Ok(ReadEvent::Control(command)),
+        FrameBoundary::Closed=>return Ok(ReadEvent::Closed),
     };
     let identity=frame_identity(&header,previous)?;
     read.read_payload_guarded(stream,&mut [],&mut guard)?;
@@ -120,7 +138,7 @@ fn read_next_frame(
         (identity.epoch,identity.sequence,identity.generation) {
         return Err("multihead SHM payload does not match the direct header".into());
     }
-    Ok(Some((identity,frame)))
+    Ok(ReadEvent::Frame(identity,frame))
 }
 
 fn acknowledge(stream:&mut UnixStream,identity:FrameIdentity)->io::Result<()> {
@@ -184,6 +202,7 @@ struct PreviewInput<'a> {
     stream:&'a mut UnixStream,
     gpu:&'a std::sync::mpsc::Receiver<DirectGpuFrame>,
     presented:FrameIdentity,
+    admitted:Option<AdmittedMode>,
 }
 struct ExpiredLivePreview {
     scene:RecoverableLogicalScene,
@@ -196,61 +215,93 @@ enum LivePreviewEnd {
     KeptUntilSessionExit,
 }
 
-/// Accept a single explicitly selected fixture timing before allocating
-/// candidate scanouts. The exact current catalog plus active ownership
-/// determines which head is changed; never infer it from the UI index.
+type FixtureMode=(connector::Handle,control::Mode);
+type PreviewSocket=crate::native_mode_preview_ipc::QemuPreviewSocket;
+type ModeChoice=melania_control::display_catalog::DisplayChoice;
+
+struct AdmittedMode {
+    endpoint:PreviewSocket,
+    revision:u64,
+    target:FixtureMode,
+}
+
+struct LiveModeAdmission {
+    endpoint:PreviewSocket,
+    catalog:crate::native_display_catalog::NativeDisplayCatalog,
+    epoch:crate::native_mode_preview::ModePreviewEpoch,
+    supported:Vec<FixtureMode>,
+    revision:u64,
+}
+
+impl LiveModeAdmission {
+    fn open(card:&DrmDeviceFd,presentation:crate::native_presentation_guard::PresentationToken,
+        supported:Vec<FixtureMode>,mut guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        use crate::{native_display_catalog::NativeDisplayCatalog,native_mode_preview::ModePreviewEpoch};
+        use melania_control::display_catalog::{CatalogCommand,CatalogReply};
+        guard()?;
+        let epoch=ModePreviewEpoch{presentation,routing_revision:1};
+        let catalog=NativeDisplayCatalog::inspect(card,epoch,&mut guard)?;
+        let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
+            return Err("live worker did not acquire a valid two-head catalog".into());
+        };
+        let endpoint=PreviewSocket::open()?;
+        endpoint.announce_live_timeout_fixture();
+        std::io::stdout().flush()?;
+        Ok(Self{endpoint,catalog,epoch,supported,revision})
+    }
+
+    fn poll(&mut self,ready:bool)->io::Result<Option<ModeChoice>> {
+        let mut chosen=None;
+        let epoch=Some(self.epoch);
+        let catalog=&self.catalog;
+        let supported=&self.supported;
+        self.endpoint.pump_catalog(catalog,epoch,&mut chosen,|choice|
+            ready && catalog.select(epoch,choice).is_some_and(|target|supported.contains(&target)))?;
+        Ok(chosen)
+    }
+
+    fn admit(self,card:&DrmDeviceFd,choice:ModeChoice,mut guard:impl FnMut()->Result<(),String>)
+        ->Result<AdmittedMode,Box<dyn Error>> {
+        let target=self.catalog.revalidate_choice(card,Some(self.epoch),choice,&mut guard)?;
+        if !self.supported.contains(&target) {return Err("live selection lost its exact approved timing".into());}
+        let mode=crate::outputs::exact_mode_key(&target.1).ok_or("missing selected display metadata")?;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_SELECTION connector={} size={}x{} refresh_millihz={}",
+            u32::from(target.0),mode.width,mode.height,mode.refresh_millihz);
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true");
+        Ok(AdmittedMode{target,endpoint:self.endpoint,revision:self.revision})
+    }
+}
+
+// Backwards-compatible focused diagnostic; the ordinary service polls
+// LiveModeAdmission from the frame boundary instead of using this loop.
 fn require_live_preview_request(
-    card:&DrmDeviceFd,targets:&[(connector::Handle,control::Mode)],
+    card:&DrmDeviceFd,targets:Vec<FixtureMode>,lane:&QemuLiveModeLane,
     mut guard:impl FnMut()->Result<(),String>,
-)->Result<(crate::native_mode_preview_ipc::QemuPreviewSocket,u64,(connector::Handle,control::Mode)),Box<dyn Error>> {
-    use crate::{native_display_catalog::NativeDisplayCatalog,native_mode_preview::ModePreviewEpoch,
-        native_mode_preview_ipc::QemuPreviewSocket,native_presentation_guard::NativePresentationGuard};
-    use melania_control::display_catalog::{CatalogCommand,CatalogReply};
-    guard()?;
-    let mut lease=NativePresentationGuard::default();
-    lease.arm_initial(true).map_err(|e|format!("preview seat token: {e:?}"))?;
-    let epoch=ModePreviewEpoch{presentation:lease.ticket(true).ok_or("missing live mode lease")?,routing_revision:1};
-    let catalog=NativeDisplayCatalog::inspect(card,epoch,&mut guard)?;
-    let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
-        return Err("live worker did not acquire a valid two-head catalog".into());
-    };
-    let mut endpoint=QemuPreviewSocket::open()?;
-    endpoint.announce_live_timeout_fixture();
-    std::io::stdout().flush()?;
+)->Result<AdmittedMode,Box<dyn Error>> {
+    let mut admission=LiveModeAdmission::open(card,lane.0,targets,&mut guard)?;
     let deadline=Instant::now()+Duration::from_secs(8);
-    let mut chosen=None;
     loop {
         guard()?;
         if Instant::now()>=deadline {return Err("no exact live worker preview request arrived".into());}
-        endpoint.pump_catalog(&catalog,Some(epoch),&mut chosen,|choice|
-            catalog.select(Some(epoch),choice).is_some_and(|target|targets.contains(&target)))?;
-        if let Some(choice)=chosen {
-            let target=catalog.revalidate_choice(card,Some(epoch),choice,&mut guard)?;
-            if !targets.contains(&target) {return Err("live worker choice no longer matched exact timing".into());}
-            let mode=crate::outputs::exact_mode_key(&target.1).ok_or("missing selected display metadata")?;
-            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_SELECTION connector={} size={}x{} refresh_millihz={}",
-                u32::from(target.0),mode.width,mode.height,mode.refresh_millihz);
-            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true");
-            return Ok((endpoint,revision,target));
-        }
+        if let Some(choice)=admission.poll(true)? {return admission.admit(card,choice,&mut guard);}
         std::thread::sleep(Duration::from_millis(12));
     }
 }
 
-fn preflight_qemu_live_scene(
-    card:&DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
-    live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,
-    mut guard:impl FnMut()->Result<(),String>,
-)->Result<(LivePreviewEnd,(u16,u16)),Box<dyn Error>> {
-    let roundtrip=input.is_some();
-    use crate::native_mode_preview_ipc::LiveModeChoice;
-    use crate::{native_atomic_output_test::{ActiveTarget,LiveModeRevert,test_proposed_modes},
-        outputs::exact_mode_key};
+struct FixtureModes {
+    original:Vec<(u32,crate::outputs::ExactModeKey)>,
+    supported:Vec<FixtureMode>,
+    primary:Option<FixtureMode>,
+}
+
+fn qemu_fixture_modes(
+    card:&DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<FixtureModes,Box<dyn Error>> {
+    use crate::outputs::exact_mode_key;
     guard()?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
-    if topology.active.len()!=2 || live.windows().len()!=2 || live.windows().iter().any(|w|!w.visible) {
-        return Err("live preflight requires two confirmed visible SHM windows and heads".into());
-    }
+    if topology.active.len()!=2 {return Err("live preflight requires two verified heads".into());}
     let mut supported=Vec::new();
     let mut primary=None;
     let mut original_labels=Vec::new();
@@ -288,11 +339,37 @@ fn preflight_qemu_live_scene(
             _=>return Err("unrelated virtual head in the fixture".into()),
         }
     }
+    Ok(FixtureModes{original:original_labels,supported,primary})
+}
+
+fn preflight_qemu_live_scene(
+    card:&DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
+    live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<(LivePreviewEnd,(u16,u16)),Box<dyn Error>> {
+    let roundtrip=input.is_some();
+    use crate::native_mode_preview_ipc::LiveModeChoice;
+    use crate::{native_atomic_output_test::{ActiveTarget,LiveModeRevert,test_proposed_modes},
+        outputs::exact_mode_key};
+    guard()?;
+    let (topology,_)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    if topology.active.len()!=2 || live.windows().len()!=2 || live.windows().iter().any(|w|!w.visible) {
+        return Err("live preflight requires two confirmed visible SHM windows and heads".into());
+    }
+    let FixtureModes{original:original_labels,supported,primary}=qemu_fixture_modes(card,&mut guard)?;
     let mut endpoint=None;
-    let target=if roundtrip {
-        let (socket,revision,target)=require_live_preview_request(card,&supported,&mut guard)?;
-        endpoint=Some((socket,revision));
-        target
+    let mut ack_pending=true;
+    let target=if let Some(active)=input.as_mut() {
+        let admitted=match active.admitted.take() {
+            Some(admitted)=>{
+                ack_pending=false;
+                if !supported.contains(&admitted.target) {return Err("queued display timing disappeared before staging".into());}
+                admitted
+            },
+            None=>require_live_preview_request(card,supported,lane,&mut guard)?,
+        };
+        endpoint=Some((admitted.endpoint,admitted.revision));
+        admitted.target
     } else {
         primary.ok_or("no exact 1024x768 preflight timing on Virtual-1")?
     };
@@ -355,8 +432,10 @@ fn preflight_qemu_live_scene(
                 lease()?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true");
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_SWAPCHAIN_SLOTS={slots_per_head}");
-                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",last.sequence,last.generation);
-                acknowledge(stream,last)?;
+                if ack_pending {
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",last.sequence,last.generation);
+                    acknowledge(stream,last)?;
+                }
                 let mut updated=candidate.clone();
                 let mut fronts=targets.iter().map(|target|target.owned_framebuffer).collect::<Vec<_>>();
                 let mut candidate_frames=0u32;
@@ -621,6 +700,11 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if preview_preflight=>true,
         _=>return Err("live roundtrip requires the isolated multihead preflight".into()),
     };
+    let asynchronous_preview=match std::env::var("MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip=>true,
+        _=>return Err("asynchronous preview is an isolated multihead mode fixture".into()),
+    };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     if topology.active.len()!=2 || timings.iter().any(|timing|timing.position!=(0,0)) {
@@ -785,59 +869,81 @@ fn run_active_multi_shm(
             return Err("initial native multihead scanout did not settle".into());
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        let mut admission=if asynchronous_preview {
+            let fixture=qemu_fixture_modes(&card,&mut guard)?;
+            Some(LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,&mut guard)?)
+        } else {None};
         ready.send(QemuMultiShmReady{outputs,modes,viewport})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
         loop {
-            let Some((identity,job))=next_direct_frame(&mut stream,&gpu,prior,|| {
+            let eligible=prior.is_some() && scene.windows().len()==2 &&
+                scene.windows().iter().all(|role|role.visible);
+            let event=read_frame_event(&mut stream,&gpu,prior,|| {
                 guard().map_err(io::Error::other)?;
                 if !flips.verify_quiescent_topology().map_err(io::Error::other)? {
                     return Err(io::Error::other("direct read attempted with pending multihead flip"));
                 }
                 Ok(())
-            })? else {break;};
-            let ticket=job.0;
-            let placement=match &job.2 {
-                DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
-                    let (width,height)=pixels.dimensions();
-                    let mut layout=RetainedGpuLayout::with_viewport(viewport);
-                    Some(layout.place_multihead_buffer(job.1,width,height,flips.scaled_layout().outputs())?)
+            },|| match admission.as_mut() {
+                Some(endpoint)=>endpoint.poll(eligible),
+                None=>Ok(None),
+            })?;
+            let (identity,job,admitted)=match event {
+                ReadEvent::Closed=>break,
+                ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
+                ReadEvent::Control(choice)=>{
+                    let identity=prior.ok_or("cannot apply a mode before any confirmed frame")?;
+                    let request=admission.take().ok_or("missing live mode admission")?.admit(&card,choice,&mut guard)?;
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOUNDARY_PREVIEW_AFTER={}",identity.sequence);
+                    (identity,None,Some(request))
                 }
-                DirectGpuUpdate::ShmLogical{rect,..} if scene.get(job.1).is_none()=>{
-                    let mut layout=RetainedGpuLayout::with_viewport(viewport);
-                    let expected=layout.place_multihead_buffer(job.1,rect.width,rect.height,
-                        flips.scaled_layout().outputs())?;
-                    if expected!=*rect {return Err("initial logical SHM placement does not match the acquired outputs".into());}
-                    None
-                }
-                _=>None,
             };
-            let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
-                .then_some((identity.sequence,job.1));
-            presenter.submit(&mut flips,&scene,job,placement,Duration::from_secs(3),
-                &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle))?;
-            loop {
-                guard()?;
-                presenter.check_deadline(&mut flips,Instant::now())?;
-                if !drm_readable(&card)? {continue;}
-                if let Some(confirmed)=presenter.on_drm_readable_with(&mut flips,&mut scene,&mut guard,|receipt|{
-                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
-                        identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
-                        u32::from(receipt.framebuffer));
-                    Ok(())
-                })? {
-                    if confirmed!=ticket {return Err("multihead presenter returned a foreign scheduler ticket".into());}
-                    break;
+            let boundary_only=admitted.is_some();
+            if let Some(job)=job {
+                let ticket=job.0;
+                let placement=match &job.2 {
+                    DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
+                        let (width,height)=pixels.dimensions();
+                        let mut layout=RetainedGpuLayout::with_viewport(viewport);
+                        Some(layout.place_multihead_buffer(job.1,width,height,flips.scaled_layout().outputs())?)
+                    }
+                    DirectGpuUpdate::ShmLogical{rect,..} if scene.get(job.1).is_none()=>{
+                        let mut layout=RetainedGpuLayout::with_viewport(viewport);
+                        let expected=layout.place_multihead_buffer(job.1,rect.width,rect.height,
+                            flips.scaled_layout().outputs())?;
+                        if expected!=*rect {return Err("initial logical SHM placement does not match the acquired outputs".into());}
+                        None
+                    }
+                    _=>None,
+                };
+                let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
+                    .then_some((identity.sequence,job.1));
+                presenter.submit(&mut flips,&scene,job,placement,Duration::from_secs(3),
+                    &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle))?;
+                loop {
+                    guard()?;
+                    presenter.check_deadline(&mut flips,Instant::now())?;
+                    if !drm_readable(&card)? {continue;}
+                    if let Some(confirmed)=presenter.on_drm_readable_with(&mut flips,&mut scene,&mut guard,|receipt|{
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
+                            identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
+                            u32::from(receipt.framebuffer));
+                        Ok(())
+                    })? {
+                        if confirmed!=ticket {return Err("multihead presenter returned a foreign scheduler ticket".into());}
+                        break;
+                    }
                 }
             }
             guard()?;
-            if preview_preflight && identity.sequence==2 {
+            if boundary_only || (!asynchronous_preview && preview_preflight && identity.sequence==2) {
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight found outstanding client scanout".into());
                 }
                 let (expired,(trial_width,trial_height))=preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,
-                    preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity}),
+                    preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity,admitted}),
                     &mode_lane,&mut guard)?;
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight did not preserve the active scanouts".into());
@@ -875,9 +981,11 @@ fn run_active_multi_shm(
                     continue;
                 }
             }
-            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
-            acknowledge(&mut stream,identity)?;
-            prior=Some(identity);
+            if !boundary_only {
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
+                acknowledge(&mut stream,identity)?;
+                prior=Some(identity);
+            }
         }
         Ok(())
     })();

@@ -687,6 +687,11 @@ fn main()->Result<(),Box<dyn Error>> {
     if preview_secondary && !manual_mode_keep {
         return Err("secondary fixture requires the paced confirmed mode".into());
     }
+    let late_preview=std::env::var("MELANIA_QEMU_LATE_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if late_preview && (!manual_mode_keep || preview_secondary) {
+        return Err("late Settings fixture requires a confirmed primary mode".into());
+    }
+    let first_candidate=if late_preview {5} else {3};
     let saved_heads=if paced_mode_preview {
         let find=|mode,origin|state.paired_done.iter()
             .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
@@ -705,7 +710,21 @@ fn main()->Result<(),Box<dyn Error>> {
             } else {Duration::from_secs(if index==11 {19}else{5})};
             std::thread::sleep(pace);
         }
-        if let Some(heads)=saved_heads.as_ref().filter(|_|matches!(index,3|11)) {
+        if let Some(heads)=saved_heads.as_ref().filter(|_|index==first_candidate || index==11) {
+            if late_preview && index==first_candidate {
+                // Both windows already received ordinary ACKs through 4.
+                // Do not submit a new frame until Settings actually changes
+                // the observed output; idle must keep the command socket live.
+                let end=Instant::now()+Duration::from_secs(22);
+                loop {
+                    queue.roundtrip(&mut state)?;
+                    if state.paired_done.iter().any(|(output,mode,origin,count)|
+                        output==&heads[0].0 && (*mode,*origin)==((1024,768,60004),(0,0))
+                            && *count>previous_done[0]) {break;}
+                    if Instant::now()>=end {return Err("late live preview never updated the real output".into());}
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
             queue.roundtrip(&mut state)?;
             let restore=index==11 && !manual_mode_keep;
             let kept=index==11 && manual_mode_keep;
