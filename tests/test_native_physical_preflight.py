@@ -28,6 +28,30 @@ class NativePhysicalPreflight(unittest.TestCase):
                       STATUS=str(status), DETECTION=value)
                 self.assertEqual(r.returncode,expected,r.stderr)
 
+    def test_console_requires_matching_local_control_active_and_session_vt(self):
+        for device, control, active, session, expected in (
+                ("/dev/tty2","tty2","tty2","2",0),
+                ("/dev/tty12","tty12","tty12","",0),
+                ("/dev/tty2","pts/0","tty2","2",1),
+                ("/dev/tty2","?","tty2","2",1),
+                ("/dev/tty2","tty2","tty7","2",1),
+                ("/dev/tty2","tty2","tty2","7",1),
+                ("/dev/tty2","tty2","","2",1),
+                ("/dev/pts/2","pts/2","tty2","2",1),
+                ("/dev/tty0","tty0","tty0","0",1)):
+            with self.subTest(device=device,control=control,active=active,session=session):
+                r=run('matches_active_console "$DEVICE" "$CONTROL" "$ACTIVE" "$SESSION"\n',
+                      DEVICE=device, CONTROL=control, ACTIVE=active, SESSION=session)
+                self.assertEqual(r.returncode,expected,r.stderr)
+
+    def test_probe_revalidates_console_before_and_after_without_recording_a_false_pass(self):
+        caller=SCRIPT.split("\nprobe() {",1)[1].split("\nprobe seat_enum",1)[0]
+        before,after=caller.split('run_read_only_hardware_probe "$seconds"',1)
+        self.assertIn("verify_active_console",before)
+        self.assertLess(after.index("verify_active_console"),after.index("%s=PASS"))
+        self.assertIn("%s=BLOCKED:active_console_changed",before)
+        self.assertIn("%s=BLOCKED:active_console_changed",after)
+
     def test_read_only_probe_does_not_inherit_vt_graphics_or_display_switches(self):
         r=run('''
 export MELANIA_NATIVE_PHYSICAL_VT_PROOF=1 MELANIA_NATIVE_QEMU_PRESENTATION_CLOCK=YES_DISPOSABLE_QEMU

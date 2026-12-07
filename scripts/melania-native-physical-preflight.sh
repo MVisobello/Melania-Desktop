@@ -12,6 +12,23 @@ deny() {
 is_physical_detector_result() {
   [[ "$1" == 1 && "$2" == none ]]
 }
+matches_active_console() {
+  local device="$1" controlling="$2" active="$3" session_vt="$4"
+  [[ "$device" =~ ^/dev/tty([1-9][0-9]*)$ ]] || return 1
+  local number="${BASH_REMATCH[1]}"
+  local name="tty$number"
+  # A redirected device FD is not proof of a controlling login VT.
+  [[ "$controlling" == "$name" && "$active" == "$name" ]] || return 1
+  [[ -z "$session_vt" || "$session_vt" == "$number" ]]
+}
+verify_active_console() {
+  local controlling active
+  [[ -t 0 ]] || return 1
+  controlling="$(/usr/bin/ps -p "$$" -o tty=)" || return 1
+  read -r controlling <<< "$controlling" || return 1
+  IFS= read -r active < /sys/class/tty/tty0/active || return 1
+  matches_active_console "$console" "$controlling" "$active" "${XDG_VTNR:-}"
+}
 prepare_private_report() {
   local requested="$1"
   if [[ -z "$requested" ]]; then
@@ -52,6 +69,8 @@ run_read_only_hardware_probe() {
 console="$(readlink /proc/self/fd/0)" || deny 'controlling TTY unavailable'
 [[ "$console" =~ ^/dev/tty[1-9][0-9]*$ ]] ||
   deny 'dedicated /dev/ttyN required, not SSH or a terminal emulator'
+verify_active_console ||
+  deny 'stdin, controlling terminal and the active local VT must agree'
 [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]] ||
   deny 'XDG_RUNTIME_DIR missing'
 [[ -d /dev/dri ]] || deny 'DRM device directory missing'
@@ -75,6 +94,7 @@ report="$(prepare_private_report "${MELANIA_NATIVE_PHYSICAL_REPORT_DIR:-}")" ||
   printf 'UTC=%s\n' "$(date -u +%FT%TZ)"
   printf 'Kernel=%s\n' "$(uname -r)"
   printf 'Console=%s\n' "$console"
+  printf 'ConsolePolicy=controlling_and_active_at_probe_boundaries\n'
   printf 'NativeBinarySHA256=%s\n' "$original_binary"
   printf 'NATIVE_SESSION_READY=false\n'
   printf 'NotTested=scanout, VT recovery, GPU hotplug, multi-CRTC rendering, client DMA-BUF, Xwayland, login\n'
@@ -87,7 +107,15 @@ probe() {
   local code=0
   [[ "$(hardware_binary_hash "$binary")" == "$original_binary" ]] ||
     deny 'native Rust binary changed before the read-only probe'
+  if ! verify_active_console; then
+    printf '%s=BLOCKED:active_console_changed\n' "$name" >> "$report/manifest.txt"
+    deny 'active console changed before the read-only probe'
+  fi
   run_read_only_hardware_probe "$seconds" "$binary" "$@" > "$report/$name.log" 2>&1 || code=$?
+  if ! verify_active_console; then
+    printf '%s=BLOCKED:active_console_changed\n' "$name" >> "$report/manifest.txt"
+    deny 'active console changed during the read-only probe'
+  fi
   [[ "$(hardware_binary_hash "$binary")" == "$original_binary" ]] ||
     deny 'native Rust binary changed during the read-only probe'
   if [[ "$code" -eq 0 ]] && grep -Eq "$marker" "$report/$name.log"; then

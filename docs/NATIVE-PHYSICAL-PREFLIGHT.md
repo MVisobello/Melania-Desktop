@@ -16,8 +16,12 @@ MELANIA_NATIVE_PHYSICAL_ACK=READ_ONLY_HARDWARE_PREFLIGHT \
 
 The runner refuses virtual or unclassified systems, desktop sessions,
 remote or pseudoterminal stdin, root, and a runtime directory owned by
-another user. Only the known local session variables and experimental
-read-only seat flag reach the probe binary. It does not inherit desktop,
+another user. The controlling terminal, foreground kernel VT and
+optional session VT number must agree. Keep that VT in the foreground
+until the report is complete: the runner checks again immediately before
+and after each probe and records a blocked result on disagreement. It
+does not switch VTs on your behalf. Only the known local session
+variables and experimental read-only seat flag reach the probe binary. It does not inherit desktop,
 loader, forced VT, modeset, or QEMU experiment flags. If required for
 that host, the only accepted explicit libseat backends are `logind` and
 `seatd`.
