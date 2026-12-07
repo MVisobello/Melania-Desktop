@@ -956,14 +956,9 @@ fn preflight_qemu_live_scene<'card>(
                     verify_fronts(&fronts)?;
                     let owned_fronts=candidate_slots.iter().zip(&fronts)
                         .map(|((connector,_),fb)|(*connector,*fb)).collect::<Vec<_>>();
-                    let mut adopted=NativeMultiOutputFlips::capture_qemu_owned_fronts(
-                        card,&candidate_slots,&owned_fronts)?;
-                    // Capture acquires raw timings and therefore starts at
-                    // 100%. Keep uses the layout that Wayland acknowledged,
-                    // not the default scale of a fresh KMS dispatcher.
-                    adopted.reconfigure_scaled_layout(layout.outputs().to_vec())?;
-                    if adopted.scaled_layout().outputs()!=layout.outputs() ||
-                        !adopted.verify_quiescent_topology()? {
+                    let mut adopted=NativeMultiOutputFlips::capture_qemu_preview_layout(
+                        card,&candidate_slots,Some(&owned_fronts),&layout)?;
+                    if !adopted.verify_quiescent_topology()? {
                         return Err("could not adopt the confirmed preview swapchain".into());
                     }
                     // A fresh dispatcher starts with full damage. Settle

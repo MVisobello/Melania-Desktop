@@ -1815,12 +1815,22 @@ probe_two_head_gtk_mode() {
   [[ -n "$endpoint" && -S "$endpoint" ]] || fatal 'gtk_display_fixture_endpoint_missing'
   local gui_budget=30s
   if [[ ( "$late" == REPEAT_RESTORE_KEEP || "$late" == REPEAT_KEEP_RESTORE ) ]]; then gui_budget=42s; fi
-  if [[ "$late" == HALF_TURN_EXPIRES ]]; then gui_budget=75s; fi
+  local -a gui_runner=(timeout --signal=TERM --kill-after=3s "$gui_budget" xvfb-run -a "$binary")
+  if [[ "$late" == HALF_TURN_EXPIRES ]]; then
+    # The 50-second deadline belongs to the compositor, not this watchdog.
+    # A guest took 72.24s to pass all GTK assertions; the old 75s wrapper
+    # also charged Xvfb startup and cleanup, then returned 124. Give the
+    # fixture 50s + 27s for GTK/preview admission + its 8s settle block.
+    # Separately bound Xvfb startup and teardown. Keep the inner process
+    # in the outside watchdog's group so a hang cannot leave it behind.
+    gui_runner=(timeout --signal=TERM --kill-after=3s 105s xvfb-run -a
+      timeout --foreground --signal=TERM --kill-after=3s 85s "$binary")
+  fi
   MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT="$side" \
   MELANIA_QEMU_SECONDARY_CHOICE_FILE="$receipt" MELANIA_QEMU_LATE_PREVIEW="$late" \
   MELANIA_QEMU_IDLE_CATALOG="$idle" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
-    timeout --signal=TERM --kill-after=3s "$gui_budget" xvfb-run -a "$binary" --ignored --exact \
+    "${gui_runner[@]}" --ignored --exact \
       qemu_display_fixture::gtk_settings_keeps_live_native_display --nocapture
 }
 
@@ -2447,6 +2457,21 @@ run_native_xdg_multihead_shm_probe() (
       report 'MELANIA_QEMU_NATIVE_VERIFIED_MONOTONIC_SCENE_RECEIPTS=true'
     fi
     if [[ "$half_settlement" == keep ]]; then
+      # In the prior failure, the initial rotated frame reached the kernel
+      # but recapturing the first fresh preview frame discarded the scale.
+      awk '
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_SELECTED / {split($2,c,"="); right=c[2]}
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PREVIEW_RECAPTURE / {
+          split($2,g,"="); split($3,c,"="); split($4,s,"=")
+          if (g[2]<5 || g[2]>10 || seen[g[2],c[2]]++ || right+0==0 ||
+              (c[2]==right && s[2]!=180) || (c[2]!=right && s[2]!=120)) bad=1
+          if (c[2]==right) dense[g[2]]++; else one[g[2]]++
+        }
+        END {
+          for (i=5;i<=10;i++) if (dense[i]!=1 || one[i]!=1) bad=1
+          exit !(right && !bad)
+        }
+      ' "$dir/server.log" || fatal 'live_mixed_half_turn_preview_lost_per_head_scale'
       grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_FRESH=12 uploads=1 bytes=725760' "$dir/server.log" ||
         fatal 'live_mixed_half_turn_missing_dense_physical_raster_after_deadline'
       report 'MELANIA_QEMU_GTK_NATIVE_MIXED_HALF_TURN_KEPT=true'

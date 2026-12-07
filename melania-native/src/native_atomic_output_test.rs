@@ -981,11 +981,13 @@ pub(crate) fn present_updated_preview_heads(
     use rustix::event::{poll,PollFd,PollFlags};
     use std::time::{Duration,Instant};
     guard()?;
-    let mut flips=if let Some(fronts)=owned_fronts {
-        NativeMultiOutputFlips::capture_qemu_owned_fronts(card,swapchains,fronts)?
-    } else {NativeMultiOutputFlips::capture_qemu(card,swapchains)?};
-    if flips.scaled_layout().outputs()!=desktop.outputs() {
-        return Err("recaptured mode layout does not match the staged logical desktop".into());
+    let mut flips=NativeMultiOutputFlips::capture_qemu_preview_layout(
+        card,swapchains,owned_fronts,desktop)?;
+    // The full validated logical layout now belongs to this recaptured
+    // worker even when every raw mode/CRTC stayed exactly the same.
+    for head in flips.scaled_layout().outputs() {
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PREVIEW_RECAPTURE generation={generation} connector={} scale120={}",
+            head.id,head.scale.numerator());
     }
     if !flips.verify_quiescent_topology()? {
         return Err("preview scanout not quiescent before successor frame".into());
