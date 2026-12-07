@@ -1874,13 +1874,16 @@ run_gtk_display_probe() (
 run_native_xdg_multihead_shm_probe() (
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
-  local rotated="${7:-no}" transformed_source="${8:-no}"
+  local rotated="${7:-no}" transformed_source="${8:-no}" rebuild="${9:-no}"
   local half_settlement=no
   [[ "$transformed_source" == no ||
      "$transformed_source:$mixed:$manual:$driver:$side:$late:$idle:$rotated" == YES_DISPOSABLE_QEMU:1:0:ipc:primary:no:no:no ]] ||
     fatal 'invalid_native_transformed_shm_source_fixture'
   [[ "$rotated" == no || ( "$rotated" == YES_DISPOSABLE_QEMU && "$mixed" == 1 ) ]] ||
     fatal 'invalid_native_multihead_rotation_fixture'
+  [[ "$rebuild" == no ||
+     "$rebuild:$mixed:$manual:$driver:$side:$late:$idle:$rotated:$transformed_source" == YES_DISPOSABLE_QEMU:1:0:ipc:primary:no:no:no:no ]] ||
+    fatal 'invalid_native_egl_rebuild_fixture'
   local candidate_size=1024x768 candidate_viewport=2048x768 candidate_seam=1024
   if [[ "$side" == secondary ]]; then
     [[ "$driver" == gtk && "$manual" == 2 && "$mixed" == 0 ]] ||
@@ -1949,6 +1952,8 @@ run_native_xdg_multihead_shm_probe() (
     elif [[ "$transformed_source" == YES_DISPOSABLE_QEMU ]]; then
       server_environment+=(MELANIA_NATIVE_XDG_SHM_SOURCE_TRANSFORM_PROOF=YES_DISPOSABLE_QEMU)
       client_environment+=(MELANIA_QEMU_XDG_SHM_SOURCE_TRANSFORM=YES_DISPOSABLE_QEMU)
+    elif [[ "$rebuild" == YES_DISPOSABLE_QEMU ]]; then
+      server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILD=YES_DISPOSABLE_QEMU)
     elif [[ "$half_settlement" == no ]]; then
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
     fi
@@ -2003,6 +2008,8 @@ run_native_xdg_multihead_shm_probe() (
   }
   if [[ "$transformed_source" == YES_DISPOSABLE_QEMU ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_source_client_failed'
+  elif [[ "$rebuild" == YES_DISPOSABLE_QEMU ]]; then
+    run_native_xdg_multihead_client || fatal 'native_xdg_egl_rebuild_client_failed'
   elif [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
   elif [[ "$mixed" == 1 && "$half_settlement" == no ]]; then
@@ -2401,6 +2408,27 @@ run_native_xdg_multihead_shm_probe() (
     }
     END {exit !(head[0] && head[1] && head[0]!=head[1] && crtc[0]!=crtc[1] && !bad)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_clients_did_not_present_on_distinct_crtcs'
+  if [[ "$rebuild" == YES_DISPOSABLE_QEMU ]]; then
+    awk '
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILT sequence=7 pinned_fronts=2$/ {
+        rebuild++; rebuilt=NR
+      }
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILT_SAMPLE / {
+        split($2,s,"="); if ((s[2]!=7 && s[2]!=8) || sample[s[2]] ||
+            !rebuilt || NR<=rebuilt) bad=1
+        sample[s[2]]=NR; exact[s[2]]=$3 ":" $4; connector[s[2]]=$3
+      }
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT / {
+        split($2,s,"=")
+        if (s[2]==7 || s[2]==8) {
+          if (!sample[s[2]] || sample[s[2]]>=NR || exact[s[2]]!=($4 ":" $6)) bad=1
+          seen[s[2]]++
+        }
+      }
+      END {exit !(rebuild==1 && seen[7]==1 && seen[8]==1 && connector[7]!=connector[8] && !bad)}
+    ' "$dir/server.log" || fatal 'the_new_egl_context_did_not_present_both_original_heads'
+    report 'MELANIA_QEMU_NATIVE_SHM_EGL_REBUILD_VISIBLE=true'
+  fi
   if [[ "$transformed_source" == YES_DISPOSABLE_QEMU ]]; then
     local angle
     for sequence in 4 6 8 10 12; do
@@ -2492,13 +2520,19 @@ run_native_xdg_multihead_shm_probe() (
 )
 
 run_transformed_shm_source_probe() (
+  local rebuild="${1:-no}"
+  [[ "$rebuild" == no || "$rebuild" == YES_DISPOSABLE_QEMU ]] || fatal 'unknown_native_shm_rebuild'
   local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
   [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
      "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'transformed_source_requires_idle_two_head_console'
   trap 'printf "%s\n" detect > "$second/status" || true' EXIT
   printf '%s\n' on > "$second/status"
-  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no YES_DISPOSABLE_QEMU
+  if [[ "$rebuild" == YES_DISPOSABLE_QEMU ]]; then
+    run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no no YES_DISPOSABLE_QEMU
+  else
+    run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no YES_DISPOSABLE_QEMU
+  fi
   printf '%s\n' detect > "$second/status"
   for _ in $(seq 1 50); do
     [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] && break
@@ -2507,7 +2541,11 @@ run_transformed_shm_source_probe() (
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
      "$(cat "$second/enabled")" == disabled ]] || fatal 'transformed_source_console_not_restored'
   trap - EXIT
-  report 'MELANIA_QEMU_FOCUSED_SHM_SOURCE_TRANSFORM_PASS=true'
+  if [[ "$rebuild" == YES_DISPOSABLE_QEMU ]]; then
+    report 'MELANIA_QEMU_FOCUSED_SHM_EGL_REBUILD_PASS=true'
+  else
+    report 'MELANIA_QEMU_FOCUSED_SHM_SOURCE_TRANSFORM_PASS=true'
+  fi
 )
 
 run_dual_output_probe() (
@@ -2752,7 +2790,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
-      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only || "${1:-}" == --shm-source-transform-only ||
+      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only || "${1:-}" == --shm-source-transform-only || "${1:-}" == --shm-egl-rebuild-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
@@ -2798,6 +2836,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_dual_output_probe
   elif [[ "$1" == --shm-source-transform-only ]]; then
     run_transformed_shm_source_probe
+  elif [[ "$1" == --shm-egl-rebuild-only ]]; then
+    run_transformed_shm_source_probe YES_DISPOSABLE_QEMU
   elif [[ "$1" == --direct-shm-fractional ]]; then
     run_direct_shm_only_probe 1280x800 1
   elif [[ "$1" == --direct-shm-alt-boot ]]; then

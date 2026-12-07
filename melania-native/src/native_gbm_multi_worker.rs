@@ -1223,6 +1223,14 @@ fn run_active_multi_shm(
             outputs.iter().any(|out|out.scale.numerator()==180)=>true,
         _=>return Err("rotated SHM source proof requires ordinary isolated mixed-density scanout".into()),
     };
+    let reset_renderer=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILD").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && !preview_preflight && !source_transform_proof &&
+            rotated_right.is_none() && outputs.iter().any(|out|out.scale.numerator()==180)=>true,
+        _=>return Err("EGL recreation requires ordinary isolated mixed-density scanout".into()),
+    };
+    let mut renderer=Some(renderer);
+    let mut recreated=false;
     let mut adopted_session=None;
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
@@ -1230,6 +1238,29 @@ fn run_active_multi_shm(
         let mut textures=std::collections::BTreeMap::new();
         let mut draw=|candidate:&RecoverableLogicalScene,output:ScaledOutput,fb,oracle:Option<(u64,u64)>|->Result<(),String>{
             let result=(||->Result<(),Box<dyn Error>>{
+                if reset_renderer && oracle==Some((7,1)) && !recreated {
+                    if texture_source.windows().len()!=2 || textures.len()!=2 ||
+                       candidate.windows().len()!=2 ||
+                       candidate.windows().iter().any(|window|!window.visible) {
+                        return Err("EGL recovery boundary lost a retained window".into());
+                    }
+                    // Ordinary scene receive independently requires a quiet
+                    // KMS route before entering this drawing callback.
+                    let (front,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                    // Never retain GL textures from the old context.
+                    textures.clear();
+                    texture_source=RecoverableLogicalScene::default();
+                    drop(renderer.take().ok_or("lost original EGL renderer")?);
+                    renderer=Some(unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?);
+                    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                    let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                    crate::native_output_topology::verify_unchanged_scanout_epoch(
+                        &front,&timings,&current,&current_timings)?;
+                    recreated=true;
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILT sequence=7 pinned_fronts=2");
+                }
+                let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
                 textures.retain(|id,_|candidate.get(*id).is_some());
                 for window in candidate.windows() {
                     let id=window.id;
@@ -1296,7 +1327,7 @@ fn run_active_multi_shm(
                             let ly=rect.y+rect.height*(1+2*qy)/4;
                             let (px,py)=output.physical_pointer(f64::from(lx),f64::from(ly))
                                 .ok_or("transformed client quadrant outside actual scanout")?;
-                            let found=sample_direct_gpu_pixel(&mut renderer,px.floor() as i32,py.floor() as i32)?;
+                            let found=sample_direct_gpu_pixel(renderer,px.floor() as i32,py.floor() as i32)?;
                             let wanted=[expected[0].wrapping_add(qx as u8*79),
                                 expected[1].wrapping_add(qy as u8*83),expected[2]];
                             if !found.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
@@ -1306,13 +1337,20 @@ fn run_active_multi_shm(
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SOURCE_QUADRANTS sequence={sequence} connector={} fb={}",
                             output.id,u32::from(fb));
                     } else {
-                        let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
+                        let actual=sample_direct_gpu_pixel(renderer,x,y)?;
                         if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=4) {
                             return Err(format!("native XDG scanout pixel {sequence}: {actual:?} expected {expected:?}").into());
                         }
                     }
                     if rotated_right==Some(output.id) {
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_VISIBLE sequence={sequence} connector={} fb={} x={x} y={y}",
+                            output.id,u32::from(fb));
+                    }
+                    if recreated && matches!(sequence,7|8) {
+                        if textures.len()!=2 || texture_source.windows().len()!=2 {
+                            return Err("new EGL context did not import both retained SHM textures".into());
+                        }
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILT_SAMPLE sequence={sequence} connector={} fb={}",
                             output.id,u32::from(fb));
                     }
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={sequence} connector={} fb={}",
