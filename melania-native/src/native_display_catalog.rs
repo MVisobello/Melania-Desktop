@@ -105,6 +105,12 @@ impl NativeDisplayCatalog {
                 head_by_index(index).map_or(CatalogReply::Rejected,|head|CatalogReply::Head{
                     revision,connector:u32::from(head.id),current:head.current,
                     modes:head.modes.len() as u8,orientations:1}),
+            // The currently enabled worker only supports and verifies
+            // Normal at inspection. A future rotated worker must provide
+            // its verified software transform instead of inferring it.
+            CatalogCommand::CurrentOrientation{revision,connector} if revision==self.revision=>
+                head_by_id(connector).map_or(CatalogReply::Rejected,|_|CatalogReply::CurrentOrientation{
+                    revision,connector,orientation:Orientation::Normal}),
             CatalogCommand::Mode{revision,connector,index} if revision==self.revision=>
                 head_by_id(connector).and_then(|head|head.modes.get(usize::from(index)))
                     .map_or(CatalogReply::Rejected,|candidate|CatalogReply::Mode{revision,connector,index,

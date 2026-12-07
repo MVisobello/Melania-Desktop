@@ -11,6 +11,8 @@ impl Orientation {
         match degrees {0=>Some(Self::Normal),90=>Some(Self::Degrees90),
             180=>Some(Self::Degrees180),270=>Some(Self::Degrees270),_=>None}
     }
+    pub const ALL:[Self;4]=[Self::Normal,Self::Degrees90,Self::Degrees180,Self::Degrees270];
+    pub fn bit(self)->u8 {1u8<<(self.degrees()/90)}
     pub fn degrees(self)->u16 {
         match self {Self::Normal=>0,Self::Degrees90=>90,Self::Degrees180=>180,Self::Degrees270=>270}
     }
@@ -29,6 +31,7 @@ pub enum CatalogCommand {
     List,
     Head{revision:u64,index:u8},
     Mode{revision:u64,connector:u32,index:u8},
+    CurrentOrientation{revision:u64,connector:u32},
     Try(DisplayChoice),
 }
 
@@ -37,6 +40,7 @@ pub enum CatalogReply {
     Catalog{revision:u64,heads:u8},
     Head{revision:u64,connector:u32,current:u8,modes:u8,orientations:u8},
     Mode{revision:u64,connector:u32,index:u8,width:u16,height:u16,refresh_millihz:u32},
+    CurrentOrientation{revision:u64,connector:u32,orientation:Orientation},
     Queued,
     Rejected,
 }
@@ -62,6 +66,8 @@ impl CatalogCommand {
                 revision:revision(rev)?,index:number(index).filter(|n|*n<MAX_HEADS)?}),
             ["DISP","MODE",rev,head,index]=>Some(Self::Mode{
                 revision:revision(rev)?,connector:connector(head)?,index:mode(index)?}),
+            ["DISP","ORIENTATION",rev,head]=>Some(Self::CurrentOrientation{
+                revision:revision(rev)?,connector:connector(head)?}),
             ["DISP","TRY",rev,head,index,rotation]=>Some(Self::Try(DisplayChoice{
                 revision:revision(rev)?,connector:connector(head)?,mode:mode(index)?,
                 orientation:Orientation::from_degrees(number(rotation)?)?})),
@@ -74,6 +80,7 @@ impl CatalogCommand {
             Self::List=>"DISP LIST\n".into(),
             Self::Head{revision,index}=>format!("DISP HEAD {revision} {index}\n"),
             Self::Mode{revision,connector,index}=>format!("DISP MODE {revision} {connector} {index}\n"),
+            Self::CurrentOrientation{revision,connector}=>format!("DISP ORIENTATION {revision} {connector}\n"),
             Self::Try(choice)=>format!("DISP TRY {} {} {} {}\n",
                 choice.revision,choice.connector,choice.mode,choice.orientation.degrees()),
         }
@@ -96,6 +103,9 @@ impl CatalogReply {
                 width:number(w).filter(|n|(1..=16384).contains(n))?,
                 height:number(h).filter(|n|(1..=16384).contains(n))?,
                 refresh_millihz:number(refresh).filter(|n|*n>0)?}),
+            ["DISP","ORIENTATION",rev,head,value]=>Some(Self::CurrentOrientation{
+                revision:revision(rev)?,connector:connector(head)?,
+                orientation:Orientation::from_degrees(number(value)?)?}),
             ["DISP","QUEUED"]=>Some(Self::Queued),
             ["DISP","REJECTED"]=>Some(Self::Rejected),
             _=>None,
@@ -109,6 +119,8 @@ impl CatalogReply {
                 format!("DISP HEAD {revision} {connector} {current} {modes} {orientations}\n"),
             Self::Mode{revision,connector,index,width,height,refresh_millihz}=>
                 format!("DISP MODE {revision} {connector} {index} {width} {height} {refresh_millihz}\n"),
+            Self::CurrentOrientation{revision,connector,orientation}=>
+                format!("DISP ORIENTATION {revision} {connector} {}\n",orientation.degrees()),
             Self::Queued=>"DISP QUEUED\n".into(),
             Self::Rejected=>"DISP REJECTED\n".into(),
         }
@@ -136,6 +148,20 @@ mod tests {
             "DISP HEAD 3 8\n","DISP LIST\nMODE KEEP 1\n","DISP LIST\r\n"] {
             assert_eq!(CatalogCommand::parse(line),None);
         }
+    }
+
+    #[test]
+    fn current_orientation_is_connector_and_revision_qualified() {
+        let request=CatalogCommand::CurrentOrientation{revision:3,connector:42};
+        assert_eq!(CatalogCommand::parse(&request.wire()),Some(request));
+        for (index,orientation) in Orientation::ALL.into_iter().enumerate() {
+            let reply=CatalogReply::CurrentOrientation{revision:3,connector:42,orientation};
+            assert_eq!(CatalogReply::parse(&reply.wire()),Some(reply));
+            assert_eq!(orientation.bit(),1<<index);
+        }
+        assert!(CatalogCommand::parse("DISP ORIENTATION 0 42\n").is_none());
+        assert!(CatalogReply::parse("DISP ORIENTATION 3 0 90\n").is_none());
+        assert!(CatalogReply::parse("DISP ORIENTATION 3 42 45\n").is_none());
     }
 
     #[test]
