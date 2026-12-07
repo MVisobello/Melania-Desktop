@@ -5,7 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+from statistics import median
 import time
+
+NANOSECONDS = 1_000_000_000
+MEMORY_FIELDS = ("rss_kib", "pss_kib")
 
 
 def process_ticks(text):
@@ -40,14 +44,33 @@ def engines(blobs):
     return measurements
 
 
-def snapshot(proc):
-    stamp = time.monotonic()
-    start, ticks = process_ticks((proc / "stat").read_text())
-    memory = {"rss_kib": None, "pss_kib": None}
+def memory_snapshot(proc):
+    memory = dict.fromkeys(MEMORY_FIELDS)
     try:
         memory.update(memories((proc / "smaps_rollup").read_text()))
-    except PermissionError:
+    except (FileNotFoundError, PermissionError):
+        # The kernel can omit smaps_rollup or restrict it; the process ID
+        # is fenced separately. Neither condition measures zero memory.
         pass
+    return memory
+
+
+def verify_identity(proc, start):
+    if process_ticks((proc / "stat").read_text())[0] != start:
+        raise ValueError("process changed while sampling")
+
+
+def verified_memory(proc, start):
+    verify_identity(proc, start)
+    memory = memory_snapshot(proc)
+    verify_identity(proc, start)
+    return memory
+
+
+def snapshot(proc):
+    stamp = time.monotonic_ns()
+    start, ticks = process_ticks((proc / "stat").read_text())
+    memory = memory_snapshot(proc)
     blobs = []
     try:
         for fd in (proc / "fdinfo").iterdir():
@@ -57,9 +80,56 @@ def snapshot(proc):
                 continue
     except PermissionError:
         pass
-    if process_ticks((proc / "stat").read_text())[0] != start:
-        raise ValueError("process changed while sampling")
+    verify_identity(proc, start)
     return stamp, (start, ticks, memory, engines(blobs))
+
+
+def collect_memory(started, duration, interval, read, *, clock=time.monotonic_ns, sleep=time.sleep):
+    """Sample interior absolute ticks. Never fill gaps with back-to-back reads."""
+    if not 0 < interval < duration:
+        raise ValueError("memory sampling interval must fit the measurement window")
+    end = started + duration
+    last_tick = (duration - 1) // interval
+    tick = 1
+    missed = 0
+    samples = []
+    while tick <= last_tick:
+        stamp = clock()
+        target = started + tick * interval
+        if stamp < target:
+            sleep((target - stamp) / NANOSECONDS)
+            continue
+        if stamp >= end:
+            missed += last_tick - tick + 1
+            break
+        # If the sampler was descheduled for whole ticks, record only the
+        # most recent tick actually reached and count all older ones lost.
+        reached = (stamp - started) // interval
+        missed += reached - tick
+        samples.append((stamp - started, read()))
+        tick = reached + 1
+        # A long /proc read can reach a tick that we cannot safely sample
+        # without an immediate second scan of the same memory state.
+        settled = clock()
+        skip_to = min(last_tick + 1, (settled - started) // interval + 1)
+        if skip_to > tick:
+            missed += skip_to - tick
+            tick = skip_to
+    delay = end - clock()
+    if delay > 0:
+        sleep(delay / NANOSECONDS)
+    return samples, missed
+
+
+def memory_report(interval, offsets, missed):
+    summary = {}
+    for key in MEMORY_FIELDS:
+        values = [sample[key] for _, sample in offsets if sample.get(key) is not None]
+        summary[key] = ({"observed": len(values), "min": min(values), "median": median(values),
+                         "max_sampled": max(values)} if values else None)
+    return {"requested_interval_seconds": interval, "missed_interior_samples": missed,
+            "samples": [{"elapsed_ms": elapsed // 1_000_000, **sample} for elapsed, sample in offsets],
+            "summary": summary}
 
 
 def result(first, last, seconds, hz):
@@ -82,15 +152,26 @@ def main():
     parser.add_argument("pid", type=int, help="already running compositor PID")
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--workload", choices=("idle", "active"), required=True)
+    parser.add_argument("--memory-interval", type=int, help="sample RSS/PSS every N seconds (opt-in)")
     args = parser.parse_args()
     if args.pid <= 0 or not 1 <= args.seconds <= 600:
         parser.error("PID must be positive and duration must be in [1,600] seconds")
+    if args.memory_interval is not None and not 1 <= args.memory_interval <= min(60, args.seconds - 1):
+        parser.error("--memory-interval must be in [1,60] and less than --seconds")
     try:
         proc = Path("/proc") / str(args.pid)
         started, first = snapshot(proc)
-        time.sleep(args.seconds)
+        if args.memory_interval is None:
+            time.sleep(args.seconds)
+        else:
+            samples, missed = collect_memory(started, args.seconds * NANOSECONDS,
+                args.memory_interval * NANOSECONDS, lambda: verified_memory(proc, first[0]))
         stopped, last = snapshot(proc)
-        report = result(first, last, stopped - started, os.sysconf("SC_CLK_TCK"))
+        elapsed = stopped - started
+        report = result(first, last, elapsed / NANOSECONDS, os.sysconf("SC_CLK_TCK"))
+        if args.memory_interval is not None:
+            window = [(0, first[2]), *samples, (elapsed, last[2])]
+            report["memory_window"] = memory_report(args.memory_interval, window, missed)
     except (OSError, ValueError, IndexError) as error:
         parser.exit(1, f"measurement unavailable: {error}\n")
     print(json.dumps({"pid": args.pid, "workload": args.workload, **report}, indent=2))
