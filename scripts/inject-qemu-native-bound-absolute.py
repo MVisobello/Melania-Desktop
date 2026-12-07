@@ -21,6 +21,20 @@ def raw_tablet_axes(x, y):
             round(min(v, 767) * 32767 / 767))
 
 
+def bound_tablet_sequence():
+    """Enter, move, press/release on B, then leave into the right background."""
+    def motion(x, y):
+        horizontal, vertical = raw_tablet_axes(x, y)
+        return [{"type": "abs", "data": {"axis": "x", "value": horizontal}},
+                {"type": "abs", "data": {"axis": "y", "value": vertical}}]
+
+    def left(down):
+        return [{"type": "btn", "data": {"button": "left", "down": down}}]
+
+    return (motion(206, 227.25), motion(246, 264.5), left(True),
+            left(False), motion(40, 60))
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--serial",type=Path,required=True)
@@ -29,14 +43,11 @@ def main():
     args=parser.parse_args()
     wait_marker(args.serial,PREFIX+"READY=true",time.monotonic()+args.timeout)
     deadline=time.monotonic()+30
-    # Confirmed B starts at right-head (146,190). Trigger actual wl_pointer
-    # events at (60,37.25) and (100,74.5), then leave into right background.
-    for step, (x, y) in enumerate(((206,227.25),(246,264.5),(40,60)),1):
-        horizontal, vertical=raw_tablet_axes(x,y)
-        axes=[{"type":"abs","data":{"axis":"x","value":horizontal}},
-              {"type":"abs","data":{"axis":"y","value":vertical}}]
-        qmp(args.qmp,{"execute":"input-send-event","arguments":{"events":axes}})
-        wait_marker(args.serial,f"{PREFIX}STEP={step}",deadline)
+    # Confirmed B starts at right-head (146,190). Every raw USB
+    # injection must produce its own ordered receipt from that client.
+    for step, events in enumerate(bound_tablet_sequence(), 1):
+        qmp(args.qmp, {"execute": "input-send-event", "arguments": {"events": events}})
+        wait_marker(args.serial, f"{PREFIX}STEP={step}", deadline)
     wait_marker(args.serial,PREFIX+"LOGICAL_COORDS=true",deadline)
     print(PREFIX+"QMP_PROJECTION_PASS=true",flush=True)
 

@@ -2035,7 +2035,7 @@ run_native_xdg_multihead_shm_probe() (
   elif [[ "$mixed" == 1 && "$half_settlement" == no ]]; then
     local ready=0 last=0 done=0 steps=6 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
     if [[ "$bound_absolute" == YES_DISPOSABLE_QEMU ]]; then
-      steps=3
+      steps=5
       prefix=MELANIA_QEMU_BOUND_ABSOLUTE_
     fi
     run_native_xdg_multihead_client &

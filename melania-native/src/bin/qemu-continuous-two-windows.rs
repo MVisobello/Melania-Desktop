@@ -146,16 +146,26 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
                 if expected && near(x,y,100.0,74.5) {
                     Some(s.fractional_pointer_step+1)
                 } else if (at_enter && matches!(s.fractional_pointer_step,1|4)) ||
-                    (near(x,y,100.0,74.5) && matches!(s.fractional_pointer_step,2|5)) {
+                    (near(x,y,100.0,74.5) && if s.bound_absolute_probe {
+                        matches!(s.fractional_pointer_step,2..=4)
+                    } else {matches!(s.fractional_pointer_step,2|5)}) {
                     None
                 } else {s.fractional_pointer_error=true;None}
             },
             wl_pointer::Event::Leave{surface,..}=>{
                 let target=slot(&surface);
-                let expected=if s.bound_absolute_probe {(s.fractional_pointer_step,target)==(2,Some(2))}
+                let expected=if s.bound_absolute_probe {(s.fractional_pointer_step,target)==(4,Some(2))}
                     else {matches!((s.fractional_pointer_step,target),(2,Some(1))|(5,Some(2)))};
                 if s.fractional_pointer_focus==target && expected {
                     s.fractional_pointer_focus=None;
+                    Some(s.fractional_pointer_step+1)
+                } else {s.fractional_pointer_error=true;None}
+            },
+            wl_pointer::Event::Button{button:0x110,state,..} if s.bound_absolute_probe=>{
+                use wayland_client::WEnum::Value;
+                use wl_pointer::ButtonState::{Pressed,Released};
+                if s.fractional_pointer_focus==Some(2) &&
+                    matches!((s.fractional_pointer_step,state),(2,Value(Pressed))|(3,Value(Released))) {
                     Some(s.fractional_pointer_step+1)
                 } else {s.fractional_pointer_error=true;None}
             },
@@ -1403,7 +1413,7 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true");
         }
         std::io::stdout().flush()?;
-        let steps=if state.bound_absolute_probe {3} else {6};
+        let steps=if state.bound_absolute_probe {5} else {6};
         let deadline=Instant::now()+Duration::from_secs(40);
         while state.fractional_pointer_step<steps && !state.fractional_pointer_error &&
             Instant::now()<deadline {

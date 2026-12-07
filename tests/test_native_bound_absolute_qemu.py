@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
-AXES=runpy.run_path(str(ROOT/"scripts/inject-qemu-native-bound-absolute.py"))["raw_tablet_axes"]
+INJECTOR=runpy.run_path(str(ROOT/"scripts/inject-qemu-native-bound-absolute.py"))
+AXES=INJECTOR["raw_tablet_axes"]
 
 
 class BoundTabletProjection(unittest.TestCase):
@@ -17,6 +18,14 @@ class BoundTabletProjection(unittest.TestCase):
                             (round((1280+206)*32767/1791),round(227.25*32767/682)))
         with self.assertRaises(ValueError):
             AXES(512,0)
+
+    def test_click_is_held_and_released_between_the_two_last_motions(self):
+        phases=INJECTOR["bound_tablet_sequence"]()
+        self.assertEqual([[event["type"] for event in phase] for phase in phases],
+                         [["abs", "abs"], ["abs", "abs"], ["btn"], ["btn"], ["abs", "abs"]])
+        self.assertEqual(phases[2][0]["data"], {"button": "left", "down": True})
+        self.assertEqual(phases[3][0]["data"], {"button": "left", "down": False})
+        self.assertEqual(tuple(event["data"]["value"] for event in phases[4]), AXES(40,60))
 
     def test_ci_accepts_the_exact_bound_absolute_probe_ref(self):
         picker=ROOT/"scripts/select-native-qemu-probe.sh"
