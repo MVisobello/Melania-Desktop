@@ -6611,12 +6611,48 @@ fn live_display_rearm_require_new_revision_after_verified_restore() {
     assert!(!revision.accepts(10,false,false));
 }
 
-/// Bridge-local rollback copy. A fixed paired-SHM preview may re-anchor
-/// each role on its old head, but cannot remap roles or transfer membership.
+type LiveWaylandOutput=(ScaledOutput,melania_native::outputs::ExactModeKey);
+
+/// A verified cohort belongs to connector IDs, not presenter list order.
+fn equal_live_wayland_outputs(expected:&[LiveWaylandOutput],actual:&[LiveWaylandOutput])->bool {
+    expected.len()==actual.len() &&
+        expected.iter().all(|&(head,key)|
+            actual.iter().filter(|(observed,_)|observed.id==head.id)
+                .eq(std::iter::once(&(head,key))))
+}
+
+#[cfg(test)]
+#[test]
+fn live_wayland_keep_requires_the_pinned_candidate_on_each_connector() {
+    use melania_native::outputs::ExactModeKey;
+    let left=ScaledOutput{id:1,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+        scale:OutputScale120::new(120).unwrap()};
+    let right=ScaledOutput{id:2,logical_x:1280,physical_width:800,physical_height:600,..left};
+    let left_key=ExactModeKey{width:1280,height:800,refresh_millihz:74994};
+    let right_key=ExactModeKey{width:800,height:600,refresh_millihz:60317};
+    let pinned=[(left,left_key),(right,right_key)];
+    assert!(equal_live_wayland_outputs(&pinned,&[(right,right_key),(left,left_key)]));
+    assert!(!equal_live_wayland_outputs(&pinned,&[(left,left_key),(left,left_key)]));
+    assert!(!equal_live_wayland_outputs(&pinned,&[(left,left_key),
+        (right,ExactModeKey{refresh_millihz:60000,..right_key})]));
+    assert!(!equal_live_wayland_outputs(&pinned,&[(left,left_key),
+        (ScaledOutput{logical_x:0,..right},right_key)]));
+}
+
+/// Preserve both the last settled layout and the verified candidate
+/// through a preview. The Wayland baseline carries advertised geometry
+/// and mode labels, not the kernel's separately pinned console state.
+struct SavedLiveWaylandMode {
+    outputs:DirectOutputLayout,
+    scene:RetainedGpuLayout,
+    roles:Vec<WlSurface>,
+    candidate:Vec<LiveWaylandOutput>,
+}
+
 #[derive(Default)]
 struct LiveMultiModeBridge {
-    base:Vec<(ScaledOutput,melania_native::outputs::ExactModeKey)>,
-    saved:Option<(DirectOutputLayout,RetainedGpuLayout,Vec<WlSurface>)>,
+    base:Vec<LiveWaylandOutput>,
+    saved:Option<SavedLiveWaylandMode>,
     revision:LivePreviewRevision,
 }
 
@@ -6660,17 +6696,19 @@ impl LiveMultiModeBridge {
         }
         let next=DirectOutputLayout{layout,legacy_physical_scale:None};
         let staged=if notice.kept {
-            if current.layout.outputs()!=next.layout.outputs() ||
+            if !self.saved.as_ref().is_some_and(|saved|
+                equal_live_wayland_outputs(&saved.candidate,&notice.outputs)) ||
+                current.layout.outputs()!=next.layout.outputs() ||
                 state.direct_gpu_layout.viewport()!=notice.viewport ||
                 updates.iter().any(|(output,mode,_)|output.current_mode()!=Some(*mode)) {
                 return Err("cannot keep a different Wayland output or viewport".into());
             }
             state.direct_gpu_layout.clone()
-        } else if let Some((_,original,_))=self.saved.as_ref() {
-            if original.viewport()!=notice.viewport {
+        } else if let Some(saved)=self.saved.as_ref() {
+            if saved.scene.viewport()!=notice.viewport {
                 return Err("live Wayland rollback viewport differs from the original".into());
             }
-            original.clone()
+            saved.scene.clone()
         } else {
             state.direct_gpu_layout.stage_mode_viewport(&current.layout,&next.layout,notice.viewport)?
         };
@@ -6689,13 +6727,15 @@ impl LiveMultiModeBridge {
             }
             roles.push(role.clone());
         }
-        if self.saved.as_ref().is_some_and(|(original_outputs,_,prior)|
-            prior.as_slice()!=roles.as_slice() ||
-            (notice.restored && original_outputs.layout.outputs()!=next.layout.outputs())) {
+        if self.saved.as_ref().is_some_and(|saved|
+            saved.roles.as_slice()!=roles.as_slice() ||
+            (notice.restored && saved.outputs.layout.outputs()!=next.layout.outputs())) {
             return Err("live Wayland settlement no longer has the pinned roles or layout".into());
         }
         if notice.kept {
-            self.saved.take();
+            // Do not rearm here. Until the GPU worker can hand back the
+            // adopted presenter, this generation still seals after Keep.
+            self.base=self.saved.take().expect("verified saved candidate").candidate;
             self.revision.record_verified(notice.catalog_revision,false,true);
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_KEEP=true");
             return Ok(());
@@ -6708,7 +6748,8 @@ impl LiveMultiModeBridge {
         let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged);
         state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
         if notice.restored {self.saved.take();}
-        else {self.saved=Some((before,before_scene,roles));}
+        else {self.saved=Some(SavedLiveWaylandMode{outputs:before,scene:before_scene,roles,
+            candidate:notice.outputs.clone()});}
         self.revision.record_verified(notice.catalog_revision,notice.restored,false);
         for (output,mode,location) in updates {
             output.change_current_state(Some(mode),None,None,Some(location.into()));
