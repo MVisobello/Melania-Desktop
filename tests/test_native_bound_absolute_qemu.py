@@ -1,5 +1,6 @@
 """The named tablet injector sends raw scanout coordinates, never desktop coordinates."""
 import runpy
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -16,6 +17,14 @@ class BoundTabletProjection(unittest.TestCase):
                             (round((1280+206)*32767/1791),round(227.25*32767/682)))
         with self.assertRaises(ValueError):
             AXES(512,0)
+
+    def test_ci_accepts_the_exact_bound_absolute_probe_ref(self):
+        picker=ROOT/"scripts/select-native-qemu-probe.sh"
+        command=["bash",str(picker),"probe/native/bound-absolute/012abcd"]
+        selected=subprocess.run(command,capture_output=True,text=True,check=True)
+        self.assertEqual(selected.stdout.strip(),"bound-absolute")
+        command[-1]="probe/native/bound-absolute/123"
+        self.assertEqual(subprocess.run(command,capture_output=True).returncode,78)
 
     def test_proof_requires_distinct_input_and_scanout_receipts(self):
         host=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
