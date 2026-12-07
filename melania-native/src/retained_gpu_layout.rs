@@ -79,19 +79,30 @@ impl GpuViewport {
     }
 }
 
-/// Plan the first live mode transaction for the existing horizontal direct
-/// compositor. It preserves connector order and per-head scale. Change
-/// every head's metadata together: moving only one origin can otherwise
-/// make the two heads overlap after a resolution change.
-///
-/// ExactModeKey here is only a geometry label. The caller must pin the
-/// complete kernel modes separately and pass atomic TEST_ONLY and readback
-/// before applying the candidate to either Wayland or the renderer.
+/// Layout used by the existing unrotated live mode transaction.
 pub(crate) fn stage_horizontal_mode_layout(
     current:&crate::output_scale::ScaledDesktopLayout,
     modes:&[(u32,crate::outputs::ExactModeKey)],
 )->Result<(crate::output_scale::ScaledDesktopLayout,GpuViewport),&'static str> {
-    use crate::output_scale::ScaledDesktopLayout;
+    use crate::native_mode_preview::OutputOrientation::Normal;
+    let requests=modes.iter().map(|&(id,mode)|(id,mode,Normal)).collect::<Vec<_>>();
+    let (_,desktop,viewport)=stage_horizontal_oriented_mode_layout(current,&requests)?;
+    Ok((desktop,viewport))
+}
+
+type ProjectedMode=(u32,crate::outputs::ExactModeKey,crate::output_scale::ScanoutProjection);
+
+/// Stage a two-head desktop in upright logical coordinates independently
+/// of each connector's actual scanout coordinates. Hand the raw timing
+/// label and its projection back together; transposed desktop dimensions
+/// must never be treated as DRM timing or framebuffer dimensions.
+/// This is a geometry plan only. The caller must pin complete kernel
+/// timings and check atomic TEST_ONLY and readback before publishing.
+pub(crate) fn stage_horizontal_oriented_mode_layout(
+    current:&crate::output_scale::ScaledDesktopLayout,
+    modes:&[(u32,crate::outputs::ExactModeKey,crate::native_mode_preview::OutputOrientation)],
+)->Result<(Vec<ProjectedMode>,crate::output_scale::ScaledDesktopLayout,GpuViewport),&'static str> {
+    use crate::output_scale::{ScaledDesktopLayout,ScanoutProjection};
     let mut previous=current.outputs().to_vec();
     if previous.len()!=2 || modes.len()!=previous.len() {return Err("mode plan requires both active heads");}
     previous.sort_unstable_by_key(|head|(head.logical_x,head.id));
@@ -99,28 +110,36 @@ pub(crate) fn stage_horizontal_mode_layout(
     let mut new_edge=0i32;
     let mut height=i32::MAX;
     let mut next=Vec::with_capacity(previous.len());
+    let mut mappings=Vec::with_capacity(previous.len());
     for mut head in previous {
         let old=head.logical_rect().ok_or("invalid original logical output")?;
         if (old.x,old.y)!=(old_edge,0) {return Err("mode plan requires contiguous horizontal heads");}
         old_edge=old_edge.checked_add(i32::try_from(old.width).map_err(|_|"old width overflow")?)
             .ok_or("old desktop width overflow")?;
-        let mut requested=modes.iter().filter(|(id,_)|*id==head.id);
-        let mode=requested.next().map(|(_,mode)|mode).ok_or("missing requested connector mode")?;
+        let mut requested=modes.iter().filter(|(id,_,_)|*id==head.id);
+        let &(_,mode,orientation)=requested.next().ok_or("missing requested connector mode")?;
         if requested.next().is_some() || mode.refresh_millihz==0 {
             return Err("unavailable or ambiguous requested connector mode");
         }
+        // The current layout can already be rotated. Reload dimensions
+        // from the exact raw mode instead of rotating the old desktop
+        // extent a second time.
         head.physical_width=u32::from(mode.width);
         head.physical_height=u32::from(mode.height);
         head.logical_x=new_edge;
-        let rect=head.logical_rect().ok_or("invalid candidate logical output")?;
+        let mapping=ScanoutProjection::new(head,orientation)
+            .ok_or("invalid output scanout projection in mode plan")?;
+        let upright=mapping.desktop_head();
+        let rect=upright.logical_rect().ok_or("invalid candidate logical output")?;
         new_edge=new_edge.checked_add(i32::try_from(rect.width).map_err(|_|"new width overflow")?)
             .ok_or("new desktop width overflow")?;
         height=height.min(i32::try_from(rect.height).map_err(|_|"new height overflow")?);
-        next.push(head);
+        next.push(upright);
+        mappings.push((head.id,mode,mapping));
     }
     let mut candidate=ScaledDesktopLayout::default();
     candidate.reconfigure(next).map_err(|_|"candidate output layout is invalid")?;
-    Ok((candidate,GpuViewport::new(new_edge,height)?))
+    Ok((mappings,candidate,GpuViewport::new(new_edge,height)?))
 }
 
 impl GpuRect {
@@ -710,6 +729,34 @@ mod recoverable_scene_tests {
         assert_eq!(live.get(2).unwrap().rect,right);
         assert!(live.stage_mode_layout(&current,&candidate,GpuViewport::new(1707,170).unwrap()).is_err());
         assert_eq!(live.get(2).unwrap().rect,right);
+    }
+
+    #[test]
+    fn quarter_turn_keeps_raw_modes_distinct_from_the_mixed_dpi_desktop() {
+        use crate::{damage_regions::DamageRect,native_mode_preview::OutputOrientation::*,
+            output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput},outputs::ExactModeKey};
+        let m=(ExactModeKey{width:1280,height:800,refresh_millihz:74994},
+            ExactModeKey{width:1051,height:701,refresh_millihz:60017});
+        let mut current=ScaledDesktopLayout::default();
+        current.reconfigure(vec![
+            ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+                scale:OutputScale120::new(120).unwrap()},
+            ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1051,physical_height:701,
+                scale:OutputScale120::new(180).unwrap()},
+        ]).unwrap();
+        let (raw,portrait,viewport)=stage_horizontal_oriented_mode_layout(
+            &current,&[(43,m.1,Degrees270),(36,m.0,Degrees90)]).unwrap();
+        assert_eq!(viewport.size(),(1268,701));
+        assert_eq!(raw.iter().map(|(id,mode,_)|(*id,*mode)).collect::<Vec<_>>(),[(36,m.0),(43,m.1)]);
+        let right=portrait.logical().get(43).unwrap();
+        assert_eq!((right.x,right.y,right.width,right.height),(800,0,468,701));
+        assert_eq!(raw[1].2.damage(right.x,right.y,right.width,right.height),
+            Some(DamageRect{x:0,y:0,width:1051,height:701}));
+        let restore=[(36,m.0,Normal),(43,m.1,Normal)];
+        let (_,roundtrip,original)=stage_horizontal_oriented_mode_layout(&portrait,&restore).unwrap();
+        assert_eq!(roundtrip.outputs(),current.outputs());
+        assert_eq!(original.size(),(1981,468));
+        assert!(stage_horizontal_oriented_mode_layout(&current,&[(36,m.0,Degrees90),(36,m.1,Degrees270)]).is_err());
     }
 
     #[test]
