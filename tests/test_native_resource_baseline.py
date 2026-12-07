@@ -10,6 +10,18 @@ SPEC.loader.exec_module(M)
 
 
 class NativeResourceBaseline(unittest.TestCase):
+    def test_scheduled_start_stays_on_absolute_grid_and_rejects_late_wake(self):
+        ticks=iter([10_000_000_000,10_100_000_000,11_000_000_000])
+        delays=[]
+        M.wait_scheduled_start(11_000_000_000,clock=lambda:next(ticks),sleep=delays.append)
+        self.assertEqual(delays,[0.9])
+        ticks=iter([10_000_000_000,11_100_000_001])
+        with self.assertRaisesRegex(ValueError,"missed"):
+            M.wait_scheduled_start(11_000_000_000,clock=lambda:next(ticks),sleep=delays.append)
+        for target in (9_000_000_000,31_000_000_001):
+            with self.assertRaisesRegex(ValueError,"within the next 20"):
+                M.wait_scheduled_start(target,clock=lambda:10_000_000_000,sleep=delays.append)
+
     def test_comm_boundary(self):
         fields = ["S"] + ["0"] * 19
         fields[11], fields[12], fields[19] = "19", "4", "120"

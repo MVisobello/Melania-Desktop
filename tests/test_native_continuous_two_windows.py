@@ -14,7 +14,7 @@ class TwoRetainedWaylandWindows(unittest.TestCase):
     def test_two_independent_xdg_surfaces_alternate_twelve_real_commits(self):
         for needle in ("let first=compositor.create_surface", "let second=compositor.create_surface",
                        "let surface=if index%2==1 {&first} else {&second}",
-                       "for index in 1..=12u32", "state.frame_done_count<index",
+                       "resource_workload.map_or(12,", "for index in 1..=last_frame", "state.frame_done_count<index",
                        "state.buffer_released", "MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_12_FRAMES_PASS=true"):
             self.assertIn(needle,CLIENT)
         self.assertIn('continuous-two-client-{index}.bgra',CLIENT)
