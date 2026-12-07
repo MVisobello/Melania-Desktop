@@ -596,6 +596,30 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         Ok(dispatcher)
     }
 
+    /// Capture kernel fronts and then reinstall the independently staged
+    /// logical desktop. KMS does not store fractional Wayland scales.
+    /// Both a temporary preview frame and a kept preview must use this
+    /// same guarded path before rendering any new image.
+    pub(crate) fn capture_qemu_preview_layout(
+        card:&'card C,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+        fronts:Option<&[(connector::Handle,framebuffer::Handle)]>,
+        desktop:&crate::output_scale::ScaledDesktopLayout,
+    )->Result<Self,String> {
+        let mut dispatcher=match fronts {
+            Some(fronts)=>Self::capture_qemu_owned_fronts(card,swapchains,fronts)?,
+            None=>Self::capture_qemu(card,swapchains)?,
+        };
+        // This verifies the quiescent route, full raw extent and connector
+        // inventory before changing layout and marks both heads dirty.
+        // No mode, framebuffer or CRTC is programmed here.
+        dispatcher.reconfigure_projected_layout(desktop.projections().to_vec())?;
+        if dispatcher.scaled_layout().projections()!=desktop.projections() {
+            return Err("recaptured mode layout does not match the staged logical desktop".into());
+        }
+        Ok(dispatcher)
+    }
+
     pub fn revoked(&self)->bool { self.revoked }
     pub fn presentation_epoch(&self)->Option<MultiOutputScanoutEpoch> {
         (!self.revoked).then_some(self.epoch)
@@ -673,6 +697,20 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     /// snapshots cannot acknowledge that damage.
     pub fn reconfigure_scaled_layout(&mut self,outputs:Vec<crate::output_scale::ScaledOutput>)
         ->Result<bool,String> {
+        use crate::{native_mode_preview::OutputOrientation::Normal,output_scale::ScanoutProjection};
+        if self.scaled_layout.projections().iter().any(|mapping|mapping.orientation()!=Normal) {
+            return Err("unoriented reconfiguration would discard an acquired output projection".into());
+        }
+        let projections=outputs.into_iter().map(|head|
+            ScanoutProjection::new(head,Normal).ok_or("invalid unoriented output projection"))
+            .collect::<Result<Vec<_>,_>>()?;
+        self.reconfigure_projected_layout(projections)
+    }
+
+    /// The caller must stage the renderer and Wayland transform together.
+    /// This checks the raw connector geometry and changes scheduling only.
+    pub(crate) fn reconfigure_projected_layout(&mut self,projections:Vec<crate::output_scale::ScanoutProjection>)
+        ->Result<bool,String> {
         if self.revoked {return Err("multi-output DRM epoch revoked".into());}
         // A logical layout change must never let a receipt from an old
         // placement satisfy a scene barrier created for the new placement.
@@ -682,14 +720,14 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             return Err("logical layout change requires a quiescent output set".into());
         }
         self.verify_quiescent_topology()?;
-        if outputs.len()!=self.outputs.len() ||
-            outputs.iter().any(|output|!self.damage.layout().get(output.id)
-                .is_some_and(|rect|(rect.width,rect.height)==
-                    (output.physical_width,output.physical_height))) {
+        if projections.len()!=self.outputs.len() ||
+            projections.iter().map(|mapping|mapping.native_head()).any(|head|
+                !self.damage.layout().get(head.id).is_some_and(|rect|
+                    (rect.width,rect.height)==(head.physical_width,head.physical_height))) {
             return Err("logical layout does not match acquired physical connector modes".into());
         }
-        let changed=self.scaled_layout.reconfigure(outputs)
-            .map_err(|error|format!("invalid mixed-scale layout: {error:?}"))?;
+        let changed=self.scaled_layout.reconfigure_projected(projections)
+            .map_err(|error|format!("invalid projected output layout: {error:?}"))?;
         if changed {
             for output in &self.outputs {
                 self.damage.invalidate_output(u32::from(output.route.connector));
@@ -732,6 +770,21 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         mut render:impl FnMut(crate::output_scale::ScaledOutput,framebuffer::Handle,
             &crate::damage_regions::OutputDamageFrame)->Result<(),String>,
     )->Result<usize,String> {
+        use crate::native_mode_preview::OutputOrientation::Normal;
+        if self.scaled_layout.projections().iter().any(|mapping|mapping.orientation()!=Normal) {
+            return Err("unoriented renderer cannot schedule a projected output".into());
+        }
+        self.render_projected_dirty_outputs(generation,timeout,|mapping,fb,damage|
+            render(mapping.native_head(),fb,damage))
+    }
+
+    /// The mapping carries raw BO dimensions and the upright desktop extent
+    /// separately. The renderer must use the same transform as raw damage.
+    pub(crate) fn render_projected_dirty_outputs(
+        &mut self,generation:u64,timeout:std::time::Duration,
+        mut render:impl FnMut(crate::output_scale::ScanoutProjection,framebuffer::Handle,
+            &crate::damage_regions::OutputDamageFrame)->Result<(),String>,
+    )->Result<usize,String> {
         self.check_deadlines(std::time::Instant::now())?;
         // Check ALL outputs before starting a fresh render batch, even
         // those which have no pending damage and would otherwise be skipped.
@@ -740,9 +793,9 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             if output.pending.is_some() {return None;}
             let id=u32::from(output.route.connector);
             let damage=self.damage.pending(id)?;
-            let rect=*self.scaled_layout.outputs().iter().find(|rect|rect.id==id)?;
+            let projection=*self.scaled_layout.projections().iter().find(|p|p.native_head().id==id)?;
             let fb=output.buffers.iter().copied().find(|fb|*fb!=output.front)?;
-            Some((output.route.connector,fb,rect,damage))
+            Some((output.route.connector,fb,projection,damage))
         }).collect::<Vec<_>>();
         let mut count=0;
         for (connector,fb,rect,damage) in ready {

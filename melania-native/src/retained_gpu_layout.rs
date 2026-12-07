@@ -109,7 +109,6 @@ pub(crate) fn stage_horizontal_oriented_mode_layout(
     let mut old_edge=0i32;
     let mut new_edge=0i32;
     let mut height=i32::MAX;
-    let mut next=Vec::with_capacity(previous.len());
     let mut mappings=Vec::with_capacity(previous.len());
     for mut head in previous {
         let old=head.logical_rect().ok_or("invalid original logical output")?;
@@ -134,11 +133,11 @@ pub(crate) fn stage_horizontal_oriented_mode_layout(
         new_edge=new_edge.checked_add(i32::try_from(rect.width).map_err(|_|"new width overflow")?)
             .ok_or("new desktop width overflow")?;
         height=height.min(i32::try_from(rect.height).map_err(|_|"new height overflow")?);
-        next.push(upright);
         mappings.push((head.id,mode,mapping));
     }
     let mut candidate=ScaledDesktopLayout::default();
-    candidate.reconfigure(next).map_err(|_|"candidate output layout is invalid")?;
+    candidate.reconfigure_projected(mappings.iter().map(|(_,_,mapping)|*mapping).collect())
+        .map_err(|_|"candidate output layout is invalid")?;
     Ok((mappings,candidate,GpuViewport::new(new_edge,height)?))
 }
 
@@ -752,6 +751,9 @@ mod recoverable_scene_tests {
         assert_eq!((right.x,right.y,right.width,right.height),(800,0,468,701));
         assert_eq!(raw[1].2.damage(right.x,right.y,right.width,right.height),
             Some(DamageRect{x:0,y:0,width:1051,height:701}));
+        assert_eq!(portrait.damage(right.x,right.y,right.width,right.height),
+            [(43,DamageRect{x:0,y:0,width:1051,height:701})]);
+        assert_eq!(portrait.projections()[1],raw[1].2);
         let restore=[(36,m.0,Normal),(43,m.1,Normal)];
         let (_,roundtrip,original)=stage_horizontal_oriented_mode_layout(&portrait,&restore).unwrap();
         assert_eq!(roundtrip.outputs(),current.outputs());

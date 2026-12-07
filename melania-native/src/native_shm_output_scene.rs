@@ -3,7 +3,7 @@
 //! output membership may be published until the transaction commits.
 use crate::{
     native_output_dispatch::{MultiOutputFlipReceipt,MultiOutputScanoutEpoch,MultiOutputSceneBarrier},
-    output_scale::{ScaledDesktopLayout,ScaledOutput},
+    output_scale::{ScaledDesktopLayout,ScanoutProjection},
     owned_shm::OwnedClientPixels,
     retained_gpu_layout::{GpuRect,RecoverableLogicalScene},
 };
@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 pub struct PreparedShmOutputUpdate {
     epoch:MultiOutputScanoutEpoch,
     layout_revision:u64,
-    layout:Vec<ScaledOutput>,
+    layout:Vec<ScanoutProjection>,
     generation:u64,
     direct_ticket:Option<crate::continuous_redraw::PlannedSceneFrame>,
     before:RecoverableLogicalScene,
@@ -122,14 +122,14 @@ impl PreparedShmOutputUpdate {
             layout.damage(rect.x,rect.y,rect.width as u32,rect.height as u32)
                 .into_iter().map(|(id,_)|id)).collect::<BTreeSet<_>>();
         let receipts=MultiOutputSceneBarrier::new(generation,outputs.iter().copied())?;
-        Ok(Self{epoch,layout_revision:layout.logical().revision(),layout:layout.outputs().to_vec(),
+        Ok(Self{epoch,layout_revision:layout.logical().revision(),layout:layout.projections().to_vec(),
             generation,direct_ticket:None,before:scene.clone(),candidate,damage,outputs,receipts})
     }
 
     pub(crate) fn matches_direct(&self,epoch:MultiOutputScanoutEpoch,
         frame:crate::continuous_redraw::PlannedSceneFrame,layout:&ScaledDesktopLayout)->bool {
         self.epoch==epoch && self.direct_ticket==Some(frame) &&
-            self.layout_revision==layout.logical().revision() && self.layout==layout.outputs()
+            self.layout_revision==layout.logical().revision() && self.layout==layout.projections()
     }
 
     pub fn candidate(&self)->&RecoverableLogicalScene {&self.candidate}
@@ -163,7 +163,7 @@ impl PreparedShmOutputUpdate {
     fn commit_verified(self,epoch:Option<MultiOutputScanoutEpoch>,layout:&ScaledDesktopLayout,
         current:&mut RecoverableLogicalScene)->Result<(),&'static str> {
         if epoch!=Some(self.epoch) || self.layout_revision!=layout.logical().revision() ||
-            self.layout!=layout.outputs() || !self.receipts.ready() {
+            self.layout!=layout.projections() || !self.receipts.ready() {
             return Err("unconfirmed SHM scene or changed scanout epoch");
         }
         if self.before.windows().len()!=current.windows().len() ||
@@ -180,7 +180,7 @@ impl PreparedShmOutputUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{output_scale::OutputScale120,owned_shm::AlphaType};
+    use crate::{output_scale::{OutputScale120,ScaledOutput},owned_shm::AlphaType};
 
     fn layout()->ScaledDesktopLayout {
         let mut layout=ScaledDesktopLayout::default();
@@ -254,6 +254,46 @@ mod tests {
         assert!(p.observe_verified(epoch,&receipt(9,8)));
         assert!(p.commit(None,&layout,&mut scene).is_err());
         assert_eq!(scene.get(1).unwrap().pixels().data[0],1);
+    }
+
+    #[test]
+    fn native_shm_same_rect_half_turn_invalidates_old_prepared_pixels() {
+        use crate::{damage_regions::DamageRect,native_mode_preview::OutputOrientation::*};
+        let mut scene=RecoverableLogicalScene::default();
+        scene.upsert(1,LEFT,image(1)).unwrap();
+        let epoch=MultiOutputScanoutEpoch::allocate().unwrap();
+        let mut live=layout();
+        let original=live.outputs().to_vec();
+        let normal_revision=live.logical().revision();
+        let mut staged=PreparedShmOutputUpdate::stage(epoch,8,&live,&scene,1,RIGHT,image(2)).unwrap();
+        assert!(staged.observe_verified(epoch,&receipt(6,8)));
+        assert!(staged.observe_verified(epoch,&receipt(9,8)));
+        let turned=original.iter().map(|&head|
+            ScanoutProjection::new(head,if head.id==9 {Degrees180}else{Normal}).unwrap())
+            .collect::<Vec<_>>();
+        let mut independently_turned=ScaledDesktopLayout::default();
+        assert!(independently_turned.reconfigure_projected(turned.clone()).unwrap());
+        assert_eq!(independently_turned.logical().revision(),normal_revision);
+        let mut separate=PreparedShmOutputUpdate::stage(epoch,8,&live,&scene,1,RIGHT,image(2)).unwrap();
+        assert!(separate.observe_verified(epoch,&receipt(6,8)));
+        assert!(separate.observe_verified(epoch,&receipt(9,8)));
+        assert!(separate.commit(Some(epoch),&independently_turned,&mut scene).is_err());
+        assert!(live.reconfigure_projected(turned.clone()).unwrap());
+        assert_eq!(live.outputs(),original);
+        assert_ne!(live.logical().revision(),normal_revision);
+        assert_eq!(live.damage(30,20,16,16),
+            [(9,DamageRect{x:1131,y:846,width:24,height:24})]);
+        assert!(staged.commit(Some(epoch),&live,&mut scene).is_err());
+        assert_eq!(scene.get(1).unwrap().pixels().data[0],1);
+        let new_revision=live.logical().revision();
+        assert!(!live.reconfigure_projected(turned.clone()).unwrap());
+        assert!(live.reconfigure_projected(vec![turned[1],turned[1]]).is_err());
+        assert_eq!(live.logical().revision(),new_revision);
+        assert_eq!(live.projections(),turned);
+        assert!(live.reconfigure(original).unwrap());
+        assert_ne!(live.logical().revision(),new_revision);
+        assert_eq!(live.damage(30,20,16,16),
+            [(9,DamageRect{x:45,y:30,width:24,height:24})]);
     }
 
     #[test]

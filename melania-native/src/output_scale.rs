@@ -162,20 +162,41 @@ impl ScaledOutput {
 pub struct ScaledDesktopLayout {
     logical:crate::output_layout::OutputLayout,
     outputs:Vec<ScaledOutput>,
+    projections:Vec<ScanoutProjection>,
 }
 impl ScaledDesktopLayout {
     pub fn outputs(&self)->&[ScaledOutput] {&self.outputs}
     pub fn logical(&self)->&crate::output_layout::OutputLayout {&self.logical}
-    pub fn reconfigure(&mut self,mut outputs:Vec<ScaledOutput>)
+    pub fn reconfigure(&mut self,outputs:Vec<ScaledOutput>)
+        ->Result<bool,crate::output_layout::LayoutError> {
+        use crate::{native_mode_preview::OutputOrientation::Normal,output_layout::LayoutError};
+        if outputs.len()>crate::output_layout::MAX_LAYOUT_OUTPUTS {
+            return Err(LayoutError::CapacityExceeded);
+        }
+        let projections=outputs.into_iter().map(|output|
+            ScanoutProjection::new(output,Normal).ok_or(LayoutError::InvalidOutput))
+            .collect::<Result<Vec<_>,_>>()?;
+        self.reconfigure_projected(projections)
+    }
+
+    pub(crate) fn projections(&self)->&[ScanoutProjection] {&self.projections}
+
+    /// Install one complete set of raw-to-upright mappings. A half-turn
+    /// can change the pixels of a scene without changing any logical rect.
+    /// Advance the same layout revision checked by a prepared scene.
+    pub(crate) fn reconfigure_projected(&mut self,mut projections:Vec<ScanoutProjection>)
         ->Result<bool,crate::output_layout::LayoutError> {
         use crate::output_layout::{LayoutError,MAX_LAYOUT_OUTPUTS};
-        if outputs.len()>MAX_LAYOUT_OUTPUTS {return Err(LayoutError::CapacityExceeded);}
-        outputs.sort_unstable_by_key(|output|output.id);
+        if projections.len()>MAX_LAYOUT_OUTPUTS {return Err(LayoutError::CapacityExceeded);}
+        projections.sort_unstable_by_key(|mapping|mapping.native_head().id);
+        let outputs=projections.iter().map(|mapping|mapping.desktop_head()).collect::<Vec<_>>();
         let rects=outputs.iter().map(|output|output.logical_rect()
             .ok_or(LayoutError::InvalidOutput)).collect::<Result<Vec<_>,_>>()?;
-        self.logical.reconfigure(rects)?;
-        let changed=self.outputs!=outputs;
+        let geometry_changed=self.logical.reconfigure(rects)?;
+        let changed=self.projections!=projections;
+        if changed && !geometry_changed {self.logical.invalidate_projection_revision();}
         self.outputs=outputs;
+        self.projections=projections;
         Ok(changed)
     }
     /// Membership and preferred scale of a committed surface in logical
@@ -217,8 +238,8 @@ impl ScaledDesktopLayout {
     }
     pub fn damage(&self,x:i32,y:i32,width:u32,height:u32)
         ->Vec<(u32,crate::damage_regions::DamageRect)> {
-        self.outputs.iter().filter_map(|output|
-            output.physical_damage(x,y,width,height).map(|rect|(output.id,rect))).collect()
+        self.projections.iter().filter_map(|mapping|
+            mapping.damage(x,y,width,height).map(|rect|(mapping.native_head().id,rect))).collect()
     }
 }
 
@@ -409,6 +430,9 @@ impl ScanoutProjection {
         mapping.desktop_head().logical_rect()?;
         Some(mapping)
     }
+
+    pub fn native_head(self)->ScaledOutput {self.native}
+    pub fn orientation(self)->crate::native_mode_preview::OutputOrientation {self.orientation}
 
     /// The desktop head's pixel extent describes the upright intermediate
     /// image used by logical coordinates, not the physical BO dimensions.
