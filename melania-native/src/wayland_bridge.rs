@@ -6754,8 +6754,11 @@ impl LiveMultiModeBridge {
         let advertised=self.saved.as_ref().map_or(self.base.as_slice(),|saved|saved.candidate.as_slice());
         // Validate every member and the complete Wayland metadata batch
         // before issuing any protocol event. Do not assign new globals.
+        let projected=notice.outputs.iter().map(|(head,_,orientation)|
+            melania_native::output_scale::ScanoutProjection::new(*head,*orientation)
+                .ok_or("invalid raw scanout in live Wayland notice")).collect::<Result<Vec<_>,_>>()?;
         let mut layout=ScaledDesktopLayout::default();
-        layout.reconfigure(notice.outputs.iter().map(|(head,_,_)|*head).collect())
+        layout.reconfigure_projected(projected)
             .map_err(|error|format!("invalid live Wayland output layout: {error:?}"))?;
         let mut updates=Vec::new();
         for (head,key,orientation) in &notice.outputs {
@@ -6783,7 +6786,7 @@ impl LiveMultiModeBridge {
         let staged=if notice.kept {
             if !self.saved.as_ref().is_some_and(|saved|
                 equal_live_wayland_outputs(&saved.candidate,&notice.outputs)) ||
-                current.layout.outputs()!=next.layout.outputs() ||
+                current.layout.projections()!=next.layout.projections() ||
                 state.direct_gpu_layout.viewport()!=notice.viewport ||
                 updates.iter().any(|(output,mode,_,transform)|output.current_mode()!=Some(*mode)
                     || output.current_transform()!=*transform) {
@@ -8049,9 +8052,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         ordered.sort_unstable_by_key(|head|head.logical_x);
         for (index,head) in ordered.into_iter().enumerate() {
             let key=ready.modes.get(head.id).ok_or("worker-confirmed head lacks a kernel mode")?;
-            let orientation=layout.projections().iter().find(|projection|projection.native_head().id==head.id)
-                .ok_or("worker-confirmed head lacks a scanout projection")?.orientation();
-            multi_mode_bridge.base.push((head,key,orientation));
+            let projection=layout.projections().iter().find(|projection|projection.native_head().id==head.id)
+                .ok_or("worker-confirmed head lacks a scanout projection")?;
+            let orientation=projection.orientation();
+            multi_mode_bridge.base.push((projection.native_head(),key,orientation));
             let output=if index==0 {state.output.clone()} else {
                 Output::new(format!("Melania-{}",head.id),PhysicalProperties{
                     size:(0,0).into(),subpixel:Subpixel::Unknown,
