@@ -8,7 +8,22 @@ use melania_control::{
 use std::{cell::RefCell,path::PathBuf,rc::Rc,sync::{atomic::{AtomicBool,Ordering},mpsc,Arc},time::Duration};
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct Head {revision:u64,connector:u32,current:u8,modes:u8}
+struct Head {
+    revision:u64,connector:u32,current:u8,modes:u8,
+    orientation:Orientation,orientations:u8,
+}
+
+impl Head {
+    fn orientation_choices(self)->impl Iterator<Item=Orientation> {
+        Orientation::ALL.into_iter().filter(move |orientation|self.orientations & orientation.bit()!=0)
+    }
+
+    fn choice(self,row:Row,orientation:Orientation)->Option<DisplayChoice> {
+        (self.orientations & orientation.bit()!=0 &&
+            ((row.index!=self.current) != (orientation!=self.orientation)))
+            .then_some(DisplayChoice{revision:self.revision,connector:self.connector,mode:row.index,orientation})
+    }
+}
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct Row {index:u8,width:u16,height:u16,rate:u32}
@@ -29,11 +44,21 @@ fn heads(mut request:impl FnMut(CatalogCommand)->Option<CatalogReply>)->Option<V
     if count==0 || count>display_catalog::MAX_HEADS || revision==0 {return None;}
     let mut list=Vec::<Head>::with_capacity(usize::from(count));
     for index in 0..count {
-        let CatalogReply::Head{revision:observed,connector,current,modes,..}=
+        let CatalogReply::Head{revision:observed,connector,current,modes,orientations}=
             request(CatalogCommand::Head{revision,index})? else {return None;};
         if observed!=revision || connector==0 || current>=modes || modes>display_catalog::MAX_MODES ||
+            (orientations & !0x0f)!=0 || (orientations & Orientation::Normal.bit())==0 ||
             list.iter().any(|head|head.connector==connector) {return None;}
-        list.push(Head{revision,connector,current,modes});
+        let orientation=if orientations==Orientation::Normal.bit() {
+            // Compatibility with unrotated-only compositors.
+            Orientation::Normal
+        } else {
+            let CatalogReply::CurrentOrientation{revision:seen,connector:bound,orientation}=
+                request(CatalogCommand::CurrentOrientation{revision,connector})? else {return None;};
+            if (seen,bound)!=(revision,connector) || orientations & orientation.bit()==0 {return None;}
+            orientation
+        };
+        list.push(Head{revision,connector,current,modes,orientation,orientations});
     }
     Some(list)
 }
@@ -76,6 +101,9 @@ pub fn append_native_modes(page:&GtkBox) {
     screen.set_tooltip_text(Some("Monitor"));
     let mode=DropDown::from_strings(&[]);
     mode.set_tooltip_text(Some("Risoluzione e frequenza del monitor"));
+    let rotation=DropDown::from_strings(&[]);
+    rotation.set_tooltip_text(Some("Orientamento del monitor"));
+    rotation.set_visible(false);
     let status=Label::new(None);
     status.set_wrap(true);
     status.set_xalign(0.0);
@@ -89,6 +117,7 @@ pub fn append_native_modes(page:&GtkBox) {
     card.append(&note);
     card.append(&screen);
     card.append(&mode);
+    card.append(&rotation);
     card.append(&buttons);
     card.append(&status);
     page.append(&card);
@@ -117,52 +146,54 @@ pub fn append_native_modes(page:&GtkBox) {
     {
         let tx=tx.clone();
         let state=state.clone();
-        let (mode,apply)=(mode.downgrade(),apply.downgrade());
+        let (mode,rotation,apply)=(mode.downgrade(),rotation.downgrade(),apply.downgrade());
         refresh.connect_clicked(move |button|{
             let mut state=state.borrow_mut();
             if !state.busy && tx.try_send(Work::List).is_ok() {
                 state.busy=true;
                 button.set_sensitive(false);
                 if let Some(mode)=mode.upgrade() {mode.set_sensitive(false);}
+                if let Some(rotation)=rotation.upgrade() {rotation.set_sensitive(false);rotation.set_visible(false);}
                 if let Some(apply)=apply.upgrade() {apply.set_sensitive(false);}
             }
         });
     }
     {
-        let (mode,apply)=(mode.downgrade(),apply.downgrade());
+        let (mode,rotation,apply)=(mode.downgrade(),rotation.downgrade(),apply.downgrade());
         screen.connect_selected_notify(move |_|{
             // The async reply might not arrive until a later UI tick.
             // Keep the old connector's rows inert in that interval.
             // Do not borrow state; notifications are also emitted during
             // model replacement while the UI reconciliation holds it.
             if let Some(mode)=mode.upgrade() {mode.set_sensitive(false);}
+                if let Some(rotation)=rotation.upgrade() {rotation.set_sensitive(false);rotation.set_visible(false);}
             if let Some(apply)=apply.upgrade() {apply.set_sensitive(false);}
         });
     }
     {
-        let (screen,mode)=(screen.downgrade(),mode.downgrade());
+        let (screen,mode,rotation)=(screen.downgrade(),mode.downgrade(),rotation.downgrade());
         let tx=tx.clone();
         let state=state.clone();
         apply.connect_clicked(move |button|{
-            let (Some(screen),Some(mode))=(screen.upgrade(),mode.upgrade()) else {return;};
+            let (Some(screen),Some(mode),Some(rotation))=(screen.upgrade(),mode.upgrade(),rotation.upgrade()) else {return;};
             let mut state=state.borrow_mut();
             if state.busy {return;}
             let (Some(head),Some(row))=(state.heads.get(screen.selected() as usize).copied(),
                 state.rows.get(mode.selected() as usize).copied()) else {return;};
-            if state.loaded!=Some(head) || head.current==row.index {return;}
-            let choice=DisplayChoice{revision:head.revision,connector:head.connector,mode:row.index,
-                orientation:Orientation::Normal};
+            if state.loaded!=Some(head) {return;}
+            let Some(orientation)=head.orientation_choices().nth(rotation.selected() as usize) else {return;};
+            let Some(choice)=head.choice(row,orientation) else {return;};
             if tx.try_send(Work::Apply(choice)).is_ok() {
                 state.busy=true;
                 button.set_sensitive(false);
             }
         });
     }
-    let (card,screen,mode,status,apply,refresh)=(card.downgrade(),screen.downgrade(),mode.downgrade(),
-        status.downgrade(),apply.downgrade(),refresh.downgrade());
+    let (card,screen,mode,rotation,status,apply,refresh)=(card.downgrade(),screen.downgrade(),mode.downgrade(),
+        rotation.downgrade(),status.downgrade(),apply.downgrade(),refresh.downgrade());
     glib::timeout_add_local(Duration::from_millis(100),move ||{
-        let (Some(card),Some(screen),Some(mode),Some(status),Some(apply),Some(refresh))=
-            (card.upgrade(),screen.upgrade(),mode.upgrade(),status.upgrade(),apply.upgrade(),refresh.upgrade()) else {
+        let (Some(card),Some(screen),Some(mode),Some(rotation),Some(status),Some(apply),Some(refresh))=
+            (card.upgrade(),screen.upgrade(),mode.upgrade(),rotation.upgrade(),status.upgrade(),apply.upgrade(),refresh.upgrade()) else {
                 stopped.store(true,Ordering::Release);
                 return glib::ControlFlow::Break;
             };
@@ -191,6 +222,14 @@ pub fn append_native_modes(page:&GtkBox) {
                             if row.index==head.current {format!("{label} (attuale)")} else {label}
                         }).collect());
                         mode.set_selected(u32::from(head.current));
+                        let choices=head.orientation_choices().collect::<Vec<_>>();
+                        replace_labels(&rotation,choices.iter().map(|orientation|match orientation {
+                            Orientation::Normal=>"Normale".to_string(),
+                            _=>format!("{}°",orientation.degrees()),
+                        }).collect());
+                        if let Some(index)=choices.iter().position(|orientation|*orientation==head.orientation) {
+                            rotation.set_selected(index as u32);
+                        }
                         status.set_text(if state.loaded.is_none() {"Configurazione cambiata. Aggiorna i monitor."} else {""});
                     }
                 },
@@ -218,8 +257,12 @@ pub fn append_native_modes(page:&GtkBox) {
         }
         let usable=!state.busy && state.loaded.is_some() && state.loaded==selected;
         mode.set_sensitive(usable);
-        apply.set_sensitive(usable && state.rows.get(mode.selected() as usize)
-            .is_some_and(|row|Some(row.index)!=selected.map(|head|head.current)));
+        rotation.set_visible(usable && selected.is_some_and(|head|head.orientations.count_ones()>1));
+        rotation.set_sensitive(usable);
+        apply.set_sensitive(usable && selected.is_some_and(|head|
+            state.rows.get(mode.selected() as usize).copied().is_some_and(|row|
+                head.orientation_choices().nth(rotation.selected() as usize)
+                    .is_some_and(|orientation|head.choice(row,orientation).is_some()))));
         refresh.set_sensitive(!state.busy);
         glib::ControlFlow::Continue
     });
@@ -229,8 +272,35 @@ pub fn append_native_modes(page:&GtkBox) {
 mod tests {
     use super::*;
     #[test]
+    fn rotated_capable_head_carries_its_current_orientation_and_allows_orientation_only() {
+        let request=|command|match command {
+            CatalogCommand::List=>Some(CatalogReply::Catalog{revision:13,heads:1}),
+            CatalogCommand::Head{revision:13,index:0}=>Some(CatalogReply::Head{
+                revision:13,connector:25,current:0,modes:1,orientations:5}),
+            CatalogCommand::CurrentOrientation{revision:13,connector:25}=>
+                Some(CatalogReply::CurrentOrientation{
+                    revision:13,connector:25,orientation:Orientation::Degrees180}),
+            _=>None,
+        };
+        let head=heads(request).unwrap()[0];
+        let row=Row{index:0,width:1920,height:1080,rate:60000};
+        assert_eq!(head.orientation_choices().collect::<Vec<_>>(),[Orientation::Normal,Orientation::Degrees180]);
+        assert!(head.choice(row,Orientation::Degrees90).is_none());
+        assert!(head.choice(row,Orientation::Degrees180).is_none());
+        assert!(head.choice(Row{index:1,..row},Orientation::Normal).is_none());
+        assert_eq!(head.choice(row,Orientation::Normal),Some(DisplayChoice{
+            revision:13,connector:25,mode:0,orientation:Orientation::Normal}));
+        assert!(heads(|command|match request(command) {
+            Some(CatalogReply::CurrentOrientation{connector,orientation,..})=>
+                Some(CatalogReply::CurrentOrientation{revision:12,connector,orientation}),
+            other=>other
+        }).is_none());
+    }
+
+    #[test]
     fn settings_never_accepts_rows_from_a_different_catalog() {
-        let head=Head{revision:4,connector:43,current:0,modes:1};
+        let head=Head{revision:4,connector:43,current:0,modes:1,
+            orientation:Orientation::Normal,orientations:1};
         let pull=|revision,connector,index|modes(head,|_|Some(CatalogReply::Mode{
             revision,connector,index,width:1920,height:1080,refresh_millihz:59940}));
         assert_eq!(pull(4,43,0).unwrap()[0].label(),"1920 × 1080 · 59,94 Hz");

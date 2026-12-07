@@ -366,7 +366,23 @@ impl LiveModeCohort {
 
 #[cfg(test)]
 mod live_mode_cohort_tests {
-    use super::event_sequence;
+    use super::{event_sequence,LiveScanoutChange};
+
+    #[test]
+    fn unchanged_full_timing_requires_a_new_exactly_owned_painted_front() {
+        let before=(1280,800,74994,120);
+        let same_label_different_timing=(1280,800,74994,121);
+        let timing=LiveScanoutChange::Timing;
+        let half=LiveScanoutChange::SoftwareHalfTurn{painted_connector:43,painted_front:55};
+        assert!(timing.validates(43,54,55,&before,&same_label_different_timing));
+        assert!(!timing.validates(43,54,55,&before,&before));
+        assert!(half.validates(43,54,55,&before,&before));
+        assert!(!half.validates(43,54,55,&before,&same_label_different_timing));
+        assert!(!half.validates(36,54,55,&before,&before));
+        assert!(!half.validates(43,54,56,&before,&before));
+        assert!(!half.validates(43,55,55,&before,&before));
+        assert!(!timing.validates(43,55,55,&before,&same_label_different_timing));
+    }
 
     #[test]
     fn exact_crtc_event_join_refuses_missing_and_duplicate_events() {
@@ -477,6 +493,37 @@ impl QemuPairedModeBaseline {
     }
 }
 
+/// A mode change must select a different full DRM timing. A software
+/// half-turn must instead keep that timing bit-for-bit unchanged. In the
+/// latter case a verified renderer must bind the proof to the actual new
+/// framebuffer and connector before KMS can display it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LiveScanoutChange<C, F> {
+    Timing,
+    SoftwareHalfTurn { painted_connector: C, painted_front: F },
+}
+
+impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
+    fn validates<M: Eq>(
+        self,
+        owner: C,
+        original_front: F,
+        candidate_front: F,
+        before: &M,
+        after: &M,
+    ) -> bool {
+        if original_front == candidate_front {
+            return false;
+        }
+        match self {
+            Self::Timing => before != after,
+            Self::SoftwareHalfTurn { painted_connector, painted_front } => {
+                before == after && painted_connector == owner && painted_front == candidate_front
+            }
+        }
+    }
+}
+
 /// Run one real candidate-and-restore transaction while the isolated
 /// persistent worker is between client frames. Both candidate BOs
 /// already contain that worker's retained scene. A timely Keep may hand
@@ -484,6 +531,7 @@ impl QemuPairedModeBaseline {
 pub(crate) fn qemu_live_scene_roundtrip(
     card:&DrmDeviceFd,targets:&[ActiveTarget],desired:&[(connector::Handle,Mode)],
     candidate_slots:&[(connector::Handle,[framebuffer::Handle;2])],
+    change:LiveScanoutChange<connector::Handle,framebuffer::Handle>,
     mut guard:impl FnMut()->Result<(),String>,
     mut present_live_frames:impl FnMut(
         &mut dyn FnMut()->Result<(),String>,
@@ -517,8 +565,13 @@ pub(crate) fn qemu_live_scene_roundtrip(
             return Err("live roundtrip original mode is no longer exactly available".into());
         }
     }
-    if desired.iter().any(|(id,mode)|!old_modes.iter().any(|(owner,before)|owner==id && before!=mode)) {
-        return Err("live roundtrip target is missing or does not change mode".into());
+    let (selected_connector,selected_mode)=desired[0];
+    let picked=targets.iter().find(|target|target.route.connector==selected_connector)
+        .ok_or("live roundtrip target is no longer acquired")?;
+    let (_,before)=old_modes.iter().find(|(owner,_)|*owner==selected_connector)
+        .ok_or("live roundtrip lacks the selected connector's original timing")?;
+    if !change.validates(selected_connector,picked.route.original_fb,picked.owned_framebuffer,before,&selected_mode) {
+        return Err("live roundtrip lacks a valid timing change or verified software rotation front".into());
     }
     let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool|
         ->Result<Vec<ActiveTarget>,Box<dyn Error>> {
@@ -566,6 +619,13 @@ pub(crate) fn qemu_live_scene_roundtrip(
             (id,desired.iter().find(|(connector,_)|*connector==id).map_or(old,|(_,mode)|*mode))
         ).collect::<Vec<_>>();
         let candidate=LiveModeCohort::from_readback(card,targets,&combined,&applied_events)?;
+        if let LiveScanoutChange::SoftwareHalfTurn{painted_connector,painted_front}=change {
+            let (head,_)=candidate.heads.iter().find(|(head,_)|head.route[0]==u32::from(painted_connector)
+                && head.framebuffer==u32::from(painted_front) && head.timing==*before)
+                .ok_or("rotated renderer proof is not the current KMS front")?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KERNEL connector={} crtc={} fb={} plane={:?}",
+                head.route[0],head.route[1],head.framebuffer,head.orientation);
+        }
         guard()?;
         let visible=std::time::Instant::now();
         let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;

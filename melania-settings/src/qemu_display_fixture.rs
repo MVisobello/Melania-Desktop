@@ -20,8 +20,12 @@ fn find<T: IsA<Widget>>(host: &Widget, matches: &impl Fn(&T) -> bool) -> Option<
     None
 }
 
-fn spin(stage: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(12);
+fn spin(stage: &str, ready: impl FnMut() -> bool) {
+    spin_for(stage,Duration::from_secs(12),ready);
+}
+
+fn spin_for(stage: &str, timeout:Duration, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
     let context = glib::MainContext::default();
     while Instant::now() < deadline {
         for _ in 0..32 {
@@ -92,6 +96,7 @@ fn gtk_settings_keeps_live_native_display() {
     let loaded = || mode.is_mapped() && mode.is_sensitive() && model(&mode).is_some_and(|m| m.n_items() > 0);
     let (current_prefix, side) = match std::env::var("MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT").as_deref() {
         Ok("secondary") => ("1024 × 768 · ", "secondary"),
+        Ok("half-turn") => ("1024 × 768 · ", "half-turn"),
         Ok("primary") => ("1280 × 800 · ", "primary"),
         _ => panic!("missing scoped fixture output"),
     };
@@ -115,6 +120,82 @@ fn gtk_settings_keeps_live_native_display() {
         assert_eq!(request(&path, ModeCommand::Status).unwrap(),ModeReply::Idle);
         assert!(!keep.is_mapped() && !revert.is_mapped());
         println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_IDLE_OBSERVED=true");
+        window.close();
+        return;
+    }
+    if side=="half-turn" {
+        use melania_control::display_catalog::{self,CatalogCommand,CatalogReply,Orientation};
+        let settlement=match std::env::var("MELANIA_QEMU_LATE_PREVIEW").as_deref() {
+            Ok("REARM_AFTER_REVERT")=>"revert",
+            Ok("HALF_TURN_KEEP")=>"keep",
+            Ok("HALF_TURN_EXPIRES")=>"expire",
+            _=>panic!("missing isolated half-turn settlement"),
+        };
+        let rotation=dropdown("Orientamento del monitor");
+        spin("right head shows only usable orientations",||rotation.is_mapped() &&
+            model(&rotation).and_then(|list|list.string(rotation.selected())).as_deref()==Some("Normale"));
+        let list=model(&rotation).unwrap();
+        assert_eq!(list.n_items(),2);
+        let turn=(0..list.n_items()).find(|index|list.string(*index).as_deref()==Some("180°")).unwrap();
+        let original_mode=mode.selected();
+        let label=model(&head).and_then(|list|list.string(head.selected())).unwrap();
+        let connector=label.rsplit_once(' ').unwrap().1.parse::<u32>().unwrap();
+        let CatalogReply::Catalog{revision,heads:2}=display_catalog::request(&path,CatalogCommand::List).unwrap()
+            else {panic!("missing scoped orientation catalog");};
+        assert_eq!(display_catalog::request(&path,CatalogCommand::CurrentOrientation{revision,connector}).unwrap(),
+            CatalogReply::CurrentOrientation{revision,connector,orientation:Orientation::Normal});
+        rotation.set_selected(turn);
+        spin("only the chosen orientation can be tried",||apply.is_sensitive() && mode.selected()==original_mode);
+        spin("four normal scanouts finish before Settings issues its request",||
+            saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=4 generation=4"));
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_SELECTED={side}");
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_REQUEST_AFTER_FOUR_ACKS=true");
+        apply.emit_clicked();
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_TRY=true");
+        spin("the actual rotated output presents new frames before settlement",||
+            keep.is_mapped() && revert.is_sensitive() && saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2"));
+        let ModeReply::Preview{generation,remaining_ms}=request(&path, ModeCommand::Status).unwrap()
+            else {panic!("missing active 50-second orientation preview");};
+        assert_eq!(generation,revision);
+        assert!((1..=50_000).contains(&remaining_ms));
+        if settlement=="keep" {
+            keep.emit_clicked();
+            spin("both actual fronts adopted before the native session keeps rendering",||
+                !keep.is_mapped() && saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2"));
+            assert_eq!(request(&path, ModeCommand::Status).unwrap(),ModeReply::Idle);
+            assert_eq!(request(&path, ModeCommand::Keep(revision)).unwrap(),ModeReply::Rejected);
+            assert_eq!(request(&path, ModeCommand::Revert(revision)).unwrap(),ModeReply::Rejected);
+            println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEEP=true");
+            println!("MELANIA_QEMU_GTK_NATIVE_HALF_TURN_KEPT=true");
+            window.close();
+            return;
+        }
+        let wait=if settlement=="revert" {
+            revert.emit_clicked();
+            Duration::from_secs(12)
+        } else {
+            // No decision is sent. Give the worker its actual remaining
+            // monotonic confirmation time, then a short settlement budget.
+            Duration::from_millis(remaining_ms)+Duration::from_secs(8)
+        };
+        spin_for("original orientation restored and the display catalog reopened",wait,||
+            saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2") &&
+            std::fs::read_to_string(&log).is_ok_and(|text|text.lines().any(|line|
+                line.starts_with("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_CATALOG_REARMED "))));
+        let CatalogReply::Catalog{revision:restored,heads:2}=display_catalog::request(&path,CatalogCommand::List).unwrap()
+            else {panic!("missing restored orientation catalog");};
+        assert!(restored>revision);
+        assert_eq!(display_catalog::request(&path,CatalogCommand::CurrentOrientation{revision,connector}).unwrap(),
+            CatalogReply::Rejected);
+        assert_eq!(display_catalog::request(&path,CatalogCommand::CurrentOrientation{revision:restored,connector}).unwrap(),
+            CatalogReply::CurrentOrientation{revision:restored,connector,orientation:Orientation::Normal});
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_REARMED=true");
+        if settlement=="expire" {
+            assert_eq!(request(&path, ModeCommand::Keep(revision)).unwrap(),ModeReply::Rejected);
+            println!("MELANIA_QEMU_GTK_NATIVE_HALF_TURN_EXPIRED=true");
+        } else {
+            println!("MELANIA_QEMU_GTK_NATIVE_HALF_TURN_REVERTED=true");
+        }
         window.close();
         return;
     }

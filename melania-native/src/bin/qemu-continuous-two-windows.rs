@@ -65,6 +65,7 @@ struct Client {
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
     original_membership_outputs:[Option<wl_output::WlOutput>;2],
     paired_origins:Vec<(wl_output::WlOutput,(i32,i32))>,
+    paired_transforms:Vec<(wl_output::WlOutput,wl_output::Transform)>,
     paired_done:Vec<(wl_output::WlOutput,(i32,i32,i32),(i32,i32),u32)>,
     output_enters:[u32;2],
     output_enter_error:bool,
@@ -369,7 +370,12 @@ impl Dispatch<wl_output::WlOutput,()> for Client {
                     state.live_mode_current=Some((width,height,refresh));
                 }
             }
-            wl_output::Event::Geometry{x,y,..} if state.multihead_shm=>{
+            wl_output::Event::Geometry{x,y,transform,..} if state.multihead_shm=>{
+                if let wayland_client::WEnum::Value(value)=transform {
+                    if let Some((_,old))=state.paired_transforms.iter_mut().find(|(head,_)|head==output) {
+                        *old=value;
+                    } else {state.paired_transforms.push((output.clone(),value));}
+                }
                 if let Some((_,origin))=state.paired_origins.iter_mut().find(|(head,_)|head==output) {
                     *origin=(x,y);
                 } else {state.paired_origins.push((output.clone(),(x,y)));}
@@ -577,6 +583,15 @@ fn main()->Result<(),Box<dyn Error>> {
                 .ok_or("missing original verified multihead output proxy")?;
             state.original_membership_outputs[index]=Some(output.clone());
         }
+        if std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+            for (i,wanted) in [wl_output::Transform::Normal,wl_output::Transform::_180].into_iter().enumerate() {
+                let bound=state.original_membership_outputs[i].as_ref().ok_or("rotated head lost original global")?;
+                if !state.paired_transforms.iter().any(|(output,transform)|output==bound && *transform==wanted) {
+                    return Err("real Wayland outputs did not advertise the expected per-head transform".into());
+                }
+            }
+            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_180=true");
+        }
         for (_, (width,height,refresh)) in &state.multi_modes {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size={width}x{height} refresh_millihz={refresh}");
         }
@@ -684,13 +699,22 @@ fn main()->Result<(),Box<dyn Error>> {
         std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_KEEP").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
     let preview_secondary=std::env::var("MELANIA_QEMU_PREVIEW_SECONDARY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let preview_half_turn=std::env::var("MELANIA_QEMU_PREVIEW_HALF_TURN").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
+    let half_turn_expiry=preview_half_turn && late_kind.as_deref()==Ok("HALF_TURN_EXPIRES");
+    if preview_half_turn && (preview_secondary || !paced_mode_preview ||
+        !matches!((late_kind.as_deref(),manual_mode_revert,manual_mode_keep),
+            (Ok("REARM_AFTER_REVERT"),true,false)|(Ok("HALF_TURN_KEEP"),false,true)|
+            (Ok("HALF_TURN_EXPIRES"),false,false))) {
+        return Err("live half-turn client requires the explicit isolated settlement fixture".into());
+    }
     if preview_secondary && !manual_mode_keep {
         return Err("secondary fixture requires the paced confirmed mode".into());
     }
-    let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
     let repeat_mode=late_kind.as_deref()==Ok("REPEAT_RESTORE_KEEP");
     let kept_repeat=late_kind.as_deref()==Ok("REPEAT_KEEP_RESTORE");
-    let late_preview=repeat_mode || kept_repeat || matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
+    let late_preview=preview_half_turn || repeat_mode || kept_repeat ||
+        matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
     if late_preview && ((preview_secondary && late_kind.as_deref()!=Ok("YES_DISPOSABLE_QEMU")) ||
         (late_kind.as_deref()==Ok("REARM_AFTER_REVERT") && !manual_mode_revert) ||
         ((late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") || repeat_mode || kept_repeat) && !manual_mode_keep)) {
@@ -729,6 +753,10 @@ fn main()->Result<(),Box<dyn Error>> {
                 Duration::from_millis(if index==11 {51000}else{350})
             } else if manual_mode_revert {
                 Duration::from_millis(if index==11 {3000}else{350})
+            } else if half_turn_expiry {
+                // Both windows draw during the countdown, but frame 11
+                // waits on the actual Wayland rollback notification below.
+                Duration::from_millis(350)
             } else {Duration::from_secs(if index==11 {19}else{5})};
             std::thread::sleep(pace);
         }
@@ -783,17 +811,23 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if let Some(heads)=saved_heads.as_ref().filter(|_|paced_mode_preview &&
             (index==first_candidate || (index==11 && !kept_repeat) || (repeat_mode && matches!(index,7|8)))) {
-            if late_preview && (index==first_candidate || (repeat_mode && matches!(index,7|8))) {
+            if late_preview && (index==first_candidate || (repeat_mode && matches!(index,7|8)) ||
+                (preview_half_turn && index==11 && !manual_mode_keep)) {
                 // The verified Wayland transition, not a local sleep,
                 // releases the next app frame after each control decision.
-                let end=Instant::now()+Duration::from_secs(22);
+                let end=Instant::now()+Duration::from_secs(if half_turn_expiry && index==11 {55}else{22});
                 let wanted=if repeat_mode && index==7 {(1280,800,74994)}else{(1024,768,60004)};
                 loop {
                     queue.roundtrip(&mut state)?;
-                    let target=if preview_secondary {1} else {0};
+                    let target=if preview_secondary || preview_half_turn {1} else {0};
                     if state.paired_done.iter().any(|(output,mode,origin,count)|
                         output==&heads[target].0 && *count>previous_done[target] &&
-                        (if preview_secondary {
+                        (if preview_half_turn {
+                            let transform=if index==11 {wl_output::Transform::Normal}else{wl_output::Transform::_180};
+                            (*mode,*origin)==((1024,768,60004),(1280,0)) &&
+                                state.paired_transforms.iter().any(|(proxy,angle)|
+                                    proxy==output && *angle==transform)
+                        } else if preview_secondary {
                             // The exact independent GTK timing receipt is
                             // checked below, after the selected head changes.
                             *origin==(1280,0) && *mode!=(1024,768,60004)
@@ -805,7 +839,7 @@ fn main()->Result<(),Box<dyn Error>> {
             queue.roundtrip(&mut state)?;
             let restore=(index==11 && !manual_mode_keep) || (repeat_mode && index==7);
             let kept=index==11 && manual_mode_keep;
-            let left=if restore || preview_secondary {(1280,800,74994)}else{(1024,768,60004)};
+            let left=if restore || preview_secondary || preview_half_turn {(1280,800,74994)}else{(1024,768,60004)};
             let right=if preview_secondary && !restore {
                 let report=std::env::var_os("MELANIA_QEMU_SECONDARY_CHOICE_FILE")
                     .ok_or("missing GTK secondary choice receipt path")?;
@@ -818,19 +852,29 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 (*w,*h,*hz)
             } else {(1024,768,60004)};
-            let seam=if restore || preview_secondary {1280}else{1024};
+            let seam=if restore || preview_secondary || preview_half_turn {1280}else{1024};
             let expected=[(left,(0,0)),(right,(seam,0))];
             if state.paired_done.len()!=2 {return Err("live wl_output replaced an original global".into());}
             for (i,(output,_)) in heads.iter().enumerate() {
                 let (_,mode,origin,done)=state.paired_done.iter().find(|(head,_,_,_)|head==output)
                     .ok_or("live wl_output lost a bound head")?;
                 let complete=if kept {*done==previous_done[i]}
-                    else if preview_secondary && i==0 {*done>=previous_done[i]}
+                    else if (preview_secondary || preview_half_turn) && i==0 {*done>=previous_done[i]}
                     else {*done>previous_done[i]};
                 if (*mode,*origin)!=expected[i] || !complete {
                     return Err(format!("wl_output did not publish the exact paired mode and origin before frame {index}: {mode:?} at {origin:?}").into());
                 }
                 previous_done[i]=*done;
+                if preview_half_turn {
+                    let wanted=if i==1 && !restore {wl_output::Transform::_180}else{wl_output::Transform::Normal};
+                    if !state.paired_transforms.iter().any(|(proxy,orientation)|proxy==output && *orientation==wanted) {
+                        return Err("live half-turn did not update only the original right head".into());
+                    }
+                }
+            }
+            if preview_half_turn {
+                println!("MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES={} before_frame={index}",
+                    if restore {0}else{180});
             }
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
                 if kept {"kept"}else if restore {"restored"}else{"candidate"});

@@ -115,7 +115,7 @@ impl QemuPreviewSocket {
             DisplayRequest::Mode(ModeCommand::Status)=>ModeReply::Idle.wire(),
             DisplayRequest::Mode(_)=>ModeReply::Rejected.wire(),
             DisplayRequest::Catalog(CatalogCommand::Try(choice)) if queued.is_none() &&
-                catalog.select(epoch,choice).is_some() && admit(choice)=>{
+                catalog.select_rendered(epoch,choice).is_some() && admit(choice)=>{
                 *queued=Some(choice);
                 CatalogReply::Queued.wire()
             },
