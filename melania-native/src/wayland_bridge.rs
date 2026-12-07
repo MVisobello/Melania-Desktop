@@ -6630,32 +6630,79 @@ fn live_display_keep_rearm_rejects_replayed_revision() {
     assert!(revision.accepts(2,false,false));
 }
 
-type LiveWaylandOutput=(ScaledOutput,melania_native::outputs::ExactModeKey);
+type LiveWaylandOutput=melania_native::native_gbm_scanout::QemuVerifiedOutput;
+type DisplayOrientation=melania_native::native_mode_preview::OutputOrientation;
 
-/// A verified cohort belongs to connector IDs, not presenter list order.
-fn equal_live_wayland_outputs(expected:&[LiveWaylandOutput],actual:&[LiveWaylandOutput])->bool {
-    expected.len()==actual.len() &&
-        expected.iter().all(|&(head,key)|
-            actual.iter().filter(|(observed,_)|observed.id==head.id)
-                .eq(std::iter::once(&(head,key))))
+fn live_transform(orientation:DisplayOrientation)->Option<Transform> {
+    match orientation {
+        DisplayOrientation::Normal=>Some(Transform::Normal),
+        DisplayOrientation::Degrees180=>Some(Transform::_180),
+        _=>None,
+    }
 }
 
-#[cfg(test)]
+/// Compare complete connector-owned state by identity, not vector order.
+fn equal_live_wayland_outputs(expected:&[LiveWaylandOutput],actual:&[LiveWaylandOutput])->bool {
+    expected.len()==actual.len() &&
+    expected.iter().all(|head|actual.iter().filter(|candidate|
+        candidate.0.id==head.0.id).eq(std::iter::once(head))) &&
+    actual.iter().all(|head|expected.iter().filter(|candidate|
+        candidate.0.id==head.0.id).eq(std::iter::once(head)))
+}
+
+fn validate_live_display_delta(
+    settled:&[LiveWaylandOutput],requested:&[LiveWaylandOutput],restored:bool,
+    half_turn_connector:Option<u32>,
+)->bool {
+    if restored {return equal_live_wayland_outputs(settled,requested);}
+    let mut modes=0;
+    let mut rotations=0;
+    for &(head,key,orientation) in requested {
+        let Some((_,old_key,old_orientation))=settled.iter().find(|old|old.0.id==head.id) else {
+            return false;
+        };
+        if key!=*old_key {modes+=1;}
+        if orientation!=*old_orientation {
+            if half_turn_connector!=Some(head.id) || live_transform(*old_orientation).is_none() ||
+                live_transform(orientation).is_none() {
+                return false;
+            }
+            rotations+=1;
+        }
+    }
+    match (modes,rotations) {
+        (1,0)=>true,
+        (0,1)=>requested.iter().all(|(head,_,_)|settled.iter().any(|(old,_,_)|head==old)),
+        _=>false,
+    }
+}
+
 #[test]
-fn live_wayland_keep_requires_the_pinned_candidate_on_each_connector() {
+fn live_wayland_settlement_includes_connector_timing_geometry_and_orientation() {
+    use DisplayOrientation::*;
     use melania_native::outputs::ExactModeKey;
-    let left=ScaledOutput{id:1,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+    let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
         scale:OutputScale120::new(120).unwrap()};
-    let right=ScaledOutput{id:2,logical_x:1280,physical_width:800,physical_height:600,..left};
+    let right=ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:800,physical_height:600,..left};
     let left_key=ExactModeKey{width:1280,height:800,refresh_millihz:74994};
     let right_key=ExactModeKey{width:800,height:600,refresh_millihz:60317};
-    let pinned=[(left,left_key),(right,right_key)];
-    assert!(equal_live_wayland_outputs(&pinned,&[(right,right_key),(left,left_key)]));
-    assert!(!equal_live_wayland_outputs(&pinned,&[(left,left_key),(left,left_key)]));
-    assert!(!equal_live_wayland_outputs(&pinned,&[(left,left_key),
-        (right,ExactModeKey{refresh_millihz:60000,..right_key})]));
-    assert!(!equal_live_wayland_outputs(&pinned,&[(left,left_key),
-        (ScaledOutput{logical_x:0,..right},right_key)]));
+    let changed_key=ExactModeKey{refresh_millihz:60000,..right_key};
+    let base=[(left,left_key,Normal),(right,right_key,Normal)];
+    let flipped=[base[0],(right,right_key,Degrees180)];
+    assert!(equal_live_wayland_outputs(&base,&[base[1],base[0]]));
+    assert!(!equal_live_wayland_outputs(&base,&[base[0],base[0]]));
+    assert!(!equal_live_wayland_outputs(&base,&flipped));
+    assert!(!equal_live_wayland_outputs(&base,&[base[0],(right,changed_key,Normal)]));
+    assert!(validate_live_display_delta(&base,&flipped,false,Some(43)));
+    assert!(validate_live_display_delta(&flipped,&base,false,Some(43)));
+    assert!(!validate_live_display_delta(&base,&flipped,false,Some(36)));
+    assert!(!validate_live_display_delta(&base,&flipped,false,None));
+    assert!(!validate_live_display_delta(&base,&flipped,true,Some(43)));
+    assert!(validate_live_display_delta(&base,&base,true,Some(43)));
+    assert!(!validate_live_display_delta(&base,&[base[0],(right,changed_key,Degrees180)],false,Some(43)));
+    assert!(!validate_live_display_delta(&base,&[base[0],(right,right_key,Degrees90)],false,Some(43)));
+    assert!(!validate_live_display_delta(&base,
+        &[base[0],(ScaledOutput{logical_x:0,..right},right_key,Degrees180)],false,Some(43)));
 }
 
 /// Preserve both the last settled layout and the verified candidate
@@ -6671,6 +6718,7 @@ struct SavedLiveWaylandMode {
 #[derive(Default)]
 struct LiveMultiModeBridge {
     base:Vec<LiveWaylandOutput>,
+    half_turn_connector:Option<u32>,
     saved:Option<SavedLiveWaylandMode>,
     revision:LivePreviewRevision,
 }
@@ -6690,29 +6738,34 @@ impl LiveMultiModeBridge {
         if current.legacy_physical_scale.is_some() || current.layout.outputs().len()!=2 {
             return Err("cannot apply live geometry to a legacy or changed output set".into());
         }
+        if !validate_live_display_delta(&self.base,&notice.outputs,notice.restored,self.half_turn_connector) {
+            return Err("live Wayland preview has an invalid timing or orientation delta".into());
+        }
+        let advertised=self.saved.as_ref().map_or(self.base.as_slice(),|saved|saved.candidate.as_slice());
         // Validate every member and the complete Wayland metadata batch
         // before issuing any protocol event. Do not assign new globals.
         let mut layout=ScaledDesktopLayout::default();
-        layout.reconfigure(notice.outputs.iter().map(|(head,_)|*head).collect())
+        layout.reconfigure(notice.outputs.iter().map(|(head,_,_)|*head).collect())
             .map_err(|error|format!("invalid live Wayland output layout: {error:?}"))?;
         let mut updates=Vec::new();
-        let mut changed_modes=0;
-        for (head,key) in &notice.outputs {
-            let (before,before_key)=self.base.iter().find(|(old,_)|old.id==head.id)
+        for (head,key,orientation) in &notice.outputs {
+            let (before,_,_)=self.base.iter().find(|(old,_,_)|old.id==head.id)
                 .ok_or("live Wayland mode notice replaced a connector")?;
             if head.scale!=before.scale || head.scale.numerator()!=120 ||
-                (head.physical_width,head.physical_height)!=(u32::from(key.width),u32::from(key.height)) ||
-                (notice.restored && (head,key)!=(before,before_key)) {
-                return Err("invalid scale, timing, or rollback geometry in live Wayland notice".into());
+                (head.physical_width,head.physical_height)!=(u32::from(key.width),u32::from(key.height)) {
+                return Err("invalid scale or timing in live Wayland notice".into());
             }
-            if key!=before_key {changed_modes+=1;}
             let output=state.presented_output_membership.registered_output(head.id)
                 .ok_or("live Wayland mode has no registered global")?;
+            let advertised_orientation=advertised.iter().find(|(old,_,_)|old.id==head.id)
+                .and_then(|(_,_,rotation)|live_transform(*rotation))
+                .ok_or("live Wayland member lacks a pinned transform")?;
+            if output.current_transform()!=advertised_orientation {
+                return Err("live Wayland transform is no longer the verified state".into());
+            }
+            let transform=live_transform(*orientation).ok_or("unsupported live Wayland orientation")?;
             updates.push((output,Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
-                refresh:i32::try_from(key.refresh_millihz)?},(head.logical_x,head.logical_y)));
-        }
-        if changed_modes!=(if notice.restored {0}else{1}) {
-            return Err("live Wayland preview changed the wrong number of modes".into());
+                refresh:i32::try_from(key.refresh_millihz)?},(head.logical_x,head.logical_y),transform));
         }
         let next=DirectOutputLayout{layout,legacy_physical_scale:None};
         let staged=if notice.kept {
@@ -6720,7 +6773,8 @@ impl LiveMultiModeBridge {
                 equal_live_wayland_outputs(&saved.candidate,&notice.outputs)) ||
                 current.layout.outputs()!=next.layout.outputs() ||
                 state.direct_gpu_layout.viewport()!=notice.viewport ||
-                updates.iter().any(|(output,mode,_)|output.current_mode()!=Some(*mode)) {
+                updates.iter().any(|(output,mode,_,transform)|output.current_mode()!=Some(*mode)
+                    || output.current_transform()!=*transform) {
                 return Err("cannot keep a different Wayland output or viewport".into());
             }
             state.direct_gpu_layout.clone()
@@ -6771,8 +6825,9 @@ impl LiveMultiModeBridge {
         else {self.saved=Some(SavedLiveWaylandMode{outputs:before,scene:before_scene,roles,
             candidate:notice.outputs.clone()});}
         self.revision.record_verified(notice.catalog_revision,notice.restored,false);
-        for (output,mode,location) in updates {
-            output.change_current_state(Some(mode),None,None,Some(location.into()));
+        for (output,mode,location,transform) in updates {
+            let changed_transform=(output.current_transform()!=transform).then_some(transform);
+            output.change_current_state(Some(mode),changed_transform,None,Some(location.into()));
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE={} viewport={}x{}",
             if notice.restored {"restored"} else {"candidate"},width,height);
@@ -7967,6 +8022,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // Create the global only after its current/preferred mode is known.
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
     if let Some(ready)=multi_head_ready {
+        multi_mode_bridge.half_turn_connector=ready.live_half_turn_connector;
         // Use the same kernel-confirmed logical extent for libinput,
         // placement and authenticated pointer grabs. Keeping the old
         // 1280x800 interaction bounds traps an X11/XDG drag on head 1.
@@ -7981,7 +8037,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         ordered.sort_unstable_by_key(|head|head.logical_x);
         for (index,head) in ordered.into_iter().enumerate() {
             let key=ready.modes.get(head.id).ok_or("worker-confirmed head lacks a kernel mode")?;
-            multi_mode_bridge.base.push((head,key));
+            let orientation=if ready.rotated_right==Some(head.id) {DisplayOrientation::Degrees180}
+                else {DisplayOrientation::Normal};
+            multi_mode_bridge.base.push((head,key,orientation));
             let output=if index==0 {state.output.clone()} else {
                 Output::new(format!("Melania-{}",head.id),PhysicalProperties{
                     size:(0,0).into(),subpixel:Subpixel::Unknown,
@@ -7992,7 +8050,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 refresh:i32::try_from(key.refresh_millihz)?};
             let scale=if head.scale.numerator()==120 {Scale::Integer(1)}
                 else {Scale::Fractional(f64::from(head.scale.numerator())/120.0)};
-            output.change_current_state(Some(mode),Some(Transform::Normal),Some(scale),
+            let transform=live_transform(orientation).ok_or("unsupported worker boot orientation")?;
+            output.change_current_state(Some(mode),Some(transform),Some(scale),
                 Some((head.logical_x,head.logical_y).into()));
             output.set_preferred(mode);
             state.presented_output_membership.register(head.id,output.clone())?;

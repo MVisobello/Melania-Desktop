@@ -20,7 +20,7 @@ impl Head {
 
     fn choice(self,row:Row,orientation:Orientation)->Option<DisplayChoice> {
         (self.orientations & orientation.bit()!=0 &&
-            (row.index!=self.current || orientation!=self.orientation))
+            ((row.index!=self.current) != (orientation!=self.orientation)))
             .then_some(DisplayChoice{revision:self.revision,connector:self.connector,mode:row.index,orientation})
     }
 }
@@ -287,6 +287,7 @@ mod tests {
         assert_eq!(head.orientation_choices().collect::<Vec<_>>(),[Orientation::Normal,Orientation::Degrees180]);
         assert!(head.choice(row,Orientation::Degrees90).is_none());
         assert!(head.choice(row,Orientation::Degrees180).is_none());
+        assert!(head.choice(Row{index:1,..row},Orientation::Normal).is_none());
         assert_eq!(head.choice(row,Orientation::Normal),Some(DisplayChoice{
             revision:13,connector:25,mode:0,orientation:Orientation::Normal}));
         assert!(heads(|command|match request(command) {

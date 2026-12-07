@@ -619,6 +619,13 @@ pub(crate) fn qemu_live_scene_roundtrip(
             (id,desired.iter().find(|(connector,_)|*connector==id).map_or(old,|(_,mode)|*mode))
         ).collect::<Vec<_>>();
         let candidate=LiveModeCohort::from_readback(card,targets,&combined,&applied_events)?;
+        if let LiveScanoutChange::SoftwareHalfTurn{painted_connector,painted_front}=change {
+            let (head,_)=candidate.heads.iter().find(|(head,_)|head.route[0]==u32::from(painted_connector)
+                && head.framebuffer==u32::from(painted_front) && head.timing==*before)
+                .ok_or("rotated renderer proof is not the current KMS front")?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KERNEL connector={} crtc={} fb={} plane={:?}",
+                head.route[0],head.route[1],head.framebuffer,head.orientation);
+        }
         guard()?;
         let visible=std::time::Instant::now();
         let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;
