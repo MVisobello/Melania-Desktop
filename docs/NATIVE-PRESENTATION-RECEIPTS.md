@@ -31,3 +31,17 @@ receipts, and a scene that is not backed by kernel scanout markers and the
 matching worker acknowledgement. The dual-output mixed-DPI smoke case
 checks the new trace against its real frames. None of these diagnostics
 proves physical GPU persistence or measures whole-machine power.
+
+For paired QEMU comparisons, prefer the strict file-based input:
+
+```sh
+python3 scripts/compare-native-resources.py manifest.json --verified-qemu-traces
+```
+
+For each `before` and `after` capture, keep the full `source_sha` and set
+`resource_report` and `receipt_log` to paths below the manifest directory.
+Do not include embedded `resources` or `present_ms` in this mode. Preserve
+each pair in the same guest clock domain, run two separate processes in
+the declared order, and do not overlap windows. The tool verifies these
+constraints and derives presentation pacing from the native receipt
+files. The source labels still require externally logged build provenance.

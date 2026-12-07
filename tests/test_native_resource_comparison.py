@@ -44,7 +44,63 @@ def manifest():
                 active_expected_frames=20, pairs=pairs)
 
 
+def file_plan(directory):
+    plan = manifest()
+    for number, (workload, i) in enumerate((w, index) for w in ("idle", "active") for index in range(3)):
+        pair = plan["pairs"][workload][i]
+        arms = ("before", "after") if pair["order"] == "before-first" else ("after", "before")
+        for index, arm in enumerate(arms):
+            launch = 2*number+index
+            domain = {"boot": "01234567-89ab-cdef-0123-456789abcdef", "pid": 42+launch,
+                      "start_ticks": 4096+launch, "time_ns": 20019}
+            start = (20 + 40*number + 20*index)*1_000_000_000
+            end = start+10_020_000_000
+            info = pair[arm]
+            report = dict(info.pop("resources"), pid=domain["pid"],
+                          window_monotonic_ns={"start": start, "end": end, "domain": domain})
+            stamps = [start-1_000_000] + [start+x*1_000_000 for x in info.pop("present_ms")] + [end+1_000_000]
+            header = "MELANIA_NATIVE_QEMU_CLOCK_DOMAIN " + " ".join(f"{k}={v}" for k, v in domain.items())
+            lines = [header]
+            for seq, t in enumerate(stamps, 1):
+                lines.extend([f"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={seq} generation={seq} connector=36 crtc=35 fb=49",
+                              f"MELANIA_NATIVE_QEMU_SCENE_RECEIPT epoch=2 sequence={seq} generation={seq} monotonic_ns={t}",
+                              f"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={seq} generation={seq}"])
+            info["resource_report"] = f"{number}-{arm}.json"
+            info["receipt_log"] = f"{number}-{arm}.log"
+            (directory / info["resource_report"]).write_text(json.dumps(report))
+            (directory / info["receipt_log"]).write_text("\n".join(lines)+"\n")
+    return plan
+
+
 class ResourceComparisonTest(unittest.TestCase):
+    def test_strict_files_derive_both_workloads_and_check_clock_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            files = file_plan(directory)
+            merged = COMPARISON.verified_qemu_plan(files, directory)
+            result = self.compare(merged)
+            self.assertEqual(result["idle"]["pacing_failures"], [])
+            self.assertEqual(result["active"]["cpu_pct_of_one_core"]["paired_delta_median"], -2)
+            files["pairs"]["active"][0]["order"] = "after-first"
+            with self.assertRaisesRegex(ValueError, "declared A/B order"):
+                COMPARISON.verified_qemu_plan(files, directory)
+
+    def test_strict_files_reject_wrong_trace_manual_offsets_and_reused_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            files = file_plan(directory)
+            files["pairs"]["active"][0]["after"]["receipt_log"] = files["pairs"]["active"][0]["before"]["receipt_log"]
+            with self.assertRaisesRegex(ValueError, "worker clock domain"):
+                COMPARISON.verified_qemu_plan(files, directory)
+            files = file_plan(directory)
+            files["pairs"]["idle"][0]["before"]["present_ms"] = []
+            with self.assertRaisesRegex(ValueError, "manually supplied"):
+                COMPARISON.verified_qemu_plan(files, directory)
+            files = file_plan(directory)
+            files["pairs"]["idle"][1]["before"] = files["pairs"]["idle"][0]["before"].copy()
+            with self.assertRaisesRegex(ValueError, "overlap or are reused"):
+                COMPARISON.verified_qemu_plan(files, directory)
+
     def compare(self, plan=None):
         return COMPARISON.compare(manifest() if plan is None else plan)["workloads"]
 

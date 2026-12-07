@@ -2,6 +2,8 @@
 """Compare paired native compositor reports without hiding missing data or dropped frames."""
 
 import argparse
+import copy
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -174,12 +176,80 @@ def compare(plan):
             "scope": "caller-labelled process counters, not proof of hardware identity or system power"}
 
 
+def verified_qemu_plan(plan, base):
+    """Derive presentation timings from exact guest receipts, never a hand-edited list."""
+    plan = copy.deepcopy(plan)
+    labels, _, _, _, _ = check_plan(plan)
+    require(labels["kind"] == "qemu", "verified receipt manifests require the isolated QEMU fixture")
+    spec = importlib.util.spec_from_file_location(
+        "extract_native_receipt_window", Path(__file__).with_name("extract-native-receipt-window.py"))
+    require(spec is not None and spec.loader is not None, "guest receipt verifier is unavailable")
+    extractor = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(extractor)
+    base = base.resolve(strict=True)
+    windows, worker_builds = {}, {}
+
+    def evidence_path(name):
+        require(isinstance(name, str) and name and not Path(name).is_absolute(),
+                "capture evidence requires a relative path")
+        path = (base / name).resolve(strict=True)
+        require(path.is_relative_to(base) and path.is_file(), "capture evidence is outside its manifest directory")
+        return path
+
+    for workload in ("idle", "active"):
+        rows = plan["pairs"][workload]
+        require(3 <= len(rows) <= 30, "use at least three paired captures for each workload")
+        for pair in rows:
+            captures = {}
+            for arm in ("before", "after"):
+                item = pair[arm]
+                require("present_ms" not in item and "resources" not in item,
+                        "verified input cannot substitute manually supplied receipts or resource counters")
+                path = evidence_path(item["resource_report"])
+                trace_path = evidence_path(item["receipt_log"])
+                report = json.loads(path.read_text())
+                window = report["window_monotonic_ns"]
+                domain, start, end = (window[key] for key in ("domain", "start", "end"))
+                require(type(domain) is dict and type(start) is int and type(end) is int and 0 <= start < end,
+                        "capture has no bound monotonic report")
+                require(type(report.get("pid")) is int and report["pid"] == domain["pid"]
+                        and number(report.get("seconds")) and abs(report["seconds"] - (end-start)/1e9) <= 1e-6,
+                        "resource report does not match its sampler clock window")
+                with trace_path.open() as trace:
+                    offsets = extractor.extract_window(trace, start, end, expected_domain=domain)
+                clock = domain["boot"], domain["time_ns"]
+                worker = domain["pid"], domain["start_ticks"]
+                captures[arm] = clock, worker, start, end
+                sha = item["source_sha"]
+                require(worker_builds.setdefault((clock, worker), sha) == sha,
+                        "one compositor lifetime cannot represent both builds")
+                previous = windows.setdefault(clock, [])
+                require(all(end <= a or b <= start for a, b in previous),
+                        "capture windows from the same clock overlap or are reused")
+                previous.append((start, end))
+                item["resources"], item["present_ms"] = report, offsets
+            before, after = captures["before"], captures["after"]
+            require(before[0] == after[0], "the two builds must be measured in the same guest clock domain")
+            require(before[1] != after[1], "the paired build measurements need separate compositor processes")
+            require((pair["order"] == "before-first" and before[3] <= after[2])
+                    or (pair["order"] == "after-first" and after[3] <= before[2]),
+                    "declared A/B order disagrees with the verified capture windows")
+    return plan
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
+    parser.add_argument("--verified-qemu-traces", action="store_true",
+                        help="join original resource reports and kernel-backed guest receipt files")
     args = parser.parse_args()
     try:
-        report = compare(json.loads(args.manifest.read_text()))
+        plan = json.loads(args.manifest.read_text())
+        if args.verified_qemu_traces:
+            plan = verified_qemu_plan(plan, args.manifest.resolve().parent)
+        report = compare(plan)
+        if args.verified_qemu_traces:
+            report["presentation_evidence"] = "bound guest worker receipts; actual source binaries still require immutable build provenance"
     except (KeyError, OSError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as error:
         parser.exit(1, f"invalid benchmark: {error}\n")
     print(json.dumps(report, indent=2, allow_nan=False))
