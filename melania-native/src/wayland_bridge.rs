@@ -6661,7 +6661,10 @@ fn validate_live_display_delta(
         let Some((_,old_key,old_orientation))=settled.iter().find(|old|old.0.id==head.id) else {
             return false;
         };
-        if key!=*old_key {modes+=1;}
+        if key!=*old_key {
+            if settled.iter().any(|(out,_,_)|out.scale.numerator()!=120) {return false;}
+            modes+=1;
+        }
         if orientation!=*old_orientation {
             if half_turn_connector!=Some(head.id) || live_transform(*old_orientation).is_none() ||
                 live_transform(orientation).is_none() {
@@ -6703,6 +6706,13 @@ fn live_wayland_settlement_includes_connector_timing_geometry_and_orientation() 
     assert!(!validate_live_display_delta(&base,&[base[0],(right,right_key,Degrees90)],false,Some(43)));
     assert!(!validate_live_display_delta(&base,
         &[base[0],(ScaledOutput{logical_x:0,..right},right_key,Degrees180)],false,Some(43)));
+    let hi=ScaledOutput{scale:OutputScale120::new(180).unwrap(),..right};
+    let mixed=[base[0],(hi,right_key,Normal)];
+    let mixed_rotated=[base[0],(hi,right_key,Degrees180)];
+    assert!(validate_live_display_delta(&mixed,&mixed_rotated,false,Some(43)));
+    assert!(validate_live_display_delta(&mixed,&mixed,true,Some(43)));
+    assert!(!validate_live_display_delta(&mixed,&flipped,false,Some(43)));
+    assert!(!validate_live_display_delta(&mixed,&[base[0],(hi,changed_key,Normal)],false,Some(43)));
 }
 
 /// Preserve both the last settled layout and the verified candidate
@@ -6751,7 +6761,9 @@ impl LiveMultiModeBridge {
         for (head,key,orientation) in &notice.outputs {
             let (before,_,_)=self.base.iter().find(|(old,_,_)|old.id==head.id)
                 .ok_or("live Wayland mode notice replaced a connector")?;
-            if head.scale!=before.scale || head.scale.numerator()!=120 ||
+            if head.scale!=before.scale ||
+                (head.scale.numerator()!=120 && (head.scale.numerator()!=180 ||
+                    self.half_turn_connector!=Some(head.id))) ||
                 (head.physical_width,head.physical_height)!=(u32::from(key.width),u32::from(key.height)) {
                 return Err("invalid scale or timing in live Wayland notice".into());
             }

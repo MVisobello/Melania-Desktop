@@ -1825,7 +1825,7 @@ probe_two_head_gtk_mode() {
 }
 
 run_gtk_display_probe() (
-  local side="$1" late="${2:-no}" idle="${3:-no}" choice=2
+  local side="$1" late="${2:-no}" idle="${3:-no}" choice=2 mixed="${4:-0}"
   local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
   [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
      "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
@@ -1837,7 +1837,7 @@ run_gtk_display_probe() (
   if [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then choice=0; fi
   if [[ "$late" == REARM_AFTER_REVERT ]]; then choice=1; fi
   if [[ "$late" == HALF_TURN_EXPIRES ]]; then choice=0; fi
-  run_native_xdg_multihead_shm_probe 0 "$choice" gtk "$side" "$late" "$idle"
+  run_native_xdg_multihead_shm_probe "$mixed" "$choice" gtk "$side" "$late" "$idle"
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'gtk_display_fixture_console_not_restored'
   printf '%s\n' detect > "$second/status"
@@ -1874,7 +1874,9 @@ run_native_xdg_multihead_shm_probe() (
       fatal 'secondary_display_selection_fixture_scope_conflict'
     candidate_seam=1280
   elif [[ "$side" == half-turn ]]; then
-    [[ "$driver" == gtk && "$mixed" == 0 ]] || fatal 'live_half_turn_fixture_scope_conflict'
+    [[ "$driver" == gtk && ( "$mixed" == 0 ||
+        ( "$mixed" == 1 && "$late:$manual" == HALF_TURN_KEEP:2 && "$rotated" == no ) ) ]] ||
+      fatal 'live_half_turn_fixture_scope_conflict'
     case "$late:$manual" in
       REARM_AFTER_REVERT:1) half_settlement=revert ;;
       HALF_TURN_KEEP:2) half_settlement=keep ;;
@@ -1882,6 +1884,7 @@ run_native_xdg_multihead_shm_probe() (
       *) fatal 'live_half_turn_fixture_scope_conflict' ;;
     esac
     candidate_viewport=2304x768
+    if [[ "$mixed" == 1 ]]; then candidate_viewport=1963x512; fi
     candidate_seam=1280
   elif [[ "$side" != primary ]]; then
     fatal 'unknown_display_selection_fixture_head'
@@ -1914,7 +1917,7 @@ run_native_xdg_multihead_shm_probe() (
     mode_control=live-revert
     client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_REVERT=YES_DISPOSABLE_QEMU)
   elif [[ "$manual" == 2 ]]; then
-    [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_keep_fixture_scope_conflict'
+    [[ "$mixed" == 0 || "$half_settlement" == keep ]] || fatal 'native_xdg_multihead_keep_fixture_scope_conflict'
     mode_control=live-keep
     client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_KEEP=YES_DISPOSABLE_QEMU)
   fi
@@ -1930,10 +1933,11 @@ run_native_xdg_multihead_shm_probe() (
     if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
       server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
-    else
+    elif [[ "$half_settlement" == no ]]; then
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
     fi
-  else
+  fi
+  if [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
     if [[ "$idle" != YES_DISPOSABLE_QEMU ]]; then
@@ -1983,7 +1987,7 @@ run_native_xdg_multihead_shm_probe() (
   }
   if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
-  elif [[ "$mixed" == 1 ]]; then
+  elif [[ "$mixed" == 1 && "$half_settlement" == no ]]; then
     local ready=0 last=0 done=0 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
     run_native_xdg_multihead_client &
     client_pid=$!
@@ -2086,7 +2090,7 @@ run_native_xdg_multihead_shm_probe() (
     grep -Fqx "MELANIA_NATIVE_QEMU_ROTATION_SPARE=$orientation scale120=180 samples=4" "$dir/server.log" ||
       fatal "native_xdg_multihead_rotated_renderer_spare_mismatch_${orientation}"
   done
-  if [[ "$mixed" != 1 ]]; then
+  if [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
     awk '
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ATOMIC_CONSOLE_RESTORE_CRTCS=2$/ {console=NR; restored++}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PINNED_CONSOLE_RESTORED=true$/ {pin=NR; pins++}
@@ -2094,7 +2098,7 @@ run_native_xdg_multihead_shm_probe() (
       END {exit !(restored==1 && pins==1 && releases==1 && console<pin && pin<release)}
     ' "$dir/server.log" || fatal 'native_xdg_multihead_pinned_console_restore_missing'
   fi
-  if [[ "$mixed" != 1 && "$idle" != YES_DISPOSABLE_QEMU ]]; then
+  if [[ ( "$mixed" == 0 || "$half_settlement" != no ) && "$idle" != YES_DISPOSABLE_QEMU ]]; then
   if [[ "$side" == secondary ]]; then
     local expected_connector width height rate extra secondary_connector
     read -r expected_connector width height rate extra < "$secondary_choice" ||
@@ -2417,6 +2421,11 @@ run_native_xdg_multihead_shm_probe() (
         fatal "native_xdg_multihead_high_density_sample_missing_$sequence"
     done
     report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE_PASS=true'
+    if [[ "$half_settlement" == keep ]]; then
+      grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_FRESH=12 uploads=1 bytes=725760' "$dir/server.log" ||
+        fatal 'live_mixed_half_turn_missing_dense_physical_raster_after_deadline'
+      report 'MELANIA_QEMU_GTK_NATIVE_MIXED_HALF_TURN_KEPT=true'
+    fi
   else
     report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_12_CALLBACKS_PASS=true'
   fi
@@ -2664,7 +2673,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
-      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only ||
+      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
@@ -2702,6 +2711,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_gtk_display_probe half-turn REARM_AFTER_REVERT
   elif [[ "$1" == --gtk-display-half-turn-keep-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_KEEP
+  elif [[ "$1" == --gtk-display-half-turn-mixed-keep-only ]]; then
+    run_gtk_display_probe half-turn HALF_TURN_KEEP no 1
   elif [[ "$1" == --gtk-display-half-turn-expiry-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES
   elif [[ "$1" == --dual-output-only ]]; then
