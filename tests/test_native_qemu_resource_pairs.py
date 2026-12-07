@@ -79,6 +79,16 @@ class PairedGuestEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changing sentinel"):
                 COMPARISON["verified_qemu_plan"](plan, directory)
 
+    def test_benchmark_builds_two_binaries_without_sharing_the_final_target(self):
+        root=Path(__file__).resolve().parents[1]
+        workflow=(root/".github/workflows/qemu-native-resource-pairs.yml").read_text()
+        host=(root/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
+        self.assertIn('test ! -e "$before_target"',workflow)
+        self.assertIn('cd "$prior"; CARGO_TARGET_DIR="$before_target" cargo build',workflow)
+        self.assertIn('install -m 0755 "$before_target/debug/melania-native"',workflow)
+        self.assertIn('test "$candidate_hash" != "$baseline_hash"',workflow)
+        self.assertIn('refused two byte-identical binaries',host)
+
     def test_incomplete_or_reused_guest_artifacts_are_rejected(self):
         serial = guest_serial()
         with self.assertRaisesRegex(ValueError, "rollback"):

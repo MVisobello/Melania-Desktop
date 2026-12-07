@@ -56,16 +56,22 @@ jobs:
           cargo generate-lockfile
           cp Cargo.lock "$prior/Cargo.lock"
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
-          cp target/debug/melania-native "$RUNNER_TEMP/melania-native-after"
-          # Use the same target cache; keep each version in its own immutable
-          # location before a later compile can overwrite the cache path.
-          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path "$prior/Cargo.toml" \
-            -p melania-native --bin melania-native
-          cp target/debug/melania-native "$RUNNER_TEMP/melania-native-before"
-          cp "$RUNNER_TEMP/melania-native-after" target/debug/melania-native
-          printf 'MELANIA_QEMU_RESOURCE_BASELINE_BIN=%s\nMELANIA_QEMU_RESOURCE_BASELINE_SHA=%s\nMELANIA_QEMU_RESOURCE_BASELINE_SHA256=%s\n' \
+          candidate="$PWD/target/debug/melania-native"
+          candidate_hash="$(sha256sum -- "$candidate" | awk '{print $1}')"
+          # Cargo may reuse a workspace-local top-level executable when two
+          # same-named packages share one target directory. The baseline
+          # must build from its own working directory and target namespace.
+          before_target="$RUNNER_TEMP/melania-target-before"
+          test ! -e "$before_target"
+          (cd "$prior"; CARGO_TARGET_DIR="$before_target" cargo build --locked \
+            -p melania-native --bin melania-native)
+          install -m 0755 "$before_target/debug/melania-native" "$RUNNER_TEMP/melania-native-before"
+          baseline_hash="$(sha256sum -- "$RUNNER_TEMP/melania-native-before" | awk '{print $1}')"
+          test "$(sha256sum -- "$candidate" | awk '{print $1}')" = "$candidate_hash"
+          test "$candidate_hash" != "$baseline_hash"
+          printf 'MELANIA_QEMU_RESOURCE_BASELINE_BIN=%s\nMELANIA_QEMU_RESOURCE_BASELINE_SHA=%s\nMELANIA_QEMU_RESOURCE_BASELINE_SHA256=%s\nMELANIA_QEMU_RESOURCE_CANDIDATE_SHA256=%s\n' \
             "$RUNNER_TEMP/melania-native-before" "$BASELINE_COMMIT" \
-            "$(sha256sum "$RUNNER_TEMP/melania-native-before" | awk '{print $1}')" >> "$GITHUB_ENV"
+            "$baseline_hash" "$candidate_hash" >> "$GITHUB_ENV"
       - name: Compare both builds in one guest with counterbalanced idle and active pairs
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU

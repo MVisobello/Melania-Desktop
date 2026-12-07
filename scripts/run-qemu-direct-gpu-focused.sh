@@ -166,9 +166,14 @@ if [[ "$guest_arg" == --resource-pairs-only ]]; then
     { echo 'Set an executable baseline, its distinct exact source SHA and its binary SHA-256' >&2; exit 78; }
   git -C "$root" cat-file -e "${baseline_sha}^{commit}"
   baseline="$(realpath "$baseline")"
-  [[ "$(sha256sum -- "$baseline" | awk '{print $1}')" == "$baseline_hash" &&
-     "$(sha256sum -- "$native" | awk '{print $1}')" != "$baseline_hash" ]] ||
-    { echo 'Paired benchmark baseline checksum is wrong or both binaries are the same' >&2; exit 78; }
+  candidate_hash="${MELANIA_QEMU_RESOURCE_CANDIDATE_SHA256:-}"
+  [[ "$(sha256sum -- "$baseline" | awk '{print $1}')" == "$baseline_hash" ]] ||
+    { echo 'Paired benchmark baseline checksum is wrong' >&2; exit 78; }
+  actual_candidate_hash="$(sha256sum -- "$native" | awk '{print $1}')"
+  [[ -z "$candidate_hash" || "$actual_candidate_hash" == "$candidate_hash" ]] ||
+    { echo 'Paired benchmark candidate changed since compilation' >&2; exit 78; }
+  [[ "$actual_candidate_hash" != "$baseline_hash" ]] ||
+    { echo 'Paired benchmark refused two byte-identical binaries' >&2; exit 78; }
   payload+=("melania-native-resource-before=$baseline")
 fi
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
