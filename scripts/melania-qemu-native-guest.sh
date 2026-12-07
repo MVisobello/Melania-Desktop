@@ -1825,6 +1825,11 @@ probe_two_head_gtk_mode() {
     # in the outside watchdog's group so a hang cannot leave it behind.
     gui_runner=(timeout --signal=TERM --kill-after=3s 105s xvfb-run -a
       timeout --foreground --signal=TERM --kill-after=3s 85s "$binary")
+  elif [[ "$late" == HALF_TURN_KEEP ]]; then
+    # The Keep path must still click and settle within the compositor's
+    # 50s deadline. Do not charge Xvfb setup to the real GTK assertions.
+    gui_runner=(timeout --signal=TERM --kill-after=3s 65s xvfb-run -a
+      timeout --foreground --signal=TERM --kill-after=3s 45s "$binary")
   fi
   MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT="$side" \
