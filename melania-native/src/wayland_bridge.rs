@@ -6563,7 +6563,13 @@ fn stage_embedded_multi_shm(
                 &path,&identity_fd,Some(identity)).map(|_|()))
             .map_err(EmbeddedKmsFailure::from_error)
     })?;
-    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+    // Software-rendered QEMU can exceed the normal startup budget while
+    // drawing the diagnostic's rotation spares. Preserve the same two
+    // real scanout receipt gate; give only this opted-in diagnostic longer
+    // to reach it, still within the guest's Wayland socket watchdog.
+    let startup_budget=if std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILD").as_deref()
+        ==Ok("YES_DISPOSABLE_QEMU") {Duration::from_secs(16)} else {Duration::from_secs(8)};
+    match ready_rx.recv_timeout(startup_budget) {
         Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx)),
         Err(error)=>{
             drop(gpu_tx);
