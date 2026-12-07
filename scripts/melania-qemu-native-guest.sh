@@ -1985,6 +1985,7 @@ run_native_xdg_multihead_shm_probe() (
       client_environment+=(MELANIA_QEMU_LIVE_PORTRAIT_DEGREES="$portrait")
       if [[ "$portrait" == 90 && "$half_settlement" == keep ]]; then
         server_environment+=(MELANIA_NATIVE_XDG_SHM_PAINT_FAILURE_PROOF=YES_DISPOSABLE_QEMU)
+        server_environment+=(MELANIA_NATIVE_XDG_SHM_EGL_RETRY_PROOF=YES_DISPOSABLE_QEMU)
       fi
     fi
     client_environment+=(MELANIA_QEMU_PREVIEW_HALF_TURN=YES_DISPOSABLE_QEMU)
@@ -2549,6 +2550,12 @@ run_native_xdg_multihead_shm_probe() (
       if [[ "$portrait" == 90 ]]; then
         grep -Eq '^MELANIA_NATIVE_XDG_SHM_REJECTED_PAINT_PINNED_FRONTS=2 first=[0-9]+ failing=[0-9]+$' "$dir/server.log" ||
           fatal 'second_head_paint_failure_changed_the_installed_fronts'
+        awk '
+          /^MELANIA_NATIVE_XDG_SHM_TYPED_EGL_RETRY sequence=3 pinned_fronts=2 injected=true$/ { count++; retry=NR }
+          /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 / { resumed=NR }
+          /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=4 / { sibling=NR }
+          END { exit !(count==1 && retry<resumed && resumed<sibling) }
+        ' "$dir/server.log" || fatal 'typed_egl_retry_did_not_restore_two_real_following_frames'
       fi
       grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_FRESH=12 uploads=1 bytes=725760' "$dir/server.log" ||
         fatal 'live_mixed_half_turn_missing_dense_physical_raster_after_deadline'
