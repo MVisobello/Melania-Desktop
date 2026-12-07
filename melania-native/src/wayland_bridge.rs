@@ -6589,6 +6589,11 @@ impl LivePreviewRevision {
             self.active=Some(revision);
         }
     }
+    fn record_kept(&mut self,revision:u64,rearm:bool) {
+        self.record_verified(revision,false,true);
+        self.kept=!rearm;
+    }
+
 }
 
 #[cfg(test)]
@@ -6609,6 +6614,20 @@ fn live_display_rearm_require_new_revision_after_verified_restore() {
     assert!(revision.accepts(9,false,true));
     revision.record_verified(9,false,true);
     assert!(!revision.accepts(10,false,false));
+}
+
+#[cfg(test)]
+#[test]
+fn live_display_keep_rearm_rejects_replayed_revision() {
+    let mut revision=LivePreviewRevision::default();
+    assert!(revision.accepts(1,false,false));
+    revision.record_verified(1,false,false);
+    assert!(revision.accepts(1,false,true));
+    revision.record_kept(1,true);
+    assert!(!revision.accepts(1,false,false));
+    assert!(!revision.accepts(1,false,true));
+    assert!(!revision.accepts(2,true,false));
+    assert!(revision.accepts(2,false,false));
 }
 
 type LiveWaylandOutput=(ScaledOutput,melania_native::outputs::ExactModeKey);
@@ -6659,6 +6678,7 @@ struct LiveMultiModeBridge {
 impl LiveMultiModeBridge {
     fn apply(&mut self,state:&mut BridgeState,notice:&LiveMultiModeNotice)->Result<(),Box<dyn Error>> {
         if !self.revision.accepts(notice.catalog_revision,notice.restored,notice.kept) ||
+            (notice.rearm_after_keep && !notice.kept) ||
             (notice.restored || notice.kept)!=self.saved.is_some() ||
             state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(notice.epoch) ||
             state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
@@ -6733,10 +6753,10 @@ impl LiveMultiModeBridge {
             return Err("live Wayland settlement no longer has the pinned roles or layout".into());
         }
         if notice.kept {
-            // Do not rearm here. Until the GPU worker can hand back the
-            // adopted presenter, this generation still seals after Keep.
             self.base=self.saved.take().expect("verified saved candidate").candidate;
-            self.revision.record_verified(notice.catalog_revision,false,true);
+            // Advancing the settled revision rejects replay even when an
+            // isolated worker may re-open with a freshly acquired catalog.
+            self.revision.record_kept(notice.catalog_revision,notice.rearm_after_keep);
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_KEEP=true");
             return Ok(());
         }

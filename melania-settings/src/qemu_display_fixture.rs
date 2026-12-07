@@ -148,13 +148,14 @@ fn gtk_settings_keeps_live_native_display() {
     use melania_control::display_catalog::{self,CatalogCommand,CatalogReply};
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
     let repeat=late_kind.as_deref()==Ok("REPEAT_RESTORE_KEEP");
+    let keep_then_revert=late_kind.as_deref()==Ok("REPEAT_KEEP_RESTORE");
     let rearm=repeat || late_kind.as_deref()==Ok("REARM_AFTER_REVERT");
     let old_revision=if rearm {
         let CatalogReply::Catalog{revision,heads:2}=display_catalog::request(&path,CatalogCommand::List).unwrap()
             else {panic!("missing original display catalog before Revert");};
         Some(revision)
     } else {None};
-    if rearm || late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+    if rearm || keep_then_revert || late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") {
         spin("four normal scanouts finish before Settings issues its request", ||
             saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=4 generation=4"));
         println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_REQUEST_AFTER_FOUR_ACKS=true");
@@ -163,7 +164,7 @@ fn gtk_settings_keeps_live_native_display() {
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_TRY=true");
 
     const LAST_PREVIEW: &str = "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2";
-    let first_decision_frame=if repeat {
+    let first_decision_frame=if repeat || keep_then_revert {
         "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=6 crtcs=2"
     } else {LAST_PREVIEW};
     spin("both confirmation actions plus two active windows", || {
@@ -204,12 +205,106 @@ fn gtk_settings_keeps_live_native_display() {
         spin("second confirmation follows true KMS frames",||
             keep.is_mapped() && keep.is_sensitive() && revert.is_mapped() && saw(LAST_PREVIEW));
     }
+    let keep_generation=if repeat || keep_then_revert {
+        let ModeReply::Preview{generation,..}=request(&path, ModeCommand::Status).unwrap()
+            else {panic!("missing revision for the preview being kept");};
+        Some(generation)
+    } else {None};
+    let kept_connector=model(&head).and_then(|m|m.string(head.selected()))
+        .and_then(|label|label.rsplit_once(' ').and_then(|(_,id)|id.parse::<u32>().ok()));
     keep.emit_clicked();
     const ADOPTED: &str = "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2";
     spin("verified paired adoption closes the Settings confirmation", || {
         !keep.is_mapped() && saw(ADOPTED)
     });
     assert_eq!(request(&path, ModeCommand::Status).unwrap(), ModeReply::Idle);
+    if let Some(old)=keep_generation {
+        let mut latest=0;
+        spin("the kept renderer reopens the same catalog socket at a fresh revision",|| {
+            if let Ok(CatalogReply::Catalog{revision,heads:2})=
+                display_catalog::request(&path,CatalogCommand::List) {
+                latest=revision;
+                revision>old
+            } else {false}
+        });
+        assert_eq!(display_catalog::request(&path,CatalogCommand::Head{revision:old,index:0}).unwrap(),
+            CatalogReply::Rejected);
+        assert_eq!(request(&path, ModeCommand::Keep(old)).unwrap(),ModeReply::Rejected);
+        assert_eq!(request(&path, ModeCommand::Revert(old)).unwrap(),ModeReply::Rejected);
+        let mut found=false;
+        for index in 0..2 {
+            let CatalogReply::Head{connector,current,..}=display_catalog::request(
+                &path,CatalogCommand::Head{revision:latest,index}).unwrap()
+                else {panic!("refreshed kept catalog lost one of its original heads");};
+            if Some(connector)==kept_connector {
+                assert!(matches!(display_catalog::request(&path,
+                    CatalogCommand::Mode{revision:latest,connector,index:current}).unwrap(),
+                    CatalogReply::Mode{width:1024,height:768,refresh_millihz:60004,..}));
+                found=true;
+            }
+        }
+        assert!(found,"same previously selected connector is still available");
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEPT_CATALOG_REVISION={latest}");
+        if keep_then_revert {
+            let receipt=PathBuf::from(std::env::var_os("MELANIA_QEMU_SECONDARY_CHOICE_FILE").unwrap());
+            std::fs::write(receipt.with_extension("kept"),format!("{latest}\n")).unwrap();
+            let refresh=button("Aggiorna monitor");
+            spin("frame 7 confirms continued rendering before a second selection",||
+                refresh.is_sensitive() && saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=7 generation=7"));
+            let previous_heads=head.model().expect("previous monitor model");
+            refresh.emit_clicked();
+            spin("refreshed kept display catalog replaces the old GTK model",||
+                loaded() && head.model().is_some_and(|new|new!=previous_heads));
+            let labels=model(&head).unwrap();
+            let index=(0..labels.n_items()).find(|index|labels.string(*index).is_some_and(|label|
+                label.rsplit_once(' ').and_then(|(_,id)|id.parse::<u32>().ok())
+                    .is_some_and(|id|Some(id)!=kept_connector))).expect("original secondary connector after Keep");
+            let previous_modes=mode.model().expect("previous connector's timing model");
+            if head.selected()!=index {
+                head.set_selected(index);
+                assert!(!mode.is_sensitive() && !apply.is_sensitive(),
+                    "a new monitor must immediately disable the old connector's rows");
+                spin("secondary monitor timing replaces the old connector's GTK rows",||
+                    head.selected()==index && loaded() &&
+                    mode.model().is_some_and(|new|new!=previous_modes));
+            }
+            spin("refreshed secondary current timing is selected",||loaded() && model(&mode)
+                .and_then(|m|m.string(mode.selected()))
+                .is_some_and(|label|label.starts_with("1024 × 768 · ") && label.ends_with("(attuale)")));
+            println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_SECOND_HEAD_ROWS_READY=true");
+            let rows=model(&mode).unwrap();
+            let (index,w,h,rate)=(0..rows.n_items()).filter_map(|index| {
+                let row=rows.string(index)?;
+                let (w,h,rate)=timing_label(&row)?;
+                ((w,h)!=(1024,768) && (640..=1600).contains(&w) && (480..=1200).contains(&h))
+                    .then_some((index,w,h,rate))
+            }).min_by_key(|&(_,w,h,rate)|(w.abs_diff(800)+h.abs_diff(600),rate.abs_diff(60000)))
+                .expect("secondary alternative exact timing");
+            let label=labels.string(head.selected()).unwrap();
+            let connector=label.rsplit_once(' ').unwrap().1.parse::<u32>().unwrap();
+            mode.set_selected(index);
+            spin("second selected GTK mode can be tried",||apply.is_sensitive());
+            let receipt=PathBuf::from(std::env::var_os("MELANIA_QEMU_SECONDARY_CHOICE_FILE").unwrap());
+            let temp=receipt.with_extension("tmp");
+            std::fs::write(&temp,format!("{connector} {w} {h} {rate}\n")).unwrap();
+            std::fs::rename(temp,receipt).unwrap();
+            apply.emit_clicked();
+            println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEPT_TRY_RIGHT={connector} {w} {h} {rate}");
+            spin("second preview renders on the same session",||revert.is_mapped() && revert.is_sensitive() && saw(LAST_PREVIEW));
+            let ModeReply::Preview{generation,..}=request(&path, ModeCommand::Status).unwrap()
+                else {panic!("missing second preview revision");};
+            assert_eq!(generation,latest);
+            revert.emit_clicked();
+            spin("second Revert repaints the previously kept baseline",||
+                saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEPT_BASELINE_REPAINTED_CRTCS=2"));
+            let CatalogReply::Catalog{revision,heads:2}=display_catalog::request(&path,CatalogCommand::List).unwrap()
+                else {panic!("missing catalog on restored kept baseline");};
+            assert!(revision>latest);
+            assert_eq!(request(&path,ModeCommand::Keep(latest)).unwrap(),ModeReply::Rejected);
+            println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEPT_SECOND_REVERT=true");
+        }
+
+    }
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEEP=true");
     window.close();
 }

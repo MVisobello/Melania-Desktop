@@ -117,9 +117,26 @@ pub fn append_native_modes(page:&GtkBox) {
     {
         let tx=tx.clone();
         let state=state.clone();
-        refresh.connect_clicked(move |_|{
+        let (mode,apply)=(mode.downgrade(),apply.downgrade());
+        refresh.connect_clicked(move |button|{
             let mut state=state.borrow_mut();
-            if !state.busy && tx.try_send(Work::List).is_ok() {state.busy=true;}
+            if !state.busy && tx.try_send(Work::List).is_ok() {
+                state.busy=true;
+                button.set_sensitive(false);
+                if let Some(mode)=mode.upgrade() {mode.set_sensitive(false);}
+                if let Some(apply)=apply.upgrade() {apply.set_sensitive(false);}
+            }
+        });
+    }
+    {
+        let (mode,apply)=(mode.downgrade(),apply.downgrade());
+        screen.connect_selected_notify(move |_|{
+            // The async reply might not arrive until a later UI tick.
+            // Keep the old connector's rows inert in that interval.
+            // Do not borrow state; notifications are also emitted during
+            // model replacement while the UI reconciliation holds it.
+            if let Some(mode)=mode.upgrade() {mode.set_sensitive(false);}
+            if let Some(apply)=apply.upgrade() {apply.set_sensitive(false);}
         });
     }
     {
