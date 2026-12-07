@@ -20,6 +20,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential binutils pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Build and verify the non-presenting kit
         shell: bash
@@ -31,7 +33,10 @@ jobs:
           strip --strip-debug kit/target/debug/melania-native
           install -m 755 scripts/melania-native-physical-preflight.sh kit/scripts/
           install -m 644 docs/NATIVE-PHYSICAL-PREFLIGHT-KIT.md kit/README.md
-          git rev-parse HEAD > kit/COMMIT
+          # Inside the build container the checked-out worktree is owned
+          # by the runner. Trust only that path, only for this invocation.
+          git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD > kit/COMMIT
+          test "$(cat kit/COMMIT)" = "$GITHUB_SHA"
           (
             cd kit
             bash -n scripts/melania-native-physical-preflight.sh
