@@ -62,6 +62,7 @@ struct Client {
     multihead_shm:bool,
     multihead_mixed_scale:bool,
     multihead_pointer_probe:bool,
+    bound_absolute_probe:bool,
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
     original_membership_outputs:[Option<wl_output::WlOutput>;2],
     paired_origins:Vec<(wl_output::WlOutput,(i32,i32))>,
@@ -126,8 +127,9 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
             wl_pointer::Event::Enter{surface,surface_x:x,surface_y:y,..}=>{
                 let target=slot(&surface);
                 let wanted=match s.fractional_pointer_step {
+                    0 if s.bound_absolute_probe=>2,
                     0=>1,
-                    3=>2,
+                    3 if !s.bound_absolute_probe=>2,
                     _=>0,
                 };
                 if target==Some(wanted) && s.fractional_pointer_focus.is_none() &&
@@ -139,8 +141,9 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
             wl_pointer::Event::Motion{surface_x:x,surface_y:y,..}=>{
                 // Smithay may also report motion at the Enter coordinate.
                 let at_enter=near(x,y,60.0,37.25);
-                if matches!((s.fractional_pointer_step,s.fractional_pointer_focus),(1,Some(1))|(4,Some(2))) &&
-                    near(x,y,100.0,74.5) {
+                let expected=if s.bound_absolute_probe {(s.fractional_pointer_step,s.fractional_pointer_focus)==(1,Some(2))}
+                    else {matches!((s.fractional_pointer_step,s.fractional_pointer_focus),(1,Some(1))|(4,Some(2)))};
+                if expected && near(x,y,100.0,74.5) {
                     Some(s.fractional_pointer_step+1)
                 } else if (at_enter && matches!(s.fractional_pointer_step,1|4)) ||
                     (near(x,y,100.0,74.5) && matches!(s.fractional_pointer_step,2|5)) {
@@ -149,8 +152,9 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
             },
             wl_pointer::Event::Leave{surface,..}=>{
                 let target=slot(&surface);
-                if s.fractional_pointer_focus==target &&
-                    matches!((s.fractional_pointer_step,target),(2,Some(1))|(5,Some(2))) {
+                let expected=if s.bound_absolute_probe {(s.fractional_pointer_step,target)==(2,Some(2))}
+                    else {matches!((s.fractional_pointer_step,target),(2,Some(1))|(5,Some(2)))};
+                if s.fractional_pointer_focus==target && expected {
                     s.fractional_pointer_focus=None;
                     Some(s.fractional_pointer_step+1)
                 } else {s.fractional_pointer_error=true;None}
@@ -163,7 +167,9 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
         };
         if let Some(step)=next {
             s.fractional_pointer_step=step;
-            if s.multihead_pointer_probe {
+            if s.bound_absolute_probe {
+                println!("MELANIA_QEMU_BOUND_ABSOLUTE_STEP={step}");
+            } else if s.multihead_pointer_probe {
                 println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_STEP={step}");
             } else {
                 println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP={step}");
@@ -520,6 +526,12 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale=>true,
         _=>return Err("invalid ordinary XDG multihead pointer fixture opt-in".into()),
     };
+    state.bound_absolute_probe=match std::env::var("MELANIA_QEMU_EXPECT_BOUND_ABSOLUTE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale && !state.multihead_pointer_probe &&
+            std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref()==Ok("YES_DISPOSABLE_QEMU_270")=>true,
+        _=>return Err("bound input test requires the isolated rotated 150% head".into()),
+    };
     state.alternate_output=match std::env::var("MELANIA_QEMU_EXPECT_ALT_SHM_MODE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("1024x768") if direct_shm_only=>true,
@@ -607,10 +619,10 @@ fn main()->Result<(),Box<dyn Error>> {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?
             .get_keyboard(&qh,()))
     } else {None};
-    if state.wake_input_probe && (state.fractional_probe || state.multihead_pointer_probe) {
+    if state.wake_input_probe && (state.fractional_probe || state.multihead_pointer_probe || state.bound_absolute_probe) {
         return Err("wake and fractional pointer fixtures are mutually exclusive".into());
     }
-    let _diagnostic_pointer=if state.wake_input_probe || state.fractional_probe || state.multihead_pointer_probe {
+    let _diagnostic_pointer=if state.wake_input_probe || state.fractional_probe || state.multihead_pointer_probe || state.bound_absolute_probe {
         Some(state.seat.as_ref().ok_or("real wl_seat required for diagnostic pointer")?
             .get_pointer(&qh,()))
     }else{None};
@@ -1376,31 +1388,36 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180");
         }
     }
-    if state.fractional_probe || state.multihead_pointer_probe {
+    if state.fractional_probe || state.multihead_pointer_probe || state.bound_absolute_probe {
         if state.fractional_probe {
             println!("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12");
         }
         // Both independently painted toplevels remain alive for the host's
         // real USB-tablet motion and the client's actual protocol receipts.
         state.fractional_pointer_started=true;
-        if state.multihead_pointer_probe {
+        if state.bound_absolute_probe {
+            println!("MELANIA_QEMU_BOUND_ABSOLUTE_READY=true");
+        } else if state.multihead_pointer_probe {
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_READY=true");
         } else {
             println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true");
         }
         std::io::stdout().flush()?;
+        let steps=if state.bound_absolute_probe {3} else {6};
         let deadline=Instant::now()+Duration::from_secs(40);
-        while state.fractional_pointer_step<6 && !state.fractional_pointer_error &&
+        while state.fractional_pointer_step<steps && !state.fractional_pointer_error &&
             Instant::now()<deadline {
             queue.roundtrip(&mut state)?;
             thread::sleep(Duration::from_millis(12));
         }
-        if state.fractional_pointer_step!=6 || state.fractional_pointer_error ||
+        if state.fractional_pointer_step!=steps || state.fractional_pointer_error ||
             state.fractional_pointer_focus.is_some() {
             return Err(format!("fractional pointer delivery did not match both viewports at step {}",
                 state.fractional_pointer_step).into());
         }
-        if state.multihead_pointer_probe {
+        if state.bound_absolute_probe {
+            println!("MELANIA_QEMU_BOUND_ABSOLUTE_LOGICAL_COORDS=true");
+        } else if state.multihead_pointer_probe {
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_LOGICAL_COORDS=true");
         } else {
             println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true");

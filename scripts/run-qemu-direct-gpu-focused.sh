@@ -59,6 +59,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
     focused=MELANIA_QEMU_FOCUSED_MODE_PREVIEW_PASS=true ;;
+  bound-absolute)
+    guest_arg=--bound-absolute-only
+    vm_timeout=1000
+    proof=MELANIA_QEMU_BOUND_ABSOLUTE_LOGICAL_COORDS=true
+    focused=MELANIA_QEMU_FOCUSED_BOUND_ABSOLUTE_PASS=true ;;
   direct-shm-fractional)
     guest_arg=--direct-shm-fractional
     vm_timeout=850
@@ -162,7 +167,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
+if [[ "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -255,6 +260,11 @@ elif [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persis
     --start 200,160 --end 160,130 --geometry 120,90,400,254 --new-pixel 135,105 \
     > "$observer_log" 2>&1 &
   drag_pid=$!
+elif [[ "$guest_arg" == --bound-absolute-only ]]; then
+  observer_log="$report/qmp-native-bound-absolute.log"
+  python3 "$root/scripts/inject-qemu-native-bound-absolute.py" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+  drag_pid=$!
 elif [[ "$guest_arg" == --direct-shm-fractional ]]; then
   observer_log="$report/qmp-fractional-pointer.log"
   python3 "$root/scripts/inject-qemu-fractional-pointer.py" \
@@ -281,7 +291,7 @@ fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead ]]; then
+elif [[ "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 set +e
@@ -371,6 +381,11 @@ if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secon
   grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=11' "$normalized"
   grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=12' "$normalized"
   fi
+fi
+if [[ "$guest_arg" == --bound-absolute-only ]]; then
+  grep -qxF 'MELANIA_QEMU_BOUND_ABSOLUTE_QMP_PROJECTION_PASS=true' "$observer_log"
+  grep -qxF 'MELANIA_NATIVE_BOUND_ABSOLUTE_DEVICE=Virtual-2' "$normalized"
+  grep -qxF 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_PORTRAIT_270_VISIBLE_PASS=true' "$normalized"
 fi
 if [[ "$guest_arg" == --direct-shm-fractional ]]; then
   grep -qxF 'MELANIA_QEMU_FRACTIONAL_QMP_POINTER_NO_CLICK=true' "$observer_log"

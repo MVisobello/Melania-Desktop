@@ -92,6 +92,7 @@ use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSlee
 
 use melania_native::native_frame_budget;
 use melania_native::native_surface_output_wire::NativeOutputMembership;
+use melania_native::native_absolute_output::{ABSOLUTE_OUTPUT_PROPERTY,AbsoluteOutputDevices,AbsoluteOutputNames,output_local_absolute};
 use melania_native::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput,SurfaceOutputAssignment};
 use melania_native::continuous_kms_stream::DirectGpuUpdate;
 use melania_native::retained_gpu_layout::{ConfirmedPointerScene,GpuRect,PendingPointerScene,RetainedGpuLayout};
@@ -339,6 +340,8 @@ struct BridgeState {
     // Speculative XDG updates live in direct_gpu_layout. An ordinary
     // multihead pointer only hits the last matching real KMS scene.
     confirmed_multihead_pointer_layout:ConfirmedPointerScene,
+    absolute_output_names:Option<AbsoluteOutputNames>,
+    absolute_output_devices:AbsoluteOutputDevices,
     direct_gpu_move_inflight:Option<(u64,i32,i32)>,
     persistent_xdg_resize_receipt:Option<(u64,Serial,GpuRect,&'static str)>,
     direct_gpu_visibility_inflight:Option<(u64,bool)>,
@@ -3408,6 +3411,8 @@ fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
     state.direct_gpu_clients.revoke();
     state.direct_gpu_shm_waiting.clear();
     state.confirmed_multihead_pointer_layout.revoke();
+    state.absolute_output_names.take();
+    state.absolute_output_devices=AbsoluteOutputDevices::default();
     state.direct_gpu_shm_inflight.take();
     state.direct_gpu_removal_queue.revoke();
     state.direct_gpu_sender.take();
@@ -5493,7 +5498,21 @@ fn register(state:&mut BridgeState,device:libinput::Device) {
         touch:device.has_capability(DeviceCapability::Touch),
     };
     if caps.any() {
-        let _=state.lifecycle.input_registry_mut().device_added(InputDevice::id(&device),caps);
+        let id=InputDevice::id(&device);
+        if state.lifecycle.input_registry_mut().device_added(id.clone(),caps).is_ok() &&
+           caps.pointer && state.absolute_output_names.is_some() {
+            // The device was issued by the live udev-backed libinput
+            // context registered with this event loop; no foreign context
+            // or caller-supplied path is dereferenced.
+            let udev=unsafe {device.udev_device()};
+            let config=udev.as_ref().and_then(|device|device.property_value(ABSOLUTE_OUTPUT_PROPERTY));
+            if !state.absolute_output_devices.register(id.clone(),config) {
+                state.lifecycle.input_registry_mut().device_removed(&id);
+            }
+            if let Some(Some(name))=state.absolute_output_devices.configured_output(&id) {
+                println!("MELANIA_NATIVE_BOUND_ABSOLUTE_DEVICE={name}");
+            }
+        }
     }
 }
 
@@ -5581,7 +5600,9 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.auto_tile_keys.reset();
             state.tile_swap_keys.reset();
             state.tab_keys.reset();
-            state.lifecycle.input_registry_mut().device_removed(&InputDevice::id(&device));
+            let id=InputDevice::id(&device);
+            state.absolute_output_devices.remove(&id);
+            state.lifecycle.input_registry_mut().device_removed(&id);
         },
         InputEvent::Keyboard {event} => {
             let device_registered=state.lifecycle.input_registry_mut()
@@ -5931,6 +5952,9 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
+            let device=InputDevice::id(&event.device());
+            if state.absolute_output_devices.configured_output(&device).is_some() {return;}
+            state.absolute_output_devices.accepted_motion(None);
             let x=state.pointer_position.x+event.delta_x();
             let y=state.pointer_position.y+event.delta_y();
             let point:Point<f64,Logical>=if state.direct_gpu_sender.is_some() {
@@ -5987,7 +6011,27 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
                 return;
             }
-            let point=if state.direct_gpu_sender.is_some() {
+            let device=InputDevice::id(&event.device());
+            let configured=state.absolute_output_devices.configured_output(&device);
+            let point=if let Some(configured)=configured {
+                let projected=configured.and_then(|name|state.absolute_output_names.as_ref()?
+                    .projection(name,&state.verified_shm_outputs.as_ref()?.layout));
+                let mapped=projected.and_then(|projection|{
+                    let head=projection.native_head();
+                    let raw=event.position_transformed(
+                        (head.physical_width as i32,head.physical_height as i32).into());
+                    output_local_absolute(projection,(raw.x,raw.y))
+                });
+                let Some(point)=mapped else {
+                    if state.absolute_output_devices.last_bound_motion(&device) {
+                        state.absolute_output_devices.accepted_motion(None);
+                    }
+                    return;
+                };
+                state.absolute_output_devices.accepted_motion(Some(&device));
+                point.into()
+            } else if state.direct_gpu_sender.is_some() {
+                state.absolute_output_devices.accepted_motion(None);
                 let viewport=state.direct_gpu_layout.viewport();
                 let point=event.position_transformed(viewport.size().into());
                 viewport.clamp_pointer(point.x,point.y).into()
@@ -6084,6 +6128,10 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
         InputEvent::PointerButton {event} => {
             if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
                state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
+                return;
+            }
+            if !state.absolute_output_devices.accept_button(
+                &InputDevice::id(&event.device()),event.button_code(),event.state()==ButtonState::Pressed) {
                 return;
             }
             match event.state() {
@@ -6897,6 +6945,7 @@ impl LiveMultiModeBridge {
         // A proven mode/restore updates input before wl_output metadata.
         // Old in-flight frame ACKs keep their callbacks, not their geometry.
         state.confirmed_multihead_pointer_layout.confirm_mode(staged.clone())?;
+        state.absolute_output_devices.accepted_motion(None);
         let before=state.verified_shm_outputs.replace(next).expect("current layout validated");
         let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged);
         state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
@@ -7249,7 +7298,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         direct_gpu_shm_waiting:Vec::new(),direct_gpu_shm_inflight:None,
         direct_gpu_slots:Default::default(),direct_gpu_removal_inflight:None,
         direct_gpu_removal_queue:Default::default(),
-        direct_gpu_layout:Default::default(),confirmed_multihead_pointer_layout:ConfirmedPointerScene::default(),direct_gpu_move_inflight:None,
+        direct_gpu_layout:Default::default(),confirmed_multihead_pointer_layout:ConfirmedPointerScene::default(),
+        absolute_output_names:None,absolute_output_devices:AbsoluteOutputDevices::default(),direct_gpu_move_inflight:None,
         persistent_xdg_resize_receipt:None,
         direct_gpu_visibility_inflight:None,direct_gpu_selected:None,direct_gpu_raise_inflight:None,
         gpu_forwarded_left:None,gpu_forwarded_keys:BTreeSet::new(),gpu_resize_pending:None,gpu_resize_latest:None,
@@ -8002,6 +8052,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     if xwayland_multihead && !multihead_shm {
         return Err("native multihead XWayland cannot fall back to another presenter".into());
     }
+    let bound_absolute=match std::env::var("MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if multihead_shm && !xwayland_multihead=>true,
+        _=>return Err("bound absolute input requires the isolated direct two-head SHM backend".into()),
+    };
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
@@ -8113,6 +8168,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let mut layout=ScaledDesktopLayout::default();
         layout.reconfigure_projected(ready.projections)
             .map_err(|error|format!("invalid worker-confirmed multihead layout: {error:?}"))?;
+        if bound_absolute!=ready.absolute_output_names.is_some() {
+            return Err("named input inventory is not bound to the confirmed output acquisition".into());
+        }
+        state.absolute_output_names=ready.absolute_output_names;
         let mut ordered=layout.outputs().to_vec();
         ordered.sort_unstable_by_key(|head|head.logical_x);
         for (index,head) in ordered.into_iter().enumerate() {

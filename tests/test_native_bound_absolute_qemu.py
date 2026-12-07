@@ -1,0 +1,31 @@
+"""The named tablet injector sends raw scanout coordinates, never desktop coordinates."""
+import runpy
+import unittest
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+AXES=runpy.run_path(str(ROOT/"scripts/inject-qemu-native-bound-absolute.py"))["raw_tablet_axes"]
+
+
+class BoundTabletProjection(unittest.TestCase):
+    def test_right_270_degree_projection_uses_raw_1024x768(self):
+        self.assertEqual(AXES(0,0),(0,32767))
+        self.assertEqual(AXES(384,170.75),
+                         (round(256*32767/1023),round(192*32767/767)))
+        self.assertNotEqual(AXES(206,227.25),
+                            (round((1280+206)*32767/1791),round(227.25*32767/682)))
+        with self.assertRaises(ValueError):
+            AXES(512,0)
+
+    def test_proof_requires_distinct_input_and_scanout_receipts(self):
+        host=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
+        guest=(ROOT/"scripts/melania-qemu-native-guest.sh").read_text()
+        self.assertIn("MELANIA_QEMU_BOUND_ABSOLUTE_QMP_PROJECTION_PASS=true",host)
+        self.assertIn("MELANIA_NATIVE_BOUND_ABSOLUTE_DEVICE=Virtual-2",host)
+        self.assertIn("MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_PORTRAIT_270_VISIBLE_PASS=true",host)
+        self.assertIn("MELANIA_ABSOLUTE_OUTPUT=Virtual-2",guest)
+        self.assertIn("bound_absolute_console_not_restored",guest)
+
+
+if __name__=="__main__":
+    unittest.main()
