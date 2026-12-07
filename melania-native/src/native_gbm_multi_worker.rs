@@ -601,7 +601,9 @@ fn preflight_qemu_live_scene<'card>(
         let mut last=input.presented;
         let mut handoff=None;
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
-            card,&targets,&desired,&candidate_slots,&mut guard,|lease,verify_fronts,deadline,receipt|{
+            card,&targets,&desired,&candidate_slots,
+            crate::native_atomic_output_test::LiveScanoutChange::Timing,
+            &mut guard,|lease,verify_fronts,deadline,receipt|{
                 lease()?;
                 publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&candidate,false,false,false)?;
                 lease()?;

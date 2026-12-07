@@ -6,7 +6,7 @@ use crate::{
         verify_restored_output_timings,ActiveOutputRoute,ActiveOutputTiming},
     outputs::{exact_mode_key,ExactModeKey},
 };
-use drm::control::{self,connector,Device as ControlDevice,Mode};
+use drm::control::{connector,Device as ControlDevice,Mode};
 use melania_control::display_catalog::{CatalogCommand,CatalogReply,DisplayChoice,Orientation,MAX_HEADS,MAX_MODES};
 use smithay::backend::drm::DrmDeviceFd;
 use std::{collections::BTreeMap,error::Error,os::fd::AsFd,sync::atomic::{AtomicU64,Ordering}};
@@ -34,10 +34,75 @@ fn unambiguous_modes<M:Copy+Eq>(
     Ok(modes)
 }
 
+/// Rendered desktop orientation is distinct from the DRM primary plane
+/// rotation; the latter is independently verified Normal even for a
+/// software half-turn. Do not advertise a transform merely because the
+/// socket can parse its angle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RenderedOrientation {
+    #[default]
+    UnrotatedOnly,
+    HalfTurnCapable { inverted: bool },
+}
+
+impl RenderedOrientation {
+    pub(crate) fn current(self) -> Orientation {
+        match self {
+            Self::HalfTurnCapable { inverted: true } => Orientation::Degrees180,
+            _ => Orientation::Normal,
+        }
+    }
+
+    fn mask(self) -> u8 {
+        Orientation::Normal.bit()
+            | if matches!(self, Self::HalfTurnCapable { .. }) {
+                Orientation::Degrees180.bit()
+            } else {
+                0
+            }
+    }
+
+    fn classify(self, same_timing: bool, requested: Orientation) -> Option<DisplayDelta> {
+        if self.mask() & requested.bit() == 0 {
+            return None;
+        }
+        match (same_timing, requested == self.current()) {
+            (false, true) => Some(DisplayDelta::Timing),
+            (true, false) => Some(DisplayDelta::SoftwareHalfTurn {
+                from: self.current(),
+                to: requested,
+            }),
+            // Until the live path can verify both changes together, do not
+            // present a combined preview or an identical candidate.
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayDelta {
+    Timing,
+    SoftwareHalfTurn { from: Orientation, to: Orientation },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedDisplay {
+    pub(crate) connector: connector::Handle,
+    pub(crate) timing: Mode,
+    pub(crate) delta: DisplayDelta,
+}
+
+impl SelectedDisplay {
+    fn timing_only(self) -> Option<(connector::Handle, Mode)> {
+        (self.delta == DisplayDelta::Timing).then_some((self.connector, self.timing))
+    }
+}
+
 struct Head {
     id:connector::Handle,
     current:u8,
     modes:Vec<Candidate<Mode>>,
+    rendered:RenderedOrientation,
 }
 
 pub(crate) struct NativeDisplayCatalog {
@@ -58,13 +123,26 @@ fn same_catalog_routes(before:&[ActiveOutputRoute],after:&[ActiveOutputRoute])->
 
 impl NativeDisplayCatalog {
     pub(crate) fn inspect(
-        card:&DrmDeviceFd,epoch:ModePreviewEpoch,mut guard:impl FnMut()->Result<(),String>,
+        card:&DrmDeviceFd,epoch:ModePreviewEpoch,guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        Self::inspect_with_rendered_orientation(card,epoch,None,guard)
+    }
+
+    /// The caller must own the verified renderer and its current transform.
+    /// Keep the optional half-turn bound to exactly one physical connector;
+    /// a stale ID cannot silently fall back to another head.
+    pub(crate) fn inspect_with_rendered_orientation(
+        card:&DrmDeviceFd,epoch:ModePreviewEpoch,half_turn:Option<(connector::Handle,bool)>,
+        mut guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         let (topology,timings)=inspect_stable_active_outputs_with_timings(card)?;
         if topology.active.is_empty() || topology.active.len()>usize::from(MAX_HEADS) {
             return Err("unsupported active connector inventory for Settings".into());
+        }
+        if half_turn.is_some_and(|(id,_)|!topology.active.iter().any(|route|route.connector==id)) {
+            return Err("software orientation renderer no longer owns its original connector".into());
         }
         let mut heads=Vec::new();
         for route in &topology.active {
@@ -83,7 +161,11 @@ impl NativeDisplayCatalog {
             let mode=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing current CRTC timing")?;
             let current=candidates.iter().position(|candidate|candidate.timing==mode.mode)
                 .ok_or("current timing is absent or ambiguous in display catalog")?;
-            heads.push(Head{id:route.connector,current:u8::try_from(current)?,modes:candidates});
+            let rendered=match half_turn {
+                Some((id,inverted)) if id==route.connector => RenderedOrientation::HalfTurnCapable{inverted},
+                _=>RenderedOrientation::UnrotatedOnly,
+            };
+            heads.push(Head{id:route.connector,current:u8::try_from(current)?,modes:candidates,rendered});
         }
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -104,13 +186,10 @@ impl NativeDisplayCatalog {
             CatalogCommand::Head{revision,index} if revision==self.revision=>
                 head_by_index(index).map_or(CatalogReply::Rejected,|head|CatalogReply::Head{
                     revision,connector:u32::from(head.id),current:head.current,
-                    modes:head.modes.len() as u8,orientations:1}),
-            // The currently enabled worker only supports and verifies
-            // Normal at inspection. A future rotated worker must provide
-            // its verified software transform instead of inferring it.
+                    modes:head.modes.len() as u8,orientations:head.rendered.mask()}),
             CatalogCommand::CurrentOrientation{revision,connector} if revision==self.revision=>
-                head_by_id(connector).map_or(CatalogReply::Rejected,|_|CatalogReply::CurrentOrientation{
-                    revision,connector,orientation:Orientation::Normal}),
+                head_by_id(connector).map_or(CatalogReply::Rejected,|head|CatalogReply::CurrentOrientation{
+                    revision,connector,orientation:head.rendered.current()}),
             CatalogCommand::Mode{revision,connector,index} if revision==self.revision=>
                 head_by_id(connector).and_then(|head|head.modes.get(usize::from(index)))
                     .map_or(CatalogReply::Rejected,|candidate|CatalogReply::Mode{revision,connector,index,
@@ -125,9 +204,17 @@ impl NativeDisplayCatalog {
     /// change, lease change, rotation or removal of the exact timing.
     /// This readback is not a substitute for the later atomic TEST_ONLY.
     pub(crate) fn revalidate_choice(&self,card:&DrmDeviceFd,active:Option<ModePreviewEpoch>,
-        choice:DisplayChoice,mut guard:impl FnMut()->Result<(),String>,
+        choice:DisplayChoice,guard:impl FnMut()->Result<(),String>,
     )->Result<(connector::Handle,Mode),Box<dyn Error>> {
-        let (connector,mode)=self.select(active,choice).ok_or("display choice is no longer current")?;
+        self.revalidate_rendered_choice(card,active,choice,guard)?.timing_only()
+            .ok_or_else(||"timing-only caller cannot apply a software orientation".into())
+    }
+
+    pub(crate) fn revalidate_rendered_choice(&self,card:&DrmDeviceFd,active:Option<ModePreviewEpoch>,
+        choice:DisplayChoice,mut guard:impl FnMut()->Result<(),String>,
+    )->Result<SelectedDisplay,Box<dyn Error>> {
+        let selection=self.select_rendered(active,choice).ok_or("display choice is no longer current")?;
+        let SelectedDisplay{connector,timing:mode,..}=selection;
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         let (topology,timings)=inspect_stable_active_outputs_with_timings(card)?;
@@ -158,17 +245,24 @@ impl NativeDisplayCatalog {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         let (after,after_timings)=inspect_stable_active_outputs_with_timings(card)?;
         verify_unchanged_scanout_epoch(&topology,&timings,&after,&after_timings)?;
-        Ok((connector,mode))
+        Ok(selection)
     }
 
     pub(crate) fn select(&self,active:Option<ModePreviewEpoch>,choice:DisplayChoice)
-        ->Option<(connector::Handle,control::Mode)> {
-        if active!=Some(self.epoch) || self.revision!=choice.revision || choice.orientation!=Orientation::Normal {
+        ->Option<(connector::Handle,Mode)> {
+        self.select_rendered(active,choice)?.timing_only()
+    }
+
+    pub(crate) fn select_rendered(&self,active:Option<ModePreviewEpoch>,choice:DisplayChoice)
+        ->Option<SelectedDisplay> {
+        if active!=Some(self.epoch) || self.revision!=choice.revision {
             return None;
         }
         let head=self.heads.iter().find(|head|u32::from(head.id)==choice.connector)?;
-        if head.current==choice.mode {return None;}
-        Some((head.id,head.modes.get(usize::from(choice.mode))?.timing))
+        let current=head.modes.get(usize::from(head.current))?.timing;
+        let timing=head.modes.get(usize::from(choice.mode))?.timing;
+        let delta=head.rendered.classify(current==timing,choice.orientation)?;
+        Some(SelectedDisplay{connector:head.id,timing,delta})
     }
 }
 
@@ -189,6 +283,32 @@ mod tests {
         assert!(!same_catalog_routes(&[route,second],&[second,ActiveOutputRoute{
             original_encoder:from_u32(98).unwrap(),..next}]));
         assert!(!same_catalog_routes(&[route,second],&[second,ActiveOutputRoute{width:1281,..next}]));
+    }
+
+    #[test]
+    fn software_half_turn_is_orthogonal_to_the_exact_timing() {
+        use Orientation::*;
+        let ordinary=RenderedOrientation::UnrotatedOnly;
+        assert_eq!(ordinary.mask(),Normal.bit());
+        assert_eq!(ordinary.classify(false,Normal),Some(DisplayDelta::Timing));
+        assert_eq!(ordinary.classify(true,Degrees180),None);
+        let upright=RenderedOrientation::HalfTurnCapable{inverted:false};
+        let inverted=RenderedOrientation::HalfTurnCapable{inverted:true};
+        assert_eq!(upright.mask(),Normal.bit()|Degrees180.bit());
+        assert_eq!(inverted.current(),Degrees180);
+        assert_eq!(upright.classify(true,Degrees180),
+            Some(DisplayDelta::SoftwareHalfTurn{from:Normal,to:Degrees180}));
+        assert_eq!(inverted.classify(true,Normal),
+            Some(DisplayDelta::SoftwareHalfTurn{from:Degrees180,to:Normal}));
+        assert_eq!(inverted.classify(false,Degrees180),Some(DisplayDelta::Timing));
+        assert_eq!(upright.classify(false,Degrees180),None);
+        assert_eq!(inverted.classify(false,Normal),None);
+        for orientation in [Degrees90,Degrees270] {
+            assert_eq!(upright.classify(true,orientation),None);
+            assert_eq!(inverted.classify(true,orientation),None);
+        }
+        assert_eq!(upright.classify(true,Normal),None);
+        assert_eq!(inverted.classify(true,Degrees180),None);
     }
 
     #[test]
