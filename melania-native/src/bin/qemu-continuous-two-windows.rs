@@ -733,6 +733,12 @@ fn main()->Result<(),Box<dyn Error>> {
         Some([find((1280,800,74994),(0,0))?,find((1024,768,60004),(1280,0))?])
     } else {None};
     let mut previous_done=saved_heads.as_ref().map(|[a,b]|[a.1,b.1]).unwrap_or_default();
+    let source_transform_proof=match std::env::var("MELANIA_QEMU_XDG_SHM_SOURCE_TRANSFORM").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale && !state.multihead_pointer_probe &&
+            !paced_mode_preview && !idle_catalog && !dynamic && !managed_role_pixels && !vt_hold=>true,
+        _=>return Err("rotated SHM sources require the scoped mixed-density diagnostic".into()),
+    };
     for index in 1..=12u32 {
         if idle_catalog && index>1 {
             std::thread::sleep(Duration::from_millis(900));
@@ -942,7 +948,7 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         // Both clients replace their old wl_shm content with the requested
         // geometry and the CPU compositor clears the old pixels in QMP.
-        let (client_w,client_h)=if state.multihead_mixed_scale && index>=4 && index%2==0 {
+        let (upright_w,upright_h)=if state.multihead_mixed_scale && index>=4 && index%2==0 {
             if state.fractions[1]!=180 {return Err("right XDG window did not receive the verified 150% preference".into());}
             (W*3/2,H*3/2)
         } else if managed_role_pixels {
@@ -959,6 +965,11 @@ fn main()->Result<(),Box<dyn Error>> {
                 state.resize_requested_b.ok_or("unconfigured xdg window B")?
             } else {(220usize,180usize)}
         } else {(W,H)};
+        let source_turn=if source_transform_proof && index>=4 && index%2==0 {
+            Some(if index%4==0 {90}else{270})
+        } else {None};
+        let (client_w,client_h)=if source_turn.is_some() {(upright_h,upright_w)}
+            else {(upright_w,upright_h)};
         let mut pixels=vec![0u8;client_w*client_h*4];
         let red=(30+(index*17)%200) as u8;
         let green=(40+(index*31)%190) as u8;
@@ -967,8 +978,16 @@ fn main()->Result<(),Box<dyn Error>> {
         // ARGB8888 at half opacity. The generic renderer must blend ONCE.
         let translucent=dynamic && index%2==0;
         let premul=|component:u8|((u16::from(component)*128+127)/255) as u8;
-        for pixel in pixels.chunks_exact_mut(4) {
-            if translucent {
+        for (i,pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            if let Some(angle)=source_turn {
+                let (x,y)=(i%client_w,i/client_w);
+                // Define the intended upright source independently of the
+                // compositor. Each quarter has a distinct red/green pair.
+                let (ux,uy)=if angle==90 {(y,upright_h-1-x)} else {(upright_w-1-y,x)};
+                let r=if ux>=upright_w/2 {red.wrapping_add(79)} else {red};
+                let g=if uy>=upright_h/2 {green.wrapping_add(83)} else {green};
+                pixel.copy_from_slice(&[blue,g,r,0]);
+            } else if translucent {
                 pixel.copy_from_slice(&[
                     premul(blue),premul(green),premul(red),128
                 ]);
@@ -1026,6 +1045,11 @@ fn main()->Result<(),Box<dyn Error>> {
         let mut candidate_sent=false;
         state.buffer_released=false;
         let _callback=surface.frame(&qh,());
+        if let Some(angle)=source_turn {
+            let transform=if angle==90 {wl_output::Transform::_90}else{wl_output::Transform::_270};
+            surface.set_buffer_transform(transform);
+            println!("MELANIA_QEMU_SHM_SOURCE_TRANSFORM frame={index} angle={angle} raw={client_w}x{client_h}");
+        }
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,client_w as i32,client_h as i32);
         surface.commit();

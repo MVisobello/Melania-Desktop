@@ -4075,8 +4075,16 @@ impl CompositorHandler for BridgeState {
                         return;
                     }
                     if self.direct_gpu_clients.contains_resource(&buffer) {return;}
+                    let multihead_transform=if self.multihead_fractional_qemu.is_some() {
+                        Some(with_states(surface,|states|
+                            states.cached_state.get::<SurfaceAttributes>().current().buffer_transform))
+                    } else {None};
                     let copied=with_buffer_contents(&buffer,|ptr,len,metadata|{
-                        melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,metadata)
+                        if let Some(transform)=multihead_transform {
+                            melania_native::owned_shm::copy_retained_gpu_client_shm_upright(ptr,len,metadata,transform.into())
+                        } else {
+                            melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,metadata)
+                        }
                     });
                     let Ok(Ok(source))=copied else {
                         buffer.release();
@@ -4117,12 +4125,15 @@ impl CompositorHandler for BridgeState {
                             // Validate and capture the logical result from
                             // this commit; do not read newer state when its
                             // queued SHM pixels later reach the presenter.
-                            if scale<1 || transform!=wl_output::Transform::Normal || viewport.src.is_some() ||
+                            if scale<1 || Some(transform)!=multihead_transform || viewport.src.is_some() ||
                                 width%scale!=0 || height%scale!=0 {return None;}
+                            // The retained texture already has the source
+                            // transform undone. Viewporter's coordinates
+                            // are after buffer transform and buffer scale.
                             let extent=(width/scale,height/scale);
                             let logical=viewport.dst.map_or(extent,|dst|(dst.w,dst.h));
                             (logical.0>0 && logical.1>0 && logical.0<=extent.0 && logical.1<=extent.1 &&
-                                ensure_viewport_valid(states,(width,height).into())).then_some(logical)
+                                ensure_viewport_valid(states,extent.into())).then_some(logical)
                         });
                         let Some(size)=size else {
                             buffer.release();

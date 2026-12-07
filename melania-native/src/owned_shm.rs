@@ -7,6 +7,7 @@
 //! No borrowed client pointer or pool mapping escapes this function.
 use smithay::{
     reexports::wayland_server::protocol::wl_shm,
+    utils::{Buffer,Logical,Point,Size,Transform},
     wayland::shm::BufferData,
 };
 
@@ -45,6 +46,12 @@ pub enum ShmImportError {
 pub fn copy_bounded_client_shm(
     ptr: *const u8, pool_len: usize, meta: BufferData
 ) -> Result<OwnedClientPixels, ShmImportError> {
+    copy_bounded_client_shm_upright::<false>(ptr,pool_len,meta,Transform::Normal)
+}
+
+fn copy_bounded_client_shm_upright<const TRANSFORMED:bool>(
+    ptr:*const u8,pool_len:usize,meta:BufferData,transform:Transform,
+)->Result<OwnedClientPixels,ShmImportError> {
     let alpha=match meta.format {
         wl_shm::Format::Xrgb8888=>AlphaType::Opaque,
         wl_shm::Format::Argb8888=>AlphaType::Premultiplied,
@@ -75,12 +82,27 @@ pub fn copy_bounded_client_shm(
     if ptr.is_null() || end>pool_len {
         return Err(ShmImportError::InvalidPoolRange);
     }
+    let raw:Size<i32,Buffer>=(meta.width,meta.height).into();
+    let upright=raw.to_logical(1,transform);
+    let bounds:Size<i32,Logical>=(upright.w-1,upright.h-1).into();
+    let (upright_w,upright_h)=(upright.w as usize,upright.h as usize);
     let mut data=vec![0u8;size];
-    for y in 0..height {
-        let source=start+y*stride;
-        let dest=y*row;
-        for x in 0..width {
-            let input=source+x*4;
+    for y in 0..upright_h {
+        let dest=y*upright_w*4;
+        for x in 0..upright_w {
+            // Wayland's transform has already been applied by the client.
+            // Map the upright destination pixel back through that exact
+            // transform to read the client's raw SHM. Pass inclusive pixel
+            // bounds (not edge extent) so rotations never address padding.
+            let (sx,sy)=if TRANSFORMED {
+                let logical:Point<i32,Logical>=(x as i32,y as i32).into();
+                let source=logical.to_buffer(1,transform,&bounds);
+                let (sx,sy)=(source.x as usize,source.y as usize);
+                // Keep the bound next to any transformed mapped byte read.
+                if sx>=width || sy>=height {return Err(ShmImportError::InvalidGeometry);}
+                (sx,sy)
+            } else {(x,y)};
+            let input=start+sy*stride+sx*4;
             let output=dest+x*4;
             // SAFETY: the mapped pool remains accessible for the duration
             // of the caller's Smithay callback. end<=pool_len, source-row
@@ -95,7 +117,7 @@ pub fn copy_bounded_client_shm(
             };
         }
     }
-    Ok(OwnedClientPixels {width,height,alpha,data})
+    Ok(OwnedClientPixels {width:upright_w,height:upright_h,alpha,data})
 }
 
 /// Maximum SHM source for the existing retained 1280x800 GPU scene.
@@ -132,10 +154,25 @@ impl RetainedShmPixels {
 pub fn copy_retained_gpu_client_shm(
     ptr:*const u8,pool_len:usize,meta:BufferData,
 )->Result<RetainedShmPixels,ShmImportError> {
-    if crate::window_placement::retained_gpu_geometry(1,meta.width,meta.height).is_none() {
+    copy_retained_gpu_client_shm_upright(ptr,pool_len,meta,Transform::Normal)
+}
+
+/// Normalize an explicitly supported Wayland SHM buffer transform at the
+/// copy boundary. Retained scene textures always remain upright, regardless
+/// of the source buffer orientation or the later physical output rotation.
+pub fn copy_retained_gpu_client_shm_upright(
+    ptr:*const u8,pool_len:usize,meta:BufferData,transform:Transform,
+)->Result<RetainedShmPixels,ShmImportError> {
+    // Smithay rejects negative sizes with a debug assertion. Never
+    // construct coordinate types before validating unsigned extents.
+    if meta.width<=0 || meta.height<=0 {return Err(ShmImportError::InvalidGeometry);}
+    let raw:Size<i32,Buffer>=(meta.width,meta.height).into();
+    let upright=raw.to_logical(1,transform);
+    if crate::window_placement::retained_gpu_geometry(1,upright.w,upright.h).is_none() {
         return Err(ShmImportError::InvalidGeometry);
     }
-    let image=copy_bounded_client_shm(ptr,pool_len,meta)?;
+    let image=if transform==Transform::Normal {copy_bounded_client_shm(ptr,pool_len,meta)}
+        else {copy_bounded_client_shm_upright::<true>(ptr,pool_len,meta,transform)}?;
     if image.data.len()>MAX_RETAINED_GPU_SHM_BYTES {
         return Err(ShmImportError::TooLarge);
     }
@@ -149,6 +186,43 @@ mod tests {
     fn meta(width:i32,height:i32,stride:i32,offset:i32,
             format:wl_shm::Format)->BufferData {
         BufferData {width,height,stride,offset,format}
+    }
+
+    #[test]
+    fn transformed_retained_shm_reads_all_eight_protocol_orientations_upright() {
+        use Transform::*;
+        // Independent source rasters for upright rows [1 2 3] and [4 5 6].
+        for (transform,w,h,raw) in [
+            (Normal,3,2,[1,2,3,4,5,6]),(_90,2,3,[4,1,5,2,6,3]),
+            (_180,3,2,[6,5,4,3,2,1]),(_270,2,3,[3,6,2,5,1,4]),
+            (Flipped,3,2,[3,2,1,6,5,4]),(Flipped90,2,3,[1,4,2,5,3,6]),
+            (Flipped180,3,2,[4,5,6,1,2,3]),(Flipped270,2,3,[6,3,5,2,4,1]),
+        ] {
+            let stride=w*4+8;
+            let mut input=vec![99;8+(stride*h) as usize];
+            for (i,pixel) in raw.into_iter().enumerate() {
+                let pos=8+(i/w as usize)*stride as usize+(i%w as usize)*4;
+                input[pos..pos+4].copy_from_slice(&[pixel,0,0,pixel+80]);
+            }
+            let copied=copy_retained_gpu_client_shm_upright(input.as_ptr(),input.len(),
+                meta(w,h,stride,8,wl_shm::Format::Argb8888),transform).unwrap();
+            assert_eq!(copied.dimensions(),(3,2));
+            assert_eq!(copied.bytes().chunks_exact(4).map(|p|(p[0],p[3])).collect::<Vec<_>>(),
+                (1..=6).map(|p|(p,p+80)).collect::<Vec<_>>(),"{transform:?}");
+            assert!(copy_retained_gpu_client_shm_upright(input.as_ptr(),8,
+                meta(w,h,stride,8,wl_shm::Format::Xrgb8888),transform).is_err());
+        }
+    }
+
+    #[test]
+    fn transformed_retained_shm_validates_upright_geometry_before_copying() {
+        let byte=0u8;
+        assert_eq!(copy_retained_gpu_client_shm_upright(&byte,1,
+            meta(788,1268,788*4,0,wl_shm::Format::Xrgb8888),Transform::_90),
+            Err(ShmImportError::InvalidPoolRange));
+        assert_eq!(copy_retained_gpu_client_shm_upright(&byte,1,
+            meta(789,1268,789*4,0,wl_shm::Format::Xrgb8888),Transform::_90),
+            Err(ShmImportError::InvalidGeometry));
     }
 
     #[test]

@@ -1217,6 +1217,12 @@ fn run_active_multi_shm(
         .ok_or("no desktop extent")?;
     let height=logical.iter().map(|head|head.height).min().ok_or("no desktop height")?;
     let viewport=GpuViewport::new(i32::try_from(width)?,i32::try_from(height)?)?;
+    let source_transform_proof=match std::env::var("MELANIA_NATIVE_XDG_SHM_SOURCE_TRANSFORM_PROOF").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && !preview_preflight && rotated_right.is_none() &&
+            outputs.iter().any(|out|out.scale.numerator()==180)=>true,
+        _=>return Err("rotated SHM source proof requires ordinary isolated mixed-density scanout".into()),
+    };
     let mut adopted_session=None;
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
@@ -1282,11 +1288,28 @@ fn run_active_multi_shm(
                     if x<0 || y<0 || x>=size.0 || y>=size.1 {
                         return Err("target CRTC does not contain its client test pixel".into());
                     }
-                    let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
                     let expected=[(30+(sequence*17)%200) as u8,(40+(sequence*31)%190) as u8,
                         (25+(sequence*43)%210) as u8];
-                    if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=4) {
-                        return Err(format!("native XDG scanout pixel {sequence}: {actual:?} expected {expected:?}").into());
+                    if source_transform_proof && sequence>=4 && role==2 {
+                        for (qx,qy) in [(0,0),(1,0),(0,1),(1,1)] {
+                            let lx=rect.x+rect.width*(1+2*qx)/4;
+                            let ly=rect.y+rect.height*(1+2*qy)/4;
+                            let (px,py)=output.physical_pointer(f64::from(lx),f64::from(ly))
+                                .ok_or("transformed client quadrant outside actual scanout")?;
+                            let found=sample_direct_gpu_pixel(&mut renderer,px.floor() as i32,py.floor() as i32)?;
+                            let wanted=[expected[0].wrapping_add(qx as u8*79),
+                                expected[1].wrapping_add(qy as u8*83),expected[2]];
+                            if !found.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
+                                return Err(format!("transformed SHM quadrant {qx},{qy} frame {sequence}: {found:?} wanted {wanted:?}").into());
+                            }
+                        }
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SOURCE_QUADRANTS sequence={sequence} connector={} fb={}",
+                            output.id,u32::from(fb));
+                    } else {
+                        let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
+                        if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=4) {
+                            return Err(format!("native XDG scanout pixel {sequence}: {actual:?} expected {expected:?}").into());
+                        }
                     }
                     if rotated_right==Some(output.id) {
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_VISIBLE sequence={sequence} connector={} fb={} x={x} y={y}",
