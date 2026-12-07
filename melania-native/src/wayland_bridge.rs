@@ -6566,18 +6566,63 @@ fn stage_embedded_multi_shm(
     }
 }
 
+/// Monotonic preview identity over the compositor's same-seat lane.
+#[derive(Default)]
+struct LivePreviewRevision {
+    settled:u64,
+    active:Option<u64>,
+    kept:bool,
+}
+
+impl LivePreviewRevision {
+    fn accepts(&self,revision:u64,restored:bool,kept:bool)->bool {
+        !self.kept && revision>self.settled && !(restored && kept) &&
+            (if restored || kept {self.active==Some(revision)} else {self.active.is_none()})
+    }
+
+    fn record_verified(&mut self,revision:u64,restored:bool,kept:bool) {
+        if restored || kept {
+            self.settled=revision;
+            self.active=None;
+            self.kept=kept;
+        } else {
+            self.active=Some(revision);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn live_display_rearm_require_new_revision_after_verified_restore() {
+    let mut revision=LivePreviewRevision::default();
+    assert!(!revision.accepts(0,false,false));
+    assert!(revision.accepts(8,false,false));
+    revision.record_verified(8,false,false);
+    assert!(!revision.accepts(9,false,false));
+    assert!(!revision.accepts(9,true,false));
+    assert!(revision.accepts(8,true,false));
+    revision.record_verified(8,true,false);
+    assert!(!revision.accepts(8,false,false));
+    assert!(!revision.accepts(8,false,true));
+    assert!(revision.accepts(9,false,false));
+    revision.record_verified(9,false,false);
+    assert!(revision.accepts(9,false,true));
+    revision.record_verified(9,false,true);
+    assert!(!revision.accepts(10,false,false));
+}
+
 /// Bridge-local rollback copy. A fixed paired-SHM preview may re-anchor
 /// each role on its old head, but cannot remap roles or transfer membership.
 #[derive(Default)]
 struct LiveMultiModeBridge {
     base:Vec<(ScaledOutput,melania_native::outputs::ExactModeKey)>,
     saved:Option<(DirectOutputLayout,RetainedGpuLayout,Vec<WlSurface>)>,
-    completed:bool,
+    revision:LivePreviewRevision,
 }
 
 impl LiveMultiModeBridge {
     fn apply(&mut self,state:&mut BridgeState,notice:&LiveMultiModeNotice)->Result<(),Box<dyn Error>> {
-        if self.completed || (notice.restored && notice.kept) ||
+        if !self.revision.accepts(notice.catalog_revision,notice.restored,notice.kept) ||
             (notice.restored || notice.kept)!=self.saved.is_some() ||
             state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(notice.epoch) ||
             state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
@@ -6651,7 +6696,7 @@ impl LiveMultiModeBridge {
         }
         if notice.kept {
             self.saved.take();
-            self.completed=true;
+            self.revision.record_verified(notice.catalog_revision,false,true);
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_KEEP=true");
             return Ok(());
         }
@@ -6662,10 +6707,9 @@ impl LiveMultiModeBridge {
         let before=state.verified_shm_outputs.replace(next).expect("current layout validated");
         let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged);
         state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
-        if notice.restored {
-            self.saved.take();
-            self.completed=true;
-        } else {self.saved=Some((before,before_scene,roles));}
+        if notice.restored {self.saved.take();}
+        else {self.saved=Some((before,before_scene,roles));}
+        self.revision.record_verified(notice.catalog_revision,notice.restored,false);
         for (output,mode,location) in updates {
             output.change_current_state(Some(mode),None,None,Some(location.into()));
         }
