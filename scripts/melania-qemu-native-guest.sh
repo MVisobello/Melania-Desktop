@@ -1878,8 +1878,8 @@ run_native_xdg_multihead_shm_probe() (
   local half_settlement=no
   case "$resource" in
     no) ;;
-    idle) resource_token=IDLE_12S; resource_total=4 ;;
-    active) resource_token=ACTIVE_12S_24; resource_frames=24; resource_total=28 ;;
+    idle) resource_token=IDLE_30S; resource_total=4 ;;
+    active) resource_token=ACTIVE_30S_24; resource_frames=24; resource_total=28 ;;
     *) fatal 'unknown_native_resource_workload' ;;
   esac
   [[ "$resource" == no || "$mixed:$manual:$driver:$side:$late:$idle:$rotated" == 1:0:ipc:primary:no:no:no ]] ||
@@ -1973,11 +1973,12 @@ run_native_xdg_multihead_shm_probe() (
   [[ -x "$server" && -x "$client" ]] || fatal 'native_xdg_multihead_binaries_missing'
   dir="$(mktemp -d -t melania-xdg-multihead-XXXXXX)"
   local secondary_choice="$dir/secondary-choice" plan="/run/melania-native-qemu/resource-window.plan"
-  local plan_owned=0
+  local measurement_end="/run/melania-native-qemu/resource-window.end"
+  local plan_owned=0 end_owned=0
   if [[ "$side" == secondary || "$late" == REPEAT_KEEP_RESTORE ]]; then
     client_environment+=(MELANIA_QEMU_SECONDARY_CHOICE_FILE="$secondary_choice")
   fi
-  trap 'if [[ -n "$control_pid" ]]; then kill -TERM "$control_pid" 2>/dev/null || true; fi; if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; if ((plan_owned)); then rm -f -- "$plan"; fi; rm -rf "$dir"' EXIT
+  trap 'if [[ -n "$control_pid" ]]; then kill -TERM "$control_pid" 2>/dev/null || true; fi; if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; if ((plan_owned)); then rm -f -- "$plan"; fi; if ((end_owned)); then rm -f -- "$measurement_end"; fi; rm -rf "$dir"' EXIT
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
@@ -2011,8 +2012,9 @@ run_native_xdg_multihead_shm_probe() (
       env "${client_environment[@]}" timeout --signal=TERM --kill-after=3s 100s "$client" > "$dir/client.log" 2>&1
   }
   if [[ "$resource" != no ]]; then
-    local ready=0 start_at scratch_plan
-    [[ ! -e "$plan" && ! -L "$plan" ]] || fatal 'resource_workload_plan_not_fresh'
+    local ready=0 start_at scratch_plan scratch_end measured
+    [[ ! -e "$plan" && ! -L "$plan" && ! -e "$measurement_end" && ! -L "$measurement_end" ]] ||
+      fatal 'resource_workload_plan_not_fresh'
     run_native_xdg_multihead_client &
     client_pid=$!
     for _ in $(seq 1 300); do
@@ -2021,7 +2023,7 @@ run_native_xdg_multihead_shm_probe() (
       sleep .05
     done
     ((ready==1)) || fatal 'resource_client_did_not_map_and_present_both_surfaces'
-    start_at="$(python3 -c 'import time; print(time.monotonic_ns()+3_000_000_000)')"
+    start_at="$(python3 -c 'import time; print(time.monotonic_ns()+6_000_000_000)')"
     [[ "$start_at" =~ ^[1-9][0-9]+$ ]] || fatal 'resource_guest_clock_start_invalid'
     scratch_plan="$(mktemp /run/melania-native-qemu/resource-window.XXXXXX)"
     printf 'MELANIA1 %s %s\n' "$resource" "$start_at" > "$scratch_plan"
@@ -2031,13 +2033,42 @@ run_native_xdg_multihead_shm_probe() (
     fi
     plan_owned=1
     rm -f -- "$scratch_plan"
-    timeout --signal=TERM --kill-after=3s 30s python3 /mnt/melania-native/measure-native-resources.py \
-      "$server_pid" --workload "$resource" --seconds 12 --memory-interval 2 --clock-window \
+    ready=0
+    for _ in $(seq 1 140); do
+      if grep -Fqx 'MELANIA_QEMU_RESOURCE_PRE_WINDOW_ACK=true' "$dir/client.log"; then ready=1; break; fi
+      kill -0 "$client_pid" 2>/dev/null || break
+      sleep .035
+    done
+    ((ready==1)) || fatal 'native_resource_pre_window_receipt_missing'
+    timeout --signal=TERM --kill-after=3s 45s python3 /mnt/melania-native/measure-native-resources.py \
+      "$server_pid" --workload "$resource" --seconds 30 --memory-interval 2 --clock-window \
       --start-monotonic-ns "$start_at" > "$dir/resources.json" ||
       fatal 'native_resource_sampler_failed'
+    measured="$(python3 - "$dir/resources.json" "$resource" "$start_at" <<'PY_RESOURCE_END'
+import json, sys
+with open(sys.argv[1]) as source:
+    report = json.load(source)
+window = report["window_monotonic_ns"]
+planned = int(sys.argv[3])
+if (type(window["start"]) is not int or type(window["end"]) is not int or
+    not 0 <= window["start"] - planned <= 100_000_000 or
+    not 30_000_000_000 <= window["end"] - window["start"] <= 30_500_000_000):
+    sys.exit("invalid scheduled resource window bounds")
+print(f'MELANIA2 {sys.argv[2]} {window["start"]} {window["end"]}')
+PY_RESOURCE_END
+    )" || fatal 'native_resource_end_boundary_invalid'
+    report "MELANIA_QEMU_RESOURCE_BOUNDARIES mode=$resource target=$start_at observed=$measured"
+    scratch_end="$(mktemp /run/melania-native-qemu/resource-window-end.XXXXXX)"
+    printf '%s\n' "$measured" > "$scratch_end"
+    if ! ln -- "$scratch_end" "$measurement_end"; then
+      rm -f -- "$scratch_end"
+      fatal 'resource_measurement_end_cannot_be_published'
+    fi
+    end_owned=1
+    rm -f -- "$scratch_end"
     wait "$client_pid" || fatal 'native_resource_client_missed_verified_frames'
     client_pid=''
-    grep -Fqx "MELANIA_QEMU_RESOURCE_WORKLOAD_CALLBACKS mode=$resource in_window_target=$resource_frames total=$resource_total window_secs=12" "$dir/client.log" ||
+    grep -Fqx "MELANIA_QEMU_RESOURCE_WORKLOAD_CALLBACKS mode=$resource in_window_target=$resource_frames total=$resource_total window_secs=30" "$dir/client.log" ||
       fatal 'native_resource_client_callback_count_changed'
   elif [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
@@ -2140,7 +2171,7 @@ run_native_xdg_multihead_shm_probe() (
       grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" ||
       fatal 'native_resource_scanout_or_rollback_not_verified'
     local offsets
-    offsets="$(python3 /mnt/melania-native/extract-native-receipt-window.py "$dir/server.log" "$dir/resources.json")" ||
+    offsets="$(python3 /mnt/melania-native/extract-native-receipt-window.py "$dir/server.log" "$dir/resources.json" --fixed-workload "$resource")" ||
       fatal 'native_resource_kms_receipt_window_invalid'
     python3 - "$resource_frames" "$offsets" <<'PY_RESOURCE_COUNT' ||
 import json, sys
