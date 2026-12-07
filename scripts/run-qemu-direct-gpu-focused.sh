@@ -79,7 +79,7 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_DUAL_IDLE_VT_SHM_ROUNDTRIP_PASS=true
     focused=MELANIA_QEMU_FOCUSED_DUAL_IDLE_VT_PASS=true ;;
-  gtk-display|gtk-display-secondary|gtk-display-late|gtk-display-idle|gtk-display-rearm|gtk-display-repeat|gtk-display-keep-followup|gtk-display-half-turn|gtk-display-half-turn-keep|gtk-display-half-turn-expiry)
+  gtk-display|gtk-display-secondary|gtk-display-late|gtk-display-idle|gtk-display-rearm|gtk-display-repeat|gtk-display-keep-followup|gtk-display-half-turn|gtk-display-half-turn-keep|gtk-display-half-turn-mixed-keep|gtk-display-half-turn-expiry)
     guest_arg=--gtk-display-only
     gtk_side=primary
     if [[ "${MELANIA_QEMU_FOCUSED_MODE:-}" == gtk-display-secondary ]]; then
@@ -101,6 +101,9 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     elif [[ "${MELANIA_QEMU_FOCUSED_MODE:-}" == gtk-display-half-turn-keep ]]; then
       guest_arg=--gtk-display-half-turn-keep-only
       gtk_side=half-turn
+    elif [[ "${MELANIA_QEMU_FOCUSED_MODE:-}" == gtk-display-half-turn-mixed-keep ]]; then
+      guest_arg=--gtk-display-half-turn-mixed-keep-only
+      gtk_side=half-turn
     elif [[ "${MELANIA_QEMU_FOCUSED_MODE:-}" == gtk-display-half-turn-expiry ]]; then
       guest_arg=--gtk-display-half-turn-expiry-only
       gtk_side=half-turn
@@ -114,6 +117,8 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
       proof=MELANIA_QEMU_GTK_NATIVE_HALF_TURN_VISIBLE_AND_REVERTED=true
     elif [[ "$guest_arg" == --gtk-display-half-turn-keep-only ]]; then
       proof=MELANIA_QEMU_GTK_NATIVE_HALF_TURN_VISIBLE_AND_KEPT=true
+    elif [[ "$guest_arg" == --gtk-display-half-turn-mixed-keep-only ]]; then
+      proof=MELANIA_QEMU_GTK_NATIVE_MIXED_HALF_TURN_KEPT=true
     elif [[ "$guest_arg" == --gtk-display-half-turn-expiry-only ]]; then
       proof=MELANIA_QEMU_GTK_NATIVE_HALF_TURN_VISIBLE_AND_EXPIRED=true
     else

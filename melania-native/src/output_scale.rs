@@ -343,6 +343,28 @@ pub struct TextureProjection {
     pub destination:crate::damage_regions::DamageRect,
 }
 
+impl TextureProjection {
+    /// Texture-space sample location at the center of the given scanout
+    /// pixel. This includes the clipped source rectangle and outward-rounded
+    /// destination, so a scaled readback need not guess nominal coordinates.
+    pub(crate) fn source_at_pixel(
+        self,x:u32,y:u32,orientation:crate::native_mode_preview::OutputOrientation,
+    )->Option<(f64,f64)> {
+        use crate::native_mode_preview::OutputOrientation::*;
+        let dst=self.destination;
+        let (x,y)=(x.checked_sub(dst.x)?,y.checked_sub(dst.y)?);
+        if x>=dst.width || y>=dst.height {return None;}
+        let (u,v)=((f64::from(x)+0.5)/f64::from(dst.width),
+            (f64::from(y)+0.5)/f64::from(dst.height));
+        let (u,v)=match orientation {
+            Normal=>(u,v),Degrees90=>(v,1.0-u),Degrees180=>(1.0-u,1.0-v),
+            Degrees270=>(1.0-v,u),
+        };
+        let [sx,sy,sw,sh]=self.source;
+        Some((sx+u*sw,sy+v*sh))
+    }
+}
+
 impl ScaledOutput {
     /// Clip in logical space first, then map the visible portion into the
     /// source texture and outward-rounded physical output bounds.
@@ -475,6 +497,27 @@ mod rotation_projection_tests {
         assert_eq!(mapping.damage(-420,40,120,100),original.physical_damage(-420,40,120,100));
         assert_eq!(mapping.project_texture(-420,40,120,100,240,200),
             original.project_texture(-420,40,120,100,240,200));
+    }
+
+    #[test]
+    fn clipped_fractional_readback_uses_exact_rounded_pixel_centers() {
+        let original=ScaledOutput{
+            physical_width:801,physical_height:601,..head()
+        };
+        let paints=|angle|ScanoutProjection::new(original,angle).unwrap()
+            .project_texture(-420,40,120,100,180,150).unwrap();
+        let normal=paints(Normal);
+        let flipped=paints(Degrees180);
+        let dst=normal.destination;
+        let (x,y)=(dst.x+dst.width/4,dst.y+dst.height/4);
+        let expected=normal.source_at_pixel(x,y,Normal).unwrap();
+        assert_eq!(normal.source[0],30.0);
+        assert!(expected.0>30.0 && expected.0<180.0);
+        let rotated=flipped.source_at_pixel(800-x,600-y,Degrees180).unwrap();
+        assert!((expected.0-rotated.0).abs()<1e-10);
+        assert!((expected.1-rotated.1).abs()<1e-10);
+        assert_eq!(flipped.source_at_pixel((flipped.destination.x-1).max(0),600-y,Degrees180),None);
+        assert_eq!(normal.source_at_pixel(dst.x+dst.width,y,Normal),None);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::{
 use melania_control::display_catalog::Orientation;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct HalfTurnHead { connector:connector::Handle, inverted:bool }
+struct HalfTurnHead { connector:connector::Handle, inverted:bool, fractional:bool }
 
 fn render_orientation(half:Option<HalfTurnHead>,connector:u32)->OutputOrientation {
     if half.is_some_and(|head|head.inverted && u32::from(head.connector)==connector) {
@@ -235,7 +235,7 @@ fn paint_qemu_mode_probe(
         Ok::<_,Box<dyn Error>>(painter.import_memory(&image.data,window.format(),
             (i32::try_from(image.width)?,i32::try_from(image.height)?).into(),false)?)
     })?;
-    let windows=scene.windows().iter().map(|window|{
+    let windows=scene.windows().iter().filter(|window|window.visible).map(|window|{
         let texture=cache.texture(window.id).ok_or("candidate lost a confirmed SHM role")?;
         let rect=window.rect;
         Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
@@ -253,68 +253,77 @@ fn paint_qemu_mode_probe(
     }
     frame.finish()?.wait()?;
     if !verify_sample {return Ok(uploads);}
-    let head=out.logical_rect().ok_or("invalid candidate head extent")?;
-    let mut samples=scene.windows().iter().filter_map(|window|{
-        let rect=window.rect;
-        let x=rect.x+rect.width/2-head.x;
-        let y=rect.y+rect.height/2-head.y;
-        (x>=0 && y>=0 && x<head.width as i32 && y<head.height as i32).then_some((window,x,y))
-    });
-    let (window,mut x,mut y)=samples.next().ok_or("no retained client sample on candidate head")?;
-    if samples.next().is_some() {return Err("preflight client sample is ambiguous".into());}
-    let source=window.pixels();
-    if source.alpha!=crate::owned_shm::AlphaType::Opaque {
+    verify_qemu_preview_sample(painter,scene,out,orientation,
+        half.is_some_and(|head|u32::from(head.connector)==out.id))?;
+    Ok(uploads)
+}
+
+/// Match a real asymmetric pixel against the SHM source and the opposite
+/// background. Read the actual projected rectangle rather than relying on
+/// nominal scale, which can differ by one pixel at fractional boundaries.
+fn verify_qemu_preview_sample(
+    painter:&mut GlesRenderer,scene:&RecoverableLogicalScene,out:ScaledOutput,
+    orientation:OutputOrientation,verify_opposite:bool,
+)->Result<(),Box<dyn Error>> {
+    use crate::{output_scale::ScanoutProjection,owned_shm::AlphaType};
+    let projection=ScanoutProjection::new(out,orientation).ok_or("invalid preview sample geometry")?;
+    let visible=scene.windows().iter().filter(|window|window.visible).filter_map(|window|{
+        let (rect,source)=(window.rect,window.pixels());
+        let target=projection.project_texture(rect.x,rect.y,rect.width as u32,rect.height as u32,
+            source.width as u32,source.height as u32)?;
+        Some((source,target))
+    }).collect::<Vec<_>>();
+    let [(source,target)]=visible.as_slice() else {
+        return Err("preflight requires one unambiguous client projection per head".into());
+    };
+    if source.alpha!=AlphaType::Opaque {
         return Err("live preflight pixel comparison requires an opaque fixture".into());
     }
-    // For the live orientation head, choose a real pixel with
-    // background at the opposite position. An unchanged or centered
-    // rectangle cannot accidentally satisfy the half-turn oracle.
-    let verify_orientation=half.is_some_and(|head|u32::from(head.connector)==out.id);
-    let mut source_pos=(source.width/2,source.height/2);
-    if verify_orientation {
-        if out.scale.numerator()!=120 || source.width!=window.rect.width as usize
-            || source.height!=window.rect.height as usize {return Err("live half-turn proof requires matching 1:1 SHM pixels".into());}
-        let width=i32::try_from(head.width)?;
-        let height=i32::try_from(head.height)?;
-        let rect=window.rect;
-        let mut sample=None;
-        for (u,v) in [(rect.width/4,rect.height/4),(3*rect.width/4,rect.height/4),
-            (rect.width/4,3*rect.height/4),(3*rect.width/4,3*rect.height/4)] {
-            let tx=rect.x-head.x+u;
-            let ty=rect.y-head.y+v;
-            if tx<0 || ty<0 || tx>=width || ty>=height {continue;}
-            let rx=head.x+width-1-tx;
-            let ry=head.y+height-1-ty;
-            let clear=scene.windows().iter().filter(|w|w.visible).all(|other|{
-                let r=other.rect;
-                rx<r.x || ry<r.y || rx>=r.x+r.width || ry>=r.y+r.height
-            });
-            if clear {
-                sample=Some((tx,ty,usize::try_from(u)?,usize::try_from(v)?));
-                break;
-            }
+    let background=[20u8,31,46];
+    let d=target.destination;
+    let locations=[(d.width/4,d.height/4),(3*d.width/4,d.height/4),
+        (d.width/4,3*d.height/4),(3*d.width/4,3*d.height/4),(d.width/2,d.height/2)];
+    let flat_source=|sx:f64,sy:f64|->Option<[u8;3]> {
+        // GLES may interpolate across the four surrounding texel centers
+        // when a fractional scale rounds the destination outward. An exact
+        // RGB oracle requires a flat neighborhood, not an arbitrary texel.
+        let (x,y)=((sx-0.5).floor(),(sy-0.5).floor());
+        if x<0.0 || y<0.0 || x+1.0>=source.width as f64 || y+1.0>=source.height as f64 {
+            return None;
         }
-        let (tx,ty,u,v)=sample.ok_or("no asymmetric retained client pixel for live orientation proof")?;
-        x=tx;y=ty;source_pos=(u,v);
-    }
-    let at=(source_pos.1*source.width+source_pos.0)*4;
-    let rgb=[source.data[at+2],source.data[at+1],source.data[at]];
-    let mut px=out.scale.logical_to_physical(f64::from(x)).map_err(|_|"invalid trial sample x")?;
-    let mut py=out.scale.logical_to_physical(f64::from(y)).map_err(|_|"invalid trial sample y")?;
-    if orientation==OutputOrientation::Degrees180 {px=size.0-1-px;py=size.1-1-py;}
-    let actual=sample_direct_gpu_pixel(painter,px,py)?;
-    if verify_orientation {
-        let opposite=sample_direct_gpu_pixel(painter,size.0-1-px,size.1-1-py)?;
-        let background=[20u8,31,46];
-        if !opposite.into_iter().zip(background).all(|(a,b)|a.abs_diff(b)<=4)
-            || rgb.into_iter().zip(background).all(|(a,b)|a.abs_diff(b)<=8) {
-            return Err("live orientation proof did not see distinct client and background pixels".into());
+        let rgb=|x:usize,y:usize|{
+            let at=(y*source.width+x)*4;
+            [source.data[at+2],source.data[at+1],source.data[at]]
+        };
+        let (x,y)=(x as usize,y as usize);
+        let sample=rgb(x,y);
+        [(x+1,y),(x,y+1),(x+1,y+1)].into_iter().all(|(x,y)|rgb(x,y)==sample).then_some(sample)
+    };
+    let (x,y,rgb,opposite)=locations.into_iter().find_map(|(u,v)|{
+        let (x,y)=(d.x+u,d.y+v);
+        let reverse=(out.physical_width-1-x,out.physical_height-1-y);
+        if verify_opposite && visible.iter().any(|(_,other)|
+            other.source_at_pixel(reverse.0,reverse.1,orientation).is_some()) {
+            return None;
+        }
+        let (sx,sy)=target.source_at_pixel(x,y,orientation)?;
+        let rgb=flat_source(sx,sy)?;
+        if verify_opposite && rgb.into_iter().zip(background).all(|(a,b)|a.abs_diff(b)<=8) {
+            return None;
+        }
+        Some((x,y,rgb,reverse))
+    }).ok_or("no distinct flat client sample on the candidate output")?;
+    let actual=sample_direct_gpu_pixel(painter,i32::try_from(x)?,i32::try_from(y)?)?;
+    if verify_opposite {
+        let opposite=sample_direct_gpu_pixel(painter,i32::try_from(opposite.0)?,i32::try_from(opposite.1)?)?;
+        if !opposite.into_iter().zip(background).all(|(a,b)|a.abs_diff(b)<=4) {
+            return Err("live orientation proof did not see opposite background".into());
         }
     }
     if !actual.into_iter().zip(rgb).all(|(a,b)|a.abs_diff(b)<=4) {
-        return Err(format!("candidate head {} did not render its real retained client",out.id).into());
+        return Err(format!("candidate head {} projected client pixel {x},{y}: {actual:?} expected {rgb:?}",out.id).into());
     }
-    Ok(uploads)
+    Ok(())
 }
 
 /// Prove that the current live SHM scene can populate a candidate
@@ -339,6 +348,49 @@ enum LivePreviewEnd<'card> {
     PreflightOnly,
     Restored(ExpiredLivePreview),
     Adopted(KeptLivePreview<'card>),
+}
+
+/// A preview may replace pixels for a previously confirmed role, but
+/// may not implicitly move it, resize it, or reuse another head's density.
+fn verify_preview_geometry(
+    extent:(i32,i32),provided:Option<crate::retained_gpu_layout::GpuRect>,
+    retained:crate::retained_gpu_layout::GpuRect,head:ScaledOutput,
+)->Result<(),&'static str> {
+    let (width,height)=(u32::try_from(retained.width).ok().filter(|w|*w!=0),
+        u32::try_from(retained.height).ok().filter(|h|*h!=0));
+    let expected=(width.and_then(|w|head.scale.physical_extent(w)),
+        height.and_then(|h|head.scale.physical_extent(h)));
+    let supplied=(u32::try_from(extent.0).ok(),u32::try_from(extent.1).ok());
+    if expected.0.is_none() || expected.1.is_none() || supplied!=expected ||
+        match provided {
+            Some(rect)=>rect!=retained,
+            None=>head.scale.numerator()!=120,
+        } {
+        return Err("preview SHM changed its confirmed logical extent or raster density");
+    }
+    Ok(())
+}
+
+fn inspect_fresh_preview_shm<'a>(
+    update:&'a DirectGpuUpdate,retained:&RecoverableLogicalWindow,
+    layout:&crate::output_scale::ScaledDesktopLayout,
+)->Result<&'a crate::owned_shm::RetainedShmPixels,&'static str> {
+    let (pixels,provided)=match update {
+        DirectGpuUpdate::Shm(pixels)=>(pixels,None),
+        DirectGpuUpdate::ShmLogical{source,rect}=>(source,Some(*rect)),
+        _=>return Err("preview expected a new real SHM commit"),
+    };
+    let r=retained.rect;
+    let (width,height)=(u32::try_from(r.width).map_err(|_|"invalid retained SHM width")?,
+        u32::try_from(r.height).map_err(|_|"invalid retained SHM height")?);
+    let id=layout.surface_output_assignment(r.x,r.y,width,height,None)
+        .preferred.ok_or("preview role has no scanout head")?.0;
+    let head=*layout.outputs().iter().find(|out|out.id==id).ok_or("lost preview SHM head")?;
+    verify_preview_geometry(pixels.dimensions(),provided,r,head)?;
+    if !pixels.is_opaque() || pixels.bytes()==retained.pixels().data.as_slice() {
+        return Err("preview did not receive new opaque client pixels");
+    }
+    Ok(pixels)
 }
 
 type QemuHeadSlots=Vec<(connector::Handle,[framebuffer::Handle;2])>;
@@ -404,12 +456,17 @@ impl KeptFrameState<'_> {
             let role=job.1;
             let sample=identity.sequence<=12;
             let expected_bytes=if sample {
-                let DirectGpuUpdate::Shm(pixels)=&job.2 else {
-                    return Err("kept fixture expected a fresh SHM commit".into());
-                };
                 let before=self.scene.get(role).ok_or("kept frame lost its mapped role")?;
-                if pixels.bytes()==before.pixels().data.as_slice() || !pixels.is_opaque() {
-                    return Err("kept Wayland frame did not supply new opaque pixels".into());
+                let pixels=inspect_fresh_preview_shm(&job.2,before,self.flips.scaled_layout())?;
+                if let DirectGpuUpdate::ShmLogical{rect,..}=&job.2 {
+                    let head=self.flips.scaled_layout().surface_output_assignment(
+                        rect.x,rect.y,rect.width as u32,rect.height as u32,None)
+                        .preferred.ok_or("kept logical SHM role lost its scanout head")?.0;
+                    if self.flips.scaled_layout().outputs().iter().any(|out|out.id==head && out.scale.numerator()==180) {
+                        let (w,h)=pixels.dimensions();
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_DENSE sequence={} scale120=180 source={w}x{h} logical={}x{}",
+                            identity.sequence,rect.width,rect.height);
+                    }
                 }
                 Some(pixels.bytes().len())
             } else {None};
@@ -509,6 +566,9 @@ impl LiveModeAdmission {
         let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
             return Err("live worker did not acquire a valid two-head catalog".into());
         };
+        // The isolated mixed-density case only supports rotating the
+        // selected head; never accept an unverified combined scale/mode change.
+        let supported=if half.is_some_and(|head|head.fractional) {Vec::new()}else{supported};
         Ok(Self{endpoint,catalog,epoch,supported,revision})
     }
 
@@ -805,15 +865,17 @@ fn preflight_qemu_live_scene<'card>(
                         preview_socket.pump_live_status(generation,deadline,candidate_frames>=2,&requested)?;
                         Ok(())
                     })? else {break;};
-                    let DirectGpuUpdate::Shm(pixels)=update else {return Err("preview expected a new real SHM commit".into());};
                     let old=updated.get(role).ok_or("preview commit had no existing role")?;
-                    let (width,height)=pixels.dimensions();
                     let rect=old.rect;
-                    if (width,height)!=(rect.width,rect.height) || !pixels.is_opaque() ||
-                        pixels.bytes()==old.pixels().data.as_slice() || identity.sequence!=last.sequence+1 {
-                        return Err("preview did not receive new pixels for the expected live role".into());
+                    let changed_bytes=inspect_fresh_preview_shm(&update,old,&layout)?.bytes().len();
+                    if identity.sequence!=last.sequence+1 {
+                        return Err("preview did not receive the next client commit".into());
                     }
-                    let changed_bytes=pixels.bytes().len();
+                    let pixels=match update {
+                        DirectGpuUpdate::Shm(source)|DirectGpuUpdate::ShmLogical{source,..}=>source,
+                        _=>unreachable!("preview SHM already validated"),
+                    };
+                    let raster=pixels.dimensions();
                     updated.upsert(role,rect,pixels.into_owned_pixels())?;
                     // Reacquire the already scanned owned BO as the
                     // front. The renderer maps only the other BO, then
@@ -823,6 +885,10 @@ fn preflight_qemu_live_scene<'card>(
                         .map(|((id,_),front)|(*id,*front)).collect::<Vec<_>>();
                     let head=layout.surface_output_assignment(rect.x,rect.y,rect.width as u32,rect.height as u32,None)
                         .preferred.ok_or("preview role has no scanout head")?.0;
+                    if layout.outputs().iter().any(|out|out.id==head && out.scale.numerator()==180) {
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_DENSE sequence={} scale120=180 source={}x{} logical={}x{}",
+                            identity.sequence,raster.0,raster.1,rect.width,rect.height);
+                    }
                     let mut uploads=PreviewUploads::default();
                     let verified=crate::native_atomic_output_test::present_updated_preview_heads(
                         card,&candidate_slots,Some(&owned_fronts),&layout,lease,identity.generation,
@@ -866,10 +932,9 @@ fn preflight_qemu_live_scene<'card>(
                     verify_fronts(&fronts)?;
                     let owned_fronts=candidate_slots.iter().zip(&fronts)
                         .map(|((connector,_),fb)|(*connector,*fb)).collect::<Vec<_>>();
-                    let mut adopted=NativeMultiOutputFlips::capture_qemu_owned_fronts(
-                        card,&candidate_slots,&owned_fronts)?;
-                    if adopted.scaled_layout().outputs()!=layout.outputs() ||
-                        !adopted.verify_quiescent_topology()? {
+                    let mut adopted=NativeMultiOutputFlips::capture_qemu_preview_layout(
+                        card,&candidate_slots,Some(&owned_fronts),&layout)?;
+                    if !adopted.verify_quiescent_topology()? {
                         return Err("could not adopt the confirmed preview swapchain".into());
                     }
                     // A fresh dispatcher starts with full damage. Settle
@@ -1129,11 +1194,13 @@ fn run_active_multi_shm(
             let route=topology.active.iter().find(|route|u32::from(route.connector)==right.id)
                 .ok_or("live half-turn has no right connector")?;
             let descriptor=card.get_connector(route.connector,false)?;
-            if heads.len()!=2 || heads.iter().any(|head|head.scale.numerator()!=120)
+            let fractional=right.scale.numerator()==180;
+            if heads.len()!=2 || !matches!(right.scale.numerator(),120|180)
+                || heads.iter().any(|head|head.id!=right.id && head.scale.numerator()!=120)
                 || descriptor.interface()!=connector::Interface::Virtual || descriptor.interface_id()!=2 {
-                return Err("live half-turn requires isolated Virtual-2 and two 100% heads".into());
+                return Err("live half-turn requires isolated Virtual-2 at 100% or 150% and a 100% left head".into());
             }
-            Some(HalfTurnHead{connector:route.connector,inverted:false})
+            Some(HalfTurnHead{connector:route.connector,inverted:false,fractional})
         },
         _=>return Err("live half-turn requires explicit isolated asynchronous preview".into()),
     };
@@ -1570,6 +1637,25 @@ mod tests {
         assert_eq!(cache.texture(2),Some(&2));
         assert_eq!(cache.synchronize(&baseline,load),Ok(PreviewUploads::default()));
         assert_eq!(cache.synchronize(&proposed,load),Ok(PreviewUploads{textures:2,bytes:32}));
+    }
+
+    #[test]
+    fn preview_shm_distinguishes_confirmed_logical_size_from_hidpi_raster() {
+        use crate::{output_scale::OutputScale120,retained_gpu_layout::GpuRect};
+        let rect=GpuRect{x:1310,y:44,width:361,height:223};
+        let left=ScaledOutput{id:36,logical_x:0,logical_y:0,
+            physical_width:1280,physical_height:800,scale:OutputScale120::new(120).unwrap()};
+        let right=ScaledOutput{id:43,logical_x:1280,scale:OutputScale120::new(180).unwrap(),..left};
+        assert_eq!(verify_preview_geometry((361,223),None,rect,left),Ok(()));
+        assert_eq!(verify_preview_geometry((361,223),Some(rect),rect,left),Ok(()));
+        assert_eq!(verify_preview_geometry((542,335),Some(rect),rect,right),Ok(()));
+        assert!(verify_preview_geometry((542,335),None,rect,right).is_err());
+        assert!(verify_preview_geometry((361,223),Some(rect),rect,right).is_err());
+        assert!(verify_preview_geometry((541,334),Some(rect),rect,right).is_err());
+        assert!(verify_preview_geometry((542,335),Some(GpuRect{x:rect.x-1,..rect}),rect,right).is_err());
+        assert!(verify_preview_geometry((542,335),Some(GpuRect{width:360,..rect}),rect,right).is_err());
+        let invalid=GpuRect{width:0,..rect};
+        assert!(verify_preview_geometry((0,223),Some(invalid),invalid,left).is_err());
     }
 
     #[test]
