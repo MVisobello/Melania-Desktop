@@ -384,6 +384,57 @@ pub(crate) enum LiveModeRevert {
     KeptUntilSessionExit(std::time::Instant),
 }
 
+/// Independent kernel rollback baseline. Unlike Wayland metadata this
+/// owns full DRM timings, CRTC origins and FB IDs. A preview captures one
+/// from the currently confirmed rendering cohort; the outer session can
+/// separately pin its true console cohort without ever replacing it.
+pub(crate) struct QemuPairedModeBaseline {
+    connectors:Vec<connector::Handle>,
+    crtcs:Vec<crtc::Handle>,
+    encoders:Vec<drm::control::encoder::Handle>,
+    topology:native_output_topology::NativeOutputTopology,
+    timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
+}
+
+impl QemuPairedModeBaseline {
+    pub(crate) fn pin(card:&DrmDeviceFd)->Result<Self,Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let resources=card.resource_handles()?;
+        let (topology,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        if topology.active.len()!=2 || timings.len()!=2 ||
+            topology.active.iter().any(|route|!timings.iter().any(|timing|
+                timing.crtc==route.crtc && timing.position==(0,0))) {
+            return Err("isolated rollback baseline requires two paired zero-offset CRTCs".into());
+        }
+        let pinned=Self{connectors:resources.connectors().to_vec(),crtcs:resources.crtcs().to_vec(),
+            encoders:resources.encoders().to_vec(),topology,timings};
+        pinned.verify(card)?;
+        Ok(pinned)
+    }
+
+    fn check_inventory(&self,card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
+        let live=card.resource_handles()?;
+        if live.connectors()!=self.connectors.as_slice() || live.crtcs()!=self.crtcs.as_slice() ||
+            live.encoders()!=self.encoders.as_slice() {
+            return Err("live roundtrip kernel resource inventory changed".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify(&self,card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        self.check_inventory(card)?;
+        let (live,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        native_output_topology::verify_unchanged_scanout_epoch(&self.topology,&self.timings,&live,&timings)?;
+        for route in live.active {
+            if read_orientation(card,route)?!=crate::native_mode_preview::OutputOrientation::Normal {
+                return Err("live roundtrip baseline has a foreign orientation".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Run one real candidate-and-restore transaction while the isolated
 /// persistent worker is between client frames. Both candidate BOs
 /// already contain that worker's retained scene; none of them become an
@@ -400,30 +451,19 @@ pub(crate) fn qemu_live_scene_roundtrip(
     )->Result<(Vec<framebuffer::Handle>,LiveModeRevert),Box<dyn Error>>,
     mut restored:impl FnMut(&LiveModeCohort)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
-    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+    use crate::native_output_topology::inspect_stable_active_outputs_with_timings;
     use crate::native_mode_preview::OutputOrientation;
     if targets.len()!=2 || desired.len()!=1 || candidate_slots.len()!=targets.len() {
         return Err("isolated live roundtrip requires one mode change over two scanouts".into());
     }
     guard()?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
-    let resources=card.resource_handles()?;
-    let (baseline,base_timings)=inspect_stable_active_outputs_with_timings(card)?;
-    let check_inventory=||->Result<(),Box<dyn Error>> {
-        let live=card.resource_handles()?;
-        if live.connectors()!=resources.connectors() || live.crtcs()!=resources.crtcs() ||
-            live.encoders()!=resources.encoders() {
-            return Err("live roundtrip kernel resource inventory changed".into());
-        }
-        Ok(())
-    };
-    if baseline.active.len()!=targets.len() || targets.iter().any(|target|
-        !baseline.active.contains(&target.route) ||
-        read_orientation(card,target.route).ok()!=Some(OutputOrientation::Normal)) {
+    let pinned=QemuPairedModeBaseline::pin(card)?;
+    if targets.iter().any(|target|!pinned.topology.active.contains(&target.route)) {
         return Err("live roundtrip targets do not match the acquired unrotated fronts".into());
     }
     let old_modes=targets.iter().map(|target|{
-        let old=base_timings.iter().find(|mode|mode.crtc==target.route.crtc && mode.position==(0,0))
+        let old=pinned.timings.iter().find(|mode|mode.crtc==target.route.crtc)
             .ok_or("live roundtrip missing original CRTC mode")?;
         Ok::<_,&str>((target.route.connector,old.mode))
     }).collect::<Result<Vec<_>,_>>()?;
@@ -438,22 +478,10 @@ pub(crate) fn qemu_live_scene_roundtrip(
     if desired.iter().any(|(id,mode)|!old_modes.iter().any(|(owner,before)|owner==id && before!=mode)) {
         return Err("live roundtrip target is missing or does not change mode".into());
     }
-    let check_baseline=||->Result<(),Box<dyn Error>> {
-        crate::native_drm_master::verify_drm_master(card.as_fd())?;
-        check_inventory()?;
-        let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
-        verify_unchanged_scanout_epoch(&baseline,&base_timings,&live,&timings)?;
-        for route in live.active {
-            if read_orientation(card,route)?!=OutputOrientation::Normal {
-                return Err("live roundtrip restored a foreign orientation".into());
-            }
-        }
-        Ok(())
-    };
     let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool|
         ->Result<Vec<ActiveTarget>,Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
-        check_inventory()?;
+        pinned.check_inventory(card)?;
         let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
         if live.active.len()!=targets.len() {
             return Err("live roundtrip output inventory changed".into());
@@ -488,7 +516,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
     };
     let work=(||->Result<(),Box<dyn Error>> {
         guard()?;
-        check_baseline()?;
+        pinned.verify(card)?;
         let applied_events=apply_qemu_modes(card,targets,desired,&mut guard)?;
         guard()?;
         restore_targets(None,false)?;
@@ -512,7 +540,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
         }
         let restored_events=apply_qemu_modes(card,&restore,&old_modes,&mut guard)?;
         guard()?;
-        check_baseline()?;
+        pinned.verify(card)?;
         let receipt=LiveModeCohort::from_readback(card,&restore,&old_modes,&restored_events)?;
         guard()?;
         if matches!(reason,LiveModeRevert::KeptUntilSessionExit(_)) {
@@ -535,10 +563,10 @@ pub(crate) fn qemu_live_scene_roundtrip(
         // route or infer success from the cleanup path.
         let cleanup=(||->Result<(),Box<dyn Error>> {
             guard()?;
-            if check_baseline().is_ok() {return Ok(());}
+            if pinned.verify(card).is_ok() {return Ok(());}
             let restore=restore_targets(None,true)?;
             test_targets(card,&restore,&old_modes,Commit::EmergencyRestore,&mut guard)?;
-            check_baseline()
+            pinned.verify(card)
         })();
         if let Err(cleanup)=cleanup {
             return Err(format!("live roundtrip did not safely settle: {work:?}; cleanup: {cleanup}").into());
