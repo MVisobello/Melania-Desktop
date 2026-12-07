@@ -572,8 +572,8 @@ fn main()->Result<(),Box<dyn Error>> {
     let rotated_fixture=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref() {
         Err(std::env::VarError::NotPresent)=>None,
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>Some((180,wl_output::Transform::_180)),
-        Ok("YES_DISPOSABLE_QEMU_90") if state.multihead_shm=>Some((90,wl_output::Transform::_90)),
-        Ok("YES_DISPOSABLE_QEMU_270") if state.multihead_shm=>Some((270,wl_output::Transform::_270)),
+        Ok("YES_DISPOSABLE_QEMU_90") if state.multihead_shm=>Some((270,wl_output::Transform::_270)),
+        Ok("YES_DISPOSABLE_QEMU_270") if state.multihead_shm=>Some((90,wl_output::Transform::_90)),
         _=>return Err("invalid isolated rotated output expectation".into()),
     };
     if state.multihead_shm {

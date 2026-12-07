@@ -6633,11 +6633,44 @@ fn live_display_keep_rearm_rejects_replayed_revision() {
 type LiveWaylandOutput=melania_native::native_gbm_scanout::QemuVerifiedOutput;
 use melania_native::native_mode_preview::OutputOrientation as DisplayOrientation;
 
+/// Our scanout projection rotates upright desktop pixels into the raw
+/// framebuffer. Smithay output state uses surface rotation, the inverse
+/// of the render/output transform (see OutputDamageTracker::render_output).
+fn projection_output_transform(orientation:DisplayOrientation)->Transform {
+    let toward_raw=match orientation {
+        DisplayOrientation::Normal=>Transform::Normal,
+        DisplayOrientation::Degrees90=>Transform::_90,
+        DisplayOrientation::Degrees180=>Transform::_180,
+        DisplayOrientation::Degrees270=>Transform::_270,
+    };
+    toward_raw.invert()
+}
+
 fn live_transform(orientation:DisplayOrientation)->Option<Transform> {
     match orientation {
-        DisplayOrientation::Normal=>Some(Transform::Normal),
-        DisplayOrientation::Degrees180=>Some(Transform::_180),
+        DisplayOrientation::Normal|DisplayOrientation::Degrees180=>Some(projection_output_transform(orientation)),
         _=>None,
+    }
+}
+
+#[test]
+fn portrait_wire_transform_matches_smithays_inverse_render_convention() {
+    use DisplayOrientation::*;
+    use melania_native::output_scale::{OutputScale120,ScanoutProjection,ScaledOutput};
+    use smithay::utils::{Physical,Size};
+    let raw=ScaledOutput{id:43,logical_x:1280,logical_y:0,
+        physical_width:1024,physical_height:768,scale:OutputScale120::new(180).unwrap()};
+    for (angle,wire) in [(Degrees90,Transform::_270),(Degrees270,Transform::_90)] {
+        assert_eq!(projection_output_transform(angle),wire);
+        let mapping=ScanoutProjection::new(raw,angle).unwrap();
+        let upright=mapping.desktop_head();
+        let area:Size<f64,Physical>=(f64::from(upright.physical_width),f64::from(upright.physical_height)).into();
+        for (x,y) in [(1320.25,37.5),(1699.0,562.75)] {
+            let (ux,uy)=upright.physical_pointer(x,y).unwrap();
+            let expected=wire.invert().transform_point_in((ux,uy).into(),&area);
+            let actual=mapping.desktop_to_scanout(x,y).unwrap();
+            assert!((actual.0-expected.x).abs()<1e-10 && (actual.1-expected.y).abs()<1e-10);
+        }
     }
 }
 
@@ -8064,12 +8097,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 else {Scale::Fractional(f64::from(head.scale.numerator())/120.0)};
             // The disposable boot case supports portrait; live admission
             // still accepts only its previously verified rotations.
-            let transform=match orientation {
-                DisplayOrientation::Normal=>Transform::Normal,
-                DisplayOrientation::Degrees90=>Transform::_90,
-                DisplayOrientation::Degrees180=>Transform::_180,
-                DisplayOrientation::Degrees270=>Transform::_270,
-            };
+            let transform=projection_output_transform(orientation);
             output.change_current_state(Some(mode),Some(transform),Some(scale),
                 Some((head.logical_x,head.logical_y).into()));
             output.set_preferred(mode);

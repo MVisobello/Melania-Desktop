@@ -2399,7 +2399,10 @@ run_native_xdg_multihead_shm_probe() (
     END {exit !(head[0] && head[1] && head[0]!=head[1] && crtc[0]!=crtc[1] && !bad)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_clients_did_not_present_on_distinct_crtcs'
   if ((rotation_degrees!=0)); then
-    grep -Fqx "MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_${rotation_degrees}=true" "$dir/client.log" ||
+    # Wayland advertises how the surface is oriented; the software
+    # mapping that places upright pixels on raw scanout is its inverse.
+    local protocol_degrees=$((360-rotation_degrees))
+    grep -Fqx "MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_${protocol_degrees}=true" "$dir/client.log" ||
       fatal 'rotated_right_wayland_metadata_missing'
     awk '
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_VISIBLE / {
