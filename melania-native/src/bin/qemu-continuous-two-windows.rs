@@ -689,10 +689,11 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
     let repeat_mode=late_kind.as_deref()==Ok("REPEAT_RESTORE_KEEP");
-    let late_preview=repeat_mode || matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
+    let kept_repeat=late_kind.as_deref()==Ok("REPEAT_KEEP_RESTORE");
+    let late_preview=repeat_mode || kept_repeat || matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
     if late_preview && ((preview_secondary && late_kind.as_deref()!=Ok("YES_DISPOSABLE_QEMU")) ||
         (late_kind.as_deref()==Ok("REARM_AFTER_REVERT") && !manual_mode_revert) ||
-        ((late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") || repeat_mode) && !manual_mode_keep)) {
+        ((late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") || repeat_mode || kept_repeat) && !manual_mode_keep)) {
         return Err("late Settings fixture requires the declared monitor and mode decision".into());
     }
     let first_candidate=if late_preview {5} else {3};
@@ -731,8 +732,57 @@ fn main()->Result<(),Box<dyn Error>> {
             } else {Duration::from_secs(if index==11 {19}else{5})};
             std::thread::sleep(pace);
         }
+        if kept_repeat && matches!(index,7|8|11) {
+            let heads=saved_heads.as_ref().ok_or("missing original two proxies")?;
+            let report=std::env::var_os("MELANIA_QEMU_SECONDARY_CHOICE_FILE")
+                .ok_or("missing kept-followup GTK timing receipt")?;
+            if index==7 {
+                let ready=std::path::PathBuf::from(&report).with_extension("kept");
+                let end=Instant::now()+Duration::from_secs(22);
+                while std::fs::read_to_string(&ready).ok().and_then(|line|
+                    line.trim().parse::<u64>().ok()).is_none_or(|revision|revision==0) {
+                    if Instant::now()>=end {return Err("GTK did not observe the kept catalog before frame 7".into());}
+                    queue.roundtrip(&mut state)?;
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+            let right=if index==8 {
+                let end=Instant::now()+Duration::from_secs(22);
+                let text=loop {
+                    if let Ok(text)=std::fs::read_to_string(&report) {break text;}
+                    if Instant::now()>=end {return Err("GTK did not select the kept followup mode".into());}
+                    queue.roundtrip(&mut state)?;
+                    thread::sleep(Duration::from_millis(40));
+                };
+                let fields=text.split_whitespace().map(str::parse::<i32>).collect::<Result<Vec<_>,_>>()?;
+                let [connector,w,h,hz]=fields.as_slice() else {return Err("invalid GTK followup timing receipt".into());};
+                if *connector<=0 || (*w,*h)==(1024,768) || *hz<=0 {
+                    return Err("invalid kept-followup secondary timing".into());
+                }
+                (*w,*h,*hz)
+            } else {(1024,768,60004)};
+            let end=Instant::now()+Duration::from_secs(22);
+            loop {
+                queue.roundtrip(&mut state)?;
+                let expected=[((1024,768,60004),(0,0)),(right,(1024,0))];
+                if state.paired_done.len()==2 && heads.iter().enumerate().all(|(i,(proxy,_))|
+                    state.paired_done.iter().any(|(output,mode,origin,done)|
+                        output==proxy && (*mode,*origin)==expected[i] &&
+                        (if index==7 {*done==previous_done[i]}
+                            else if i==1 {*done>previous_done[i]}else{*done>=previous_done[i]}))) {
+                    for (i,(proxy,_)) in heads.iter().enumerate() {
+                        previous_done[i]=state.paired_done.iter().find(|(output,_,_,_)|output==proxy)
+                            .ok_or("lost original kept proxy")?.3;
+                    }
+                    break;
+                }
+                if Instant::now()>=end {return Err(format!("kept-followup metadata did not settle before frame {index}").into());}
+                thread::sleep(Duration::from_millis(40));
+            }
+            println!("MELANIA_QEMU_XDG_KEEP_FOLLOWUP_SAME_PROXIES_BEFORE_FRAME={index}");
+        }
         if let Some(heads)=saved_heads.as_ref().filter(|_|paced_mode_preview &&
-            (index==first_candidate || index==11 || (repeat_mode && matches!(index,7|8)))) {
+            (index==first_candidate || (index==11 && !kept_repeat) || (repeat_mode && matches!(index,7|8)))) {
             if late_preview && (index==first_candidate || (repeat_mode && matches!(index,7|8))) {
                 // The verified Wayland transition, not a local sleep,
                 // releases the next app frame after each control decision.
