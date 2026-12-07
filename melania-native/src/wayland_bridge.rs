@@ -6582,7 +6582,7 @@ type LiveMultiModeNotice=melania_native::native_gbm_scanout::QemuLiveModeNotice;
 type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeNotice>;
 
 fn stage_embedded_multi_shm(
-    owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,
+    owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_bound_input:bool,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
@@ -6602,7 +6602,11 @@ fn stage_embedded_multi_shm(
                 &path,&identity_fd,Some(identity)).map(|_|()))
             .map_err(EmbeddedKmsFailure::from_error)
     })?;
-    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+    // TCG can spend more than eight seconds rendering the live portrait
+    // startup spares. Only the opted-in input diagnostic gets extra time;
+    // no outputs or input are exposed until both real DRM receipts arrive.
+    let startup_budget=Duration::from_secs(if disposable_bound_input {16} else {8});
+    match ready_rx.recv_timeout(startup_budget) {
         Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx)),
         Err(error)=>{
             drop(gpu_tx);
@@ -8134,7 +8138,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let staged=if multihead_shm {
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for multihead worker")?;
-            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch)?;
+            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute)?;
             multi_mode_rx=Some(modes);
             state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
             multi_head_ready=Some(ready);
