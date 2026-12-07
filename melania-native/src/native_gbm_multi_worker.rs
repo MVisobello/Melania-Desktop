@@ -352,7 +352,7 @@ fn preflight_qemu_live_scene(
     use crate::{native_atomic_output_test::{ActiveTarget,LiveModeRevert,test_proposed_modes},
         outputs::exact_mode_key};
     guard()?;
-    let (topology,_)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
     if topology.active.len()!=2 || live.windows().len()!=2 || live.windows().iter().any(|w|!w.visible) {
         return Err("live preflight requires two confirmed visible SHM windows and heads".into());
     }
