@@ -57,3 +57,29 @@ JSON, verified scene receipts, and checkout/binary checksums as an
 artifact. This one-build smoke is not a measured improvement. The
 paired comparison requires before/after builds in the same disposable
 guest and at least three counterbalanced pairs for each workload.
+
+For the separate same-boot paired trial, prepare two native binaries with
+identical diagnostic protocol support and their exact source provenance.
+Build the candidate and the fixture binaries in `target/debug`. Run on a
+machine capable of starting the disposable QEMU guest:
+
+```sh
+MELANIA_QEMU_NATIVE_VM=YES_DISPOSABLE_QEMU \
+MELANIA_QEMU_FOCUSED_MODE=resource-pairs \
+MELANIA_QEMU_RESOURCE_BASELINE_BIN=/path/to/baseline/melania-native \
+MELANIA_QEMU_RESOURCE_BASELINE_SHA='<full-source-commit>' \
+MELANIA_QEMU_RESOURCE_BASELINE_SHA256='<verified-baseline-binary-sha256>' \
+MELANIA_QEMU_NATIVE_REPORT_DIR=reports/native-resource-pairs \
+bash scripts/run-qemu-direct-gpu-focused.sh
+```
+
+Four pairs per workload are run before/after, after/before, before/after,
+after/before in the same guest. Each capture starts a new compositor
+process and proves that console scanout was restored before the next
+one. The host writes original reports, kernel-backed receipts, binary
+checksums and the strict comparison manifest. An ordinary assertion
+failure does not produce a comparison; a pacing failure can produce
+a comparison marked withheld and returns nonzero. CPU/RSS/PSS are
+process counters and GPU engine measurements remain unavailable where
+the driver does not expose attributable counters. No claim is made
+about physical GPUs or whole-machine power.

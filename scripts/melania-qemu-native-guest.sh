@@ -1875,6 +1875,7 @@ run_native_xdg_multihead_shm_probe() (
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" resource="${8:-no}" resource_token='' resource_frames=0 resource_total=0
+  local capture_label="${9:-$resource}" build_arm="${10:-after}"
   local half_settlement=no
   case "$resource" in
     no) ;;
@@ -1884,6 +1885,11 @@ run_native_xdg_multihead_shm_probe() (
   esac
   [[ "$resource" == no || "$mixed:$manual:$driver:$side:$late:$idle:$rotated" == 1:0:ipc:primary:no:no:no ]] ||
     fatal 'resource_workload_must_not_share_any_other_native_fixture'
+  if [[ "$capture_label" != "$resource" || "$build_arm" != after ]]; then
+    [[ "$resource" != no && "$build_arm" =~ ^(before|after)$ &&
+       "$capture_label" =~ ^${resource}_[1-4]_${build_arm}$ ]] ||
+      fatal 'invalid_native_resource_pair_capture_identity'
+  fi
 
   [[ "$rotated" == no || ( "$rotated" == YES_DISPOSABLE_QEMU && "$mixed" == 1 ) ]] ||
     fatal 'invalid_native_multihead_rotation_fixture'
@@ -1969,6 +1975,7 @@ run_native_xdg_multihead_shm_probe() (
     fi
   fi
   local server=/mnt/melania-native/melania-native
+  if [[ "$build_arm" == before ]]; then server=/mnt/melania-native/melania-native-resource-before; fi
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'native_xdg_multihead_binaries_missing'
   dir="$(mktemp -d -t melania-xdg-multihead-XXXXXX)"
@@ -2149,9 +2156,13 @@ if len(values) != int(sys.argv[1]):
     sys.exit(f"expected {sys.argv[1]} actual scene receipts, observed {len(values)}")
 PY_RESOURCE_COUNT
       fatal 'native_resource_workload_did_not_match_the_measured_window'
-    report "MELANIA_QEMU_RESOURCE_REPORT_${resource}=$(base64 -w0 "$dir/resources.json")"
-    report "MELANIA_QEMU_RESOURCE_TRACE_${resource}=$(grep -E '^MELANIA_NATIVE_(QEMU_(CLOCK_DOMAIN|SCENE_RECEIPT)|XDG_SHM_MULTIHEAD_(SCANOUT|KMS_ACK))' "$dir/server.log" | base64 -w0)"
-    report "MELANIA_QEMU_RESOURCE_WINDOW_VERIFIED mode=$resource scenes=$resource_frames"
+    report "MELANIA_QEMU_RESOURCE_REPORT_${capture_label}=$(base64 -w0 "$dir/resources.json")"
+    report "MELANIA_QEMU_RESOURCE_TRACE_${capture_label}=$(grep -E '^MELANIA_NATIVE_(QEMU_(CLOCK_DOMAIN|SCENE_RECEIPT)|XDG_SHM_MULTIHEAD_(SCANOUT|KMS_ACK))' "$dir/server.log" | base64 -w0)"
+    if [[ "$capture_label" == "$resource" ]]; then
+      report "MELANIA_QEMU_RESOURCE_WINDOW_VERIFIED mode=$resource scenes=$resource_frames"
+    else
+      report "MELANIA_QEMU_RESOURCE_PAIRED_WINDOW_VERIFIED capture=$capture_label scenes=$resource_frames"
+    fi
     exit 0
   fi
   grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$dir/server.log" &&
@@ -2550,14 +2561,34 @@ PY_RESOURCE_COUNT
 )
 
 run_resource_windows_probe() (
-  local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
+  local variant="${1:-smoke}" first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
+  [[ "$variant" == smoke || "$variant" == paired ]] || fatal 'unknown_native_resource_window_variant'
+  if [[ "$variant" == paired && ! -x /mnt/melania-native/melania-native-resource-before ]]; then
+    fatal 'native_resource_baseline_binary_missing'
+  fi
   [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
      "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'native_resource_window_requires_console_baseline'
   trap 'printf "%s\n" detect > "$second/status" || true' EXIT
   printf '%s\n' on > "$second/status"
-  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no idle
-  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no active
+  if [[ "$variant" == smoke ]]; then
+    run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no idle
+    run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no active
+  else
+    local mode trial arm
+    local -a order
+    report "MELANIA_QEMU_RESOURCE_PAIRED_KERNEL=$(uname -r)"
+    for mode in idle active; do
+      for trial in 1 2 3 4; do
+        if ((trial%2)); then order=(before after); else order=(after before); fi
+        for arm in "${order[@]}"; do
+          [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/enabled")" == disabled ]] ||
+            fatal 'native_resource_pair_before_capture_not_restored'
+          run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no "$mode" "${mode}_${trial}_${arm}" "$arm"
+        done
+      done
+    done
+  fi
   printf '%s\n' detect > "$second/status"
   for _ in $(seq 1 50); do
     [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] && break
@@ -2566,7 +2597,11 @@ run_resource_windows_probe() (
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
      "$(cat "$second/enabled")" == disabled ]] || fatal 'native_resource_window_did_not_restore_console'
   trap - EXIT
-  report 'MELANIA_QEMU_FOCUSED_RESOURCE_WINDOWS_PASS=true'
+  if [[ "$variant" == smoke ]]; then
+    report 'MELANIA_QEMU_FOCUSED_RESOURCE_WINDOWS_PASS=true'
+  else
+    report 'MELANIA_QEMU_FOCUSED_RESOURCE_PAIRED_PASS=true'
+  fi
 )
 
 run_dual_output_probe() (
@@ -2811,7 +2846,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
-      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only || "${1:-}" == --resource-windows-only ||
+      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only || "${1:-}" == --resource-windows-only || "${1:-}" == --resource-pairs-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
@@ -2855,6 +2890,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES
   elif [[ "$1" == --resource-windows-only ]]; then
     run_resource_windows_probe
+  elif [[ "$1" == --resource-pairs-only ]]; then
+    run_resource_windows_probe paired
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
   elif [[ "$1" == --direct-shm-fractional ]]; then
