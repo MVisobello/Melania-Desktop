@@ -35,6 +35,11 @@ class MixedXWaylandGeometry(unittest.TestCase):
         for excluded in ("ROTATED_RIGHT", "MODE_PREFLIGHT", "MODE_ROUNDTRIP", "ORACLE"):
             self.assertIn(f'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_{excluded}").is_none()', gate)
         self.assertIn("ready.viewport.size()!=(1963,512)", bridge)
+        cohort = bridge.split("if mixed_xwayland {", 1)[1].split(
+            "MELANIA_NATIVE_XWAYLAND_MIXED_COHORT=120,180", 1)[0]
+        self.assertIn("layout.projections().iter().any(|projection|projection.orientation()!=", cohort)
+        self.assertIn("native_mode_preview::OutputOrientation::Normal", cohort)
+        self.assertNotIn("ready.rotated_right", cohort)
 
     def test_move_and_resize_proofs_have_nonoverlapping_wayland_survivor(self):
         start, original_width, grown_width, survivor_left = 30, 280, 360, 397

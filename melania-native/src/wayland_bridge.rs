@@ -8221,7 +8221,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     !=(0,0,1280,800,120) ||
                (right.logical_x,right.logical_y,right.physical_width,right.physical_height,right.scale.numerator())
                     !=(1280,0,1024,768,180) ||
-               ready.viewport.size()!=(1963,512) || ready.rotated_right.is_some() ||
+               ready.viewport.size()!=(1963,512) ||
+               layout.projections().iter().any(|projection|projection.orientation()!=
+                   melania_native::native_mode_preview::OutputOrientation::Normal) ||
                ready.modes.get(right.id).is_none_or(|mode|mode.refresh_millihz!=60004) {
                 return Err("mixed XWayland is not backed by the isolated 100%/150% connector geometry".into());
             }

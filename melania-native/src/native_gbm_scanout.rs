@@ -3920,8 +3920,11 @@ fn qemu_output_gpu_frames(
                 Ok(())
             })?;
             if issued!=1 {return Err("survivor scanout did not queue exactly one frame".into());}
-            let mut barrier=MultiOutputSceneBarrier::new(1,[id])?;
-            while !barrier.ready() {
+            let mut placement=placement.require_scanout(
+                flips.presentation_epoch().ok_or("lost surviving DRM acquisition")?,
+                1,[(id,route.crtc,observed.ok_or("survivor flip was not sampled")?)])
+                .map_err(|e|format!("bind survivor KMS proof: {e:?}"))?;
+            while !placement.ready() {
                 guard()?;
                 flips.check_deadlines(Instant::now())?;
                 let mut fds=[PollFd::new(&card,PollFlags::IN)];
@@ -3933,9 +3936,8 @@ fn qemu_output_gpu_frames(
                 guard()?;
                 if !flags.contains(PollFlags::IN) {continue;}
                 for receipt in flips.receive_ready()? {
-                    if observed.take()!=Some(receipt.framebuffer) || !barrier.observe(&receipt) {
-                        return Err("survivor receipt did not match the sampled framebuffer".into());
-                    }
+                    placement.observe(flips.presentation_epoch(),&receipt)
+                        .map_err(|e|format!("survivor receipt did not match its sampled framebuffer: {e:?}"))?;
                     println!("MELANIA_NATIVE_HOTPLUG_SURVIVOR_SCANOUT_ACK connector={id} fb={:?}",receipt.framebuffer);
                 }
             }
@@ -3943,7 +3945,7 @@ fn qemu_output_gpu_frames(
             if !flips.verify_quiescent_topology()? {
                 return Err("survivor frame did not retire".into());
             }
-            let placements=placement.publish(&mut routing,0,scene)
+            let placements=placement.publish(flips.presentation_epoch(),&mut routing,0,scene)
                 .map_err(|e|format!("publish survivor geometry: {e:?}"))?;
             if !placements.iter().any(|entry|matches!(entry,
                 WindowRecovery::Relocate{window,output} if window.id==1 && *output==id)) {
@@ -4329,8 +4331,16 @@ fn qemu_output_gpu_frames(
                 Ok(())
             })?;
             if count!=2 {return Err("logical withdrawal did not redraw both real CRTCs".into());}
-            let mut barrier=MultiOutputSceneBarrier::new(generation,[first,second])?;
-            while !barrier.ready() {
+            let fronts=samples.into_iter().map(|(id,fb)|{
+                let route=topology.active.iter().find(|route|u32::from(route.connector)==id)
+                    .ok_or("sampled recovery framebuffer was not on an acquired CRTC")?;
+                Ok::<_,&str>((id,route.crtc,fb))
+            }).collect::<Result<Vec<_>,_>>()?;
+            let mut plan=plan.require_scanout(
+                flips.presentation_epoch().ok_or("lost diagnostic DRM acquisition")?,
+                generation,fronts)
+                .map_err(|e|format!("bind retained recovery scanout proof: {e:?}"))?;
+            while !plan.ready() {
                 guard()?;
                 flips.check_deadlines(Instant::now())?;
                 let mut fds=[PollFd::new(&card,PollFlags::IN)];
@@ -4343,21 +4353,20 @@ fn qemu_output_gpu_frames(
                 if !flags.contains(PollFlags::IN) {continue;}
                 for receipt in flips.receive_ready()? {
                     let id=u32::from(receipt.connector);
-                    if samples.remove(&id)!=Some(receipt.framebuffer) || !barrier.observe(&receipt) {
-                        return Err("retained recovery received a foreign scanout".into());
-                    }
+                    plan.observe(flips.presentation_epoch(),&receipt)
+                        .map_err(|e|format!("retained recovery received a foreign scanout: {e:?}"))?;
                     println!("MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_ACK connector={id} fb={:?} generation={generation}",
                         receipt.framebuffer);
                 }
             }
             guard()?;
-            if !samples.is_empty() || !flips.verify_quiescent_topology()? {
+            if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
                 return Err("retained recovery lost verified topology before publication".into());
             }
             // Preserve the saved running scene for the surrounding VT
             // roundtrip; the isolated layout recovery owns its local copy.
             let mut diagnostic_scene=scene.clone();
-            let recovered=plan.publish(&mut routing,last_generation,&mut diagnostic_scene)
+            let recovered=plan.publish(flips.presentation_epoch(),&mut routing,last_generation,&mut diagnostic_scene)
                 .map_err(|e|format!("publish retained diagnostic recovery: {e:?}"))?;
             if !matches!(recovered.iter().find(|change|matches!(change,
                 WindowRecovery::Relocate{window,..} if window.id==1)),
