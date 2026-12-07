@@ -40,6 +40,11 @@ pub struct OutputLayout {
 }
 impl OutputLayout {
     pub fn revision(&self)->u64 {self.revision}
+    /// The same logical rectangles can address different raw pixels after
+    /// a scale or orientation change. Do not retain prepared scene authority.
+    pub(crate) fn invalidate_projection_revision(&mut self) {
+        self.revision=self.revision.wrapping_add(1);
+    }
     pub fn outputs(&self)->&[DisplayRect] {&self.outputs}
     pub fn get(&self,id:u32)->Option<DisplayRect> {
         self.outputs.iter().copied().find(|o|o.id==id)

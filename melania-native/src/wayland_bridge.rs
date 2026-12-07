@@ -6633,11 +6633,46 @@ fn live_display_keep_rearm_rejects_replayed_revision() {
 type LiveWaylandOutput=melania_native::native_gbm_scanout::QemuVerifiedOutput;
 use melania_native::native_mode_preview::OutputOrientation as DisplayOrientation;
 
-fn live_transform(orientation:DisplayOrientation)->Option<Transform> {
-    match orientation {
-        DisplayOrientation::Normal=>Some(Transform::Normal),
-        DisplayOrientation::Degrees180=>Some(Transform::_180),
+/// Our scanout projection rotates upright desktop pixels into the raw
+/// framebuffer. Smithay output state uses surface rotation, the inverse
+/// of the render/output transform (see OutputDamageTracker::render_output).
+fn projection_output_transform(orientation:DisplayOrientation)->Transform {
+    let toward_raw=match orientation {
+        DisplayOrientation::Normal=>Transform::Normal,
+        DisplayOrientation::Degrees90=>Transform::_90,
+        DisplayOrientation::Degrees180=>Transform::_180,
+        DisplayOrientation::Degrees270=>Transform::_270,
+    };
+    toward_raw.invert()
+}
+
+fn live_transform(orientation:DisplayOrientation,portrait:bool)->Option<Transform> {
+    match (orientation,portrait) {
+        (DisplayOrientation::Normal,_)|(DisplayOrientation::Degrees180,false)|
+        (DisplayOrientation::Degrees90|DisplayOrientation::Degrees270,true)=>
+            Some(projection_output_transform(orientation)),
         _=>None,
+    }
+}
+
+#[test]
+fn portrait_wire_transform_matches_smithays_inverse_render_convention() {
+    use DisplayOrientation::*;
+    use melania_native::output_scale::{OutputScale120,ScanoutProjection,ScaledOutput};
+    use smithay::utils::{Physical,Size};
+    let raw=ScaledOutput{id:43,logical_x:1280,logical_y:0,
+        physical_width:1024,physical_height:768,scale:OutputScale120::new(180).unwrap()};
+    for (angle,wire) in [(Degrees90,Transform::_270),(Degrees270,Transform::_90)] {
+        assert_eq!(projection_output_transform(angle),wire);
+        let mapping=ScanoutProjection::new(raw,angle).unwrap();
+        let upright=mapping.desktop_head();
+        let area:Size<f64,Physical>=(f64::from(upright.physical_width),f64::from(upright.physical_height)).into();
+        for (x,y) in [(1320.25,37.5),(1699.0,562.75)] {
+            let (ux,uy)=upright.physical_pointer(x,y).unwrap();
+            let expected=wire.invert().transform_point_in((ux,uy).into(),&area);
+            let actual=mapping.desktop_to_scanout(x,y).unwrap();
+            assert!((actual.0-expected.x).abs()<1e-10 && (actual.1-expected.y).abs()<1e-10);
+        }
     }
 }
 
@@ -6652,8 +6687,9 @@ fn equal_live_wayland_outputs(expected:&[LiveWaylandOutput],actual:&[LiveWayland
 
 fn validate_live_display_delta(
     settled:&[LiveWaylandOutput],requested:&[LiveWaylandOutput],restored:bool,
-    half_turn_connector:Option<u32>,
+    half_turn_connector:Option<u32>,portrait_connector:Option<u32>,
 )->bool {
+    if portrait_connector.is_some() && portrait_connector!=half_turn_connector {return false;}
     if restored {return equal_live_wayland_outputs(settled,requested);}
     let mut modes=0;
     let mut rotations=0;
@@ -6661,10 +6697,14 @@ fn validate_live_display_delta(
         let Some((_,old_key,old_orientation))=settled.iter().find(|old|old.0.id==head.id) else {
             return false;
         };
-        if key!=*old_key {modes+=1;}
+        if key!=*old_key {
+            if settled.iter().any(|(out,_,_)|out.scale.numerator()!=120) {return false;}
+            modes+=1;
+        }
         if orientation!=*old_orientation {
-            if half_turn_connector!=Some(head.id) || live_transform(*old_orientation).is_none() ||
-                live_transform(orientation).is_none() {
+            let portrait=portrait_connector==Some(head.id);
+            if half_turn_connector!=Some(head.id) || live_transform(*old_orientation,portrait).is_none() ||
+                live_transform(orientation,portrait).is_none() {
                 return false;
             }
             rotations+=1;
@@ -6693,16 +6733,33 @@ fn live_wayland_settlement_includes_connector_timing_geometry_and_orientation() 
     assert!(!equal_live_wayland_outputs(&base,&[base[0],base[0]]));
     assert!(!equal_live_wayland_outputs(&base,&flipped));
     assert!(!equal_live_wayland_outputs(&base,&[base[0],(right,changed_key,Normal)]));
-    assert!(validate_live_display_delta(&base,&flipped,false,Some(43)));
-    assert!(validate_live_display_delta(&flipped,&base,false,Some(43)));
-    assert!(!validate_live_display_delta(&base,&flipped,false,Some(36)));
-    assert!(!validate_live_display_delta(&base,&flipped,false,None));
-    assert!(!validate_live_display_delta(&base,&flipped,true,Some(43)));
-    assert!(validate_live_display_delta(&base,&base,true,Some(43)));
-    assert!(!validate_live_display_delta(&base,&[base[0],(right,changed_key,Degrees180)],false,Some(43)));
-    assert!(!validate_live_display_delta(&base,&[base[0],(right,right_key,Degrees90)],false,Some(43)));
+    assert!(validate_live_display_delta(&base,&flipped,false,Some(43),None));
+    assert!(validate_live_display_delta(&flipped,&base,false,Some(43),None));
+    assert!(!validate_live_display_delta(&base,&flipped,false,Some(36),None));
+    assert!(!validate_live_display_delta(&base,&flipped,false,None,None));
+    assert!(!validate_live_display_delta(&base,&flipped,true,Some(43),None));
+    assert!(validate_live_display_delta(&base,&base,true,Some(43),None));
+    assert!(!validate_live_display_delta(&base,&[base[0],(right,changed_key,Degrees180)],false,Some(43),None));
+    assert!(!validate_live_display_delta(&base,&[base[0],(right,right_key,Degrees90)],false,Some(43),None));
     assert!(!validate_live_display_delta(&base,
-        &[base[0],(ScaledOutput{logical_x:0,..right},right_key,Degrees180)],false,Some(43)));
+        &[base[0],(ScaledOutput{logical_x:0,..right},right_key,Degrees180)],false,Some(43),None));
+    let hi=ScaledOutput{scale:OutputScale120::new(180).unwrap(),..right};
+    let mixed=[base[0],(hi,right_key,Normal)];
+    let mixed_rotated=[base[0],(hi,right_key,Degrees180)];
+    assert!(validate_live_display_delta(&mixed,&mixed_rotated,false,Some(43),None));
+    assert!(validate_live_display_delta(&mixed,&mixed,true,Some(43),None));
+    assert!(!validate_live_display_delta(&mixed,&flipped,false,Some(43),None));
+    assert!(!validate_live_display_delta(&mixed,&[base[0],(hi,changed_key,Normal)],false,Some(43),None));
+    let portrait=[base[0],(hi,right_key,Degrees90)];
+    let reverse=[base[0],(hi,right_key,Degrees270)];
+    assert!(validate_live_display_delta(&mixed,&portrait,false,Some(43),Some(43)));
+    assert!(validate_live_display_delta(&portrait,&reverse,false,Some(43),Some(43)));
+    assert!(validate_live_display_delta(&portrait,&mixed,false,Some(43),Some(43)));
+    assert!(!validate_live_display_delta(&mixed,&portrait,false,Some(43),None));
+    assert!(!validate_live_display_delta(&mixed,&portrait,false,Some(43),Some(36)));
+    assert!(!validate_live_display_delta(&mixed,&mixed_rotated,false,Some(43),Some(43)));
+    assert!(!validate_live_display_delta(&mixed,&[base[0],(hi,changed_key,Degrees90)],false,Some(43),Some(43)));
+
 }
 
 /// Preserve both the last settled layout and the verified candidate
@@ -6719,6 +6776,7 @@ struct SavedLiveWaylandMode {
 struct LiveMultiModeBridge {
     base:Vec<LiveWaylandOutput>,
     half_turn_connector:Option<u32>,
+    portrait_connector:Option<u32>,
     saved:Option<SavedLiveWaylandMode>,
     revision:LivePreviewRevision,
 }
@@ -6738,32 +6796,48 @@ impl LiveMultiModeBridge {
         if current.legacy_physical_scale.is_some() || current.layout.outputs().len()!=2 {
             return Err("cannot apply live geometry to a legacy or changed output set".into());
         }
-        if !validate_live_display_delta(&self.base,&notice.outputs,notice.restored,self.half_turn_connector) {
+        if !validate_live_display_delta(&self.base,&notice.outputs,notice.restored,
+            self.half_turn_connector,self.portrait_connector) {
             return Err("live Wayland preview has an invalid timing or orientation delta".into());
         }
         let advertised=self.saved.as_ref().map_or(self.base.as_slice(),|saved|saved.candidate.as_slice());
         // Validate every member and the complete Wayland metadata batch
         // before issuing any protocol event. Do not assign new globals.
+        let projected=notice.outputs.iter().map(|(head,_,orientation)|
+            melania_native::output_scale::ScanoutProjection::new(*head,*orientation)
+                .ok_or("invalid raw scanout in live Wayland notice")).collect::<Result<Vec<_>,_>>()?;
         let mut layout=ScaledDesktopLayout::default();
-        layout.reconfigure(notice.outputs.iter().map(|(head,_,_)|*head).collect())
+        layout.reconfigure_projected(projected)
             .map_err(|error|format!("invalid live Wayland output layout: {error:?}"))?;
+        if self.portrait_connector.is_some() {
+            let width=layout.logical().outputs().iter().map(|head|i64::from(head.x)+i64::from(head.width)).max();
+            let height=layout.logical().outputs().iter().map(|head|i64::from(head.height)).min();
+            let (w,h)=notice.viewport.size();
+            if width!=Some(i64::from(w)) || height!=Some(i64::from(h)) ||
+                layout.logical().outputs().iter().any(|head|head.x<0 || head.y!=0) {
+                return Err("live portrait interaction viewport disagrees with the verified logical heads".into());
+            }
+        }
         let mut updates=Vec::new();
         for (head,key,orientation) in &notice.outputs {
+            let portrait=self.portrait_connector==Some(head.id);
             let (before,_,_)=self.base.iter().find(|(old,_,_)|old.id==head.id)
                 .ok_or("live Wayland mode notice replaced a connector")?;
-            if head.scale!=before.scale || head.scale.numerator()!=120 ||
+            if head.scale!=before.scale ||
+                (head.scale.numerator()!=120 && (head.scale.numerator()!=180 ||
+                    self.half_turn_connector!=Some(head.id))) ||
                 (head.physical_width,head.physical_height)!=(u32::from(key.width),u32::from(key.height)) {
                 return Err("invalid scale or timing in live Wayland notice".into());
             }
             let output=state.presented_output_membership.registered_output(head.id)
                 .ok_or("live Wayland mode has no registered global")?;
             let advertised_orientation=advertised.iter().find(|(old,_,_)|old.id==head.id)
-                .and_then(|(_,_,rotation)|live_transform(*rotation))
+                .and_then(|(_,_,rotation)|live_transform(*rotation,portrait))
                 .ok_or("live Wayland member lacks a pinned transform")?;
             if output.current_transform()!=advertised_orientation {
                 return Err("live Wayland transform is no longer the verified state".into());
             }
-            let transform=live_transform(*orientation).ok_or("unsupported live Wayland orientation")?;
+            let transform=live_transform(*orientation,portrait).ok_or("unsupported live Wayland orientation")?;
             updates.push((output,Mode{size:(i32::from(key.width),i32::from(key.height)).into(),
                 refresh:i32::try_from(key.refresh_millihz)?},(head.logical_x,head.logical_y),transform));
         }
@@ -6771,7 +6845,7 @@ impl LiveMultiModeBridge {
         let staged=if notice.kept {
             if !self.saved.as_ref().is_some_and(|saved|
                 equal_live_wayland_outputs(&saved.candidate,&notice.outputs)) ||
-                current.layout.outputs()!=next.layout.outputs() ||
+                current.layout.projections()!=next.layout.projections() ||
                 state.direct_gpu_layout.viewport()!=notice.viewport ||
                 updates.iter().any(|(output,mode,_,transform)|output.current_mode()!=Some(*mode)
                     || output.current_transform()!=*transform) {
@@ -6803,7 +6877,7 @@ impl LiveMultiModeBridge {
         }
         if self.saved.as_ref().is_some_and(|saved|
             saved.roles.as_slice()!=roles.as_slice() ||
-            (notice.restored && saved.outputs.layout.outputs()!=next.layout.outputs())) {
+            (notice.restored && saved.outputs.layout.projections()!=next.layout.projections())) {
             return Err("live Wayland settlement no longer has the pinned roles or layout".into());
         }
         if notice.kept {
@@ -8023,6 +8097,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
     if let Some(ready)=multi_head_ready {
         multi_mode_bridge.half_turn_connector=ready.live_half_turn_connector;
+        multi_mode_bridge.portrait_connector=ready.live_portrait_connector;
         // Use the same kernel-confirmed logical extent for libinput,
         // placement and authenticated pointer grabs. Keeping the old
         // 1280x800 interaction bounds traps an X11/XDG drag on head 1.
@@ -8031,15 +8106,16 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .ok_or("worker-confirmed multihead interaction viewport is invalid")?;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_INTERACTION_VIEWPORT={width}x{height}");
         let mut layout=ScaledDesktopLayout::default();
-        layout.reconfigure(ready.outputs)
+        layout.reconfigure_projected(ready.projections)
             .map_err(|error|format!("invalid worker-confirmed multihead layout: {error:?}"))?;
         let mut ordered=layout.outputs().to_vec();
         ordered.sort_unstable_by_key(|head|head.logical_x);
         for (index,head) in ordered.into_iter().enumerate() {
             let key=ready.modes.get(head.id).ok_or("worker-confirmed head lacks a kernel mode")?;
-            let orientation=if ready.rotated_right==Some(head.id) {DisplayOrientation::Degrees180}
-                else {DisplayOrientation::Normal};
-            multi_mode_bridge.base.push((head,key,orientation));
+            let projection=layout.projections().iter().find(|projection|projection.native_head().id==head.id)
+                .ok_or("worker-confirmed head lacks a scanout projection")?;
+            let orientation=projection.orientation();
+            multi_mode_bridge.base.push((projection.native_head(),key,orientation));
             let output=if index==0 {state.output.clone()} else {
                 Output::new(format!("Melania-{}",head.id),PhysicalProperties{
                     size:(0,0).into(),subpixel:Subpixel::Unknown,
@@ -8050,7 +8126,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 refresh:i32::try_from(key.refresh_millihz)?};
             let scale=if head.scale.numerator()==120 {Scale::Integer(1)}
                 else {Scale::Fractional(f64::from(head.scale.numerator())/120.0)};
-            let transform=live_transform(orientation).ok_or("unsupported worker boot orientation")?;
+            // The disposable boot case supports portrait; live admission
+            // still accepts only its previously verified rotations.
+            let transform=projection_output_transform(orientation);
             output.change_current_state(Some(mode),Some(transform),Some(scale),
                 Some((head.logical_x,head.logical_y).into()));
             output.set_preferred(mode);

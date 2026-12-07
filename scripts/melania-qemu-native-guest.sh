@@ -1805,7 +1805,9 @@ PY_DUAL_PREVIEW
 # Host these real Settings widgets in Xvfb; no third toplevel is added to
 # the native worker and the test never substitutes an emulated display IPC.
 probe_two_head_gtk_mode() {
-  local log="$1" side="$2" receipt="$3" late="$4" idle="$5" endpoint='' binary=/mnt/melania-native/melania-gtk-display-fixture
+  local log="$1" side="$2" receipt="$3" late="$4" idle="$5" portrait="${6:-no}" endpoint='' binary=/mnt/melania-native/melania-gtk-display-fixture
+  local -a portrait_env=()
+  if [[ "$portrait" != no ]]; then portrait_env=(MELANIA_QEMU_LIVE_PORTRAIT_DEGREES="$portrait"); fi
   [[ -x "$binary" ]] || fatal 'gtk_display_fixture_binary_missing'
   for _ in $(seq 1 400); do
     endpoint="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET=//p' "$log" | head -n 1)"
@@ -1815,17 +1817,34 @@ probe_two_head_gtk_mode() {
   [[ -n "$endpoint" && -S "$endpoint" ]] || fatal 'gtk_display_fixture_endpoint_missing'
   local gui_budget=30s
   if [[ ( "$late" == REPEAT_RESTORE_KEEP || "$late" == REPEAT_KEEP_RESTORE ) ]]; then gui_budget=42s; fi
-  if [[ "$late" == HALF_TURN_EXPIRES ]]; then gui_budget=75s; fi
+  local -a gui_runner=(timeout --signal=TERM --kill-after=3s "$gui_budget" xvfb-run -a "$binary")
+  if [[ "$late" == HALF_TURN_EXPIRES ]]; then
+    # The 50-second deadline belongs to the compositor, not this watchdog.
+    # A guest took 72.24s to pass all GTK assertions; the old 75s wrapper
+    # also charged Xvfb startup and cleanup, then returned 124. Give the
+    # fixture 50s + 27s for GTK/preview admission + its 8s settle block.
+    # Separately bound Xvfb startup and teardown. Keep the inner process
+    # in the outside watchdog's group so a hang cannot leave it behind.
+    gui_runner=(timeout --signal=TERM --kill-after=3s 105s xvfb-run -a
+      timeout --foreground --signal=TERM --kill-after=3s 85s "$binary")
+  elif [[ "$late" == HALF_TURN_KEEP || ( "$side" == half-turn && "$late" == REARM_AFTER_REVERT ) ]]; then
+    # Actual KMS decisions and the 50-second product deadline are checked
+    # independently. Bound the GTK process separately from Xvfb start/exit:
+    # VM #634 completed Revert but the 30s combined wrapper killed the UI
+    # before it could verify the restored catalogue revision.
+    gui_runner=(timeout --signal=TERM --kill-after=3s 65s xvfb-run -a
+      timeout --foreground --signal=TERM --kill-after=3s 45s "$binary")
+  fi
   MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT="$side" \
   MELANIA_QEMU_SECONDARY_CHOICE_FILE="$receipt" MELANIA_QEMU_LATE_PREVIEW="$late" \
   MELANIA_QEMU_IDLE_CATALOG="$idle" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
-    timeout --signal=TERM --kill-after=3s "$gui_budget" xvfb-run -a "$binary" --ignored --exact \
+    env "${portrait_env[@]}" "${gui_runner[@]}" --ignored --exact \
       qemu_display_fixture::gtk_settings_keeps_live_native_display --nocapture
 }
 
 run_gtk_display_probe() (
-  local side="$1" late="${2:-no}" idle="${3:-no}" choice=2
+  local side="$1" late="${2:-no}" idle="${3:-no}" choice=2 mixed="${4:-0}" portrait="${5:-no}"
   local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
   [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
      "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
@@ -1837,7 +1856,7 @@ run_gtk_display_probe() (
   if [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then choice=0; fi
   if [[ "$late" == REARM_AFTER_REVERT ]]; then choice=1; fi
   if [[ "$late" == HALF_TURN_EXPIRES ]]; then choice=0; fi
-  run_native_xdg_multihead_shm_probe 0 "$choice" gtk "$side" "$late" "$idle"
+  run_native_xdg_multihead_shm_probe "$mixed" "$choice" gtk "$side" "$late" "$idle" no "$portrait"
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'gtk_display_fixture_console_not_restored'
   printf '%s\n' detect > "$second/status"
@@ -1864,17 +1883,31 @@ run_gtk_display_probe() (
 run_native_xdg_multihead_shm_probe() (
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
-  local rotated="${7:-no}"
-  local half_settlement=no
-  [[ "$rotated" == no || ( "$rotated" == YES_DISPOSABLE_QEMU && "$mixed" == 1 ) ]] ||
-    fatal 'invalid_native_multihead_rotation_fixture'
+  local rotated="${7:-no}" rotation_degrees=0
+  local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
+  case "$portrait:$mixed:$driver:$side:$late:$manual" in
+    no:*) ;;
+    90:1:gtk:half-turn:HALF_TURN_KEEP:2) preview_angle=90 ;;
+    270:1:gtk:half-turn:HALF_TURN_EXPIRES:0) preview_angle=270 ;;
+    *) fatal 'invalid_live_portrait_fixture_scope' ;;
+  esac
+  case "$rotated:$mixed:$manual:$driver:$side:$late:$idle" in
+    no:*) ;;
+    YES_DISPOSABLE_QEMU:1:0:ipc:primary:no:no) rotation_degrees=180 ;;
+    YES_DISPOSABLE_QEMU_90:1:0:ipc:primary:no:no) rotation_degrees=90 ;;
+    YES_DISPOSABLE_QEMU_270:1:0:ipc:primary:no:no) rotation_degrees=270 ;;
+    *) fatal 'invalid_native_multihead_rotation_fixture' ;;
+  esac
   local candidate_size=1024x768 candidate_viewport=2048x768 candidate_seam=1024
   if [[ "$side" == secondary ]]; then
     [[ "$driver" == gtk && "$manual" == 2 && "$mixed" == 0 ]] ||
       fatal 'secondary_display_selection_fixture_scope_conflict'
     candidate_seam=1280
   elif [[ "$side" == half-turn ]]; then
-    [[ "$driver" == gtk && "$mixed" == 0 ]] || fatal 'live_half_turn_fixture_scope_conflict'
+    [[ "$driver" == gtk && ( "$mixed" == 0 ||
+        ( "$mixed" == 1 && "$rotated" == no &&
+          ( "$late:$manual" == HALF_TURN_KEEP:2 || "$portrait" != no ) ) ) ]] ||
+      fatal 'live_half_turn_fixture_scope_conflict'
     case "$late:$manual" in
       REARM_AFTER_REVERT:1) half_settlement=revert ;;
       HALF_TURN_KEEP:2) half_settlement=keep ;;
@@ -1882,6 +1915,11 @@ run_native_xdg_multihead_shm_probe() (
       *) fatal 'live_half_turn_fixture_scope_conflict' ;;
     esac
     candidate_viewport=2304x768
+    if [[ "$mixed" == 1 ]]; then
+      restored_viewport=1963x512
+      candidate_viewport=1963x512
+      if [[ "$portrait" != no ]]; then candidate_viewport=1792x683; fi
+    fi
     candidate_seam=1280
   elif [[ "$side" != primary ]]; then
     fatal 'unknown_display_selection_fixture_head'
@@ -1914,26 +1952,32 @@ run_native_xdg_multihead_shm_probe() (
     mode_control=live-revert
     client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_REVERT=YES_DISPOSABLE_QEMU)
   elif [[ "$manual" == 2 ]]; then
-    [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_keep_fixture_scope_conflict'
+    [[ "$mixed" == 0 || "$half_settlement" == keep ]] || fatal 'native_xdg_multihead_keep_fixture_scope_conflict'
     mode_control=live-keep
     client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_KEEP=YES_DISPOSABLE_QEMU)
   fi
   if [[ "$side" == secondary ]]; then
     client_environment+=(MELANIA_QEMU_PREVIEW_SECONDARY=YES_DISPOSABLE_QEMU)
   elif [[ "$side" == half-turn ]]; then
-    server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN=YES_DISPOSABLE_QEMU)
+    if [[ "$portrait" == no ]]; then
+      server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN=YES_DISPOSABLE_QEMU)
+    else
+      server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN=YES_DISPOSABLE_QEMU_PORTRAIT)
+      client_environment+=(MELANIA_QEMU_LIVE_PORTRAIT_DEGREES="$portrait")
+    fi
     client_environment+=(MELANIA_QEMU_PREVIEW_HALF_TURN=YES_DISPOSABLE_QEMU)
   fi
   if [[ "$mixed" == 1 ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
     client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
-    if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
-      server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
-      client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
-    else
+    if ((rotation_degrees!=0)); then
+      server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT="$rotated")
+      client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT="$rotated")
+    elif [[ "$half_settlement" == no ]]; then
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
     fi
-  else
+  fi
+  if [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
     if [[ "$idle" != YES_DISPOSABLE_QEMU ]]; then
@@ -1981,9 +2025,9 @@ run_native_xdg_multihead_shm_probe() (
     MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
       env "${client_environment[@]}" timeout --signal=TERM --kill-after=3s 100s "$client" > "$dir/client.log" 2>&1
   }
-  if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
+  if ((rotation_degrees!=0)); then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
-  elif [[ "$mixed" == 1 ]]; then
+  elif [[ "$mixed" == 1 && "$half_settlement" == no ]]; then
     local ready=0 last=0 done=0 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
     run_native_xdg_multihead_client &
     client_pid=$!
@@ -2014,7 +2058,7 @@ run_native_xdg_multihead_shm_probe() (
     if [[ "$driver" == gtk ]]; then
       [[ "$mode_control" == live-keep || "$idle" == YES_DISPOSABLE_QEMU || "$late" == REARM_AFTER_REVERT || "$half_settlement" == expire ]] ||
         fatal 'gtk_display_invalid_fixture_scope'
-      probe_two_head_gtk_mode "$dir/server.log" "$side" "$secondary_choice" "$late" "$idle" >"$dir/mode-control.log" 2>&1 &
+      probe_two_head_gtk_mode "$dir/server.log" "$side" "$secondary_choice" "$late" "$idle" "$portrait" >"$dir/mode-control.log" 2>&1 &
     else
       [[ "$driver" == ipc ]] || fatal 'native_xdg_multihead_invalid_fixture_driver'
       probe_two_head_private_mode "$dir/server.log" "$mode_control" >"$dir/mode-control.log" 2>&1 &
@@ -2086,7 +2130,7 @@ run_native_xdg_multihead_shm_probe() (
     grep -Fqx "MELANIA_NATIVE_QEMU_ROTATION_SPARE=$orientation scale120=180 samples=4" "$dir/server.log" ||
       fatal "native_xdg_multihead_rotated_renderer_spare_mismatch_${orientation}"
   done
-  if [[ "$mixed" != 1 ]]; then
+  if [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
     awk '
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ATOMIC_CONSOLE_RESTORE_CRTCS=2$/ {console=NR; restored++}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PINNED_CONSOLE_RESTORED=true$/ {pin=NR; pins++}
@@ -2094,7 +2138,7 @@ run_native_xdg_multihead_shm_probe() (
       END {exit !(restored==1 && pins==1 && releases==1 && console<pin && pin<release)}
     ' "$dir/server.log" || fatal 'native_xdg_multihead_pinned_console_restore_missing'
   fi
-  if [[ "$mixed" != 1 && "$idle" != YES_DISPOSABLE_QEMU ]]; then
+  if [[ ( "$mixed" == 0 || "$half_settlement" != no ) && "$idle" != YES_DISPOSABLE_QEMU ]]; then
   if [[ "$side" == secondary ]]; then
     local expected_connector width height rate extra secondary_connector
     read -r expected_connector width height rate extra < "$secondary_choice" ||
@@ -2270,7 +2314,7 @@ run_native_xdg_multihead_shm_probe() (
         fatal 'secondary_selection_did_not_preserve_primary_and_same_wayland_proxies'
     fi
   else
-    grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=restored viewport=2304x768' "$dir/server.log" &&
+    grep -Fqx "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=restored viewport=$restored_viewport" "$dir/server.log" &&
       grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=1280 before_frame=11' "$dir/client.log" ||
       fatal 'native_xdg_multihead_wayland_restored_mode_and_origin_missing'
   fi
@@ -2278,22 +2322,29 @@ run_native_xdg_multihead_shm_probe() (
   if [[ "$half_settlement" != no ]]; then
     local gtk_half_marker settled_angle=0
     case "$half_settlement" in
-      keep) gtk_half_marker=KEPT; settled_angle=180 ;;
+      keep) gtk_half_marker=KEPT; settled_angle=$preview_angle ;;
       revert) gtk_half_marker=REVERTED ;;
       expire) gtk_half_marker=EXPIRED ;;
       *) fatal 'invalid_live_half_turn_settlement' ;;
     esac
     grep -Fqx "MELANIA_QEMU_GTK_NATIVE_HALF_TURN_${gtk_half_marker}=true" "$dir/mode-control.log" &&
-      grep -Fqx 'MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES=180 before_frame=5' "$dir/client.log" &&
+      grep -Fqx "MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES=$preview_angle before_frame=5" "$dir/client.log" &&
       grep -Fqx "MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES=$settled_angle before_frame=11" "$dir/client.log" ||
       fatal 'live_half_turn_gtk_or_same_wayland_globals_missing'
-    awk -v settle="$half_settlement" '
+    if [[ "$portrait" != no ]]; then
+      local wire=$((360-preview_angle)) final_wire=0
+      if [[ "$half_settlement" == keep ]]; then final_wire=$wire; fi
+      grep -Fqx "MELANIA_QEMU_XDG_LIVE_PORTRAIT_WIRE=$wire before_frame=5" "$dir/client.log" &&
+        grep -Fqx "MELANIA_QEMU_XDG_LIVE_PORTRAIT_WIRE=$final_wire before_frame=11" "$dir/client.log" ||
+        fatal 'live_portrait_wire_transform_did_not_match_raw_projection'
+    fi
+    awk -v settle="$half_settlement" -v angle="$preview_angle" -v orientation="orientation=Degrees$preview_angle" '
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_SELECTED / {
-        split($2,id,"="); if (id[2]+0<1 || $3!="from=0" || $4!="to=180") bad=1
+        split($2,id,"="); if (id[2]+0<1 || $3!="from=0" || $4!=("to=" angle)) bad=1
         right=id[2]; select_line=NR; selects++
       }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_FRONT / {
-        split($2,id,"="); split($3,f,"="); if (id[2]!=right || f[2]+0<1 || $4!="orientation=Degrees180") bad=1
+        split($2,id,"="); split($3,f,"="); if (id[2]!=right || f[2]+0<1 || $4!=orientation) bad=1
         first=f[2]; painted=NR; paints++
       }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KERNEL / {
@@ -2303,7 +2354,7 @@ run_native_xdg_multihead_shm_probe() (
       }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_FRAME / {
         split($2,s,"="); split($3,id,"="); split($4,f,"=")
-        if (s[2]<5 || s[2]>10 || id[2]!=right || f[2]+0<1 || frame || $5!="orientation=Degrees180") bad=1
+        if (s[2]<5 || s[2]>10 || id[2]!=right || f[2]+0<1 || frame || $5!=orientation) bad=1
         frame=s[2]; front=f[2]; matched=0
       }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_FRAME_FLIP / {
@@ -2318,7 +2369,7 @@ run_native_xdg_multihead_shm_probe() (
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_SESSION_HANDOFF=true$/ {handoff=NR}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KEPT_PIXELS / {
         split($2,id,"="); split($3,f,"=")
-        if (id[2]!=right || f[2]+0<1 || $4!="orientation=Degrees180" || kept_paint) bad=1
+        if (id[2]!=right || f[2]+0<1 || $4!=orientation || kept_paint) bad=1
         kept_fb=f[2]; kept_paint=NR
       }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence=12 / {
@@ -2347,7 +2398,11 @@ run_native_xdg_multihead_shm_probe() (
           select_line<painted && painted<presented && matches==6)
       }
     ' "$dir/server.log" || fatal 'live_half_turn_samples_not_tied_to_the_exact_right_framebuffers'
-    report "MELANIA_QEMU_GTK_NATIVE_HALF_TURN_VISIBLE_AND_${gtk_half_marker}=true"
+    if [[ "$portrait" != no ]]; then
+      report "MELANIA_QEMU_GTK_NATIVE_LIVE_PORTRAIT_${preview_angle}_${gtk_half_marker}=true"
+    else
+      report "MELANIA_QEMU_GTK_NATIVE_HALF_TURN_VISIBLE_AND_${gtk_half_marker}=true"
+    fi
   fi
   verify_persistent_exit_order "$dir/server.log"
   local -a modes=()
@@ -2379,8 +2434,11 @@ run_native_xdg_multihead_shm_probe() (
     }
     END {exit !(head[0] && head[1] && head[0]!=head[1] && crtc[0]!=crtc[1] && !bad)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_clients_did_not_present_on_distinct_crtcs'
-  if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
-    grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_180=true' "$dir/client.log" ||
+  if ((rotation_degrees!=0)); then
+    # Wayland advertises how the surface is oriented; the software
+    # mapping that places upright pixels on raw scanout is its inverse.
+    local protocol_degrees=$((360-rotation_degrees))
+    grep -Fqx "MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_${protocol_degrees}=true" "$dir/client.log" ||
       fatal 'rotated_right_wayland_metadata_missing'
     awk '
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_VISIBLE / {
@@ -2408,6 +2466,31 @@ run_native_xdg_multihead_shm_probe() (
       }
     ' "$dir/server.log" || fatal 'rotated_right_framebuffers_not_presented_to_owned_output'
     report 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_ROTATED_RIGHT_VISIBLE_PASS=true'
+    if ((rotation_degrees!=180)); then
+      local angle="Degrees$rotation_degrees"
+      grep -Fxq "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PORTRAIT_BOOT orientation=$angle logical=512x683 mode=1024x768 refresh_millihz=60004" "$dir/server.log" ||
+        fatal 'portrait_boot_changed_raw_mode_or_fractional_extent'
+      grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_INTERACTION_VIEWPORT=1792x683' "$dir/server.log" ||
+        fatal 'portrait_boot_desktop_viewport_not_verified'
+      awk -v orientation="orientation=$angle" '
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PORTRAIT_QUADRANTS / {
+          split($2,s,"="); if (s[2]<2 || s[2]>12 || s[2]%2 || expected[s[2]] || $5!=orientation) bad=1
+          expected[s[2]]=$3 ":" $4; line[s[2]]=NR
+        }
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT / {
+          split($2,s,"=")
+          if (s[2]>=2 && s[2]<=12 && s[2]%2==0) {
+            if (expected[s[2]]!=($4 ":" $6) || line[s[2]]>=NR) bad=1
+            seen[s[2]]++
+          }
+        }
+        END {
+          for (i=2;i<=12;i+=2) if (seen[i]!=1) bad=1
+          exit !(seen[12] && !bad)
+        }
+      ' "$dir/server.log" || fatal 'portrait_quadrants_not_tied_to_real_right_scanout'
+      report "MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_PORTRAIT_${rotation_degrees}_VISIBLE_PASS=true"
+    fi
   fi
   if [[ "$mixed" == 1 ]]; then
     grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180' "$dir/client.log" ||
@@ -2417,6 +2500,26 @@ run_native_xdg_multihead_shm_probe() (
         fatal "native_xdg_multihead_high_density_sample_missing_$sequence"
     done
     report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE_PASS=true'
+    if [[ "$half_settlement" == keep ]]; then
+      # In the prior failure, the initial rotated frame reached the kernel
+      # but recapturing the first fresh preview frame discarded the scale.
+      awk '
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_SELECTED / {split($2,c,"="); right=c[2]}
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PREVIEW_RECAPTURE / {
+          split($2,g,"="); split($3,c,"="); split($4,s,"=")
+          if (g[2]<5 || g[2]>10 || seen[g[2],c[2]]++ || right+0==0 ||
+              (c[2]==right && s[2]!=180) || (c[2]!=right && s[2]!=120)) bad=1
+          if (c[2]==right) dense[g[2]]++; else one[g[2]]++
+        }
+        END {
+          for (i=5;i<=10;i++) if (dense[i]!=1 || one[i]!=1) bad=1
+          exit !(right && !bad)
+        }
+      ' "$dir/server.log" || fatal 'live_mixed_half_turn_preview_lost_per_head_scale'
+      grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_FRESH=12 uploads=1 bytes=725760' "$dir/server.log" ||
+        fatal 'live_mixed_half_turn_missing_dense_physical_raster_after_deadline'
+      report 'MELANIA_QEMU_GTK_NATIVE_MIXED_HALF_TURN_KEPT=true'
+    fi
   else
     report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_12_CALLBACKS_PASS=true'
   fi
@@ -2630,6 +2733,8 @@ run_dual_output_probe() (
   run_native_xdg_multihead_shm_probe 0 2
   run_native_xdg_multihead_shm_probe 1
   run_native_xdg_multihead_shm_probe 1 0 ipc primary no no YES_DISPOSABLE_QEMU
+  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no YES_DISPOSABLE_QEMU_90
+  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no YES_DISPOSABLE_QEMU_270
   printf '%s\n' detect > "$second/status" || fatal 'dual_output_virtual_disconnect_failed'
   restored=1
   for _ in $(seq 1 100); do
@@ -2664,7 +2769,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
-      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only ||
+      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --gtk-display-half-turn-portrait-keep-only || "${1:-}" == --gtk-display-half-turn-portrait-expiry-only || "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
@@ -2702,8 +2807,14 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_gtk_display_probe half-turn REARM_AFTER_REVERT
   elif [[ "$1" == --gtk-display-half-turn-keep-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_KEEP
+  elif [[ "$1" == --gtk-display-half-turn-mixed-keep-only ]]; then
+    run_gtk_display_probe half-turn HALF_TURN_KEEP no 1
   elif [[ "$1" == --gtk-display-half-turn-expiry-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES
+  elif [[ "$1" == --gtk-display-half-turn-portrait-keep-only ]]; then
+    run_gtk_display_probe half-turn HALF_TURN_KEEP no 1 90
+  elif [[ "$1" == --gtk-display-half-turn-portrait-expiry-only ]]; then
+    run_gtk_display_probe half-turn HALF_TURN_EXPIRES no 1 270
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
   elif [[ "$1" == --direct-shm-fractional ]]; then

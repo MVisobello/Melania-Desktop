@@ -569,6 +569,13 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ={}",
             state.current_refresh_millihz.ok_or("SHM-only client never received current wl_output mode")?);
     }
+    let rotated_fixture=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>Some((180,wl_output::Transform::_180)),
+        Ok("YES_DISPOSABLE_QEMU_90") if state.multihead_shm=>Some((270,wl_output::Transform::_270)),
+        Ok("YES_DISPOSABLE_QEMU_270") if state.multihead_shm=>Some((90,wl_output::Transform::_90)),
+        _=>return Err("invalid isolated rotated output expectation".into()),
+    };
     if state.multihead_shm {
         if state.multi_modes.len()!=2 || !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1280,800)) ||
             !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1024,768)) {
@@ -583,14 +590,14 @@ fn main()->Result<(),Box<dyn Error>> {
                 .ok_or("missing original verified multihead output proxy")?;
             state.original_membership_outputs[index]=Some(output.clone());
         }
-        if std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
-            for (i,wanted) in [wl_output::Transform::Normal,wl_output::Transform::_180].into_iter().enumerate() {
+        if let Some((degrees,transform))=rotated_fixture {
+            for (i,wanted) in [wl_output::Transform::Normal,transform].into_iter().enumerate() {
                 let bound=state.original_membership_outputs[i].as_ref().ok_or("rotated head lost original global")?;
                 if !state.paired_transforms.iter().any(|(output,transform)|output==bound && *transform==wanted) {
                     return Err("real Wayland outputs did not advertise the expected per-head transform".into());
                 }
             }
-            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_180=true");
+            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_{degrees}=true");
         }
         for (_, (width,height,refresh)) in &state.multi_modes {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size={width}x{height} refresh_millihz={refresh}");
@@ -700,6 +707,13 @@ fn main()->Result<(),Box<dyn Error>> {
     if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
     let preview_secondary=std::env::var("MELANIA_QEMU_PREVIEW_SECONDARY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let preview_half_turn=std::env::var("MELANIA_QEMU_PREVIEW_HALF_TURN").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let preview_portrait=match std::env::var("MELANIA_QEMU_LIVE_PORTRAIT_DEGREES").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("90") if preview_half_turn && state.multihead_mixed_scale=>Some((90,wl_output::Transform::_270)),
+        Ok("270") if preview_half_turn && state.multihead_mixed_scale=>Some((270,wl_output::Transform::_90)),
+        _=>return Err("invalid isolated live portrait client expectation".into()),
+    };
+    let (software_angle,candidate_transform)=preview_portrait.unwrap_or((180,wl_output::Transform::_180));
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
     let half_turn_expiry=preview_half_turn && late_kind.as_deref()==Ok("HALF_TURN_EXPIRES");
     if preview_half_turn && (preview_secondary || !paced_mode_preview ||
@@ -823,7 +837,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     if state.paired_done.iter().any(|(output,mode,origin,count)|
                         output==&heads[target].0 && *count>previous_done[target] &&
                         (if preview_half_turn {
-                            let transform=if index==11 {wl_output::Transform::Normal}else{wl_output::Transform::_180};
+                            let transform=if index==11 {wl_output::Transform::Normal}else{candidate_transform};
                             (*mode,*origin)==((1024,768,60004),(1280,0)) &&
                                 state.paired_transforms.iter().any(|(proxy,angle)|
                                     proxy==output && *angle==transform)
@@ -866,7 +880,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 previous_done[i]=*done;
                 if preview_half_turn {
-                    let wanted=if i==1 && !restore {wl_output::Transform::_180}else{wl_output::Transform::Normal};
+                    let wanted=if i==1 && !restore {candidate_transform}else{wl_output::Transform::Normal};
                     if !state.paired_transforms.iter().any(|(proxy,orientation)|proxy==output && *orientation==wanted) {
                         return Err("live half-turn did not update only the original right head".into());
                     }
@@ -874,7 +888,11 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             if preview_half_turn {
                 println!("MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES={} before_frame={index}",
-                    if restore {0}else{180});
+                    if restore {0}else{software_angle});
+                if let Some((angle,_))=preview_portrait {
+                    println!("MELANIA_QEMU_XDG_LIVE_PORTRAIT_WIRE={} before_frame={index}",
+                        if restore {0}else{360-angle});
+                }
             }
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
                 if kept {"kept"}else if restore {"restored"}else{"candidate"});
@@ -967,11 +985,16 @@ fn main()->Result<(),Box<dyn Error>> {
         // ARGB8888 at half opacity. The generic renderer must blend ONCE.
         let translucent=dynamic && index%2==0;
         let premul=|component:u8|((u16::from(component)*128+127)/255) as u8;
-        for pixel in pixels.chunks_exact_mut(4) {
+        let portrait=rotated_fixture.is_some_and(|(degrees,_)|degrees!=180) && index%2==0;
+        for (offset,pixel) in pixels.chunks_exact_mut(4).enumerate() {
             if translucent {
                 pixel.copy_from_slice(&[
                     premul(blue),premul(green),premul(red),128
                 ]);
+            } else if portrait {
+                let red=if offset%client_w>=client_w/2 {red.wrapping_add(79)} else {red};
+                let green=if offset/client_w>=client_h/2 {green.wrapping_add(83)} else {green};
+                pixel.copy_from_slice(&[blue,green,red,0]);
             } else {
                 pixel.copy_from_slice(&[blue,green,red,0]);
             }
