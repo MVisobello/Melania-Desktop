@@ -71,26 +71,28 @@ fn gtk_settings_keeps_live_native_display() {
     let revert = button("Ripristina");
 
     let loaded = || mode.is_mapped() && mode.is_sensitive() && model(&mode).is_some_and(|m| m.n_items() > 0);
-    let is_primary = || {
+    let (current_prefix, exact_target, side) = match std::env::var("MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT").as_deref() {
+        Ok("secondary") => ("1024 × 768 · ", "1280 × 800 · 74,994 Hz", "secondary"),
+        Ok("primary") => ("1280 × 800 · ", "1024 × 768 · 60,004 Hz", "primary"),
+        _ => panic!("missing scoped fixture output"),
+    };
+    let correct_head = || {
         loaded() && model(&mode).and_then(|m| m.string(mode.selected()))
-            .is_some_and(|label| label.starts_with("1280 × 800 · ") && label.ends_with("(attuale)"))
+            .is_some_and(|label| label.starts_with(current_prefix) && label.ends_with("(attuale)"))
     };
     spin("two heads and the first catalog are visible", || {
         loaded() && model(&head).is_some_and(|m| m.n_items() == 2)
     });
-    if !is_primary() {
+    if !correct_head() {
         head.set_selected(1);
-        spin("the actual primary timing is visible", is_primary);
+        spin("the actual chosen display timing is visible", correct_head);
     }
 
     let rows = model(&mode).unwrap();
-    let choice = (0..rows.n_items()).filter_map(|index| {
-        let label = rows.string(index)?;
-        let rate = label.strip_prefix("1024 × 768 · ")?.strip_suffix(" Hz")?;
-        let (whole, fraction) = rate.split_once(',').unwrap_or((rate, ""));
-        let milli = format!("{fraction:0<3}").parse::<u32>().ok()?;
-        Some((whole.parse::<u32>().ok()? * 1000 + milli, index))
-    }).min().expect("actual 1024x768 timing in Settings").1;
+    let choice = (0..rows.n_items()).find(|index| {
+        rows.string(*index).as_deref() == Some(exact_target)
+    }).unwrap_or_else(|| panic!("missing actual {exact_target} in Settings for {side}"));
+    println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_SELECTED={side}");
     mode.set_selected(choice);
     spin("different resolution can be tried", || apply.is_mapped() && apply.is_sensitive());
     apply.emit_clicked();

@@ -671,6 +671,10 @@ fn main()->Result<(),Box<dyn Error>> {
     let manual_mode_keep=paced_mode_preview &&
         std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_KEEP").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
+    let preview_secondary=std::env::var("MELANIA_QEMU_PREVIEW_SECONDARY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if preview_secondary && !manual_mode_keep {
+        return Err("secondary fixture requires the paced confirmed mode".into());
+    }
     let saved_heads=if paced_mode_preview {
         let find=|mode,origin|state.paired_done.iter()
             .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
@@ -693,14 +697,17 @@ fn main()->Result<(),Box<dyn Error>> {
             queue.roundtrip(&mut state)?;
             let restore=index==11 && !manual_mode_keep;
             let kept=index==11 && manual_mode_keep;
-            let left=if restore {(1280,800,74994)}else{(1024,768,60004)};
-            let seam=if restore {1280}else{1024};
-            let expected=[(left,(0,0)),((1024,768,60004),(seam,0))];
+            let left=if restore || preview_secondary {(1280,800,74994)}else{(1024,768,60004)};
+            let right=if preview_secondary && !restore {(1280,800,74994)}else{(1024,768,60004)};
+            let seam=if restore || preview_secondary {1280}else{1024};
+            let expected=[(left,(0,0)),(right,(seam,0))];
             if state.paired_done.len()!=2 {return Err("live wl_output replaced an original global".into());}
             for (i,(output,_)) in heads.iter().enumerate() {
                 let (_,mode,origin,done)=state.paired_done.iter().find(|(head,_,_,_)|head==output)
                     .ok_or("live wl_output lost a bound head")?;
-                let complete=if kept {*done==previous_done[i]}else{*done>previous_done[i]};
+                let complete=if kept {*done==previous_done[i]}
+                    else if preview_secondary && i==0 {*done>=previous_done[i]}
+                    else {*done>previous_done[i]};
                 if (*mode,*origin)!=expected[i] || !complete {
                     return Err(format!("wl_output did not publish the exact paired mode and origin before frame {index}: {mode:?} at {origin:?}").into());
                 }
@@ -708,6 +715,9 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
                 if kept {"kept"}else if restore {"restored"}else{"candidate"});
+            if preview_secondary && kept {
+                println!("MELANIA_QEMU_XDG_SECONDARY_ONLY_KEEP_SAME_PROXIES=true");
+            }
         }
         let surface=if index%2==1 {&first} else {&second};
         if managed_role_pixels && matches!(index,3|5|7|9) {
