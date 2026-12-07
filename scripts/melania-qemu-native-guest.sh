@@ -2045,6 +2045,11 @@ run_native_xdg_multihead_shm_probe() (
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true' "$dir/client.log" &&
     grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true' "$dir/client.log" ||
     fatal 'native_xdg_multihead_missing_independent_output_or_client_receipt'
+  local orientation
+  for orientation in Normal Degrees90 Degrees180 Degrees270; do
+    grep -Fqx "MELANIA_NATIVE_QEMU_ROTATION_SPARE=$orientation scale120=180 samples=4" "$dir/server.log" ||
+      fatal "native_xdg_multihead_rotated_renderer_spare_mismatch_${orientation}"
+  done
   if [[ "$mixed" != 1 ]]; then
     awk '
       /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {console=NR; restored++}

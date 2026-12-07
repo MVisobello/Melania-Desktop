@@ -3384,10 +3384,28 @@ pub fn draw_logical_output_scene(
     output:crate::output_scale::ScaledOutput,
     windows:&[LogicalGpuWindow<'_>],
 )->Result<(),Box<dyn Error>> {
+    draw_oriented_logical_output_scene(frame,output,
+        crate::native_mode_preview::OutputOrientation::Normal,windows)
+}
+
+fn draw_oriented_logical_output_scene(
+    frame:&mut smithay::backend::renderer::gles::GlesFrame<'_, '_>,
+    output:crate::output_scale::ScaledOutput,
+    orientation:crate::native_mode_preview::OutputOrientation,
+    windows:&[LogicalGpuWindow<'_>],
+)->Result<(),Box<dyn Error>> {
+    use crate::native_mode_preview::OutputOrientation::*;
     use smithay::backend::renderer::Texture;
-    let mapping=crate::output_scale::ScanoutProjection::new(output,
-        crate::native_mode_preview::OutputOrientation::Normal)
+    let mapping=crate::output_scale::ScanoutProjection::new(output,orientation)
         .ok_or("invalid output scanout geometry")?;
+    // Smithay interprets this as source orientation and uses its inverse
+    // when sampling the texture into the raw destination.
+    let source_transform=match orientation {
+        Normal=>Transform::Normal,
+        Degrees90=>Transform::_90,
+        Degrees180=>Transform::_180,
+        Degrees270=>Transform::_270,
+    };
     for window in windows {
         let Some(projection)=mapping.project_texture(window.x,window.y,window.width,window.height,
             window.texture.width(),window.texture.height()) else {continue;};
@@ -3398,7 +3416,47 @@ pub fn draw_logical_output_scene(
             (dst.width as i32,dst.height as i32));
         let local=Rectangle::from_size((dst.width as i32,dst.height as i32).into());
         frame.render_texture_from_to(window.texture,src,dest,&[local],&[],
-            Transform::Normal,1.0,None,&[])?;
+            source_transform,1.0,None,&[])?;
+    }
+    Ok(())
+}
+
+/// Independent GLES readback for the isolated multihead graphics oracle.
+/// Only an unbound spare DMA-BUF is written. Hardcoded quadrant colours
+/// detect a transposition or a mirrored/incorrect source transform.
+fn verify_qemu_oriented_spare(
+    renderer:&mut GlesRenderer,buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+)->Result<(),Box<dyn Error>> {
+    use crate::{native_mode_preview::OutputOrientation::*,output_scale::{OutputScale120,ScanoutProjection,ScaledOutput}};
+    let output=ScaledOutput{id:1,logical_x:-120,logical_y:24,
+        physical_width:96,physical_height:60,scale:OutputScale120::new(180)
+            .map_err(|_|"invalid disposable rotation proof scale")?};
+    let colors=[[223u8,47,19],[37,208,83],[13,90,234],[240,202,41]];
+    let mut image=Vec::with_capacity(8*8*4);
+    for y in 0..8 {
+        for x in 0..8 {
+            let [r,g,b]=colors[(y/4)*2+x/4];
+            image.extend_from_slice(&[b,g,r,255]);
+        }
+    }
+    let tex=renderer.import_memory(&image,Fourcc::Argb8888,(8,8).into(),false)?;
+    for (mode,indices) in [(Normal,[0,1,2,3]),(Degrees90,[2,0,3,1]),
+        (Degrees180,[3,2,1,0]),(Degrees270,[1,3,0,2])] {
+        let map=ScanoutProjection::new(output,mode).ok_or("invalid disposable rotation proof")?;
+        let upright=map.desktop_head().logical_rect().ok_or("invalid rotated proof extent")?;
+        let mut target=renderer.bind(buffer)?;
+        let mut frame=renderer.render(&mut target,(96,60).into(),Transform::Normal)?;
+        draw_oriented_logical_output_scene(&mut frame,output,mode,&[LogicalGpuWindow{
+            texture:&tex,x:upright.x,y:upright.y,width:upright.width,height:upright.height,
+        }])?;
+        frame.finish()?.wait()?;
+        for ((x,y),index) in [(24,15),(72,15),(24,45),(72,45)].into_iter().zip(indices) {
+            let actual=sample_direct_gpu_pixel(renderer,x,y)?;
+            if !actual.into_iter().zip(colors[index]).all(|(a,b)|a.abs_diff(b)<=4) {
+                return Err(format!("QEMU rotation {mode:?} at {x},{y}: {actual:?} expected {:?}",colors[index]).into());
+            }
+        }
+        println!("MELANIA_NATIVE_QEMU_ROTATION_SPARE={mode:?} scale120=180 samples=4");
     }
     Ok(())
 }
