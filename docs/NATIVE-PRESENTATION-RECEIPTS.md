@@ -20,6 +20,12 @@ python3 scripts/extract-native-receipt-window.py guest-worker.log run-resources.
 ```
 
 The extractor outputs millisecond offsets for the paired comparison tool.
+The report and trace must match the same boot, compositor PID and process
+start time, and Linux time namespace. Similar monotonic times from two
+different guest boots or processes are not interchangeable. The collector
+rejects sampling from a different time namespace, even on the same host.
+If the kernel does not expose a time namespace identity, a report can
+still carry local process counters but cannot be joined to worker receipts.
 It rejects missing window coverage, changed epoch or sequence, incomplete
 receipts, and a scene that is not backed by kernel scanout markers and the
 matching worker acknowledgement. The dual-output mixed-DPI smoke case

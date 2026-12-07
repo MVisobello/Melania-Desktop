@@ -12,6 +12,8 @@ SCANOUT = re.compile(r"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=(\d+) g
 RECEIPT = re.compile(r"MELANIA_NATIVE_QEMU_SCENE_RECEIPT epoch=(\d+) sequence=(\d+) "
                      r"generation=(\d+) monotonic_ns=(\d+)")
 ACK = re.compile(r"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=(\d+) generation=(\d+)")
+DOMAIN = re.compile(r"MELANIA_NATIVE_QEMU_CLOCK_DOMAIN boot=([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}) "
+                    r"pid=([1-9]\d*) start_ticks=([1-9]\d*) time_ns=([1-9]\d*)")
 
 
 def expect(condition, message):
@@ -19,7 +21,7 @@ def expect(condition, message):
         raise ValueError(message)
 
 
-def extract_window(lines, start, end):
+def extract_window(lines, start, end, *, expected_domain=None):
     expect(type(start) is int and type(end) is int and 0 <= start < end,
            "the measurement lacks valid guest CLOCK_MONOTONIC bounds")
     epoch = previous = generation = timestamp = None
@@ -27,8 +29,17 @@ def extract_window(lines, start, end):
     ready = False
     output = []
     first = None
+    domain = None
     for line in lines:
         line = line.rstrip("\r\n")
+        if line.startswith("MELANIA_NATIVE_QEMU_CLOCK_DOMAIN"):
+            match = DOMAIN.fullmatch(line)
+            expect(match is not None and domain is None and not scanouts and first is None,
+                   "duplicate, late or invalid worker clock identity")
+            boot, pid, start_ticks, namespace = match.groups()
+            domain = {"boot": boot, "pid": int(pid), "start_ticks": int(start_ticks),
+                      "time_ns": int(namespace)}
+            continue
         if match := SCANOUT.fullmatch(line):
             seq, gen, connector, crtc, front = map(int, match.groups())
             expect(not ready and min(seq, gen, connector, crtc, front) > 0
@@ -54,6 +65,10 @@ def extract_window(lines, start, end):
             ready = False
             scanouts.clear()
     expect(not ready and not scanouts, "trace ended before its scene was verified")
+    if expected_domain is not None:
+        expect(type(expected_domain) is dict and domain is not None and domain == expected_domain
+               and all(type(expected_domain[key]) is int for key in ("pid", "start_ticks", "time_ns")),
+               "resource sampler did not measure the trace's worker clock domain")
     # Require sentinels outside the window. An empty capture is evidence
     # of idle only when the exact same live worker brackets it.
     expect(first is not None and first < start and timestamp >= end,
@@ -68,8 +83,11 @@ def main():
     args = parser.parse_args()
     try:
         report = json.loads(args.resource_report.read_text())["window_monotonic_ns"]
+        if type(report["domain"]) is not dict:
+            raise ValueError("resource report must bind a compositor and guest clock domain")
         with args.guest_worker_log.open() as trace:
-            result = extract_window(trace, report["start"], report["end"])
+            result = extract_window(trace, report["start"], report["end"],
+                                    expected_domain=report["domain"])
     except (OSError, ValueError, TypeError, KeyError) as error:
         parser.exit(1, f"invalid receipt evidence: {error}\n")
     print(json.dumps(result))

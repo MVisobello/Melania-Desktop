@@ -2434,6 +2434,11 @@ run_native_xdg_multihead_shm_probe() (
     report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE_PASS=true'
     if [[ "$half_settlement" == no && "$rotated" == no ]]; then
       awk '
+        /^MELANIA_NATIVE_QEMU_CLOCK_DOMAIN / {
+          if (total || NF!=5 || $2 !~ /^boot=[a-f0-9-]+$/ || $3 !~ /^pid=[1-9][0-9]*$/ ||
+              $4 !~ /^start_ticks=[1-9][0-9]*$/ || $5 !~ /^time_ns=[1-9][0-9]*$/) bad=1
+          domain++
+        }
         /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=/ {
           split($2,s,"="); split($3,g,"=");
           if (seen[s[2]] || (s[2] in kernel && kernel[s[2]]!=g[2])) bad=1
@@ -2451,7 +2456,7 @@ run_native_xdg_multihead_shm_probe() (
         }
         END {
           for (i=1;i<=total;i++) if (ack[i]!=1) bad=1
-          exit !(total>=12 && !bad)
+          exit !(domain==1 && total>=12 && !bad)
         }
       ' "$dir/server.log" || fatal 'native_xdg_monotonic_scene_receipts_did_not_match_kernel'
       report 'MELANIA_QEMU_NATIVE_VERIFIED_MONOTONIC_SCENE_RECEIPTS=true'

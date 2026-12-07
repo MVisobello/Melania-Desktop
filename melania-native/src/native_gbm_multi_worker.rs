@@ -174,6 +174,17 @@ struct QemuPresentationClock {
 }
 
 impl QemuPresentationClock {
+    fn open()->Result<Self,Box<dyn Error>> {
+        let boot=std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let stat=std::fs::read_to_string("/proc/self/stat")?;
+        let time=std::fs::read_link("/proc/self/ns/time")?;
+        let (boot,ticks,namespace)=parse_qemu_clock_domain(&boot,&stat,
+            time.to_str().ok_or("invalid guest time namespace path")?)?;
+        println!("MELANIA_NATIVE_QEMU_CLOCK_DOMAIN boot={boot} pid={} start_ticks={ticks} time_ns={namespace}",
+            std::process::id());
+        Ok(Self{previous:None})
+    }
+
     fn stamp(&mut self,identity:FrameIdentity)->Result<u64,&'static str> {
         let clock=rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         let seconds=u64::try_from(clock.tv_sec).map_err(|_|"invalid kernel receipt seconds")?;
@@ -188,6 +199,23 @@ impl QemuPresentationClock {
         self.previous=Some((identity,stamp));
         Ok(stamp)
     }
+}
+
+fn parse_qemu_clock_domain<'a>(boot:&'a str,stat:&str,time:&str)
+    ->Result<(&'a str,u64,u64),&'static str> {
+    let boot=boot.trim();
+    if boot.len()!=36 || boot.bytes().enumerate().any(|(i,b)|
+        if matches!(i,8|13|18|23) {b!=b'-'} else {!(b.is_ascii_digit() || (b'a'..=b'f').contains(&b))}) {
+        return Err("invalid guest boot identity");
+    }
+    // /proc/self/stat comm may contain spaces and closing parentheses.
+    let ticks=stat.rsplit_once(')').and_then(|(_,fields)|fields.split_whitespace().nth(19))
+        .and_then(|field|field.parse::<u64>().ok()).filter(|&v|v>0)
+        .ok_or("invalid guest compositor process identity")?;
+    let namespace=time.strip_prefix("time:[").and_then(|value|value.strip_suffix(']'))
+        .and_then(|value|value.parse::<u64>().ok()).filter(|&v|v>0)
+        .ok_or("invalid guest compositor time namespace")?;
+    Ok((boot,ticks,namespace))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1117,7 +1145,7 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if !preview_preflight &&
             std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT").is_none() &&
             std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_none()=>
-            Some(QemuPresentationClock{previous:None}),
+            Some(QemuPresentationClock::open()?),
         _=>return Err("presentation clock requires ordinary isolated QEMU SHM without preview or XWayland".into()),
     };
     let asynchronous_preview=match std::env::var("MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW").as_deref() {
@@ -1693,6 +1721,16 @@ mod tests {
         assert!(verify_preview_geometry((542,335),Some(GpuRect{width:360,..rect}),rect,right).is_err());
         let invalid=GpuRect{width:0,..rect};
         assert!(verify_preview_geometry((0,223),Some(invalid),invalid,left).is_err());
+    }
+
+    #[test]
+    fn receipt_clock_domain_uses_exact_guest_pid_start_and_time_namespace() {
+        let boot="01234567-89ab-cdef-0123-456789abcdef";
+        let stat=format!("42 (a process ) name)) S {} 123456 21","0 ".repeat(18));
+        assert_eq!(parse_qemu_clock_domain(boot,&stat,"time:[251]"),Ok((boot,123456,251)));
+        assert!(parse_qemu_clock_domain(boot,"42 (short) S","time:[251]").is_err());
+        assert!(parse_qemu_clock_domain(boot,&stat,"pid:[251]").is_err());
+        assert!(parse_qemu_clock_domain("not-a-boot-id",&stat,"time:[251]").is_err());
     }
 
     #[test]
