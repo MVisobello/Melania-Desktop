@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
-      BASELINE_COMMIT: 101460eaa28b32a55241746cc87a012f9d3327c6
+      BASELINE_COMMIT: 6935946edcc6772e630fbfdbe27a44779db5d07c
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,6 +36,22 @@ jobs:
           test "$(git rev-parse "$BASELINE_COMMIT^{commit}")" = "$BASELINE_COMMIT"
           prior="$RUNNER_TEMP/melania-polling-before"
           git worktree add --detach "$prior" "$BASELINE_COMMIT"
+          # Use one-variable A/B builds. A drift in another source file
+          # must fail the setup instead of contaminating the comparison.
+          test "$(git diff --name-only "$BASELINE_COMMIT" HEAD -- Cargo.toml melania-control melania-native)" = melania-native/src/wayland_bridge.rs
+          python3 - "$prior" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path("melania-native/src/wayland_bridge.rs")
+          old = (Path(sys.argv[1]) / path).read_text()
+          new = path.read_text()
+          before = ("            // Paired-benchmark reference build: keep identical FD wake\n"
+                    "            // sources and diagnostics, but use the legacy idle period.\n"
+                    "            Duration::from_millis(12)\n")
+          after = "            Duration::from_millis(250)\n"
+          if old.count(before) != 1 or old.replace(before, after, 1) != new:
+              raise SystemExit("idle fallback interval is not the only native source change")
+          PY
           # Reuse the same lock resolution and Rust toolchain for both arms.
           cargo generate-lockfile
           cp Cargo.lock "$prior/Cargo.lock"

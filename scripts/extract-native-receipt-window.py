@@ -21,7 +21,7 @@ def expect(condition, message):
         raise ValueError(message)
 
 
-def extract_window(lines, start, end, *, expected_domain=None):
+def extract_window(lines, start, end, *, expected_domain=None, fixed_workload=None):
     expect(type(start) is int and type(end) is int and 0 <= start < end,
            "the measurement lacks valid guest CLOCK_MONOTONIC bounds")
     epoch = previous = generation = timestamp = None
@@ -29,6 +29,8 @@ def extract_window(lines, start, end, *, expected_domain=None):
     ready = False
     output = []
     first = None
+    receipt_times = {}
+    observed_sequences = []
     domain = None
     for line in lines:
         line = line.rstrip("\r\n")
@@ -60,8 +62,12 @@ def extract_window(lines, start, end, *, expected_domain=None):
         elif match := ACK.fullmatch(line):
             expect(ready and (previous, generation) == tuple(map(int, match.groups())),
                    "missing or foreign worker scene receipt")
+            if fixed_workload is not None and previous <= 28:
+                receipt_times[previous] = timestamp
             if start <= timestamp < end:
                 output.append((timestamp - start) / 1_000_000)
+                if fixed_workload is not None:
+                    observed_sequences.append(previous)
             ready = False
             scanouts.clear()
     expect(not ready and not scanouts, "trace ended before its scene was verified")
@@ -73,6 +79,14 @@ def extract_window(lines, start, end, *, expected_domain=None):
     # of idle only when the exact same live worker brackets it.
     expect(first is not None and first < start and timestamp >= end,
            "live receipt trace does not cover both ends of the resource window")
+    if fixed_workload is not None:
+        expect(fixed_workload in ("idle", "active"), "unknown fixed workload")
+        last_sentinel = 4 if fixed_workload == "idle" else 28
+        expected = [] if fixed_workload == "idle" else list(range(4, 28))
+        expect(0 < receipt_times.get(3, start) < start <= end <= receipt_times.get(last_sentinel, 0),
+               f"changing sentinel failed to bracket the observed window: {receipt_times}")
+        expect(observed_sequences == expected,
+               f"expected exact measured scenes {expected}, observed {observed_sequences}")
     return output
 
 
@@ -80,6 +94,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("guest_worker_log", type=Path)
     parser.add_argument("resource_report", type=Path)
+    parser.add_argument("--fixed-workload", choices=("idle", "active"))
     args = parser.parse_args()
     try:
         report = json.loads(args.resource_report.read_text())["window_monotonic_ns"]
@@ -87,7 +102,7 @@ def main():
             raise ValueError("resource report must bind a compositor and guest clock domain")
         with args.guest_worker_log.open() as trace:
             result = extract_window(trace, report["start"], report["end"],
-                                    expected_domain=report["domain"])
+                                    expected_domain=report["domain"], fixed_workload=args.fixed_workload)
     except (OSError, ValueError, TypeError, KeyError) as error:
         parser.exit(1, f"invalid receipt evidence: {error}\n")
     print(json.dumps(result))

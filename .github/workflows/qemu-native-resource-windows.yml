@@ -28,7 +28,7 @@ jobs:
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
           cargo test -p melania-native --bin qemu-continuous-two-windows workload_
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
-      - name: Collect two verified 12-second windows without mode previews
+      - name: Collect two verified 30-second windows without mode previews
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-resource-windows

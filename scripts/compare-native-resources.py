@@ -179,8 +179,12 @@ def compare(plan):
 def verified_qemu_plan(plan, base):
     """Derive presentation timings from exact guest receipts, never a hand-edited list."""
     plan = copy.deepcopy(plan)
-    labels, _, _, _, _ = check_plan(plan)
+    labels, _, duration, cadence, expected_frames = check_plan(plan)
     require(labels["kind"] == "qemu", "verified receipt manifests require the isolated QEMU fixture")
+    contract = plan.get("receipt_contract")
+    require(contract is None or
+            (contract == "mixed-shm-30s-v2" and (duration, cadence, expected_frames) == (30, 2, 24)),
+            "unknown or inconsistent fixed QEMU receipt contract")
     spec = importlib.util.spec_from_file_location(
         "extract_native_receipt_window", Path(__file__).with_name("extract-native-receipt-window.py"))
     require(spec is not None and spec.loader is not None, "guest receipt verifier is unavailable")
@@ -216,7 +220,8 @@ def verified_qemu_plan(plan, base):
                         and number(report.get("seconds")) and abs(report["seconds"] - (end-start)/1e9) <= 1e-6,
                         "resource report does not match its sampler clock window")
                 with trace_path.open() as trace:
-                    offsets = extractor.extract_window(trace, start, end, expected_domain=domain)
+                    offsets = extractor.extract_window(trace, start, end, expected_domain=domain,
+                                                       fixed_workload=workload if contract else None)
                 clock = domain["boot"], domain["time_ns"]
                 worker = domain["pid"], domain["start_ticks"]
                 captures[arm] = clock, worker, start, end

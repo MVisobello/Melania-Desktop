@@ -42,8 +42,8 @@ def assemble(text, before, after):
                    "kernel": kernels[0], "driver": "QEMU VirtIO GPU",
                    "outputs": "1280x800 at 100%, 1024x768 at 150%",
                    "idle_scene": "two warmed SHM windows unchanged",
-                   "active_workload": "24 alternating real XDG SHM updates at 500 ms"}
-    return {"version":1,"environment":environment,"builds":builds,"seconds":12,
+                   "active_workload": "24 alternating real XDG SHM updates at 1.25 seconds"}
+    return {"version":1,"environment":environment,"builds":builds,"seconds":30,"receipt_contract":"mixed-shm-30s-v2",
             "memory_interval_seconds":2,"active_expected_frames":24,"pairs":pairs}, evidence
 
 

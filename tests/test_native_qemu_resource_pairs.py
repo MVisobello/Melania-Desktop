@@ -20,20 +20,21 @@ def guest_serial():
             arm_order = ("before", "after") if trial % 2 else ("after", "before")
             for arm in arm_order:
                 launch += 1
-                start = launch * 20_000_000_000
-                end = start + 12_010_000_000
+                start = launch * 40_000_000_000
+                end = start + 30_010_000_000
                 domain = {"boot":"01234567-89ab-cdef-0123-456789abcdef", "pid":100+launch,
                           "start_ticks":7000+launch, "time_ns":8101}
                 prefix = "MELANIA_NATIVE_QEMU_CLOCK_DOMAIN "
                 trace = [prefix + " ".join(f"{key}={value}" for key,value in domain.items())]
-                plan = [start-250_000_000, *[start+250_000_000+i*500_000_000 for i in range(count)], end+240_000_000]
+                plan = [start-4_000_000_000, start-3_000_000_000, start-900_000_000,
+                        *[start+250_000_000+i*1_250_000_000 for i in range(count)], end+240_000_000]
                 for n, stamp in enumerate(plan, 1):
                     trace.extend([
                         f"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={n} generation={n} connector=36 crtc=35 fb=50",
                         f"MELANIA_NATIVE_QEMU_SCENE_RECEIPT epoch=1 sequence={n} generation={n} monotonic_ns={stamp}",
                         f"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={n} generation={n}",
                     ])
-                data = {"pid":domain["pid"],"workload":workload,"seconds":12.01,
+                data = {"pid":domain["pid"],"workload":workload,"seconds":30.01,
                         "cpu_pct_of_one_core":10 if arm=="before" else 8,
                         "window_monotonic_ns":{"start":start,"end":end,"domain":domain}}
                 tag = f"{workload}_{trial}_{arm}"
@@ -49,6 +50,7 @@ class PairedGuestEvidence(unittest.TestCase):
     def test_guest_output_drives_a_strict_counterbalanced_manifest(self):
         plan, evidence = ASSEMBLE(guest_serial(), BEFORE, AFTER)
         self.assertEqual(len(evidence), 32)
+        self.assertEqual((plan["seconds"],plan["receipt_contract"]),(30,"mixed-shm-30s-v2"))
         self.assertEqual([x["order"] for x in plan["pairs"]["active"]],
                          ["before-first", "after-first", "before-first", "after-first"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -61,6 +63,21 @@ class PairedGuestEvidence(unittest.TestCase):
             self.assertEqual(result[workload]["pacing_failures"], [])
             self.assertEqual(result[workload]["cpu_pct_of_one_core"]["paired_delta_median"], -2)
             self.assertIsNone(result[workload]["gpu_engine_ns_per_second"])
+
+    def test_paired_assembler_cannot_claim_old_or_unbracketed_measurement(self):
+        plan, evidence = ASSEMBLE(guest_serial(), BEFORE, AFTER)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name, blob in evidence.items():
+                (directory / name).write_bytes(blob)
+            with self.assertRaisesRegex(ValueError, "receipt contract"):
+                COMPARISON["verified_qemu_plan"]({**plan,"seconds":12}, directory)
+            trace = directory / "idle_1_before-receipts.log"
+            log = trace.read_text().replace("monotonic_ns=39100000000","monotonic_ns=40000000001")
+            self.assertNotEqual(log,trace.read_text())
+            trace.write_text(log)
+            with self.assertRaisesRegex(ValueError, "changing sentinel"):
+                COMPARISON["verified_qemu_plan"](plan, directory)
 
     def test_incomplete_or_reused_guest_artifacts_are_rejected(self):
         serial = guest_serial()
