@@ -105,7 +105,7 @@ use melania_native::tab_groups::TabGroups;
 use melania_native::tab_resize_transaction::TabResizeTransaction;
 use melania_native::tab_tiling_plan::plan_tab_stacks;
 use melania_native::tab_stack_shortcuts::{TabKeyHandler,TabKeyAction};
-use melania_native::native_popup_layout::PopupPlacement;
+use melania_native::native_popup_layout::{PopupOutputTarget,PopupPlacement};
 use melania_native::snap_layout::{SnapZone,EdgeDrop,edge_drop_target};
 use melania_native::snap_shortcuts::{SnapKeyHandler,SnapKeyAction};
 use smithay::utils::Rectangle;
@@ -2200,6 +2200,24 @@ fn acked_native_popup_geometry(surface:&WlSurface)->Option<Rectangle<i32,Logical
     })
 }
 
+/// Keep client-controlled coordinates inside the scene policy before
+/// handing them to the positioner's bounded integer geometry operations.
+fn bounded_native_popup_geometry(positioner:PositionerState,target:PopupOutputTarget,
+    parent:(i32,i32))->Option<Rectangle<i32,Logical>> {
+    let (position,size)=target.parent_local_bounds(parent)?;
+    let limit=melania_native::output_layout::MAX_SIDE as i32;
+    let bounded=|n:i32|(-limit..=limit).contains(&n);
+    let anchor=positioner.anchor_rect;
+    if !(1..=8192).contains(&positioner.rect_size.w) ||
+       !(1..=8192).contains(&positioner.rect_size.h) ||
+       !(1..=limit).contains(&anchor.size.w) || !(1..=limit).contains(&anchor.size.h) ||
+       !bounded(anchor.loc.x) || !bounded(anchor.loc.y) ||
+       !bounded(positioner.offset.x) || !bounded(positioner.offset.y) {
+        return None;
+    }
+    Some(positioner.get_unconstrained_geometry(Rectangle::new(position.into(),size.into())))
+}
+
 impl BridgeState {
     /// The caller chooses whether the root itself is a popup to remove, or
     /// a still-live XDG toplevel whose descendants must be dismissed.
@@ -2347,6 +2365,9 @@ impl BridgeState {
     fn reposition_native_popups_for_parent(&mut self,parent_key:u64) {
         // Traverse the bounded parent/popup tree in depth-first order.
         // Moving only immediate children would strand nested submenus.
+        let Some(target)=PopupOutputTarget::for_scene_extent(self.dynamic_scene.output_size()) else {
+            return;
+        };
         let mut pending=vec![parent_key];
         let mut visited=0usize;
         while let Some(key)=pending.pop() {
@@ -2361,10 +2382,17 @@ impl BridgeState {
                 let child_key=self.known_window_surfaces.id_of(popup.wl_surface())?;
                 let g=acked_native_popup_geometry(popup.wl_surface())?;
                 let placement=PopupPlacement::new(key,g.loc.x,g.loc.y,g.size.w,g.size.h)?;
-                let (x,y)=placement.absolute(px,py,1280,800)?;
-                Some((child_key,x,y))
+                Some((popup.clone(),child_key,placement.on_output((px,py),target)))
             }).collect::<Vec<_>>();
-            for (child_key,x,y) in moves {
+            for (popup,child_key,position) in moves {
+                let Some((x,y))=position else {
+                    // Keeping the old pixels creates a detached hit target.
+                    // Dismiss children and damage their old pixels before
+                    // the caller submits the parent's one combined redraw.
+                    popup.send_popup_done();
+                    self.evict_native_popup_tree(popup.wl_surface(),false,true);
+                    continue;
+                };
                 if self.dynamic_scene.position(child_key)!=Some((x,y)) {
                     let _=self.dynamic_scene.move_to(child_key,x,y);
                 }
@@ -4440,9 +4468,11 @@ impl CompositorHandler for BridgeState {
                             buffer.release();
                             return;
                         };
-                        let Some(position)=layout.accepted_buffer(
-                            pixels.width(),pixels.height(),px,py,1280,800
-                        ) else {
+                        let Some(position)=PopupOutputTarget::for_scene_extent(self.dynamic_scene.output_size())
+                            .filter(|_|self.dynamic_scene.is_visible(parent_key)==Some(true))
+                            .filter(|_|layout.matches_buffer(pixels.width(),pixels.height()))
+                            .and_then(|target|layout.on_output((px,py),target))
+                        else {
                             eprintln!("MELANIA_NATIVE_XDG_POPUP_SIZE_MISMATCH=true");
                             buffer.release();
                             return;
@@ -5021,9 +5051,15 @@ impl XdgShellHandler for BridgeState {
             popup.send_popup_done();
             return;
         }
-        let output=Rectangle::from_loc_and_size(
-            (-parent_x,-parent_y),(1280,800));
-        let geometry=positioner.get_unconstrained_geometry(output);
+        let Some(target)=PopupOutputTarget::for_scene_extent(self.dynamic_scene.output_size())
+            .filter(|_|self.dynamic_scene.is_visible(parent_id)==Some(true)) else {
+            popup.send_popup_done();
+            return;
+        };
+        let Some(geometry)=bounded_native_popup_geometry(positioner,target,(parent_x,parent_y)) else {
+            popup.send_popup_done();
+            return;
+        };
         let Some(placement)=PopupPlacement::new(
             parent_id,geometry.loc.x,geometry.loc.y,
             geometry.size.w,geometry.size.h
@@ -5031,7 +5067,7 @@ impl XdgShellHandler for BridgeState {
             popup.send_popup_done();
             return;
         };
-        if placement.absolute(parent_x,parent_y,1280,800).is_none() {
+        if placement.on_output((parent_x,parent_y),target).is_none() {
             popup.send_popup_done();
             return;
         }
@@ -5315,25 +5351,39 @@ impl XdgShellHandler for BridgeState {
         let Some((_,parent))=self.native_popup_roles.iter()
             .find(|(role,_)|role.wl_surface()==popup.wl_surface()) else {
             popup.send_popup_done();
+            self.evict_native_popup(popup.wl_surface());
             return;
         };
         let Some(parent_id)=self.known_window_surfaces.id_of(parent) else {
             popup.send_popup_done();
+            self.evict_native_popup(popup.wl_surface());
             return;
         };
         let Some((px,py,_,_))=self.dynamic_scene.geometry(parent_id) else {
             popup.send_popup_done();
+            self.evict_native_popup(popup.wl_surface());
             return;
         };
-        let target=Rectangle::from_loc_and_size((-px,-py),(1280,800));
-        let geometry=positioner.get_unconstrained_geometry(target);
+        let Some(target)=PopupOutputTarget::for_scene_extent(self.dynamic_scene.output_size())
+            .filter(|_|self.dynamic_scene.is_visible(parent_id)==Some(true)) else {
+            popup.send_popup_done();
+            self.evict_native_popup(popup.wl_surface());
+            return;
+        };
+        let Some(geometry)=bounded_native_popup_geometry(positioner,target,(px,py)) else {
+            popup.send_popup_done();
+            self.evict_native_popup(popup.wl_surface());
+            return;
+        };
         let Some(placement)=PopupPlacement::new(parent_id,geometry.loc.x,geometry.loc.y,
                                                geometry.size.w,geometry.size.h) else {
             popup.send_popup_done();
+            self.evict_native_popup(popup.wl_surface());
             return;
         };
-        if placement.absolute(px,py,1280,800).is_none() {
+        if placement.on_output((px,py),target).is_none() {
             popup.send_popup_done();
+            self.evict_native_popup(popup.wl_surface());
             return;
         }
         popup.with_pending_state(|pending|{

@@ -2,6 +2,74 @@
 //! A role configure is NOT display evidence: only client-owned wl_shm pixels
 //! committed at its ACKed size can enter the KMS scene. This module contains
 //! no login, DRM or libseat privileges.
+use crate::output_layout::{DisplayRect, OutputLayout, MAX_SIDE};
+
+/// A target in desktop logical coordinates, never a raw DRM framebuffer or
+/// a desktop bounding box which would permit invisible pixels in its gaps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PopupOutputTarget(DisplayRect);
+
+impl PopupOutputTarget {
+    pub fn from_rect(rect: DisplayRect) -> Option<Self> {
+        rect.valid().then_some(Self(rect))
+    }
+
+    pub fn for_scene_extent(size: (usize, usize)) -> Option<Self> {
+        Self::from_rect(DisplayRect {
+            id: 1, x: 0, y: 0,
+            width: u32::try_from(size.0).ok()?, height: u32::try_from(size.1).ok()?,
+        })
+    }
+
+    pub fn output_id(self) -> u32 { self.0.id }
+
+    /// The positioner requires the constraint rectangle in parent-local
+    /// coordinates. Reject remote/overflowing geometry before calling it.
+    pub fn parent_local_bounds(self, parent: (i32, i32))
+        -> Option<((i32, i32), (i32, i32))> {
+        let x = self.0.x.checked_sub(parent.0)?;
+        let y = self.0.y.checked_sub(parent.1)?;
+        let (w, h) = (self.0.width as i32, self.0.height as i32);
+        let max_offset = MAX_SIDE as i32 * 2;
+        if !(-max_offset..=max_offset).contains(&x) ||
+           !(-max_offset..=max_offset).contains(&y) {
+            return None;
+        }
+        Some(((x, y), (w, h)))
+    }
+
+    fn overlaps(self, x: i64, y: i64, right: i64, bottom: i64) -> u64 {
+        let (left, top) = (i64::from(self.0.x), i64::from(self.0.y));
+        let width = right.min(left + i64::from(self.0.width)) - x.max(left);
+        let height = bottom.min(top + i64::from(self.0.height)) - y.max(top);
+        (width.max(0) as u64) * (height.max(0) as u64)
+    }
+}
+
+/// Prefer the positioner anchor on a head actually occupied by its parent.
+/// Otherwise use greatest visible parent area, stable on ties even when
+/// kernel enumeration order changes. The caller supplies verified *logical*
+/// output rectangles and may retain the prior output ID to break a tie.
+pub fn select_popup_output(
+    layout: &OutputLayout, parent: (i32, i32, u32, u32),
+    anchor: Option<(i32, i32)>, previous: Option<u32>,
+) -> Option<PopupOutputTarget> {
+    let (x, y, w, h) = parent;
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { return None; }
+    let anchor = anchor.filter(|&(ax, ay)|
+        ax >= 0 && ay >= 0 && (ax as u32) < w && (ay as u32) < h
+    ).map(|(ax, ay)| (f64::from(x) + f64::from(ax), f64::from(y) + f64::from(ay)));
+    let (px, py) = (i64::from(x), i64::from(y));
+    layout.outputs().iter().filter_map(|&rect| {
+        let target = PopupOutputTarget::from_rect(rect)?;
+        target.parent_local_bounds((x, y))?;
+        let area = target.overlaps(px, py, px + i64::from(w), py + i64::from(h));
+        if area == 0 { return None; }
+        let anchored = anchor.is_some_and(|(ax, ay)| rect.contains(ax, ay));
+        Some(((anchored, area, previous == Some(rect.id), std::cmp::Reverse(rect.id)), target))
+    }).max_by_key(|(score, _)| *score).map(|(_, target)| target)
+}
+
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct PopupPlacement {
     pub parent_key:u64,
@@ -26,18 +94,22 @@ impl PopupPlacement {
     pub fn absolute(self,parent_x:i32,parent_y:i32,output_w:i32,output_h:i32)
         ->Option<(i32,i32)>
     {
-        if output_w<=0 || output_h<=0 {return None;}
-        let x=i64::from(parent_x)+i64::from(self.relative_x);
-        let y=i64::from(parent_y)+i64::from(self.relative_y);
-        let r=x+i64::from(self.width);
-        let b=y+i64::from(self.height);
-        // The popup must have at least one visible pixel, preventing
-        // invisible hit targets and unbounded offscreen scenes.
-        if x>=i64::from(output_w) || y>=i64::from(output_h) ||
-           r<=0 || b<=0 || x<i64::from(i32::MIN) ||
-           y<i64::from(i32::MIN) || x>i64::from(i32::MAX) ||
-           y>i64::from(i32::MAX) {return None;}
-        Some((x as i32,y as i32))
+        let target=PopupOutputTarget::for_scene_extent((
+            usize::try_from(output_w).ok()?,usize::try_from(output_h).ok()?
+        ))?;
+        self.on_output((parent_x,parent_y),target)
+    }
+
+    pub fn on_output(self,parent:(i32,i32),target:PopupOutputTarget)
+        ->Option<(i32,i32)> {
+        let x=i64::from(parent.0)+i64::from(self.relative_x);
+        let y=i64::from(parent.1)+i64::from(self.relative_y);
+        let right=x+i64::from(self.width);
+        let bottom=y+i64::from(self.height);
+        // Keep only intersecting pixels on the chosen head; a popup in
+        // a gap or on a neighbour cannot retain an invisible hit target.
+        if target.overlaps(x,y,right,bottom)==0 {return None;}
+        Some((i32::try_from(x).ok()?,i32::try_from(y).ok()?))
     }
 
     /// Supply a drawable position only after the caller has established the
@@ -134,6 +206,52 @@ pub fn popup_descendant_teardown_order<T:Clone+PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn anchors_pick_one_fractional_logical_head_instead_of_the_bounding_box() {
+        let mut layout=OutputLayout::default();
+        // One 100% head and one portrait 150% head, starting lower.
+        let left=DisplayRect{id:36,x:-1280,y:0,width:1280,height:800};
+        let right=DisplayRect{id:43,x:0,y:100,width:512,height:683};
+        layout.reconfigure([right,left]).unwrap();
+        let parent=(-100,130,200,90);
+        let selected=|anchor,previous|
+            select_popup_output(&layout,parent,anchor,previous).unwrap();
+        assert_eq!(selected(None,None).output_id(),36);
+        assert_eq!(selected(None,Some(43)).output_id(),43);
+        assert_eq!(selected(Some((100,5)),Some(36)).output_id(),43);
+        assert_eq!(selected(Some((200,5)),Some(36)).output_id(),36);
+        assert_eq!(selected(Some((100,5)),None).parent_local_bounds((-100,130)),
+                   Some(((100,-30),(512,683))));
+        assert_eq!(selected(Some((99,5)),None).parent_local_bounds((-100,130)),
+                   Some(((-1180,-130),(1280,800))));
+        assert!(select_popup_output(&layout,(600,20,10,10),Some((2,2)),None).is_none());
+    }
+
+    #[test]
+    fn assigned_head_rejects_popup_hidden_in_gap_or_moved_to_neighbour() {
+        let portrait=PopupOutputTarget::from_rect(
+            DisplayRect{id:43,x:1280,y:100,width:512,height:683}).unwrap();
+        let popup=PopupPlacement::new(1,-25,-30,80,40).unwrap();
+        assert_eq!(popup.on_output((1290,120),portrait),Some((1265,90)));
+        assert_eq!(popup.on_output((1290,90),portrait),None);
+        assert_eq!(popup.on_output((1170,120),portrait),None);
+        assert_eq!(popup.on_output((1792+25,120),portrait),None);
+        assert_eq!(popup.on_output((i32::MIN,90),portrait),None);
+        assert!(portrait.parent_local_bounds((i32::MIN,0)).is_none());
+        assert!(portrait.parent_local_bounds((0,i32::MAX)).is_none());
+    }
+
+    #[test]
+    fn alternate_scene_size_dismisses_old_outside_pixels_but_accepts_last_row() {
+        let target=PopupOutputTarget::for_scene_extent((1024,768)).unwrap();
+        let popup=PopupPlacement::new(3,10,20,30,30).unwrap();
+        assert_eq!(popup.on_output((1013,747),target),Some((1023,767)));
+        assert_eq!(popup.on_output((1014,747),target),None);
+        assert_eq!(popup.on_output((1013,748),target),None);
+        assert!(PopupOutputTarget::for_scene_extent((usize::MAX,768)).is_none());
+        assert!(PopupOutputTarget::for_scene_extent((0,768)).is_none());
+    }
+
     #[test]
     fn menu_tracks_parent_drags_without_inventing_a_new_surface_buffer() {
         let popup=PopupPlacement::new(1,40,30,210,160).unwrap();
