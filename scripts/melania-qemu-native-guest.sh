@@ -1962,6 +1962,9 @@ run_native_xdg_multihead_shm_probe() (
     else
       server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN=YES_DISPOSABLE_QEMU_PORTRAIT)
       client_environment+=(MELANIA_QEMU_LIVE_PORTRAIT_DEGREES="$portrait")
+      if [[ "$portrait" == 90 && "$half_settlement" == keep ]]; then
+        server_environment+=(MELANIA_NATIVE_XDG_SHM_PAINT_FAILURE_PROOF=YES_DISPOSABLE_QEMU)
+      fi
     fi
     client_environment+=(MELANIA_QEMU_PREVIEW_HALF_TURN=YES_DISPOSABLE_QEMU)
   fi
@@ -2514,6 +2517,10 @@ run_native_xdg_multihead_shm_probe() (
           exit !(right && !bad)
         }
       ' "$dir/server.log" || fatal 'live_mixed_half_turn_preview_lost_per_head_scale'
+      if [[ "$portrait" == 90 ]]; then
+        grep -Eq '^MELANIA_NATIVE_XDG_SHM_REJECTED_PAINT_PINNED_FRONTS=2 first=[0-9]+ failing=[0-9]+$' "$dir/server.log" ||
+          fatal 'second_head_paint_failure_changed_the_installed_fronts'
+      fi
       grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_FRESH=12 uploads=1 bytes=725760' "$dir/server.log" ||
         fatal 'live_mixed_half_turn_missing_dense_physical_raster_after_deadline'
       report 'MELANIA_QEMU_GTK_NATIVE_MIXED_HALF_TURN_KEPT=true'

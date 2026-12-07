@@ -1244,6 +1244,12 @@ fn run_active_multi_shm(
             .collect::<Result<Vec<_>,_>>()?;
         flips.reconfigure_projected_layout(mappings)?;
     }
+    let paint_failure_probe=match std::env::var("MELANIA_NATIVE_XDG_SHM_PAINT_FAILURE_PROOF").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && preview_roundtrip &&
+            half.as_ref().is_some_and(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))=>true,
+        _=>return Err("paint failure proof requires isolated mixed-density portrait preview".into()),
+    };
     let outputs=flips.scaled_layout().outputs().to_vec();
     let modes=flips.active_output_modes()?;
     let logical:Vec<_>=outputs.iter().map(|output|output.logical_rect().ok_or("invalid live logical extent"))
@@ -1430,6 +1436,51 @@ fn run_active_multi_shm(
             };
             let boundary_only=admitted.is_some();
             if let Some(job)=job {
+                if paint_failure_probe && identity.sequence==3 {
+                    if scene.windows().len()!=2 || scene.windows().iter().any(|window|!window.visible) {
+                        return Err("diagnostic requires two already visible client windows".into());
+                    }
+                    guard()?;
+                    let (before,before_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                    let fronts=before.active.iter().map(|route|(route.connector,route.original_fb)).collect::<Vec<_>>();
+                    // Use the same real GBM back buffers and dispatcher code.
+                    // This disposable dispatcher owns no presentation receipts
+                    // and must never submit a flip in the failing cohort.
+                    let mut trial=NativeMultiOutputFlips::capture_qemu_preview_layout(
+                        &card,&swapchains,Some(&fronts),flips.scaled_layout())?;
+                    const INJECTED:&str="diagnostic second-head paint failed";
+                    let mut first=None;
+                    let mut failing=None;
+                    let result=trial.render_projected_dirty_outputs(identity.generation,Duration::from_secs(3),|out,fb,_|{
+                        guard()?;
+                        let id=out.native_head().id;
+                        if first.is_some() {
+                            failing=Some(id);
+                            return Err(INJECTED.to_owned());
+                        }
+                        draw(&scene,out,fb,None)?;
+                        first=Some(id);
+                        Ok(())
+                    });
+                    let (Some(first),Some(failing))=(first,failing) else {
+                        return Err("second-head paint boundary was not reached".into());
+                    };
+                    if first==failing || result.as_ref().err().map(String::as_str)!=Some(INJECTED) || !trial.revoked() {
+                        return Err("failed paint did not invalidate its distinct two-head cohort".into());
+                    }
+                    let observe_until=Instant::now()+Duration::from_millis(130);
+                    while Instant::now()<observe_until {
+                        guard()?;
+                        if drm_readable(&card)? {
+                            return Err("a display emitted a DRM event after the rejected paint cohort".into());
+                        }
+                    }
+                    let (after,after_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                    crate::native_output_topology::verify_unchanged_scanout_epoch(
+                        &before,&before_timings,&after,&after_timings)?;
+                    guard()?;
+                    println!("MELANIA_NATIVE_XDG_SHM_REJECTED_PAINT_PINNED_FRONTS=2 first={first} failing={failing}");
+                }
                 let ticket=job.0;
                 let placement=match &job.2 {
                     DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
