@@ -123,6 +123,7 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
         // Allow subpixel USB tablet quantization but never raw physical
         // 90x56 / 150x112, a different origin, or the wrong surface.
         let near=|x:f64,y:f64,u:f64,v:f64|(x-u).abs()<=1.2 && (y-v).abs()<=1.2;
+        let diagnostic=s.bound_absolute_probe.then(||format!("{event:?}"));
         let next=match event {
             wl_pointer::Event::Enter{surface,surface_x:x,surface_y:y,..}=>{
                 let target=slot(&surface);
@@ -175,6 +176,13 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
             },
             _=>None,
         };
+        if s.fractional_pointer_error {
+            if let Some(event)=diagnostic {
+                println!("MELANIA_QEMU_BOUND_ABSOLUTE_UNEXPECTED step={} focus={:?} event={event}",
+                    s.fractional_pointer_step,s.fractional_pointer_focus);
+                let _=std::io::stdout().flush();
+            }
+        }
         if let Some(step)=next {
             s.fractional_pointer_step=step;
             if s.bound_absolute_probe {

@@ -6126,14 +6126,24 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             state.delivered_scroll_frames=state.delivered_scroll_frames.saturating_add(1);
         }
         InputEvent::PointerButton {event} => {
-            if (state.focused.is_none() && !state.multi_window_mode && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) ||
-               state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_err() {
-                return;
+            let device=InputDevice::id(&event.device());
+            let named=state.absolute_output_devices.configured_output(&device).is_some();
+            let confirmed_bound=named && state.confirmed_multihead_pointer_layout.current().is_some();
+            // The first click on an already-confirmed output must not
+            // depend on a pre-existing keyboard focus. Other seat paths keep
+            // their original startup gate.
+            let eligible=!(state.focused.is_none() && !state.multi_window_mode &&
+                !confirmed_bound && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) &&
+                state.lifecycle.input_registry_mut().event(&device).is_ok();
+            let pressed=event.state()==ButtonState::Pressed;
+            let accepted=eligible && state.absolute_output_devices.accept_button(
+                &device,event.button_code(),pressed);
+            if state.absolute_output_names.is_some() {
+                println!("MELANIA_NATIVE_BOUND_ABSOLUTE_BUTTON code={} pressed={pressed} named={named} eligible={eligible} accepted={accepted} at=({:.2},{:.2})",
+                    event.button_code(),state.pointer_position.x,state.pointer_position.y);
+                let _=std::io::stdout().flush();
             }
-            if !state.absolute_output_devices.accept_button(
-                &InputDevice::id(&event.device()),event.button_code(),event.state()==ButtonState::Pressed) {
-                return;
-            }
+            if !accepted {return;}
             match event.state() {
                 ButtonState::Pressed => {state.pointer_buttons_held.insert(event.button_code());},
                 ButtonState::Released => {state.pointer_buttons_held.remove(&event.button_code());},

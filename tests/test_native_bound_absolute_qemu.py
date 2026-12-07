@@ -40,6 +40,8 @@ class BoundTabletProjection(unittest.TestCase):
         guest=(ROOT/"scripts/melania-qemu-native-guest.sh").read_text()
         self.assertIn("MELANIA_QEMU_BOUND_ABSOLUTE_QMP_PROJECTION_PASS=true",host)
         self.assertIn("MELANIA_NATIVE_BOUND_ABSOLUTE_DEVICE=Virtual-2",host)
+        for edge in ("true", "false"):
+            self.assertIn(f"code=272 pressed={edge} named=true eligible=true accepted=true",host)
         self.assertIn("MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_PORTRAIT_270_VISIBLE_PASS=true",host)
         self.assertIn("MELANIA_ABSOLUTE_OUTPUT=Virtual-2",guest)
         self.assertIn("bound_absolute_console_not_restored",guest)

@@ -385,6 +385,8 @@ fi
 if [[ "$guest_arg" == --bound-absolute-only ]]; then
   grep -qxF 'MELANIA_QEMU_BOUND_ABSOLUTE_QMP_PROJECTION_PASS=true' "$observer_log"
   grep -qxF 'MELANIA_NATIVE_BOUND_ABSOLUTE_DEVICE=Virtual-2' "$normalized"
+  grep -qE '^MELANIA_NATIVE_BOUND_ABSOLUTE_BUTTON code=272 pressed=true named=true eligible=true accepted=true ' "$normalized"
+  grep -qE '^MELANIA_NATIVE_BOUND_ABSOLUTE_BUTTON code=272 pressed=false named=true eligible=true accepted=true ' "$normalized"
   grep -qxF 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_PORTRAIT_270_VISIBLE_PASS=true' "$normalized"
 fi
 if [[ "$guest_arg" == --direct-shm-fractional ]]; then
