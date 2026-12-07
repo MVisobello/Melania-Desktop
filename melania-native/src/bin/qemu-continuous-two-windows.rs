@@ -63,6 +63,7 @@ struct Client {
     multihead_mixed_scale:bool,
     multihead_pointer_probe:bool,
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
+    original_membership_outputs:[Option<wl_output::WlOutput>;2],
     paired_origins:Vec<(wl_output::WlOutput,(i32,i32))>,
     paired_done:Vec<(wl_output::WlOutput,(i32,i32,i32),(i32,i32),u32)>,
     output_enters:[u32;2],
@@ -322,8 +323,10 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
                 for (i,key) in [&state.first_surface,&state.second_surface].into_iter().enumerate() {
                     if key.as_ref()==Some(surface) {
                         let valid=if state.multihead_shm {
-                            let expected=if i==0 {(1280,800)} else {(1024,768)};
-                            state.multi_modes.iter().any(|(head,(w,h,_))|head==&output&&(*w,*h)==expected)
+                            // A modeset may precede the first buffered
+                            // callback. Compare the original registered
+                            // output proxy, never its mutable dimensions.
+                            state.original_membership_outputs[i].as_ref()==Some(&output)
                         } else {state.output.as_ref()==Some(&output)};
                         if !valid || state.output_enters[i]!=0 ||
                             state.frame_done_count!=i as u32 || state.buffer_released {
@@ -564,6 +567,15 @@ fn main()->Result<(),Box<dyn Error>> {
         if state.multi_modes.len()!=2 || !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1280,800)) ||
             !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1024,768)) {
             return Err("ordinary XDG client did not see two independent current modes".into());
+        }
+        for (index,expected) in [(1280,800,74994),(1024,768,60004)].into_iter().enumerate() {
+            let origin=if index==0 {0} else {1280};
+            // Mixed scaling can differ in physical layout but the original
+            // first head still starts at zero and the second at its right edge.
+            let (output,_,_,_)=state.paired_done.iter()
+                .find(|(_,mode,pos,_)|*mode==expected && *pos==(origin,0))
+                .ok_or("missing original verified multihead output proxy")?;
+            state.original_membership_outputs[index]=Some(output.clone());
         }
         for (_, (width,height,refresh)) in &state.multi_modes {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size={width}x{height} refresh_millihz={refresh}");

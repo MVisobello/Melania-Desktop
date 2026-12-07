@@ -11,7 +11,8 @@ const POLL:Duration=Duration::from_millis(850);
 struct State {
     active:Option<(u64,Instant)>,
     applying:bool,
-    pending:bool,
+    pending:Option<ModeCommand>,
+    decision:Option<ModeCommand>,
     next_poll:Option<Instant>,
 }
 
@@ -32,15 +33,36 @@ impl State {
     fn generation(&self,now:Instant)->Option<u64> {
         self.active.filter(|(_,end)|*end>now).map(|(id,_)|id)
     }
+
+    fn can_decide(&self,now:Instant)->bool {
+        self.generation(now).is_some() && self.decision.is_none() &&
+            matches!(self.pending,None|Some(ModeCommand::Status))
+    }
+
+    fn choose(&mut self,choice:fn(u64)->ModeCommand,now:Instant)->bool {
+        if !self.can_decide(now) {return false;}
+        self.decision=self.generation(now).map(choice);
+        self.decision.is_some()
+    }
+
+    fn decision_for_current_generation(&mut self,now:Instant)->Option<ModeCommand> {
+        if self.pending.is_some() {return None;}
+        let request=self.decision.take()?;
+        let generation=match request {
+            ModeCommand::Keep(id)|ModeCommand::Revert(id)=>id,
+            ModeCommand::Status=>return None,
+        };
+        (Some(generation)==self.generation(now)).then_some(request)
+    }
 }
 
 type Request=(ModeCommand,Instant);
 type Reply=(ModeCommand,Instant,Option<ModeReply>);
 
 fn enqueue(tx:&SyncSender<Request>,state:&mut State,request:ModeCommand,now:Instant)->bool {
-    if state.pending {return false;}
+    if state.pending.is_some() {return false;}
     if tx.try_send((request,now)).is_err() {return false;}
-    state.pending=true;
+    state.pending=Some(request);
     true
 }
 
@@ -96,11 +118,12 @@ fn append_mode_preview_with(
         button.connect_clicked(move |_|{
             let now=Instant::now();
             let mut state=state.borrow_mut();
-            if let Some(id)=state.generation(now) {
-                if enqueue(&tx,&mut state,choice(id),now) {
-                    if let Some(b)=keep.upgrade(){b.set_sensitive(false);}
-                    if let Some(b)=revert.upgrade(){b.set_sensitive(false);}
+            if state.choose(choice,now) {
+                if let Some(command)=state.decision_for_current_generation(now) {
+                    enqueue(&tx,&mut state,command,now);
                 }
+                if let Some(b)=keep.upgrade(){b.set_sensitive(false);}
+                if let Some(b)=revert.upgrade(){b.set_sensitive(false);}
             }
         });
     }
@@ -114,10 +137,12 @@ fn append_mode_preview_with(
         let now=Instant::now();
         let mut state=state.borrow_mut();
         if let Ok((cmd,started,reply))=reply_rx.try_recv() {
-            state.pending=false;
+            state.pending=None;
             state.next_poll=Some(now+POLL);
             match cmd {
-                ModeCommand::Status=>state.status(reply.unwrap_or(ModeReply::Idle),started,now),
+                ModeCommand::Status=>if let Some(reply)=reply {
+                    state.status(reply,started,now);
+                },
                 _=>{
                     // An accepted Revert is an acknowledgement, NOT proof
                     // that the backend already presented the old mode.
@@ -142,9 +167,13 @@ fn append_mode_preview_with(
         } else {
             banner.set_visible(false);
         }
-        // A STATUS read may be in flight, but never let two decisions race.
-        keep.set_sensitive(visible.is_some() && !state.pending);
-        revert.set_sensitive(visible.is_some() && !state.pending);
+        // Queue one click behind an in-flight status read, recheck its
+        // generation, and send it before any further polling.
+        if let Some(command)=state.decision_for_current_generation(now) {
+            enqueue(&tx,&mut state,command,now);
+        }
+        keep.set_sensitive(state.can_decide(now));
+        revert.set_sensitive(state.can_decide(now));
         if state.next_poll.is_none() ||
             (page.is_mapped() && state.next_poll.is_some_and(|next|now>=next)) {
             enqueue(&tx,&mut state,ModeCommand::Status,now);
@@ -179,6 +208,27 @@ mod tests {
         state.status(ModeReply::Preview{generation:7,remaining_ms:50000},now,now);
         assert!(!state.applying);
         assert_eq!(state.generation(now),Some(7));
+    }
+
+    #[test]
+    fn decision_survives_status_poll_but_never_moves_to_another_generation() {
+        let now=Instant::now();
+        let reply=|generation|ModeReply::Preview{generation,remaining_ms:50000};
+        let mut state=State::default();
+        state.status(reply(7),now,now);
+        state.pending=Some(ModeCommand::Status);
+        assert!(state.choose(ModeCommand::Keep,now));
+        assert!(!state.choose(ModeCommand::Revert,now));
+        assert_eq!(state.decision_for_current_generation(now),None);
+        state.pending=None;
+        state.status(reply(7),now,now);
+        assert_eq!(state.decision_for_current_generation(now),Some(ModeCommand::Keep(7)));
+
+        state.pending=Some(ModeCommand::Status);
+        assert!(state.choose(ModeCommand::Revert,now));
+        state.pending=None;
+        state.status(reply(8),now,now);
+        assert_eq!(state.decision_for_current_generation(now),None);
     }
 
     fn find_button(host:&gtk::Widget,label:&str)->Option<Button> {
