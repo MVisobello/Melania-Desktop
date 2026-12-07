@@ -2045,6 +2045,14 @@ run_native_xdg_multihead_shm_probe() (
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true' "$dir/client.log" &&
     grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true' "$dir/client.log" ||
     fatal 'native_xdg_multihead_missing_independent_output_or_client_receipt'
+  if [[ "$mixed" != 1 ]]; then
+    awk '
+      /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {console=NR; restored++}
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PINNED_CONSOLE_RESTORED=true$/ {pin=NR; pins++}
+      /^MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true$/ {release=NR; releases++}
+      END {exit !(restored>=2 && pins==1 && releases==1 && console<pin && pin<release)}
+    ' "$dir/server.log" || fatal 'native_xdg_multihead_pinned_console_restore_missing'
+  fi
   if [[ "$mixed" != 1 && "$idle" != YES_DISPOSABLE_QEMU ]]; then
   if [[ "$side" == secondary ]]; then
     local expected_connector width height rate extra secondary_connector

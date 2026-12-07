@@ -720,6 +720,11 @@ fn run_active_multi_shm(
         _=>return Err("asynchronous preview is an isolated multihead mode fixture".into()),
     };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    // A session that runs display previews must preserve its console
+    // cohort independently from the per-preview rollback snapshot.
+    let pinned_console=if preview_roundtrip {
+        Some(crate::native_atomic_output_test::QemuPairedModeBaseline::pin(&card)?)
+    } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     if topology.active.len()!=2 || timings.iter().any(|timing|timing.position!=(0,0)) {
         return Err("multihead native SHM worker requires two independent heads with zero-offset CRTC framebuffers".into());
@@ -1027,6 +1032,17 @@ fn run_active_multi_shm(
         if entry.ownership_lost {continue;}
         if let Err(error)=entry.restore() {
             if cleanup.is_none() {cleanup=Some(error);}
+        }
+    }
+    if cleanup.is_none() {
+        if let Some(pinned)=pinned_console {
+            let settled=(||->Result<(),Box<dyn Error>>{
+                guard()?;
+                pinned.verify(&card)?;
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PINNED_CONSOLE_RESTORED=true");
+                Ok(())
+            })();
+            cleanup=settled.err();
         }
     }
     match (work,cleanup) {
