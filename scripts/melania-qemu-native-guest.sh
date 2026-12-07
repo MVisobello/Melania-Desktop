@@ -1934,6 +1934,7 @@ run_native_xdg_multihead_shm_probe() (
       server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
     elif [[ "$half_settlement" == no ]]; then
+      server_environment+=(MELANIA_NATIVE_QEMU_PRESENTATION_CLOCK=YES_DISPOSABLE_QEMU)
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
     fi
   fi
@@ -2421,6 +2422,30 @@ run_native_xdg_multihead_shm_probe() (
         fatal "native_xdg_multihead_high_density_sample_missing_$sequence"
     done
     report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE_PASS=true'
+    if [[ "$half_settlement" == no && "$rotated" == no ]]; then
+      awk '
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=/ {
+          split($2,s,"="); split($3,g,"=");
+          if (seen[s[2]] || (s[2] in kernel && kernel[s[2]]!=g[2])) bad=1
+          kernel[s[2]]=g[2]
+        }
+        /^MELANIA_NATIVE_QEMU_SCENE_RECEIPT / {
+          split($2,e,"="); split($3,s,"="); split($4,g,"="); split($5,t,"=")
+          if (e[2]+0<1 || (epoch && epoch!=e[2]) || s[2]!=total+1 ||
+              g[2]!=kernel[s[2]] || t[2]+0<=timestamp || !$5) bad=1
+          epoch=e[2]; timestamp=t[2]+0; total++; seen[s[2]]=NR
+        }
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=/ {
+          split($1,s,"="); split($2,g,"=")
+          if (!seen[s[2]] || ack[s[2]]++ || kernel[s[2]]!=g[2]) bad=1
+        }
+        END {
+          for (i=1;i<=total;i++) if (ack[i]!=1) bad=1
+          exit !(total>=12 && !bad)
+        }
+      ' "$dir/server.log" || fatal 'native_xdg_monotonic_scene_receipts_did_not_match_kernel'
+      report 'MELANIA_QEMU_NATIVE_VERIFIED_MONOTONIC_SCENE_RECEIPTS=true'
+    fi
     if [[ "$half_settlement" == keep ]]; then
       grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_FRESH=12 uploads=1 bytes=725760' "$dir/server.log" ||
         fatal 'live_mixed_half_turn_missing_dense_physical_raster_after_deadline'

@@ -28,7 +28,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Read-only KMS connector/mode inventory; same drm-rs version as Smithay 0.7.
 drm = "0.14"
 # FD readiness for kernel page-flip completion, without unsafe ioctl or busy polling.
-rustix = { version = "0.38", features = ["event"] }
+rustix = { version = "0.38", features = ["event", "time"] }
 melania-control = { path = "../melania-control" }
 # VM-only clean signal shutdown of the experimental persistent seat + DRM owner.
 signal-hook = "0.3"

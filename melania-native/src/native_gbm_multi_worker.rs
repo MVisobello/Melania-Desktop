@@ -166,6 +166,30 @@ fn acknowledge(stream:&mut UnixStream,identity:FrameIdentity)->io::Result<()> {
     stream.flush()
 }
 
+/// Optional observer clock at a verified ordinary scene barrier. This
+/// measures when the worker *observed* its last required kernel receipt,
+/// not the precise scanout edge and not a client request timestamp.
+struct QemuPresentationClock {
+    previous:Option<(FrameIdentity,u64)>,
+}
+
+impl QemuPresentationClock {
+    fn stamp(&mut self,identity:FrameIdentity)->Result<u64,&'static str> {
+        let clock=rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let seconds=u64::try_from(clock.tv_sec).map_err(|_|"invalid kernel receipt seconds")?;
+        let fraction=u64::try_from(clock.tv_nsec).ok().filter(|ns|*ns<1_000_000_000)
+            .ok_or("invalid kernel receipt nanoseconds")?;
+        let stamp=seconds.checked_mul(1_000_000_000).and_then(|s|s.checked_add(fraction))
+            .ok_or("kernel receipt clock overflow")?;
+        if self.previous.is_some_and(|(previous,ns)|
+            !identity.accepted_after(Some(previous),true) || stamp<=ns) {
+            return Err("nonmonotonic worker presentation receipt");
+        }
+        self.previous=Some((identity,stamp));
+        Ok(stamp)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PreviewUploads {
     textures: usize,
@@ -1093,6 +1117,14 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if preview_preflight=>true,
         _=>return Err("live roundtrip requires the isolated multihead preflight".into()),
     };
+    let mut trace_presentations=match std::env::var("MELANIA_NATIVE_QEMU_PRESENTATION_CLOCK").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if !preview_preflight &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_none()=>
+            Some(QemuPresentationClock{previous:None}),
+        _=>return Err("presentation clock requires ordinary isolated QEMU SHM without preview or XWayland".into()),
+    };
     let asynchronous_preview=match std::env::var("MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip=>true,
@@ -1460,6 +1492,11 @@ fn run_active_multi_shm(
                 }
             }
             if !boundary_only {
+                if let Some(clock)=trace_presentations.as_mut() {
+                    let ns=clock.stamp(identity)?;
+                    println!("MELANIA_NATIVE_QEMU_SCENE_RECEIPT epoch={} sequence={} generation={} monotonic_ns={ns}",
+                        identity.epoch,identity.sequence,identity.generation);
+                }
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
                 acknowledge(&mut stream,identity)?;
                 prior=Some(identity);
@@ -1661,6 +1698,16 @@ mod tests {
         assert!(verify_preview_geometry((542,335),Some(GpuRect{width:360,..rect}),rect,right).is_err());
         let invalid=GpuRect{width:0,..rect};
         assert!(verify_preview_geometry((0,223),Some(invalid),invalid,left).is_err());
+    }
+
+    #[test]
+    fn receipt_clock_rejects_repeated_identity_without_touching_last_receipt() {
+        let mut clock=QemuPresentationClock{previous:None};
+        let identity=FrameIdentity::new(1,1,1);
+        let before=clock.stamp(identity).unwrap();
+        assert!(clock.stamp(identity).is_err());
+        assert_eq!(clock.previous,Some((identity,before)));
+        assert!(clock.stamp(FrameIdentity::new(2,2,2)).is_err());
     }
 
     #[test]
