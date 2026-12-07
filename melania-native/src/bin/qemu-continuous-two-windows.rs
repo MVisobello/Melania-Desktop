@@ -692,7 +692,12 @@ fn main()->Result<(),Box<dyn Error>> {
         return Err("late Settings fixture requires a confirmed primary mode".into());
     }
     let first_candidate=if late_preview {5} else {3};
-    let saved_heads=if paced_mode_preview {
+    let idle_catalog=std::env::var("MELANIA_QEMU_IDLE_CATALOG").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if idle_catalog && (!state.multihead_shm || paced_mode_preview) {
+        return Err("unrequested display fixture requires the ordinary two-head client".into());
+    }
+    let idle_started=Instant::now();
+    let saved_heads=if paced_mode_preview || idle_catalog {
         let find=|mode,origin|state.paired_done.iter()
             .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
             .map(|(head,_,_,count)|(head.clone(),*count)).ok_or("missing original wl_output.done cohort");
@@ -700,6 +705,18 @@ fn main()->Result<(),Box<dyn Error>> {
     } else {None};
     let mut previous_done=saved_heads.as_ref().map(|[a,b]|[a.1,b.1]).unwrap_or_default();
     for index in 1..=12u32 {
+        if idle_catalog && index>1 {
+            std::thread::sleep(Duration::from_millis(900));
+            queue.roundtrip(&mut state)?;
+            let baseline=saved_heads.as_ref().ok_or("missing idle display baseline")?;
+            if state.paired_done.len()!=2 || !baseline.iter().enumerate().all(|(i,(proxy,done))|{
+                let expected=if i==0 {((1280,800,74994),(0,0))} else {((1024,768,60004),(1280,0))};
+                state.paired_done.iter().any(|(output,mode,origin,count)|
+                    output==proxy && (*mode,*origin)==expected && count==done)
+            }) {
+                return Err("idle Settings unexpectedly changed a registered output".into());
+            }
+        }
         // The real Wayland windows remain mapped. Produce frames on
         // both sides of the actual 50s native preview deadline.
         if paced_mode_preview && (4..=11).contains(&index) {
@@ -710,7 +727,7 @@ fn main()->Result<(),Box<dyn Error>> {
             } else {Duration::from_secs(if index==11 {19}else{5})};
             std::thread::sleep(pace);
         }
-        if let Some(heads)=saved_heads.as_ref().filter(|_|index==first_candidate || index==11) {
+        if let Some(heads)=saved_heads.as_ref().filter(|_|paced_mode_preview && (index==first_candidate || index==11)) {
             if late_preview && index==first_candidate {
                 // Both windows already received ordinary ACKs through 4.
                 // Do not submit a new frame until Settings actually changes
@@ -931,6 +948,12 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if state.frame_done_count!=index {
             return Err("duplicate or premature Wayland callback in two-window mode".into());
+        }
+        if idle_catalog && index==12 {
+            if idle_started.elapsed()<Duration::from_secs(8) {
+                return Err("idle display proof did not cross the previous wait limit".into());
+            }
+            println!("MELANIA_QEMU_NATIVE_DISPLAY_IDLE_UNCHANGED_AFTER_12=true");
         }
         if state.verify_output_membership &&
             (state.output_enter_error || state.output_enters!=(if index==1 {[1,0]} else {[1,1]})) {

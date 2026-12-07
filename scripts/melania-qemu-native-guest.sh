@@ -1805,7 +1805,7 @@ PY_DUAL_PREVIEW
 # Host these real Settings widgets in Xvfb; no third toplevel is added to
 # the native worker and the test never substitutes an emulated display IPC.
 probe_two_head_gtk_mode() {
-  local log="$1" side="$2" receipt="$3" late="$4" endpoint='' binary=/mnt/melania-native/melania-gtk-display-fixture
+  local log="$1" side="$2" receipt="$3" late="$4" idle="$5" endpoint='' binary=/mnt/melania-native/melania-gtk-display-fixture
   [[ -x "$binary" ]] || fatal 'gtk_display_fixture_binary_missing'
   for _ in $(seq 1 400); do
     endpoint="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET=//p' "$log" | head -n 1)"
@@ -1815,13 +1815,14 @@ probe_two_head_gtk_mode() {
   [[ -n "$endpoint" && -S "$endpoint" ]] || fatal 'gtk_display_fixture_endpoint_missing'
   MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT="$side" \
-  MELANIA_QEMU_SECONDARY_CHOICE_FILE="$receipt" MELANIA_QEMU_LATE_PREVIEW="$late" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
+  MELANIA_QEMU_SECONDARY_CHOICE_FILE="$receipt" MELANIA_QEMU_LATE_PREVIEW="$late" \
+  MELANIA_QEMU_IDLE_CATALOG="$idle" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
     timeout --signal=TERM --kill-after=3s 30s xvfb-run -a "$binary" --ignored --exact \
       qemu_display_fixture::gtk_settings_keeps_live_native_display --nocapture
 }
 
 run_gtk_display_probe() (
-  local side="$1" late="${2:-no}"
+  local side="$1" late="${2:-no}" idle="${3:-no}" choice=2
   local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
   [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
      "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
@@ -1830,7 +1831,8 @@ run_gtk_display_probe() (
   printf '%s\n' on > "$second/status"
   [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'gtk_display_fixture_second_virtual_output_missing'
-  run_native_xdg_multihead_shm_probe 0 2 gtk "$side" "$late"
+  if [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then choice=0; fi
+  run_native_xdg_multihead_shm_probe 0 "$choice" gtk "$side" "$late" "$idle"
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'gtk_display_fixture_console_not_restored'
   printf '%s\n' detect > "$second/status"
@@ -1839,12 +1841,15 @@ run_gtk_display_probe() (
   if [[ "$late" == YES_DISPOSABLE_QEMU ]]; then
     report 'MELANIA_QEMU_GTK_NATIVE_BOUNDARY_PREVIEW_PASS=true'
   fi
+  if [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then
+    report 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_IDLE_PASS=true'
+  fi
   report 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_PASS=true'
 )
 
 run_native_xdg_multihead_shm_probe() (
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
-  local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" first_candidate=3
+  local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local candidate_size=1024x768 candidate_viewport=2048x768 candidate_seam=1024
   if [[ "$side" == secondary ]]; then
     [[ "$driver" == gtk && "$manual" == 2 && "$mixed" == 0 ]] ||
@@ -1860,6 +1865,11 @@ run_native_xdg_multihead_shm_probe() (
     first_candidate=5
     server_environment+=(MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW=YES_DISPOSABLE_QEMU)
     client_environment+=(MELANIA_QEMU_LATE_PREVIEW=YES_DISPOSABLE_QEMU)
+  elif [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "$driver" == gtk && "$side" == primary && "$manual" == 0 && "$mixed" == 0 ]] ||
+      fatal 'idle_display_catalog_fixture_scope_conflict'
+    server_environment+=(MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW=YES_DISPOSABLE_QEMU)
+    client_environment+=(MELANIA_QEMU_IDLE_CATALOG=YES_DISPOSABLE_QEMU)
   fi
   if [[ "$manual" == 1 ]]; then
     [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_revert_fixture_scope_conflict'
@@ -1880,7 +1890,9 @@ run_native_xdg_multihead_shm_probe() (
   else
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
-    client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW=YES_DISPOSABLE_QEMU)
+    if [[ "$idle" != YES_DISPOSABLE_QEMU ]]; then
+      client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW=YES_DISPOSABLE_QEMU)
+    fi
   fi
   local server=/mnt/melania-native/melania-native
   local client=/mnt/melania-native/melania-two-continuous-client
@@ -1952,8 +1964,9 @@ run_native_xdg_multihead_shm_probe() (
     ((done==1)) || report "${prefix}LOGICAL_COORDS=true"
   else
     if [[ "$driver" == gtk ]]; then
-      [[ "$mode_control" == live-keep ]] || fatal 'gtk_display_invalid_fixture_scope'
-      probe_two_head_gtk_mode "$dir/server.log" "$side" "$secondary_choice" "$late" >"$dir/mode-control.log" 2>&1 &
+      [[ "$mode_control" == live-keep || "$idle" == YES_DISPOSABLE_QEMU ]] ||
+        fatal 'gtk_display_invalid_fixture_scope'
+      probe_two_head_gtk_mode "$dir/server.log" "$side" "$secondary_choice" "$late" "$idle" >"$dir/mode-control.log" 2>&1 &
     else
       [[ "$driver" == ipc ]] || fatal 'native_xdg_multihead_invalid_fixture_driver'
       probe_two_head_private_mode "$dir/server.log" "$mode_control" >"$dir/mode-control.log" 2>&1 &
@@ -1965,9 +1978,19 @@ run_native_xdg_multihead_shm_probe() (
     control_pid=''
     cat "$dir/mode-control.log"
     ((live_code==0 && control_code==0)) || fatal "native_xdg_multihead_live_client_or_control_failed_${live_code}_${control_code}"
-    grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true' "$dir/server.log" ||
+    if [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then
+      grep -Fq 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_IDLE_OBSERVED=true' "$dir/mode-control.log" &&
+        grep -Fqx 'MELANIA_QEMU_NATIVE_DISPLAY_IDLE_UNCHANGED_AFTER_12=true' "$dir/client.log" ||
+        fatal 'gtk_display_idle_catalog_or_wayland_proof_missing'
+      if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_SELECTION|LIVE_MODE_REQUEST_ACCEPTED|LIVE_MODE_CANDIDATE_CRTCS|WAYLAND_MODE)[= ]' "$dir/server.log"; then
+        fatal 'idle_catalog_attempted_a_modeset_without_a_request'
+      fi
+    elif ! grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true' "$dir/server.log"; then
       fatal 'native_xdg_multihead_live_worker_request_missing'
-    if [[ "$driver" == gtk ]]; then
+    fi
+    if [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then
+      :
+    elif [[ "$driver" == gtk ]]; then
       grep -Fq "MELANIA_QEMU_GTK_NATIVE_DISPLAY_SELECTED=$side" "$dir/mode-control.log" &&
       grep -Fqx 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_TRY=true' "$dir/mode-control.log" &&
         grep -Fqx 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEEP=true' "$dir/mode-control.log" ||
@@ -2003,7 +2026,7 @@ run_native_xdg_multihead_shm_probe() (
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true' "$dir/client.log" &&
     grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_TWO_XDG_ROLES=true' "$dir/client.log" ||
     fatal 'native_xdg_multihead_missing_independent_output_or_client_receipt'
-  if [[ "$mixed" != 1 ]]; then
+  if [[ "$mixed" != 1 && "$idle" != YES_DISPOSABLE_QEMU ]]; then
   if [[ "$side" == secondary ]]; then
     local expected_connector width height rate extra secondary_connector
     read -r expected_connector width height rate extra < "$secondary_choice" ||
@@ -2376,7 +2399,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
-      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --dual-output-only ||
+      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
@@ -2402,6 +2425,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_gtk_display_probe secondary
   elif [[ "$1" == --gtk-display-late-only ]]; then
     run_gtk_display_probe primary YES_DISPOSABLE_QEMU
+  elif [[ "$1" == --gtk-display-idle-only ]]; then
+    run_gtk_display_probe primary no YES_DISPOSABLE_QEMU
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
   elif [[ "$1" == --direct-shm-fractional ]]; then

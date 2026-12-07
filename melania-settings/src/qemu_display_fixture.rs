@@ -107,6 +107,17 @@ fn gtk_settings_keeps_live_native_display() {
         spin("the actual chosen display timing is visible", correct_head);
     }
 
+    if std::env::var("MELANIA_QEMU_IDLE_CATALOG").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+        assert_eq!(request(&path, ModeCommand::Status).unwrap(),ModeReply::Idle);
+        assert!(correct_head() && !apply.is_sensitive() && !keep.is_mapped() && !revert.is_mapped());
+        spin("12 ordinary frames present while Settings remains idle", ||
+            saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=12"));
+        assert_eq!(request(&path, ModeCommand::Status).unwrap(),ModeReply::Idle);
+        assert!(!keep.is_mapped() && !revert.is_mapped());
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_IDLE_OBSERVED=true");
+        window.close();
+        return;
+    }
     let rows = model(&mode).unwrap();
     let mut available=Vec::new();
     for index in 0..rows.n_items() {
