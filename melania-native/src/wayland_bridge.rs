@@ -1708,7 +1708,22 @@ impl BridgeState {
     // Keep real protocol button pairs distinct from compositor-only drags.
     fn gpu_client_left_press(&mut self,point:Point<f64,Logical>,time:u32) {
         if self.gpu_forwarded_left.is_some() || self.window_interaction.active_key().is_some() ||
-            self.continuous_inflight.is_some() || self.direct_gpu_pending.is_some() {return;}
+            self.direct_gpu_pending.is_some() {return;}
+        let repaint_pending=self.continuous_inflight.is_some();
+        if repaint_pending {
+            // A GTK redraw or fractional scale update can be in flight
+            // while an already visible X11/XDG role receives focus.
+            // Compare the exact queued and last KMS-confirmed hit, not the
+            // speculative window model or simply the surface count.
+            let stable=self.native_xwayland_shell.is_some() && self.persistent_gpu_resize() &&
+                self.continuous_inflight.as_ref().and_then(|(_,_,details)|
+                    details.as_ref()?.multihead_geometry.as_ref())
+                    .zip(self.confirmed_multihead_pointer_layout.as_ref())
+                    .is_some_and(|(queued,confirmed)|
+                        melania_native::retained_gpu_layout::unchanged_pointer_target(
+                            confirmed,queued,point.x,point.y));
+            if !stable {return;}
+        }
         let Some((surface,origin))=self.pointer_target(point) else{return;};
         if !self.persistent_gpu_resize() && self.continuous_frame_count==18 {
             self.gpu_raise_clicked(point,time);
@@ -1729,11 +1744,18 @@ impl BridgeState {
             self.direct_gpu_selected=self.known_window_surfaces.id_of(&surface);
         }
         let serial=SERIAL_COUNTER.next_serial();
+        let diagnostics=if self.native_xwayland_shell.is_some() &&
+            std::env::var("MELANIA_NATIVE_XWAYLAND_WIRE_TEST").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+            self.known_window_surfaces.id_of(&surface)
+        } else {None};
         self.last_xdg_press=Some((surface.clone(),serial));
         self.gpu_forwarded_left=Some(surface);
         let pointer=self.seat.get_pointer().expect("pointer");
         pointer.button(self,&ButtonEvent{button:0x110,state:ButtonState::Pressed,serial,time});
         pointer.frame(self);
+        if let Some(slot)=diagnostics {
+            println!("MELANIA_NATIVE_XWAYLAND_CLICK_FOCUS slot={slot} pending={repaint_pending}");
+        }
     }
 
     fn gpu_drag_button(&mut self,code:u32,pressed:bool,time:u32) {

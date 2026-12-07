@@ -309,6 +309,34 @@ impl RetainedGpuLayout {
         self.stack.iter().map(|slot|(*slot,self.rects[slot]))
     }
 }
+/// A queued SHM repaint may replace pixels without changing what the
+/// pointer can select. Only that stable, visible role may receive a press
+/// before the pending kernel frame ACK, never a speculative geometry.
+pub fn unchanged_pointer_target(confirmed:&RetainedGpuLayout,pending:&RetainedGpuLayout,
+    x:f64,y:f64)->bool {
+    confirmed.target_at(x,y).is_some_and(|target|pending.target_at(x,y)==Some(target))
+}
+
+#[cfg(test)]
+#[test]
+fn unchanged_pointer_target_accepts_repaint_not_move_hide_or_raise() {
+    let mut before=RetainedGpuLayout::default();
+    before.update_buffer(1,280,180).unwrap();
+    let mut after=before.clone();
+    after.update_buffer(1,280,180).unwrap();
+    assert!(unchanged_pointer_target(&before,&after,225.0,175.0));
+    assert!(!unchanged_pointer_target(&before,&after,10.0,10.0));
+    after.move_to(1,163,120).unwrap();
+    assert!(!unchanged_pointer_target(&before,&after,225.0,175.0));
+    let mut hidden=before.clone();
+    hidden.set_visible(1,false).unwrap();
+    assert!(!unchanged_pointer_target(&before,&hidden,225.0,175.0));
+    let mut covered=before.clone();
+    covered.update_buffer(2,280,180).unwrap();
+    covered.move_to(2,160,120).unwrap();
+    assert!(!unchanged_pointer_target(&before,&covered,225.0,175.0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

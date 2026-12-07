@@ -126,18 +126,28 @@ def main() -> None:
     def ack(mark: str) -> None:
         wait_marker(args.serial, mark, time.monotonic() + 20)
 
-    click_at(0, LEFT_POINT)
-    press(args.qmp, "f6")
+    def focus_then_key(head: int, point: tuple[int, int], slot: int, key: str) -> None:
+        focus_marker=f"MELANIA_NATIVE_XWAYLAND_CLICK_FOCUS slot={slot} pending="
+        # Captures precede the click, not the compositor's input receipt.
+        before=args.serial.read_text(errors="replace").count(focus_marker)
+        click_at(head,point)
+        if args.mixed_scale:
+            deadline=time.monotonic()+15
+            while args.serial.read_text(errors="replace").count(focus_marker)<=before:
+                if time.monotonic()>=deadline:
+                    raise TimeoutError(f"no real click focus for slot {slot} before {key}")
+                time.sleep(.10)
+        press(args.qmp,key)
+
+    focus_then_key(0,LEFT_POINT,1,"f6")
     ack("MELANIA_QEMU_CLIP_X11_COPY_REQUEST=true")
     ack("MELANIA_NATIVE_X11_PLAIN_CLIPBOARD_OFFER_READY=true")
-    click_at(1, right_point)
-    press(args.qmp, "f7")
+    focus_then_key(1,right_point,2,"f7")
     ack("MELANIA_QEMU_CLIP_WAYLAND_PEER_BYTES_VERIFIED=true")
     press(args.qmp, "f6")
     ack("MELANIA_QEMU_CLIP_WAYLAND_COPY_REQUEST=true")
     ack("MELANIA_NATIVE_WAYLAND_PLAIN_CLIPBOARD_OFFER_READY=true")
-    click_at(0, LEFT_POINT)
-    press(args.qmp, "f7")
+    focus_then_key(0,LEFT_POINT,1,"f7")
     ack("MELANIA_QEMU_CLIP_X11_PEER_BYTES_VERIFIED=true")
     press(args.qmp, "f9")
     ack("MELANIA_QEMU_X11_MULTIHEAD_MOVE_ARMED=true")
