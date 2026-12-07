@@ -145,7 +145,15 @@ fn gtk_settings_keeps_live_native_display() {
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_SELECTED={side}");
     mode.set_selected(choice);
     spin("different resolution can be tried", || apply.is_mapped() && apply.is_sensitive());
-    if std::env::var("MELANIA_QEMU_LATE_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+    use melania_control::display_catalog::{self,CatalogCommand,CatalogReply};
+    let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
+    let rearm=late_kind.as_deref()==Ok("REARM_AFTER_REVERT");
+    let old_revision=if rearm {
+        let CatalogReply::Catalog{revision,heads:2}=display_catalog::request(&path,CatalogCommand::List).unwrap()
+            else {panic!("missing original display catalog before Revert");};
+        Some(revision)
+    } else {None};
+    if matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT")) {
         spin("four normal scanouts finish before Settings issues its request", ||
             saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=4 generation=4"));
         println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_REQUEST_AFTER_FOUR_ACKS=true");
@@ -157,6 +165,24 @@ fn gtk_settings_keeps_live_native_display() {
     spin("both confirmation actions plus two active windows", || {
         keep.is_mapped() && keep.is_sensitive() && revert.is_mapped() && saw(LAST_PREVIEW)
     });
+    if let Some(old)=old_revision {
+        revert.emit_clicked();
+        spin("same socket reopens the catalog only after a real restore and repaint", || {
+            std::fs::read_to_string(&log).is_ok_and(|text|text.lines().any(|line|
+                line.starts_with("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_CATALOG_REARMED ")))
+        });
+        let CatalogReply::Catalog{revision,heads:2}=display_catalog::request(&path,CatalogCommand::List).unwrap()
+            else {panic!("missing fresh catalog after verified restore");};
+        assert!(revision>old);
+        assert_eq!(display_catalog::request(&path,CatalogCommand::Head{revision:old,index:0}).unwrap(),
+            CatalogReply::Rejected);
+        assert!(matches!(display_catalog::request(&path,CatalogCommand::Head{revision,index:0}).unwrap(),
+            CatalogReply::Head{revision:seen,..} if seen==revision));
+        assert_eq!(request(&path, ModeCommand::Status).unwrap(),ModeReply::Idle);
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_REARMED=true");
+        window.close();
+        return;
+    }
     keep.emit_clicked();
     const ADOPTED: &str = "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2";
     spin("verified paired adoption closes the Settings confirmation", || {

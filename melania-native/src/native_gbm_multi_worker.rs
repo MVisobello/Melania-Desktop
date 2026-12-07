@@ -25,6 +25,7 @@ pub struct QemuMultiShmReady {
 /// not release the matching stream frame before the bridge consumes it.
 pub struct QemuLiveModeNotice {
     pub epoch:crate::native_presentation_guard::PresentationToken,
+    pub catalog_revision:u64,
     pub restored:bool,
     pub kept:bool,
     pub outputs:Vec<(ScaledOutput,crate::outputs::ExactModeKey)>,
@@ -36,7 +37,7 @@ pub type QemuLiveModeLane=(crate::native_presentation_guard::PresentationToken,
     std::sync::mpsc::SyncSender<QemuLiveModeNotice>);
 
 fn publish_live_mode(
-    lane:&QemuLiveModeLane,
+    lane:&QemuLiveModeLane,catalog_revision:u64,
     receipt:&crate::native_atomic_output_test::LiveModeCohort,
     layout:&crate::output_scale::ScaledDesktopLayout,
     labels:&[(u32,crate::outputs::ExactModeKey)],viewport:GpuViewport,
@@ -49,7 +50,7 @@ fn publish_live_mode(
     }).collect::<Result<Vec<_>,_>>()?;
     let rects=scene.windows().iter().map(|window|(window.id,window.rect)).collect();
     let (observed,ack)=std::sync::mpsc::sync_channel(1);
-    lane.1.try_send(QemuLiveModeNotice{epoch:lane.0,restored,kept,outputs,viewport,rects,observed})
+    lane.1.try_send(QemuLiveModeNotice{epoch:lane.0,catalog_revision,restored,kept,outputs,viewport,rects,observed})
         .map_err(|_|"live Wayland mode notice lane is full or closed")?;
     ack.recv_timeout(Duration::from_secs(2))?;
     Ok(())
@@ -207,6 +208,7 @@ struct PreviewInput<'a> {
 struct ExpiredLivePreview {
     scene:RecoverableLogicalScene,
     last:FrameIdentity,
+    rearm:Option<(u64,PreviewSocket)>,
 }
 
 enum LivePreviewEnd {
@@ -235,7 +237,17 @@ struct LiveModeAdmission {
 
 impl LiveModeAdmission {
     fn open(card:&DrmDeviceFd,presentation:crate::native_presentation_guard::PresentationToken,
-        supported:Vec<FixtureMode>,mut guard:impl FnMut()->Result<(),String>,
+        supported:Vec<FixtureMode>,guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        let endpoint=PreviewSocket::open()?;
+        let ready=Self::with_endpoint(card,presentation,supported,endpoint,guard)?;
+        ready.endpoint.announce_live_timeout_fixture();
+        std::io::stdout().flush()?;
+        Ok(ready)
+    }
+
+    fn with_endpoint(card:&DrmDeviceFd,presentation:crate::native_presentation_guard::PresentationToken,
+        supported:Vec<FixtureMode>,endpoint:PreviewSocket,mut guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         use crate::{native_display_catalog::NativeDisplayCatalog,native_mode_preview::ModePreviewEpoch};
         use melania_control::display_catalog::{CatalogCommand,CatalogReply};
@@ -245,9 +257,6 @@ impl LiveModeAdmission {
         let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
             return Err("live worker did not acquire a valid two-head catalog".into());
         };
-        let endpoint=PreviewSocket::open()?;
-        endpoint.announce_live_timeout_fixture();
-        std::io::stdout().flush()?;
         Ok(Self{endpoint,catalog,epoch,supported,revision})
     }
 
@@ -428,7 +437,7 @@ fn preflight_qemu_live_scene(
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
             card,&targets,&desired,&candidate_slots,&mut guard,|lease,verify_fronts,deadline,receipt|{
                 lease()?;
-                publish_live_mode(lane,receipt,&layout,&labels,viewport,&candidate,false,false)?;
+                publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&candidate,false,false)?;
                 lease()?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true");
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_SWAPCHAIN_SLOTS={slots_per_head}");
@@ -533,7 +542,7 @@ fn preflight_qemu_live_scene(
                     if !adopted.verify_quiescent_topology()? || !adopted.dirty_outputs().is_empty() {
                         return Err("kept dispatcher did not finish its initialization repaint".into());
                     }
-                    publish_live_mode(lane,receipt,&layout,&labels,viewport,&updated,false,true)?;
+                    publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&updated,false,true)?;
                     lease()?;
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2");
                     // From now on the regular SHM presenter owns this
@@ -612,7 +621,7 @@ fn preflight_qemu_live_scene(
                     outcome=LivePreviewEnd::KeptUntilSessionExit;
                     return Ok((fronts,LiveModeRevert::KeptUntilSessionExit(accepted)));
                 }
-                outcome=LivePreviewEnd::Restored(ExpiredLivePreview{scene:updated.restore_mode_geometry(live)?,last});
+                outcome=LivePreviewEnd::Restored(ExpiredLivePreview{scene:updated.restore_mode_geometry(live)?,last,rearm:None});
                 let reason=match requested.get() {
                     None=>LiveModeRevert::Expired,
                     Some(LiveModeChoice::Revert(at))=>LiveModeRevert::Requested(at),
@@ -620,7 +629,7 @@ fn preflight_qemu_live_scene(
                 };
                 Ok((fronts,reason))
             },|receipt|{
-                publish_live_mode(lane,receipt,current,&original_labels,original_viewport,live,true,false)?;
+                publish_live_mode(lane,generation,receipt,current,&original_labels,original_viewport,live,true,false)?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true");
                 Ok(())
             }) {
@@ -638,6 +647,11 @@ fn preflight_qemu_live_scene(
                 std::mem::forget(resources);
             }
             return Err(error);
+        }
+        if !ack_pending {
+            if let LivePreviewEnd::Restored(restored)=&mut outcome {
+                restored.rearm=Some((generation,preview_socket));
+            }
         }
     }
     guard()?;
@@ -977,6 +991,17 @@ fn run_active_multi_shm(
                         return Err("restored live scene never settled".into());
                     }
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2");
+                    if let Some((old_revision,endpoint))=expired.rearm {
+                        let fixture=qemu_fixture_modes(&card,&mut guard)?;
+                        let next=LiveModeAdmission::with_endpoint(&card,mode_lane.0,
+                            fixture.supported,endpoint,&mut guard)?;
+                        if next.revision<=old_revision {
+                            return Err("display catalog revision was reused after restore".into());
+                        }
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_CATALOG_REARMED old={} new={}",
+                            old_revision,next.revision);
+                        admission=Some(next);
+                    }
                     prior=Some(expired.last);
                     continue;
                 }

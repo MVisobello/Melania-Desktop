@@ -687,9 +687,12 @@ fn main()->Result<(),Box<dyn Error>> {
     if preview_secondary && !manual_mode_keep {
         return Err("secondary fixture requires the paced confirmed mode".into());
     }
-    let late_preview=std::env::var("MELANIA_QEMU_LATE_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU");
-    if late_preview && (!manual_mode_keep || preview_secondary) {
-        return Err("late Settings fixture requires a confirmed primary mode".into());
+    let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
+    let late_preview=matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
+    if late_preview && (preview_secondary ||
+        (late_kind.as_deref()==Ok("REARM_AFTER_REVERT") && !manual_mode_revert) ||
+        (late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") && !manual_mode_keep)) {
+        return Err("late Settings fixture requires the declared primary mode decision".into());
     }
     let first_candidate=if late_preview {5} else {3};
     let idle_catalog=std::env::var("MELANIA_QEMU_IDLE_CATALOG").as_deref()==Ok("YES_DISPOSABLE_QEMU");
