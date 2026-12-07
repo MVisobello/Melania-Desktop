@@ -103,6 +103,20 @@ impl NativeOutputMembership {
         Ok(())
     }
 
+    /// Only call in a compositor that can import the hinted transform.
+    /// The caller has already confirmed the KMS scene and updated the
+    /// output's advertised transform. Leave offscreen preferences alone.
+    pub fn refresh_confirmed_buffer_hints(&self,surface:&WlSurface)->Result<(),&'static str> {
+        if !surface.is_alive() || surface.version()<6 {return Ok(());}
+        let route=self.assignment(surface).ok_or("surface has no verified output assignment")?;
+        if let Some((id,_))=route.preferred {
+            let output=self.outputs.get(&id).ok_or("preferred output is no longer registered")?;
+            with_states(surface,|states|smithay::wayland::compositor::send_surface_state(
+                surface,states,output.current_scale().integer_scale(),output.current_transform()));
+        }
+        Ok(())
+    }
+
     pub fn retire_surface(&mut self,surface:&WlSurface)->Result<(),&'static str> {
         if let Some(index)=self.surfaces.iter().position(|(role,_)|role==surface) {
             // A destroyed resource cannot receive leave. A retired xdg role
@@ -250,6 +264,7 @@ mod probe {
     #[derive(Default)]
     struct WireClient {
         compositor:Option<wl_compositor::WlCompositor>,
+        v6_hints:bool,
         manager:Option<manager::WpFractionalScaleManagerV1>,
         viewporter:Option<wp_viewporter::WpViewporter>,
         shm:Option<wl_shm::WlShm>,
@@ -277,12 +292,13 @@ mod probe {
     }
 
     #[derive(Debug,PartialEq,Eq)]
-    enum WireEvent{Enter(u32),Leave(u32),Preferred(u32),Removed(u32)}
+    enum WireEvent{Enter(u32),Leave(u32),Preferred(u32),Removed(u32),
+        BufferScale(i32),BufferTransform(wl_output::Transform)}
     impl Dispatch<wl_registry::WlRegistry,()> for WireClient {
         fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
             if let wl_registry::Event::Global{name,interface,version}=e {
                 match interface.as_str() {
-                    "wl_compositor"=>s.compositor=Some(r.bind(name,version.min(4),q,())),
+                    "wl_compositor"=>s.compositor=Some(r.bind(name,version.min(if s.v6_hints {6}else{4}),q,())),
                     "wp_fractional_scale_manager_v1"=>s.manager=Some(r.bind(name,1,q,())),
                     "wp_viewporter"=>s.viewporter=Some(r.bind(name,1,q,())),
                     "wl_shm"=>s.shm=Some(r.bind(name,1,q,())),
@@ -337,6 +353,9 @@ mod probe {
             let event=match e {
                 wl_surface::Event::Enter{output}=>WireEvent::Enter(id(&output)),
                 wl_surface::Event::Leave{output}=>WireEvent::Leave(id(&output)),
+                wl_surface::Event::PreferredBufferScale{factor}=>WireEvent::BufferScale(factor),
+                wl_surface::Event::PreferredBufferTransform{transform:wayland_client::WEnum::Value(value)}=>
+                    WireEvent::BufferTransform(value),
                 _=>return,
             };
             s.events.push(event);
@@ -716,6 +735,80 @@ mod probe {
         }
 
         pub fn restored(&self)->bool {self.withdrawn && self.reconnected && self.scale120==180 && self.redraws==2}
+    }
+
+    #[test]
+    fn native_surface_buffer_hints_follow_one_verified_global_and_deduplicate() {
+        use smithay::utils::Transform;
+        let (socket,client_socket)=UnixStream::pair().unwrap();
+        let (ctrl,commands)=mpsc::channel::<Option<Transform>>();
+        let (ack,responses)=mpsc::channel();
+        let server=thread::spawn(move || {
+            let mut display=Display::<Server>::new().unwrap();
+            let mut handle=display.handle();
+            let mut state=Server {
+                compositor:CompositorState::new_v6::<Server>(&handle),
+                _manager:FractionalScaleManagerState::new::<Server>(&handle),
+                _viewporter:ViewporterState::new::<Server>(&handle),
+                shm:ShmState::new::<Server>(&handle,Vec::new()),
+                surface:None,commits:Vec::new(),capture:false,captured:None,failed:false,
+            };
+            let output=Output::new("MELANIA-SCALE-43".into(),PhysicalProperties{
+                size:(0,0).into(),subpixel:Subpixel::Unknown,make:"Melania".into(),model:"Test".into(),
+            });
+            let mode=Mode{size:(1024,768).into(),refresh:60004};
+            output.change_current_state(Some(mode),None,Some(Scale::Fractional(1.5)),Some((0,0).into()));
+            output.create_global::<Server>(&handle);
+            let mut membership=NativeOutputMembership::default();
+            membership.register(43,output.clone()).unwrap();
+            handle.insert_client(socket,Arc::new(ClientState::default())).unwrap();
+            let until=Instant::now()+Duration::from_secs(8);
+            while Instant::now()<until {
+                display.dispatch_clients(&mut state).unwrap();
+                match commands.try_recv() {
+                    Ok(Some(transform))=>{
+                        let role=state.surface.as_ref().unwrap();
+                        output.change_current_state(None,Some(transform),None,None);
+                        if membership.assignment(role).is_none() {
+                            membership.publish_confirmed(role,SurfaceOutputAssignment{
+                                entered:vec![43],preferred:Some((43,OutputScale120::new(180).unwrap())),
+                            }).unwrap();
+                        }
+                        membership.refresh_confirmed_buffer_hints(role).unwrap();
+                        display.flush_clients().unwrap();
+                        ack.send(()).unwrap();
+                    }
+                    Ok(None)|Err(mpsc::TryRecvError::Disconnected)=>return,
+                    Err(mpsc::TryRecvError::Empty)=>{},
+                }
+                display.flush_clients().unwrap();
+                thread::sleep(Duration::from_millis(2));
+            }
+            panic!("native buffer hint test expired");
+        });
+        let conn=Connection::from_socket(client_socket).unwrap();
+        let mut queue=conn.new_event_queue();
+        let q=queue.handle();
+        let _registry=conn.display().get_registry(&q,());
+        let mut client=WireClient{v6_hints:true,..WireClient::default()};
+        queue.roundtrip(&mut client).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        let _role=client.compositor.as_ref().unwrap().create_surface(&q,());
+        queue.roundtrip(&mut client).unwrap();
+        assert!(client.events.is_empty());
+        use WireEvent::{Enter,BufferScale,BufferTransform};
+        for (transform,wanted) in [
+            (Transform::_270,vec![Enter(43),BufferScale(2),BufferTransform(wl_output::Transform::_270)]),
+            (Transform::_270,vec![]),
+            (Transform::Normal,vec![BufferTransform(wl_output::Transform::Normal)]),
+        ] {
+            ctrl.send(Some(transform)).unwrap();
+            responses.recv_timeout(Duration::from_secs(2)).unwrap();
+            queue.roundtrip(&mut client).unwrap();
+            assert_eq!(std::mem::take(&mut client.events),wanted);
+        }
+        ctrl.send(None).unwrap();
+        server.join().unwrap();
     }
 
     #[cfg(test)]

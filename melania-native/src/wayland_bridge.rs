@@ -674,6 +674,9 @@ impl BridgeState {
         let preferred=update.assignment.preferred;
         let heads=update.assignment.entered.len();
         self.presented_output_membership.publish_confirmed(&update.role,update.assignment)?;
+        if self.multihead_fractional_qemu.is_some() {
+            self.presented_output_membership.refresh_confirmed_buffer_hints(&update.role)?;
+        }
         let slot=update.slot;
         println!("MELANIA_NATIVE_DIRECT_SHM_MEMBERSHIP_ACK slot={slot} heads={heads}");
         if update.first {
@@ -6844,6 +6847,7 @@ impl LiveMultiModeBridge {
         let before=state.verified_shm_outputs.replace(next).expect("current layout validated");
         let before_scene=std::mem::replace(&mut state.direct_gpu_layout,staged);
         state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
+        let hint_roles=if state.multihead_fractional_qemu.is_some() {roles.clone()} else {Vec::new()};
         if notice.restored {self.saved.take();}
         else {self.saved=Some(SavedLiveWaylandMode{outputs:before,scene:before_scene,roles,
             candidate:notice.outputs.clone()});}
@@ -6851,6 +6855,9 @@ impl LiveMultiModeBridge {
         for (output,mode,location,transform) in updates {
             let changed_transform=(output.current_transform()!=transform).then_some(transform);
             output.change_current_state(Some(mode),changed_transform,None,Some(location.into()));
+        }
+        for role in &hint_roles {
+            state.presented_output_membership.refresh_confirmed_buffer_hints(role)?;
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE={} viewport={}x{}",
             if notice.restored {"restored"} else {"candidate"},width,height);
@@ -7172,9 +7179,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         SessionLockManagerState::new::<BridgeState,_>(&handle,move|client|{
             client.get_data::<BridgeClientState>().is_some_and(|data|data.kernel_peer_pid==Some(pid))
         }));
+    let qemu_client_buffer_hints=match std::env::var("MELANIA_NATIVE_QEMU_CLIENT_BUFFER_HINTS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("v6 buffer hints require explicitly isolated mixed-density SHM".into()),
+    };
     let mut state=BridgeState{
         qemu_wake_frame:None,
-        compositor:CompositorState::new::<BridgeState>(&handle),
+        compositor:if qemu_client_buffer_hints {CompositorState::new_v6::<BridgeState>(&handle)}
+            else {CompositorState::new::<BridgeState>(&handle)},
         native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
         native_x11_clipboard_revision:0,native_x11_clipboard_offer:None,
         native_wayland_clipboard:None,native_x11_roles:Vec::new(),
@@ -7945,6 +7958,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     }
     if xwayland_multihead && !multihead_shm {
         return Err("native multihead XWayland cannot fall back to another presenter".into());
+    }
+    if qemu_client_buffer_hints && !multihead_shm {
+        return Err("v6 buffer hints require the verified persistent mixed SHM backend".into());
     }
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
