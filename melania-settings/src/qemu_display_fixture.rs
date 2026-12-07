@@ -251,16 +251,27 @@ fn gtk_settings_keeps_live_native_display() {
             let refresh=button("Aggiorna monitor");
             spin("frame 7 confirms continued rendering before a second selection",||
                 refresh.is_sensitive() && saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=7 generation=7"));
+            let previous_heads=head.model().expect("previous monitor model");
             refresh.emit_clicked();
-            spin("refreshed kept display catalog is visible",loaded);
+            spin("refreshed kept display catalog replaces the old GTK model",||
+                loaded() && head.model().is_some_and(|new|new!=previous_heads));
             let labels=model(&head).unwrap();
             let index=(0..labels.n_items()).find(|index|labels.string(*index).is_some_and(|label|
                 label.rsplit_once(' ').and_then(|(_,id)|id.parse::<u32>().ok())
                     .is_some_and(|id|Some(id)!=kept_connector))).expect("original secondary connector after Keep");
-            head.set_selected(index);
-            spin("secondary monitor timing is visible",||loaded() && model(&mode)
+            let previous_modes=mode.model().expect("previous connector's timing model");
+            if head.selected()!=index {
+                head.set_selected(index);
+                assert!(!mode.is_sensitive() && !apply.is_sensitive(),
+                    "a new monitor must immediately disable the old connector's rows");
+                spin("secondary monitor timing replaces the old connector's GTK rows",||
+                    head.selected()==index && loaded() &&
+                    mode.model().is_some_and(|new|new!=previous_modes));
+            }
+            spin("refreshed secondary current timing is selected",||loaded() && model(&mode)
                 .and_then(|m|m.string(mode.selected()))
                 .is_some_and(|label|label.starts_with("1024 × 768 · ") && label.ends_with("(attuale)")));
+            println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_SECOND_HEAD_ROWS_READY=true");
             let rows=model(&mode).unwrap();
             let (index,w,h,rate)=(0..rows.n_items()).filter_map(|index| {
                 let row=rows.string(index)?;

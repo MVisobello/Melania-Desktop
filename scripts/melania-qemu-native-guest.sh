@@ -2085,6 +2085,7 @@ run_native_xdg_multihead_shm_probe() (
        "$width" =~ ^[1-9][0-9]+$ && "$height" =~ ^[1-9][0-9]+$ && "$rate" =~ ^[1-9][0-9]*$ ]] ||
       fatal 'kept_followup_second_head_choice_invalid'
     grep -Fqx "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_SELECTION connector=$connector size=${width}x${height} refresh_millihz=$rate" "$dir/server.log" &&
+      grep -Fqx 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_SECOND_HEAD_ROWS_READY=true' "$dir/mode-control.log" &&
       grep -Fqx 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEPT_SECOND_REVERT=true' "$dir/mode-control.log" ||
       fatal 'kept_followup_the_exact_second_gtk_choice_was_not_reverted'
     for sequence in 7 8 11; do
