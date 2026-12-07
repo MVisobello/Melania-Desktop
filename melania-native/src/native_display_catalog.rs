@@ -43,23 +43,26 @@ pub(crate) enum RenderedOrientation {
     #[default]
     UnrotatedOnly,
     HalfTurnCapable { inverted: bool },
+    /// The caller has explicitly admitted the disposable mixed-density
+    /// portrait renderer on this exact connector.
+    PortraitCapable { current: Orientation },
 }
 
 impl RenderedOrientation {
     pub(crate) fn current(self) -> Orientation {
         match self {
             Self::HalfTurnCapable { inverted: true } => Orientation::Degrees180,
+            Self::PortraitCapable { current } => current,
             _ => Orientation::Normal,
         }
     }
 
-    fn mask(self) -> u8 {
-        Orientation::Normal.bit()
-            | if matches!(self, Self::HalfTurnCapable { .. }) {
-                Orientation::Degrees180.bit()
-            } else {
-                0
-            }
+    pub(crate) fn mask(self) -> u8 {
+        Orientation::Normal.bit() | match self {
+            Self::UnrotatedOnly=>0,
+            Self::HalfTurnCapable{..}=>Orientation::Degrees180.bit(),
+            Self::PortraitCapable{..}=>Orientation::Degrees90.bit()|Orientation::Degrees270.bit(),
+        }
     }
 
     fn classify(self, same_timing: bool, requested: Orientation) -> Option<DisplayDelta> {
@@ -68,7 +71,7 @@ impl RenderedOrientation {
         }
         match (same_timing, requested == self.current()) {
             (false, true) => Some(DisplayDelta::Timing),
-            (true, false) => Some(DisplayDelta::SoftwareHalfTurn {
+            (true, false) => Some(DisplayDelta::SoftwareOrientation {
                 from: self.current(),
                 to: requested,
             }),
@@ -82,7 +85,7 @@ impl RenderedOrientation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DisplayDelta {
     Timing,
-    SoftwareHalfTurn { from: Orientation, to: Orientation },
+    SoftwareOrientation { from: Orientation, to: Orientation },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,10 +132,10 @@ impl NativeDisplayCatalog {
     }
 
     /// The caller must own the verified renderer and its current transform.
-    /// Keep the optional half-turn bound to exactly one physical connector;
-    /// a stale ID cannot silently fall back to another head.
+    /// Keep the optional software orientation bound to a single exact
+    /// connector; a stale ID cannot silently fall back to another head.
     pub(crate) fn inspect_with_rendered_orientation(
-        card:&DrmDeviceFd,epoch:ModePreviewEpoch,half_turn:Option<(connector::Handle,bool)>,
+        card:&DrmDeviceFd,epoch:ModePreviewEpoch,rotation:Option<(connector::Handle,RenderedOrientation)>,
         mut guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         guard()?;
@@ -141,7 +144,8 @@ impl NativeDisplayCatalog {
         if topology.active.is_empty() || topology.active.len()>usize::from(MAX_HEADS) {
             return Err("unsupported active connector inventory for Settings".into());
         }
-        if half_turn.is_some_and(|(id,_)|!topology.active.iter().any(|route|route.connector==id)) {
+        if rotation.is_some_and(|(id,rendered)|
+            !topology.active.iter().any(|route|route.connector==id) || rendered.mask()&rendered.current().bit()==0) {
             return Err("software orientation renderer no longer owns its original connector".into());
         }
         let mut heads=Vec::new();
@@ -161,8 +165,8 @@ impl NativeDisplayCatalog {
             let mode=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing current CRTC timing")?;
             let current=candidates.iter().position(|candidate|candidate.timing==mode.mode)
                 .ok_or("current timing is absent or ambiguous in display catalog")?;
-            let rendered=match half_turn {
-                Some((id,inverted)) if id==route.connector => RenderedOrientation::HalfTurnCapable{inverted},
+            let rendered=match rotation {
+                Some((id,rendered)) if id==route.connector => rendered,
                 _=>RenderedOrientation::UnrotatedOnly,
             };
             heads.push(Head{id:route.connector,current:u8::try_from(current)?,modes:candidates,rendered});
@@ -297,9 +301,9 @@ mod tests {
         assert_eq!(upright.mask(),Normal.bit()|Degrees180.bit());
         assert_eq!(inverted.current(),Degrees180);
         assert_eq!(upright.classify(true,Degrees180),
-            Some(DisplayDelta::SoftwareHalfTurn{from:Normal,to:Degrees180}));
+            Some(DisplayDelta::SoftwareOrientation{from:Normal,to:Degrees180}));
         assert_eq!(inverted.classify(true,Normal),
-            Some(DisplayDelta::SoftwareHalfTurn{from:Degrees180,to:Normal}));
+            Some(DisplayDelta::SoftwareOrientation{from:Degrees180,to:Normal}));
         assert_eq!(inverted.classify(false,Degrees180),Some(DisplayDelta::Timing));
         assert_eq!(upright.classify(false,Degrees180),None);
         assert_eq!(inverted.classify(false,Normal),None);
@@ -309,6 +313,20 @@ mod tests {
         }
         assert_eq!(upright.classify(true,Normal),None);
         assert_eq!(inverted.classify(true,Degrees180),None);
+    }
+
+    #[test]
+    fn portrait_choices_pin_one_timing_and_never_admit_a_combined_change() {
+        use Orientation::*;
+        let upright=RenderedOrientation::PortraitCapable{current:Normal};
+        let portrait=RenderedOrientation::PortraitCapable{current:Degrees90};
+        assert_eq!(upright.mask(),Normal.bit()|Degrees90.bit()|Degrees270.bit());
+        assert_eq!(upright.classify(true,Degrees90),Some(DisplayDelta::SoftwareOrientation{from:Normal,to:Degrees90}));
+        assert_eq!(portrait.classify(true,Degrees270),Some(DisplayDelta::SoftwareOrientation{from:Degrees90,to:Degrees270}));
+        assert_eq!(portrait.classify(true,Normal),Some(DisplayDelta::SoftwareOrientation{from:Degrees90,to:Normal}));
+        assert_eq!(portrait.classify(false,Degrees270),None);
+        assert_eq!(portrait.classify(true,Degrees180),None);
+        assert_eq!(portrait.classify(true,Degrees90),None);
     }
 
     #[test]
