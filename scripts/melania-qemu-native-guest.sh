@@ -2236,19 +2236,26 @@ run_native_xdg_multihead_shm_probe() (
     awk '
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_VISIBLE / {
         split($2,s,"="); split($3,c,"="); split($4,f,"=")
-        if (s[2]%2 || !c[2] || !f[2] || expected[s[2]]) bad=1
+        if (s[2]<2 || s[2]>12 || s[2]%2 || !c[2] || !f[2] ||
+            expected[s[2]] || (right && right!=c[2])) bad=1
+        right=c[2]
         expected[s[2]]=c[2] ":" f[2]; rotated[s[2]]=NR; total++
       }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT / {
         split($2,s,"="); split($4,c,"="); split($6,f,"=")
-        if (s[2]%2==0) {
-          if (expected[s[2]]!=c[2] ":" f[2] || rotated[s[2]]>=NR) bad=1
+        if (s[2]>=2 && s[2]<=12 && s[2]%2==0) {
+          if (expected[s[2]]!=(c[2] ":" f[2]) || rotated[s[2]]>=NR) bad=1
           seen[s[2]]++
+        } else if (s[2]==14) {
+          # The second window has closed by frame 14. It must repaint
+          # the same right CRTC but has no remaining client pixel to sample.
+          if (c[2]!=right || !f[2] || NR<=rotated[12]) bad=1
+          withdrawal++
         }
       }
       END {
         for (i=2;i<=12;i+=2) if (seen[i]!=1) bad=1
-        exit !(total==6 && !bad)
+        exit !(total==6 && withdrawal==1 && !bad)
       }
     ' "$dir/server.log" || fatal 'rotated_right_framebuffers_not_presented_to_owned_output'
     report 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_ROTATED_RIGHT_VISIBLE_PASS=true'
