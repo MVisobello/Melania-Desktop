@@ -8,29 +8,33 @@ use crate::{
     native_output_dispatch::NativeMultiOutputFlips,
     native_persistent_frame_receive::{FrameBoundary,PersistentFrameRead,MAX_PARTIAL_FRAME_TIME},
     native_shm_multi_presenter::NativeShmMultiPresenter,
-    output_scale::ScaledOutput,
+    output_scale::{ScaledOutput,ScanoutProjection},
     outputs::ActiveOutputModes,
     retained_gpu_layout::{GpuViewport,RecoverableLogicalScene,RecoverableLogicalWindow,RetainedGpuLayout},
 };
 use rustix::event::{poll,PollFd,PollFlags};
 use std::io;
 use crate::{
-    native_display_catalog::{DisplayDelta,SelectedDisplay},
+    native_display_catalog::{DisplayDelta,RenderedOrientation,SelectedDisplay},
     native_mode_preview::OutputOrientation,
 };
 use melania_control::display_catalog::Orientation;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct HalfTurnHead { connector:connector::Handle, inverted:bool, fractional:bool }
+struct SoftwareRotationHead {connector:connector::Handle,rendered:RenderedOrientation,fractional:bool}
 
-fn render_orientation(half:Option<HalfTurnHead>,connector:u32)->OutputOrientation {
-    if half.is_some_and(|head|head.inverted && u32::from(head.connector)==connector) {
-        OutputOrientation::Degrees180
-    } else {
-        OutputOrientation::Normal
+fn render_orientation(rotation:Option<SoftwareRotationHead>,connector:u32)->OutputOrientation {
+    use OutputOrientation::*;
+    match rotation.filter(|head|u32::from(head.connector)==connector)
+        .map_or(Orientation::Normal,|head|head.rendered.current()) {
+        Orientation::Normal=>Normal,
+        Orientation::Degrees90=>Degrees90,
+        Orientation::Degrees180=>Degrees180,
+        Orientation::Degrees270=>Degrees270,
     }
 }
 
+/// Exact raw connector geometry, timing, and separate software orientation.
 pub type QemuVerifiedOutput=(ScaledOutput,crate::outputs::ExactModeKey,OutputOrientation);
 
 pub struct QemuMultiShmReady {
@@ -38,6 +42,7 @@ pub struct QemuMultiShmReady {
     pub modes:ActiveOutputModes,
     pub viewport:GpuViewport,
     pub live_half_turn_connector:Option<u32>,
+    pub live_portrait_connector:Option<u32>,
 }
 
 /// One verified change to the same two Wayland globals. The worker does
@@ -61,12 +66,16 @@ fn publish_live_mode(
     receipt:&crate::native_atomic_output_test::LiveModeCohort,
     layout:&crate::output_scale::ScaledDesktopLayout,
     labels:&[(u32,crate::outputs::ExactModeKey)],viewport:GpuViewport,
-    scene:&RecoverableLogicalScene,half:Option<HalfTurnHead>,restored:bool,kept:bool,rearm_after_keep:bool,
+    scene:&RecoverableLogicalScene,half:Option<SoftwareRotationHead>,restored:bool,kept:bool,rearm_after_keep:bool,
 )->Result<(),Box<dyn Error>> {
     receipt.verify_layout(layout,labels)?;
-    let outputs=layout.outputs().iter().map(|head|{
+    let outputs=layout.projections().iter().map(|mapping|{
+        let head=mapping.native_head();
         let key=labels.iter().find(|(id,_)|*id==head.id).ok_or("missing verified head mode")?.1;
-        Ok::<_,&str>((*head,key,render_orientation(half,head.id)))
+        if mapping.orientation()!=render_orientation(half,head.id) {
+            return Err("display notice disagrees with the verified renderer projection");
+        }
+        Ok::<_,&str>((head,key,mapping.orientation()))
     }).collect::<Result<Vec<_>,_>>()?;
     let rects=scene.windows().iter().map(|window|(window.id,window.rect)).collect();
     let (observed,ack)=std::sync::mpsc::sync_channel(1);
@@ -226,8 +235,10 @@ struct QemuPreviewPainter {
 
 fn paint_qemu_mode_probe(
     painter:&mut QemuPreviewPainter,buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
-    scene:&RecoverableLogicalScene,out:ScaledOutput,half:Option<HalfTurnHead>,verify_sample:bool,
+    scene:&RecoverableLogicalScene,mapping:ScanoutProjection,
+    verify_opposite:bool,verify_sample:bool,
 )->Result<PreviewUploads,Box<dyn Error>> {
+    let out=mapping.native_head();
     let QemuPreviewPainter{cache,renderer:painter}=painter;
     let uploads=cache.synchronize(scene,|window|{
         let image=window.pixels();
@@ -244,16 +255,10 @@ fn paint_qemu_mode_probe(
     let mut target=painter.bind(buffer)?;
     let mut frame=painter.render(&mut target,size.into(),Transform::Normal)?;
     frame.clear(Color32F::new(0.08,0.12,0.18,1.0),&[Rectangle::from_size(size.into())])?;
-    let orientation=render_orientation(half,out.id);
-    if orientation==OutputOrientation::Normal {
-        draw_logical_output_scene(&mut frame,out,&windows)?;
-    } else {
-        draw_oriented_logical_output_scene(&mut frame,out,orientation,&windows)?;
-    }
+    draw_oriented_logical_output_scene(&mut frame,out,mapping.orientation(),&windows)?;
     frame.finish()?.wait()?;
     if !verify_sample {return Ok(uploads);}
-    verify_qemu_preview_sample(painter,scene,out,orientation,
-        half.is_some_and(|head|u32::from(head.connector)==out.id))?;
+    verify_qemu_preview_sample(painter,scene,out,mapping.orientation(),verify_opposite)?;
     Ok(uploads)
 }
 
@@ -393,7 +398,7 @@ fn inspect_fresh_preview_shm<'a>(
 }
 
 type QemuHeadSlots=Vec<(connector::Handle,[framebuffer::Handle;2])>;
-type KeptDraw<'card>=Box<dyn FnMut(&RecoverableLogicalScene,ScaledOutput,framebuffer::Handle,bool)
+type KeptDraw<'card>=Box<dyn FnMut(&RecoverableLogicalScene,ScanoutProjection,framebuffer::Handle,bool)
     ->Result<PreviewUploads,String>+'card>;
 
 struct KeptLivePreview<'card> {
@@ -402,7 +407,7 @@ struct KeptLivePreview<'card> {
     viewport:GpuViewport,
     draw:KeptDraw<'card>,
     endpoint:Option<PreviewSocket>,
-    half:Option<HalfTurnHead>,
+    half:Option<SoftwareRotationHead>,
     revision:u64,
     deadline:Instant,
     accepted:Instant,
@@ -427,7 +432,7 @@ impl KeptFrameState<'_> {
         slots:&[(connector::Handle,[framebuffer::Handle;2])],deadline:Instant,
         mut lease:impl FnMut()->Result<(),String>,
         mut control:impl FnMut()->io::Result<Option<C>>,
-        mut draw:impl FnMut(&RecoverableLogicalScene,ScaledOutput,framebuffer::Handle,bool)->Result<PreviewUploads,String>,
+        mut draw:impl FnMut(&RecoverableLogicalScene,ScanoutProjection,framebuffer::Handle,bool)->Result<PreviewUploads,String>,
     )->Result<KeptFrameBoundary<C>,Box<dyn Error>> {
         loop {
             let frame=read_frame_event(stream,gpu,Some(self.last),||{
@@ -478,9 +483,10 @@ impl KeptFrameState<'_> {
                 _=>None,
             };
             let mut uploads=PreviewUploads::default();
-            self.presenter.submit(&mut self.flips,&self.scene,job,placement,Duration::from_secs(3),
-                &mut lease,|scene,out,id,_|{
-                    uploads.add(draw(scene,out,id,sample)?);
+            self.presenter.submit_projected(&mut self.flips,&self.scene,job,placement,Duration::from_secs(3),
+                &mut lease,|scene,mapping,id,_|{
+                    let out=mapping.native_head();
+                    uploads.add(draw(scene,mapping,id,sample)?);
                     if sample {
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={} connector={} fb={}",
                             identity.sequence,out.id,u32::from(id));
@@ -544,7 +550,7 @@ struct LiveModeAdmission {
 
 impl LiveModeAdmission {
     fn open(card:&DrmDeviceFd,presentation:crate::native_presentation_guard::PresentationToken,
-        supported:Vec<FixtureMode>,half:Option<HalfTurnHead>,guard:impl FnMut()->Result<(),String>,
+        supported:Vec<FixtureMode>,half:Option<SoftwareRotationHead>,guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         let endpoint=PreviewSocket::open()?;
         let ready=Self::with_endpoint(card,presentation,supported,half,endpoint,guard)?;
@@ -554,14 +560,14 @@ impl LiveModeAdmission {
     }
 
     fn with_endpoint(card:&DrmDeviceFd,presentation:crate::native_presentation_guard::PresentationToken,
-        supported:Vec<FixtureMode>,half:Option<HalfTurnHead>,endpoint:PreviewSocket,mut guard:impl FnMut()->Result<(),String>,
+        supported:Vec<FixtureMode>,half:Option<SoftwareRotationHead>,endpoint:PreviewSocket,mut guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         use crate::{native_display_catalog::NativeDisplayCatalog,native_mode_preview::ModePreviewEpoch};
         use melania_control::display_catalog::{CatalogCommand,CatalogReply};
         guard()?;
         let epoch=ModePreviewEpoch{presentation,routing_revision:1};
         let catalog=NativeDisplayCatalog::inspect_with_rendered_orientation(card,epoch,
-            half.map(|head|(head.connector,head.inverted)),&mut guard)?;
+            half.map(|head|(head.connector,head.rendered)),&mut guard)?;
         let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
             return Err("live worker did not acquire a valid two-head catalog".into());
         };
@@ -588,7 +594,7 @@ impl LiveModeAdmission {
         let mode=crate::outputs::exact_mode_key(&target.timing).ok_or("missing selected display metadata")?;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_SELECTION connector={} size={}x{} refresh_millihz={}",
             u32::from(target.connector),mode.width,mode.height,mode.refresh_millihz);
-        if let DisplayDelta::SoftwareHalfTurn{from,to}=target.delta {
+        if let DisplayDelta::SoftwareOrientation{from,to}=target.delta {
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_SELECTED connector={} from={} to={}",
                 u32::from(target.connector),from.degrees(),to.degrees());
         }
@@ -600,13 +606,13 @@ impl LiveModeAdmission {
 fn allowed_selection(supported:&[FixtureMode],target:SelectedDisplay)->bool {
     match target.delta {
         DisplayDelta::Timing=>supported.contains(&(target.connector,target.timing)),
-        DisplayDelta::SoftwareHalfTurn{..}=>true, // catalog and preflight both fence the renderer
+        DisplayDelta::SoftwareOrientation{..}=>true, // catalog and preflight both fence the renderer
     }
 }
 
 fn rearm_kept_admission(
     card:&DrmDeviceFd,presentation:crate::native_presentation_guard::PresentationToken,
-    previous:u64,endpoint:PreviewSocket,half:Option<HalfTurnHead>,mut guard:impl FnMut()->Result<(),String>,
+    previous:u64,endpoint:PreviewSocket,half:Option<SoftwareRotationHead>,mut guard:impl FnMut()->Result<(),String>,
 )->Result<LiveModeAdmission,Box<dyn Error>> {
     let fixture=qemu_fixture_modes(card,&mut guard)?;
     let next=LiveModeAdmission::with_endpoint(card,presentation,fixture.supported,half,endpoint,&mut guard)?;
@@ -625,9 +631,9 @@ impl KeptLivePreview<'_> {
             return Err("restored kept dispatcher lost its front cohort".into());
         }
         for (connector,_) in &self.slots {self.state.flips.invalidate_output(*connector);}
-        if self.state.flips.render_dirty_outputs(last.generation,Duration::from_secs(3),|out,id,_|{
+        if self.state.flips.render_projected_dirty_outputs(last.generation,Duration::from_secs(3),|mapping,id,_|{
             guard()?;
-            (self.draw)(&scene,out,id,true)?;
+            (self.draw)(&scene,mapping,id,true)?;
             guard()
         })?!=2 {return Err("did not repaint both restored kept heads".into());}
         let mut seen=std::collections::BTreeSet::new();
@@ -726,7 +732,7 @@ fn qemu_fixture_modes(
 
 fn preflight_qemu_live_scene<'card>(
     card:&'card DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
-    live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,half:Option<HalfTurnHead>,
+    live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,half:Option<SoftwareRotationHead>,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<(LivePreviewEnd<'card>,(u16,u16)),Box<dyn Error>> {
     let roundtrip=input.is_some();
@@ -758,15 +764,18 @@ fn preflight_qemu_live_scene<'card>(
     };
     let candidate_half=match target.delta {
         DisplayDelta::Timing=>half,
-        DisplayDelta::SoftwareHalfTurn{from,to}=>{
+        DisplayDelta::SoftwareOrientation{from,to}=>{
             let mut active=half.filter(|head|head.connector==target.connector)
                 .ok_or("live half-turn target is not the renderer's verified connector")?;
-            let current=if active.inverted {Orientation::Degrees180}else{Orientation::Normal};
-            if from!=current || (from,to)!=(Orientation::Normal,Orientation::Degrees180)
-                && (from,to)!=(Orientation::Degrees180,Orientation::Normal) {
+            if from!=active.rendered.current() || from==to || active.rendered.mask()&to.bit()==0 {
                 return Err("stale or unsupported live software rotation".into());
             }
-            active.inverted=to==Orientation::Degrees180;
+            active.rendered=match active.rendered {
+                RenderedOrientation::HalfTurnCapable{..}=>
+                    RenderedOrientation::HalfTurnCapable{inverted:to==Orientation::Degrees180},
+                RenderedOrientation::PortraitCapable{..}=>RenderedOrientation::PortraitCapable{current:to},
+                _=>return Err("live software orientation was not admitted by the renderer".into()),
+            };
             Some(active)
         },
     };
@@ -776,9 +785,17 @@ fn preflight_qemu_live_scene<'card>(
     let (_,label)=labels.iter_mut().find(|(id,_)|*id==u32::from(target.connector))
         .ok_or("selected mode does not target an acquired head")?;
     *label=exact_mode_key(&target.timing).ok_or("invalid exact live scene timing")?;
-    let (layout,viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&labels)?;
+    let oriented=|keys:&[(u32,crate::outputs::ExactModeKey)],rotation|
+        keys.iter().map(|&(id,key)|(id,key,render_orientation(rotation,id))).collect::<Vec<_>>();
+    let (_,baseline,original_viewport)=crate::retained_gpu_layout::stage_horizontal_oriented_mode_layout(
+        current,&oriented(&original_labels,half))?;
+    if baseline.projections()!=current.projections() {
+        return Err("original layout does not match the acquired rendering projection".into());
+    }
+    let (_,layout,viewport)=crate::retained_gpu_layout::stage_horizontal_oriented_mode_layout(
+        current,&oriented(&labels,candidate_half))?;
     let candidate=live.stage_mode_layout(current,&layout,viewport)?;
-    let (_,original_viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&original_labels)?;
+    let check_opposite=move |id|candidate_half.is_some_and(|head|u32::from(head.connector)==id);
     let slots_per_head=if roundtrip {2} else {1};
     let bytes=labels.iter().map(|(_,key)|u64::from(key.width)*u64::from(key.height)*4*slots_per_head).sum::<u64>();
     if bytes>32*1024*1024 {return Err("candidate scanout exceeds its 32 MiB lower-bound budget".into());}
@@ -797,8 +814,9 @@ fn preflight_qemu_live_scene<'card>(
     let mut scanout_change=LiveScanoutChange::Timing;
     for route in &topology.active {
         guard()?;
-        let out=*layout.outputs().iter().find(|out|out.id==u32::from(route.connector))
-            .ok_or("missing candidate head")?;
+        let mapping=*layout.projections().iter().find(|mapping|mapping.native_head().id==u32::from(route.connector))
+            .ok_or("missing candidate scanout projection")?;
+        let out=mapping.native_head();
         let mut handles=Vec::new();
         for index in 0..slots_per_head {
             guard()?;
@@ -807,9 +825,9 @@ fn preflight_qemu_live_scene<'card>(
             let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
             let id=*fb.as_ref();
             if index==0 {
-                initial_uploads.add(paint_qemu_mode_probe(&mut painter,&mut buffer,&candidate,out,candidate_half,true)?);
-                if route.connector==target.connector && matches!(target.delta,DisplayDelta::SoftwareHalfTurn{..}) {
-                    scanout_change=LiveScanoutChange::SoftwareHalfTurn{painted_connector:route.connector,painted_front:id};
+                initial_uploads.add(paint_qemu_mode_probe(&mut painter,&mut buffer,&candidate,mapping,check_opposite(out.id),true)?);
+                if route.connector==target.connector && matches!(target.delta,DisplayDelta::SoftwareOrientation{..}) {
+                    scanout_change=LiveScanoutChange::SoftwareOrientation{painted_connector:route.connector,painted_front:id};
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_FRONT connector={} fb={} orientation={:?}",
                         out.id,u32::from(id),render_orientation(candidate_half,out.id));
                 }
@@ -892,12 +910,13 @@ fn preflight_qemu_live_scene<'card>(
                     let verified=crate::native_atomic_output_test::present_updated_preview_heads(
                         card,&candidate_slots,Some(&owned_fronts),&layout,lease,identity.generation,
                         "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_FRAME_FLIP",|connector,id|{
-                            let out=*layout.outputs().iter().find(|out|out.id==u32::from(connector))
-                                .ok_or("lost candidate frame output")?;
+                            let mapping=*layout.projections().iter().find(|mapping|mapping.native_head().id==u32::from(connector))
+                                .ok_or("lost candidate frame projection")?;
+                            let out=mapping.native_head();
                             let (_,buffer,_)=resources.iter_mut().find(|(owned,_,_)|*owned==id)
                                 .ok_or("lost candidate client back buffer")?;
-                            uploads.add(paint_qemu_mode_probe(&mut painter,buffer,&updated,out,candidate_half,true)?);
-                            if matches!(target.delta,DisplayDelta::SoftwareHalfTurn{..}) && out.id==u32::from(target.connector) {
+                            uploads.add(paint_qemu_mode_probe(&mut painter,buffer,&updated,mapping,check_opposite(mapping.native_head().id),true)?);
+                            if matches!(target.delta,DisplayDelta::SoftwareOrientation{..}) && out.id==u32::from(target.connector) {
                                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_FRAME sequence={} connector={} fb={} orientation={:?}",
                                     identity.sequence,out.id,u32::from(id),render_orientation(candidate_half,out.id));
                             }
@@ -939,11 +958,11 @@ fn preflight_qemu_live_scene<'card>(
                     // A fresh dispatcher starts with full damage. Settle
                     // that initialization with a real flip of the kept
                     // scene on each head, not a synthetic damage ACK.
-                    if adopted.render_dirty_outputs(last.generation,Duration::from_secs(3),|out,id,_|{
+                    if adopted.render_projected_dirty_outputs(last.generation,Duration::from_secs(3),|mapping,id,_|{
                         lease()?;
                         let (_,buffer,_)=resources.iter_mut().find(|(fb,_,_)|*fb==id)
                             .ok_or("lost kept initialization back buffer".to_string())?;
-                        let uploads=paint_qemu_mode_probe(&mut painter,buffer,&updated,out,candidate_half,true)
+                        let uploads=paint_qemu_mode_probe(&mut painter,buffer,&updated,mapping,check_opposite(mapping.native_head().id),true)
                             .map_err(|error|error.to_string())?;
                         if uploads!=PreviewUploads::default() {
                             return Err("confirmed scene was uploaded again while adopting the same renderer".into());
@@ -1007,14 +1026,15 @@ fn preflight_qemu_live_scene<'card>(
             return Err(error);
         }
         if let Some((state,deadline,accepted))=handoff {
-            let draw:KeptDraw<'card>=Box::new(move |scene,out,id,sample|{
+            let draw:KeptDraw<'card>=Box::new(move |scene,mapping,id,sample|{
                 let (_,buffer,_)=resources.iter_mut().find(|(fb,_,_)|*fb==id)
                     .ok_or("lost kept scanout back buffer".to_string())?;
-                let uploads=paint_qemu_mode_probe(&mut painter,buffer,scene,out,candidate_half,sample)
+                let out=mapping.native_head();
+                let uploads=paint_qemu_mode_probe(&mut painter,buffer,scene,mapping,check_opposite(out.id),sample)
                     .map_err(|error|error.to_string())?;
-                if sample && render_orientation(candidate_half,out.id)==OutputOrientation::Degrees180 {
-                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KEPT_PIXELS connector={} fb={} orientation=Degrees180",
-                        out.id,u32::from(id));
+                if sample && mapping.orientation()!=OutputOrientation::Normal {
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KEPT_PIXELS connector={} fb={} orientation={:?}",
+                        out.id,u32::from(id),mapping.orientation());
                 }
                 Ok(uploads)
             });
@@ -1193,10 +1213,12 @@ fn run_active_multi_shm(
     };
     let half=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN").as_deref() {
         Err(std::env::VarError::NotPresent)=>None,
-        Ok("YES_DISPOSABLE_QEMU") if asynchronous_preview && rotated_right.is_none()=>{
+        Ok(experiment @ ("YES_DISPOSABLE_QEMU"|"YES_DISPOSABLE_QEMU_PORTRAIT"))
+            if asynchronous_preview && rotated_right.is_none()=>{
+            let portrait=experiment=="YES_DISPOSABLE_QEMU_PORTRAIT";
             let heads=flips.scaled_layout().outputs();
             let right=heads.iter().max_by_key(|head|head.logical_x)
-                .ok_or("live half-turn has no right head")?;
+                .ok_or("live rotation has no right head")?;
             let route=topology.active.iter().find(|route|u32::from(route.connector)==right.id)
                 .ok_or("live half-turn has no right connector")?;
             let descriptor=card.get_connector(route.connector,false)?;
@@ -1206,7 +1228,12 @@ fn run_active_multi_shm(
                 || descriptor.interface()!=connector::Interface::Virtual || descriptor.interface_id()!=2 {
                 return Err("live half-turn requires isolated Virtual-2 at 100% or 150% and a 100% left head".into());
             }
-            Some(HalfTurnHead{connector:route.connector,inverted:false,fractional})
+            if portrait && (!fractional || (right.physical_width,right.physical_height)!=(1024,768)) {
+                return Err("live portrait is restricted to the verified raw 1024x768 mixed-density QEMU scene".into());
+            }
+            let rendered=if portrait {RenderedOrientation::PortraitCapable{current:Orientation::Normal}}
+                else {RenderedOrientation::HalfTurnCapable{inverted:false}};
+            Some(SoftwareRotationHead{connector:route.connector,rendered,fractional})
         },
         _=>return Err("live half-turn requires explicit isolated asynchronous preview".into()),
     };
@@ -1372,7 +1399,9 @@ fn run_active_multi_shm(
                 head.width,head.height,key.width,key.height,key.refresh_millihz);
         }
         ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
-            modes,viewport,live_half_turn_connector:half.map(|head|u32::from(head.connector))})
+            modes,viewport,live_half_turn_connector:half.map(|head|u32::from(head.connector)),
+            live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
+                .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();

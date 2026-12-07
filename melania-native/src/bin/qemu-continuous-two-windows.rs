@@ -707,6 +707,13 @@ fn main()->Result<(),Box<dyn Error>> {
     if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
     let preview_secondary=std::env::var("MELANIA_QEMU_PREVIEW_SECONDARY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let preview_half_turn=std::env::var("MELANIA_QEMU_PREVIEW_HALF_TURN").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let preview_portrait=match std::env::var("MELANIA_QEMU_LIVE_PORTRAIT_DEGREES").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("90") if preview_half_turn && state.multihead_mixed_scale=>Some((90,wl_output::Transform::_270)),
+        Ok("270") if preview_half_turn && state.multihead_mixed_scale=>Some((270,wl_output::Transform::_90)),
+        _=>return Err("invalid isolated live portrait client expectation".into()),
+    };
+    let (software_angle,candidate_transform)=preview_portrait.unwrap_or((180,wl_output::Transform::_180));
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
     let half_turn_expiry=preview_half_turn && late_kind.as_deref()==Ok("HALF_TURN_EXPIRES");
     if preview_half_turn && (preview_secondary || !paced_mode_preview ||
@@ -830,7 +837,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     if state.paired_done.iter().any(|(output,mode,origin,count)|
                         output==&heads[target].0 && *count>previous_done[target] &&
                         (if preview_half_turn {
-                            let transform=if index==11 {wl_output::Transform::Normal}else{wl_output::Transform::_180};
+                            let transform=if index==11 {wl_output::Transform::Normal}else{candidate_transform};
                             (*mode,*origin)==((1024,768,60004),(1280,0)) &&
                                 state.paired_transforms.iter().any(|(proxy,angle)|
                                     proxy==output && *angle==transform)
@@ -873,7 +880,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 previous_done[i]=*done;
                 if preview_half_turn {
-                    let wanted=if i==1 && !restore {wl_output::Transform::_180}else{wl_output::Transform::Normal};
+                    let wanted=if i==1 && !restore {candidate_transform}else{wl_output::Transform::Normal};
                     if !state.paired_transforms.iter().any(|(proxy,orientation)|proxy==output && *orientation==wanted) {
                         return Err("live half-turn did not update only the original right head".into());
                     }
@@ -881,7 +888,11 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             if preview_half_turn {
                 println!("MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES={} before_frame={index}",
-                    if restore {0}else{180});
+                    if restore {0}else{software_angle});
+                if let Some((angle,_))=preview_portrait {
+                    println!("MELANIA_QEMU_XDG_LIVE_PORTRAIT_WIRE={} before_frame={index}",
+                        if restore {0}else{360-angle});
+                }
             }
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
                 if kept {"kept"}else if restore {"restored"}else{"candidate"});

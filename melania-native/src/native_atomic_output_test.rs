@@ -347,33 +347,74 @@ impl LiveModeCohort {
     /// fence the seat epoch and stage the corresponding input viewport.
     pub(crate) fn verify_layout(&self,layout:&crate::output_scale::ScaledDesktopLayout,
         labels:&[(u32,crate::outputs::ExactModeKey)])->Result<(),&'static str> {
-        if self.heads.len()!=layout.outputs().len() || self.heads.len()!=labels.len() {
-            return Err("mode receipt/layout head count differs");
-        }
-        for (head,_) in &self.heads {
-            let key=crate::outputs::exact_mode_key(&head.timing).ok_or("invalid receipt timing label")?;
-            let out=layout.outputs().iter().find(|output|output.id==head.route[0])
-                .ok_or("receipt connector has no staged output geometry")?;
-            let mut matching=labels.iter().filter(|(id,_)|*id==head.route[0]);
-            if matching.next().map(|(_,label)|*label)!=Some(key) || matching.next().is_some() ||
-                (out.physical_width,out.physical_height)!=(u32::from(key.width),u32::from(key.height)) {
-                return Err("mode receipt does not match staged output geometry and exact clock");
-            }
-        }
-        Ok(())
+        let keys=self.heads.iter().map(|(head,_)|
+            crate::outputs::exact_mode_key(&head.timing).map(|key|(head.route[0],key))
+                .ok_or("invalid receipt timing label")).collect::<Result<Vec<_>,_>>()?;
+        verify_projected_timing_labels(&keys,layout,labels)
     }
+}
+
+/// A confirmed software transform does not transpose the mode returned
+/// by GETCRTC. Compare raw sizes and clocks; never use the upright image
+/// extent (portrait) as a framebuffer or as an advertised KMS mode.
+fn verify_projected_timing_labels(
+    keys:&[(u32,crate::outputs::ExactModeKey)],
+    layout:&crate::output_scale::ScaledDesktopLayout,
+    labels:&[(u32,crate::outputs::ExactModeKey)],
+)->Result<(),&'static str> {
+    if keys.len()!=layout.projections().len() || keys.len()!=labels.len() {
+        return Err("mode receipt/layout head count differs");
+    }
+    for mapping in layout.projections() {
+        let out=mapping.native_head();
+        let mut kernel=keys.iter().filter(|(id,_)|*id==out.id);
+        let key=kernel.next().ok_or("staged output has no connector receipt")?.1;
+        let mut matching=labels.iter().filter(|(id,_)|*id==out.id);
+        if kernel.next().is_some() ||
+            matching.next().map(|(_,label)|*label)!=Some(key) || matching.next().is_some() ||
+            (out.physical_width,out.physical_height)!=(u32::from(key.width),u32::from(key.height)) {
+            return Err("mode receipt does not match staged raw scanout and exact clock");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod live_mode_cohort_tests {
-    use super::{event_sequence,LiveScanoutChange};
+    use super::{event_sequence,verify_projected_timing_labels,LiveScanoutChange};
+
+    #[test]
+    fn portrait_notice_receipts_pin_raw_timing_not_upright_dimensions() {
+        use crate::{native_mode_preview::OutputOrientation::*,outputs::ExactModeKey,
+            output_scale::{ScaledDesktopLayout,ScaledOutput,ScanoutProjection,OutputScale120}};
+        let left=ExactModeKey{width:1280,height:800,refresh_millihz:74994};
+        let raw=ExactModeKey{width:1024,height:768,refresh_millihz:60004};
+        let label=[(36,left),(43,raw)];
+        let mut layout=ScaledDesktopLayout::default();
+        let head=|id,x,key:ExactModeKey,scale|ScaledOutput{id,logical_x:x,logical_y:0,
+            physical_width:u32::from(key.width),physical_height:u32::from(key.height),
+            scale:OutputScale120::new(scale).unwrap()};
+        let right=head(43,1280,raw,180);
+        layout.reconfigure_projected(vec![
+            ScanoutProjection::new(right,Degrees270).unwrap(),
+            ScanoutProjection::new(head(36,0,left,120),Normal).unwrap(),
+        ]).unwrap();
+        assert_eq!(verify_projected_timing_labels(&[(43,raw),(36,left)],&layout,&label),Ok(()));
+        assert!(verify_projected_timing_labels(&[(36,left),(36,left)],&layout,&label).is_err());
+        assert!(verify_projected_timing_labels(&label,&layout,&[(36,left),(36,left)]).is_err());
+        let wrong=ExactModeKey{width:768,height:1024,..raw};
+        assert!(verify_projected_timing_labels(&label,&layout,&[(36,left),(43,wrong)]).is_err());
+        assert!(verify_projected_timing_labels(&[(36,left),(43,wrong)],&layout,&[(36,left),(43,wrong)]).is_err());
+        assert!(verify_projected_timing_labels(&label,&layout,
+            &[(36,left),(43,ExactModeKey{refresh_millihz:60000,..raw})]).is_err());
+    }
 
     #[test]
     fn unchanged_full_timing_requires_a_new_exactly_owned_painted_front() {
         let before=(1280,800,74994,120);
         let same_label_different_timing=(1280,800,74994,121);
         let timing=LiveScanoutChange::Timing;
-        let half=LiveScanoutChange::SoftwareHalfTurn{painted_connector:43,painted_front:55};
+        let half=LiveScanoutChange::SoftwareOrientation{painted_connector:43,painted_front:55};
         assert!(timing.validates(43,54,55,&before,&same_label_different_timing));
         assert!(!timing.validates(43,54,55,&before,&before));
         assert!(half.validates(43,54,55,&before,&before));
@@ -500,7 +541,7 @@ impl QemuPairedModeBaseline {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LiveScanoutChange<C, F> {
     Timing,
-    SoftwareHalfTurn { painted_connector: C, painted_front: F },
+    SoftwareOrientation { painted_connector: C, painted_front: F },
 }
 
 impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
@@ -517,7 +558,7 @@ impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
         }
         match self {
             Self::Timing => before != after,
-            Self::SoftwareHalfTurn { painted_connector, painted_front } => {
+            Self::SoftwareOrientation { painted_connector, painted_front } => {
                 before == after && painted_connector == owner && painted_front == candidate_front
             }
         }
@@ -619,7 +660,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
             (id,desired.iter().find(|(connector,_)|*connector==id).map_or(old,|(_,mode)|*mode))
         ).collect::<Vec<_>>();
         let candidate=LiveModeCohort::from_readback(card,targets,&combined,&applied_events)?;
-        if let LiveScanoutChange::SoftwareHalfTurn{painted_connector,painted_front}=change {
+        if let LiveScanoutChange::SoftwareOrientation{painted_connector,painted_front}=change {
             let (head,_)=candidate.heads.iter().find(|(head,_)|head.route[0]==u32::from(painted_connector)
                 && head.framebuffer==u32::from(painted_front) && head.timing==*before)
                 .ok_or("rotated renderer proof is not the current KMS front")?;
