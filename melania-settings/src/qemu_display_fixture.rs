@@ -131,12 +131,18 @@ fn gtk_settings_keeps_live_native_display() {
             Ok("HALF_TURN_EXPIRES")=>"expire",
             _=>panic!("missing isolated half-turn settlement"),
         };
+        let portrait=match std::env::var("MELANIA_QEMU_LIVE_PORTRAIT_DEGREES").as_deref() {
+            Err(std::env::VarError::NotPresent)=>None,
+            Ok("90")=>Some("90°"),
+            Ok("270")=>Some("270°"),
+            _=>panic!("invalid isolated portrait angle"),
+        };
         let rotation=dropdown("Orientamento del monitor");
         spin("right head shows only usable orientations",||rotation.is_mapped() &&
             model(&rotation).and_then(|list|list.string(rotation.selected())).as_deref()==Some("Normale"));
         let list=model(&rotation).unwrap();
-        assert_eq!(list.n_items(),2);
-        let turn=(0..list.n_items()).find(|index|list.string(*index).as_deref()==Some("180°")).unwrap();
+        assert_eq!(list.n_items(),if portrait.is_some() {3}else{2});
+        let turn=(0..list.n_items()).find(|index|list.string(*index).as_deref()==Some(portrait.unwrap_or("180°"))).unwrap();
         let original_mode=mode.selected();
         let label=model(&head).and_then(|list|list.string(head.selected())).unwrap();
         let connector=label.rsplit_once(' ').unwrap().1.parse::<u32>().unwrap();

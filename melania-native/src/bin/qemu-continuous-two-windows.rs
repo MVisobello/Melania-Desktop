@@ -62,6 +62,7 @@ struct Client {
     multihead_shm:bool,
     multihead_mixed_scale:bool,
     multihead_pointer_probe:bool,
+    bound_absolute_probe:bool,
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
     original_membership_outputs:[Option<wl_output::WlOutput>;2],
     paired_origins:Vec<(wl_output::WlOutput,(i32,i32))>,
@@ -122,12 +123,14 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
         // Allow subpixel USB tablet quantization but never raw physical
         // 90x56 / 150x112, a different origin, or the wrong surface.
         let near=|x:f64,y:f64,u:f64,v:f64|(x-u).abs()<=1.2 && (y-v).abs()<=1.2;
+        let diagnostic=s.bound_absolute_probe.then(||format!("{event:?}"));
         let next=match event {
             wl_pointer::Event::Enter{surface,surface_x:x,surface_y:y,..}=>{
                 let target=slot(&surface);
                 let wanted=match s.fractional_pointer_step {
+                    0 if s.bound_absolute_probe=>2,
                     0=>1,
-                    3=>2,
+                    3 if !s.bound_absolute_probe=>2,
                     _=>0,
                 };
                 if target==Some(wanted) && s.fractional_pointer_focus.is_none() &&
@@ -139,19 +142,31 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
             wl_pointer::Event::Motion{surface_x:x,surface_y:y,..}=>{
                 // Smithay may also report motion at the Enter coordinate.
                 let at_enter=near(x,y,60.0,37.25);
-                if matches!((s.fractional_pointer_step,s.fractional_pointer_focus),(1,Some(1))|(4,Some(2))) &&
-                    near(x,y,100.0,74.5) {
+                let expected=if s.bound_absolute_probe {(s.fractional_pointer_step,s.fractional_pointer_focus)==(1,Some(2))}
+                    else {matches!((s.fractional_pointer_step,s.fractional_pointer_focus),(1,Some(1))|(4,Some(2)))};
+                if expected && near(x,y,100.0,74.5) {
                     Some(s.fractional_pointer_step+1)
                 } else if (at_enter && matches!(s.fractional_pointer_step,1|4)) ||
-                    (near(x,y,100.0,74.5) && matches!(s.fractional_pointer_step,2|5)) {
+                    (near(x,y,100.0,74.5) && if s.bound_absolute_probe {
+                        matches!(s.fractional_pointer_step,2..=4)
+                    } else {matches!(s.fractional_pointer_step,2|5)}) {
                     None
                 } else {s.fractional_pointer_error=true;None}
             },
             wl_pointer::Event::Leave{surface,..}=>{
                 let target=slot(&surface);
-                if s.fractional_pointer_focus==target &&
-                    matches!((s.fractional_pointer_step,target),(2,Some(1))|(5,Some(2))) {
+                let expected=if s.bound_absolute_probe {(s.fractional_pointer_step,target)==(4,Some(2))}
+                    else {matches!((s.fractional_pointer_step,target),(2,Some(1))|(5,Some(2)))};
+                if s.fractional_pointer_focus==target && expected {
                     s.fractional_pointer_focus=None;
+                    Some(s.fractional_pointer_step+1)
+                } else {s.fractional_pointer_error=true;None}
+            },
+            wl_pointer::Event::Button{button:0x110,state,..} if s.bound_absolute_probe=>{
+                use wayland_client::WEnum::Value;
+                use wl_pointer::ButtonState::{Pressed,Released};
+                if s.fractional_pointer_focus==Some(2) &&
+                    matches!((s.fractional_pointer_step,state),(2,Value(Pressed))|(3,Value(Released))) {
                     Some(s.fractional_pointer_step+1)
                 } else {s.fractional_pointer_error=true;None}
             },
@@ -161,9 +176,18 @@ impl Dispatch<wl_pointer::WlPointer,()> for Client {
             },
             _=>None,
         };
+        if s.fractional_pointer_error {
+            if let Some(event)=diagnostic {
+                println!("MELANIA_QEMU_BOUND_ABSOLUTE_UNEXPECTED step={} focus={:?} event={event}",
+                    s.fractional_pointer_step,s.fractional_pointer_focus);
+                let _=std::io::stdout().flush();
+            }
+        }
         if let Some(step)=next {
             s.fractional_pointer_step=step;
-            if s.multihead_pointer_probe {
+            if s.bound_absolute_probe {
+                println!("MELANIA_QEMU_BOUND_ABSOLUTE_STEP={step}");
+            } else if s.multihead_pointer_probe {
                 println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_STEP={step}");
             } else {
                 println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_STEP={step}");
@@ -520,6 +544,12 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale=>true,
         _=>return Err("invalid ordinary XDG multihead pointer fixture opt-in".into()),
     };
+    state.bound_absolute_probe=match std::env::var("MELANIA_QEMU_EXPECT_BOUND_ABSOLUTE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale && !state.multihead_pointer_probe &&
+            std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref()==Ok("YES_DISPOSABLE_QEMU_270")=>true,
+        _=>return Err("bound input test requires the isolated rotated 150% head".into()),
+    };
     state.alternate_output=match std::env::var("MELANIA_QEMU_EXPECT_ALT_SHM_MODE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("1024x768") if direct_shm_only=>true,
@@ -569,6 +599,13 @@ fn main()->Result<(),Box<dyn Error>> {
         println!("MELANIA_QEMU_DIRECT_SHM_CURRENT_REFRESH_MILLIHZ={}",
             state.current_refresh_millihz.ok_or("SHM-only client never received current wl_output mode")?);
     }
+    let rotated_fixture=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>Some((180,wl_output::Transform::_180)),
+        Ok("YES_DISPOSABLE_QEMU_90") if state.multihead_shm=>Some((270,wl_output::Transform::_270)),
+        Ok("YES_DISPOSABLE_QEMU_270") if state.multihead_shm=>Some((90,wl_output::Transform::_90)),
+        _=>return Err("invalid isolated rotated output expectation".into()),
+    };
     if state.multihead_shm {
         if state.multi_modes.len()!=2 || !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1280,800)) ||
             !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1024,768)) {
@@ -583,14 +620,14 @@ fn main()->Result<(),Box<dyn Error>> {
                 .ok_or("missing original verified multihead output proxy")?;
             state.original_membership_outputs[index]=Some(output.clone());
         }
-        if std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
-            for (i,wanted) in [wl_output::Transform::Normal,wl_output::Transform::_180].into_iter().enumerate() {
+        if let Some((degrees,transform))=rotated_fixture {
+            for (i,wanted) in [wl_output::Transform::Normal,transform].into_iter().enumerate() {
                 let bound=state.original_membership_outputs[i].as_ref().ok_or("rotated head lost original global")?;
                 if !state.paired_transforms.iter().any(|(output,transform)|output==bound && *transform==wanted) {
                     return Err("real Wayland outputs did not advertise the expected per-head transform".into());
                 }
             }
-            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_180=true");
+            println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_TRANSFORM_{degrees}=true");
         }
         for (_, (width,height,refresh)) in &state.multi_modes {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size={width}x{height} refresh_millihz={refresh}");
@@ -600,10 +637,10 @@ fn main()->Result<(),Box<dyn Error>> {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?
             .get_keyboard(&qh,()))
     } else {None};
-    if state.wake_input_probe && (state.fractional_probe || state.multihead_pointer_probe) {
+    if state.wake_input_probe && (state.fractional_probe || state.multihead_pointer_probe || state.bound_absolute_probe) {
         return Err("wake and fractional pointer fixtures are mutually exclusive".into());
     }
-    let _diagnostic_pointer=if state.wake_input_probe || state.fractional_probe || state.multihead_pointer_probe {
+    let _diagnostic_pointer=if state.wake_input_probe || state.fractional_probe || state.multihead_pointer_probe || state.bound_absolute_probe {
         Some(state.seat.as_ref().ok_or("real wl_seat required for diagnostic pointer")?
             .get_pointer(&qh,()))
     }else{None};
@@ -700,6 +737,13 @@ fn main()->Result<(),Box<dyn Error>> {
     if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
     let preview_secondary=std::env::var("MELANIA_QEMU_PREVIEW_SECONDARY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let preview_half_turn=std::env::var("MELANIA_QEMU_PREVIEW_HALF_TURN").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let preview_portrait=match std::env::var("MELANIA_QEMU_LIVE_PORTRAIT_DEGREES").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("90") if preview_half_turn && state.multihead_mixed_scale=>Some((90,wl_output::Transform::_270)),
+        Ok("270") if preview_half_turn && state.multihead_mixed_scale=>Some((270,wl_output::Transform::_90)),
+        _=>return Err("invalid isolated live portrait client expectation".into()),
+    };
+    let (software_angle,candidate_transform)=preview_portrait.unwrap_or((180,wl_output::Transform::_180));
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
     let half_turn_expiry=preview_half_turn && late_kind.as_deref()==Ok("HALF_TURN_EXPIRES");
     if preview_half_turn && (preview_secondary || !paced_mode_preview ||
@@ -823,7 +867,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     if state.paired_done.iter().any(|(output,mode,origin,count)|
                         output==&heads[target].0 && *count>previous_done[target] &&
                         (if preview_half_turn {
-                            let transform=if index==11 {wl_output::Transform::Normal}else{wl_output::Transform::_180};
+                            let transform=if index==11 {wl_output::Transform::Normal}else{candidate_transform};
                             (*mode,*origin)==((1024,768,60004),(1280,0)) &&
                                 state.paired_transforms.iter().any(|(proxy,angle)|
                                     proxy==output && *angle==transform)
@@ -866,7 +910,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 previous_done[i]=*done;
                 if preview_half_turn {
-                    let wanted=if i==1 && !restore {wl_output::Transform::_180}else{wl_output::Transform::Normal};
+                    let wanted=if i==1 && !restore {candidate_transform}else{wl_output::Transform::Normal};
                     if !state.paired_transforms.iter().any(|(proxy,orientation)|proxy==output && *orientation==wanted) {
                         return Err("live half-turn did not update only the original right head".into());
                     }
@@ -874,7 +918,11 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             if preview_half_turn {
                 println!("MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES={} before_frame={index}",
-                    if restore {0}else{180});
+                    if restore {0}else{software_angle});
+                if let Some((angle,_))=preview_portrait {
+                    println!("MELANIA_QEMU_XDG_LIVE_PORTRAIT_WIRE={} before_frame={index}",
+                        if restore {0}else{360-angle});
+                }
             }
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
                 if kept {"kept"}else if restore {"restored"}else{"candidate"});
@@ -967,11 +1015,16 @@ fn main()->Result<(),Box<dyn Error>> {
         // ARGB8888 at half opacity. The generic renderer must blend ONCE.
         let translucent=dynamic && index%2==0;
         let premul=|component:u8|((u16::from(component)*128+127)/255) as u8;
-        for pixel in pixels.chunks_exact_mut(4) {
+        let portrait=rotated_fixture.is_some_and(|(degrees,_)|degrees!=180) && index%2==0;
+        for (offset,pixel) in pixels.chunks_exact_mut(4).enumerate() {
             if translucent {
                 pixel.copy_from_slice(&[
                     premul(blue),premul(green),premul(red),128
                 ]);
+            } else if portrait {
+                let red=if offset%client_w>=client_w/2 {red.wrapping_add(79)} else {red};
+                let green=if offset/client_w>=client_h/2 {green.wrapping_add(83)} else {green};
+                pixel.copy_from_slice(&[blue,green,red,0]);
             } else {
                 pixel.copy_from_slice(&[blue,green,red,0]);
             }
@@ -1353,31 +1406,36 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_SCALES=120,180");
         }
     }
-    if state.fractional_probe || state.multihead_pointer_probe {
+    if state.fractional_probe || state.multihead_pointer_probe || state.bound_absolute_probe {
         if state.fractional_probe {
             println!("MELANIA_QEMU_FRACTIONAL_SHM_VIEWPORT_PRESENTED=240x149:360x224 callbacks=12");
         }
         // Both independently painted toplevels remain alive for the host's
         // real USB-tablet motion and the client's actual protocol receipts.
         state.fractional_pointer_started=true;
-        if state.multihead_pointer_probe {
+        if state.bound_absolute_probe {
+            println!("MELANIA_QEMU_BOUND_ABSOLUTE_READY=true");
+        } else if state.multihead_pointer_probe {
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_READY=true");
         } else {
             println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_READY=true");
         }
         std::io::stdout().flush()?;
+        let steps=if state.bound_absolute_probe {5} else {6};
         let deadline=Instant::now()+Duration::from_secs(40);
-        while state.fractional_pointer_step<6 && !state.fractional_pointer_error &&
+        while state.fractional_pointer_step<steps && !state.fractional_pointer_error &&
             Instant::now()<deadline {
             queue.roundtrip(&mut state)?;
             thread::sleep(Duration::from_millis(12));
         }
-        if state.fractional_pointer_step!=6 || state.fractional_pointer_error ||
+        if state.fractional_pointer_step!=steps || state.fractional_pointer_error ||
             state.fractional_pointer_focus.is_some() {
             return Err(format!("fractional pointer delivery did not match both viewports at step {}",
                 state.fractional_pointer_step).into());
         }
-        if state.multihead_pointer_probe {
+        if state.bound_absolute_probe {
+            println!("MELANIA_QEMU_BOUND_ABSOLUTE_LOGICAL_COORDS=true");
+        } else if state.multihead_pointer_probe {
             println!("MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_LOGICAL_COORDS=true");
         } else {
             println!("MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true");

@@ -162,20 +162,41 @@ impl ScaledOutput {
 pub struct ScaledDesktopLayout {
     logical:crate::output_layout::OutputLayout,
     outputs:Vec<ScaledOutput>,
+    projections:Vec<ScanoutProjection>,
 }
 impl ScaledDesktopLayout {
     pub fn outputs(&self)->&[ScaledOutput] {&self.outputs}
     pub fn logical(&self)->&crate::output_layout::OutputLayout {&self.logical}
-    pub fn reconfigure(&mut self,mut outputs:Vec<ScaledOutput>)
+    pub fn reconfigure(&mut self,outputs:Vec<ScaledOutput>)
+        ->Result<bool,crate::output_layout::LayoutError> {
+        use crate::{native_mode_preview::OutputOrientation::Normal,output_layout::LayoutError};
+        if outputs.len()>crate::output_layout::MAX_LAYOUT_OUTPUTS {
+            return Err(LayoutError::CapacityExceeded);
+        }
+        let projections=outputs.into_iter().map(|output|
+            ScanoutProjection::new(output,Normal).ok_or(LayoutError::InvalidOutput))
+            .collect::<Result<Vec<_>,_>>()?;
+        self.reconfigure_projected(projections)
+    }
+
+    pub fn projections(&self)->&[ScanoutProjection] {&self.projections}
+
+    /// Install one complete set of raw-to-upright mappings. A half-turn
+    /// can change the pixels of a scene without changing any logical rect.
+    /// Advance the same layout revision checked by a prepared scene.
+    pub fn reconfigure_projected(&mut self,mut projections:Vec<ScanoutProjection>)
         ->Result<bool,crate::output_layout::LayoutError> {
         use crate::output_layout::{LayoutError,MAX_LAYOUT_OUTPUTS};
-        if outputs.len()>MAX_LAYOUT_OUTPUTS {return Err(LayoutError::CapacityExceeded);}
-        outputs.sort_unstable_by_key(|output|output.id);
+        if projections.len()>MAX_LAYOUT_OUTPUTS {return Err(LayoutError::CapacityExceeded);}
+        projections.sort_unstable_by_key(|mapping|mapping.native_head().id);
+        let outputs=projections.iter().map(|mapping|mapping.desktop_head()).collect::<Vec<_>>();
         let rects=outputs.iter().map(|output|output.logical_rect()
             .ok_or(LayoutError::InvalidOutput)).collect::<Result<Vec<_>,_>>()?;
-        self.logical.reconfigure(rects)?;
-        let changed=self.outputs!=outputs;
+        let geometry_changed=self.logical.reconfigure(rects)?;
+        let changed=self.projections!=projections;
+        if changed && !geometry_changed {self.logical.invalidate_projection_revision();}
         self.outputs=outputs;
+        self.projections=projections;
         Ok(changed)
     }
     /// Membership and preferred scale of a committed surface in logical
@@ -217,8 +238,8 @@ impl ScaledDesktopLayout {
     }
     pub fn damage(&self,x:i32,y:i32,width:u32,height:u32)
         ->Vec<(u32,crate::damage_regions::DamageRect)> {
-        self.outputs.iter().filter_map(|output|
-            output.physical_damage(x,y,width,height).map(|rect|(output.id,rect))).collect()
+        self.projections.iter().filter_map(|mapping|
+            mapping.damage(x,y,width,height).map(|rect|(mapping.native_head().id,rect))).collect()
     }
 }
 
@@ -343,6 +364,28 @@ pub struct TextureProjection {
     pub destination:crate::damage_regions::DamageRect,
 }
 
+impl TextureProjection {
+    /// Texture-space sample location at the center of the given scanout
+    /// pixel. This includes the clipped source rectangle and outward-rounded
+    /// destination, so a scaled readback need not guess nominal coordinates.
+    pub(crate) fn source_at_pixel(
+        self,x:u32,y:u32,orientation:crate::native_mode_preview::OutputOrientation,
+    )->Option<(f64,f64)> {
+        use crate::native_mode_preview::OutputOrientation::*;
+        let dst=self.destination;
+        let (x,y)=(x.checked_sub(dst.x)?,y.checked_sub(dst.y)?);
+        if x>=dst.width || y>=dst.height {return None;}
+        let (u,v)=((f64::from(x)+0.5)/f64::from(dst.width),
+            (f64::from(y)+0.5)/f64::from(dst.height));
+        let (u,v)=match orientation {
+            Normal=>(u,v),Degrees90=>(v,1.0-u),Degrees180=>(1.0-u,1.0-v),
+            Degrees270=>(1.0-v,u),
+        };
+        let [sx,sy,sw,sh]=self.source;
+        Some((sx+u*sw,sy+v*sh))
+    }
+}
+
 impl ScaledOutput {
     /// Clip in logical space first, then map the visible portion into the
     /// source texture and outward-rounded physical output bounds.
@@ -387,6 +430,9 @@ impl ScanoutProjection {
         mapping.desktop_head().logical_rect()?;
         Some(mapping)
     }
+
+    pub fn native_head(self)->ScaledOutput {self.native}
+    pub fn orientation(self)->crate::native_mode_preview::OutputOrientation {self.orientation}
 
     /// The desktop head's pixel extent describes the upright intermediate
     /// image used by logical coordinates, not the physical BO dimensions.
@@ -475,6 +521,27 @@ mod rotation_projection_tests {
         assert_eq!(mapping.damage(-420,40,120,100),original.physical_damage(-420,40,120,100));
         assert_eq!(mapping.project_texture(-420,40,120,100,240,200),
             original.project_texture(-420,40,120,100,240,200));
+    }
+
+    #[test]
+    fn clipped_fractional_readback_uses_exact_rounded_pixel_centers() {
+        let original=ScaledOutput{
+            physical_width:801,physical_height:601,..head()
+        };
+        let paints=|angle|ScanoutProjection::new(original,angle).unwrap()
+            .project_texture(-420,40,120,100,180,150).unwrap();
+        let normal=paints(Normal);
+        let flipped=paints(Degrees180);
+        let dst=normal.destination;
+        let (x,y)=(dst.x+dst.width/4,dst.y+dst.height/4);
+        let expected=normal.source_at_pixel(x,y,Normal).unwrap();
+        assert_eq!(normal.source[0],30.0);
+        assert!(expected.0>30.0 && expected.0<180.0);
+        let rotated=flipped.source_at_pixel(800-x,600-y,Degrees180).unwrap();
+        assert!((expected.0-rotated.0).abs()<1e-10);
+        assert!((expected.1-rotated.1).abs()<1e-10);
+        assert_eq!(flipped.source_at_pixel((flipped.destination.x-1).max(0),600-y,Degrees180),None);
+        assert_eq!(normal.source_at_pixel(dst.x+dst.width,y,Normal),None);
     }
 
     #[test]
