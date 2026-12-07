@@ -1815,12 +1815,22 @@ probe_two_head_gtk_mode() {
   [[ -n "$endpoint" && -S "$endpoint" ]] || fatal 'gtk_display_fixture_endpoint_missing'
   local gui_budget=30s
   if [[ ( "$late" == REPEAT_RESTORE_KEEP || "$late" == REPEAT_KEEP_RESTORE ) ]]; then gui_budget=42s; fi
-  if [[ "$late" == HALF_TURN_EXPIRES ]]; then gui_budget=75s; fi
+  local -a gui_runner=(timeout --signal=TERM --kill-after=3s "$gui_budget" xvfb-run -a "$binary")
+  if [[ "$late" == HALF_TURN_EXPIRES ]]; then
+    # The 50-second deadline belongs to the compositor, not this watchdog.
+    # A guest took 72.24s to pass all GTK assertions; the old 75s wrapper
+    # also charged Xvfb startup and cleanup, then returned 124. Give the
+    # fixture 50s + 27s for GTK/preview admission + its 8s settle block.
+    # Separately bound Xvfb startup and teardown. Keep the inner process
+    # in the outside watchdog's group so a hang cannot leave it behind.
+    gui_runner=(timeout --signal=TERM --kill-after=3s 105s xvfb-run -a
+      timeout --foreground --signal=TERM --kill-after=3s 85s "$binary")
+  fi
   MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT="$side" \
   MELANIA_QEMU_SECONDARY_CHOICE_FILE="$receipt" MELANIA_QEMU_LATE_PREVIEW="$late" \
   MELANIA_QEMU_IDLE_CATALOG="$idle" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
-    timeout --signal=TERM --kill-after=3s "$gui_budget" xvfb-run -a "$binary" --ignored --exact \
+    "${gui_runner[@]}" --ignored --exact \
       qemu_display_fixture::gtk_settings_keeps_live_native_display --nocapture
 }
 
