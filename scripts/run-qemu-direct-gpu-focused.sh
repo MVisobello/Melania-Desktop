@@ -29,7 +29,9 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     focused=$proof ;;
   native-xwayland-clipboard)
     guest_arg=--native-xwayland-clipboard-only
-    vm_timeout=1000
+    # TCG package setup can still be building the guest initramfs at 1000s.
+    # This is the outer VM budget; input/clipboard receipt deadlines stay fixed.
+    vm_timeout=1200
     proof=MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_CLIPBOARD_PASS=true
     focused=$proof ;;
   native-xwayland-multihead)
