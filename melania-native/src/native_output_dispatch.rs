@@ -596,6 +596,30 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         Ok(dispatcher)
     }
 
+    /// Capture kernel fronts and then reinstall the independently staged
+    /// logical desktop. KMS does not store fractional Wayland scales.
+    /// Both a temporary preview frame and a kept preview must use this
+    /// same guarded path before rendering any new image.
+    pub(crate) fn capture_qemu_preview_layout(
+        card:&'card C,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+        fronts:Option<&[(connector::Handle,framebuffer::Handle)]>,
+        desktop:&crate::output_scale::ScaledDesktopLayout,
+    )->Result<Self,String> {
+        let mut dispatcher=match fronts {
+            Some(fronts)=>Self::capture_qemu_owned_fronts(card,swapchains,fronts)?,
+            None=>Self::capture_qemu(card,swapchains)?,
+        };
+        // This verifies the quiescent route, full raw extent and connector
+        // inventory before changing layout and marks both heads dirty.
+        // No mode, framebuffer or CRTC is programmed here.
+        dispatcher.reconfigure_scaled_layout(desktop.outputs().to_vec())?;
+        if dispatcher.scaled_layout().outputs()!=desktop.outputs() {
+            return Err("recaptured mode layout does not match the staged logical desktop".into());
+        }
+        Ok(dispatcher)
+    }
+
     pub fn revoked(&self)->bool { self.revoked }
     pub fn presentation_epoch(&self)->Option<MultiOutputScanoutEpoch> {
         (!self.revoked).then_some(self.epoch)

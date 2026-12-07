@@ -2432,6 +2432,21 @@ run_native_xdg_multihead_shm_probe() (
     done
     report 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE_PASS=true'
     if [[ "$half_settlement" == keep ]]; then
+      # In the prior failure, the initial rotated frame reached the kernel
+      # but recapturing the first fresh preview frame discarded the scale.
+      awk '
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_SELECTED / {split($2,c,"="); right=c[2]}
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PREVIEW_RECAPTURE / {
+          split($2,g,"="); split($3,c,"="); split($4,s,"=")
+          if (g[2]<5 || g[2]>10 || seen[g[2],c[2]]++ || right+0==0 ||
+              (c[2]==right && s[2]!=180) || (c[2]!=right && s[2]!=120)) bad=1
+          if (c[2]==right) dense[g[2]]++; else one[g[2]]++
+        }
+        END {
+          for (i=5;i<=10;i++) if (dense[i]!=1 || one[i]!=1) bad=1
+          exit !(right && !bad)
+        }
+      ' "$dir/server.log" || fatal 'live_mixed_half_turn_preview_lost_per_head_scale'
       grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_FRESH=12 uploads=1 bytes=725760' "$dir/server.log" ||
         fatal 'live_mixed_half_turn_missing_dense_physical_raster_after_deadline'
       report 'MELANIA_QEMU_GTK_NATIVE_MIXED_HALF_TURN_KEPT=true'
