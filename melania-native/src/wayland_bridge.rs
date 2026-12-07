@@ -7531,6 +7531,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     state.render_scheduler.set_seat_active(true);
     state.continuous_redraw.set_seat_active(true);
     let backend=LibinputInputBackend::new(context.clone());
+    let mut startup_input_context=context.clone();
     let mut events=calloop::EventLoop::<BridgeState>::try_new()?;
     // Clones share the SAME libinput context: the udev GPU-loss handler
     // must actually suspend it, not just ignore subsequent input events.
@@ -8228,8 +8229,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // inventory; otherwise already-plugged absolute devices lose their
     // udev binding while later hotplugged devices retain it. The event loop
     // has not dispatched any Wayland or input source yet.
-    context.dispatch()?;
-    for event in &mut context {
+    startup_input_context.dispatch()?;
+    for event in &mut startup_input_context {
         if let libinput::Event::Device(libinput::event::DeviceEvent::Added(added))=event {
             register(&mut state,libinput::event::EventTrait::device(&added));
         }
