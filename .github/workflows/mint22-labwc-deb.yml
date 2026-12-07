@@ -21,9 +21,11 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install build and preview test dependencies
@@ -39,7 +41,21 @@ jobs:
         run: cargo build -p melania-panel -p melania-desktop-surface -p melania-files -p melania-settings -p melania-services -p melania-notifyd -p melania-notifyctl
       - name: Build Debian package with versioned runtime dependencies
         run: python3 scripts/package-labwc-deb.py --commit "$(git rev-parse HEAD)" --output reports/labwc-deb --gtk-layer-shell-lib "$PWD/target/mint-runtime/lib/libgtk4-layer-shell.so.1.0.4" --gtk-layer-shell-license "$PWD/target/mint-runtime/share/licenses/gtk4-layer-shell/LICENSE"
-      - name: Inspect payload and test install and removal on disposable runner
+      - name: Build the exact previous package for upgrade and rollback
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          # The first parent is the exact base of the merge commit tested here.
+          previous="$(git rev-parse HEAD^1)"
+          baseline="$RUNNER_TEMP/melania-mint-baseline"
+          git worktree add --detach "$baseline" "$previous"
+          (
+            cd "$baseline"
+            # The candidate archive is already sealed; reuse compiled dependencies.
+            CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build -p melania-panel -p melania-desktop-surface -p melania-files -p melania-settings -p melania-services -p melania-notifyd -p melania-notifyctl
+            python3 scripts/package-labwc-deb.py --bin-dir "$GITHUB_WORKSPACE/target/debug" --commit "$previous" --output "$RUNNER_TEMP/melania-mint-previous-deb" --gtk-layer-shell-lib "$GITHUB_WORKSPACE/target/mint-runtime/lib/libgtk4-layer-shell.so.1.0.4" --gtk-layer-shell-license "$GITHUB_WORKSPACE/target/mint-runtime/share/licenses/gtk4-layer-shell/LICENSE"
+          )
+      - name: Test installed preview and verify package transitions
         run: |
           set -euo pipefail
           deb=$(find "$PWD/reports/labwc-deb" -maxdepth 1 -name '*.deb' -type f)
@@ -55,8 +71,28 @@ jobs:
           before=$(mktemp)
           after=$(mktemp)
           find /usr/share/wayland-sessions /usr/share/xsessions -type f -print 2>/dev/null | sort > "$before" || true
-          sudo apt-get install -y "$deb"
           trap 'sudo apt-get remove -y melania-desktop-preview' EXIT
+          verify_package() {
+            local archive="$1" source="$2"
+            test "$(dpkg-query -W -f='${Status}' melania-desktop-preview)" = 'install ok installed'
+            test "$(dpkg-query -W -f='${Version}' melania-desktop-preview)" = "$(dpkg-deb -f "$archive" Version)"
+            test "$(cat /usr/lib/melania-desktop-preview/COMMIT)" = "$source"
+          }
+          previous_deb=''
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            baseline="$RUNNER_TEMP/melania-mint-baseline"
+            previous="$(git rev-parse HEAD^1)"
+            test "$previous" = "$(git -C "$baseline" rev-parse HEAD)"
+            previous_deb=$(find "$RUNNER_TEMP/melania-mint-previous-deb" -maxdepth 1 -name '*.deb' -type f)
+            test -f "$previous_deb"
+            dpkg --compare-versions "$(dpkg-deb -f "$previous_deb" Version)" lt "$(dpkg-deb -f "$deb" Version)"
+            sudo apt-get install -y "$previous_deb"
+            verify_package "$previous_deb" "$previous"
+            bash /usr/lib/melania-desktop-preview/scripts/melania-labwc-session --check
+            echo "MELANIA_MINT_PREVIOUS_COMMIT=$previous"
+          fi
+          sudo apt-get install -y "$deb"
+          verify_package "$deb" "$(git rev-parse HEAD)"
           bash /usr/lib/melania-desktop-preview/scripts/melania-labwc-session --check
           python3 /usr/lib/melania-desktop-preview/scripts/stage-melania-labwc-session.py --bin /usr/lib/melania-desktop-preview/target/debug --verify
           private=/usr/lib/melania-desktop-preview/target/melania-labwc-session/lib
@@ -74,6 +110,15 @@ jobs:
           grep -q "^MELANIA_LABWC_REAL_DESKTOP_CONTEXT_PASS=true$" reports/labwc-deb/installed-session.log
           grep -q "^MELANIA_LABWC_REAL_START_FOLDER_PASS=true$" reports/labwc-deb/installed-session.log
           cp reports/melania-labwc-live-session.png reports/melania-labwc-session.log reports/labwc-deb/
+          if [[ -n "$previous_deb" ]]; then
+            echo MELANIA_MINT_PREVIEW_UPGRADE_PASS=true
+            sudo apt-get install -y --allow-downgrades "$previous_deb"
+            verify_package "$previous_deb" "$previous"
+            bash "$baseline/scripts/smoke-melania-labwc.sh" --installed-preview 2>&1 | tee reports/labwc-deb/rollback-session.log
+            grep -q '^MELANIA_LABWC_INSTALLED_PACKAGE_SESSION_PASS=true$' reports/labwc-deb/rollback-session.log
+            grep -q '^MELANIA_LABWC_REAL_NESTED_SESSION_PASS=true$' reports/labwc-deb/rollback-session.log
+            echo MELANIA_MINT_PREVIEW_ROLLBACK_PASS=true
+          fi
           sudo apt-get remove -y melania-desktop-preview
           trap - EXIT
           test ! -e /usr/bin/melania-desktop-preview
@@ -88,6 +133,7 @@ jobs:
           name: melania-mint22-installed-session-diagnostics
           path: |
             reports/labwc-deb/installed-session.log
+            reports/labwc-deb/rollback-session.log
             reports/melania-labwc-session.log
             reports/melania-labwc-live-session.png
           if-no-files-found: warn
