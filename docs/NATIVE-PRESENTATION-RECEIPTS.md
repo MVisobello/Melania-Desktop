@@ -83,3 +83,10 @@ a comparison marked withheld and returns nonzero. CPU/RSS/PSS are
 process counters and GPU engine measurements remain unavailable where
 the driver does not expose attributable counters. No claim is made
 about physical GPUs or whole-machine power.
+
+The separate paired idle polling workflow fixes the baseline commit to
+the probe-compatible 12 ms reference build and the candidate to the
+checked-out desktop build (250 ms idle fallback). Both use the same Rust
+toolchain, dependency lock, FD readiness sources and scene instrumentation.
+It measures the effect of this idle-poll change, not all compositor
+optimizations.

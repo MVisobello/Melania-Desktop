@@ -1,0 +1,64 @@
+name: Melania native paired idle polling comparison
+on:
+  pull_request:
+    paths:
+      - .github/workflows/qemu-native-resource-pairs.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-resource-polling-pairs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare-polling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      BASELINE_COMMIT: a8da2a444cad35a590f404eb535f7e7622369e13
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native build and disposable guest dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+      - name: Build and verify the exact baseline and candidate binaries
+        run: |
+          set -euo pipefail
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          git fetch --no-tags --depth=2 origin "$BASELINE_COMMIT"
+          test "$(git rev-parse "$BASELINE_COMMIT^{commit}")" = "$BASELINE_COMMIT"
+          prior="$RUNNER_TEMP/melania-polling-before"
+          git worktree add --detach "$prior" "$BASELINE_COMMIT"
+          # Reuse the same lock resolution and Rust toolchain for both arms.
+          cargo generate-lockfile
+          cp Cargo.lock "$prior/Cargo.lock"
+          cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+          cp target/debug/melania-native "$RUNNER_TEMP/melania-native-after"
+          # Use the same target cache; keep each version in its own immutable
+          # location before a later compile can overwrite the cache path.
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path "$prior/Cargo.toml" \
+            -p melania-native --bin melania-native
+          cp target/debug/melania-native "$RUNNER_TEMP/melania-native-before"
+          cp "$RUNNER_TEMP/melania-native-after" target/debug/melania-native
+          printf 'MELANIA_QEMU_RESOURCE_BASELINE_BIN=%s\nMELANIA_QEMU_RESOURCE_BASELINE_SHA=%s\nMELANIA_QEMU_RESOURCE_BASELINE_SHA256=%s\n' \
+            "$RUNNER_TEMP/melania-native-before" "$BASELINE_COMMIT" \
+            "$(sha256sum "$RUNNER_TEMP/melania-native-before" | awk '{print $1}')" >> "$GITHUB_ENV"
+      - name: Compare both builds in one guest with counterbalanced idle and active pairs
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-resource-pairs
+          MELANIA_QEMU_FOCUSED_MODE: resource-pairs
+        run: bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-native-resource-polling-pairs
+          path: reports/qemu-resource-pairs/
+          if-no-files-found: warn
