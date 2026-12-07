@@ -2092,6 +2092,7 @@ run_native_xdg_multihead_shm_probe() (
         split($1,k,"="); ack[k[2]]=NR; acks[k[2]]++
       }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2$/ {keep=NR; keeps++}
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_SESSION_HANDOFF=true$/ {handoff=NR; handoffs++}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=11$/ {post11=NR}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=12$/ {post12=NR}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2$/ {teardown=NR}
@@ -2103,7 +2104,7 @@ run_native_xdg_multihead_shm_probe() (
           ack[4]<a && a<trial[1] && trial[1]<fresh[5] && fresh[5]<fresh[6] &&
           fresh[6]<restore && restore<repaint && repaint<rearm && rearm<ack[7] &&
           ack[7]<b && b<trial[2] && trial[2]<fresh[8] && fresh[8]<fresh[9] &&
-          fresh[9]<fresh[10] && fresh[10]<keep && keep<post11 && post11<post12 &&
+          fresh[9]<fresh[10] && fresh[10]<keep && handoffs==1 && keep<handoff && handoff<post11 && post11<post12 &&
           post12<teardown && teardown<console)
       }
     ' "$dir/server.log" || fatal 'two_display_previews_lost_order_or_repeated_a_frame'
@@ -2140,6 +2141,7 @@ run_native_xdg_multihead_shm_probe() (
     }
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=11 / {next_frame=NR}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2$/ {adopted=NR; adoptions++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_SESSION_HANDOFF=true$/ {handoff=NR; handoffs++}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=11$/ {kept_a=NR}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=12$/ {kept_b=NR}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2$/ {teardown=NR}
@@ -2147,12 +2149,12 @@ run_native_xdg_multihead_shm_probe() (
     END {
       if (manual==2) {
         settled=(adoptions==1 && !restores && !repaints && !requests && !timeouts &&
-            latest<adopted && adopted<next_frame && next_frame<kept_a &&
+            latest<adopted && handoffs==1 && adopted<handoff && handoff<next_frame && next_frame<kept_a &&
             kept_a<kept_b && kept_b<teardown && teardown<console)
       } else {
         if (manual==1) good_time=(requests==1 && !timeouts && early>0 && early<20000)
         else good_time=(timeouts==1 && !requests && elapsed>=50000 && elapsed<=56000)
-        settled=(restores==1 && repaints==1 && restore_cohorts==1 && !adoptions &&
+        settled=(restores==1 && repaints==1 && restore_cohorts==1 && !adoptions && !handoffs &&
             latest<restore_cohort && restore_cohort<restored &&
             restored<repainted && repainted<next_frame && good_time)
       }
