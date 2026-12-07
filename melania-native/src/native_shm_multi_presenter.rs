@@ -8,7 +8,7 @@ use crate::{
     damage_regions::OutputDamageFrame,
     native_output_dispatch::{MultiOutputFlipReceipt,MultiOutputScanoutEpoch,NativeMultiOutputFlips},
     native_shm_output_scene::PreparedShmOutputUpdate,
-    output_scale::ScaledOutput,
+    output_scale::{ScaledOutput,ScanoutProjection},
     retained_gpu_layout::{GpuRect,RecoverableLogicalScene},
 };
 use drm::control::{framebuffer,Device as ControlDevice};
@@ -51,11 +51,40 @@ impl NativeShmMultiPresenter {
         self.submit_prepared(flips,ticket,update,timeout,&mut guard,&mut render)
     }
 
+    pub(crate) fn submit_projected<C:ControlDevice>(
+        &mut self,flips:&mut NativeMultiOutputFlips<'_,C>,scene:&RecoverableLogicalScene,
+        job:DirectGpuFrame,new_placement:Option<GpuRect>,timeout:Duration,
+        guard:impl FnMut()->Result<(),String>,
+        render:impl FnMut(&RecoverableLogicalScene,ScanoutProjection,framebuffer::Handle,
+            &OutputDamageFrame)->Result<(),String>,
+    )->Result<(),String> {
+        let ticket=job.0;
+        let epoch=flips.presentation_epoch().ok_or("lost SHM presentation epoch")?;
+        let update=PreparedShmOutputUpdate::stage_direct(
+            epoch,flips.scaled_layout(),scene,job,new_placement)?;
+        self.submit_prepared_projected(flips,ticket,update,timeout,guard,render)
+    }
+
     pub(crate) fn submit_prepared<C:ControlDevice>(
         &mut self,flips:&mut NativeMultiOutputFlips<'_,C>,ticket:PlannedSceneFrame,
         update:PreparedShmOutputUpdate,timeout:Duration,
-        mut guard:impl FnMut()->Result<(),String>,
+        guard:impl FnMut()->Result<(),String>,
         mut render:impl FnMut(&RecoverableLogicalScene,ScaledOutput,framebuffer::Handle,
+            &OutputDamageFrame)->Result<(),String>,
+    )->Result<(),String> {
+        use crate::native_mode_preview::OutputOrientation::Normal;
+        if flips.scaled_layout().projections().iter().any(|mapping|mapping.orientation()!=Normal) {
+            return Err("unoriented SHM renderer cannot schedule a projected output".into());
+        }
+        self.submit_prepared_projected(flips,ticket,update,timeout,guard,|scene,mapping,fb,damage|
+            render(scene,mapping.native_head(),fb,damage))
+    }
+
+    fn submit_prepared_projected<C:ControlDevice>(
+        &mut self,flips:&mut NativeMultiOutputFlips<'_,C>,ticket:PlannedSceneFrame,
+        update:PreparedShmOutputUpdate,timeout:Duration,
+        mut guard:impl FnMut()->Result<(),String>,
+        mut render:impl FnMut(&RecoverableLogicalScene,ScanoutProjection,framebuffer::Handle,
             &OutputDamageFrame)->Result<(),String>,
     )->Result<(),String> {
         if self.pending.is_some() {
@@ -78,9 +107,9 @@ impl NativeShmMultiPresenter {
             if flips.dirty_outputs().into_iter().collect::<BTreeSet<_>>()!=outputs {
                 return Err("SHM damage did not match acquired output inventory".into());
             }
-            let count=flips.render_dirty_outputs(ticket.generation,timeout,|rect,fb,damage|{
+            let count=flips.render_projected_dirty_outputs(ticket.generation,timeout,|mapping,fb,damage|{
                 guard()?;
-                render(update.candidate(),rect,fb,damage)?;
+                render(update.candidate(),mapping,fb,damage)?;
                 // Pump ownership and hotplug watches again after drawing
                 // but before the dispatcher queues the page flip.
                 guard()?;

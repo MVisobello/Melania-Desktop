@@ -1204,6 +1204,14 @@ fn run_active_multi_shm(
         },
         _=>return Err("live half-turn requires explicit isolated asynchronous preview".into()),
     };
+    if let Some(rotated)=rotated_right {
+        use crate::{native_mode_preview::OutputOrientation::*,output_scale::ScanoutProjection};
+        let mappings=flips.scaled_layout().outputs().iter().map(|&head|
+            ScanoutProjection::new(head,if head.id==rotated {Degrees180}else{Normal})
+                .ok_or("invalid isolated rotated output projection"))
+            .collect::<Result<Vec<_>,_>>()?;
+        flips.reconfigure_projected_layout(mappings)?;
+    }
     let outputs=flips.scaled_layout().outputs().to_vec();
     let modes=flips.active_output_modes()?;
     let logical:Vec<_>=outputs.iter().map(|output|output.logical_rect().ok_or("invalid live logical extent"))
@@ -1222,7 +1230,9 @@ fn run_active_multi_shm(
         let mut scene=RecoverableLogicalScene::default();
         let mut texture_source=RecoverableLogicalScene::default();
         let mut textures=std::collections::BTreeMap::new();
-        let mut draw=|candidate:&RecoverableLogicalScene,output:ScaledOutput,fb,oracle:Option<(u64,u64)>|->Result<(),String>{
+        let mut draw=|candidate:&RecoverableLogicalScene,
+            projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>|->Result<(),String>{
+            let output=projection.native_head();
             let result=(||->Result<(),Box<dyn Error>>{
                 textures.retain(|id,_|candidate.get(*id).is_some());
                 for window in candidate.windows() {
@@ -1246,10 +1256,7 @@ fn run_active_multi_shm(
                 let mut target=renderer.bind(buffer)?;
                 let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
                 frame.clear(Color32F::new(0.08,0.12,0.18,1.0),&[Rectangle::from_size(size.into())])?;
-                let orientation=if rotated_right==Some(output.id) {
-                    crate::native_mode_preview::OutputOrientation::Degrees180
-                } else {crate::native_mode_preview::OutputOrientation::Normal};
-                draw_oriented_logical_output_scene(&mut frame,output,orientation,&windows)?;
+                draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
                 frame.finish()?.wait()?;
                 if let Some((sequence,role))=oracle {
                     let window=candidate.get(role).ok_or("missing client role for real scanout pixel check")?;
@@ -1267,9 +1274,7 @@ fn run_active_multi_shm(
                     let logical_x=rect.x+rect.width/2-head.x;
                     let logical_y=rect.y+rect.height/2-head.y;
                     let (x,y)=if rotated_right==Some(output.id) {
-                        let map=crate::output_scale::ScanoutProjection::new(output,orientation)
-                            .ok_or("invalid rotated visible sample geometry")?;
-                        let (x,y)=map.desktop_to_scanout(f64::from(rect.x)+f64::from(rect.width)/2.0,
+                        let (x,y)=projection.desktop_to_scanout(f64::from(rect.x)+f64::from(rect.width)/2.0,
                             f64::from(rect.y)+f64::from(rect.height)/2.0)
                             .ok_or("rotated visible sample is outside the right output")?;
                         (x.floor() as i32,y.floor() as i32)
@@ -1304,7 +1309,7 @@ fn run_active_multi_shm(
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
         for route in &topology.active {flips.invalidate_output(route.connector);}
-        if flips.render_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
+        if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
             draw(&scene,out,fb,None)?;
             guard()
@@ -1376,7 +1381,7 @@ fn run_active_multi_shm(
                 };
                 let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
-                presenter.submit(&mut flips,&scene,job,placement,Duration::from_secs(3),
+                presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle))?;
                 loop {
                     guard()?;
@@ -1418,7 +1423,7 @@ fn run_active_multi_shm(
                     // content. Repaint both with the latest same-role pixels
                     // before accepting another ordinary frame or client ACK.
                     for route in &topology.active {flips.invalidate_output(route.connector);}
-                    if flips.render_dirty_outputs(expired.last.generation,Duration::from_secs(3),|out,fb,_|{
+                    if flips.render_projected_dirty_outputs(expired.last.generation,Duration::from_secs(3),|out,fb,_|{
                         guard()?;
                         draw(&scene,out,fb,None)?;
                         guard()
