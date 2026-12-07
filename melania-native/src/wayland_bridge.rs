@@ -7530,12 +7530,6 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     state.lifecycle.on_session(SessionEvent::ActivateSession);
     state.render_scheduler.set_seat_active(true);
     state.continuous_redraw.set_seat_active(true);
-    context.dispatch()?;
-    for event in &mut context {
-        if let libinput::Event::Device(libinput::event::DeviceEvent::Added(added))=event {
-            register(&mut state,libinput::event::EventTrait::device(&added));
-        }
-    }
     let backend=LibinputInputBackend::new(context.clone());
     let mut events=calloop::EventLoop::<BridgeState>::try_new()?;
     // Clones share the SAME libinput context: the udev GPU-loss handler
@@ -8228,6 +8222,17 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 ViewporterState::new::<BridgeState>(&handle)));
         }
     }
+    }
+    // The initial libinput DeviceAdded events are one-shot. Register them
+    // only after the scanout worker has supplied the verified connector
+    // inventory; otherwise already-plugged absolute devices lose their
+    // udev binding while later hotplugged devices retain it. The event loop
+    // has not dispatched any Wayland or input source yet.
+    context.dispatch()?;
+    for event in &mut context {
+        if let libinput::Event::Device(libinput::event::DeviceEvent::Added(added))=event {
+            register(&mut state,libinput::event::EventTrait::device(&added));
+        }
     }
     if std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") {
         if !persistent_direct || !state.persistent_gpu_resize() ||
