@@ -88,13 +88,6 @@ fn frame_identity(header:&[u8;32],previous:Option<FrameIdentity>)
     Ok(identity)
 }
 
-fn next_direct_frame(
-    stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
-    previous:Option<FrameIdentity>,guard:impl FnMut()->io::Result<()>,
-)->Result<Option<(FrameIdentity,DirectGpuFrame)>,Box<dyn Error>> {
-    read_next_frame(stream,gpu,previous,None,||false,guard)
-}
-
 // Revert and expiry may only stop the reader at the boundary before a frame
 // without losing bytes. A partial input still retains its own guard.
 fn read_next_frame(
@@ -215,6 +208,107 @@ enum LivePreviewEnd {
     PreflightOnly,
     Restored(ExpiredLivePreview),
     KeptUntilSessionExit,
+}
+
+/// State retained by the adopted renderer across transport boundaries.
+/// The preview timer only marks fixture observations; it cannot end drawing.
+struct KeptFrameState<'card> {
+    flips:NativeMultiOutputFlips<'card,DrmDeviceFd>,
+    scene:RecoverableLogicalScene,
+    last:FrameIdentity,
+    fronts:Vec<framebuffer::Handle>,
+    presenter:NativeShmMultiPresenter,
+}
+
+enum KeptFrameBoundary<C> {TransportClosed,Control(C)}
+
+impl KeptFrameState<'_> {
+    fn run_until_boundary<C>(
+        &mut self,card:&DrmDeviceFd,stream:&mut UnixStream,
+        gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,viewport:GpuViewport,
+        slots:&[(connector::Handle,[framebuffer::Handle;2])],deadline:Instant,
+        mut lease:impl FnMut()->Result<(),String>,
+        mut verify_fronts:impl FnMut(&[framebuffer::Handle])->Result<(),Box<dyn Error>>,
+        mut control:impl FnMut()->io::Result<Option<C>>,
+        mut draw:impl FnMut(&RecoverableLogicalScene,ScaledOutput,framebuffer::Handle,bool)->Result<(),String>,
+    )->Result<KeptFrameBoundary<C>,Box<dyn Error>> {
+        loop {
+            let frame=read_frame_event(stream,gpu,Some(self.last),||{
+                lease().map_err(io::Error::other)?;
+                verify_fronts(&self.fronts).map_err(|error|io::Error::other(error.to_string()))?;
+                Ok(())
+            },&mut control)?;
+            let (identity,job)=match frame {
+                ReadEvent::Frame(identity,job)=>(identity,job),
+                ReadEvent::Closed=>return Ok(KeptFrameBoundary::TransportClosed),
+                ReadEvent::Control(command)=>{
+                    // A control transition cannot abandon an in-flight
+                    // flip or transfer a foreign KMS cohort to the caller.
+                    lease()?;
+                    verify_fronts(&self.fronts)?;
+                    if !self.flips.verify_quiescent_topology()? ||
+                        !self.flips.dirty_outputs().is_empty() {
+                        return Err("kept frame control boundary is not quiescent".into());
+                    }
+                    return Ok(KeptFrameBoundary::Control(command));
+                }
+            };
+            let ticket=job.0;
+            let role=job.1;
+            let sample=identity.sequence<=12;
+            if sample {
+                let DirectGpuUpdate::Shm(pixels)=&job.2 else {
+                    return Err("kept fixture expected a fresh SHM commit".into());
+                };
+                let before=self.scene.get(role).ok_or("kept frame lost its mapped role")?;
+                if pixels.bytes()==before.pixels().data.as_slice() || !pixels.is_opaque() {
+                    return Err("kept Wayland frame did not supply new opaque pixels".into());
+                }
+            }
+            let placement=match &job.2 {
+                DirectGpuUpdate::Shm(pixels) if self.scene.get(role).is_none()=>{
+                    let (w,h)=pixels.dimensions();
+                    Some(RetainedGpuLayout::with_viewport(viewport)
+                        .place_multihead_buffer(role,w,h,self.flips.scaled_layout().outputs())?)
+                }
+                _=>None,
+            };
+            self.presenter.submit(&mut self.flips,&self.scene,job,placement,Duration::from_secs(3),
+                &mut lease,|scene,out,id,_|{
+                    draw(scene,out,id,sample)?;
+                    if sample {
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={} connector={} fb={}",
+                            identity.sequence,out.id,u32::from(id));
+                    }
+                    Ok(())
+                })?;
+            let fronts=&mut self.fronts;
+            loop {
+                lease()?;
+                self.presenter.check_deadline(&mut self.flips,Instant::now())?;
+                if !drm_readable(card)? {continue;}
+                if let Some(confirmed)=self.presenter.on_drm_readable_with(
+                    &mut self.flips,&mut self.scene,&mut lease,|flip|{
+                        let index=slots.iter().position(|(id,_)|*id==flip.connector)
+                            .ok_or("kept frame reached a foreign connector")?;
+                        fronts[index]=flip.framebuffer;
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
+                            identity.sequence,flip.generation,u32::from(flip.connector),u32::from(flip.crtc),u32::from(flip.framebuffer));
+                        Ok(())
+                    })? {
+                    if confirmed!=ticket {return Err("kept presenter acknowledged a foreign frame".into());}
+                    break;
+                }
+            }
+            verify_fronts(fronts)?;
+            if sample && Instant::now()>=deadline {
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE={}",identity.sequence);
+            }
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
+            acknowledge(stream,identity)?;
+            self.last=identity;
+        }
+    }
 }
 
 type FixtureMode=(connector::Handle,control::Mode);
@@ -545,79 +639,28 @@ fn preflight_qemu_live_scene(
                     publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&updated,false,true)?;
                     lease()?;
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2");
-                    // From now on the regular SHM presenter owns this
-                    // epoch, including callbacks/removals. No candidate
-                    // timer or forced restore is allowed to stop it.
-                    let mut presenter=NativeShmMultiPresenter::default();
-                    loop {
-                        let Some((identity,job))=next_direct_frame(stream,gpu,Some(last),||{
-                            lease().map_err(io::Error::other)?;
-                            verify_fronts(&fronts).map_err(|error|io::Error::other(error.to_string()))?;
-                            // Keep the private endpoint responsive during
-                            // idle rendering without reopening the decision:
-                            // the recorded choice means Idle and rejects replay.
+                    let mut state=KeptFrameState{
+                        flips:adopted,scene:updated,last,fronts,
+                        presenter:NativeShmMultiPresenter::default(),
+                    };
+                    let stopped:KeptFrameBoundary<std::convert::Infallible>=state.run_until_boundary(
+                        card,stream,gpu,viewport,&candidate_slots,deadline,&mut *lease,verify_fronts,||{
+                            // The old decision is final and stays responsive
+                            // while this fixture has no further catalog.
                             preview_socket.pump_live_status(generation,deadline,false,&requested)?;
-                            Ok(())
-                        })? else {break;};
-                        let ticket=job.0;
-                        let role=job.1;
-                        let sample=identity.sequence<=12;
-                        if sample {
-                            let DirectGpuUpdate::Shm(pixels)=&job.2 else {
-                                return Err("kept fixture expected a fresh SHM commit".into());
-                            };
-                            let before=updated.get(role).ok_or("kept frame lost its mapped role")?;
-                            if pixels.bytes()==before.pixels().data.as_slice() || !pixels.is_opaque() {
-                                return Err("kept Wayland frame did not supply new opaque pixels".into());
-                            }
-                        }
-                        let placement=match &job.2 {
-                            DirectGpuUpdate::Shm(pixels) if updated.get(role).is_none()=>{
-                                let (w,h)=pixels.dimensions();
-                                Some(RetainedGpuLayout::with_viewport(viewport)
-                                    .place_multihead_buffer(role,w,h,layout.outputs())?)
-                            }
-                            _=>None,
-                        };
-                        presenter.submit(&mut adopted,&updated,job,placement,Duration::from_secs(3),
-                            &mut *lease,|scene,out,id,_|{
-                                let (_,buffer,_)=resources.iter_mut().find(|(fb,_,_)|*fb==id)
-                                    .ok_or("lost kept scanout back buffer".to_string())?;
-                                paint_qemu_mode_probe(&mut painter,buffer,scene,out,sample)
-                                    .map_err(|error|error.to_string())?;
-                                if sample {
-                                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={} connector={} fb={}",
-                                        identity.sequence,out.id,u32::from(id));
-                                }
-                                Ok(())
-                            })?;
-                        loop {
-                            lease()?;
-                            presenter.check_deadline(&mut adopted,Instant::now())?;
-                            if !drm_readable(card)? {continue;}
-                            if let Some(confirmed)=presenter.on_drm_readable_with(
-                                &mut adopted,&mut updated,&mut *lease,|flip|{
-                                    let index=candidate_slots.iter().position(|(id,_)|*id==flip.connector)
-                                        .ok_or("kept frame reached a foreign connector")?;
-                                    fronts[index]=flip.framebuffer;
-                                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
-                                        identity.sequence,flip.generation,u32::from(flip.connector),
-                                        u32::from(flip.crtc),u32::from(flip.framebuffer));
-                                    Ok(())
-                                })? {
-                                if confirmed!=ticket {return Err("kept presenter acknowledged a foreign frame".into());}
-                                break;
-                            }
-                        }
-                        verify_fronts(&fronts)?;
-                        if sample && Instant::now()>=deadline {
-                            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE={}",identity.sequence);
-                        }
-                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
-                        acknowledge(stream,identity)?;
-                        last=identity;
+                            Ok(None)
+                        },|scene,out,id,sample|{
+                            let (_,buffer,_)=resources.iter_mut().find(|(fb,_,_)|*fb==id)
+                                .ok_or("lost kept scanout back buffer".to_string())?;
+                            paint_qemu_mode_probe(&mut painter,buffer,scene,out,sample)
+                                .map_err(|error|error.to_string())
+                        })?;
+                    match stopped {
+                        KeptFrameBoundary::TransportClosed=>{},
+                        KeptFrameBoundary::Control(never)=>match never {},
                     }
-                    adopted.revoke();
+                    state.flips.revoke();
+                    let fronts=state.fronts;
                     outcome=LivePreviewEnd::KeptUntilSessionExit;
                     return Ok((fronts,LiveModeRevert::KeptUntilSessionExit(accepted)));
                 }
