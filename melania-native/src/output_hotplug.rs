@@ -110,6 +110,8 @@ pub enum PlacementRecoveryError {
     StaleScene,
     InvalidWindow,
     TooManyWindows,
+    InvalidScanoutProof,
+    UnverifiedScanout,
 }
 
 /// Prepared whole-layout transition. It can be inspected without changing
@@ -322,10 +324,37 @@ impl RetainedPlacementRecovery {
 
     pub fn candidate(&self)->&crate::retained_gpu_layout::RecoverableLogicalScene { &self.candidate }
 
-    /// The caller must have independently verified the candidate's actual
-    /// presentations. This updates logical metadata and retained backing on
-    /// one compositor turn; it does not activate the seat or generate ACKs.
-    pub fn publish(
+    /// Bind one candidate to the buffers actually sampled before being
+    /// submitted. Require a real receipt from every surviving head, and
+    /// include any still-active withdrawn head that was explicitly blanked.
+    pub(crate) fn require_scanout(
+        self,epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
+        generation:u64,fronts:impl IntoIterator<Item=(u32,drm::control::crtc::Handle,drm::control::framebuffer::Handle)>,
+    )->Result<RetainedPlacementAwaitingScanout,PlacementRecoveryError> {
+        use PlacementRecoveryError as Error;
+        if self.placement.scene_generation.checked_add(1)!=Some(generation) ||
+            self.placement.outputs.is_empty() {
+            return Err(Error::InvalidScanoutProof);
+        }
+        let mut pending=std::collections::BTreeMap::new();
+        let mut buffers=std::collections::BTreeSet::new();
+        let mut crtcs=std::collections::BTreeSet::new();
+        for (connector,crtc,fb) in fronts {
+            if connector==0 || pending.len()>=crate::output_layout::MAX_LAYOUT_OUTPUTS ||
+                !buffers.insert(u32::from(fb)) || !crtcs.insert(u32::from(crtc)) ||
+                pending.insert(connector,(crtc,fb)).is_some() {
+                return Err(Error::InvalidScanoutProof);
+            }
+        }
+        if self.placement.outputs.iter().any(|head|!pending.contains_key(&head.id)) {
+            return Err(Error::InvalidScanoutProof);
+        }
+        Ok(RetainedPlacementAwaitingScanout{plan:self,epoch,generation,pending})
+    }
+
+    /// The verified receipt gate is the only production caller of this
+    /// atomic logical-state update. It does not own the hardware itself.
+    fn publish(
         self,topology:&mut OutputTopology,scene_generation:u64,
         live:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
     )->Result<Vec<WindowRecovery>,PlacementRecoveryError> {
@@ -338,6 +367,44 @@ impl RetainedPlacementRecovery {
         let changes=topology.apply_placement_recovery(self.placement,scene_generation)?;
         *live=self.candidate;
         Ok(changes)
+    }
+}
+
+/// A scene may not publish on an old lease, wrong framebuffer, or only
+/// a subset of its owned outputs. The dispatcher that produces these
+/// receipts has already verified the full kernel route and CRTC timing.
+pub(crate) struct RetainedPlacementAwaitingScanout {
+    plan:RetainedPlacementRecovery,
+    epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
+    generation:u64,
+    pending:std::collections::BTreeMap<u32,(drm::control::crtc::Handle,drm::control::framebuffer::Handle)>,
+}
+
+impl RetainedPlacementAwaitingScanout {
+    pub(crate) fn ready(&self)->bool {self.pending.is_empty()}
+
+    pub(crate) fn observe(
+        &mut self,active:Option<crate::native_output_dispatch::MultiOutputScanoutEpoch>,
+        receipt:&crate::native_output_dispatch::MultiOutputFlipReceipt,
+    )->Result<(),PlacementRecoveryError> {
+        let connector=u32::from(receipt.connector);
+        if active!=Some(self.epoch) || receipt.generation!=self.generation ||
+            self.pending.get(&connector)!=Some(&(receipt.crtc,receipt.framebuffer)) {
+            return Err(PlacementRecoveryError::InvalidScanoutProof);
+        }
+        self.pending.remove(&connector);
+        Ok(())
+    }
+
+    pub(crate) fn publish(
+        self,active:Option<crate::native_output_dispatch::MultiOutputScanoutEpoch>,
+        topology:&mut OutputTopology,scene_generation:u64,
+        live:&mut crate::retained_gpu_layout::RecoverableLogicalScene,
+    )->Result<Vec<WindowRecovery>,PlacementRecoveryError> {
+        if active!=Some(self.epoch) || !self.ready() {
+            return Err(PlacementRecoveryError::UnverifiedScanout);
+        }
+        self.plan.publish(topology,scene_generation,live)
     }
 }
 
@@ -360,6 +427,49 @@ mod retained_placement_tests {
         scene.set_visible(2,false).unwrap();
         (topology,scene,old)
     }
+    #[test]
+    fn retained_hotplug_scene_requires_exact_fresh_generation_and_all_owned_fronts() {
+        use crate::native_output_dispatch::{MultiOutputFlipReceipt,MultiOutputScanoutEpoch};
+        let (mut topology,mut scene,old)=fixtures();
+        let epoch=MultiOutputScanoutEpoch::allocate().unwrap();
+        let stale=MultiOutputScanoutEpoch::allocate().unwrap();
+        let fb=|id|drm::control::from_u32(id).unwrap();
+        let crtc=|id|drm::control::from_u32(id).unwrap();
+        let make=|topology:&OutputTopology,scene:&RecoverableLogicalScene|
+            RetainedPlacementRecovery::stage(topology,16,&[output(1,-400)],scene).unwrap();
+        assert!(make(&topology,&scene).require_scanout(epoch,17,[(2,crtc(12),fb(52))]).is_err());
+        assert!(make(&topology,&scene).require_scanout(epoch,17,[(1,crtc(11),fb(51)),(2,crtc(12),fb(51))]).is_err());
+        assert!(make(&topology,&scene).require_scanout(epoch,17,[(1,crtc(11),fb(51)),(2,crtc(11),fb(52))]).is_err());
+        assert!(make(&topology,&scene).require_scanout(epoch,16,[(1,crtc(11),fb(51))]).is_err());
+        let receipt=|connector,generation,buffer|MultiOutputFlipReceipt {
+            connector:drm::control::from_u32(connector).unwrap(),
+            crtc:drm::control::from_u32(connector+10).unwrap(),
+            framebuffer:fb(buffer),generation,vblank:1,
+        };
+        let mut awaited=make(&topology,&scene).require_scanout(epoch,17,[(1,crtc(11),fb(51)),(2,crtc(12),fb(52))]).unwrap();
+        assert!(awaited.observe(Some(stale),&receipt(1,17,51)).is_err());
+        assert!(awaited.observe(Some(epoch),&receipt(1,16,51)).is_err());
+        assert!(awaited.observe(Some(epoch),&receipt(1,17,99)).is_err());
+        assert!(awaited.observe(Some(epoch),&MultiOutputFlipReceipt{crtc:crtc(12),..receipt(1,17,51)}).is_err());
+        awaited.observe(Some(epoch),&receipt(1,17,51)).unwrap();
+        assert!(awaited.observe(Some(epoch),&receipt(1,17,51)).is_err());
+        assert!(!awaited.ready());
+        assert_eq!(awaited.publish(Some(epoch),&mut topology,16,&mut scene),
+            Err(PlacementRecoveryError::UnverifiedScanout));
+        assert_eq!(scene.get(1).unwrap().rect,old);
+        let mut awaited=make(&topology,&scene).require_scanout(epoch,17,[(1,crtc(11),fb(51)),(2,crtc(12),fb(52))]).unwrap();
+        awaited.observe(Some(epoch),&receipt(2,17,52)).unwrap();
+        awaited.observe(Some(epoch),&receipt(1,17,51)).unwrap();
+        assert_eq!(awaited.publish(None,&mut topology,16,&mut scene),
+            Err(PlacementRecoveryError::UnverifiedScanout));
+        assert_eq!(scene.get(1).unwrap().rect,old);
+        let mut awaited=make(&topology,&scene).require_scanout(epoch,17,[(1,crtc(11),fb(51)),(2,crtc(12),fb(52))]).unwrap();
+        awaited.observe(Some(epoch),&receipt(2,17,52)).unwrap();
+        awaited.observe(Some(epoch),&receipt(1,17,51)).unwrap();
+        assert!(awaited.publish(Some(epoch),&mut topology,16,&mut scene).is_ok());
+        assert_eq!(scene.get(1).unwrap().rect,GpuRect{x:-120,..old});
+    }
+
     #[test]
     fn retained_window_move_keeps_pixel_ownership_visibility_and_order() {
         let (mut topology,mut scene,old)=fixtures();
