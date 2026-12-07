@@ -81,8 +81,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     focused=MELANIA_QEMU_FOCUSED_DUAL_IDLE_VT_PASS=true ;;
   dual-output)
     guest_arg=--dual-output-only
-    # Keep cloud provisioning separate from the real 50-second preview.
-    vm_timeout=940
+    # Host budget includes cloud provisioning, three separate preview
+    # decisions and the pointer/mixed-DPI trials. Keep also sends new
+    # frames after the real 50-second guest deadline. This does not
+    # extend any compositor deadline or change the preview timeout.
+    vm_timeout=1200
     proof=MELANIA_NATIVE_MULTI_OUTPUT_QEMU_REACQUIRE_PASS=true
     focused=MELANIA_QEMU_FOCUSED_DUAL_OUTPUT_PASS=true ;;
   pending-vt)

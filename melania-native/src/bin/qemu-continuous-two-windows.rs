@@ -666,6 +666,11 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     let paced_mode_preview=state.multihead_shm &&
         std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let manual_mode_revert=paced_mode_preview &&
+        std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_REVERT").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let manual_mode_keep=paced_mode_preview &&
+        std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_KEEP").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
     let saved_heads=if paced_mode_preview {
         let find=|mode,origin|state.paired_done.iter()
             .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
@@ -677,11 +682,17 @@ fn main()->Result<(),Box<dyn Error>> {
         // The real Wayland windows remain mapped. Produce frames on
         // both sides of the actual 50s native preview deadline.
         if paced_mode_preview && (4..=11).contains(&index) {
-            std::thread::sleep(Duration::from_secs(if index==11 {19} else {5}));
+            let pace=if manual_mode_keep {
+                Duration::from_millis(if index==11 {51000}else{350})
+            } else if manual_mode_revert {
+                Duration::from_millis(if index==11 {3000}else{350})
+            } else {Duration::from_secs(if index==11 {19}else{5})};
+            std::thread::sleep(pace);
         }
         if let Some(heads)=saved_heads.as_ref().filter(|_|matches!(index,3|11)) {
             queue.roundtrip(&mut state)?;
-            let restore=index==11;
+            let restore=index==11 && !manual_mode_keep;
+            let kept=index==11 && manual_mode_keep;
             let left=if restore {(1280,800,74994)}else{(1024,768,60004)};
             let seam=if restore {1280}else{1024};
             let expected=[(left,(0,0)),((1024,768,60004),(seam,0))];
@@ -689,13 +700,14 @@ fn main()->Result<(),Box<dyn Error>> {
             for (i,(output,_)) in heads.iter().enumerate() {
                 let (_,mode,origin,done)=state.paired_done.iter().find(|(head,_,_,_)|head==output)
                     .ok_or("live wl_output lost a bound head")?;
-                if (*mode,*origin)!=expected[i] || *done<=previous_done[i] {
+                let complete=if kept {*done==previous_done[i]}else{*done>previous_done[i]};
+                if (*mode,*origin)!=expected[i] || !complete {
                     return Err(format!("wl_output did not publish the exact paired mode and origin before frame {index}: {mode:?} at {origin:?}").into());
                 }
                 previous_done[i]=*done;
             }
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
-                if restore {"restored"}else{"candidate"});
+                if kept {"kept"}else if restore {"restored"}else{"candidate"});
         }
         let surface=if index%2==1 {&first} else {&second};
         if managed_role_pixels && matches!(index,3|5|7|9) {

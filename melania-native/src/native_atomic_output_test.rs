@@ -377,6 +377,13 @@ mod live_mode_cohort_tests {
     }
 }
 
+#[derive(Clone,Copy)]
+pub(crate) enum LiveModeRevert {
+    Expired,
+    Requested(std::time::Instant),
+    KeptUntilSessionExit(std::time::Instant),
+}
+
 /// Run one real candidate-and-restore transaction while the isolated
 /// persistent worker is between client frames. Both candidate BOs
 /// already contain that worker's retained scene; none of them become an
@@ -390,7 +397,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
         &dyn Fn(&[framebuffer::Handle])->Result<(),Box<dyn Error>>,
         std::time::Instant,
         &LiveModeCohort,
-    )->Result<Vec<framebuffer::Handle>,Box<dyn Error>>,
+    )->Result<(Vec<framebuffer::Handle>,LiveModeRevert),Box<dyn Error>>,
     mut restored:impl FnMut(&LiveModeCohort)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
@@ -494,18 +501,31 @@ pub(crate) fn qemu_live_scene_roundtrip(
         let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2");
         let verify_fronts=|fronts:&[framebuffer::Handle]| restore_targets(Some(fronts),false).map(|_|());
-        let fronts=present_live_frames(&mut guard,&verify_fronts,deadline,&candidate)?;
+        let (fronts,reason)=present_live_frames(&mut guard,&verify_fronts,deadline,&candidate)?;
         guard()?;
         let restore=restore_targets(Some(&fronts),false)?;
-        if std::time::Instant::now()<deadline {return Err("preview rolled back before its actual deadline".into());}
+        match reason {
+            LiveModeRevert::Expired if std::time::Instant::now()>=deadline=>{},
+            LiveModeRevert::Requested(accepted)|LiveModeRevert::KeptUntilSessionExit(accepted)
+                if accepted>=visible && accepted<deadline=>{},
+            _=>return Err("live preview rollback lacks expiry or a timely same-generation request".into()),
+        }
         let restored_events=apply_qemu_modes(card,&restore,&old_modes,&mut guard)?;
         guard()?;
         check_baseline()?;
         let receipt=LiveModeCohort::from_readback(card,&restore,&old_modes,&restored_events)?;
         guard()?;
-        restored(&receipt)?;
-        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
-        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_TIMEOUT_MS={}",visible.elapsed().as_millis());
+        if matches!(reason,LiveModeRevert::KeptUntilSessionExit(_)) {
+            // Wayland is already ending. Only now is the old scanout
+            // restored for the outer console rollback; do not emit a
+            // spurious second mode transition to the departing clients.
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2");
+        } else {
+            restored(&receipt)?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2");
+            let cause=if matches!(reason,LiveModeRevert::Expired) {"TIMEOUT"}else{"MANUAL_REVERT"};
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_{cause}_MS={}",visible.elapsed().as_millis());
+        }
         Ok(())
     })();
     if work.is_err() {
@@ -746,7 +766,7 @@ fn qemu_two_output_mode_timeout(
             use std::io::Write;
             std::io::stdout().flush()?;
         }
-        let later_fronts=present_updated_preview_heads(card,&swapchains,&trial_layout,&mut *guard,3,
+        let later_fronts=present_updated_preview_heads(card,&swapchains,None,&trial_layout,&mut *guard,3,
             "MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_NEXT_FLIP",|connector,fb|{
             let index=swapchains.iter().position(|(id,_)|*id==connector).ok_or("lost preview paint output")?;
             let (_,buffer,_)=resources.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost preview paint target")?;
@@ -819,6 +839,7 @@ fn qemu_two_output_mode_timeout(
 /// as the baseline, then render and flip to separately owned back BOs.
 pub(crate) fn present_updated_preview_heads(
     card:&DrmDeviceFd,swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    owned_fronts:Option<&[(connector::Handle,framebuffer::Handle)]>,
     desktop:&crate::output_scale::ScaledDesktopLayout,
     guard:&mut dyn FnMut()->Result<(),String>,
     generation:u64,receipt_marker:&'static str,
@@ -828,18 +849,28 @@ pub(crate) fn present_updated_preview_heads(
     use rustix::event::{poll,PollFd,PollFlags};
     use std::time::{Duration,Instant};
     guard()?;
-    let mut flips=NativeMultiOutputFlips::capture_qemu(card,swapchains)?;
+    let mut flips=if let Some(fronts)=owned_fronts {
+        NativeMultiOutputFlips::capture_qemu_owned_fronts(card,swapchains,fronts)?
+    } else {NativeMultiOutputFlips::capture_qemu(card,swapchains)?};
     if flips.scaled_layout().outputs()!=desktop.outputs() {
         return Err("recaptured mode layout does not match the staged logical desktop".into());
     }
     if !flips.verify_quiescent_topology()? {
         return Err("preview scanout not quiescent before successor frame".into());
     }
+    let mut writes=Vec::with_capacity(swapchains.len());
     for (connector,buffers) in swapchains {
+        let slot=if let Some(fronts)=owned_fronts {
+            let front=fronts.iter().find(|(id,_)|id==connector).ok_or("missing owned preview front")?.1;
+            crate::native_mode_preview::candidate_back_slot(buffers,&front)
+                .ok_or("live preview has no distinct writable back buffer")?
+        } else {0};
+        let writable=buffers[slot];
         guard()?;
-        render(*connector,buffers[0])?;
+        render(*connector,writable)?;
         guard()?;
-        flips.queue(*connector,buffers[0],generation,Duration::from_secs(3))?;
+        flips.queue(*connector,writable,generation,Duration::from_secs(3))?;
+        writes.push((*connector,writable));
     }
     let mut confirmed=BTreeSet::new();
     while confirmed.len()<swapchains.len() {
@@ -858,8 +889,8 @@ pub(crate) fn present_updated_preview_heads(
         if !ready.contains(PollFlags::IN) {continue;}
         for receipt in flips.receive_ready()? {
             if receipt.generation!=generation || !confirmed.insert(u32::from(receipt.connector)) ||
-                !swapchains.iter().any(|(connector,buffers)|receipt.connector==*connector &&
-                    receipt.framebuffer==buffers[0]) {
+                !writes.iter().any(|(connector,fb)|receipt.connector==*connector &&
+                    receipt.framebuffer==*fb) {
                 return Err("unrelated preview successor flip receipt".into());
             }
             println!("{receipt_marker} connector={} crtc={} fb={}",
@@ -870,7 +901,7 @@ pub(crate) fn present_updated_preview_heads(
     if !flips.verify_quiescent_topology()? {
         return Err("preview successor frame did not leave two verified fronts".into());
     }
-    Ok(swapchains.iter().map(|(_,buffers)|buffers[0]).collect())
+    Ok(writes.into_iter().map(|(_,fb)|fb).collect())
 }
 
 /// Give the disposable two-scanout virtio guest an active second CRTC.

@@ -6577,7 +6577,8 @@ struct LiveMultiModeBridge {
 
 impl LiveMultiModeBridge {
     fn apply(&mut self,state:&mut BridgeState,notice:&LiveMultiModeNotice)->Result<(),Box<dyn Error>> {
-        if self.completed || notice.restored!=self.saved.is_some() ||
+        if self.completed || (notice.restored && notice.kept) ||
+            (notice.restored || notice.kept)!=self.saved.is_some() ||
             state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(notice.epoch) ||
             state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() ||
             notice.outputs.len()!=2 || self.base.len()!=2 || notice.rects.len()!=2 ||
@@ -6613,7 +6614,14 @@ impl LiveMultiModeBridge {
             return Err("live Wayland preview changed the wrong number of modes".into());
         }
         let next=DirectOutputLayout{layout,legacy_physical_scale:None};
-        let staged=if let Some((_,original,_))=self.saved.as_ref() {
+        let staged=if notice.kept {
+            if current.layout.outputs()!=next.layout.outputs() ||
+                state.direct_gpu_layout.viewport()!=notice.viewport ||
+                updates.iter().any(|(output,mode,_)|output.current_mode()!=Some(*mode)) {
+                return Err("cannot keep a different Wayland output or viewport".into());
+            }
+            state.direct_gpu_layout.clone()
+        } else if let Some((_,original,_))=self.saved.as_ref() {
             if original.viewport()!=notice.viewport {
                 return Err("live Wayland rollback viewport differs from the original".into());
             }
@@ -6637,8 +6645,15 @@ impl LiveMultiModeBridge {
             roles.push(role.clone());
         }
         if self.saved.as_ref().is_some_and(|(original_outputs,_,prior)|
-            prior.as_slice()!=roles.as_slice() || original_outputs.layout.outputs()!=next.layout.outputs()) {
-            return Err("live Wayland rollback no longer has the original roles and output layout".into());
+            prior.as_slice()!=roles.as_slice() ||
+            (notice.restored && original_outputs.layout.outputs()!=next.layout.outputs())) {
+            return Err("live Wayland settlement no longer has the pinned roles or layout".into());
+        }
+        if notice.kept {
+            self.saved.take();
+            self.completed=true;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_KEEP=true");
+            return Ok(());
         }
         let (width,height)=notice.viewport.size();
         if !state.window_interaction.resize_output(width,height) {

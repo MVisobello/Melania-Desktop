@@ -507,11 +507,20 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         card:&'card C,
         swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
     )->Result<Self,String> {
+        Self::capture_at_fronts(card,swapchains,None)
+    }
+
+    fn capture_at_fronts(
+        card:&'card C,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+        owned_fronts:Option<&[(connector::Handle,framebuffer::Handle)]>,
+    )->Result<Self,String> {
         use crate::native_output_topology::{
             inspect_stable_active_outputs_with_timings,validate_crtc_framebuffer_viewport,
         };
         let (topology,timings)=inspect_stable_active_outputs_with_timings(card)?;
-        if swapchains.len()!=topology.active.len() {
+        if swapchains.len()!=topology.active.len() ||
+            owned_fronts.is_some_and(|fronts|fronts.len()!=topology.active.len()) {
             return Err("multi-output swapchain inventory does not cover every active CRTC".into());
         }
         let damage=crate::native_output_probe_plan::plan_extended_output_damage(&topology)?;
@@ -528,9 +537,17 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             let mut matching=swapchains.iter().filter(|(id,_)|*id==route.connector);
             let (_,buffers)=matching.next().ok_or("missing connector swapchain")?;
             if matching.next().is_some() || buffers[0]==buffers[1] ||
-                buffers.iter().any(|fb|*fb==route.original_fb ||
-                    outputs.iter().any(|output|output.buffers.contains(fb) || output.front==*fb)) {
+                buffers.iter().any(|fb|outputs.iter().any(|output|output.buffers.contains(fb) || output.front==*fb)) {
                 return Err("duplicate or borrowed scanout framebuffer in swapchains".into());
+            }
+            if let Some(fronts)=owned_fronts {
+                let mut expected=fronts.iter().filter(|(id,_)|*id==route.connector);
+                if expected.next().map(|(_,front)|*front)!=Some(route.original_fb) ||
+                    expected.next().is_some() || !buffers.contains(&route.original_fb) {
+                    return Err("owned front adoption disagrees with the verified live CRTC".into());
+                }
+            } else if buffers.contains(&route.original_fb) {
+                return Err("borrowed scanout framebuffer in initial swapchain".into());
             }
             // Validate actual kernel FB dimensions and the saved viewport,
             // not the desktop-global location or a client-supplied size.
@@ -543,7 +560,8 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         }
         // Also reject an owned swapchain that aliases another connector's
         // original framebuffer, independent of connector enumeration order.
-        if outputs.iter().any(|a|outputs.iter().any(|b|a.buffers.contains(&b.route.original_fb))) {
+        if outputs.iter().any(|a|outputs.iter().any(|b|
+            a.route.connector!=b.route.connector && a.buffers.contains(&b.route.original_fb))) {
             return Err("swapchain aliases an original scanout framebuffer".into());
         }
         let crtcs=outputs.iter().map(|o|o.route.crtc).collect::<Vec<_>>();
@@ -561,6 +579,19 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
     )->Result<Self,String> {
         let mut dispatcher=Self::capture(card,swapchains)?;
+        dispatcher.qemu_counter=true;
+        Ok(dispatcher)
+    }
+
+    /// Rebind only already-owned preview scanouts. The fixture caller
+    /// provides the independently verified active front of every CRTC.
+    /// No ioctl writes and no framebuffer lifetime change occur here.
+    pub(crate) fn capture_qemu_owned_fronts(
+        card:&'card C,
+        swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+        fronts:&[(connector::Handle,framebuffer::Handle)],
+    )->Result<Self,String> {
+        let mut dispatcher=Self::capture_at_fronts(card,swapchains,Some(fronts))?;
         dispatcher.qemu_counter=true;
         Ok(dispatcher)
     }
