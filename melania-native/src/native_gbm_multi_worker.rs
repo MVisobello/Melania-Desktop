@@ -34,10 +34,9 @@ fn render_orientation(half:Option<HalfTurnHead>,connector:u32)->OutputOrientatio
 pub type QemuVerifiedOutput=(ScaledOutput,crate::outputs::ExactModeKey,OutputOrientation);
 
 pub struct QemuMultiShmReady {
-    pub outputs:Vec<ScaledOutput>,
+    pub projections:Vec<crate::output_scale::ScanoutProjection>,
     pub modes:ActiveOutputModes,
     pub viewport:GpuViewport,
-    pub rotated_right:Option<u32>,
     pub live_half_turn_connector:Option<u32>,
 }
 
@@ -1169,9 +1168,16 @@ fn run_active_multi_shm(
         }
         _=>return Err("invalid isolated native XDG mixed-scale opt-in".into()),
     }
+    use crate::native_mode_preview::OutputOrientation::{Normal,Degrees90,Degrees180,Degrees270};
     let rotated_right=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT").as_deref() {
         Err(std::env::VarError::NotPresent)=>None,
-        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && !preview_preflight=>{
+        Ok(angle @ ("YES_DISPOSABLE_QEMU"|"YES_DISPOSABLE_QEMU_90"|"YES_DISPOSABLE_QEMU_270"))
+            if proof_pixels && !preview_preflight=>{
+            let orientation=match angle {
+                "YES_DISPOSABLE_QEMU_90"=>Degrees90,
+                "YES_DISPOSABLE_QEMU_270"=>Degrees270,
+                _=>Degrees180,
+            };
             let right=flips.scaled_layout().outputs().iter().max_by_key(|head|head.logical_x)
                 .ok_or("rotated fixture has no right head")?;
             let route=topology.active.iter().find(|route|u32::from(route.connector)==right.id)
@@ -1181,7 +1187,7 @@ fn run_active_multi_shm(
                 right.scale.numerator()!=180 {
                 return Err("isolated rotation requires Virtual-2 at 150%".into());
             }
-            Some(right.id)
+            Some((right.id,orientation))
         },
         _=>return Err("non-normal output requires an isolated, non-preview QEMU worker".into()),
     };
@@ -1204,10 +1210,9 @@ fn run_active_multi_shm(
         },
         _=>return Err("live half-turn requires explicit isolated asynchronous preview".into()),
     };
-    if let Some(rotated)=rotated_right {
-        use crate::{native_mode_preview::OutputOrientation::*,output_scale::ScanoutProjection};
+    if let Some((rotated,orientation))=rotated_right {
         let mappings=flips.scaled_layout().outputs().iter().map(|&head|
-            ScanoutProjection::new(head,if head.id==rotated {Degrees180}else{Normal})
+            crate::output_scale::ScanoutProjection::new(head,if head.id==rotated {orientation}else{Normal})
                 .ok_or("invalid isolated rotated output projection"))
             .collect::<Result<Vec<_>,_>>()?;
         flips.reconfigure_projected_layout(mappings)?;
@@ -1270,10 +1275,11 @@ fn run_active_multi_shm(
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_DENSE sequence={sequence} scale120=180 source={}x{} logical={}x{}",
                             window.pixels().width,window.pixels().height,rect.width,rect.height);
                     }
-                    let head=output.logical_rect().ok_or("missing client pixel-check output")?;
+                    let head=projection.desktop_head().logical_rect().ok_or("missing client pixel-check output")?;
                     let logical_x=rect.x+rect.width/2-head.x;
                     let logical_y=rect.y+rect.height/2-head.y;
-                    let (x,y)=if rotated_right==Some(output.id) {
+                    let quarter=matches!(projection.orientation(),Degrees90|Degrees270);
+                    let (x,y)=if projection.orientation()!=Normal {
                         let (x,y)=projection.desktop_to_scanout(f64::from(rect.x)+f64::from(rect.width)/2.0,
                             f64::from(rect.y)+f64::from(rect.height)/2.0)
                             .ok_or("rotated visible sample is outside the right output")?;
@@ -1287,13 +1293,38 @@ fn run_active_multi_shm(
                     if x<0 || y<0 || x>=size.0 || y>=size.1 {
                         return Err("target CRTC does not contain its client test pixel".into());
                     }
-                    let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
                     let expected=[(30+(sequence*17)%200) as u8,(40+(sequence*31)%190) as u8,
                         (25+(sequence*43)%210) as u8];
-                    if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=4) {
-                        return Err(format!("native XDG scanout pixel {sequence}: {actual:?} expected {expected:?}").into());
+                    if quarter {
+                        // Independent portrait oracle: never use the
+                        // renderer's projection to choose the raw sample.
+                        // Four client quadrants differ in red/green, so
+                        // mirrored/inverse sampling cannot pass.
+                        for (qx,qy) in [(0,0),(1,0),(0,1),(1,1)] {
+                            let lx=rect.x-head.x+rect.width*(1+2*qx)/4;
+                            let ly=rect.y-head.y+rect.height*(1+2*qy)/4;
+                            let (w,h)=(i64::from(size.0),i64::from(size.1));
+                            let (px,py)=(i64::from(lx)*h/i64::from(head.width),
+                                i64::from(ly)*w/i64::from(head.height));
+                            let (raw_x,raw_y)=if projection.orientation()==Degrees90 {
+                                (w-1-py,px)
+                            } else {(py,h-1-px)};
+                            let actual=sample_direct_gpu_pixel(&mut renderer,i32::try_from(raw_x)?,i32::try_from(raw_y)?)?;
+                            let wanted=[expected[0].wrapping_add(qx as u8*79),
+                                expected[1].wrapping_add(qy as u8*83),expected[2]];
+                            if !actual.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
+                                return Err(format!("portrait scanout pixel {sequence} quad={qx},{qy} raw={raw_x},{raw_y}: {actual:?} expected {wanted:?}").into());
+                            }
+                        }
+                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PORTRAIT_QUADRANTS sequence={sequence} connector={} fb={} orientation={:?}",
+                            output.id,u32::from(fb),projection.orientation());
+                    } else {
+                        let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
+                        if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=4) {
+                            return Err(format!("native XDG scanout pixel {sequence}: {actual:?} expected {expected:?}").into());
+                        }
                     }
-                    if rotated_right==Some(output.id) {
+                    if projection.orientation()!=Normal {
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_VISIBLE sequence={sequence} connector={} fb={} x={x} y={y}",
                             output.id,u32::from(fb));
                     }
@@ -1334,7 +1365,14 @@ fn run_active_multi_shm(
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
             Some(LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,half,&mut guard)?)
         } else {None};
-        ready.send(QemuMultiShmReady{outputs,modes,viewport,rotated_right,live_half_turn_connector:half.map(|head|u32::from(head.connector))})
+        if let Some((id,orientation @ (Degrees90|Degrees270)))=rotated_right {
+            let head=flips.scaled_layout().logical().get(id).ok_or("confirmed portrait head missing")?;
+            let key=modes.get(id).ok_or("confirmed portrait mode missing")?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PORTRAIT_BOOT orientation={orientation:?} logical={}x{} mode={}x{} refresh_millihz={}",
+                head.width,head.height,key.width,key.height,key.refresh_millihz);
+        }
+        ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
+            modes,viewport,live_half_turn_connector:half.map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
