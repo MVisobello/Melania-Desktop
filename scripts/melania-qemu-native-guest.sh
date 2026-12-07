@@ -1825,6 +1825,13 @@ probe_two_head_gtk_mode() {
     # in the outside watchdog's group so a hang cannot leave it behind.
     gui_runner=(timeout --signal=TERM --kill-after=3s 105s xvfb-run -a
       timeout --foreground --signal=TERM --kill-after=3s 85s "$binary")
+  elif [[ "$late" == HALF_TURN_KEEP || ( "$side" == half-turn && "$late" == REARM_AFTER_REVERT ) ]]; then
+    # Actual KMS decisions and the 50-second product deadline are checked
+    # independently. Bound the GTK process separately from Xvfb start/exit:
+    # VM #634 completed Revert but the 30s combined wrapper killed the UI
+    # before it could verify the restored catalogue revision.
+    gui_runner=(timeout --signal=TERM --kill-after=3s 65s xvfb-run -a
+      timeout --foreground --signal=TERM --kill-after=3s 45s "$binary")
   fi
   MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT="$side" \
