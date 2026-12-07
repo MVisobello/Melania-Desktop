@@ -1081,6 +1081,29 @@ pub fn run_qemu_multi_shm_worker(
     }
 }
 
+// Do not mistake unrelated device/allocator failures for lost EGL state.
+fn is_typed_egl_context_loss(mut error: &(dyn Error + 'static)) -> bool {
+    for _ in 0..8 {
+        if let Some(egl) = error.downcast_ref::<smithay::backend::egl::EGLError>() {
+            return matches!(egl, smithay::backend::egl::EGLError::ContextLost);
+        }
+        let Some(cause) = error.source() else { return false };
+        error = cause;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn same_lease_retry_rejects_non_context_errors_and_string_lookalikes() {
+    use smithay::backend::{egl::{EGLError, MakeCurrentError}, renderer::gles::GlesError};
+    assert!(is_typed_egl_context_loss(&GlesError::ContextActivationError(
+        MakeCurrentError::from(EGLError::ContextLost))));
+    assert!(!is_typed_egl_context_loss(&GlesError::ContextActivationError(
+        MakeCurrentError::from(EGLError::BadAlloc))));
+    assert!(!is_typed_egl_context_loss(&io::Error::other("EGL_CONTEXT_LOST")));
+}
+
 fn run_active_multi_shm(
     mut stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
@@ -1251,6 +1274,11 @@ fn run_active_multi_shm(
             half.as_ref().is_some_and(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))=>true,
         _=>return Err("paint failure proof requires isolated mixed-density portrait preview".into()),
     };
+    let egl_retry_probe=match std::env::var("MELANIA_NATIVE_XDG_SHM_EGL_RETRY_PROOF").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if paint_failure_probe=>true,
+        _=>return Err("EGL retry proof requires isolated mixed-density portrait preview".into()),
+    };
     let outputs=flips.scaled_layout().outputs().to_vec();
     let modes=flips.active_output_modes()?;
     let logical:Vec<_>=outputs.iter().map(|output|output.logical_rect().ok_or("invalid live logical extent"))
@@ -1264,6 +1292,10 @@ fn run_active_multi_shm(
         .ok_or("no desktop extent")?;
     let height=logical.iter().map(|head|head.height).min().ok_or("no desktop height")?;
     let viewport=GpuViewport::new(i32::try_from(width)?,i32::try_from(height)?)?;
+    let mut renderer=Some(renderer);
+    let mut injected_egl=false;
+    let mut rebuilt_egl=false;
+    let egl_retry_head=std::cell::Cell::new(None::<u32>);
     let mut adopted_session=None;
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
@@ -1272,7 +1304,18 @@ fn run_active_multi_shm(
         let mut draw=|candidate:&RecoverableLogicalScene,
             projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>|->Result<(),String>{
             let output=projection.native_head();
+            loop {
             let result=(||->Result<(),Box<dyn Error>>{
+                if egl_retry_probe && !injected_egl && oracle.is_some_and(|(sequence,_)|sequence==3) {
+                    if egl_retry_head.get()!=Some(output.id) {
+                        return Err("diagnostic lacks a confirmed single-output draw boundary".into());
+                    }
+                    injected_egl=true;
+                    use smithay::backend::{egl::{EGLError,MakeCurrentError},renderer::gles::GlesError};
+                    return Err(GlesError::ContextActivationError(
+                        MakeCurrentError::from(EGLError::ContextLost)).into());
+                }
+                let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
                 textures.retain(|id,_|candidate.get(*id).is_some());
                 for window in candidate.windows() {
                     let id=window.id;
@@ -1343,7 +1386,7 @@ fn run_active_multi_shm(
                             let (raw_x,raw_y)=if projection.orientation()==Degrees90 {
                                 (w-1-py,px)
                             } else {(py,h-1-px)};
-                            let actual=sample_direct_gpu_pixel(&mut renderer,i32::try_from(raw_x)?,i32::try_from(raw_y)?)?;
+                            let actual=sample_direct_gpu_pixel(renderer,i32::try_from(raw_x)?,i32::try_from(raw_y)?)?;
                             let wanted=[expected[0].wrapping_add(qx as u8*79),
                                 expected[1].wrapping_add(qy as u8*83),expected[2]];
                             if !actual.into_iter().zip(wanted).all(|(a,b)|a.abs_diff(b)<=4) {
@@ -1353,7 +1396,7 @@ fn run_active_multi_shm(
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PORTRAIT_QUADRANTS sequence={sequence} connector={} fb={} orientation={:?}",
                             output.id,u32::from(fb),projection.orientation());
                     } else {
-                        let actual=sample_direct_gpu_pixel(&mut renderer,x,y)?;
+                        let actual=sample_direct_gpu_pixel(renderer,x,y)?;
                         if !actual.into_iter().zip(expected).all(|(a,b)|a.abs_diff(b)<=4) {
                             return Err(format!("native XDG scanout pixel {sequence}: {actual:?} expected {expected:?}").into());
                         }
@@ -1369,7 +1412,38 @@ fn run_active_multi_shm(
                     .ok_or("missing multihead rollback owner")?.submitted=true;
                 Ok(())
             })();
-            result.map_err(|error|error.to_string())
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) if egl_retry_probe && !rebuilt_egl &&
+                    egl_retry_head.get()==Some(output.id) && is_typed_egl_context_loss(error.as_ref()) => {
+                    let rebuild=(||->Result<(),Box<dyn Error>> {
+                        if candidate.windows().len()!=2 || candidate.windows().iter().any(|w|!w.visible) {
+                            return Err("EGL retry requires two retained visible SHM snapshots".into());
+                        }
+                        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                        let (before,before_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                        if before.active.len()!=2 || drm_readable(&card)? {
+                            return Err("EGL retry refused an unsettled two-output scanout".into());
+                        }
+                        textures.clear();
+                        texture_source=RecoverableLogicalScene::default();
+                        drop(renderer.take().ok_or("lost original EGL renderer")?);
+                        renderer=Some(unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?);
+                        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                        let (after,after_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                        crate::native_output_topology::verify_unchanged_scanout_epoch(
+                            &before,&before_timings,&after,&after_timings)?;
+                        if drm_readable(&card)? {return Err("EGL retry observed an unexpected DRM event".into());}
+                        Ok(())
+                    })();
+                    rebuild.map_err(|error|error.to_string())?;
+                    rebuilt_egl=true;
+                    println!("MELANIA_NATIVE_XDG_SHM_TYPED_EGL_RETRY sequence=3 pinned_fronts=2 injected={injected_egl}");
+                    // Retry the same pending frame once; normal scanout still requires a KMS ACK.
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+            }
         };
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
@@ -1513,10 +1587,30 @@ fn run_active_multi_shm(
                     }
                     _=>None,
                 };
+                if egl_retry_probe && identity.sequence==3 {
+                    let window=scene.get(job.1).filter(|window|window.visible)
+                        .ok_or("EGL diagnostic window does not have confirmed placement")?;
+                    let exact=match &job.2 {
+                        DirectGpuUpdate::ShmLogical{rect,..}=>*rect==window.rect,
+                        DirectGpuUpdate::Shm(pixels)=>pixels.dimensions()==(window.rect.width,window.rect.height),
+                        _=>false,
+                    };
+                    let rect=window.rect;
+                    let assignment=flips.scaled_layout().surface_output_assignment(
+                        rect.x,rect.y,rect.width as u32,rect.height as u32,None);
+                    let [head]=assignment.entered.as_slice() else {
+                        return Err("EGL diagnostic cannot retry a cross-output frame".into());
+                    };
+                    if !exact || !flips.verify_quiescent_topology()? {
+                        return Err("EGL diagnostic requires a content-only update on a quiescent topology".into());
+                    }
+                    egl_retry_head.set(Some(*head));
+                }
                 let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle))?;
+                egl_retry_head.set(None);
                 loop {
                     guard()?;
                     presenter.check_deadline(&mut flips,Instant::now())?;
