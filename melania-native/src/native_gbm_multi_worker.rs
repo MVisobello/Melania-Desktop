@@ -93,6 +93,16 @@ fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
     Ok(flags.contains(PollFlags::IN))
 }
 
+/// Only a pixel-bearing client submit has a new painted client sample.
+/// A withdrawal can fall within the first twelve KMS generations (the
+/// short resource trial closes after four). It still needs its own real
+/// scanout receipt, but must not sample a role it has just removed.
+fn qemu_client_pixel_oracle(sequence:u64,role:u64,update:&DirectGpuUpdate)->Option<(u64,u64)> {
+    ((1..=12).contains(&sequence) && matches!(update,
+        DirectGpuUpdate::Shm(_)|DirectGpuUpdate::ShmLogical{..}|DirectGpuUpdate::ShmResize{..}))
+        .then_some((sequence,role))
+}
+
 /// Consume the authenticated direct control header. The payload travels on
 /// the separate bounded owned-SHM lane and must match all three identities.
 fn frame_identity(header:&[u8;32],previous:Option<FrameIdentity>)
@@ -1434,8 +1444,8 @@ fn run_active_multi_shm(
                     }
                     _=>None,
                 };
-                let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
-                    .then_some((identity.sequence,job.1));
+                let oracle=if proof_pixels {qemu_client_pixel_oracle(identity.sequence,job.1,&job.2)}
+                    else {None};
                 presenter.submit(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle))?;
                 loop {
@@ -1655,6 +1665,24 @@ fn run_active_multi_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_qemu_resource_trial_retires_roles_without_sampling_removed_clients() {
+        use smithay::wayland::shm::BufferData;
+        use smithay::reexports::wayland_server::protocol::wl_shm;
+        use crate::owned_shm::copy_retained_gpu_client_shm;
+        let bytes=[23,51,127,0];
+        let source=copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+            BufferData{width:1,height:1,stride:4,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+        let commit=DirectGpuUpdate::Shm(source);
+        assert_eq!(qemu_client_pixel_oracle(4,2,&commit),Some((4,2)));
+        assert_eq!(qemu_client_pixel_oracle(5,1,&DirectGpuUpdate::Remove),None);
+        assert_eq!(qemu_client_pixel_oracle(6,2,&DirectGpuUpdate::Remove),None);
+        assert_eq!(qemu_client_pixel_oracle(6,2,&DirectGpuUpdate::Move{x:4,y:3}),None);
+        assert_eq!(qemu_client_pixel_oracle(0,2,&commit),None);
+        assert_eq!(qemu_client_pixel_oracle(13,2,&commit),None);
+    }
+
     #[test]
     fn preview_texture_reuse_is_per_pixel_allocation_not_head_or_geometry() {
         use crate::owned_shm::{AlphaType,OwnedClientPixels};

@@ -45,3 +45,15 @@ each pair in the same guest clock domain, run two separate processes in
 the declared order, and do not overlap windows. The tool verifies these
 constraints and derives presentation pacing from the native receipt
 files. The source labels still require externally logged build provenance.
+
+The separate **Melania native QEMU resource windows** workflow warms up
+two real XDG windows at 100% and 150%, then exercises 12 seconds of idle
+and 12 seconds with 24 alternating, 500 ms SHM updates. Each process
+has an actual changing scene before and after the measured window.
+The sampler starts on the same guest's monotonic clock; a missed time
+slot is a failure, never a burst of catch-up frames. The guest restores
+both scanout routes after each trial and exports the original resource
+JSON, verified scene receipts, and checkout/binary checksums as an
+artifact. This one-build smoke is not a measured improvement. The
+paired comparison requires before/after builds in the same disposable
+guest and at least three counterbalanced pairs for each workload.

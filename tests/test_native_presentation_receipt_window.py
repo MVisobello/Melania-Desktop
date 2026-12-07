@@ -40,6 +40,24 @@ class ReceiptWindow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "both ends"):
             TRACE.extract_window(event(2, 3000), 1500, 2500)
 
+    def test_fixed_idle_requires_the_exact_changing_sentinels_outside_capture(self):
+        log = event(1, 200) + event(2, 400) + event(3, 900) + event(4, 5000)
+        self.assertEqual(TRACE.extract_window(log, 1000, 4900, fixed_workload="idle"), [])
+        late_open = event(1, 200) + event(2, 400) + event(3, 1001) + event(4, 5000)
+        early_close = log[:-4] + event(4, 4899) + event(5, 5500)
+        for invalid in (late_open, early_close):
+            with self.assertRaisesRegex(ValueError, "changing sentinel"):
+                TRACE.extract_window(invalid, 1000, 4900, fixed_workload="idle")
+
+    def test_fixed_active_rejects_late_frame_even_if_another_frame_brackets(self):
+        prefix = event(1, 100) + event(2, 200) + event(3, 900)
+        frames = [line for seq in range(4, 28) for line in event(seq, 1000 + seq * 100)]
+        good = prefix + frames + event(28, 4500) + event(29, 4700)
+        self.assertEqual(len(TRACE.extract_window(good, 1000, 4000, fixed_workload="active")), 24)
+        late = prefix + frames[:-4] + event(27, 4100) + event(28, 4500) + event(29, 4700)
+        with self.assertRaisesRegex(ValueError, "exact measured scenes"):
+            TRACE.extract_window(late, 1000, 4000, fixed_workload="active")
+
     def test_counts_a_scene_once_after_all_its_kernel_proofs(self):
         log = event(1, 1000) + event(2, 2000) + event(3, 3000, heads=(43,)) + event(4, 4000)
         self.assertEqual(TRACE.extract_window(log, 1500, 4000), [0.0005, 0.0015])

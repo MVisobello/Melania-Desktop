@@ -1874,8 +1874,17 @@ run_gtk_display_probe() (
 run_native_xdg_multihead_shm_probe() (
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
-  local rotated="${7:-no}"
+  local rotated="${7:-no}" resource="${8:-no}" resource_token='' resource_frames=0 resource_total=0
   local half_settlement=no
+  case "$resource" in
+    no) ;;
+    idle) resource_token=IDLE_30S; resource_total=4 ;;
+    active) resource_token=ACTIVE_30S_24; resource_frames=24; resource_total=28 ;;
+    *) fatal 'unknown_native_resource_workload' ;;
+  esac
+  [[ "$resource" == no || "$mixed:$manual:$driver:$side:$late:$idle:$rotated" == 1:0:ipc:primary:no:no:no ]] ||
+    fatal 'resource_workload_must_not_share_any_other_native_fixture'
+
   [[ "$rotated" == no || ( "$rotated" == YES_DISPOSABLE_QEMU && "$mixed" == 1 ) ]] ||
     fatal 'invalid_native_multihead_rotation_fixture'
   local candidate_size=1024x768 candidate_viewport=2048x768 candidate_seam=1024
@@ -1945,7 +1954,11 @@ run_native_xdg_multihead_shm_probe() (
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT=YES_DISPOSABLE_QEMU)
     elif [[ "$half_settlement" == no ]]; then
       server_environment+=(MELANIA_NATIVE_QEMU_PRESENTATION_CLOCK=YES_DISPOSABLE_QEMU)
-      client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
+      if [[ "$resource" == no ]]; then
+        client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
+      else
+        client_environment+=(MELANIA_QEMU_RESOURCE_FIXED_WORKLOAD="$resource_token")
+      fi
     fi
   fi
   if [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
@@ -1959,11 +1972,13 @@ run_native_xdg_multihead_shm_probe() (
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'native_xdg_multihead_binaries_missing'
   dir="$(mktemp -d -t melania-xdg-multihead-XXXXXX)"
-  local secondary_choice="$dir/secondary-choice"
+  local secondary_choice="$dir/secondary-choice" plan="/run/melania-native-qemu/resource-window.plan"
+  local measurement_end="/run/melania-native-qemu/resource-window.end"
+  local plan_owned=0 end_owned=0
   if [[ "$side" == secondary || "$late" == REPEAT_KEEP_RESTORE ]]; then
     client_environment+=(MELANIA_QEMU_SECONDARY_CHOICE_FILE="$secondary_choice")
   fi
-  trap 'if [[ -n "$control_pid" ]]; then kill -TERM "$control_pid" 2>/dev/null || true; fi; if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
+  trap 'if [[ -n "$control_pid" ]]; then kill -TERM "$control_pid" 2>/dev/null || true; fi; if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; if ((plan_owned)); then rm -f -- "$plan"; fi; if ((end_owned)); then rm -f -- "$measurement_end"; fi; rm -rf "$dir"' EXIT
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
@@ -1996,7 +2011,66 @@ run_native_xdg_multihead_shm_probe() (
     MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
       env "${client_environment[@]}" timeout --signal=TERM --kill-after=3s 100s "$client" > "$dir/client.log" 2>&1
   }
-  if [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$resource" != no ]]; then
+    local ready=0 start_at scratch_plan scratch_end measured
+    [[ ! -e "$plan" && ! -L "$plan" && ! -e "$measurement_end" && ! -L "$measurement_end" ]] ||
+      fatal 'resource_workload_plan_not_fresh'
+    run_native_xdg_multihead_client &
+    client_pid=$!
+    for _ in $(seq 1 300); do
+      if grep -Fqx "MELANIA_QEMU_RESOURCE_PREWARMED=$resource" "$dir/client.log"; then ready=1; break; fi
+      kill -0 "$client_pid" 2>/dev/null || break
+      sleep .05
+    done
+    ((ready==1)) || fatal 'resource_client_did_not_map_and_present_both_surfaces'
+    start_at="$(python3 -c 'import time; print(time.monotonic_ns()+6_000_000_000)')"
+    [[ "$start_at" =~ ^[1-9][0-9]+$ ]] || fatal 'resource_guest_clock_start_invalid'
+    scratch_plan="$(mktemp /run/melania-native-qemu/resource-window.XXXXXX)"
+    printf 'MELANIA1 %s %s\n' "$resource" "$start_at" > "$scratch_plan"
+    if ! ln -- "$scratch_plan" "$plan"; then
+      rm -f -- "$scratch_plan"
+      fatal 'resource_workload_plan_cannot_be_published'
+    fi
+    plan_owned=1
+    rm -f -- "$scratch_plan"
+    ready=0
+    for _ in $(seq 1 140); do
+      if grep -Fqx 'MELANIA_QEMU_RESOURCE_PRE_WINDOW_ACK=true' "$dir/client.log"; then ready=1; break; fi
+      kill -0 "$client_pid" 2>/dev/null || break
+      sleep .035
+    done
+    ((ready==1)) || fatal 'native_resource_pre_window_receipt_missing'
+    timeout --signal=TERM --kill-after=3s 45s python3 /mnt/melania-native/measure-native-resources.py \
+      "$server_pid" --workload "$resource" --seconds 30 --memory-interval 2 --clock-window \
+      --start-monotonic-ns "$start_at" > "$dir/resources.json" ||
+      fatal 'native_resource_sampler_failed'
+    measured="$(python3 - "$dir/resources.json" "$resource" "$start_at" <<'PY_RESOURCE_END'
+import json, sys
+with open(sys.argv[1]) as source:
+    report = json.load(source)
+window = report["window_monotonic_ns"]
+planned = int(sys.argv[3])
+if (type(window["start"]) is not int or type(window["end"]) is not int or
+    not 0 <= window["start"] - planned <= 100_000_000 or
+    not 30_000_000_000 <= window["end"] - window["start"] <= 30_500_000_000):
+    sys.exit("invalid scheduled resource window bounds")
+print(f'MELANIA2 {sys.argv[2]} {window["start"]} {window["end"]}')
+PY_RESOURCE_END
+    )" || fatal 'native_resource_end_boundary_invalid'
+    report "MELANIA_QEMU_RESOURCE_BOUNDARIES mode=$resource target=$start_at observed=$measured"
+    scratch_end="$(mktemp /run/melania-native-qemu/resource-window-end.XXXXXX)"
+    printf '%s\n' "$measured" > "$scratch_end"
+    if ! ln -- "$scratch_end" "$measurement_end"; then
+      rm -f -- "$scratch_end"
+      fatal 'resource_measurement_end_cannot_be_published'
+    fi
+    end_owned=1
+    rm -f -- "$scratch_end"
+    wait "$client_pid" || fatal 'native_resource_client_missed_verified_frames'
+    client_pid=''
+    grep -Fqx "MELANIA_QEMU_RESOURCE_WORKLOAD_CALLBACKS mode=$resource in_window_target=$resource_frames total=$resource_total window_secs=30" "$dir/client.log" ||
+      fatal 'native_resource_client_callback_count_changed'
+  elif [[ "$rotated" == YES_DISPOSABLE_QEMU ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
   elif [[ "$mixed" == 1 && "$half_settlement" == no ]]; then
     local ready=0 last=0 done=0 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
@@ -2091,6 +2165,26 @@ run_native_xdg_multihead_shm_probe() (
   kill -TERM "$server_pid" || fatal 'native_xdg_multihead_worker_died_before_shutdown'
   wait "$server_pid" || fatal 'native_xdg_multihead_worker_rollback_failed'
   server_pid=''
+  if [[ "$resource" != no ]]; then
+    verify_persistent_exit_order "$dir/server.log"
+    grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$dir/server.log" &&
+      grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" ||
+      fatal 'native_resource_scanout_or_rollback_not_verified'
+    local offsets
+    offsets="$(python3 /mnt/melania-native/extract-native-receipt-window.py "$dir/server.log" "$dir/resources.json" --fixed-workload "$resource")" ||
+      fatal 'native_resource_kms_receipt_window_invalid'
+    python3 - "$resource_frames" "$offsets" <<'PY_RESOURCE_COUNT' ||
+import json, sys
+values = json.loads(sys.argv[2])
+if len(values) != int(sys.argv[1]):
+    sys.exit(f"expected {sys.argv[1]} actual scene receipts, observed {len(values)}")
+PY_RESOURCE_COUNT
+      fatal 'native_resource_workload_did_not_match_the_measured_window'
+    report "MELANIA_QEMU_RESOURCE_REPORT_${resource}=$(base64 -w0 "$dir/resources.json")"
+    report "MELANIA_QEMU_RESOURCE_TRACE_${resource}=$(grep -E '^MELANIA_NATIVE_(QEMU_(CLOCK_DOMAIN|SCENE_RECEIPT)|XDG_SHM_MULTIHEAD_(SCANOUT|KMS_ACK))' "$dir/server.log" | base64 -w0)"
+    report "MELANIA_QEMU_RESOURCE_WINDOW_VERIFIED mode=$resource scenes=$resource_frames"
+    exit 0
+  fi
   grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_QEMU_DIRECT_SHM_CLIENT_NO_DMABUF=true' "$dir/client.log" &&
@@ -2486,6 +2580,26 @@ run_native_xdg_multihead_shm_probe() (
   fi
 )
 
+run_resource_windows_probe() (
+  local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
+  [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'native_resource_window_requires_console_baseline'
+  trap 'printf "%s\n" detect > "$second/status" || true' EXIT
+  printf '%s\n' on > "$second/status"
+  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no idle
+  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no no active
+  printf '%s\n' detect > "$second/status"
+  for _ in $(seq 1 50); do
+    [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] && break
+    sleep .1
+  done
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
+     "$(cat "$second/enabled")" == disabled ]] || fatal 'native_resource_window_did_not_restore_console'
+  trap - EXIT
+  report 'MELANIA_QEMU_FOCUSED_RESOURCE_WINDOWS_PASS=true'
+)
+
 run_dual_output_probe() (
   local first=/sys/class/drm/card0-Virtual-1
   local second=/sys/class/drm/card0-Virtual-2
@@ -2728,7 +2842,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
-      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only ||
+      "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only || "${1:-}" == --resource-windows-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
@@ -2770,6 +2884,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_gtk_display_probe half-turn HALF_TURN_KEEP no 1
   elif [[ "$1" == --gtk-display-half-turn-expiry-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES
+  elif [[ "$1" == --resource-windows-only ]]; then
+    run_resource_windows_probe
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
   elif [[ "$1" == --direct-shm-fractional ]]; then

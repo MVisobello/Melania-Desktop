@@ -161,6 +161,16 @@ def clock_domain(proc, pid, start_ticks):
             "time_ns": int(match[1])}
 
 
+def wait_scheduled_start(target, *, clock=time.monotonic_ns, sleep=time.sleep):
+    # A caller cannot turn the sampler into a long-lived background timer.
+    if type(target) is not int or not 0 < target-clock() <= 20*NANOSECONDS:
+        raise ValueError("scheduled sample start must be within the next 20 seconds")
+    while (now := clock()) < target:
+        sleep((target-now)/NANOSECONDS)
+    if now-target > 100_000_000:
+        raise ValueError("scheduled sample start was missed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pid", type=int, help="already running compositor PID")
@@ -169,7 +179,11 @@ def main():
     parser.add_argument("--memory-interval", type=int, help="sample RSS/PSS every N seconds (opt-in)")
     parser.add_argument("--clock-window", action="store_true",
                         help="report CLOCK_MONOTONIC bounds to align independent presentation receipts")
+    parser.add_argument("--start-monotonic-ns", type=int,
+                        help="scheduled start inside a validated shared clock domain (opt-in)")
     args = parser.parse_args()
+    if args.start_monotonic_ns is not None and not args.clock_window:
+        parser.error("--start-monotonic-ns requires --clock-window")
     if args.pid <= 0 or not 1 <= args.seconds <= 600:
         parser.error("PID must be positive and duration must be in [1,600] seconds")
     if args.memory_interval is not None and not 1 <= args.memory_interval <= min(60, args.seconds - 1):
@@ -187,7 +201,13 @@ def main():
                 # The bounds remain useful diagnostics. The strict trace
                 # join does not accept a missing process/clock identity.
                 domain_unavailable = "Linux boot identity or time namespace is unavailable"
+        if args.start_monotonic_ns is not None:
+            if domain is None:
+                raise ValueError("scheduled sample requires the worker clock identity")
+            wait_scheduled_start(args.start_monotonic_ns)
         started, first = snapshot(proc)
+        if args.start_monotonic_ns is not None and not 0 <= started-args.start_monotonic_ns <= 100_000_000:
+            raise ValueError("first process snapshot missed the scheduled sample start")
         if args.clock_window and first[0] != start_ticks:
             raise ValueError("compositor was replaced before the monotonic sample")
         if args.memory_interval is None:

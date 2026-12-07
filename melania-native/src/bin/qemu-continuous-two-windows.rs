@@ -16,6 +16,9 @@ use wayland_protocols::wp::{
     viewporter::client::{wp_viewport,wp_viewporter},
 };
 
+#[path="../qemu_resource_workload.rs"]
+mod resource_workload;
+
 const W:usize=360;
 const H:usize=224;
 
@@ -733,7 +736,28 @@ fn main()->Result<(),Box<dyn Error>> {
         Some([find((1280,800,74994),(0,0))?,find((1024,768,60004),(1280,0))?])
     } else {None};
     let mut previous_done=saved_heads.as_ref().map(|[a,b]|[a.1,b.1]).unwrap_or_default();
-    for index in 1..=12u32 {
+    let resource_workload=resource_workload::Workload::from_env()?;
+    if resource_workload.is_some() {
+        let dmi=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default()+" "+
+            &std::fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
+        if !["QEMU","Bochs","KVM"].iter().any(|name|dmi.contains(name)) ||
+            !state.multihead_mixed_scale || state.multihead_pointer_probe || state.wake_input_probe ||
+            paced_mode_preview || idle_catalog || dynamic || managed_role_pixels || vt_hold ||
+            state.live_mode_client_shm || state.fractional_probe || state.tab_probe ||
+            state.alt_tab_probe || state.hover_focus_probe {
+            return Err("resource workload requires the disposable ordinary mixed-density SHM scenario".into());
+        }
+    }
+    let mut resource_schedule=None;
+    let last_frame=resource_workload.map_or(12,|workload|workload.last_frame());
+    for index in 1..=last_frame {
+        if let Some(workload)=resource_workload {
+            if index==3 {
+                println!("MELANIA_QEMU_RESOURCE_PREWARMED={}",workload.label());
+                std::io::stdout().flush()?;
+                resource_schedule=Some(workload.wait_plan()?);
+            }
+        }
         if idle_catalog && index>1 {
             std::thread::sleep(Duration::from_millis(900));
             queue.roundtrip(&mut state)?;
@@ -1023,6 +1047,9 @@ fn main()->Result<(),Box<dyn Error>> {
                 wl_shm::Format::Xrgb8888,&qh,LiveCandidateBuffer);
             Some((candidate_pool,candidate_buffer))
         }else{None};
+        if resource_workload.is_some() && index>=3 {
+            resource_schedule.as_ref().ok_or("missing guest workload schedule")?.wait_frame(index)?;
+        }
         let mut candidate_sent=false;
         state.buffer_released=false;
         let _callback=surface.frame(&qh,());
@@ -1145,7 +1172,31 @@ fn main()->Result<(),Box<dyn Error>> {
                 thread::sleep(Duration::from_millis(25));
             }
         }
+        if index==3 && resource_workload.is_some() {
+            resource_schedule.as_ref().ok_or("missing guest workload schedule")?.confirm_prewindow()?;
+            println!("MELANIA_QEMU_RESOURCE_PRE_WINDOW_ACK=true");
+            std::io::stdout().flush()?;
+        }
     }
+    if let Some(workload)=resource_workload {
+        if state.frame_done_count!=last_frame || state.fractions!=[120,180] ||
+            state.output_enters!=[1,1] || state.dmabuf_advertised {
+            return Err("resource workload lost an ordinary client or verified output".into());
+        }
+        println!("MELANIA_QEMU_RESOURCE_WORKLOAD_CALLBACKS mode={} in_window_target={} total={} window_secs={}",
+            workload.label(),workload.samples(),last_frame,resource_workload::WINDOW_SECS);
+        std::io::stdout().flush()?;
+        first_top.destroy();
+        first_xdg.destroy();
+        first.destroy();
+        second_top.destroy();
+        second_xdg.destroy();
+        second.destroy();
+        wm.destroy();
+        connection.flush()?;
+        return Ok(());
+    }
+
     // Dedicated tab-stack QEMU scenario keeps both *real* XDG clients
     // mapped after 12 kernel-confirmed frames. It terminates only when a
     // QMP-injected physical USB F8 arrives following real KMS screenshot
