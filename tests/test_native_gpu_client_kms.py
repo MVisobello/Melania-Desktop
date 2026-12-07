@@ -509,16 +509,26 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertLess(helper.index("pointer.motion("),helper.index("DirectGpuUpdate::Raise"))
         hit=BRIDGE.split("fn pointer_target(",1)[1].split("fn ",1)[0]
         self.assertIn("} else {&self.direct_gpu_layout}",hit)
-        self.assertIn("self.confirmed_multihead_pointer_layout.as_ref()?",hit)
+        self.assertIn("self.confirmed_multihead_pointer_layout.current()?",hit)
+        self.assertIn("layout.logical().route(point.x,point.y)?",hit)
         self.assertIn("layout.target_at(point.x,point.y)",hit)
         completion=BRIDGE.split("fn poll_continuous_kms(",1)[1].split("fn begin_generation_proof(",1)[0]
         self.assertLess(completion.index("self.continuous_redraw.presented(planned)"),
-                        completion.index("self.confirmed_multihead_pointer_layout=Some(geometry)"))
+                        completion.index("self.confirmed_multihead_pointer_layout.confirm_frame(geometry)"))
         self.assertIn("wl_keyboard::Event::Enter{surface,..}",CLIENT)
         self.assertIn("wl_pointer::Event::Enter{surface,surface_x,surface_y,..}",CLIENT)
         self.assertIn("MELANIA_QEMU_RETAINED_GPU_WAYLAND_FOCUS_VERIFIED=true",GUEST)
         self.assertIn("MELANIA_QEMU_RETAINED_GPU_WAYLAND_FOCUS_PASS=true",HOST)
         self.assertIn("GPU focus missing real D to A seat enters",CLIENT)
+
+    def test_pointer_mode_geometry_is_committed_before_wayland_advertisement(self):
+        bridge=BRIDGE.split("impl LiveMultiModeBridge {",1)[1].split("// Retain resource identity",1)[0]
+        self.assertLess(bridge.index("state.native_presentation_guard.ticket("),
+                        bridge.index("confirm_mode(staged.clone())?"))
+        self.assertLess(bridge.index("rects!=notice.rects"),
+                        bridge.index("confirm_mode(staged.clone())?"))
+        self.assertLess(bridge.index("confirm_mode(staged.clone())?"),
+                        bridge.index("output.change_current_state("))
 
     def test_gpu_client_input_requires_real_held_serial_and_forwarded_pairs(self):
         gate=BRIDGE.split("fn move_request(",1)[1].split("// Stage113:",1)[0]
