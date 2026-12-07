@@ -21,6 +21,46 @@ use crate::{
     },
 };
 
+/// A painted cohort is distinct from a list of dirty outputs. Returning
+/// an error while drawing a later head must not submit an earlier one.
+struct PreparedOutputBatch<T>(Vec<T>);
+
+fn prepare_output_batch<T,E>(
+    dirty:Vec<T>,mut paint:impl FnMut(&T)->Result<(),E>,
+)->Result<PreparedOutputBatch<T>,E> {
+    for output in &dirty {paint(output)?;}
+    Ok(PreparedOutputBatch(dirty))
+}
+
+#[cfg(test)]
+mod prepared_batch_tests {
+    use super::*;
+    #[test]
+    fn paint_failure_on_second_head_never_submits_the_first() {
+        let mut paint=Vec::new();
+        let mut submit=Vec::new();
+        let batch=prepare_output_batch(vec![(36,50),(43,53)],|&(id,fb)|{
+            paint.push((id,fb));
+            if id==43 {Err("lost EGL context")} else {Ok(())}
+        });
+        if let Ok(PreparedOutputBatch(ready))=batch {submit.extend(ready);}
+        assert_eq!(paint,[(36,50),(43,53)]);
+        assert!(submit.is_empty());
+    }
+    #[test]
+    fn unchanged_prepared_cohort_retains_framebuffer_order() {
+        let mut order=Vec::new();
+        let PreparedOutputBatch(ready)=prepare_output_batch(vec![(36,51),(43,54)],|&output|{
+            order.push(output);
+            Ok::<_,()>(())
+        }).unwrap();
+        assert_eq!(ready,order);
+        assert!(prepare_output_batch(Vec::<u32>::new(),|_|->Result<(),()>{
+            panic!("clean batch must not call GLES")
+        }).unwrap().0.is_empty());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputSubmission {
     pub scene: PlannedSceneFrame,
@@ -788,7 +828,7 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         self.check_deadlines(std::time::Instant::now())?;
         // Check ALL outputs before starting a fresh render batch, even
         // those which have no pending damage and would otherwise be skipped.
-        self.verify_quiescent_topology()?;
+        let was_quiescent=self.verify_quiescent_topology()?;
         let ready=self.outputs.iter().filter_map(|output|{
             if output.pending.is_some() {return None;}
             let id=u32::from(output.route.connector);
@@ -797,15 +837,26 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             let fb=output.buffers.iter().copied().find(|fb|*fb!=output.front)?;
             Some((output.route.connector,fb,projection,damage))
         }).collect::<Vec<_>>();
-        let mut count=0;
-        for (connector,fb,rect,damage) in ready {
-            if let Err(error)=render(rect,fb,&damage) {
+        let PreparedOutputBatch(ready)=match prepare_output_batch(ready,|(_,fb,rect,damage)|
+            render(*rect,*fb,damage)) {
+            Ok(prepared)=>prepared,
+            Err(error)=>{
+                // Keep the installed scanouts: an individual failed draw
+                // has not yet issued a single flip from this cohort.
                 self.revoke();
                 return Err(error);
-            }
+            },
+        };
+        let count=ready.len();
+        if count==0 {return Ok(0);}
+        self.check_deadlines(std::time::Instant::now())?;
+        if count>1 && was_quiescent && !self.verify_quiescent_topology()? {
+            self.revoke();
+            return Err("display cohort changed while rendering its back buffers".into());
+        }
+        for (connector,fb,_,damage) in ready {
             self.queue(connector,fb,generation,timeout)?;
             self.pending_damage.insert(u32::from(connector),damage);
-            count+=1;
         }
         Ok(count)
     }
