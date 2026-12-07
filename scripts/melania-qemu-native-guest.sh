@@ -1327,7 +1327,9 @@ run_native_xwayland_clipboard_probe() (
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU)
     x11_environment+=(MELANIA_QEMU_X11_MULTIHEAD_GEOMETRY=YES_DISPOSABLE_QEMU)
     if [[ "$multi" == 2 ]]; then
-      backend+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
+      backend+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU
+        MELANIA_NATIVE_XWAYLAND_MIXED_QEMU=YES_DISPOSABLE_QEMU)
+      x11_environment+=(GDK_SCALE=1)
     fi
   else
     backend+=(MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM
@@ -1391,7 +1393,8 @@ run_native_xwayland_clipboard_probe() (
   if [[ "$multi" != 0 ]]; then
     report 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_WINDOWS_READY=true'
     if [[ "$multi" == 2 ]]; then
-      grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_INTERACTION_VIEWPORT=1963x512' "$dir/server.log" &&
+      grep -Fxq 'MELANIA_NATIVE_XWAYLAND_MIXED_COHORT=120,180' "$dir/server.log" &&
+        grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_INTERACTION_VIEWPORT=1963x512' "$dir/server.log" &&
         grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=[1-9][0-9]* size=1024x768 refresh_millihz=60004$' "$dir/server.log" ||
         fatal 'native_xwayland_mixed_layout_or_raw_kernel_timing_missing'
       report 'MELANIA_QEMU_NATIVE_XWAYLAND_MIXED_LAYOUT=1963x512'

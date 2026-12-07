@@ -23,6 +23,19 @@ class MixedXWaylandGeometry(unittest.TestCase):
         with self.assertRaises(ValueError):
             pixels(1, (683, 512), True)
 
+    def test_mixed_xwayland_guest_is_explicit_and_proves_actual_output_cohort(self):
+        root = Path(__file__).resolve().parents[1]
+        guest = (root / "scripts/melania-qemu-native-guest.sh").read_text()
+        bridge = (root / "melania-native/src/wayland_bridge.rs").read_text()
+        launch = guest.split("run_native_xwayland_clipboard_probe() (", 1)[1]
+        self.assertIn("MELANIA_NATIVE_XWAYLAND_MIXED_QEMU=YES_DISPOSABLE_QEMU", launch)
+        self.assertIn("MELANIA_NATIVE_XWAYLAND_MIXED_COHORT=120,180", launch)
+        gate = bridge.split("let mixed_xwayland=match", 1)[1].split("let persistent_direct=", 1)[0]
+        self.assertIn("if multihead_xwayland_prereqs", gate)
+        for excluded in ("ROTATED_RIGHT", "MODE_PREFLIGHT", "MODE_ROUNDTRIP", "ORACLE"):
+            self.assertIn(f'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_{excluded}").is_none()', gate)
+        self.assertIn("ready.viewport.size()!=(1963,512)", bridge)
+
     def test_move_and_resize_proofs_have_nonoverlapping_wayland_survivor(self):
         start, original_width, grown_width, survivor_left = 30, 280, 360, 397
         exposed_pixel = (start + 320, 326)

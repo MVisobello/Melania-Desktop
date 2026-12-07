@@ -7685,15 +7685,27 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         _=>return Err("system sleep requires the isolated direct SHM guest".into()),
     };
 
-    let xwayland_multihead=direct_shm_only && integrated_kms && persistent_kms &&
+    let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
-        std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM") &&
-        std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_none();
+        std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM");
+    let mixed_xwayland=match std::env::var("MELANIA_NATIVE_XWAYLAND_MIXED_QEMU").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if multihead_xwayland_prereqs && !prepared_vt_enabled &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_XWAYLAND_WIRE_TEST").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").is_none()=>true,
+        _=>return Err("mixed XWayland requires the explicit plain-orientation, untimed two-head compatibility guest".into()),
+    };
+    let xwayland_multihead=multihead_xwayland_prereqs && (mixed_xwayland ||
+        std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_none());
     if direct_shm_only && (state.dynamic_window_mode || state.multi_window_mode ||
         state.managed_xdg_mode || state.gtk_layer_mode || state.layer_pixels_mode ||
         trusted_ime_pid.is_some() || (std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_some() && !xwayland_multihead)) {
-        return Err("retained SHM-only GPU proof requires plain XDG roots or isolated 1x multihead XWayland".into());
+        return Err("retained SHM-only GPU proof requires plain XDG roots or an explicitly admitted multihead XWayland guest".into());
     }
     let persistent_direct=direct_shm_only || native_frame_budget::persistent_direct_gpu_mode_matches(
         std::env::var("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU").ok().as_deref(),
@@ -8035,6 +8047,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .map_err(|error|format!("invalid worker-confirmed multihead layout: {error:?}"))?;
         let mut ordered=layout.outputs().to_vec();
         ordered.sort_unstable_by_key(|head|head.logical_x);
+        if mixed_xwayland {
+            let [left,right]=ordered.as_slice() else {return Err("mixed XWayland lost its exact output cohort".into());};
+            if (left.logical_x,left.logical_y,left.physical_width,left.physical_height,left.scale.numerator())
+                    !=(0,0,1280,800,120) ||
+               (right.logical_x,right.logical_y,right.physical_width,right.physical_height,right.scale.numerator())
+                    !=(1280,0,1024,768,180) ||
+               ready.viewport.size()!=(1963,512) || ready.rotated_right.is_some() ||
+               ready.modes.get(right.id).is_none_or(|mode|mode.refresh_millihz!=60004) {
+                return Err("mixed XWayland is not backed by the isolated 100%/150% connector geometry".into());
+            }
+            println!("MELANIA_NATIVE_XWAYLAND_MIXED_COHORT=120,180");
+        }
         for (index,head) in ordered.into_iter().enumerate() {
             let key=ready.modes.get(head.id).ok_or("worker-confirmed head lacks a kernel mode")?;
             let orientation=if ready.rotated_right==Some(head.id) {DisplayOrientation::Degrees180}
@@ -9564,6 +9588,20 @@ impl BridgeState {
                 self.release_unsampled_x11_buffer(buffer);
                 return;
             };
+            if self.multihead_fractional_qemu.is_some() {
+                let one_to_one=with_states(surface,|states|{
+                    let viewport=*states.cached_state.get::<ViewportCachedState>().current();
+                    let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                    let attrs=attrs.current();
+                    attrs.buffer_scale==1 && attrs.buffer_transform==wl_output::Transform::Normal &&
+                        viewport.src.is_none() && viewport.dst.is_none()
+                });
+                if !one_to_one {
+                    self.continuous_submission_failure.record("mixed native XWayland requires a one-to-one SHM source before output scaling".into());
+                    self.release_unsampled_x11_buffer(buffer);
+                    return;
+                }
+            }
             let (w,h)=source.dimensions();
             if !self.persistent_gpu_resize_accepts(surface,w,h) ||
                 melania_native::window_placement::retained_gpu_geometry(1,w,h).is_none() {
