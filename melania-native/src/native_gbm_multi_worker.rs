@@ -33,6 +33,32 @@ fn render_orientation(half:Option<HalfTurnHead>,connector:u32)->OutputOrientatio
 
 pub type QemuVerifiedOutput=(ScaledOutput,crate::outputs::ExactModeKey,OutputOrientation);
 
+/// Only the actual typed EGL_CONTEXT_LOST error qualifies for a
+/// same-lease retry. Generic GL/DRM failures or text that looks like it
+/// are not authority to replace any graphics resources.
+fn egl_context_lost(mut error:&(dyn std::error::Error+'static))->bool {
+    for _ in 0..8 {
+        if let Some(egl)=error.downcast_ref::<smithay::backend::egl::EGLError>() {
+            return matches!(egl,smithay::backend::egl::EGLError::ContextLost);
+        }
+        let Some(cause)=error.source() else {return false;};
+        error=cause;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn same_lease_retry_rejects_non_context_errors_and_string_lookalikes() {
+    use smithay::backend::{egl::{EGLError,MakeCurrentError},renderer::gles::GlesError};
+    let exact=GlesError::ContextActivationError(MakeCurrentError::from(EGLError::ContextLost));
+    let alloc=GlesError::ContextActivationError(MakeCurrentError::from(EGLError::BadAlloc));
+    assert!(egl_context_lost(&exact));
+    assert!(!egl_context_lost(&alloc));
+    assert!(!egl_context_lost(&GlesError::ShaderCompileError));
+    assert!(!egl_context_lost(&std::io::Error::other("EGL_CONTEXT_LOST")));
+}
+
 pub struct QemuMultiShmReady {
     pub outputs:Vec<ScaledOutput>,
     pub modes:ActiveOutputModes,
@@ -1231,34 +1257,25 @@ fn run_active_multi_shm(
     };
     let mut renderer=Some(renderer);
     let mut recreated=false;
+    let mut injected=false;
+    let recovery_head=std::cell::Cell::new(None::<u32>);
     let mut adopted_session=None;
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
         let mut texture_source=RecoverableLogicalScene::default();
         let mut textures=std::collections::BTreeMap::new();
         let mut draw=|candidate:&RecoverableLogicalScene,output:ScaledOutput,fb,oracle:Option<(u64,u64)>|->Result<(),String>{
+            loop {
             let result=(||->Result<(),Box<dyn Error>>{
-                if reset_renderer && oracle==Some((7,1)) && !recreated {
-                    if texture_source.windows().len()!=2 || textures.len()!=2 ||
-                       candidate.windows().len()!=2 ||
-                       candidate.windows().iter().any(|window|!window.visible) {
-                        return Err("EGL recovery boundary lost a retained window".into());
+                if reset_renderer && oracle==Some((7,1)) && !injected && !recreated {
+                    if recovery_head.get()!=Some(output.id) {
+                        return Err("targeted EGL recovery fixture did not verify a single unchanged head".into());
                     }
-                    // Ordinary scene receive independently requires a quiet
-                    // KMS route before entering this drawing callback.
-                    let (front,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
-                    crate::native_drm_master::verify_drm_master(card.as_fd())?;
-                    // Never retain GL textures from the old context.
-                    textures.clear();
-                    texture_source=RecoverableLogicalScene::default();
-                    drop(renderer.take().ok_or("lost original EGL renderer")?);
-                    renderer=Some(unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?);
-                    crate::native_drm_master::verify_drm_master(card.as_fd())?;
-                    let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
-                    crate::native_output_topology::verify_unchanged_scanout_epoch(
-                        &front,&timings,&current,&current_timings)?;
-                    recreated=true;
-                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILT sequence=7 pinned_fronts=2");
+                    injected=true;
+                    // Do not simulate a DRM failure or claim a hardware
+                    // reset. Drive the real typed error/retry boundary.
+                    use smithay::backend::{egl::{EGLError,MakeCurrentError},renderer::gles::GlesError};
+                    return Err(GlesError::ContextActivationError(MakeCurrentError::from(EGLError::ContextLost)).into());
                 }
                 let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
                 textures.retain(|id,_|candidate.get(*id).is_some());
@@ -1360,7 +1377,42 @@ fn run_active_multi_shm(
                     .ok_or("missing multihead rollback owner")?.submitted=true;
                 Ok(())
             })();
-            result.map_err(|error|error.to_string())
+            match result {
+                Ok(())=>return Ok(()),
+                Err(error) if reset_renderer && !recreated &&
+                    recovery_head.get()==Some(output.id) && egl_context_lost(error.as_ref())=>{
+                    let sequence=oracle.map(|(sequence,_)|sequence).ok_or("lost verified EGL retry frame")?;
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_CONTEXT_LOST sequence={sequence} injected={injected}");
+                    let rebuild=(||->Result<(),Box<dyn Error>>{
+                    if texture_source.windows().len()!=2 ||
+                       candidate.windows().len()!=2 ||
+                       candidate.windows().iter().any(|window|!window.visible) {
+                        return Err("EGL recovery boundary lost a retained window".into());
+                    }
+                    // Ordinary scene receive independently requires a quiet
+                    // KMS route before entering this drawing callback.
+                    let (front,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                    // Never retain GL textures from the old context.
+                    textures.clear();
+                    texture_source=RecoverableLogicalScene::default();
+                    drop(renderer.take().ok_or("lost original EGL renderer")?);
+                    renderer=Some(unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?);
+                    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                    let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                    crate::native_output_topology::verify_unchanged_scanout_epoch(
+                        &front,&timings,&current,&current_timings)?;
+                    recreated=true;
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILT sequence={sequence} pinned_fronts=2");
+                        Ok(())
+                    })();
+                    rebuild.map_err(|error|error.to_string())?;
+                    // Retry the same owned pixels/back buffer only once.
+                    // Queue/publish still require the real fence and flip.
+                },
+                Err(error)=>return Err(error.to_string()),
+            }
+            }
         };
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
@@ -1420,6 +1472,20 @@ fn run_active_multi_shm(
             let boundary_only=admitted.is_some();
             if let Some(job)=job {
                 let ticket=job.0;
+                let stable_single_output=if reset_renderer && (1..=12).contains(&identity.sequence) {
+                    scene.get(job.1).filter(|window|window.visible &&
+                        match &job.2 {
+                            DirectGpuUpdate::ShmLogical{rect,..}=>*rect==window.rect,
+                            DirectGpuUpdate::Shm(pixels)=>pixels.dimensions()==(window.rect.width,window.rect.height),
+                            _=>false,
+                        }).and_then(|window|{
+                            let rect=window.rect;
+                            let assignment=flips.scaled_layout().surface_output_assignment(
+                                rect.x,rect.y,rect.width as u32,rect.height as u32,None);
+                            if let [head]=assignment.entered.as_slice() {Some(*head)} else {None}
+                        })
+                } else {None};
+                recovery_head.set(stable_single_output);
                 let placement=match &job.2 {
                     DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
                         let (width,height)=pixels.dimensions();
@@ -1439,6 +1505,7 @@ fn run_active_multi_shm(
                     .then_some((identity.sequence,job.1));
                 presenter.submit(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle))?;
+                recovery_head.set(None);
                 loop {
                     guard()?;
                     presenter.check_deadline(&mut flips,Instant::now())?;

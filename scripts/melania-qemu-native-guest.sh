@@ -2409,6 +2409,8 @@ run_native_xdg_multihead_shm_probe() (
     END {exit !(head[0] && head[1] && head[0]!=head[1] && crtc[0]!=crtc[1] && !bad)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_clients_did_not_present_on_distinct_crtcs'
   if [[ "$rebuild" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_CONTEXT_LOST sequence=7 injected=true' "$dir/server.log" || true)" == 1 ]] ||
+      fatal 'typed_context_loss_not_exercised_at_the_exact_frame'
     awk '
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_EGL_REBUILT sequence=7 pinned_fronts=2$/ {
         rebuild++; rebuilt=NR
