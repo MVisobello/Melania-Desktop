@@ -414,7 +414,7 @@ mod live_mode_cohort_tests {
         let before=(1280,800,74994,120);
         let same_label_different_timing=(1280,800,74994,121);
         let timing=LiveScanoutChange::Timing;
-        let half=LiveScanoutChange::SoftwareHalfTurn{painted_connector:43,painted_front:55};
+        let half=LiveScanoutChange::SoftwareOrientation{painted_connector:43,painted_front:55};
         assert!(timing.validates(43,54,55,&before,&same_label_different_timing));
         assert!(!timing.validates(43,54,55,&before,&before));
         assert!(half.validates(43,54,55,&before,&before));
@@ -541,7 +541,7 @@ impl QemuPairedModeBaseline {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LiveScanoutChange<C, F> {
     Timing,
-    SoftwareHalfTurn { painted_connector: C, painted_front: F },
+    SoftwareOrientation { painted_connector: C, painted_front: F },
 }
 
 impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
@@ -558,7 +558,7 @@ impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
         }
         match self {
             Self::Timing => before != after,
-            Self::SoftwareHalfTurn { painted_connector, painted_front } => {
+            Self::SoftwareOrientation { painted_connector, painted_front } => {
                 before == after && painted_connector == owner && painted_front == candidate_front
             }
         }
@@ -660,7 +660,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
             (id,desired.iter().find(|(connector,_)|*connector==id).map_or(old,|(_,mode)|*mode))
         ).collect::<Vec<_>>();
         let candidate=LiveModeCohort::from_readback(card,targets,&combined,&applied_events)?;
-        if let LiveScanoutChange::SoftwareHalfTurn{painted_connector,painted_front}=change {
+        if let LiveScanoutChange::SoftwareOrientation{painted_connector,painted_front}=change {
             let (head,_)=candidate.heads.iter().find(|(head,_)|head.route[0]==u32::from(painted_connector)
                 && head.framebuffer==u32::from(painted_front) && head.timing==*before)
                 .ok_or("rotated renderer proof is not the current KMS front")?;
