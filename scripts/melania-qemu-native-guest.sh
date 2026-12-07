@@ -1714,6 +1714,10 @@ def request(text):
     return reply.decode("ascii").strip()
 
 
+if request("MODE STATUS\n") != "MODE IDLE":
+    raise RuntimeError("catalog socket must report a usable idle status before a preview")
+if request("MODE KEEP 1\n") != "MODE REJECTED":
+    raise RuntimeError("idle display cannot accept a decision")
 catalog = request("DISP LIST\n").split()
 if catalog[:2] != ["DISP", "CATALOG"] or len(catalog) != 4 or int(catalog[3]) != 2:
     raise RuntimeError("catalog did not report two acquired outputs")
@@ -1760,6 +1764,10 @@ def status():
 
 
 generation, first = status()
+if request("DISP LIST\n") != "DISP REJECTED":
+    raise RuntimeError("an unsettled preview must not advertise its stale catalog")
+if request(f"DISP TRY {revision} {connector} {candidate} 0\n") != "DISP REJECTED":
+    raise RuntimeError("a second modeset cannot share a live preview")
 if request(f"MODE KEEP {generation+1}\n") != "MODE REJECTED":
     raise RuntimeError("unrelated preview generation accepted")
 time.sleep(0.35)

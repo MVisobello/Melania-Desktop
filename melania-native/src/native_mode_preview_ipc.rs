@@ -2,7 +2,7 @@
 //! transport and checks kernel peer credentials in addition to filesystem
 //! permissions. No production session currently publishes this socket.
 use crate::{control_io::NativeControlPoller,native_mode_preview::{ModePreviewEpoch,NativeModePreview,PreviewState}};
-use melania_control::display_mode::{ModeCommand,ModeReply};
+use melania_control::{display_catalog::{CatalogCommand,CatalogReply},display_mode::{ModeCommand,ModeReply}};
 use std::{io,os::{fd::AsRawFd,unix::{fs::{MetadataExt,PermissionsExt},net::{UnixListener,UnixStream}}},
     path::PathBuf,time::Instant};
 
@@ -14,6 +14,16 @@ pub struct QemuPreviewSocket {
     cleanup:SocketPath,
     poller:NativeControlPoller,
     uid:u32,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum DisplayRequest { Catalog(CatalogCommand), Mode(ModeCommand) }
+
+impl DisplayRequest {
+    fn parse(line:&str)->Option<Self> {
+        if line.starts_with("DISP ") {CatalogCommand::parse(line).map(Self::Catalog)}
+        else {ModeCommand::parse(line).map(Self::Mode)}
+    }
 }
 
 struct SocketPath(PathBuf);
@@ -56,15 +66,20 @@ impl QemuPreviewSocket {
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET={}",self.cleanup.0.display());
     }
 
+    fn pump_display(&mut self,mut reply:impl FnMut(DisplayRequest)->String)->io::Result<()> {
+        let uid=self.uid;
+        self.poller.pump_typed(&self.listener,DisplayRequest::parse,||ModeReply::Rejected.wire(),
+            |stream|peer_uid(stream)==Some(uid),|command|reply(command))
+    }
+
     /// Revert is an authenticated request to stop at the next complete
     /// frame boundary. It neither owns the clock nor reports that KMS
     /// already finished restoring. Keep is likewise a queued decision;
     /// the compositor must still adopt the owned live buffers.
     pub(crate) fn pump_live_status(&mut self,generation:u64,deadline:Instant,
         can_keep:bool,requested:&std::cell::Cell<Option<LiveModeChoice>>)->io::Result<()> {
-        let uid=self.uid;
-        self.poller.pump_typed(&self.listener,ModeCommand::parse,||ModeReply::Rejected.wire(),
-            |stream|peer_uid(stream)==Some(uid),|command|{
+        self.pump_display(|request|{
+                let DisplayRequest::Mode(command)=request else {return CatalogReply::Rejected.wire();};
                 let now=Instant::now();
                 let remaining=deadline.saturating_duration_since(now);
                 let live=generation!=0 && !remaining.is_zero() && requested.get().is_none();
@@ -94,27 +109,25 @@ impl QemuPreviewSocket {
         queued:&mut Option<melania_control::display_catalog::DisplayChoice>,
         mut admit:impl FnMut(melania_control::display_catalog::DisplayChoice)->bool,
     )->io::Result<()> {
-        use melania_control::display_catalog::{CatalogCommand,CatalogReply};
-        let uid=self.uid;
-        self.poller.pump_typed(&self.listener,CatalogCommand::parse,||CatalogReply::Rejected.wire(),
-            |stream|peer_uid(stream)==Some(uid),|command|{
-                match command {
-                    CatalogCommand::Try(choice) if queued.is_none() &&
-                        catalog.select(epoch,choice).is_some() && admit(choice)=>{
-                        *queued=Some(choice);
-                        CatalogReply::Queued
-                    },
-                    ask=>catalog.describe(epoch,ask),
-                }.wire()
-            })
+        self.pump_display(|request|match request {
+            DisplayRequest::Mode(ModeCommand::Status) if epoch.is_some() && queued.is_some()=>
+                ModeReply::Pending.wire(),
+            DisplayRequest::Mode(ModeCommand::Status)=>ModeReply::Idle.wire(),
+            DisplayRequest::Mode(_)=>ModeReply::Rejected.wire(),
+            DisplayRequest::Catalog(CatalogCommand::Try(choice)) if queued.is_none() &&
+                catalog.select(epoch,choice).is_some() && admit(choice)=>{
+                *queued=Some(choice);
+                CatalogReply::Queued.wire()
+            },
+            DisplayRequest::Catalog(ask)=>catalog.describe(epoch,ask).wire(),
+        })
     }
 
     pub fn pump<M:Eq>(&mut self,preview:&mut NativeModePreview<M>,epoch:Option<ModePreviewEpoch>,
         requested_revert:&mut bool,
     )->io::Result<()> {
-        let uid=self.uid;
-        self.poller.pump_typed(&self.listener,ModeCommand::parse,||ModeReply::Rejected.wire(),
-            |stream|peer_uid(stream)==Some(uid),|request|{
+        self.pump_display(|request|{
+                let DisplayRequest::Mode(request)=request else {return CatalogReply::Rejected.wire();};
                 let now=Instant::now();
                 match request {
                     ModeCommand::Status=>match preview.confirmation_window(epoch,now) {
@@ -141,6 +154,15 @@ impl QemuPreviewSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_session_socket_routes_both_framed_protocols_without_reinterpreting_commands() {
+        assert_eq!(DisplayRequest::parse("DISP LIST\n"),Some(DisplayRequest::Catalog(CatalogCommand::List)));
+        assert_eq!(DisplayRequest::parse("MODE STATUS\n"),Some(DisplayRequest::Mode(ModeCommand::Status)));
+        assert_eq!(DisplayRequest::parse("DISP KEEP 12\n"),None);
+        assert_eq!(DisplayRequest::parse("MODE TRY 1 43 2 0\n"),None);
+        assert_eq!(DisplayRequest::parse("MODE STATUS\nDISP LIST\n"),None);
+        assert_eq!(ModeReply::parse(&ModeReply::Pending.wire()),Some(ModeReply::Pending));
+    }
     #[test]
     fn credentials_are_from_the_kernel_not_the_request() {
         let (left,right)=UnixStream::pair().unwrap();

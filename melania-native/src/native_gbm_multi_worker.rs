@@ -224,7 +224,7 @@ fn require_live_preview_request(
         if Instant::now()>=deadline {return Err("no exact live worker preview request arrived".into());}
         endpoint.pump_catalog(&catalog,Some(epoch),&mut chosen,|choice|catalog.select(Some(epoch),choice)==Some(target))?;
         if let Some(choice)=chosen {
-            if catalog.select(Some(epoch),choice)!=Some(target) {return Err("live worker choice no longer matched exact timing".into());}
+            if catalog.revalidate_choice(card,Some(epoch),choice,&mut guard)?!=target {return Err("live worker choice no longer matched exact timing".into());}
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true");
             return Ok((endpoint,revision));
         }
