@@ -1877,6 +1877,9 @@ run_native_xdg_multihead_shm_probe() (
     first_candidate=5
     server_environment+=(MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW=YES_DISPOSABLE_QEMU)
     client_environment+=(MELANIA_QEMU_LATE_PREVIEW="$late")
+    if [[ "$late" == REPEAT_RESTORE_KEEP ]]; then
+      server_environment+=(MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP=YES_DISPOSABLE_QEMU)
+    fi
   elif [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$driver" == gtk && "$side" == primary && "$manual" == 0 && "$mixed" == 0 ]] ||
       fatal 'idle_display_catalog_fixture_scope_conflict'
@@ -2093,6 +2096,11 @@ run_native_xdg_multihead_shm_probe() (
       }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2$/ {keep=NR; keeps++}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_SESSION_HANDOFF=true$/ {handoff=NR; handoffs++}
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEPT_CATALOG_REARMED / {
+        split($2,old,"="); split($3,new,"=")
+        if (new[2]+0<=old[2]+0) bad=1
+        kept_rearm=NR; kept_rearms++
+      }
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=11$/ {post11=NR}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=12$/ {post12=NR}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2$/ {teardown=NR}
@@ -2104,11 +2112,12 @@ run_native_xdg_multihead_shm_probe() (
           ack[4]<a && a<trial[1] && trial[1]<fresh[5] && fresh[5]<fresh[6] &&
           fresh[6]<restore && restore<repaint && repaint<rearm && rearm<ack[7] &&
           ack[7]<b && b<trial[2] && trial[2]<fresh[8] && fresh[8]<fresh[9] &&
-          fresh[9]<fresh[10] && fresh[10]<keep && handoffs==1 && keep<handoff && handoff<post11 && post11<post12 &&
+          fresh[9]<fresh[10] && fresh[10]<keep && handoffs==1 && keep<handoff && kept_rearms==1 && handoff<kept_rearm && kept_rearm<post11 && post11<post12 &&
           post12<teardown && teardown<console)
       }
     ' "$dir/server.log" || fatal 'two_display_previews_lost_order_or_repeated_a_frame'
     grep -Eq '^MELANIA_QEMU_GTK_NATIVE_DISPLAY_SECOND_TRY_REVISION=[1-9][0-9]*$' "$dir/mode-control.log" &&
+      grep -Eq '^MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEPT_CATALOG_REVISION=[1-9][0-9]*$' "$dir/mode-control.log" &&
       grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=1280 before_frame=7' "$dir/client.log" &&
       grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=candidate right_x=1024 before_frame=8' "$dir/client.log" &&
       grep -Fqx 'MELANIA_QEMU_XDG_REPEATED_PREVIEW_SAME_PROXIES=true' "$dir/client.log" ||

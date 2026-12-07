@@ -204,12 +204,47 @@ fn gtk_settings_keeps_live_native_display() {
         spin("second confirmation follows true KMS frames",||
             keep.is_mapped() && keep.is_sensitive() && revert.is_mapped() && saw(LAST_PREVIEW));
     }
+    let keep_generation=if repeat {
+        let ModeReply::Preview{generation,..}=request(&path, ModeCommand::Status).unwrap()
+            else {panic!("missing revision for the preview being kept");};
+        Some(generation)
+    } else {None};
+    let kept_connector=model(&head).and_then(|m|m.string(head.selected()))
+        .and_then(|label|label.rsplit_once(' ').and_then(|(_,id)|id.parse::<u32>().ok()));
     keep.emit_clicked();
     const ADOPTED: &str = "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2";
     spin("verified paired adoption closes the Settings confirmation", || {
         !keep.is_mapped() && saw(ADOPTED)
     });
     assert_eq!(request(&path, ModeCommand::Status).unwrap(), ModeReply::Idle);
+    if let Some(old)=keep_generation {
+        let mut latest=0;
+        spin("the kept renderer reopens the same catalog socket at a fresh revision",|| {
+            if let Ok(CatalogReply::Catalog{revision,heads:2})=
+                display_catalog::request(&path,CatalogCommand::List) {
+                latest=revision;
+                revision>old
+            } else {false}
+        });
+        assert_eq!(display_catalog::request(&path,CatalogCommand::Head{revision:old,index:0}).unwrap(),
+            CatalogReply::Rejected);
+        assert_eq!(request(&path, ModeCommand::Keep(old)).unwrap(),ModeReply::Rejected);
+        assert_eq!(request(&path, ModeCommand::Revert(old)).unwrap(),ModeReply::Rejected);
+        let mut found=false;
+        for index in 0..2 {
+            let CatalogReply::Head{connector,current,..}=display_catalog::request(
+                &path,CatalogCommand::Head{revision:latest,index}).unwrap()
+                else {panic!("refreshed kept catalog lost one of its original heads");};
+            if Some(connector)==kept_connector {
+                assert!(matches!(display_catalog::request(&path,
+                    CatalogCommand::Mode{revision:latest,connector,index:current}).unwrap(),
+                    CatalogReply::Mode{width:1024,height:768,refresh_millihz:60004,..}));
+                found=true;
+            }
+        }
+        assert!(found,"same previously selected connector is still available");
+        println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEPT_CATALOG_REVISION={latest}");
+    }
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEEP=true");
     window.close();
 }

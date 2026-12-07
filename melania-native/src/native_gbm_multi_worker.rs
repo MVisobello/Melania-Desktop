@@ -28,6 +28,7 @@ pub struct QemuLiveModeNotice {
     pub catalog_revision:u64,
     pub restored:bool,
     pub kept:bool,
+    pub rearm_after_keep:bool,
     pub outputs:Vec<(ScaledOutput,crate::outputs::ExactModeKey)>,
     pub viewport:GpuViewport,
     pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
@@ -41,7 +42,7 @@ fn publish_live_mode(
     receipt:&crate::native_atomic_output_test::LiveModeCohort,
     layout:&crate::output_scale::ScaledDesktopLayout,
     labels:&[(u32,crate::outputs::ExactModeKey)],viewport:GpuViewport,
-    scene:&RecoverableLogicalScene,restored:bool,kept:bool,
+    scene:&RecoverableLogicalScene,restored:bool,kept:bool,rearm_after_keep:bool,
 )->Result<(),Box<dyn Error>> {
     receipt.verify_layout(layout,labels)?;
     let outputs=layout.outputs().iter().map(|head|{
@@ -50,7 +51,7 @@ fn publish_live_mode(
     }).collect::<Result<Vec<_>,_>>()?;
     let rects=scene.windows().iter().map(|window|(window.id,window.rect)).collect();
     let (observed,ack)=std::sync::mpsc::sync_channel(1);
-    lane.1.try_send(QemuLiveModeNotice{epoch:lane.0,catalog_revision,restored,kept,outputs,viewport,rects,observed})
+    lane.1.try_send(QemuLiveModeNotice{epoch:lane.0,catalog_revision,restored,kept,rearm_after_keep,outputs,viewport,rects,observed})
         .map_err(|_|"live Wayland mode notice lane is full or closed")?;
     ack.recv_timeout(Duration::from_secs(2))?;
     Ok(())
@@ -197,6 +198,7 @@ struct PreviewInput<'a> {
     gpu:&'a std::sync::mpsc::Receiver<DirectGpuFrame>,
     presented:FrameIdentity,
     admitted:Option<AdmittedMode>,
+    rearm_after_keep:bool,
 }
 struct ExpiredLivePreview {
     scene:RecoverableLogicalScene,
@@ -219,7 +221,7 @@ struct KeptLivePreview<'card> {
     slots:QemuHeadSlots,
     viewport:GpuViewport,
     draw:KeptDraw<'card>,
-    endpoint:PreviewSocket,
+    endpoint:Option<PreviewSocket>,
     revision:u64,
     deadline:Instant,
     accepted:Instant,
@@ -393,6 +395,57 @@ impl LiveModeAdmission {
     }
 }
 
+fn rearm_kept_admission(
+    card:&DrmDeviceFd,presentation:crate::native_presentation_guard::PresentationToken,
+    previous:u64,endpoint:PreviewSocket,mut guard:impl FnMut()->Result<(),String>,
+)->Result<LiveModeAdmission,Box<dyn Error>> {
+    let fixture=qemu_fixture_modes(card,&mut guard)?;
+    let next=LiveModeAdmission::with_endpoint(card,presentation,fixture.supported,endpoint,&mut guard)?;
+    if next.revision<=previous {return Err("display catalog revision was reused after kept rendering".into());}
+    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEPT_CATALOG_REARMED old={previous} new={}",next.revision);
+    Ok(next)
+}
+
+impl KeptLivePreview<'_> {
+    fn repaint_restored(
+        &mut self,card:&DrmDeviceFd,scene:RecoverableLogicalScene,last:FrameIdentity,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(),Box<dyn Error>> {
+        guard()?;
+        if !self.state.flips.verify_quiescent_topology()? {
+            return Err("restored kept dispatcher lost its front cohort".into());
+        }
+        for (connector,_) in &self.slots {self.state.flips.invalidate_output(*connector);}
+        if self.state.flips.render_dirty_outputs(last.generation,Duration::from_secs(3),|out,id,_|{
+            guard()?;
+            (self.draw)(&scene,out,id,true)?;
+            guard()
+        })?!=2 {return Err("did not repaint both restored kept heads".into());}
+        let mut seen=std::collections::BTreeSet::new();
+        while seen.len()!=2 {
+            guard()?;
+            self.state.flips.check_deadlines(Instant::now())?;
+            if !drm_readable(card)? {continue;}
+            for flip in self.state.flips.receive_ready()? {
+                let index=self.slots.iter().position(|(id,_)|*id==flip.connector)
+                    .ok_or("restored kept repaint reached a foreign connector")?;
+                if flip.generation!=last.generation || !seen.insert(u32::from(flip.connector)) {
+                    return Err("unrelated kept repaint receipt".into());
+                }
+                self.state.fronts[index]=flip.framebuffer;
+            }
+        }
+        if !self.state.flips.verify_quiescent_topology()? ||
+            !self.state.flips.dirty_outputs().is_empty() {
+            return Err("restored kept scene remained unsettled".into());
+        }
+        self.state.scene=scene;
+        self.state.last=last;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEPT_BASELINE_REPAINTED_CRTCS=2");
+        Ok(())
+    }
+}
+
 // Backwards-compatible focused diagnostic; the ordinary service polls
 // LiveModeAdmission from the frame boundary instead of using this loop.
 fn require_live_preview_request(
@@ -543,13 +596,14 @@ fn preflight_qemu_live_scene<'card>(
     let mut outcome=LivePreviewEnd::PreflightOnly;
     if let Some(input)=input.as_mut() {
         let (mut preview_socket,generation)=endpoint.take().ok_or("missing admitted live preview endpoint")?;
+        let rearm_after_keep=input.rearm_after_keep;
         let (stream,gpu)=(&mut *input.stream,input.gpu);
         let mut last=input.presented;
         let mut handoff=None;
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
             card,&targets,&desired,&candidate_slots,&mut guard,|lease,verify_fronts,deadline,receipt|{
                 lease()?;
-                publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&candidate,false,false)?;
+                publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&candidate,false,false,false)?;
                 lease()?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true");
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_SWAPCHAIN_SLOTS={slots_per_head}");
@@ -654,7 +708,7 @@ fn preflight_qemu_live_scene<'card>(
                     if !adopted.verify_quiescent_topology()? || !adopted.dirty_outputs().is_empty() {
                         return Err("kept dispatcher did not finish its initialization repaint".into());
                     }
-                    publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&updated,false,true)?;
+                    publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&updated,false,true,rearm_after_keep)?;
                     lease()?;
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2");
                     let state=KeptFrameState{
@@ -672,7 +726,7 @@ fn preflight_qemu_live_scene<'card>(
                 };
                 Ok((fronts,reason))
             },|receipt|{
-                publish_live_mode(lane,generation,receipt,current,&original_labels,original_viewport,live,true,false)?;
+                publish_live_mode(lane,generation,receipt,current,&original_labels,original_viewport,live,true,false,false)?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true");
                 Ok(())
             }) {
@@ -699,7 +753,7 @@ fn preflight_qemu_live_scene<'card>(
                     .map_err(|error|error.to_string())
             });
             return Ok((LivePreviewEnd::Adopted(KeptLivePreview{state,slots:candidate_slots,
-                viewport,draw,endpoint:preview_socket,revision:generation,deadline,accepted}),size));
+                viewport,draw,endpoint:Some(preview_socket),revision:generation,deadline,accepted}),size));
         }
         if !ack_pending {
             if let LivePreviewEnd::Restored(restored)=&mut outcome {
@@ -771,6 +825,11 @@ fn run_active_multi_shm(
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip=>true,
         _=>return Err("asynchronous preview is an isolated multihead mode fixture".into()),
+    };
+    let rearm_after_keep=match std::env::var("MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if asynchronous_preview=>true,
+        _=>return Err("rearm after Keep requires isolated asynchronous QEMU preview".into()),
     };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     // A session that runs display previews must preserve its console
@@ -1016,7 +1075,7 @@ fn run_active_multi_shm(
                     return Err("SHM scene preflight found outstanding client scanout".into());
                 }
                 let (expired,(trial_width,trial_height))=preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,
-                    preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity,admitted}),
+                    preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity,admitted,rearm_after_keep}),
                     &mode_lane,&mut guard)?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT={trial_width}x{trial_height} outputs=2 test_only=1 fronts_preserved=1");
                 if let LivePreviewEnd::Adopted(kept)=expired {
@@ -1081,17 +1140,60 @@ fn run_active_multi_shm(
     })();
     let work=work.and_then(|()|{
         let Some(kept)=adopted_session.as_mut() else {return Ok(());};
-        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_SESSION_HANDOFF=true");
         use crate::native_mode_preview_ipc::LiveModeChoice;
-        let choice=std::cell::Cell::new(Some(LiveModeChoice::Keep(kept.accepted)));
-        let stopped:KeptFrameBoundary<std::convert::Infallible>=kept.state.run_until_boundary(
-            &card,&mut stream,&gpu,kept.viewport,&kept.slots,kept.deadline,&mut guard,||{
-                kept.endpoint.pump_live_status(kept.revision,kept.deadline,false,&choice)?;
-                Ok(None)
-            },&mut kept.draw)?;
-        match stopped {
-            KeptFrameBoundary::TransportClosed=>{},
-            KeptFrameBoundary::Control(never)=>match never {},
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_SESSION_HANDOFF=true");
+        // Ownership stays with this session while a new catalog is
+        // offered on the same socket. It is not nested inside the
+        // transaction that just committed.
+        let mut admission=None;
+        loop {
+            let choice=std::cell::Cell::new(Some(LiveModeChoice::Keep(kept.accepted)));
+            if rearm_after_keep && admission.is_none() {
+                let endpoint=kept.endpoint.take().ok_or("lost kept display endpoint")?;
+                admission=Some(rearm_kept_admission(&card,mode_lane.0,kept.revision,endpoint,&mut guard)?);
+            }
+            let eligible=kept.state.scene.windows().len()==2 &&
+                kept.state.scene.windows().iter().all(|role|role.visible);
+            let stopped=kept.state.run_until_boundary(
+                &card,&mut stream,&gpu,kept.viewport,&kept.slots,kept.deadline,&mut guard,||{
+                    if let Some(admission)=admission.as_mut() {return admission.poll(eligible);}
+                    kept.endpoint.as_mut().ok_or_else(||io::Error::other("missing kept endpoint"))?
+                        .pump_live_status(kept.revision,kept.deadline,false,&choice)?;
+                    Ok(None)
+                },&mut kept.draw)?;
+            let KeptFrameBoundary::Control(command)=stopped else {break;};
+            let request=admission.take().ok_or("missing kept display admission")?
+                .admit(&card,command,&mut guard)?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEPT_PREVIEW_AFTER={}",kept.state.last.sequence);
+            let (outcome,_)=preflight_qemu_live_scene(&card,kept.state.flips.scaled_layout(),&kept.state.scene,
+                Some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:kept.state.last,
+                    admitted:Some(request),rearm_after_keep}),&mode_lane,&mut guard)?;
+            match outcome {
+                LivePreviewEnd::Restored(restored)=>{
+                    kept.repaint_restored(&card,restored.scene,restored.last,&mut guard)?;
+                    let (revision,endpoint)=restored.rearm.ok_or("second restore lost its display endpoint")?;
+                    kept.revision=revision;
+                    kept.endpoint=Some(endpoint);
+                },
+                LivePreviewEnd::Adopted(mut next)=>{
+                    let safe=(||->Result<bool,String>{
+                        guard()?;
+                        Ok(next.state.flips.verify_quiescent_topology()? &&
+                            !next.state.fronts.iter().any(|front|
+                                kept.slots.iter().any(|(_,ids)|ids.contains(front))))
+                    })();
+                    if !matches!(safe,Ok(true)) {
+                        // This set was verified by preflight, but could still
+                        // be the active one; do not remove it on an error.
+                        std::mem::forget(next.draw);
+                        return Err(format!("next kept presenter did not safely retire the previous fronts: {safe:?}").into());
+                    }
+                    kept.state.flips.revoke();
+                    *kept=next;
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_SESSION_HANDOFF=true");
+                },
+                LivePreviewEnd::PreflightOnly=>return Err("a selected kept-mode change never activated".into()),
+            }
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2");
         Ok(())
