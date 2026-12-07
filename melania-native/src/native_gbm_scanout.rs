@@ -3385,8 +3385,11 @@ pub fn draw_logical_output_scene(
     windows:&[LogicalGpuWindow<'_>],
 )->Result<(),Box<dyn Error>> {
     use smithay::backend::renderer::Texture;
+    let mapping=crate::output_scale::ScanoutProjection::new(output,
+        crate::native_mode_preview::OutputOrientation::Normal)
+        .ok_or("invalid output scanout geometry")?;
     for window in windows {
-        let Some(projection)=output.project_texture(window.x,window.y,window.width,window.height,
+        let Some(projection)=mapping.project_texture(window.x,window.y,window.width,window.height,
             window.texture.width(),window.texture.height()) else {continue;};
         let [sx,sy,sw,sh]=projection.source;
         let dst=projection.destination;

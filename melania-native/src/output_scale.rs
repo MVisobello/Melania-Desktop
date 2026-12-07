@@ -365,6 +365,166 @@ impl ScaledOutput {
     }
 }
 
+/// Explicit orientation for a verified native scanout. The DRM timing
+/// remains in raw framebuffer coordinates; the desktop extent may be
+/// transposed. Positive angles rotate desktop content clockwise into
+/// scanout coordinates (x right, y down).
+///
+/// This is geometry, not an authorization to rotate a plane or advertise a
+/// Wayland transform. A caller must commit and verify the rendering backend
+/// and Wayland configuration before installing a non-normal projection.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ScanoutProjection {
+    native:ScaledOutput,
+    orientation:crate::native_mode_preview::OutputOrientation,
+}
+
+impl ScanoutProjection {
+    pub fn new(native:ScaledOutput,orientation:crate::native_mode_preview::OutputOrientation)
+        ->Option<Self> {
+        native.logical_rect()?;
+        let mapping=Self{native,orientation};
+        mapping.desktop_head().logical_rect()?;
+        Some(mapping)
+    }
+
+    /// The desktop head's pixel extent describes the upright intermediate
+    /// image used by logical coordinates, not the physical BO dimensions.
+    pub fn desktop_head(self)->ScaledOutput {
+        use crate::native_mode_preview::OutputOrientation::*;
+        if matches!(self.orientation,Degrees90|Degrees270) {
+            ScaledOutput{physical_width:self.native.physical_height,
+                physical_height:self.native.physical_width,..self.native}
+        } else {self.native}
+    }
+
+    fn rotate_damage(self,r:crate::damage_regions::DamageRect)->crate::damage_regions::DamageRect {
+        use crate::{damage_regions::DamageRect,native_mode_preview::OutputOrientation::*};
+        let (w,h)=(self.native.physical_width,self.native.physical_height);
+        match self.orientation {
+            Normal=>r,
+            Degrees90=>DamageRect{x:w-r.y-r.height,y:r.x,width:r.height,height:r.width},
+            Degrees180=>DamageRect{x:w-r.x-r.width,y:h-r.y-r.height,..r},
+            Degrees270=>DamageRect{x:r.y,y:h-r.x-r.width,width:r.height,height:r.width},
+        }
+    }
+
+    pub fn damage(self,x:i32,y:i32,width:u32,height:u32)->Option<crate::damage_regions::DamageRect> {
+        self.desktop_head().physical_damage(x,y,width,height).map(|rect|self.rotate_damage(rect))
+    }
+
+    /// The clipped source stays in client texture coordinates. The renderer
+    /// must rotate that sample by the same orientation when drawing it in
+    /// the returned raw scanout destination.
+    pub fn project_texture(self,x:i32,y:i32,w:u32,h:u32,tw:u32,th:u32)->Option<TextureProjection> {
+        let mut projection=self.desktop_head().project_texture(x,y,w,h,tw,th)?;
+        projection.destination=self.rotate_damage(projection.destination);
+        Some(projection)
+    }
+
+    fn inside(value:f64,length:f64)->f64 {value.min(length-1e-8).max(0.0)}
+
+    pub fn desktop_to_scanout(self,x:f64,y:f64)->Option<(f64,f64)> {
+        use crate::native_mode_preview::OutputOrientation::*;
+        let (x,y)=self.desktop_head().physical_pointer(x,y)?;
+        let (w,h)=(f64::from(self.native.physical_width),f64::from(self.native.physical_height));
+        let (px,py)=match self.orientation {
+            Normal=>(x,y),Degrees90=>(w-y,x),Degrees180=>(w-x,h-y),Degrees270=>(y,h-x),
+        };
+        Some((Self::inside(px,w),Self::inside(py,h)))
+    }
+
+    pub fn scanout_to_desktop(self,x:f64,y:f64)->Option<(f64,f64)> {
+        use crate::native_mode_preview::OutputOrientation::*;
+        let (w,h)=(f64::from(self.native.physical_width),f64::from(self.native.physical_height));
+        if !x.is_finite() || !y.is_finite() || x<0.0 || y<0.0 || x>=w || y>=h {return None;}
+        let (px,py)=match self.orientation {
+            Normal=>(x,y),Degrees90=>(y,w-x),Degrees180=>(w-x,h-y),Degrees270=>(h-y,x),
+        };
+        let upright=self.desktop_head();
+        let rect=upright.logical_rect()?;
+        let (uw,uh)=(f64::from(upright.physical_width),f64::from(upright.physical_height));
+        let (lw,lh)=(f64::from(rect.width),f64::from(rect.height));
+        // Add origin first, then ensure the final coordinate remains in
+        // this head at large positive/negative layout offsets.
+        let ox=f64::from(rect.x);
+        let oy=f64::from(rect.y);
+        let dx=ox+(Self::inside(px,uw)*lw/uw);
+        let dy=oy+(Self::inside(py,uh)*lh/uh);
+        let x=dx.min((ox+lw).next_down());
+        let y=dy.min((oy+lh).next_down());
+        rect.contains(x,y).then_some((x,y))
+    }
+}
+
+#[cfg(test)]
+mod rotation_projection_tests {
+    use super::*;
+    use crate::{damage_regions::DamageRect,native_mode_preview::OutputOrientation::*};
+
+    fn head()->ScaledOutput {
+        ScaledOutput{id:12,logical_x:-400,logical_y:30,
+            physical_width:1920,physical_height:1080,scale:OutputScale120::new(180).unwrap()}
+    }
+
+    #[test]
+    fn normal_projection_keeps_the_existing_damage_and_texture_mapping() {
+        let original=head();
+        let mapping=ScanoutProjection::new(original,Normal).unwrap();
+        assert_eq!(mapping.desktop_head(),original);
+        assert_eq!(mapping.damage(-420,40,120,100),original.physical_damage(-420,40,120,100));
+        assert_eq!(mapping.project_texture(-420,40,120,100,240,200),
+            original.project_texture(-420,40,120,100,240,200));
+    }
+
+    #[test]
+    fn clockwise_quarter_turn_rotates_clipped_hidpi_destination_not_client_crop() {
+        let shifted=ScanoutProjection::new(head(),Degrees90).unwrap();
+        let rect=shifted.desktop_head().logical_rect().unwrap();
+        assert_eq!((rect.width,rect.height),(720,1280));
+        let render=shifted.project_texture(-420,40,120,100,240,200).unwrap();
+        assert_eq!(render.source,[40.0,0.0,200.0,200.0]);
+        assert_eq!(render.destination,DamageRect{x:1755,y:0,width:150,height:150});
+        assert_eq!(shifted.damage(-400,30,720,1280),
+            Some(DamageRect{x:0,y:0,width:1920,height:1080}));
+    }
+
+    #[test]
+    fn orientation_and_fractional_scale_share_one_reversible_pointer_mapping() {
+        for orientation in [Normal,Degrees90,Degrees180,Degrees270] {
+            let map=ScanoutProjection::new(head(),orientation).unwrap();
+            let original=(-323.75,121.5);
+            let raw=map.desktop_to_scanout(original.0,original.1).unwrap();
+            let logical=map.scanout_to_desktop(raw.0,raw.1).unwrap();
+            assert!((logical.0-original.0).abs()<1e-9);
+            assert!((logical.1-original.1).abs()<1e-9);
+            assert!(map.scanout_to_desktop(1920.0,0.0).is_none());
+            assert!(map.scanout_to_desktop(0.0,1080.0).is_none());
+            assert!(map.scanout_to_desktop(f64::NAN,0.0).is_none());
+            assert!(map.desktop_to_scanout(-400.1,30.0).is_none());
+            let start=map.scanout_to_desktop(0.0,0.0).unwrap();
+            assert!(map.desktop_head().logical_rect().unwrap().contains(start.0,start.1));
+        }
+    }
+
+    #[test]
+    fn inverse_quarter_turns_and_half_turn_keep_split_damage_gap_free() {
+        for orientation in [Degrees90,Degrees180,Degrees270] {
+            let map=ScanoutProjection::new(head(),orientation).unwrap();
+            let rect=map.desktop_head().logical_rect().unwrap();
+            let first=map.damage(rect.x,rect.y,rect.width,1).unwrap();
+            let rest=map.damage(rect.x,rect.y+1,rect.width,rect.height-1).unwrap();
+            if orientation==Degrees180 {
+                assert_eq!((first.y,first.height),(1078,2));
+                assert!(rest.y+rest.height>=first.y);
+            } else {
+                assert_eq!(first.height,1080);
+                assert!(first.x+first.width>=rest.x && rest.x+rest.width>=first.x);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod texture_projection_tests {
     use super::*;
