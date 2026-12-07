@@ -1827,9 +1827,11 @@ probe_two_head_gtk_mode() {
     # in the outside watchdog's group so a hang cannot leave it behind.
     gui_runner=(timeout --signal=TERM --kill-after=3s 105s xvfb-run -a
       timeout --foreground --signal=TERM --kill-after=3s 85s "$binary")
-  elif [[ "$late" == HALF_TURN_KEEP ]]; then
-    # The Keep path must still click and settle within the compositor's
-    # 50s deadline. Do not charge Xvfb setup to the real GTK assertions.
+  elif [[ "$late" == HALF_TURN_KEEP || ( "$side" == half-turn && "$late" == REARM_AFTER_REVERT ) ]]; then
+    # Actual KMS decisions and the 50-second product deadline are checked
+    # independently. Bound the GTK process separately from Xvfb start/exit:
+    # VM #634 completed Revert but the 30s combined wrapper killed the UI
+    # before it could verify the restored catalogue revision.
     gui_runner=(timeout --signal=TERM --kill-after=3s 65s xvfb-run -a
       timeout --foreground --signal=TERM --kill-after=3s 45s "$binary")
   fi
@@ -1883,6 +1885,7 @@ run_native_xdg_multihead_shm_probe() (
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
+  local bound_absolute="${9:-no}"
   case "$portrait:$mixed:$driver:$side:$late:$manual" in
     no:*) ;;
     90:1:gtk:half-turn:HALF_TURN_KEEP:2) preview_angle=90 ;;
@@ -1896,6 +1899,8 @@ run_native_xdg_multihead_shm_probe() (
     YES_DISPOSABLE_QEMU_270:1:0:ipc:primary:no:no) rotation_degrees=270 ;;
     *) fatal 'invalid_native_multihead_rotation_fixture' ;;
   esac
+  [[ "$bound_absolute" == no || ( "$bound_absolute" == YES_DISPOSABLE_QEMU && "$rotation_degrees" == 270 ) ]] ||
+    fatal 'bound_absolute_requires_the_isolated_right_portrait'
   local candidate_size=1024x768 candidate_viewport=2048x768 candidate_seam=1024
   if [[ "$side" == secondary ]]; then
     [[ "$driver" == gtk && "$manual" == 2 && "$mixed" == 0 ]] ||
@@ -1978,6 +1983,10 @@ run_native_xdg_multihead_shm_probe() (
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
     fi
   fi
+  if [[ "$bound_absolute" == YES_DISPOSABLE_QEMU ]]; then
+    server_environment+=(MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
+    client_environment+=(MELANIA_QEMU_EXPECT_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
+  fi
   if [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
@@ -2026,10 +2035,14 @@ run_native_xdg_multihead_shm_probe() (
     MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
       env "${client_environment[@]}" timeout --signal=TERM --kill-after=3s 100s "$client" > "$dir/client.log" 2>&1
   }
-  if ((rotation_degrees!=0)); then
+  if ((rotation_degrees!=0)) && [[ "$bound_absolute" == no ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
   elif [[ "$mixed" == 1 && "$half_settlement" == no ]]; then
-    local ready=0 last=0 done=0 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
+    local ready=0 last=0 done=0 steps=6 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
+    if [[ "$bound_absolute" == YES_DISPOSABLE_QEMU ]]; then
+      steps=5
+      prefix=MELANIA_QEMU_BOUND_ABSOLUTE_
+    fi
     run_native_xdg_multihead_client &
     client_pid=$!
     for _ in $(seq 1 1250); do
@@ -2037,7 +2050,7 @@ run_native_xdg_multihead_shm_probe() (
         ready=1
         report "${prefix}READY=true"
       fi
-      while ((last<6)) && grep -Fqx "${prefix}STEP=$((last+1))" "$dir/client.log"; do
+      while ((last<steps)) && grep -Fqx "${prefix}STEP=$((last+1))" "$dir/client.log"; do
         last=$((last+1))
         report "${prefix}STEP=$last"
       done
@@ -2530,6 +2543,41 @@ run_native_xdg_multihead_shm_probe() (
   fi
 )
 
+run_bound_absolute_probe() (
+  local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
+  local rule=/run/udev/rules.d/99-melania-qemu-absolute-output.rules ev tablet='' name
+  [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'bound_absolute_requires_the_disposable_one_head_console'
+  for ev in /sys/class/input/event*; do
+    name="$(cat "$ev/device/name" 2>/dev/null || true)"
+    if [[ "$name" == *QEMU*USB*Tablet* ]]; then
+      [[ -z "$tablet" ]] || fatal 'ambiguous_qemu_usb_tablet'
+      tablet="$ev"
+    fi
+  done
+  [[ "${tablet##*/}" =~ ^event[0-9]+$ && ! -e "$rule" && ! -L "$rule" ]] ||
+    fatal 'bound_absolute_tablet_or_private_rule_invalid'
+  mkdir -p /run/udev/rules.d
+  trap 'rm -f -- "$rule"; udevadm control --reload-rules || true; udevadm trigger --action=add --subsystem-match=input --sysname-match="${tablet##*/}" || true; printf "%s\n" detect > "$second/status" || true' EXIT
+  printf 'SUBSYSTEM=="input", KERNEL=="%s", ENV{MELANIA_ABSOLUTE_OUTPUT}="Virtual-2"\n' "${tablet##*/}" > "$rule"
+  udevadm control --reload-rules
+  udevadm trigger --action=add --subsystem-match=input --sysname-match="${tablet##*/}"
+  udevadm settle --timeout=10
+  udevadm info --query=property --path="$(readlink -f "$tablet")" |
+    grep -Fxq 'MELANIA_ABSOLUTE_OUTPUT=Virtual-2' || fatal 'udev_did_not_bind_virtual_tablet'
+  printf '%s\n' on > "$second/status"
+  run_native_xdg_multihead_shm_probe 1 0 ipc primary no no YES_DISPOSABLE_QEMU_270 no YES_DISPOSABLE_QEMU
+  printf '%s\n' detect > "$second/status"
+  for _ in $(seq 1 50); do
+    [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] && break
+    sleep .1
+  done
+  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
+     "$(cat "$second/enabled")" == disabled ]] || fatal 'bound_absolute_console_not_restored'
+  report 'MELANIA_QEMU_FOCUSED_BOUND_ABSOLUTE_PASS=true'
+)
+
 run_dual_output_probe() (
   local first=/sys/class/drm/card0-Virtual-1
   local second=/sys/class/drm/card0-Virtual-2
@@ -2778,7 +2826,7 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
-      "${1:-}" == --direct-shm-fractional ]]; then
+      "${1:-}" == --direct-shm-fractional || "${1:-}" == --bound-absolute-only ]]; then
   mkdir -p /run/melania-native-qemu
   chmod 0700 /run/melania-native-qemu
   systemctl start seatd || fatal 'seatd_not_available'
@@ -2822,6 +2870,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES no 1 270
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
+  elif [[ "$1" == --bound-absolute-only ]]; then
+    run_bound_absolute_probe
   elif [[ "$1" == --direct-shm-fractional ]]; then
     run_direct_shm_only_probe 1280x800 1
   elif [[ "$1" == --direct-shm-alt-boot ]]; then

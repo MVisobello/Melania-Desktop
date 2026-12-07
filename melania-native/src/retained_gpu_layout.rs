@@ -327,6 +327,89 @@ impl RetainedGpuLayout {
         self.stack.iter().map(|slot|(*slot,self.rects[slot]))
     }
 }
+/// Keep input tied to the last verified scene in the current topology.
+/// A real mode receipt can arrive on a different channel before the ACK
+/// of the last ordinary frame of the old topology. That ACK can still
+/// complete its client buffer, but it cannot revive the old hit map.
+#[derive(Debug,Default)]
+pub struct ConfirmedPointerScene {
+    revision:u64,
+    layout:Option<RetainedGpuLayout>,
+    revoked:bool,
+}
+
+pub struct PendingPointerScene {
+    revision:u64,
+    layout:RetainedGpuLayout,
+}
+
+impl ConfirmedPointerScene {
+    pub fn current(&self)->Option<&RetainedGpuLayout> {self.layout.as_ref()}
+
+    pub fn stage(&self,layout:&RetainedGpuLayout)->PendingPointerScene {
+        PendingPointerScene{revision:self.revision,layout:layout.clone()}
+    }
+
+    pub fn confirm_frame(&mut self,frame:PendingPointerScene)->bool {
+        if self.revoked || frame.revision!=self.revision {return false;}
+        self.layout=Some(frame.layout);
+        true
+    }
+
+    /// The caller supplies scene geometry checked against the real
+    /// scanout of a newly applied or restored display mode.
+    pub fn confirm_mode(&mut self,layout:RetainedGpuLayout)->Result<(),&'static str> {
+        if self.revoked {return Err("pointer scene belongs to a revoked display lease");}
+        self.revision=self.revision.checked_add(1).ok_or("pointer topology revision exhausted")?;
+        self.layout=Some(layout);
+        Ok(())
+    }
+
+    pub fn revoke(&mut self) {
+        self.revoked=true;
+        self.layout=None;
+    }
+}
+
+#[cfg(test)]
+mod confirmed_pointer_scene_tests {
+    use super::*;
+    fn right_window(viewport:GpuViewport, x:i32) -> RetainedGpuLayout {
+        let mut scene=RetainedGpuLayout::with_viewport(viewport);
+        scene.update_buffer(2,180,120).unwrap();
+        scene.move_to(2,x,70).unwrap();
+        scene
+    }
+
+    #[test]
+    fn confirmed_pointer_scene_does_not_restore_stale_hit_maps_after_real_modes() {
+        let mut pointer=ConfirmedPointerScene::default();
+        let normal=right_window(GpuViewport::new(1963,512).unwrap(),1460);
+        let candidate=right_window(GpuViewport::new(1792,683).unwrap(),1340);
+        assert!(pointer.current().is_none());
+        assert!(pointer.confirm_frame(pointer.stage(&normal)));
+        let old_ack=pointer.stage(&normal);
+        pointer.confirm_mode(candidate.clone()).unwrap();
+        assert!(!pointer.confirm_frame(old_ack));
+        assert_eq!(pointer.current().unwrap().geometry(2),candidate.geometry(2));
+        assert_eq!(pointer.current().unwrap().hit_test(1380.0,100.0),Some(2));
+        assert_eq!(pointer.current().unwrap().hit_test(1600.0,100.0),None);
+
+        let pending_candidate=pointer.stage(&candidate);
+        pointer.confirm_mode(normal.clone()).unwrap();
+        assert!(!pointer.confirm_frame(pending_candidate));
+        assert_eq!(pointer.current().unwrap().hit_test(1600.0,100.0),Some(2));
+        let next=right_window(normal.viewport(),1490);
+        assert!(pointer.confirm_frame(pointer.stage(&next)));
+        assert_eq!(pointer.current().unwrap().geometry(2),next.geometry(2));
+        let after_pause=pointer.stage(&next);
+        pointer.revoke();
+        assert!(!pointer.confirm_frame(after_pause));
+        assert!(pointer.current().is_none());
+        assert!(pointer.confirm_mode(normal).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

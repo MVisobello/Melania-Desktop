@@ -73,6 +73,7 @@ pub mod native_atomic_output_test;
 pub mod native_kms_scanout;
 pub mod native_drm_flip;
 pub mod native_output_topology;
+pub mod native_absolute_output;
 pub mod native_output_probe_plan;
 pub mod native_flip_ledger;
 pub mod native_frame_order;
