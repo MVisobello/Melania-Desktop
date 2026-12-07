@@ -1223,6 +1223,13 @@ fn run_active_multi_shm(
             outputs.iter().any(|out|out.scale.numerator()==180)=>true,
         _=>return Err("rotated SHM source proof requires ordinary isolated mixed-density scanout".into()),
     };
+    let hinted_source_proof=match std::env::var("MELANIA_NATIVE_XDG_SHM_HINTED_SOURCE_PROOF").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && !preview_preflight && !source_transform_proof &&
+            rotated_right.is_some_and(|id|outputs.iter().any(|out|out.id==id && out.scale.numerator()==180)) &&
+            std::env::var("MELANIA_NATIVE_QEMU_CLIENT_BUFFER_HINTS").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("hinted SHM source requires the scoped rotated mixed-density scanout".into()),
+    };
     let mut adopted_session=None;
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
@@ -1290,11 +1297,13 @@ fn run_active_multi_shm(
                     }
                     let expected=[(30+(sequence*17)%200) as u8,(40+(sequence*31)%190) as u8,
                         (25+(sequence*43)%210) as u8];
-                    if source_transform_proof && sequence>=4 && role==2 {
+                    if (source_transform_proof || hinted_source_proof) && sequence>=4 && role==2 {
                         for (qx,qy) in [(0,0),(1,0),(0,1),(1,1)] {
                             let lx=rect.x+rect.width*(1+2*qx)/4;
                             let ly=rect.y+rect.height*(1+2*qy)/4;
-                            let (px,py)=output.physical_pointer(f64::from(lx),f64::from(ly))
+                            let projection=crate::output_scale::ScanoutProjection::new(output,orientation)
+                                .ok_or("invalid transform for client quadrant oracle")?;
+                            let (px,py)=projection.desktop_to_scanout(f64::from(lx),f64::from(ly))
                                 .ok_or("transformed client quadrant outside actual scanout")?;
                             let found=sample_direct_gpu_pixel(&mut renderer,px.floor() as i32,py.floor() as i32)?;
                             let wanted=[expected[0].wrapping_add(qx as u8*79),

@@ -4,7 +4,7 @@
 use std::{error::Error,fs::OpenOptions,io::{Read,Write},net::Shutdown,
     os::{fd::AsFd,unix::net::UnixStream},thread,time::{Duration,Instant}};
 use wayland_client::{
-    Connection,Dispatch,QueueHandle,
+    Connection,Dispatch,Proxy,QueueHandle,
     protocol::{wl_registry,wl_compositor,wl_surface,wl_shm,wl_shm_pool,wl_buffer,wl_output,wl_callback,wl_seat,wl_keyboard,wl_pointer},
 };
 use wayland_protocols::xdg::shell::client::{
@@ -69,6 +69,10 @@ struct Client {
     paired_done:Vec<(wl_output::WlOutput,(i32,i32,i32),(i32,i32),u32)>,
     output_enters:[u32;2],
     output_enter_error:bool,
+    buffer_hint_probe:bool,
+    hint_scales:[Option<i32>;2],
+    hint_transforms:[Option<wl_output::Transform>;2],
+    buffer_hint_error:bool,
     integer_output_scale:Option<i32>,
     fractional_pointer_started:bool,
     fractional_pointer_step:u8,
@@ -89,7 +93,8 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
              event:wl_registry::Event,_:&(),_:&Connection,qh:&QueueHandle<Self>) {
         if let wl_registry::Event::Global{name,interface,version}=event {
             match interface.as_str() {
-                "wl_compositor"=>state.compositor=Some(registry.bind(name,version.min(4),qh,())),
+                "wl_compositor"=>state.compositor=Some(registry.bind(
+                    name,version.min(if state.buffer_hint_probe {6}else{4}),qh,())),
                 "xdg_wm_base"=>state.wm=Some(registry.bind(name,version.min(3),qh,())),
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
                 "wl_output"=>state.output=Some(registry.bind(name,version.min(3),qh,())),
@@ -319,6 +324,30 @@ impl Dispatch<wl_compositor::WlCompositor,()> for Client {
 impl Dispatch<wl_surface::WlSurface,()> for Client {
     fn event(state:&mut Self,surface:&wl_surface::WlSurface,event:wl_surface::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>){
+        if state.buffer_hint_probe {
+            let slot=[&state.first_surface,&state.second_surface].iter()
+                .position(|role|role.as_ref()==Some(surface));
+            let right_after_enter=slot==Some(1) && state.output_enters==[1,1] &&
+                state.frame_done_count==1 && !state.buffer_released;
+            match &event {
+                wl_surface::Event::PreferredBufferScale{factor}=>{
+                    if !right_after_enter || *factor!=2 ||
+                        state.hint_scales[1].replace(*factor).is_some() {
+                        state.buffer_hint_error=true;
+                    }
+                    return;
+                },
+                wl_surface::Event::PreferredBufferTransform{transform}=>{
+                    if !right_after_enter ||
+                       *transform!=wayland_client::WEnum::Value(wl_output::Transform::_180) ||
+                        state.hint_transforms[1].replace(wl_output::Transform::_180).is_some() {
+                        state.buffer_hint_error=true;
+                    }
+                    return;
+                },
+                _=>{},
+            }
+        }
         if let wl_surface::Event::Enter{output}=event {
             if state.verify_output_membership {
                 for (i,key) in [&state.first_surface,&state.second_surface].into_iter().enumerate() {
@@ -520,6 +549,12 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale=>true,
         _=>return Err("invalid ordinary XDG multihead pointer fixture opt-in".into()),
     };
+    state.buffer_hint_probe=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_BUFFER_HINTS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale && !state.multihead_pointer_probe &&
+            std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("v6 hints require the isolated mixed-density rotated boot".into()),
+    };
     state.alternate_output=match std::env::var("MELANIA_QEMU_EXPECT_ALT_SHM_MODE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("1024x768") if direct_shm_only=>true,
@@ -612,6 +647,9 @@ fn main()->Result<(),Box<dyn Error>> {
         return Err("wl_output did not advertise the expected integer scale".into());
     }
     let compositor=state.compositor.take().ok_or("wl_compositor missing")?;
+    if state.buffer_hint_probe && compositor.version()!=6 {
+        return Err("verified buffer hint probe did not negotiate wl_compositor v6".into());
+    }
     let wm=state.wm.take().ok_or("xdg_wm_base missing")?;
     let shm=state.shm.take().ok_or("wl_shm missing")?;
     let first=compositor.create_surface(&qh,());
@@ -739,6 +777,10 @@ fn main()->Result<(),Box<dyn Error>> {
             !paced_mode_preview && !idle_catalog && !dynamic && !managed_role_pixels && !vt_hold=>true,
         _=>return Err("rotated SHM sources require the scoped mixed-density diagnostic".into()),
     };
+    if state.buffer_hint_probe && (source_transform_proof || paced_mode_preview || idle_catalog ||
+        dynamic || managed_role_pixels || vt_hold) {
+        return Err("v6 hint proof requires the isolated rotated two-window scenario".into());
+    }
     for index in 1..=12u32 {
         if idle_catalog && index>1 {
             std::thread::sleep(Duration::from_millis(900));
@@ -967,8 +1009,15 @@ fn main()->Result<(),Box<dyn Error>> {
         } else {(W,H)};
         let source_turn=if source_transform_proof && index>=4 && index%2==0 {
             Some(if index%4==0 {90}else{270})
+        } else if state.buffer_hint_probe && index>=4 && index%2==0 {
+            if state.buffer_hint_error || state.hint_scales!=[None,Some(2)] ||
+               state.hint_transforms!=[None,Some(wl_output::Transform::_180)] {
+                return Err("right role did not receive exactly one verified scale/transform pair before painting".into());
+            }
+            // This branch is gated by the actual server event above.
+            Some(180)
         } else {None};
-        let (client_w,client_h)=if source_turn.is_some() {(upright_h,upright_w)}
+        let (client_w,client_h)=if matches!(source_turn,Some(90|270)) {(upright_h,upright_w)}
             else {(upright_w,upright_h)};
         let mut pixels=vec![0u8;client_w*client_h*4];
         let red=(30+(index*17)%200) as u8;
@@ -983,7 +1032,11 @@ fn main()->Result<(),Box<dyn Error>> {
                 let (x,y)=(i%client_w,i/client_w);
                 // Define the intended upright source independently of the
                 // compositor. Each quarter has a distinct red/green pair.
-                let (ux,uy)=if angle==90 {(y,upright_h-1-x)} else {(upright_w-1-y,x)};
+                let (ux,uy)=match angle {
+                    90=>(y,upright_h-1-x),
+                    180=>(upright_w-1-x,upright_h-1-y),
+                    _=>(upright_w-1-y,x),
+                };
                 let r=if ux>=upright_w/2 {red.wrapping_add(79)} else {red};
                 let g=if uy>=upright_h/2 {green.wrapping_add(83)} else {green};
                 pixel.copy_from_slice(&[blue,g,r,0]);
@@ -1046,9 +1099,17 @@ fn main()->Result<(),Box<dyn Error>> {
         state.buffer_released=false;
         let _callback=surface.frame(&qh,());
         if let Some(angle)=source_turn {
-            let transform=if angle==90 {wl_output::Transform::_90}else{wl_output::Transform::_270};
+            let transform=match angle {
+                90=>wl_output::Transform::_90,
+                180=>state.hint_transforms[1].ok_or("missing verified 180 buffer hint")?,
+                _=>wl_output::Transform::_270,
+            };
             surface.set_buffer_transform(transform);
-            println!("MELANIA_QEMU_SHM_SOURCE_TRANSFORM frame={index} angle={angle} raw={client_w}x{client_h}");
+            if state.buffer_hint_probe {
+                println!("MELANIA_QEMU_SHM_USED_BUFFER_HINT frame={index} hint_scale=2 transform=180 raw={client_w}x{client_h}");
+            } else {
+                println!("MELANIA_QEMU_SHM_SOURCE_TRANSFORM frame={index} angle={angle} raw={client_w}x{client_h}");
+            }
         }
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,client_w as i32,client_h as i32);
@@ -1169,6 +1230,14 @@ fn main()->Result<(),Box<dyn Error>> {
                 thread::sleep(Duration::from_millis(25));
             }
         }
+    }
+    if state.buffer_hint_probe {
+        queue.roundtrip(&mut state)?;
+        if state.buffer_hint_error || state.hint_scales!=[None,Some(2)] ||
+           state.hint_transforms!=[None,Some(wl_output::Transform::_180)] {
+            return Err("preferred buffer hints were replayed or went to the wrong role".into());
+        }
+        println!("MELANIA_QEMU_SHM_BUFFER_HINT_DEDUP=true");
     }
     // Dedicated tab-stack QEMU scenario keeps both *real* XDG clients
     // mapped after 12 kernel-confirmed frames. It terminates only when a
