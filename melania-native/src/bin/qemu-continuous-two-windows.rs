@@ -802,7 +802,8 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if let Some(heads)=saved_heads.as_ref().filter(|_|paced_mode_preview &&
             (index==first_candidate || (index==11 && !kept_repeat) || (repeat_mode && matches!(index,7|8)))) {
-            if late_preview && (index==first_candidate || (repeat_mode && matches!(index,7|8))) {
+            if late_preview && (index==first_candidate || (repeat_mode && matches!(index,7|8)) ||
+                (preview_half_turn && index==11)) {
                 // The verified Wayland transition, not a local sleep,
                 // releases the next app frame after each control decision.
                 let end=Instant::now()+Duration::from_secs(22);
@@ -813,9 +814,10 @@ fn main()->Result<(),Box<dyn Error>> {
                     if state.paired_done.iter().any(|(output,mode,origin,count)|
                         output==&heads[target].0 && *count>previous_done[target] &&
                         (if preview_half_turn {
+                            let transform=if index==11 {wl_output::Transform::Normal}else{wl_output::Transform::_180};
                             (*mode,*origin)==((1024,768,60004),(1280,0)) &&
                                 state.paired_transforms.iter().any(|(proxy,angle)|
-                                    proxy==output && *angle==wl_output::Transform::_180)
+                                    proxy==output && *angle==transform)
                         } else if preview_secondary {
                             // The exact independent GTK timing receipt is
                             // checked below, after the selected head changes.

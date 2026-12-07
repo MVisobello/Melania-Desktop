@@ -633,7 +633,7 @@ fn preflight_qemu_live_scene<'card>(
             let current=if active.inverted {Orientation::Degrees180}else{Orientation::Normal};
             if from!=current || (from,to)!=(Orientation::Normal,Orientation::Degrees180)
                 && (from,to)!=(Orientation::Degrees180,Orientation::Normal) {
-                return Err("stale or unsupported live software rotation").into();
+                return Err("stale or unsupported live software rotation".into());
             }
             active.inverted=to==Orientation::Degrees180;
             Some(active)
