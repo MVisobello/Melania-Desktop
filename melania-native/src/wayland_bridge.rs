@@ -8285,7 +8285,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             state.direct_gpu_removal_inflight.is_none() && state.explicit_acquires.is_empty();
         let wait=if idle_wait {
             idle_waits=idle_waits.saturating_add(1);
-            Duration::from_millis(250)
+            // Paired-benchmark reference build: keep identical FD wake
+            // sources and diagnostics, but use the legacy idle period.
+            Duration::from_millis(12)
         } else {Duration::from_millis(12)};
         events.dispatch(Some(wait),&mut state)?;
         if qemu_system_sleep {
