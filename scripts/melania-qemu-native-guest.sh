@@ -1314,8 +1314,9 @@ run_native_xwayland_clipboard_probe() (
   [[ -x "$server" && -x "$client" ]] && command -v Xwayland >/dev/null ||
     fatal 'native_xwayland_probe_dependencies_missing'
   local multi="${1:-0}" second=/sys/class/drm/card0-Virtual-2
+  [[ "$multi" == 0 || "$multi" == 1 || "$multi" == 2 ]] || fatal 'invalid_native_xwayland_scale_fixture'
   local -a backend=() x11_environment=()
-  if [[ "$multi" == 1 ]]; then
+  if [[ "$multi" != 0 ]]; then
     [[ -w "$second/status" && "$(cat "$second/enabled")" == disabled ]] ||
       fatal 'native_xwayland_virtual_second_head_not_available'
     printf '%s\n' on > "$second/status"
@@ -1325,6 +1326,9 @@ run_native_xwayland_clipboard_probe() (
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU)
     x11_environment+=(MELANIA_QEMU_X11_MULTIHEAD_GEOMETRY=YES_DISPOSABLE_QEMU)
+    if [[ "$multi" == 2 ]]; then
+      backend+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE=YES_DISPOSABLE_QEMU)
+    fi
   else
     backend+=(MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM
       MELANIA_NATIVE_CLIENT_DMABUF_KMS=YES_QEMU_VM
@@ -1384,8 +1388,14 @@ run_native_xwayland_clipboard_probe() (
   wpid=$!
   wait_native_marker 30 "$dir/wayland.log" '^MELANIA_QEMU_CLIP_WAYLAND_CLIENT_READY=true$'
   wait_native_marker 25 "$dir/server.log" '^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=2 generation=[1-9][0-9]*$'
-  if [[ "$multi" == 1 ]]; then
+  if [[ "$multi" != 0 ]]; then
     report 'MELANIA_QEMU_NATIVE_XWAYLAND_MULTIHEAD_WINDOWS_READY=true'
+    if [[ "$multi" == 2 ]]; then
+      grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_INTERACTION_VIEWPORT=1963x512' "$dir/server.log" &&
+        grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=[1-9][0-9]* size=1024x768 refresh_millihz=60004$' "$dir/server.log" ||
+        fatal 'native_xwayland_mixed_layout_or_raw_kernel_timing_missing'
+      report 'MELANIA_QEMU_NATIVE_XWAYLAND_MIXED_LAYOUT=1963x512'
+    fi
   else
     report 'MELANIA_QEMU_NATIVE_XWAYLAND_TWO_WINDOWS_READY=true'
   fi
@@ -1402,7 +1412,7 @@ run_native_xwayland_clipboard_probe() (
     grep -Fxq 'MELANIA_NATIVE_GPU_ROLE_SLOT_RELEASED_KMS_ACK=1' "$dir/server.log" ||
     fatal 'native_xwayland_bidirectional_bytes_or_role_removal_missing'
   verify_persistent_exit_order "$dir/server.log"
-  if [[ "$multi" == 1 ]]; then
+  if [[ "$multi" != 0 ]]; then
     grep -Fxq 'MELANIA_NATIVE_XWAYLAND_GPU_BUFFER_QUEUED=shm root=true' "$dir/server.log" &&
       grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$dir/server.log" &&
       grep -Fxq 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" ||
@@ -1410,6 +1420,9 @@ run_native_xwayland_clipboard_probe() (
     [[ "$(cat "$second/enabled")" == disabled ]] || fatal 'native_xwayland_secondary_not_rolled_back'
     printf '%s\n' detect > "$second/status"
     report 'MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_MULTIHEAD_PASS=true'
+    if [[ "$multi" == 2 ]]; then
+      report 'MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_MIXED_PASS=true'
+    fi
   else
     report 'MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_CLIPBOARD_PASS=true'
   fi
@@ -2662,7 +2675,7 @@ file "$binary" || true
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
 if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
-      "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead ||
+      "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
@@ -2753,6 +2766,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_native_xwayland_clipboard_probe
   elif [[ "$1" == --native-xwayland-multihead ]]; then
     run_native_xwayland_clipboard_probe 1
+  elif [[ "$1" == --native-xwayland-mixed ]]; then
+    run_native_xwayland_clipboard_probe 2
   elif [[ "$1" == --retained-gpu-only ]]; then
     run_retained_gpu_probe
     run_persistent_direct_gpu_probe
