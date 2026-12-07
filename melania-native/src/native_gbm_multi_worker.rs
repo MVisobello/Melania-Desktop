@@ -10,7 +10,7 @@ use crate::{
     native_shm_multi_presenter::NativeShmMultiPresenter,
     output_scale::ScaledOutput,
     outputs::ActiveOutputModes,
-    retained_gpu_layout::{GpuViewport,RecoverableLogicalScene,RetainedGpuLayout},
+    retained_gpu_layout::{GpuViewport,RecoverableLogicalScene,RecoverableLogicalWindow,RetainedGpuLayout},
 };
 use rustix::event::{poll,PollFd,PollFlags};
 use std::io;
@@ -166,13 +166,77 @@ fn acknowledge(stream:&mut UnixStream,identity:FrameIdentity)->io::Result<()> {
     stream.flush()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PreviewUploads {
+    textures: usize,
+    bytes: usize,
+}
+
+impl PreviewUploads {
+    fn add(&mut self, other: Self) {
+        self.textures += other.textures;
+        self.bytes += other.bytes;
+    }
+}
+
+/// Texture ownership is local to one EGL context and immutable client
+/// pixel allocations. Layout, visibility and rotation may change while
+/// the SHM bytes are shared across both scanouts and the Keep handoff.
+struct PreviewTextureCache<T> {
+    entries: std::collections::BTreeMap<u64, (RecoverableLogicalWindow, T)>,
+}
+
+impl<T> PreviewTextureCache<T> {
+    fn empty() -> Self {
+        Self { entries: std::collections::BTreeMap::new() }
+    }
+
+    fn synchronize<E>(
+        &mut self,
+        scene: &RecoverableLogicalScene,
+        mut load: impl FnMut(&RecoverableLogicalWindow) -> Result<T, E>,
+    ) -> Result<PreviewUploads, E> {
+        let mut replacements=Vec::new();
+        let mut uploads=PreviewUploads::default();
+        for window in scene.windows() {
+            if self.entries.get(&window.id).is_some_and(|(source,_)|
+                std::ptr::eq(source.pixels(),window.pixels())) {
+                continue;
+            }
+            // Do not change any cache owner until all requested imports
+            // succeed. A partial failure cannot mix old pixel identity
+            // with a texture imported for an uncommitted scene.
+            let tex=load(window)?;
+            uploads.textures+=1;
+            uploads.bytes+=window.pixels().data.len();
+            replacements.push((window.id,(window.clone(),tex)));
+        }
+        self.entries.retain(|id,_|scene.get(*id).is_some());
+        self.entries.extend(replacements);
+        Ok(uploads)
+    }
+
+    fn texture(&self,id:u64)->Option<&T> {self.entries.get(&id).map(|(_,tex)|tex)}
+}
+
+struct QemuPreviewPainter {
+    // Drop the textures while their owning EGL renderer is still alive.
+    cache: PreviewTextureCache<smithay::backend::renderer::gles::GlesTexture>,
+    renderer: GlesRenderer,
+}
+
 fn paint_qemu_mode_probe(
-    painter:&mut GlesRenderer,buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+    painter:&mut QemuPreviewPainter,buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
     scene:&RecoverableLogicalScene,out:ScaledOutput,half:Option<HalfTurnHead>,verify_sample:bool,
-)->Result<(),Box<dyn Error>> {
-    let textures=rebuild_logical_scene_textures(painter,scene)?;
+)->Result<PreviewUploads,Box<dyn Error>> {
+    let QemuPreviewPainter{cache,renderer:painter}=painter;
+    let uploads=cache.synchronize(scene,|window|{
+        let image=window.pixels();
+        Ok::<_,Box<dyn Error>>(painter.import_memory(&image.data,window.format(),
+            (i32::try_from(image.width)?,i32::try_from(image.height)?).into(),false)?)
+    })?;
     let windows=scene.windows().iter().map(|window|{
-        let texture=textures.get(&window.id).ok_or("candidate lost a confirmed SHM role")?;
+        let texture=cache.texture(window.id).ok_or("candidate lost a confirmed SHM role")?;
         let rect=window.rect;
         Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
             width:rect.width as u32,height:rect.height as u32})
@@ -188,7 +252,7 @@ fn paint_qemu_mode_probe(
         draw_oriented_logical_output_scene(&mut frame,out,orientation,&windows)?;
     }
     frame.finish()?.wait()?;
-    if !verify_sample {return Ok(());}
+    if !verify_sample {return Ok(uploads);}
     let head=out.logical_rect().ok_or("invalid candidate head extent")?;
     let mut samples=scene.windows().iter().filter_map(|window|{
         let rect=window.rect;
@@ -250,7 +314,7 @@ fn paint_qemu_mode_probe(
     if !actual.into_iter().zip(rgb).all(|(a,b)|a.abs_diff(b)<=4) {
         return Err(format!("candidate head {} did not render its real retained client",out.id).into());
     }
-    Ok(())
+    Ok(uploads)
 }
 
 /// Prove that the current live SHM scene can populate a candidate
@@ -279,7 +343,7 @@ enum LivePreviewEnd<'card> {
 
 type QemuHeadSlots=Vec<(connector::Handle,[framebuffer::Handle;2])>;
 type KeptDraw<'card>=Box<dyn FnMut(&RecoverableLogicalScene,ScaledOutput,framebuffer::Handle,bool)
-    ->Result<(),String>+'card>;
+    ->Result<PreviewUploads,String>+'card>;
 
 struct KeptLivePreview<'card> {
     state:KeptFrameState<'card>,
@@ -312,7 +376,7 @@ impl KeptFrameState<'_> {
         slots:&[(connector::Handle,[framebuffer::Handle;2])],deadline:Instant,
         mut lease:impl FnMut()->Result<(),String>,
         mut control:impl FnMut()->io::Result<Option<C>>,
-        mut draw:impl FnMut(&RecoverableLogicalScene,ScaledOutput,framebuffer::Handle,bool)->Result<(),String>,
+        mut draw:impl FnMut(&RecoverableLogicalScene,ScaledOutput,framebuffer::Handle,bool)->Result<PreviewUploads,String>,
     )->Result<KeptFrameBoundary<C>,Box<dyn Error>> {
         loop {
             let frame=read_frame_event(stream,gpu,Some(self.last),||{
@@ -339,7 +403,7 @@ impl KeptFrameState<'_> {
             let ticket=job.0;
             let role=job.1;
             let sample=identity.sequence<=12;
-            if sample {
+            let expected_bytes=if sample {
                 let DirectGpuUpdate::Shm(pixels)=&job.2 else {
                     return Err("kept fixture expected a fresh SHM commit".into());
                 };
@@ -347,7 +411,8 @@ impl KeptFrameState<'_> {
                 if pixels.bytes()==before.pixels().data.as_slice() || !pixels.is_opaque() {
                     return Err("kept Wayland frame did not supply new opaque pixels".into());
                 }
-            }
+                Some(pixels.bytes().len())
+            } else {None};
             let placement=match &job.2 {
                 DirectGpuUpdate::Shm(pixels) if self.scene.get(role).is_none()=>{
                     let (w,h)=pixels.dimensions();
@@ -356,9 +421,10 @@ impl KeptFrameState<'_> {
                 }
                 _=>None,
             };
+            let mut uploads=PreviewUploads::default();
             self.presenter.submit(&mut self.flips,&self.scene,job,placement,Duration::from_secs(3),
                 &mut lease,|scene,out,id,_|{
-                    draw(scene,out,id,sample)?;
+                    uploads.add(draw(scene,out,id,sample)?);
                     if sample {
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence={} connector={} fb={}",
                             identity.sequence,out.id,u32::from(id));
@@ -386,8 +452,14 @@ impl KeptFrameState<'_> {
             if !self.flips.verify_quiescent_topology()? {
                 return Err("kept presenter cannot acknowledge an unresolved flip".into());
             }
-            if sample && Instant::now()>=deadline {
-                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE={}",identity.sequence);
+            if let Some(bytes)=expected_bytes {
+                if uploads!=(PreviewUploads{textures:1,bytes}) {
+                    return Err("kept scanout uploaded more than the changed client buffer".into());
+                }
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_FRESH={} uploads=1 bytes={}",identity.sequence,bytes);
+                if Instant::now()>=deadline {
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE={}",identity.sequence);
+                }
             }
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
             acknowledge(stream,identity)?;
@@ -656,7 +728,10 @@ fn preflight_qemu_live_scene<'card>(
         GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
     let display=unsafe {EGLDisplay::new(gbm.clone())}?;
     let context=EGLContext::new(&display)?;
-    let mut painter=unsafe {GlesRenderer::new(context)}?;
+    let mut painter=QemuPreviewPainter{
+        cache:PreviewTextureCache::empty(),renderer:unsafe {GlesRenderer::new(context)}?,
+    };
+    let mut initial_uploads=PreviewUploads::default();
     let mut resources=Vec::new();
     let mut targets=Vec::new();
     let mut candidate_slots=Vec::new();
@@ -673,7 +748,7 @@ fn preflight_qemu_live_scene<'card>(
             let fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
             let id=*fb.as_ref();
             if index==0 {
-                paint_qemu_mode_probe(&mut painter,&mut buffer,&candidate,out,candidate_half,true)?;
+                initial_uploads.add(paint_qemu_mode_probe(&mut painter,&mut buffer,&candidate,out,candidate_half,true)?);
                 if route.connector==target.connector && matches!(target.delta,DisplayDelta::SoftwareHalfTurn{..}) {
                     scanout_change=LiveScanoutChange::SoftwareHalfTurn{painted_connector:route.connector,painted_front:id};
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_FRONT connector={} fb={} orientation={:?}",
@@ -690,6 +765,10 @@ fn preflight_qemu_live_scene<'card>(
             candidate_slots.push((route.connector,[*one,*two]));
         }
     }
+    if initial_uploads.textures!=candidate.windows().len() || initial_uploads.bytes!=candidate.used_bytes() {
+        return Err("preflight texture receipts did not cover just the retained scene".into());
+    }
+    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_TEXTURES_INITIAL={} bytes={}",initial_uploads.textures,initial_uploads.bytes);
     if test_proposed_modes(card,&targets,&desired,&mut guard)?!=2 {
         return Err("kernel did not test both live candidate heads".into());
     }
@@ -734,6 +813,7 @@ fn preflight_qemu_live_scene<'card>(
                         pixels.bytes()==old.pixels().data.as_slice() || identity.sequence!=last.sequence+1 {
                         return Err("preview did not receive new pixels for the expected live role".into());
                     }
+                    let changed_bytes=pixels.bytes().len();
                     updated.upsert(role,rect,pixels.into_owned_pixels())?;
                     // Reacquire the already scanned owned BO as the
                     // front. The renderer maps only the other BO, then
@@ -743,6 +823,7 @@ fn preflight_qemu_live_scene<'card>(
                         .map(|((id,_),front)|(*id,*front)).collect::<Vec<_>>();
                     let head=layout.surface_output_assignment(rect.x,rect.y,rect.width as u32,rect.height as u32,None)
                         .preferred.ok_or("preview role has no scanout head")?.0;
+                    let mut uploads=PreviewUploads::default();
                     let verified=crate::native_atomic_output_test::present_updated_preview_heads(
                         card,&candidate_slots,Some(&owned_fronts),&layout,lease,identity.generation,
                         "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_FRAME_FLIP",|connector,id|{
@@ -750,7 +831,7 @@ fn preflight_qemu_live_scene<'card>(
                                 .ok_or("lost candidate frame output")?;
                             let (_,buffer,_)=resources.iter_mut().find(|(owned,_,_)|*owned==id)
                                 .ok_or("lost candidate client back buffer")?;
-                            paint_qemu_mode_probe(&mut painter,buffer,&updated,out,candidate_half,true)?;
+                            uploads.add(paint_qemu_mode_probe(&mut painter,buffer,&updated,out,candidate_half,true)?);
                             if matches!(target.delta,DisplayDelta::SoftwareHalfTurn{..}) && out.id==u32::from(target.connector) {
                                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_FRAME sequence={} connector={} fb={} orientation={:?}",
                                     identity.sequence,out.id,u32::from(id),render_orientation(candidate_half,out.id));
@@ -765,6 +846,11 @@ fn preflight_qemu_live_scene<'card>(
                     if verified.len()!=2 {return Err("live client's preview frame was not presented on both heads".into());}
                     lease()?;
                     verify_fronts(&verified)?;
+                    if uploads.textures!=1 || uploads.bytes!=changed_bytes {
+                        return Err("paired preview uploaded more than the changed client buffer".into());
+                    }
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_TEXTURES_FRESH={} uploads={} bytes={}",
+                        identity.sequence,uploads.textures,uploads.bytes);
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME={} crtcs=2",identity.sequence);
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
                         identity.sequence,identity.generation,head,u32::from(targets[index].route.crtc),u32::from(verified[index]));
@@ -793,8 +879,11 @@ fn preflight_qemu_live_scene<'card>(
                         lease()?;
                         let (_,buffer,_)=resources.iter_mut().find(|(fb,_,_)|*fb==id)
                             .ok_or("lost kept initialization back buffer".to_string())?;
-                        paint_qemu_mode_probe(&mut painter,buffer,&updated,out,candidate_half,true)
+                        let uploads=paint_qemu_mode_probe(&mut painter,buffer,&updated,out,candidate_half,true)
                             .map_err(|error|error.to_string())?;
+                        if uploads!=PreviewUploads::default() {
+                            return Err("confirmed scene was uploaded again while adopting the same renderer".into());
+                        }
                         lease()
                     })?!=2 {return Err("keep did not initialize both owned fronts".into());}
                     let mut boot=std::collections::BTreeSet::new();
@@ -817,6 +906,7 @@ fn preflight_qemu_live_scene<'card>(
                     }
                     publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&updated,candidate_half,false,true,rearm_after_keep)?;
                     lease()?;
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_REUSED=2");
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2");
                     let state=KeptFrameState{
                         flips:adopted,scene:updated,last,fronts:fronts.clone(),
@@ -856,13 +946,13 @@ fn preflight_qemu_live_scene<'card>(
             let draw:KeptDraw<'card>=Box::new(move |scene,out,id,sample|{
                 let (_,buffer,_)=resources.iter_mut().find(|(fb,_,_)|*fb==id)
                     .ok_or("lost kept scanout back buffer".to_string())?;
-                paint_qemu_mode_probe(&mut painter,buffer,scene,out,candidate_half,sample)
+                let uploads=paint_qemu_mode_probe(&mut painter,buffer,scene,out,candidate_half,sample)
                     .map_err(|error|error.to_string())?;
                 if sample && render_orientation(candidate_half,out.id)==OutputOrientation::Degrees180 {
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KEPT_PIXELS connector={} fb={} orientation=Degrees180",
                         out.id,u32::from(id));
                 }
-                Ok(())
+                Ok(uploads)
             });
             return Ok((LivePreviewEnd::Adopted(KeptLivePreview{state,slots:candidate_slots,
                 viewport,draw,endpoint:Some(preview_socket),half:candidate_half,revision:generation,deadline,accepted}),size));
@@ -1433,6 +1523,55 @@ fn run_active_multi_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_texture_reuse_is_per_pixel_allocation_not_head_or_geometry() {
+        use crate::owned_shm::{AlphaType,OwnedClientPixels};
+        use crate::retained_gpu_layout::GpuRect;
+        let pixels=|bytes|OwnedClientPixels{width:3,height:2,alpha:AlphaType::Opaque,data:vec![bytes;24]};
+        let rect=GpuRect{x:0,y:0,width:3,height:2};
+        let mut scene=RecoverableLogicalScene::default();
+        scene.upsert(1,rect,pixels(3)).unwrap();
+        scene.upsert(2,rect,pixels(7)).unwrap();
+        let mut cache=PreviewTextureCache::empty();
+        let load=|window:&RecoverableLogicalWindow|Ok::<u8,&str>(window.pixels().data[0]);
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads{textures:2,bytes:48}));
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads::default()));
+        scene.move_to(1,100,100).unwrap();
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads::default()));
+        scene.upsert(2,rect,pixels(9)).unwrap();
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads{textures:1,bytes:24}));
+        assert_eq!(cache.texture(1),Some(&3));
+        assert_eq!(cache.texture(2),Some(&9));
+        let next=scene.clone();
+        assert_eq!(cache.synchronize(&next,load),Ok(PreviewUploads::default()));
+        assert!(scene.remove(1));
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads::default()));
+        assert!(cache.texture(1).is_none());
+    }
+
+    #[test]
+    fn a_failed_preview_import_does_not_change_any_retained_texture_owner() {
+        use crate::owned_shm::{AlphaType,OwnedClientPixels};
+        use crate::retained_gpu_layout::GpuRect;
+        let pixels=|bytes|OwnedClientPixels{width:2,height:2,alpha:AlphaType::Opaque,data:vec![bytes;16]};
+        let rect=GpuRect{x:0,y:0,width:2,height:2};
+        let mut baseline=RecoverableLogicalScene::default();
+        baseline.upsert(1,rect,pixels(1)).unwrap();
+        baseline.upsert(2,rect,pixels(2)).unwrap();
+        let mut cache=PreviewTextureCache::empty();
+        let load=|window:&RecoverableLogicalWindow|Ok::<u8,&str>(window.pixels().data[0]);
+        cache.synchronize(&baseline,load).unwrap();
+        let mut proposed=baseline.clone();
+        proposed.upsert(1,rect,pixels(3)).unwrap();
+        proposed.upsert(2,rect,pixels(4)).unwrap();
+        let failed=|window:&RecoverableLogicalWindow| if window.id==2 {Err("import failure")}else{load(window)};
+        assert_eq!(cache.synchronize(&proposed,failed),Err("import failure"));
+        assert_eq!(cache.texture(1),Some(&1));
+        assert_eq!(cache.texture(2),Some(&2));
+        assert_eq!(cache.synchronize(&baseline,load),Ok(PreviewUploads::default()));
+        assert_eq!(cache.synchronize(&proposed,load),Ok(PreviewUploads{textures:2,bytes:32}));
+    }
+
     #[test]
     fn multihead_direct_wire_rejects_stale_or_non_direct_tickets() {
         let header=|epoch:u64,sequence:u64,generation:u64| {
