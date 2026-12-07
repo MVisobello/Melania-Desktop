@@ -2350,6 +2350,12 @@ run_native_xdg_multihead_shm_probe() (
     report "MELANIA_QEMU_GTK_NATIVE_HALF_TURN_VISIBLE_AND_${gtk_half_marker}=true"
   fi
   verify_persistent_exit_order "$dir/server.log"
+  awk '
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2$/ {scanout=NR; sc++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_HANDOFF_MS=[0-9]+$/ {handoff=NR; ho++}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_CATALOG_MS=[0-9]+$/ {catalog=NR; ca++}
+    END {exit !(sc==1 && ho==1 && scanout<handoff && (!ca || (ca==1 && handoff<catalog)))}
+  ' "$dir/server.log" || fatal 'native_xdg_startup_handoff_did_not_follow_verified_scanout'
   local -a modes=()
   mapfile -t modes < <(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=[0-9][0-9]* //p' "$dir/server.log")
   [[ "${#modes[@]}" == 2 ]] || fatal 'native_xdg_multihead_two_kernel_modes_missing'

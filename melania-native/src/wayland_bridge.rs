@@ -6559,7 +6559,7 @@ fn stage_embedded_multi_shm(
             drop(worker);
             match presenter.join() {
                 Ok(Err(failure))=>Err(failure.to_string().into()),
-                Ok(Ok(()))=>Err(format!("multihead compositor startup missed both scanout receipts: {error}").into()),
+                Ok(Ok(()))=>Err(format!("multihead startup did not hand off two verified scanout routes before the deadline: {error}").into()),
                 Err(_)=>Err("multihead compositor worker panicked before its first presentation".into()),
             }
         }

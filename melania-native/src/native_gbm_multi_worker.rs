@@ -979,6 +979,7 @@ pub fn run_qemu_multi_shm_worker(
     mode_lane:QemuLiveModeLane,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
+    let startup=Instant::now();
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
     let model=std::fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
     let disposable=["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(*name)||model.contains(*name));
@@ -989,9 +990,9 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
     match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,startup,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>crate::native_atomic_output_test::with_qemu_secondary_output(
-            &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,guard)),
+            &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,startup,guard)),
         _=>Err("invalid disposable QEMU secondary output opt-in".into()),
     }
 }
@@ -1001,7 +1002,7 @@ fn run_active_multi_shm(
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
-    mut seat_guard:impl FnMut()->Result<(),String>,
+    startup:Instant,mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
         seat_guard()?;
@@ -1258,12 +1259,19 @@ fn run_active_multi_shm(
             return Err("initial native multihead scanout did not settle".into());
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
-        let mut admission=if asynchronous_preview {
-            let fixture=qemu_fixture_modes(&card,&mut guard)?;
-            Some(LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,half,&mut guard)?)
-        } else {None};
+        // The Wayland bridge needs two verified scanout routes and the
+        // initial geometry, not an optional Settings catalogue. Handoff
+        // only after both real flips; retain the exact startup deadline.
         ready.send(QemuMultiShmReady{outputs,modes,viewport,rotated_right,live_half_turn_connector:half.map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
+        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_HANDOFF_MS={}",startup.elapsed().as_millis());
+        let mut admission=if asynchronous_preview {
+            let preparing=Instant::now();
+            let fixture=qemu_fixture_modes(&card,&mut guard)?;
+            let admission=LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,half,&mut guard)?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_CATALOG_MS={}",preparing.elapsed().as_millis());
+            Some(admission)
+        } else {None};
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
         loop {
