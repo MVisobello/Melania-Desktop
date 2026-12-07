@@ -1172,6 +1172,11 @@ fn main()->Result<(),Box<dyn Error>> {
                 thread::sleep(Duration::from_millis(25));
             }
         }
+        if index==3 && resource_workload.is_some() {
+            resource_schedule.as_ref().ok_or("missing guest workload schedule")?.confirm_prewindow()?;
+            println!("MELANIA_QEMU_RESOURCE_PRE_WINDOW_ACK=true");
+            std::io::stdout().flush()?;
+        }
     }
     if let Some(workload)=resource_workload {
         if state.frame_done_count!=last_frame || state.fractions!=[120,180] ||

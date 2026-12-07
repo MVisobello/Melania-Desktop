@@ -334,7 +334,7 @@ for mode in ("idle", "active"):
     (report / f"{mode}-receipts.log").write_bytes(decode(f"MELANIA_QEMU_RESOURCE_TRACE_{mode}"))
 PY_NATIVE_RESOURCE_REPORTS
   for mode in idle active; do
-    python3 "$root/scripts/extract-native-receipt-window.py" "$report/$mode-receipts.log" "$report/$mode-resources.json" \
+    python3 "$root/scripts/extract-native-receipt-window.py" "$report/$mode-receipts.log" "$report/$mode-resources.json" --fixed-workload "$mode" \
       > "$report/$mode-present-ms.json"
   done
   git -C "$root" rev-parse HEAD > "$report/source-sha.txt"

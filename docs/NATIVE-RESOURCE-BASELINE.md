@@ -75,3 +75,15 @@ and paired deltas rather than inferring statistical significance. Missing
 or partial memory/DRM readings remain `null` for their comparison even
 when CPU information is available. The tool does not verify how the
 caller acquired receipts, a hardware label, or whole-system power.
+
+### Disposable mixed-density calibration
+
+The scoped QEMU capture uses two live XDG roles on 100% and 150% heads, a
+30-second observed window per arm, and either no new frames (idle) or 24
+submissions on a fixed 1.25-second grid (active). It requires an actual scene
+receipt for sentinel 3 before sampling begins. The post-window sentinel is
+not submitted until the collector publishes its actual monotonic stop time.
+An independent trace check requires the exact 24 scene sequence numbers
+(4–27) in the active sample and zero in the idle one. A coincidental number
+of receipts is not enough. This slow cadence is for a repeatable VM resource
+comparison, not a rendering throughput target.
