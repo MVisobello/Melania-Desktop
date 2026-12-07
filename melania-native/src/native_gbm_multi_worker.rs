@@ -196,13 +196,13 @@ enum LivePreviewEnd {
     KeptUntilSessionExit,
 }
 
-/// Expose a private command endpoint for one actual QEMU run. Only
-/// the exact advertised fixture mode, on the pinned active connector,
-/// can trigger an atomic preview. This is not exported to desktop apps.
+/// Accept a single explicitly selected fixture timing before allocating
+/// candidate scanouts. The exact current catalog plus active ownership
+/// determines which head is changed; never infer it from the UI index.
 fn require_live_preview_request(
-    card:&DrmDeviceFd,target:(connector::Handle,control::Mode),
+    card:&DrmDeviceFd,targets:&[(connector::Handle,control::Mode)],
     mut guard:impl FnMut()->Result<(),String>,
-)->Result<(crate::native_mode_preview_ipc::QemuPreviewSocket,u64),Box<dyn Error>> {
+)->Result<(crate::native_mode_preview_ipc::QemuPreviewSocket,u64,(connector::Handle,control::Mode)),Box<dyn Error>> {
     use crate::{native_display_catalog::NativeDisplayCatalog,native_mode_preview::ModePreviewEpoch,
         native_mode_preview_ipc::QemuPreviewSocket,native_presentation_guard::NativePresentationGuard};
     use melania_control::display_catalog::{CatalogCommand,CatalogReply};
@@ -222,11 +222,16 @@ fn require_live_preview_request(
     loop {
         guard()?;
         if Instant::now()>=deadline {return Err("no exact live worker preview request arrived".into());}
-        endpoint.pump_catalog(&catalog,Some(epoch),&mut chosen,|choice|catalog.select(Some(epoch),choice)==Some(target))?;
+        endpoint.pump_catalog(&catalog,Some(epoch),&mut chosen,|choice|
+            catalog.select(Some(epoch),choice).is_some_and(|target|targets.contains(&target)))?;
         if let Some(choice)=chosen {
-            if catalog.revalidate_choice(card,Some(epoch),choice,&mut guard)?!=target {return Err("live worker choice no longer matched exact timing".into());}
+            let target=catalog.revalidate_choice(card,Some(epoch),choice,&mut guard)?;
+            if !targets.contains(&target) {return Err("live worker choice no longer matched exact timing".into());}
+            let mode=crate::outputs::exact_mode_key(&target.1).ok_or("missing selected display metadata")?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_SELECTION connector={} size={}x{} refresh_millihz={}",
+                u32::from(target.0),mode.width,mode.height,mode.refresh_millihz);
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED=true");
-            return Ok((endpoint,revision));
+            return Ok((endpoint,revision,target));
         }
         std::thread::sleep(Duration::from_millis(12));
     }
@@ -236,7 +241,7 @@ fn preflight_qemu_live_scene(
     card:&DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
     live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,
     mut guard:impl FnMut()->Result<(),String>,
-)->Result<LivePreviewEnd,Box<dyn Error>> {
+)->Result<(LivePreviewEnd,(u16,u16)),Box<dyn Error>> {
     let roundtrip=input.is_some();
     use crate::native_mode_preview_ipc::LiveModeChoice;
     use crate::{native_atomic_output_test::{ActiveTarget,LiveModeRevert,test_proposed_modes},
@@ -246,26 +251,57 @@ fn preflight_qemu_live_scene(
     if topology.active.len()!=2 || live.windows().len()!=2 || live.windows().iter().any(|w|!w.visible) {
         return Err("live preflight requires two confirmed visible SHM windows and heads".into());
     }
-    let mut desired=Vec::new();
-    let mut labels=Vec::new();
+    let mut supported=Vec::new();
+    let mut primary=None;
     let mut original_labels=Vec::new();
     for route in &topology.active {
+        guard()?;
         let before=timings.iter().find(|timing|timing.crtc==route.crtc)
             .ok_or("missing persistent live mode")?.mode;
         original_labels.push((u32::from(route.connector),exact_mode_key(&before).ok_or("invalid original live timing")?));
-        let connector=card.get_connector(route.connector,false)?;
-        let mode=if connector.interface_id()==1 {
-            let mut matching=connector.modes().iter().copied().filter(|mode|
-                mode.size()==(1024,768) && mode.size()!=before.size() &&
-                exact_mode_key(mode).is_some_and(|key|key.refresh_millihz==60004));
-            let exact=matching.next().ok_or("no exact 1024x768 live scene trial mode")?;
-            if matching.any(|mode|mode!=exact) {return Err("ambiguous live scene trial timing".into());}
-            desired.push((route.connector,exact));
-            exact
-        } else {before};
-        labels.push((u32::from(route.connector),exact_mode_key(&mode).ok_or("invalid live scene timing")?));
+        let info=card.get_connector(route.connector,false)?;
+        if info.interface()!=connector::Interface::Virtual {return Err("fixture requires only virtual heads".into());}
+        if info.modes().len()>512 {return Err("unbounded fixture mode inventory".into());}
+        match info.interface_id() {
+            1=>{
+                // Preserve the certified diagnostic incumbent.
+                let mut matching=info.modes().iter().copied().filter(|mode|
+                    mode.size()==(1024,768) && mode!=&before &&
+                    exact_mode_key(mode).is_some_and(|key|key.refresh_millihz==60004));
+                if let Some(exact)=matching.next() {
+                    if matching.any(|mode|mode!=exact) {return Err("ambiguous primary scene timing".into());}
+                    let target=(route.connector,exact);
+                    primary=Some(target);
+                    supported.push(target);
+                }
+            },
+            2=>{
+                // This head may expose a different EDID. Allow only safe
+                // advertised sizes with an actual dimension change. The
+                // catalog independently disallows ambiguous timing labels.
+                supported.extend(info.modes().iter().copied().filter(|mode|{
+                    let (w,h)=mode.size();
+                    mode.size()!=before.size() && (640..=1600).contains(&w)
+                        && (480..=1200).contains(&h) && exact_mode_key(mode).is_some()
+                }).map(|mode|(route.connector,mode)));
+            },
+            _=>return Err("unrelated virtual head in the fixture".into()),
+        }
     }
-    if desired.len()!=1 {return Err("live scene preflight requires only the Virtual-1 timing change".into());}
+    let mut endpoint=None;
+    let target=if roundtrip {
+        let (socket,revision,target)=require_live_preview_request(card,&supported,&mut guard)?;
+        endpoint=Some((socket,revision));
+        target
+    } else {
+        primary.ok_or("no exact 1024x768 preflight timing on Virtual-1")?
+    };
+    let desired=[target];
+    let size=target.1.size();
+    let mut labels=original_labels.clone();
+    let (_,label)=labels.iter_mut().find(|(id,_)|*id==u32::from(target.0))
+        .ok_or("selected mode does not target an acquired head")?;
+    *label=exact_mode_key(&target.1).ok_or("invalid exact live scene timing")?;
     let (layout,viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&labels)?;
     let candidate=live.stage_mode_layout(current,&layout,viewport)?;
     let (_,original_viewport)=crate::retained_gpu_layout::stage_horizontal_mode_layout(current,&original_labels)?;
@@ -309,7 +345,7 @@ fn preflight_qemu_live_scene(
     guard()?;
     let mut outcome=LivePreviewEnd::PreflightOnly;
     if let Some(input)=input.as_mut() {
-        let (mut preview_socket,generation)=require_live_preview_request(card,desired[0],&mut guard)?;
+        let (mut preview_socket,generation)=endpoint.take().ok_or("missing admitted live preview endpoint")?;
         let (stream,gpu)=(&mut *input.stream,input.gpu);
         let mut last=input.presented;
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
@@ -527,7 +563,7 @@ fn preflight_qemu_live_scene(
     }
     guard()?;
     drop(resources);
-    Ok(outcome)
+    Ok((outcome,size))
 }
 
 /// Only a disposable VM caller with an explicit dedicated seat may choose
@@ -800,13 +836,13 @@ fn run_active_multi_shm(
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight found outstanding client scanout".into());
                 }
-                let expired=preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,
+                let (expired,(trial_width,trial_height))=preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,
                     preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity}),
                     &mode_lane,&mut guard)?;
                 if !flips.verify_quiescent_topology()? {
                     return Err("SHM scene preflight did not preserve the active scanouts".into());
                 }
-                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=1024x768 outputs=2 test_only=1 fronts_preserved=1");
+                println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT={trial_width}x{trial_height} outputs=2 test_only=1 fronts_preserved=1");
                 if matches!(expired,LivePreviewEnd::KeptUntilSessionExit) {break;}
                 if let LivePreviewEnd::Restored(expired)=expired {
                     scene=expired.scene;

@@ -63,6 +63,7 @@ struct Client {
     multihead_mixed_scale:bool,
     multihead_pointer_probe:bool,
     multi_modes:Vec<(wl_output::WlOutput,(i32,i32,i32))>,
+    original_membership_outputs:[Option<wl_output::WlOutput>;2],
     paired_origins:Vec<(wl_output::WlOutput,(i32,i32))>,
     paired_done:Vec<(wl_output::WlOutput,(i32,i32,i32),(i32,i32),u32)>,
     output_enters:[u32;2],
@@ -322,8 +323,10 @@ impl Dispatch<wl_surface::WlSurface,()> for Client {
                 for (i,key) in [&state.first_surface,&state.second_surface].into_iter().enumerate() {
                     if key.as_ref()==Some(surface) {
                         let valid=if state.multihead_shm {
-                            let expected=if i==0 {(1280,800)} else {(1024,768)};
-                            state.multi_modes.iter().any(|(head,(w,h,_))|head==&output&&(*w,*h)==expected)
+                            // A modeset may precede the first buffered
+                            // callback. Compare the original registered
+                            // output proxy, never its mutable dimensions.
+                            state.original_membership_outputs[i].as_ref()==Some(&output)
                         } else {state.output.as_ref()==Some(&output)};
                         if !valid || state.output_enters[i]!=0 ||
                             state.frame_done_count!=i as u32 || state.buffer_released {
@@ -565,6 +568,15 @@ fn main()->Result<(),Box<dyn Error>> {
             !state.multi_modes.iter().any(|(_,mode)|(mode.0,mode.1)==(1024,768)) {
             return Err("ordinary XDG client did not see two independent current modes".into());
         }
+        for (index,expected) in [(1280,800,74994),(1024,768,60004)].into_iter().enumerate() {
+            let origin=if index==0 {0} else {1280};
+            // Mixed scaling can differ in physical layout but the original
+            // first head still starts at zero and the second at its right edge.
+            let (output,_,_,_)=state.paired_done.iter()
+                .find(|(_,mode,pos,_)|*mode==expected && *pos==(origin,0))
+                .ok_or("missing original verified multihead output proxy")?;
+            state.original_membership_outputs[index]=Some(output.clone());
+        }
         for (_, (width,height,refresh)) in &state.multi_modes {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size={width}x{height} refresh_millihz={refresh}");
         }
@@ -671,6 +683,10 @@ fn main()->Result<(),Box<dyn Error>> {
     let manual_mode_keep=paced_mode_preview &&
         std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_KEEP").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
+    let preview_secondary=std::env::var("MELANIA_QEMU_PREVIEW_SECONDARY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if preview_secondary && !manual_mode_keep {
+        return Err("secondary fixture requires the paced confirmed mode".into());
+    }
     let saved_heads=if paced_mode_preview {
         let find=|mode,origin|state.paired_done.iter()
             .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
@@ -693,14 +709,28 @@ fn main()->Result<(),Box<dyn Error>> {
             queue.roundtrip(&mut state)?;
             let restore=index==11 && !manual_mode_keep;
             let kept=index==11 && manual_mode_keep;
-            let left=if restore {(1280,800,74994)}else{(1024,768,60004)};
-            let seam=if restore {1280}else{1024};
-            let expected=[(left,(0,0)),((1024,768,60004),(seam,0))];
+            let left=if restore || preview_secondary {(1280,800,74994)}else{(1024,768,60004)};
+            let right=if preview_secondary && !restore {
+                let report=std::env::var_os("MELANIA_QEMU_SECONDARY_CHOICE_FILE")
+                    .ok_or("missing GTK secondary choice receipt path")?;
+                let text=std::fs::read_to_string(report)?;
+                let fields=text.split_whitespace().map(str::parse::<i32>).collect::<Result<Vec<_>,_>>()?;
+                let [connector,w,h,hz]=fields.as_slice() else {return Err("invalid GTK secondary choice receipt".into());};
+                if *connector<=0 || !(640..=1600).contains(w) || !(480..=1200).contains(h) ||
+                    (*w,*h)==(1024,768) || *hz<=0 {
+                    return Err("invalid advertised GTK secondary timing".into());
+                }
+                (*w,*h,*hz)
+            } else {(1024,768,60004)};
+            let seam=if restore || preview_secondary {1280}else{1024};
+            let expected=[(left,(0,0)),(right,(seam,0))];
             if state.paired_done.len()!=2 {return Err("live wl_output replaced an original global".into());}
             for (i,(output,_)) in heads.iter().enumerate() {
                 let (_,mode,origin,done)=state.paired_done.iter().find(|(head,_,_,_)|head==output)
                     .ok_or("live wl_output lost a bound head")?;
-                let complete=if kept {*done==previous_done[i]}else{*done>previous_done[i]};
+                let complete=if kept {*done==previous_done[i]}
+                    else if preview_secondary && i==0 {*done>=previous_done[i]}
+                    else {*done>previous_done[i]};
                 if (*mode,*origin)!=expected[i] || !complete {
                     return Err(format!("wl_output did not publish the exact paired mode and origin before frame {index}: {mode:?} at {origin:?}").into());
                 }
@@ -708,6 +738,9 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT={} right_x={seam} before_frame={index}",
                 if kept {"kept"}else if restore {"restored"}else{"candidate"});
+            if preview_secondary && kept {
+                println!("MELANIA_QEMU_XDG_SECONDARY_ONLY_KEEP_SAME_PROXIES=true");
+            }
         }
         let surface=if index%2==1 {&first} else {&second};
         if managed_role_pixels && matches!(index,3|5|7|9) {
