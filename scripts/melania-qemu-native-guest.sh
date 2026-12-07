@@ -1869,9 +1869,10 @@ run_native_xdg_multihead_shm_probe() (
   fi
   local -a server_environment=() client_environment=()
   if [[ "$late" == YES_DISPOSABLE_QEMU || "$late" == REARM_AFTER_REVERT || "$late" == REPEAT_RESTORE_KEEP ]]; then
-    [[ "$driver" == gtk && "$side" == primary && "$mixed" == 0 &&
-       ( ( ( "$late" == YES_DISPOSABLE_QEMU || "$late" == REPEAT_RESTORE_KEEP ) && "$manual" == 2 ) ||
-         ( "$late" == REARM_AFTER_REVERT && "$manual" == 1 ) ) ]] ||
+    [[ "$driver" == gtk && "$mixed" == 0 &&
+       ( ( "$late" == YES_DISPOSABLE_QEMU && "$manual" == 2 ) ||
+         ( "$side" == primary && "$late" == REPEAT_RESTORE_KEEP && "$manual" == 2 ) ||
+         ( "$side" == primary && "$late" == REARM_AFTER_REVERT && "$manual" == 1 ) ) ]] ||
       fatal 'late_display_selection_fixture_scope_conflict'
     first_candidate=5
     server_environment+=(MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW=YES_DISPOSABLE_QEMU)
@@ -2481,9 +2482,9 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
   elif [[ "$1" == --gtk-display-only ]]; then
-    run_gtk_display_probe primary
+    run_gtk_display_probe primary YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-secondary-only ]]; then
-    run_gtk_display_probe secondary
+    run_gtk_display_probe secondary YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-late-only ]]; then
     run_gtk_display_probe primary YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-idle-only ]]; then

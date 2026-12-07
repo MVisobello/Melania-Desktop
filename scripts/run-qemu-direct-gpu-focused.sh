@@ -300,7 +300,8 @@ if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secon
   grep -Fq 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_TRY=true' "$normalized"
   grep -Fq 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEEP=true' "$normalized"
   grep -Fxq "MELANIA_QEMU_GTK_NATIVE_DISPLAY_HEAD_PASS=$gtk_side" "$normalized"
-  if [[ "$guest_arg" == --gtk-display-late-only ]]; then
+  if [[ "$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only ||
+        "$guest_arg" == --gtk-display-late-only ]]; then
     grep -Fxq 'MELANIA_QEMU_GTK_NATIVE_BOUNDARY_PREVIEW_PASS=true' "$normalized"
     grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOUNDARY_PREVIEW_AFTER=4' "$normalized"
   fi
