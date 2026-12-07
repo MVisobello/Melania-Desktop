@@ -421,6 +421,48 @@ impl QemuPairedModeBaseline {
         Ok(())
     }
 
+    /// Reattach the pinned pair from a known worker-owned scanout.
+    /// The caller must fence the dispatcher and provide exactly its
+    /// active swapchain IDs; equal timings never authorize a foreign FB.
+    pub(crate) fn restore_owned_cohort(
+        &self,card:&DrmDeviceFd,
+        owned:&[(connector::Handle,[framebuffer::Handle;2])],
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(),Box<dyn Error>> {
+        guard()?;
+        self.check_inventory(card)?;
+        let current=Self::pin(card)?;
+        if owned.len()!=self.topology.active.len() {
+            return Err("paired console restore lacks complete owned fronts".into());
+        }
+        let mut targets=Vec::new();
+        let mut modes=Vec::new();
+        for old in &self.topology.active {
+            let front=*current.topology.active.iter().find(|route|
+                route.connector==old.connector && route.crtc==old.crtc &&
+                route.original_encoder==old.original_encoder)
+                .ok_or("console restore would replace a foreign KMS route")?;
+            if owned.iter().filter(|(id,slots)|*id==front.connector &&
+                slots.contains(&front.original_fb)).count()!=1 ||
+                self.topology.active.iter().any(|route|route.original_fb==front.original_fb) {
+                return Err("console restore requires a live worker-owned non-console front".into());
+            }
+            let timing=self.timings.iter().find(|timing|timing.crtc==old.crtc)
+                .ok_or("console restore lacks the original complete mode")?;
+            targets.push(ActiveTarget{route:front,owned_framebuffer:old.original_fb});
+            modes.push((old.connector,timing.mode));
+        }
+        guard()?;
+        current.verify(card)?;
+        let events=apply_qemu_modes(card,&targets,&modes,&mut guard)?;
+        guard()?;
+        self.verify(card)?;
+        // Require independent real event/route/full timing joins on both heads.
+        LiveModeCohort::from_readback(card,&targets,&modes,&events)?;
+        guard()?;
+        Ok(())
+    }
+
     pub(crate) fn verify(&self,card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         self.check_inventory(card)?;

@@ -1062,19 +1062,46 @@ fn run_active_multi_shm(
         }
         Ok(())
     })();
+    // On a clean exit from the isolated preview session, return
+    // both heads to the independently pinned console atomically.
+    // The usual non-preview path retains its existing per-CRTC rollback.
+    let atomic=work.is_ok() && pinned_console.is_some();
+    let mut cleanup=None;
+    if atomic {
+        let settled=(||->Result<(),Box<dyn Error>>{
+            guard()?;
+            if !flips.verify_quiescent_topology()? {
+                return Err("cannot release owned front buffers with a pending CRTC flip".into());
+            }
+            pinned_console.as_ref().expect("checked console pin")
+                .restore_owned_cohort(&card,&swapchains,&mut guard)?;
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ATOMIC_CONSOLE_RESTORE_CRTCS=2");
+            Ok(())
+        })();
+        if let Err(error)=settled {
+            for entry in &mut rollback {entry.ownership_lost=true;}
+            // The currently scanned GBM set is uncertain after an error.
+            // Avoid implicit RMFB on drop; the process owns a bounded set.
+            std::mem::forget(buffers);
+            cleanup=Some(error);
+        } else {
+            for entry in &mut rollback {entry.restored=true;}
+        }
+    }
     flips.revoke();
     drop(flips);
-    let mut cleanup=None;
-    if let Err(error)=guard() {
-        for entry in &mut rollback {entry.ownership_lost=true;}
-        cleanup=Some(Box::<dyn Error>::from(error));
-    }
-    // Each Restore independently checks master, framebuffer, mode, encoder
-    // and position; never issue a restore on a now-foreign route.
-    for entry in &mut rollback {
-        if entry.ownership_lost {continue;}
-        if let Err(error)=entry.restore() {
-            if cleanup.is_none() {cleanup=Some(error);}
+    if !atomic {
+        if let Err(error)=guard() {
+            for entry in &mut rollback {entry.ownership_lost=true;}
+            cleanup=Some(Box::<dyn Error>::from(error));
+        }
+        // Each legacy Restore checks master, framebuffer, mode, encoder
+        // and position; never issue a restore on a foreign route.
+        for entry in &mut rollback {
+            if entry.ownership_lost {continue;}
+            if let Err(error)=entry.restore() {
+                if cleanup.is_none() {cleanup=Some(error);}
+            }
         }
     }
     if cleanup.is_none() {

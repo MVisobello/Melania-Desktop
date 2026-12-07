@@ -2047,10 +2047,10 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'native_xdg_multihead_missing_independent_output_or_client_receipt'
   if [[ "$mixed" != 1 ]]; then
     awk '
-      /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {console=NR; restored++}
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ATOMIC_CONSOLE_RESTORE_CRTCS=2$/ {console=NR; restored++}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PINNED_CONSOLE_RESTORED=true$/ {pin=NR; pins++}
       /^MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true$/ {release=NR; releases++}
-      END {exit !(restored>=2 && pins==1 && releases==1 && console<pin && pin<release)}
+      END {exit !(restored==1 && pins==1 && releases==1 && console<pin && pin<release)}
     ' "$dir/server.log" || fatal 'native_xdg_multihead_pinned_console_restore_missing'
   fi
   if [[ "$mixed" != 1 && "$idle" != YES_DISPOSABLE_QEMU ]]; then
@@ -2095,7 +2095,7 @@ run_native_xdg_multihead_shm_probe() (
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=11$/ {post11=NR}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=12$/ {post12=NR}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2$/ {teardown=NR}
-      /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {console=NR}
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ATOMIC_CONSOLE_RESTORE_CRTCS=2$/ {console=NR}
       END {
         for (i=1;i<=12;i++) if (acks[i]!=1 || (i>1 && ack[i-1]>=ack[i])) bad=1
         exit !(first==1 && second==1 && trials==2 && n==5 && restores==1 &&
@@ -2143,7 +2143,7 @@ run_native_xdg_multihead_shm_probe() (
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=11$/ {kept_a=NR}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_FRAME_AFTER_DEADLINE=12$/ {kept_b=NR}
     /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2$/ {teardown=NR}
-    /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {console=NR}
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ATOMIC_CONSOLE_RESTORE_CRTCS=2$/ {console=NR}
     END {
       if (manual==2) {
         settled=(adoptions==1 && !restores && !repaints && !requests && !timeouts &&
