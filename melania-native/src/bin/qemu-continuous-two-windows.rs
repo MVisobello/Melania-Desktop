@@ -700,16 +700,21 @@ fn main()->Result<(),Box<dyn Error>> {
     if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
     let preview_secondary=std::env::var("MELANIA_QEMU_PREVIEW_SECONDARY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let preview_half_turn=std::env::var("MELANIA_QEMU_PREVIEW_HALF_TURN").as_deref()==Ok("YES_DISPOSABLE_QEMU");
-    if preview_half_turn && (!manual_mode_revert || preview_secondary) {
-        return Err("live half-turn client requires the isolated timed Revert fixture".into());
+    let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
+    let half_turn_expiry=preview_half_turn && late_kind.as_deref()==Ok("HALF_TURN_EXPIRES");
+    if preview_half_turn && (preview_secondary || !paced_mode_preview ||
+        !matches!((late_kind.as_deref(),manual_mode_revert,manual_mode_keep),
+            (Ok("REARM_AFTER_REVERT"),true,false)|(Ok("HALF_TURN_KEEP"),false,true)|
+            (Ok("HALF_TURN_EXPIRES"),false,false))) {
+        return Err("live half-turn client requires the explicit isolated settlement fixture".into());
     }
     if preview_secondary && !manual_mode_keep {
         return Err("secondary fixture requires the paced confirmed mode".into());
     }
-    let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
     let repeat_mode=late_kind.as_deref()==Ok("REPEAT_RESTORE_KEEP");
     let kept_repeat=late_kind.as_deref()==Ok("REPEAT_KEEP_RESTORE");
-    let late_preview=repeat_mode || kept_repeat || matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
+    let late_preview=preview_half_turn || repeat_mode || kept_repeat ||
+        matches!(late_kind.as_deref(),Ok("YES_DISPOSABLE_QEMU"|"REARM_AFTER_REVERT"));
     if late_preview && ((preview_secondary && late_kind.as_deref()!=Ok("YES_DISPOSABLE_QEMU")) ||
         (late_kind.as_deref()==Ok("REARM_AFTER_REVERT") && !manual_mode_revert) ||
         ((late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") || repeat_mode || kept_repeat) && !manual_mode_keep)) {
@@ -748,6 +753,10 @@ fn main()->Result<(),Box<dyn Error>> {
                 Duration::from_millis(if index==11 {51000}else{350})
             } else if manual_mode_revert {
                 Duration::from_millis(if index==11 {3000}else{350})
+            } else if half_turn_expiry {
+                // Both windows draw during the countdown, but frame 11
+                // waits on the actual Wayland rollback notification below.
+                Duration::from_millis(350)
             } else {Duration::from_secs(if index==11 {19}else{5})};
             std::thread::sleep(pace);
         }
@@ -803,10 +812,10 @@ fn main()->Result<(),Box<dyn Error>> {
         if let Some(heads)=saved_heads.as_ref().filter(|_|paced_mode_preview &&
             (index==first_candidate || (index==11 && !kept_repeat) || (repeat_mode && matches!(index,7|8)))) {
             if late_preview && (index==first_candidate || (repeat_mode && matches!(index,7|8)) ||
-                (preview_half_turn && index==11)) {
+                (preview_half_turn && index==11 && !manual_mode_keep)) {
                 // The verified Wayland transition, not a local sleep,
                 // releases the next app frame after each control decision.
-                let end=Instant::now()+Duration::from_secs(22);
+                let end=Instant::now()+Duration::from_secs(if half_turn_expiry && index==11 {55}else{22});
                 let wanted=if repeat_mode && index==7 {(1280,800,74994)}else{(1024,768,60004)};
                 loop {
                     queue.roundtrip(&mut state)?;

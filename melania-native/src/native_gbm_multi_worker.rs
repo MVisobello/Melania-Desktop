@@ -857,7 +857,12 @@ fn preflight_qemu_live_scene<'card>(
                 let (_,buffer,_)=resources.iter_mut().find(|(fb,_,_)|*fb==id)
                     .ok_or("lost kept scanout back buffer".to_string())?;
                 paint_qemu_mode_probe(&mut painter,buffer,scene,out,candidate_half,sample)
-                    .map_err(|error|error.to_string())
+                    .map_err(|error|error.to_string())?;
+                if sample && render_orientation(candidate_half,out.id)==OutputOrientation::Degrees180 {
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KEPT_PIXELS connector={} fb={} orientation=Degrees180",
+                        out.id,u32::from(id));
+                }
+                Ok(())
             });
             return Ok((LivePreviewEnd::Adopted(KeptLivePreview{state,slots:candidate_slots,
                 viewport,draw,endpoint:Some(preview_socket),half:candidate_half,revision:generation,deadline,accepted}),size));
