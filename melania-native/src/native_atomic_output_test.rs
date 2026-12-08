@@ -760,7 +760,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
     mut guard:impl FnMut()->Result<(),String>,
     mut present_live_frames:impl FnMut(
         &mut dyn FnMut()->Result<(),String>,
-        &dyn Fn(&[framebuffer::Handle])->Result<(),Box<dyn Error>>,
+        &dyn Fn(&[framebuffer::Handle],bool)->Result<(),Box<dyn Error>>,
         std::time::Instant,
         &LiveModeCohort,
     )->Result<(Vec<framebuffer::Handle>,LiveModeRevert),Box<dyn Error>>,
@@ -799,13 +799,15 @@ pub(crate) fn qemu_live_scene_roundtrip(
         return Err("live roundtrip lacks a valid timing change or verified software rotation front".into());
     }
     let withdrawn=std::cell::RefCell::new(None);
-    let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool|
+    let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool,at_frame_boundary:bool|
         ->Result<Vec<ActiveTarget>,Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         pinned.check_inventory(card)?;
         let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
         if live.active.len()!=targets.len() {
-            if live.active.len()==1 {
+            // Tearing down a half-read frame cannot be a safe handoff:
+            // a new reader would interpret that packet's suffix as a header.
+            if live.active.len()==1 && at_frame_boundary {
                 if let Some(fronts)=expected_fronts.filter(|fronts|fronts.len()==targets.len()) {
                     let expected=(||->Result<_,Box<dyn Error>> {
                         let mut routes=Vec::with_capacity(targets.len());
@@ -869,7 +871,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
         pinned.verify(card)?;
         let applied_events=apply_qemu_modes(card,targets,desired,&mut guard)?;
         guard()?;
-        restore_targets(None,false)?;
+        restore_targets(None,false,false)?;
         let combined=old_modes.iter().map(|&(id,old)|
             (id,desired.iter().find(|(connector,_)|*connector==id).map_or(old,|(_,mode)|*mode))
         ).collect::<Vec<_>>();
@@ -885,10 +887,10 @@ pub(crate) fn qemu_live_scene_roundtrip(
         let visible=std::time::Instant::now();
         let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2");
-        let verify_fronts=|fronts:&[framebuffer::Handle]| restore_targets(Some(fronts),false).map(|_|());
+        let verify_fronts=|fronts:&[framebuffer::Handle],boundary| restore_targets(Some(fronts),false,boundary).map(|_|());
         let (fronts,reason)=present_live_frames(&mut guard,&verify_fronts,deadline,&candidate)?;
         guard()?;
-        let restore=restore_targets(Some(&fronts),false)?;
+        let restore=restore_targets(Some(&fronts),false,false)?;
         match reason {
             LiveModeRevert::Expired if std::time::Instant::now()>=deadline=>{},
             LiveModeRevert::Requested(accepted)|LiveModeRevert::Adopted(accepted)
@@ -926,7 +928,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
         let cleanup=(||->Result<(),Box<dyn Error>> {
             guard()?;
             if pinned.verify(card).is_ok() {return Ok(());}
-            let restore=restore_targets(None,true)?;
+            let restore=restore_targets(None,true,false)?;
             test_targets(card,&restore,&old_modes,Commit::EmergencyRestore,&mut guard)?;
             pinned.verify(card)
         })();

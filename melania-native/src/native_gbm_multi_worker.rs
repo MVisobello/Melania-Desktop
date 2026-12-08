@@ -6,7 +6,7 @@ use crate::{
     continuous_kms_stream::{DirectGpuFrame,DirectGpuUpdate},
     native_frame_order::FrameIdentity,
     native_output_dispatch::NativeMultiOutputFlips,
-    native_persistent_frame_receive::{FrameBoundary,PersistentFrameRead,MAX_PARTIAL_FRAME_TIME},
+    native_persistent_frame_receive::{FrameBoundary,FrameReadPhase,PersistentFrameRead,MAX_PARTIAL_FRAME_TIME},
     native_shm_multi_presenter::NativeShmMultiPresenter,
     output_scale::{ScaledOutput,ScanoutProjection},
     outputs::ActiveOutputModes,
@@ -123,9 +123,9 @@ fn frame_identity(header:&[u8;32],previous:Option<FrameIdentity>)
 fn read_next_frame(
     stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
     previous:Option<FrameIdentity>,expiry:Option<Instant>,requested:impl Fn()->bool,
-    guard:impl FnMut()->io::Result<()>,
+    guard:impl FnMut(FrameReadPhase)->io::Result<()>,
 )->Result<Option<(FrameIdentity,DirectGpuFrame)>,Box<dyn Error>> {
-    match read_frame_event(stream,gpu,previous,guard,||
+    match read_frame_event_phase(stream,gpu,previous,guard,||
         Ok(expiry.is_some_and(|deadline|requested() || Instant::now()>=deadline).then_some(())))? {
         ReadEvent::Frame(identity,frame)=>Ok(Some((identity,frame))),
         ReadEvent::Control(())=>Ok(None),
@@ -145,8 +145,16 @@ fn read_frame_event<C>(
     previous:Option<FrameIdentity>,mut guard:impl FnMut()->io::Result<()>,
     control:impl FnMut()->io::Result<Option<C>>,
 )->Result<ReadEvent<C>,Box<dyn Error>> {
+    read_frame_event_phase(stream,gpu,previous,|_|guard(),control)
+}
+
+fn read_frame_event_phase<C>(
+    stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
+    previous:Option<FrameIdentity>,mut guard:impl FnMut(FrameReadPhase)->io::Result<()>,
+    control:impl FnMut()->io::Result<Option<C>>,
+)->Result<ReadEvent<C>,Box<dyn Error>> {
     let mut header=[0u8;32];
-    let read=match PersistentFrameRead::begin_or_control(
+    let read=match PersistentFrameRead::begin_or_control_phase(
         stream,&mut header,MAX_PARTIAL_FRAME_TIME,&mut guard,control,
     )? {
         FrameBoundary::Started(read)=>read,
@@ -154,9 +162,9 @@ fn read_frame_event<C>(
         FrameBoundary::Closed=>return Ok(ReadEvent::Closed),
     };
     let identity=frame_identity(&header,previous)?;
-    read.read_payload_guarded(stream,&mut [],&mut guard)?;
+    read.read_payload_guarded(stream,&mut [],||guard(FrameReadPhase::InFlight))?;
     let limit=Instant::now().checked_add(Duration::from_secs(2)).ok_or("direct channel deadline overflow")?;
-    let frame=receive_gpu_update_guarded(gpu,limit,&mut guard)?;
+    let frame=receive_gpu_update_guarded(gpu,limit,||guard(FrameReadPhase::InFlight))?;
     let ticket=frame.0;
     if (ticket.ticket.epoch,ticket.ticket.sequence,ticket.generation)!=
         (identity.epoch,identity.sequence,identity.generation) {
@@ -928,12 +936,16 @@ fn preflight_qemu_live_scene<'card>(
                 let requested=std::cell::Cell::new(None);
                 loop {
                     let Some((identity,(_,role,update)))=read_next_frame(stream,gpu,Some(last),Some(deadline),
-                        ||requested.get().is_some(),||{
+                        ||requested.get().is_some(),|phase|{
                         lease().map_err(io::Error::other)?;
-                        verify_fronts(&fronts).map_err(|error|io::Error::other(error.to_string()))?;
-                        preview_socket.pump_live_status(generation,deadline,candidate_frames>=2,&requested)?;
+                        let boundary=phase==FrameReadPhase::Boundary;
+                        verify_fronts(&fronts,boundary).map_err(|error|io::Error::other(error.to_string()))?;
+                        if boundary {
+                            preview_socket.pump_live_status(generation,deadline,candidate_frames>=2,&requested)?;
+                        }
                         Ok(())
                     })? else {break;};
+                    verify_fronts(&fronts,false)?;
                     let old=updated.get(role).ok_or("preview commit had no existing role")?;
                     let rect=old.rect;
                     let changed_bytes=inspect_fresh_preview_shm(&update,old,&layout)?.bytes().len();
@@ -981,7 +993,7 @@ fn preflight_qemu_live_scene<'card>(
                     let index=candidate_slots.iter().position(|(id,_)|u32::from(*id)==head).ok_or("lost verified client head")?;
                     if verified.len()!=2 {return Err("live client's preview frame was not presented on both heads".into());}
                     lease()?;
-                    verify_fronts(&verified)?;
+                    verify_fronts(&verified,false)?;
                     if uploads.textures!=1 || uploads.bytes!=changed_bytes {
                         return Err("paired preview uploaded more than the changed client buffer".into());
                     }
@@ -1000,7 +1012,7 @@ fn preflight_qemu_live_scene<'card>(
                 if candidate_frames<2 {return Err("preview elapsed without fresh frames from both clients".into());}
                 if let Some(LiveModeChoice::Keep(accepted))=requested.get() {
                     lease()?;
-                    verify_fronts(&fronts)?;
+                    verify_fronts(&fronts,false)?;
                     let owned_fronts=candidate_slots.iter().zip(&fronts)
                         .map(|((connector,_),fb)|(*connector,*fb)).collect::<Vec<_>>();
                     let mut adopted=NativeMultiOutputFlips::capture_qemu_preview_layout(
@@ -1036,7 +1048,7 @@ fn preflight_qemu_live_scene<'card>(
                             fronts[index]=flip.framebuffer;
                         }
                     }
-                    verify_fronts(&fronts)?;
+                    verify_fronts(&fronts,false)?;
                     if !adopted.verify_quiescent_topology()? || !adopted.dirty_outputs().is_empty() {
                         return Err("kept dispatcher did not finish its initialization repaint".into());
                     }

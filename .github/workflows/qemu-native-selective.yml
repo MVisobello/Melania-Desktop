@@ -21,6 +21,12 @@ jobs:
           mode="$(bash scripts/select-native-qemu-probe.sh "$GITHUB_REF_NAME")"
           printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the preview hotplug stream fence on real Unix sockets
+        if: steps.picker.outputs.mode == 'preview-hot-unplug'
+        run: |
+          set -euo pipefail
+          rustc --edition 2021 --test melania-native/src/native_persistent_frame_receive.rs -o "$RUNNER_TEMP/native-frame-phase"
+          "$RUNNER_TEMP/native-frame-phase"
       - uses: Swatinem/rust-cache@v2
       - name: Build exact native compositor and bounded Wayland fixture
         run: |

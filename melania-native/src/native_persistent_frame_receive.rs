@@ -75,6 +75,11 @@ pub(crate) enum FrameBoundary<C> {
     Started(PersistentFrameRead),
 }
 
+/// Only an idle boundary may transfer a *whole* stream to a different
+/// presentation topology. Treat the first header byte as irreversible.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) enum FrameReadPhase { Boundary, InFlight }
+
 pub struct PersistentFrameRead {
     deadline:Instant,
 }
@@ -117,6 +122,14 @@ impl PersistentFrameRead {
     pub(crate) fn begin_or_control<C>(
         stream:&mut UnixStream,header:&mut [u8;32],timeout:Duration,
         mut guard:impl FnMut()->io::Result<()>,
+        control:impl FnMut()->io::Result<Option<C>>,
+    )->io::Result<FrameBoundary<C>> {
+        Self::begin_or_control_phase(stream,header,timeout,|_|guard(),control)
+    }
+
+    pub(crate) fn begin_or_control_phase<C>(
+        stream:&mut UnixStream,header:&mut [u8;32],timeout:Duration,
+        mut guard:impl FnMut(FrameReadPhase)->io::Result<()>,
         mut control:impl FnMut()->io::Result<Option<C>>,
     )->io::Result<FrameBoundary<C>> {
         if timeout.is_zero() || timeout>MAX_PARTIAL_FRAME_TIME {
@@ -125,11 +138,11 @@ impl PersistentFrameRead {
         }
         stream.set_read_timeout(Some(IDLE_OWNERSHIP_POLL))?;
         loop {
-            guard()?;
+            guard(FrameReadPhase::Boundary)?;
             if let Some(command)=control()? {
                 // A notification is not proof of a lease or presentation.
                 // Recheck after polling it and before yielding the CRTC.
-                guard()?;
+                guard(FrameReadPhase::Boundary)?;
                 stream.set_read_timeout(None)?;
                 return Ok(FrameBoundary::Control(command));
             }
@@ -149,7 +162,8 @@ impl PersistentFrameRead {
             .ok_or_else(||Error::new(ErrorKind::InvalidInput,
                 "persistent KMS partial-frame deadline overflow"))?;
         let reader=Self{deadline};
-        reader.read_exact_before_deadline_guarded(stream,&mut header[1..],&mut guard)?;
+        reader.read_exact_before_deadline_guarded(stream,&mut header[1..],||
+            guard(FrameReadPhase::InFlight))?;
         Ok(FrameBoundary::Started(reader))
     }
 
@@ -280,6 +294,27 @@ mod tests {
         );
         assert_eq!(checks,2);
         assert!(matches!(result,Err(error) if error.kind()==ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn first_byte_fences_topology_transfer_even_on_guard_error() {
+        let (mut reader,mut writer)=UnixStream::pair().unwrap();
+        writer.write_all(&header()).unwrap();
+        let mut h=[0;32];
+        let mut phases=Vec::new();
+        let failure=PersistentFrameRead::begin_or_control_phase(
+            &mut reader,&mut h,Duration::from_secs(1),|phase|{
+                phases.push(phase);
+                if phase==FrameReadPhase::InFlight {
+                    return Err(Error::new(ErrorKind::NotConnected,"topology lost"));
+                }
+                Ok(())
+            },||Ok(None::<()>),
+        );
+        assert!(matches!(failure,Err(e) if e.kind()==ErrorKind::NotConnected));
+        assert_eq!(phases,[FrameReadPhase::Boundary,FrameReadPhase::InFlight]);
+        assert_eq!(h[0],b'M');
+        assert!(h[1..].iter().all(|byte|*byte==0));
     }
 
     #[test]
