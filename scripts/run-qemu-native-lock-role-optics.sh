@@ -28,25 +28,48 @@ cat > guest.sh <<'GUEST'
 set -euo pipefail
 exec > /dev/ttyS0 2>&1
 code=1
+stage=runtime_dir
 client=''
 server=''
-trap 'for pid in "$client" "$server"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then echo "MELANIA_LOCK_ROLE_VM_FAIL=fixture_exit_$code"; fi; systemctl --no-block poweroff' EXIT
+trap 'for pid in "$client" "$server"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then
+  for f in /run/melania-native-qemu/{server,client}.log; do [[ ! -s "$f" ]] || tail -n 40 "$f"; done
+  echo "MELANIA_LOCK_ROLE_VM_FAIL=$stage"
+fi; systemctl --no-block poweroff' EXIT
 install -d -m 0700 /run/melania-native-qemu
+stage=drivers
 modprobe virtio_console
 modprobe virtio_gpu
+stage=virtio_channel
 for _ in $(seq 1 50); do
   [[ ! -c /dev/virtio-ports/org.melania.qemu.ordinary-lock-proof ]] || break
   sleep .1
 done
-[[ -c /dev/virtio-ports/org.melania.qemu.ordinary-lock-proof && -c /dev/dri/card0 ]]
+[[ -c /dev/virtio-ports/org.melania.qemu.ordinary-lock-proof ]]
+stage=virtio_drm_card
+cards=()
+for node in /sys/class/drm/card*; do
+  name="${node##*/}"
+  [[ "$name" =~ ^card[0-9]+$ && -c "/dev/dri/$name" ]] || continue
+  for driver in "$node/device/driver" "$node/device"/virtio*/driver; do
+    [[ -L "$driver" && "$(basename "$(readlink -f "$driver")")" == virtio_gpu ]] || continue
+    cards+=("$name")
+    break
+  done
+done
+printf 'MELANIA_LOCK_ROLE_VM_VIRTIO_CARDS=%s\n' "${cards[*]}"
+((${#cards[@]}==1))
+stage=seatd
 systemctl start seatd
+stage=dedicated_tty
 chvt 1
+[[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]]
 export XDG_RUNTIME_DIR=/run/melania-native-qemu
 unset DISPLAY WAYLAND_DISPLAY
 fifo="$XDG_RUNTIME_DIR/server.pipe"
 target="$XDG_RUNTIME_DIR/socket-name"
 log="$XDG_RUNTIME_DIR/server.log"
 client_log="$XDG_RUNTIME_DIR/client.log"
+stage=private_wayland_logs
 mkfifo -m 0600 "$fifo"
 tee "$log" < "$fifo" &
 relay=$!
@@ -60,6 +83,7 @@ MELANIA_NATIVE_TRUSTED_LOCK_PID="$client" \
 timeout --signal=TERM --kill-after=3s 32s /mnt/lock-proof/melania-native \
   --experimental-wayland-seat < /dev/tty1 > "$fifo" 2>&1 &
 server=$!
+stage=wayland_socket
 name=''
 for _ in $(seq 1 180); do
   name="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$log" | head -n 1)"
@@ -68,8 +92,10 @@ for _ in $(seq 1 180); do
   sleep .05
 done
 [[ -n "$name" && -S "$XDG_RUNTIME_DIR/$name" ]]
+stage=untrusted_registry
 MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM WAYLAND_DISPLAY="$name" \
   timeout --signal=TERM --kill-after=2s 5s /mnt/lock-proof/lock-wire-client intruder
+stage=trusted_role
 (umask 077; printf '%s\n' "$name" > "$target.tmp"; mv "$target.tmp" "$target")
 for _ in $(seq 1 220); do
   kill -0 "$client" 2>/dev/null || break
@@ -129,6 +155,7 @@ timeout --signal=TERM --kill-after=5s 900s qemu-system-x86_64 \
   -netdev user,id=bootdhcp -device virtio-net-pci,netdev=bootdhcp,mac=52:54:00:12:34:56 \
   -monitor none -no-reboot -serial "file:$report/serial.log" \
   -device virtio-vga,id=lockgpu -qmp "unix:$work/optics.qmp,server=on,wait=off" \
+  -device qemu-xhci,id=lockusb -device usb-kbd,bus=lockusb.0 -device usb-tablet,bus=lockusb.0 \
   -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
   -drive "if=pflash,unit=1,format=raw,file=$work/vars.fd" \
   -device virtio-scsi-pci,id=scsi \
