@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   focused:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ startsWith(github.ref_name, 'probe/native/dual-output-after-s3-forky/') && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -23,13 +23,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build exact native compositor and bounded Wayland fixture
+        env:
+          PROBE_MODE: ${{ steps.picker.outputs.mode }}
         run: |
           set -euo pipefail
           bash -n scripts/melania-qemu-native-guest.sh
           bash -n scripts/run-qemu-direct-gpu-focused.sh
+          dependencies=(libegl1-mesa-dev libgles2-mesa-dev)
+          if [[ "$PROBE_MODE" == dual-output-after-s3-forky ]]; then
+            dependencies=(libegl-dev libgles-dev ovmf-generic)
+          fi
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            pkg-config libwayland-dev libxkbcommon-dev "${dependencies[@]}" \
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows

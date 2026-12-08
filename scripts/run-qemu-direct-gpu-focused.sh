@@ -148,10 +148,12 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
       proof=MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2
     fi
     focused=MELANIA_QEMU_GTK_NATIVE_DISPLAY_PASS=true ;;
-  dual-output|dual-output-after-s3)
+  dual-output|dual-output-after-s3|dual-output-after-s3-forky)
     guest_arg=--dual-output-only
     dual_guest_sleep=''
-    [[ "${MELANIA_QEMU_FOCUSED_MODE:-direct}" != dual-output-after-s3 ]] || dual_guest_sleep=YES_DISPOSABLE_QEMU
+    case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
+      dual-output-after-s3|dual-output-after-s3-forky) dual_guest_sleep=YES_DISPOSABLE_QEMU ;;
+    esac
     # Host budget includes cloud provisioning, three separate preview
     # decisions and the pointer/mixed-DPI trials. Keep also sends new
     # frames after the real 50-second guest deadline. This does not
@@ -205,10 +207,40 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 base=https://cloud-images.ubuntu.com/noble/current
 image=noble-server-cloudimg-amd64.img
+checksum=sha256
+guest_profile=noble
+package_update=false
+display_info=libdisplay-info1
+vm_cpu=max
+firmware=()
+if [[ "${MELANIA_QEMU_FOCUSED_MODE:-direct}" == dual-output-after-s3-forky ]]; then
+  # Match the existing single-output authenticated sleep lane's firmware,
+  # kernel family and TCG CPU workaround, while retaining this test's
+  # two heads, RAM payload and all compositor/console acceptance gates.
+  guest_profile=forky
+  package_update=true
+  base=https://cloud.debian.org/images/cloud/forky/daily/latest
+  image=debian-14-generic-amd64-daily.qcow2
+  checksum=sha512
+  display_info=libdisplay-info3
+  extra_packages+=$'\n  - libgl1-mesa-dri'
+  vm_cpu=max,avx2=off
+  ovmf=/usr/share/OVMF
+  [[ -r "$ovmf/OVMF_CODE_4M.fd" && -r "$ovmf/OVMF_VARS_4M.fd" ]] ||
+    { echo 'Debian guest requires OVMF firmware files' >&2; exit 78; }
+  cp "$ovmf/OVMF_VARS_4M.fd" "$work/OVMF_VARS.fd"
+  firmware=(-drive "if=pflash,unit=0,format=raw,readonly=on,file=$ovmf/OVMF_CODE_4M.fd"
+            -drive "if=pflash,unit=1,format=raw,file=$work/OVMF_VARS.fd")
+fi
 curl --fail --location --retry 3 --connect-timeout 25 --max-time 420 -o "$image" "$base/$image"
-curl --fail --location --retry 3 --connect-timeout 25 --max-time 60 -o SHA256SUMS "$base/SHA256SUMS"
-grep -E "[[:space:]\\*]${image//./\\.}$" SHA256SUMS > verify.sha256
-sha256sum -c verify.sha256
+curl --fail --location --retry 3 --connect-timeout 25 --max-time 60 -o image-sums "$base/${checksum^^}SUMS"
+awk -v name="$image" '$2==name || $2=="*"name {print $1"  "name; n++} END{exit n!=1}' image-sums > verify.digest
+"${checksum}sum" -c verify.digest
+if [[ -n "${dual_guest_sleep:-}" ]]; then
+  cp verify.digest "$report/image.digest"
+  printf 'guest=%s\ncpu=%s\n' "$guest_profile" "$vm_cpu" > "$report/vm-config.txt"
+  qemu-system-x86_64 --version >> "$report/vm-config.txt"
+fi
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$image" overlay.qcow2
 # Only the disposable guest overlay grows, not the verified base image.
 qemu-img resize -q overlay.qcow2 +4G
@@ -224,6 +256,7 @@ growpart:
 resize_rootfs: true
 ssh_pwauth: false
 disable_root: false
+package_update: $package_update
 packages:
   - seatd
   - libseat1
@@ -236,7 +269,7 @@ packages:
   - libxkbcommon0
   - libwayland-client0
   - libwayland-server0
-  - libdisplay-info1
+  - $display_info
   - gdb
 $extra_packages
 write_files:
@@ -316,7 +349,7 @@ fi
 set +e
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \
   qemu-system-x86_64 \
-  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
+  -nodefaults -machine q35,accel=tcg -cpu "$vm_cpu" -smp 2 -m 3072 "${firmware[@]}" \
   -display none "${display_device[@]}" "${sleep_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/melania-qmp.sock,server=on,wait=off" \
   -device qemu-xhci,id=melania-usb \
