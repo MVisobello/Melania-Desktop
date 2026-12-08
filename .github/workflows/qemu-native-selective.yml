@@ -27,6 +27,8 @@ jobs:
           set -euo pipefail
           rustc --edition 2021 --test melania-native/src/native_persistent_frame_receive.rs -o "$RUNNER_TEMP/native-frame-phase"
           "$RUNNER_TEMP/native-frame-phase"
+          rustc --edition 2021 --test melania-native/src/native_presentation_guard.rs -o "$RUNNER_TEMP/native-preview-authority"
+          "$RUNNER_TEMP/native-preview-authority"
       - uses: Swatinem/rust-cache@v2
       - name: Build exact native compositor and bounded Wayland fixture
         run: |

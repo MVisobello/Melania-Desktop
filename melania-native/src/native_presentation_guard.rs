@@ -9,7 +9,7 @@
 //! revalidation of the DRM master, output configuration and framebuffer
 //! lifetime. This is NOT production KMS ownership or a native login session.
 
-use std::{num::NonZeroU64,sync::atomic::{AtomicU64,Ordering}};
+use std::{num::NonZeroU64,sync::atomic::{AtomicU64,Ordering},time::{Duration,Instant}};
 
 static NEXT_PRESENTATION_OWNER:AtomicU64=AtomicU64::new(1);
 
@@ -37,14 +37,58 @@ impl PresentationToken {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum PresentationPhase { Cold, Active, Revoked }
+pub enum PresentationPhase { Cold, Active, TopologyQuarantined, Revoked }
 
 impl Default for PresentationPhase {
     fn default()->Self {Self::Cold}
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum PresentationError { SeatInactive, AlreadyStarted, GenerationExhausted }
+pub enum PresentationError { SeatInactive, AlreadyStarted, GenerationExhausted, UnverifiedTopology }
+
+/// A single, known secondary withdrawal from one exact live QEMU preview.
+/// This represents previously observed topology, not a local request.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct QemuPreviewTopologyKey {
+    pub catalog_revision:u64,
+    pub survivor:u32,
+    pub removed:u32,
+}
+impl QemuPreviewTopologyKey {
+    fn valid(self)->bool {
+        self.catalog_revision!=0 && self.survivor!=0 && self.removed!=0 && self.survivor!=self.removed
+    }
+}
+
+/// One-shot capability for the currently quarantined topology generation.
+/// Not a lease or permission to enable input while the output changes.
+pub struct QemuPreviewTopologyFence {
+    previous:PresentationToken,
+    next_epoch:u64,
+    key:QemuPreviewTopologyKey,
+    deadline:Instant,
+}
+
+/// A fresh survivor page flip after rollback, pinned by the KMS worker.
+/// Only native library implementation code can construct this receipt;
+/// neither Settings nor any Wayland message can provide one.
+#[derive(Clone,Copy,Debug)]
+pub struct QemuPreviewSurvivorProof {
+    before:PresentationToken,
+    key:QemuPreviewTopologyKey,
+    crtc:u32,
+    old_fb:u32,
+    actual_fb:u32,
+}
+impl QemuPreviewSurvivorProof {
+    pub(crate) fn from_verified_flip(
+        before:PresentationToken,key:QemuPreviewTopologyKey,crtc:u32,old_fb:u32,actual_fb:u32,
+    )->Option<Self> {
+        (key.valid() && crtc!=0 && old_fb!=0 && actual_fb!=0 && old_fb!=actual_fb)
+            .then_some(Self{before,key,crtc,old_fb,actual_fb})
+    }
+    pub fn scanout(self)->(u32,u32,u32) {(self.crtc,self.old_fb,self.actual_fb)}
+}
 
 #[derive(Default,Debug)]
 pub struct NativePresentationGuard {
@@ -82,6 +126,44 @@ impl NativePresentationGuard {
         self.epoch=self.epoch.checked_add(1).ok_or(PresentationError::GenerationExhausted)?;
         self.phase=PresentationPhase::Active;
         Ok(())
+    }
+
+    /// Quarantine one exact same-master connector loss. Only the isolated
+    /// preview bridge may request this while the independent seat remains
+    /// active; a SeatPause, removal of the DRM node, or unknown GPU event
+    /// still calls revoke() and can never be recovered by this path.
+    pub fn begin_qemu_preview_withdrawal(
+        &mut self,before:PresentationToken,seat_active:bool,key:QemuPreviewTopologyKey,now:Instant,
+    )->Result<QemuPreviewTopologyFence,PresentationError> {
+        if before.protected_only || !self.accepts(before,seat_active) || !key.valid() {
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        let deadline=now.checked_add(Duration::from_secs(8)).ok_or(PresentationError::UnverifiedTopology)?;
+        let next_epoch=self.epoch.checked_add(1).ok_or(PresentationError::GenerationExhausted)?;
+        self.phase=PresentationPhase::TopologyQuarantined;
+        self.epoch=next_epoch;
+        Ok(QemuPreviewTopologyFence{previous:before,next_epoch,key,deadline})
+    }
+
+    /// The caller checks the still-owned current FD, exact live survivor
+    /// connector/CRTC/full timing/framebuffer and exact withdrawn route.
+    /// No pending client ACK or input grab can be resumed from the epoch
+    /// before the fence. A failed/unverified withdrawal stays fail-closed.
+    pub fn finish_qemu_preview_withdrawal(
+        &mut self,fence:QemuPreviewTopologyFence,proof:QemuPreviewSurvivorProof,
+        seat_active:bool,now:Instant,verify_live_scanout:impl FnOnce(QemuPreviewSurvivorProof)->bool,
+    )->Result<PresentationToken,PresentationError> {
+        if self.phase!=PresentationPhase::TopologyQuarantined {
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        if !seat_active || now>=fence.deadline || self.owner!=Some(fence.previous.owner) ||
+            self.epoch!=fence.next_epoch || fence.previous!=proof.before ||
+            fence.key!=proof.key || !verify_live_scanout(proof) {
+            self.revoke();
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        self.phase=PresentationPhase::Active;
+        self.ticket(seat_active).ok_or(PresentationError::UnverifiedTopology)
     }
 
     /// One-shot QEMU protection probe: give the black-only presenter an
@@ -166,6 +248,65 @@ impl<K:Eq+std::hash::Hash> DmabufEpochs<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn topology_key()->QemuPreviewTopologyKey {
+        QemuPreviewTopologyKey{catalog_revision:7,survivor:36,removed:43}
+    }
+
+    #[test]
+    fn connector_departure_fences_old_presentations_until_exact_live_confirmation() {
+        let now=Instant::now();
+        let key=topology_key();
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        let old=guard.ticket(true).unwrap();
+        let fence=guard.begin_qemu_preview_withdrawal(old,true,key,now).unwrap();
+        assert_eq!(guard.phase(),PresentationPhase::TopologyQuarantined);
+        assert!(guard.ticket(true).is_none());
+        assert_eq!(guard.arm_fresh_lease(true),Err(PresentationError::AlreadyStarted));
+        assert!(QemuPreviewSurvivorProof::from_verified_flip(old,key,35,52,52).is_none());
+        let proof=QemuPreviewSurvivorProof::from_verified_flip(old,key,35,52,51).unwrap();
+        let fresh=guard.finish_qemu_preview_withdrawal(fence,proof,true,now,|proof|
+            proof.scanout()==(35,52,51)).unwrap();
+        assert!(fresh.is_newer_than(old));
+        assert!(guard.accepts(fresh,true));
+        assert!(!guard.accepts(old,true));
+        assert!(!guard.native_login_authorized());
+    }
+
+    #[test]
+    fn unmatched_expired_or_unreadable_withdrawal_permanently_revokes_that_lease() {
+        for failure in 0..4 {
+            let now=Instant::now();
+            let key=topology_key();
+            let mut guard=NativePresentationGuard::default();
+            guard.arm_initial(true).unwrap();
+            let old=guard.ticket(true).unwrap();
+            let fence=guard.begin_qemu_preview_withdrawal(old,true,key,now).unwrap();
+            let wrong=QemuPreviewTopologyKey{catalog_revision:8,..key};
+            let proof=QemuPreviewSurvivorProof::from_verified_flip(old,if failure==0 {wrong}else{key},35,52,51).unwrap();
+            assert_eq!(guard.finish_qemu_preview_withdrawal(fence,proof,failure!=1,
+                now+Duration::from_secs(if failure==2 {8}else{0}),|_|failure!=3),
+                Err(PresentationError::UnverifiedTopology));
+            assert!(guard.permanently_revoked());
+            assert!(guard.ticket(true).is_none());
+        }
+    }
+
+    #[test]
+    fn seat_loss_wins_even_with_a_correct_survivor_receipt() {
+        let now=Instant::now();
+        let key=topology_key();
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        let old=guard.ticket(true).unwrap();
+        let fence=guard.begin_qemu_preview_withdrawal(old,true,key,now).unwrap();
+        let proof=QemuPreviewSurvivorProof::from_verified_flip(old,key,35,52,51).unwrap();
+        guard.revoke();
+        assert_eq!(guard.finish_qemu_preview_withdrawal(fence,proof,true,now,|_|panic!("lost seat must not recheck")),
+            Err(PresentationError::UnverifiedTopology));
+        assert!(guard.ticket(true).is_none());
+    }
 
     #[test]
     fn dmabuf_resource_remains_current_after_render_but_not_across_lease() {
