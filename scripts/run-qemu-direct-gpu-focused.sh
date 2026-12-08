@@ -307,6 +307,10 @@ elif [[ "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-o
 fi
 sleep_device=()
 if [[ -n "${dual_guest_sleep:-}" ]]; then
+  # With the VGA wrapper, the post-S3 modeset path stalled. Compare the
+  # standalone PCI device used by the single-head sleep harness; keep
+  # the guest, two outputs, boot/resume receipts and pixel checks identical.
+  display_device=(-vga none -device virtio-gpu-pci,id=melania-display,max_outputs=2)
   sleep_device=(-global ICH9-LPC.disable_s3=0 -rtc base=utc,clock=host)
 fi
 set +e
