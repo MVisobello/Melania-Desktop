@@ -7851,11 +7851,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
-            ["MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD","MELANIA_NATIVE_XWAYLAND",
+            ["MELANIA_NATIVE_XWAYLAND",
              "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
              "MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE"].iter().all(|key|std::env::var_os(*key).is_none())=>true,
-        _=>return Err("retained dual wake requires the isolated unauthenticated black-frame fixture".into()),
+        _=>return Err("retained dual wake requires the isolated black-frame fixture".into()),
     };
+    let qemu_dual_pam=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_RETAINED_PAM").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_retained_sleep &&
+            std::env::var_os("MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD").is_some() &&
+            std::env::var_os("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").is_none() => true,
+        _=>return Err("dual wake PAM requires the isolated ordinary-account black-only fixture".into()),
+    };
+    if qemu_dual_retained_sleep && !qemu_dual_pam &&
+        std::env::var_os("MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD").is_some() {
+        return Err("ordinary retained-dual wake cannot consume a credential".into());
+    }
 
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
@@ -8598,7 +8609,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         if qemu_dual_retained_sleep {
                             // Verify the exact retained scene before painting black
                             // on the fresh seat. The isolated renderer accepts
-                            // neither these client pixels nor input or credentials.
+                            // neither these client pixels nor ordinary input.
                             let (staged_epoch,roles,plan)=sleep_retained_pair.take()
                                 .ok_or("dual wake lacks the pre-sleep SHM scene")?;
                             if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
@@ -8614,6 +8625,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 &state.native_presentation_guard,
                                 ||session.is_active() && owner.verify_identity().is_ok(),
                                 ||wait_for_qemu_wake_capture(b'D',"DUAL_BLACKOUT"),
+                                ||if qemu_dual_pam {
+                                    read_qemu_wake_credential(qemu_wake_credential.take()
+                                        .ok_or("missing disposable dual PAM credential")?).map(Some)
+                                } else {Ok(None)},
                             )?;
                         } else if let Some(channel)=qemu_wake_credential.take() {
                             use melania_native::native_gbm_scanout::{

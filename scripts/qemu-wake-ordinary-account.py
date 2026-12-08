@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 import pwd
+import re
+import stat
 import secrets
 import socket
 import subprocess
@@ -50,13 +52,27 @@ def check_real_pam_as_guest(account, verifier: Path, token: bytes) -> None:
 
 
 def provision() -> None:
+    mode = (PAYLOAD / "sleep-auth").read_text().strip()
+    dual = mode == "retained-dual-pam"
     vendor = Path("/sys/class/dmi/id/sys_vendor").read_text()
     model = Path("/sys/class/dmi/id/product_name").read_text()
     if (os.getuid() != 0 or os.environ.get("MELANIA_QEMU_SYSTEM_SLEEP") != OPT_IN
             or not any(marker in vendor + model for marker in ("QEMU", "Bochs"))
-            or (PAYLOAD / "sleep-auth").read_text().strip() != "authenticated"
+            or mode not in ("authenticated", "retained-dual-pam")
             or not SOCKET.is_socket() or not CAPTURE.exists()):
         raise RuntimeError("not a disposable authenticated sleep guest")
+    probe = PAYLOAD / "probe"
+    if dual:
+        if len(sys.argv) != 2 or not re.fullmatch(r"/run/melania-dual-sleep\.[A-Za-z0-9]+", sys.argv[1]):
+            raise RuntimeError("dual PAM requires the staged RAM payload")
+        folder = Path(sys.argv[1])
+        probe = folder / "probe"
+        for path, is_kind, mode_bits in ((folder, stat.S_ISDIR, 0o700), (probe, stat.S_ISREG, 0o500)):
+            info = path.lstat()
+            if info.st_uid != 0 or not is_kind(info.st_mode) or stat.S_IMODE(info.st_mode) != mode_bits:
+                raise RuntimeError("unsafe RAM payload ownership or mode")
+    elif len(sys.argv) != 1:
+        raise RuntimeError("unexpected ordinary account fixture argument")
     verifier = Path("/usr/libexec/melania/pam-verifier")
     profile = Path("/etc/pam.d/melania-native-lock")
     if verifier.exists() or profile.exists():
@@ -86,6 +102,13 @@ def provision() -> None:
         # These device permissions exist only in the throwaway guest.
         for path in (SOCKET, CAPTURE, Path(os.environ["XDG_RUNTIME_DIR"])):
             os.chown(path, account.pw_uid, account.pw_gid)
+        if dual:
+            # Keep the root-verified directory and binary immutable to the
+            # ordinary account, while making only the executable accessible.
+            os.chown(folder, 0, account.pw_gid)
+            os.chmod(folder, 0o710)
+            os.chown(probe, 0, account.pw_gid)
+            os.chmod(probe, 0o550)
         rd, wr = os.pipe()
         try:
             written = os.write(wr, secret)
@@ -96,9 +119,9 @@ def provision() -> None:
         try:
             env = dict(os.environ, MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD=str(rd))
             cmd = ["/usr/bin/setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}",
-                   "--clear-groups", "/usr/bin/timeout", "--signal=TERM", "--kill-after=3s", "65s",
-                   str(PAYLOAD/"probe"), "--experimental-wayland-seat"]
-            result = subprocess.run(cmd, env=env, pass_fds=(rd,), timeout=70)
+                   "--clear-groups", "/usr/bin/timeout", "--signal=TERM", "--kill-after=3s",
+                   "90s" if dual else "65s", str(probe), "--experimental-wayland-seat"]
+            result = subprocess.run(cmd, env=env, pass_fds=(rd,), timeout=95 if dual else 70)
         finally:
             os.close(rd)
         if result.returncode:

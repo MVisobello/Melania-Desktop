@@ -43,6 +43,7 @@ PROTECTED_FLIP_RECEIPT = (
 def guest_receipt_complete(
     lines: list[str], require_logind: bool = False, require_bridge: bool = False,
     require_authenticated: bool = False, require_dual_retained: bool = False,
+    require_dual_pam: bool = False,
 ) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
@@ -75,6 +76,7 @@ def guest_receipt_complete(
         ) if require_logind else ()),
         *((
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_HEAD_ARMED=true",
+            *((r"MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true",) if require_dual_pam else ()),
             r"MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true",
             r"MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true",
             r"MELANIA_NATIVE_SLEEP_RETAINED_SHM_STAGED=2",
@@ -86,6 +88,9 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_SLEEP_DUAL_BLACKOUT_AWAITING_QMP=true",
             r"MELANIA_NATIVE_SLEEP_DUAL_BLACKOUT_QMP_CAPTURE_CONFIRMED=true",
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_POST_CAPTURE_VERIFIED=true",
+            *((r"MELANIA_NATIVE_DUAL_SLEEP_PAM_DENIED_WITH_BLACK_FRONTS=true",
+               r"MELANIA_NATIVE_DUAL_SLEEP_PAM_ACCEPTED_WITH_BLACK_FRONTS=true",
+               r"MELANIA_NATIVE_DUAL_SLEEP_PAM_INPUT_STILL_BLOCKED=true",) if require_dual_pam else ()),
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true",
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_BASELINE_RESTORED=true",
@@ -142,12 +147,14 @@ def guest_receipt_complete(
 def wait_for_guest_receipt(
     path: Path, deadline: float, require_logind: bool, require_bridge: bool,
     require_authenticated: bool = False, require_dual_retained: bool = False,
+    require_dual_pam: bool = False,
 ) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
         # Never decide on a marker that is still being written.
         lines = serial[:serial.rfind("\n") + 1].splitlines()
-        if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated, require_dual_retained):
+        if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated,
+                                  require_dual_retained, require_dual_pam):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -382,6 +389,7 @@ def main() -> None:
     proof.add_argument("--require-bridge", action="store_true")
     proof.add_argument("--require-dual-retained", action="store_true")
     parser.add_argument("--require-authenticated", action="store_true")
+    parser.add_argument("--require-dual-pam", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
@@ -390,6 +398,8 @@ def main() -> None:
         parser.error("USB wake proof requires authenticated scanout")
     if args.require_authenticated and not args.require_bridge:
         parser.error("authenticated proof requires the screen bridge")
+    if args.require_dual_pam and not args.require_dual_retained:
+        parser.error("dual PAM requires the retained two-head proof")
     needs_screens = args.require_bridge or args.require_dual_retained
     if ((args.screen_socket is not None) != needs_screens or
             (args.screen_report is not None) != needs_screens):
@@ -463,7 +473,8 @@ def main() -> None:
                                        args.screen_report.resolve() / f"authenticated-redraw-{frame}.ppm",
                                        redraw_frame=frame)
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
-                           args.require_bridge, args.require_authenticated, args.require_dual_retained)
+                           args.require_bridge, args.require_authenticated, args.require_dual_retained,
+                           args.require_dual_pam)
     if args.require_input:
         require_authenticated_stream(args.serial.read_text(errors="replace"))
     if state() != "running":

@@ -1,5 +1,5 @@
 //! Isolated two-CRTC black-only wake producer. No Wayland transport,
-//! client image, credential, or ordinary input is admitted on this path.
+//! client image or ordinary input is admitted. A disposable PAM check may run while black.
 use super::*;
 use crate::{
     native_output_dispatch::NativeMultiOutputFlips,
@@ -13,6 +13,7 @@ pub fn qemu_protect_dual_after_system_sleep(
     fd:OwnedFd, expected:&QemuSleepRoute,
     gate:&mut SystemSleepGate, epoch:SleepEpoch, revoked:&NativePresentationGuard,
     eligible:impl Fn()->bool, observe:impl FnOnce()->Result<(),Box<dyn Error>>,
+    credential:impl FnOnce()->Result<Option<crate::native_wake_auth::Password>,Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     let disposable=["/sys/class/dmi/id/sys_vendor","/sys/class/dmi/id/product_name"].iter()
         .filter_map(|path|std::fs::read_to_string(path).ok())
@@ -35,7 +36,7 @@ pub fn qemu_protect_dual_after_system_sleep(
     let (active,timings)=inspect_stable_active_outputs_with_timings(&card)?;
     verify_unchanged_scanout_epoch(&expected.0,&expected.1,&active,&timings)?;
     crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
-        |guard|render_black_cohort(&card,gate,epoch,revoked,guard,observe))?;
+        |guard|render_black_cohort(&card,gate,epoch,revoked,guard,observe,credential))?;
     guard()?;
     let (active,timings)=inspect_stable_active_outputs_with_timings(&card)?;
     verify_unchanged_scanout_epoch(&expected.0,&expected.1,&active,&timings)?;
@@ -47,6 +48,7 @@ pub fn qemu_protect_dual_after_system_sleep(
 fn render_black_cohort(
     card:&DrmDeviceFd,gate:&mut SystemSleepGate,epoch:SleepEpoch,revoked:&NativePresentationGuard,
     guard:&mut dyn FnMut()->Result<(),String>, observe:impl FnOnce()->Result<(),Box<dyn Error>>,
+    credential:impl FnOnce()->Result<Option<crate::native_wake_auth::Password>,Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     guard()?;
     let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
@@ -154,6 +156,63 @@ fn render_black_cohort(
             .map_err(|e|format!("dual wake post-capture DRM readback: {e:?}"))?;
         guard()?;
         println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_POST_CAPTURE_VERIFIED=true");
+        if let Some(password)=credential()? {
+            use crate::native_wake_auth::{AttemptStatus,Password,WakeAuthSupervisor};
+            if std::env::var("MELANIA_NATIVE_QEMU_DUAL_RETAINED_PAM").as_deref()!=Ok("YES_DISPOSABLE_QEMU")
+                || unsafe{libc::getuid()}==0 {
+                return Err("dual protected PAM requires the isolated ordinary account".into());
+            }
+            let scope=gate.wake_auth_scope(&local,true,generation)
+                .map_err(|e|format!("dual wake authentication scope: {e:?}"))?;
+            let mut supervisor=WakeAuthSupervisor::default();
+            let mut still_protected=||->Result<(),Box<dyn Error>> {
+                guard()?;
+                if !flips.verify_quiescent_topology()? ||
+                    gate.wake_auth_scope(&local,true,generation).ok()!=Some(scope) ||
+                    gate.allows_ordinary_input() || gate.permits_replayed_input(&local,true,generation) ||
+                    !revoked.permanently_revoked() {
+                    return Err("dual wake PAM lost its protected presentation scope".into());
+                }
+                let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+                cohort.verify_fronts(&live,&modes,receipts,frame)
+                    .map_err(|e|format!("dual wake PAM black front changed: {e:?}"))?;
+                guard()?;
+                Ok(())
+            };
+            // The test account secret is hex. This deliberate non-hex
+            // credential cannot equal it, and goes through the real PAM verifier.
+            let wrong=Password::from_owned(vec![b'z';64].into_boxed_slice())
+                .ok_or("invalid synthetic PAM denial canary")?;
+            for (candidate,should_accept) in [(wrong,false),(password,true)] {
+                still_protected()?;
+                supervisor.begin(scope,candidate)?;
+                let deadline=Instant::now()+Duration::from_secs(8);
+                loop {
+                    if Instant::now()>=deadline {return Err("dual wake PAM timed out".into());}
+                    still_protected()?;
+                    match supervisor.poll(scope) {
+                        AttemptStatus::Waiting=>thread::sleep(Duration::from_millis(25)),
+                        AttemptStatus::Denied if !should_accept=>{
+                            println!("MELANIA_NATIVE_DUAL_SLEEP_PAM_DENIED_WITH_BLACK_FRONTS=true");
+                            break;
+                        }
+                        AttemptStatus::Verified(receipt) if should_accept=>{
+                            // This diagnostic deliberately consumes the authorization
+                            // without replaying; it cannot switch to an unlocked session.
+                            still_protected()?;
+                            if !supervisor.consume(receipt,scope) {
+                                return Err("dual wake PAM receipt expired".into());
+                            }
+                            println!("MELANIA_NATIVE_DUAL_SLEEP_PAM_ACCEPTED_WITH_BLACK_FRONTS=true");
+                            break;
+                        }
+                        _=>return Err("dual wake PAM returned the wrong outcome".into()),
+                    }
+                }
+            }
+            still_protected()?;
+            println!("MELANIA_NATIVE_DUAL_SLEEP_PAM_INPUT_STILL_BLOCKED=true");
+        }
         Ok(())
     })();
     flips.revoke();
