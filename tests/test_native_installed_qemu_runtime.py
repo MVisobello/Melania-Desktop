@@ -34,7 +34,23 @@ class InstalledQemuRuntimeContract(unittest.TestCase):
         self.assertIn('"$launcher" --experimental-wayland-seat < /dev/tty1', guest)
         self.assertIn('readlink "/proc/${child_pids[0]}/exe")" == "$native"', guest)
         self.assertIn('MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=$i', guest)
+        self.assertIn('MELANIA_NATIVE_CONTINUOUS_KMS_ACK=$i generation=', guest)
         self.assertIn('MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=$i', guest)
         self.assertIn('k && k<r && r<d', guest)
         self.assertLess(guest.rindex('apt-get remove'), guest.index('KMS_RETURNED=true'))
         self.assertGreaterEqual(guest.count('cmp "$work/sessions.before" "$work/sessions.after"'), 2)
+
+
+    def test_guest_private_runtime_matches_real_client_shm_backing_path(self):
+        guest = GUEST.read_text()
+        client = (ROOT / "melania-native/src/bin/qemu-continuous-client.rs").read_text()
+        runtime = "/run/melania-native-qemu"
+        self.assertIn(f'{runtime}/continuous-client-', client)
+        self.assertIn(f'fixture_runtime={runtime}', guest)
+        refuse = '[[ ! -e "$fixture_runtime" && ! -L "$fixture_runtime" ]]'
+        create = 'mkdir -m 0700 "$fixture_runtime"'
+        export = 'export XDG_RUNTIME_DIR="$fixture_runtime"'
+        self.assertLess(guest.index("qemu_dmi_required"), guest.index(refuse))
+        self.assertLess(guest.index(refuse), guest.index(create))
+        self.assertLess(guest.index(create), guest.index(export))
+        self.assertLess(guest.index(export), guest.index('"$launcher" --experimental-wayland-seat < /dev/tty1'))

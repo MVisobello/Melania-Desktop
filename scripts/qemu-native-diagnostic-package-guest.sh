@@ -18,8 +18,11 @@ client="$payload/client"
 work="$(mktemp -d)"
 server_pid=''
 installed=0
+fixture_runtime=/run/melania-native-qemu
+runtime_created=0
 cleanup() {
   if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; wait "$server_pid" || true; fi
+  if [[ "$runtime_created" == 1 ]]; then rmdir "$fixture_runtime" 2>/dev/null || true; fi
   if [[ "$installed" == 1 ]]; then apt-get remove -y melania-native-diagnostic || true; fi
   cat "$work/server.log" "$work/client.log" 2>/dev/null || true
   rm -rf "$work"
@@ -59,11 +62,16 @@ runuser -u nobody -- env -i PATH=/usr/bin:/bin MELANIA_EXPERIMENTAL_SEAT=1 \
   "$launcher" --experimental-wayland-seat </dev/null > "$work/closed" 2>&1 || code=$?
 [[ $code == 78 ]] && grep -Fxq 'NATIVE_STAGE1_BLOCKED: Only a dedicated /dev/ttyN console is permitted' "$work/closed" || fail launcher_failed_to_refuse_non_vt
 printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_NON_VT_REFUSED=true'
-install -d -m 0700 /run/melania-package-qemu
+# The first two buffers are DMA-BUF, but the client creates its frame 3-12
+# wl_shm backing files under this canonical runtime path from the existing
+# direct GPU fixture. Do not follow or reuse any pre-existing directory.
+[[ ! -e "$fixture_runtime" && ! -L "$fixture_runtime" ]] || fail fixture_runtime_already_exists
+mkdir -m 0700 "$fixture_runtime"
+runtime_created=1
 systemctl start seatd
 [[ -S /run/seatd.sock ]] || fail seatd_missing
 unset DISPLAY WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR=/run/melania-package-qemu LIBSEAT_BACKEND=seatd
+export XDG_RUNTIME_DIR="$fixture_runtime" LIBSEAT_BACKEND=seatd
 export MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM
 # Match the finite direct GPU KMS fixture. The opt-ins apply to this process
 # only and are still enforced by the installed Rust executable.
@@ -100,6 +108,7 @@ wait "$server_pid" || fail compositor_or_KMS_restore_failed
 server_pid=''
 for ((i=1;i<=12;i++)); do
   [[ "$(grep -Fxc "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=$i" "$work/server.log")" == 1 &&
+     "$(grep -Ec "^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=$i generation=[1-9][0-9]*$" "$work/server.log")" == 1 &&
      "$(grep -Fxc "MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=$i" "$work/client.log")" == 1 ]] ||
     fail "missing_unique_kernel_or_client_receipt_$i"
 done
@@ -117,6 +126,8 @@ awk '
 ' "$work/server.log" || fail bad_KMS_to_release_order
 grep -Fxq 'MELANIA_QEMU_EXTERNAL_CLIENT_XRGB_DMA_BUF_KMS_ACKED=true' "$work/client.log" ||
   fail missing_real_client_Dmabuf_receipt
+# Reject DMA-BUF GPU readback as in the direct fixture; intentional wl_shm
+# backing files for frames 3-12 do not violate this guard.
 ! grep -Fq 'MELANIA_NATIVE_CLIENT_DMABUF_GPU_PIXELS_READBACK=' "$work/server.log" ||
   fail unexpected_CPU_staging
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/${child_pids[0]}/exe" ]] || fail unclean_Wayland_teardown
