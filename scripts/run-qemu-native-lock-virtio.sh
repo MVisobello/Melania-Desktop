@@ -21,15 +21,12 @@ printf '%s  base.qcow2\n' "$digest" | sha256sum --strict -c -
 printf '%s  %s/%s\n' "$digest" "$base" "$name" > "$report/image.digest"
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/base.qcow2" guest.qcow2
 install -m 0555 "$guest" lock-virtio
-genisoimage -quiet -r -V MELANIALOCK -o probe.iso lock-virtio
 cat > guest.sh <<'GUEST'
 #!/bin/bash
 set -euo pipefail
 exec > /dev/ttyS0 2>&1
 code=1
 trap 'if [[ "$code" != 0 ]]; then echo "MELANIA_LOCK_VIRTIO_FAIL=fixture_exit_$code"; fi; systemctl --no-block poweroff' EXIT
-install -d /mnt/lock-proof
-mount -o ro /dev/disk/by-label/MELANIALOCK /mnt/lock-proof
 modprobe virtio_console
 for _ in $(seq 1 50); do
   [[ ! -c /dev/virtio-ports/org.melania.qemu.ordinary-lock-proof ]] || break
@@ -40,29 +37,32 @@ export MELANIA_NATIVE_QEMU_ORDINARY_LOCK=YES_DISPOSABLE_QEMU
 timeout --signal=TERM --kill-after=2s 55s /mnt/lock-proof/lock-virtio
 code=0
 GUEST
-{
-  cat <<'SEED'
+genisoimage -quiet -r -V MELANIALOCK -o probe.iso lock-virtio guest.sh
+cat > user-data <<'SEED'
 #cloud-config
 package_update: false
 package_upgrade: false
-write_files:
-  - path: /run/melania-lock-virtio.sh
-    permissions: '0700'
-    content: |
+bootcmd:
+  - [mkdir, -p, /mnt/lock-proof]
+  - [mount, -o, ro, /dev/disk/by-label/MELANIALOCK, /mnt/lock-proof]
+  - [bash, /mnt/lock-proof/guest.sh]
 SEED
-  sed 's/^/      /' guest.sh
-  cat <<'SEED'
-runcmd:
-  - [bash, /run/melania-lock-virtio.sh]
-SEED
-} > user-data
 printf '%s\n' 'instance-id: melania-lock-virtio-qemu' 'local-hostname: lock-virtio-qemu' > meta-data
-printf 'version: 2\nethernets: {}\n' > network-config
+cat > network-config <<'NET'
+version: 2
+ethernets:
+  proofnic:
+    match:
+      macaddress: "52:54:00:12:34:56"
+    dhcp4: true
+    optional: true
+NET
 cloud-localds --network-config=network-config seed.iso user-data meta-data
 cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
 : > "$report/serial.log"
 timeout --signal=TERM --kill-after=5s 330s qemu-system-x86_64 \
-  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 1536 -display none -nic none \
+  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 1536 -display none \
+  -netdev user,id=bootdhcp,restrict=on -device virtio-net-pci,netdev=bootdhcp,mac=52:54:00:12:34:56 \
   -monitor none -no-reboot -serial "file:$report/serial.log" \
   -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
   -drive "if=pflash,unit=1,format=raw,file=$work/vars.fd" \
