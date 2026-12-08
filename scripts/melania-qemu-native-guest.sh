@@ -2125,7 +2125,7 @@ run_native_xdg_multihead_shm_probe() (
   }
   if ((rotation_degrees!=0)) && [[ "$bound_absolute" == no ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
-  elif [[ "$mixed" == 1 && "$half_settlement" == no ]]; then
+  elif [[ "$mixed" == 1 && "$half_settlement" == no && "$survivor" == no ]]; then
     local ready=0 last=0 done=0 steps=6 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
     if [[ "$bound_absolute" == YES_DISPOSABLE_QEMU ]]; then
       steps=5
