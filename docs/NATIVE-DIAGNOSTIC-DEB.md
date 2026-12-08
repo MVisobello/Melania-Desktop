@@ -18,7 +18,9 @@ Debian or Mint. The package builder accepts amd64 Linux ELF input and records
 the nominated source revision, but does not independently bind the ELF to
 that commit. Build from the exact clean checked-out revision:
 
-    cargo build --release -p melania-native --bin melania-native
+    test -f Cargo.lock || cargo generate-lockfile
+    sha256sum Cargo.lock
+    cargo build --locked --release -p melania-native --bin melania-native
     python3 scripts/package-native-diagnostic-deb.py \
       --binary target/release/melania-native --commit "$(git rev-parse HEAD)" \
       --version 0.1~vm1 --output reports/native-diagnostic-deb
@@ -29,6 +31,16 @@ It builds and extracts genuine Debian archives using two interchangeable ELF
 fixtures and verifies package contents, coexistence with a Labwc registration
 and default, old/new/old payload versions, and rejection of unsupported
 launcher arguments. It does **not** configure any package or run Rust.
+
+## CI dependency resolution
+
+The lifecycle builds the exact candidate and its PR merge first parent, or
+an explicitly pinned previous main revision for standalone probes. CI resolves
+the baseline lock and reuses it if the tracked manifests and resolver
+configuration have not changed. Otherwise CI resolves the candidate separately.
+Both builds use `--locked`. The lane publishes source revisions, fingerprints of
+both lockfiles and Cargo/Rust versions. This fixes resolution within each lane,
+not between independent runs against the registry.
 
 ## Remaining VM and release acceptance
 

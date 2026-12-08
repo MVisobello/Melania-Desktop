@@ -40,9 +40,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          base=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD^1)
           candidate=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)
           test "$candidate" = "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD^1)
+          else
+            # Standalone probes compare to the original main runtime, not
+            # the preceding packaging-only probe commit.
+            base=4da4092bab0594716a604bb0d45c6b7a6634bf91
+            git -c safe.directory="$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin "$base"
+          fi
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse --verify "$base^{commit}")" = "$base"
           test "$base" != "$candidate"
           work=$(mktemp -d)
           base_src="$work/baseline"
@@ -56,9 +64,47 @@ jobs:
           export CARGO_TARGET_DIR="$work/target"
           builder="$GITHUB_WORKSPACE/scripts/package-native-diagnostic-deb.py"
           git -c safe.directory="$GITHUB_WORKSPACE" worktree add --detach "$base_src" "$base"
+          report="$GITHUB_WORKSPACE/reports/native-diagnostic-deb"
+          mkdir -p "$report"
+          cargo --version | tee "$report/cargo-version.txt"
+          rustc --version | tee "$report/rustc-version.txt"
           (
             cd "$base_src"
             test "$(git -c safe.directory="$base_src" rev-parse HEAD)" = "$base"
+            [[ -f Cargo.lock ]] || cargo generate-lockfile
+            test -s Cargo.lock
+          )
+          # Share one resolution when the resolver inputs are identical.
+          dependency_diff=0
+          git -c safe.directory="$GITHUB_WORKSPACE" diff --quiet "$base" "$candidate" -- \
+            Cargo.toml ':(glob)**/Cargo.toml' Cargo.lock ':(glob)**/Cargo.lock' \
+            .cargo ':(glob)**/.cargo/**' rust-toolchain rust-toolchain.toml \
+            ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml' || dependency_diff=$?
+          case "$dependency_diff" in
+            0)
+              if [[ -f Cargo.lock ]]; then
+                cmp "$base_src/Cargo.lock" Cargo.lock
+              else
+                cp "$base_src/Cargo.lock" Cargo.lock
+              fi
+              lock_policy=shared
+              ;;
+            1)
+              [[ -f Cargo.lock ]] || cargo generate-lockfile
+              lock_policy=separate
+              ;;
+            *) exit "$dependency_diff" ;;
+          esac
+          test -s Cargo.lock
+          (
+            cd "$base_src"
+            sha256sum Cargo.lock
+          ) | tee "$report/baseline-cargo-lock.sha256"
+          sha256sum Cargo.lock | tee "$report/candidate-cargo-lock.sha256"
+          printf 'baseline=%s\ncandidate=%s\nlock_policy=%s\n' \
+            "$base" "$candidate" "$lock_policy" | tee "$report/source-pair.txt"
+          (
+            cd "$base_src"
             cargo build --locked -p melania-native --bin melania-native
             strip --strip-debug "$CARGO_TARGET_DIR/debug/melania-native"
             python3 "$builder" --binary "$CARGO_TARGET_DIR/debug/melania-native" --commit "$base" --version 0.1~vm1 --output "$work/packages"
@@ -108,3 +154,9 @@ jobs:
           snapshot_sessions > "$work/sessions.after"
           cmp "$work/sessions.before" "$work/sessions.after"
           echo MELANIA_NATIVE_DIAGNOSTIC_APT_LIFECYCLE_PASS=true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-diagnostic-deb-dependency-evidence-${{ strategy.job-index }}
+          path: reports/native-diagnostic-deb/
+          if-no-files-found: warn
