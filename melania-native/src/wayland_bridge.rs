@@ -6787,6 +6787,10 @@ fn stage_embedded_multi_shm(
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<melania_native::retained_gpu_layout::SharedShmRecovery>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
+    // This extra budget belongs only to the disposable pre/post S3
+    // fixture. Both verified startup receipts are still mandatory.
+    let slower_pre_dma=disposable_bound_input && retirement.is_some() && retained_sleep.is_some() &&
+        std::env::var("MELANIA_NATIVE_QEMU_S3_PRE_DMA").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
     let identity=owner.identity();
@@ -6808,7 +6812,8 @@ fn stage_embedded_multi_shm(
     // TCG can spend more than eight seconds rendering the live portrait
     // startup spares. Only the opted-in input diagnostic gets extra time;
     // no outputs or input are exposed until both real DRM receipts arrive.
-    let startup_budget=Duration::from_secs(if disposable_bound_input {16} else {8});
+    let startup_budget=Duration::from_secs(if slower_pre_dma {32}
+        else if disposable_bound_input {16} else {8});
     match ready_rx.recv_timeout(startup_budget) {
         Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx)),
         Err(error)=>{
