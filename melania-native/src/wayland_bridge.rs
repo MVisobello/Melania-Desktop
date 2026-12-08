@@ -6711,6 +6711,10 @@ fn stage_embedded_multi_shm(
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<melania_native::retained_gpu_layout::SharedShmRecovery>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
+    // Only the disposable protected fresh-import lane gets more TCG
+    // startup time. The presenter still owes both real DRM receipts.
+    let slower_qemu_fresh_import=retirement.is_some() && retained_sleep.is_some() &&
+        std::env::var("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
     let identity=owner.identity();
@@ -6732,7 +6736,11 @@ fn stage_embedded_multi_shm(
     // TCG can spend more than eight seconds rendering the live portrait
     // startup spares. Only the opted-in input diagnostic gets extra time;
     // no outputs or input are exposed until both real DRM receipts arrive.
-    let startup_budget=Duration::from_secs(if disposable_bound_input {16} else {8});
+    let startup_budget=Duration::from_secs(if slower_qemu_fresh_import {32}
+        else if disposable_bound_input {16} else {8});
+    if slower_qemu_fresh_import {
+        println!("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT_STARTUP_BUDGET_SECONDS={}",startup_budget.as_secs());
+    }
     match ready_rx.recv_timeout(startup_budget) {
         Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx)),
         Err(error)=>{
