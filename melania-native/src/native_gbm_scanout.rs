@@ -923,8 +923,12 @@ fn qemu_gpu_frames_observed(
                     result?;
                 }
             }
-            // Keep a visible interval for an isolated future QMP pixel check.
-            thread::sleep(Duration::from_millis(if blackout_proof||total_frames==2 {450}else{75}));
+            // Ordinary optics already holds the exact FB synchronously until
+            // the host capture and nonce echo. A heuristic dwell only consumes
+            // the fixed end-to-end deadline on a loaded software VM.
+            if optics.is_none() {
+                thread::sleep(Duration::from_millis(if blackout_proof||total_frames==2 {450}else{75}));
+            }
         }
         Ok(())
     })();

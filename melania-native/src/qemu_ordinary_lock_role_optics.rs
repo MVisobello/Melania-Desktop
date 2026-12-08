@@ -15,9 +15,11 @@ pub(super) fn observe(fd:OwnedFd,live:&dyn Fn()->bool,deadline:Instant,
     let mut black_seen=false;
     qemu_ordinary_lock_optics(fd,live,&mut |front,verify|{
         verify()?;
-        if front.mode.size()!=(1280,800) || Instant::now()>=deadline {
-            return Err("optical proof saw wrong size or passed its deadline".into());
-        }
+        let left=deadline.checked_duration_since(Instant::now())
+            .filter(|time|!time.is_zero())
+            .ok_or_else(||format!("ordinary lock deadline reached before QMP (black={})",front.black))?;
+        if front.mode.size()!=(1280,800) {return Err("wrong optical proof dimensions".into());}
+        println!("MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_REMAINING_MS={} black={}",left.as_millis(),front.black);
         let marker=if !front.black {
             if previous.is_some() {return Err("duplicate visible optical front".into());}
             "visible"
