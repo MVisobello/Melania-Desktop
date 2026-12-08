@@ -2211,7 +2211,11 @@ run_native_xdg_multihead_shm_probe() (
               $4!="old_" restored_fb || $5!=sampled_fb ||
               $6!="source_sequence=10" || $7!~/^generation=[1-9][0-9]*$/ || $8!="roles=2") exit 1
         }
-        END {if (pinned!=1 || tested!=1 || done!=1 || restored!=1 || typed!=1 || staged!=1 || repainted!=1) exit 1}
+        /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_CANDIDATES_RELEASED=4$/ {
+          if (repainted!=1 || ++released!=1) exit 1
+        }
+        END {if (pinned!=1 || tested!=1 || done!=1 || restored!=1 || typed!=1 ||
+                 staged!=1 || repainted!=1 || released!=1) exit 1}
       ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_survivor_restore_missing'
       report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
       return 0

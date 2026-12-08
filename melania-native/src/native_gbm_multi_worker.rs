@@ -1230,7 +1230,23 @@ fn preflight_qemu_live_scene<'card>(
                     .is_ok_and(|(current,current_timings)|
                         crate::native_output_topology::verify_unchanged_scanout_epoch(
                             &topology,&timings,&current,&current_timings).is_ok());
-            if !restored {
+            let retired=error.downcast_ref::<crate::native_atomic_output_test::LivePreviewWithdrawal>()
+                .is_some_and(|loss|{
+                    let ids=resources.iter().map(|(fb,_,_)|*fb).collect::<Vec<_>>();
+                    match crate::native_atomic_output_test::verify_preview_candidate_retirement(
+                        card,loss,&ids,&mut guard) {
+                        Ok(())=>true,
+                        Err(reason)=>{
+                            eprintln!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_RETIREMENT_REJECTED={reason}");
+                            false
+                        },
+                    }
+                });
+            if retired {
+                let count=resources.len();
+                drop(resources);
+                println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_CANDIDATES_RELEASED={count}");
+            } else if !restored {
                 std::mem::forget(resources);
             }
             return Err(error);

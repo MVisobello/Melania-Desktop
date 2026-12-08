@@ -586,6 +586,62 @@ impl std::fmt::Display for LivePreviewWithdrawal {
 }
 impl Error for LivePreviewWithdrawal {}
 
+/// Retire the private preview BOs only after proving none of them are
+/// present on any hardware plane, including planes no longer in the
+/// active connector cohort. The caller still owns these buffers and
+/// the exact seat; this never performs an ioctl to change scanout.
+pub(crate) fn verify_preview_candidate_retirement(
+    card:&DrmDeviceFd,loss:&LivePreviewWithdrawal,candidates:&[framebuffer::Handle],
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let ids=candidates.iter().map(|fb|u64::from(u32::from(*fb))).collect::<BTreeSet<_>>();
+    if candidates.len()!=4 || ids.len()!=candidates.len() ||
+        ids.contains(&u64::from(u32::from(loss.survivor.original_fb))) {
+        return Err("retiring buffers do not match the bounded preview-owned swapchain".into());
+    }
+    let mut snapshot=||->Result<_,Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (topology,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        let route=topology.single_active()?;
+        let gone=card.get_connector(loss.withdrawn.connector,false)?;
+        let disabled=card.get_crtc(loss.withdrawn.crtc)?;
+        if route.connector!=loss.survivor.connector || route.crtc!=loss.survivor.crtc ||
+            route.original_encoder!=loss.survivor.original_encoder ||
+            (route.width,route.height)!=loss.restored_mode.size() ||
+            ids.contains(&u64::from(u32::from(route.original_fb))) ||
+            !timings.iter().any(|mode|
+                mode.crtc==route.crtc && mode.position==(0,0) && mode.mode==loss.restored_mode) ||
+            read_orientation(card,route)?!=crate::native_mode_preview::OutputOrientation::Normal ||
+            gone.state()!=connector::State::Disconnected || disabled.framebuffer().is_some() ||
+            disabled.mode().is_some() {
+            return Err("survivor or disconnected CRTC changed before buffer retirement".into());
+        }
+        let planes=card.plane_handles()?;
+        if planes.is_empty() || planes.len()>MAX_PLANES {
+            return Err("unknown plane inventory during preview retirement".into());
+        }
+        let mut fronts=Vec::new();
+        for plane in planes {
+            let state=card.get_plane(plane)?;
+            let raw=get_property(card,plane,b"FB_ID")?.1;
+            let legacy=state.framebuffer().map(|fb|u64::from(u32::from(fb))).unwrap_or(0);
+            let crtc=get_property(card,plane,b"CRTC_ID")?.1;
+            if raw!=legacy || ids.contains(&raw) ||
+                crtc==u64::from(u32::from(loss.withdrawn.crtc)) {
+                return Err("a preview candidate might still be held by a hardware plane".into());
+            }
+            fronts.push((u32::from(plane),crtc,raw));
+        }
+        fronts.sort_unstable();
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok((route,fronts))
+    };
+    if snapshot()?!=snapshot()? {return Err("planes changed while pinning preview buffer retirement".into());}
+    Ok(())
+}
+
 /// Classify a missing route and optionally perform the tightly guarded
 /// physical detach and KMS rollback. Observing absence or TEST_ONLY
 /// success alone does not produce a withdrawal receipt.
