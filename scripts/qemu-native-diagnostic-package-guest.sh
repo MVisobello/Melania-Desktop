@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# The package test runs only in the disposable guest. No login registration.
+set -euo pipefail
+umask 077
+fail() { printf 'MELANIA_QEMU_INSTALLED_NATIVE_FAIL=%s\n' "$*" >&2; exit 1; }
+[[ "${MELANIA_QEMU_INSTALLED_NATIVE:-}" == YES_DISPOSABLE_QEMU && $EUID == 0 ]] ||
+  fail disposable_guest_opt_in_required
+vendor="$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)"
+model="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
+[[ "$vendor $model" == *QEMU* || "$vendor $model" == *Bochs* || "$vendor $model" == *KVM* ]] ||
+  fail qemu_dmi_required
+[[ -c /dev/tty0 && -c /dev/tty1 && -c /dev/dri/card0 ]] || fail missing_virtual_vt_or_drm
+payload=/mnt/melania-native-package
+archive="$payload/candidate.deb"
+launcher=/usr/bin/melania-native-diagnostic
+native=/usr/lib/melania-native-diagnostic/melania-native
+client="$payload/client"
+work="$(mktemp -d)"
+server_pid=''
+installed=0
+fixture_runtime=/run/melania-native-qemu
+runtime_created=0
+cleanup() {
+  if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; wait "$server_pid" || true; fi
+  if [[ "$runtime_created" == 1 ]]; then rmdir "$fixture_runtime" 2>/dev/null || true; fi
+  if [[ "$installed" == 1 ]]; then apt-get remove -y melania-native-diagnostic || true; fi
+  cat "$work/server.log" "$work/client.log" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+snapshot() {
+  local dir
+  for dir in /usr/share/wayland-sessions /usr/share/xsessions /etc/lightdm /etc/gdm3 /etc/sddm.conf.d; do
+    if [[ -d "$dir" ]]; then find "$dir" -type f -print0; fi
+  done | LC_ALL=C sort -z | xargs -0r sha256sum
+}
+snapshot > "$work/sessions.before"
+! dpkg-query -W -f='${Status}' melania-native-diagnostic 2>/dev/null | grep -Fxq 'install ok installed' ||
+  fail diagnostic_already_installed
+(cd "$payload" && sha256sum -c --strict SHA256SUMS)
+[[ "$(dpkg-deb -f "$archive" Package)" == melania-native-diagnostic && -x "$client" ]] ||
+  fail wrong_package_or_client
+version="$(cat "$payload/expected-version")"
+commit="$(cat "$payload/expected-commit")"
+[[ "$(dpkg-deb -f "$archive" Version)" == "$version" ]] || fail wrong_archive_version
+apt-get install -y --no-install-recommends "$archive"
+installed=1
+[[ "$(dpkg-query -W -f='${Status}' melania-native-diagnostic)" == 'install ok installed' &&
+   "$(dpkg-query -W -f='${Version}' melania-native-diagnostic)" == "$version" &&
+   "$(cat /usr/lib/melania-native-diagnostic/COMMIT)" == "$commit" ]] || fail wrong_installed_package
+[[ -x "$launcher" && -x "$native" && ! -L "$launcher" && ! -L "$native" ]] || fail missing_installed_program
+dpkg-deb --fsys-tarfile "$archive" |
+  tar -xO ./usr/lib/melania-native-diagnostic/melania-native | sha256sum > "$work/archive.binary.sha"
+read -r installed_hash _ < "$work/archive.binary.sha"
+[[ "$(sha256sum "$native" | cut -d' ' -f1)" == "$installed_hash" ]] || fail installed_binary_mismatch
+printf 'MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=%s %s\n' "$commit" "$version"
+runuser -u nobody -- env -i PATH=/usr/bin:/bin "$launcher" --capabilities > "$work/cap"
+grep -Fxq 'NATIVE_SESSION_READY=false' "$work/cap"
+code=0
+runuser -u nobody -- env -i PATH=/usr/bin:/bin MELANIA_EXPERIMENTAL_SEAT=1 \
+  MELANIA_KMS_TEST_ONLY=YES_QEMU_VM MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  "$launcher" --experimental-wayland-seat </dev/null > "$work/closed" 2>&1 || code=$?
+[[ $code == 78 ]] && grep -Fxq 'NATIVE_STAGE1_BLOCKED: Only a dedicated /dev/ttyN console is permitted' "$work/closed" || fail launcher_failed_to_refuse_non_vt
+printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_NON_VT_REFUSED=true'
+# The first two buffers are DMA-BUF, but the client creates its frame 3-12
+# wl_shm backing files under this canonical runtime path from the existing
+# direct GPU fixture. Do not follow or reuse any pre-existing directory.
+[[ ! -e "$fixture_runtime" && ! -L "$fixture_runtime" ]] || fail fixture_runtime_already_exists
+mkdir -m 0700 "$fixture_runtime"
+runtime_created=1
+systemctl start seatd
+[[ -S /run/seatd.sock ]] || fail seatd_missing
+unset DISPLAY WAYLAND_DISPLAY
+export XDG_RUNTIME_DIR="$fixture_runtime" LIBSEAT_BACKEND=seatd
+export MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM
+# Match the finite direct GPU KMS fixture. The opt-ins apply to this process
+# only and are still enforced by the installed Rust executable.
+env MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+  MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM MELANIA_NATIVE_CLIENT_DMABUF=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_DMABUF_KMS=YES_QEMU_VM MELANIA_NATIVE_CLIENT_DMABUF_DOUBLE_GPU=YES_QEMU_VM \
+  MELANIA_NATIVE_DIRECT_CLIENT_GBM=YES_QEMU_VM MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_CONTINUOUS_FRAMES=12 timeout --signal=TERM --kill-after=3s 76s \
+  "$launcher" --experimental-wayland-seat < /dev/tty1 > "$work/server.log" 2>&1 &
+server_pid=$!
+socket=''
+for ((i=0;i<300;i++)); do
+  socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$work/server.log" | head -n1)"
+  [[ -n "$socket" ]] && break
+  kill -0 "$server_pid" 2>/dev/null || break
+  sleep .1
+done
+[[ -n "$socket" ]] && grep -Fxq 'MELANIA_NATIVE_QEMU_CLIENT_DMABUF_GPU_GLOBAL_READY=true' "$work/server.log" ||
+  fail installed_compositor_not_ready
+# Require the timeout child's actual kernel executable, not a stand-in that
+# prints synthetic readiness or a copy placed on the immutable payload.
+children="$(cat "/proc/$server_pid/task/$server_pid/children")"
+read -r -a child_pids <<< "$children"
+[[ ${#child_pids[@]} == 1 && "$(readlink "/proc/${child_pids[0]}/exe")" == "$native" ]] ||
+  fail running_binary_not_the_installed_package
+env MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF=YES_QEMU_VM \
+  MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF_KMS=YES_QEMU_VM \
+  MELANIA_QEMU_CONTINUOUS_CLIENT_DOUBLE_GPU=YES_QEMU_VM MELANIA_QEMU_CLIENT_DIRECT_ORIENTATION=YES_QEMU_VM \
+  WAYLAND_DISPLAY="$socket" timeout --signal=TERM --kill-after=3s 65s "$client" > "$work/client.log" 2>&1 ||
+  fail actual_wayland_client_failed
+wait "$server_pid" || fail compositor_or_KMS_restore_failed
+server_pid=''
+for ((i=1;i<=12;i++)); do
+  [[ "$(grep -Fxc "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=$i" "$work/server.log")" == 1 &&
+     "$(grep -Ec "^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=$i generation=[1-9][0-9]*$" "$work/server.log")" == 1 &&
+     "$(grep -Fxc "MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=$i" "$work/client.log")" == 1 ]] ||
+    fail "missing_unique_kernel_or_client_receipt_$i"
+done
+for marker in MELANIA_NATIVE_DIRECT_CLIENT_GBM_12_KMS_FRAMES_PASS=true \
+  MELANIA_NATIVE_IN_PROCESS_KMS_FRAMES_PASS=12 MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true \
+  MELANIA_NATIVE_GBM_KMS_CONNECTOR_RESTORE=true MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true \
+  MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true; do
+  grep -Fxq "$marker" "$work/server.log" || fail "missing_$marker"
+done
+awk '
+  /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=12$/ {k=NR}
+  /^MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true$/ {r=NR}
+  /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {d=NR}
+  END {exit !(k && k<r && r<d)}
+' "$work/server.log" || fail bad_KMS_to_release_order
+grep -Fxq 'MELANIA_QEMU_EXTERNAL_CLIENT_XRGB_DMA_BUF_KMS_ACKED=true' "$work/client.log" ||
+  fail missing_real_client_Dmabuf_receipt
+# Reject DMA-BUF GPU readback as in the direct fixture; intentional wl_shm
+# backing files for frames 3-12 do not violate this guard.
+! grep -Fq 'MELANIA_NATIVE_CLIENT_DMABUF_GPU_PIXELS_READBACK=' "$work/server.log" ||
+  fail unexpected_CPU_staging
+[[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/${child_pids[0]}/exe" ]] || fail unclean_Wayland_teardown
+snapshot > "$work/sessions.after"
+cmp "$work/sessions.before" "$work/sessions.after"
+apt-get remove -y melania-native-diagnostic
+installed=0
+[[ ! -e "$launcher" && ! -e "$native" ]] || fail uninstall_left_runtime
+snapshot > "$work/sessions.after"
+cmp "$work/sessions.before" "$work/sessions.after"
+printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_KMS_RETURNED=true'
