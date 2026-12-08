@@ -20,6 +20,11 @@ use crate::{
 };
 use melania_control::display_catalog::Orientation;
 
+/// Preserve the existing live two-head scene clear on opt-in X11 replay.
+pub(super) fn live_multihead_background()->Color32F {
+    Color32F::new(0.08,0.12,0.18,1.0)
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct SoftwareRotationHead {connector:connector::Handle,rendered:RenderedOrientation,fractional:bool}
 
@@ -1375,7 +1380,7 @@ fn run_active_multi_shm(
                     return Err("isolated black boot must not access client pixels".into());
                 }
                 let color=if black_boot {Color32F::new(0.0,0.0,0.0,1.0)}
-                    else {Color32F::new(0.08,0.12,0.18,1.0)};
+                    else {live_multihead_background()};
                 frame.clear(color,&[Rectangle::from_size(size.into())])?;
                 if !black_boot {
                     draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;

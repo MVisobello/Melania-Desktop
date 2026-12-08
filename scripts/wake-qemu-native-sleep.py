@@ -437,7 +437,7 @@ def require_x11_original_ppm(data: bytes, index: int) -> None:
     # Independent fixed fixture coordinates: 280x180 Wayland slot 1 at
     # (160,120) on head 0 and GTK/X11 slot 2 at (650,190) on head 1.
     x, y, color = ((300,210,(31,135,204)), (790,280,(214,59,36)))[index]
-    for sx, sy, want in [(20,20,(27,33,58)), (x,y,color),
+    for sx, sy, want in [(20,20,(20,31,46)), (x,y,color),
                          (x-70,y-45,color), (x+70,y+45,color)]:
         offset=3*(sy*width+sx)
         actual=tuple(pixels[offset:offset+3])

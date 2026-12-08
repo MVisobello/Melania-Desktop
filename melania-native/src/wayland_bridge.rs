@@ -8699,6 +8699,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                         .ok_or("missing disposable dual PAM credential")?).map(Some)
                                 } else {Ok(None)},
                                 qemu_dual_replay.then(||melania_native::native_gbm_scanout::QemuDualWakeReplay{
+                                    retain_live_background:qemu_x11_sleep_replay,
                                     scene:plan,cache:&recovery,live:&live,
                                     observe:Box::new(|eligible,redraw|{
                                         if qemu_x11_sleep_replay &&

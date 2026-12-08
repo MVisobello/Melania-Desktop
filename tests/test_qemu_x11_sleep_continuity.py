@@ -168,7 +168,7 @@ class X11SleepContinuity(unittest.TestCase):
             def image(head):
                 w, h, x, y, color = ((1280,800,300,210,(31,135,204)),
                                       (1024,768,790,280,(214,59,36)))[head]
-                data = bytearray(bytes((27,33,58))*(w*h))
+                data = bytearray(bytes((20,31,46))*(w*h))
                 for dx, dy in ((0,0),(-70,-45),(70,45)):
                     start = 3*((y+dy)*w+x+dx)
                     data[start:start+3] = bytes(color)
