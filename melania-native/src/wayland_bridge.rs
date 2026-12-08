@@ -6614,6 +6614,7 @@ type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeNotice>;
 fn stage_embedded_multi_shm(
     owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_bound_input:bool,
     retirement:Option<QemuSleepRestoreProof>,
+    retained_sleep:Option<melania_native::retained_gpu_layout::SharedShmRecovery>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
@@ -6628,7 +6629,7 @@ fn stage_embedded_multi_shm(
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,||
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,||
             melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|()))
             .map_err(EmbeddedKmsFailure::from_error)
@@ -7844,6 +7845,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         _=>return Err("system sleep requires the isolated direct SHM guest".into()),
     };
 
+    let qemu_dual_retained_sleep=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_RETAINED_SLEEP").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_system_sleep &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            ["MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD","MELANIA_NATIVE_XWAYLAND",
+             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+             "MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE"].iter().all(|key|std::env::var_os(*key).is_none())=>true,
+        _=>return Err("retained dual wake requires the isolated unauthenticated black-frame fixture".into()),
+    };
+
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
@@ -8082,7 +8095,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let multihead_shm=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if integrated_kms && persistent_kms && direct_shm_only &&
-            !fractional_shm && !mode_roundtrip && !prepared_vt_enabled && !qemu_system_sleep &&
+            !fractional_shm && !mode_roundtrip && !prepared_vt_enabled &&
+            (!qemu_system_sleep || qemu_dual_retained_sleep) &&
             !client_dmabuf_probe && !explicit_sync_probe && trusted_lock_pid.is_none() &&
             !state.lock_input_probe=>true,
         _=>return Err("multihead SHM requires the isolated persistent native XDG mode".into()),
@@ -8189,7 +8203,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 multi_retire_rx=Some((original.clone(),rx));
                 Some(QemuSleepRestoreProof{original,receipt})
             } else {None};
-            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute,retirement)?;
+            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute,retirement,
+                qemu_dual_retained_sleep.then(||recovery.clone()))?;
             multi_mode_rx=Some(modes);
             state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
             multi_head_ready=Some(ready);
@@ -8535,7 +8550,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         // DrmDeviceFd's last Drop can release DRM master even
                         // while libseat still owns its open FD. Consume the
                         // worker's live checked receipt, never probe after drop.
-                        let (original,receipt)=sleep_restore_rx.take()
+                        let (original,receipt)=if qemu_dual_retained_sleep {
+                            multi_retire_rx.take()
+                        } else {sleep_restore_rx.take()}
                             .ok_or("sleep missing pre-release route receipt channel")?;
                         if receipt.try_recv()?!=original {
                             return Err("pre-sleep KMS rollback receipt differs from the original route".into());
@@ -8543,6 +8560,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         owner.verify_identity()?;
                         let identity=owner.identity();
                         owner.release()?;
+                        if qemu_dual_retained_sleep {
+                            println!("MELANIA_NATIVE_DUAL_SLEEP_PRIOR_DRM_RELEASE_VERIFIED=true");
+                        }
                         sleep_retired_route=Some((original,identity));
                         if before.proven_gap_ns(SleepClockSample::read()?).is_some() {
                             return Err("kernel slept before Melania finished retiring the old lease".into());
@@ -8575,7 +8595,21 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         if fresh_route!=original {
                             return Err("wake DRM route changed before protected scanout".into());
                         }
-                        if let Some(channel)=qemu_wake_credential.take() {
+                        if qemu_dual_retained_sleep {
+                            // This first retained-dual probe never reopens graphics,
+                            // authentication or input. Verify the same scene under
+                            // the still-revoked Wayland guard and close this readback.
+                            let (staged_epoch,roles,plan)=sleep_retained_pair.take()
+                                .ok_or("dual wake lacks the pre-sleep SHM scene")?;
+                            if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
+                                return Err("dual wake lost its original live Wayland roles".into());
+                            }
+                            {
+                                let cache=recovery.lock().map_err(|_|"dual wake SHM backing poisoned")?;
+                                cache.validate_live_renderer_replay(&state.direct_gpu_layout,&plan)?;
+                            }
+                            println!("MELANIA_NATIVE_DUAL_SLEEP_RETAINED_SCENE_VERIFIED=2");
+                        } else if let Some(channel)=qemu_wake_credential.take() {
                             use melania_native::native_gbm_scanout::{
                                 qemu_replay_after_authenticated_sleep,QemuAuthenticatedWake,
                             };

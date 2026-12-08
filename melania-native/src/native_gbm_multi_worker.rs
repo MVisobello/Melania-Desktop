@@ -1067,6 +1067,7 @@ pub fn run_qemu_multi_shm_worker(
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
     retirement:Option<QemuSleepRestoreProof>,
+    retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -1079,15 +1080,18 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
     let bootstrap=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP");
+    if retained_sleep.is_some() && retirement.is_none() {
+        return Err("retained dual wake requires the verified retirement lane".into());
+    }
     if retirement.is_some() && (bootstrap.as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
         std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1135,6 +1139,7 @@ fn run_active_multi_shm(
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
+    retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -1735,6 +1740,14 @@ fn run_active_multi_shm(
                 }
             }
             if !boundary_only {
+                if let Some(cache)=retained_sleep.as_ref() {
+                    if !flips.verify_quiescent_topology()? {
+                        return Err("retained dual scene has an unsettled flip".into());
+                    }
+                    guard()?;
+                    *cache.lock().map_err(|_|"retained dual SHM scene poisoned")?=
+                        crate::retained_gpu_layout::ConfirmedShmRecovery::from_confirmed_multihead_shm(&scene);
+                }
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
                 acknowledge(&mut stream,identity)?;
                 prior=Some(identity);

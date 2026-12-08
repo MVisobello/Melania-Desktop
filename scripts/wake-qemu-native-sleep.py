@@ -42,7 +42,7 @@ PROTECTED_FLIP_RECEIPT = (
 
 def guest_receipt_complete(
     lines: list[str], require_logind: bool = False, require_bridge: bool = False,
-    require_authenticated: bool = False,
+    require_authenticated: bool = False, require_dual_retained: bool = False,
 ) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
@@ -74,6 +74,15 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_LOGIND_RESUME=true",
         ) if require_logind else ()),
         *((
+            r"MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true",
+            r"MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true",
+            r"MELANIA_NATIVE_SLEEP_RETAINED_SHM_STAGED=2",
+            r"MELANIA_NATIVE_DUAL_SLEEP_PRIOR_DRM_RELEASE_VERIFIED=true",
+            r"MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true",
+            r"MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=([0-9]+)",
+            r"MELANIA_NATIVE_DUAL_SLEEP_RETAINED_SCENE_VERIFIED=2",
+            r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
+        ) if require_dual_retained else (
             r"MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=1",
             r"MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true",
             r"MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=2",
@@ -95,7 +104,7 @@ def guest_receipt_complete(
         ) if require_bridge else (r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",)),
         r"MELANIA_QEMU_KERNEL_PM_RECEIPT=.*PM: suspend entry \(deep\)",
         r"MELANIA_QEMU_KERNEL_PM_RECEIPT=.*PM: suspend exit",
-        *((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge else ()),
+        *((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge or require_dual_retained else ()),
         r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
         r"MELANIA_NATIVE_SESSION_READY=false",
         r"MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
@@ -125,13 +134,13 @@ def guest_receipt_complete(
 
 def wait_for_guest_receipt(
     path: Path, deadline: float, require_logind: bool, require_bridge: bool,
-    require_authenticated: bool = False,
+    require_authenticated: bool = False, require_dual_retained: bool = False,
 ) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
         # Never decide on a marker that is still being written.
         lines = serial[:serial.rfind("\n") + 1].splitlines()
-        if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated):
+        if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated, require_dual_retained):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -352,6 +361,7 @@ def main() -> None:
     proof = parser.add_mutually_exclusive_group()
     proof.add_argument("--require-logind", action="store_true")
     proof.add_argument("--require-bridge", action="store_true")
+    proof.add_argument("--require-dual-retained", action="store_true")
     parser.add_argument("--require-authenticated", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
@@ -428,7 +438,7 @@ def main() -> None:
                                        args.screen_report.resolve() / f"authenticated-redraw-{frame}.ppm",
                                        redraw_frame=frame)
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
-                           args.require_bridge, args.require_authenticated)
+                           args.require_bridge, args.require_authenticated, args.require_dual_retained)
     if args.require_input:
         require_authenticated_stream(args.serial.read_text(errors="replace"))
     if state() != "running":
