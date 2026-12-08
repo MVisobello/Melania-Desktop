@@ -25,6 +25,121 @@ RECEIPT = [
 
 
 class GuestReceiptTests(unittest.TestCase):
+    def test_dual_capture_requires_independent_black_heads_before_acknowledging(self):
+        for fault in (None, "colored", "wrong-size", "truncated"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                serial = root / "serial"
+                serial.write_text("MELANIA_NATIVE_SLEEP_DUAL_BLACKOUT_AWAITING_QMP=true\n")
+                captures = []
+                first, second = root / "first.ppm", root / "second.ppm"
+
+                def screendump(qmp_path, command, args):
+                    index = args["head"]
+                    path = Path(args["filename"])
+                    self.assertEqual((command, args["device"]), ("screendump", "sleep-gpu"))
+                    self.assertEqual(path, (first, second)[index])
+                    captures.append(index)
+                    size = (1280, 800) if index == 0 or fault == "wrong-size" else (1024, 768)
+                    w, h = size
+                    data = f"P6\n{w} {h}\n255\n".encode() + bytes(w * h * 3)
+                    if index == 1 and fault == "colored":
+                        data = data[:-1] + b"\x01"
+                    if index == 1 and fault == "truncated":
+                        data = data[:-1]
+                    path.write_bytes(data)
+
+                def ack(data):
+                    self.assertEqual(captures, [0, 1])
+                    self.assertEqual(data, b"D")
+                    with serial.open("a") as out:
+                        out.write("MELANIA_NATIVE_SLEEP_DUAL_BLACKOUT_QMP_CAPTURE_CONFIRMED=true\n")
+
+                with patch.object(wake, "qmp", side_effect=screendump), \
+                     patch.object(Path, "is_socket", return_value=True), \
+                     patch.object(wake.socket, "socket") as socket, \
+                     patch.object(wake.time, "sleep"):
+                    socket.return_value.__enter__.return_value.sendall.side_effect = ack
+                    def capture():
+                        wake.capture_protected_crtc(root / "qmp", serial, root / "barrier", first,
+                                                    second=second)
+                    if fault is None:
+                        capture()
+                        socket.assert_called_once()
+                    else:
+                        with self.assertRaises(ValueError):
+                            capture()
+                        socket.assert_not_called()
+                        self.assertEqual(captures, [0, 1] * 10)
+
+    def test_dual_replay_captures_distinct_retained_color_on_each_head(self):
+        for head, (w, h, x, y, color) in enumerate((
+            (1280, 800, 340, 232, (47, 71, 68)),
+            (1024, 768, 838, 302, (64, 102, 111)),
+        )):
+            with self.subTest(head=head):
+                header = f"P6\n{w} {h}\n255\n".encode()
+                rgb = bytearray(bytes((27, 33, 58)) * (w * h))
+                with self.assertRaises(ValueError):
+                    wake.require_dual_replay_ppm(header + rgb, head)
+                for dx, dy in ((0, 0), (-100, -70), (100, 70)):
+                    offset = 3 * ((y + dy) * w + x + dx)
+                    rgb[offset:offset+3] = bytes(color)
+                wake.require_dual_replay_ppm(header + rgb, head)
+                with self.assertRaises(ValueError):
+                    wake.require_dual_replay_ppm(header + rgb, 1-head)
+
+    def test_dual_redraw_captures_fresh_right_and_exact_unchanged_left_before_ack(self):
+        def image(head, rgb):
+            width, height, x, y = ((1280, 800, 340, 232), (1024, 768, 838, 302))[head]
+            pixels = bytearray(bytes((27, 33, 58)) * (width * height))
+            for dx, dy in ((0, 0), (-100, -70), (100, 70)):
+                offset = 3 * ((y + dy) * width + x + dx)
+                pixels[offset:offset+3] = bytes(rgb)
+            return f"P6\n{width} {height}\n255\n".encode() + pixels
+
+        left = image(0, (47, 71, 68))
+        original_right = image(1, (64, 102, 111))
+        fresh_right = image(1, (211, 93, 167))
+        with self.assertRaises(ValueError):
+            wake.require_dual_replay_ppm(original_right, 1, redraw=True)
+        for fault in (None, "left-elsewhere", "right-stale"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                serial, old_left = root / "serial", root / "previous-left"
+                awaiting = "MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_AWAITING_QMP=true\n"
+                serial.write_text(awaiting)
+                old_left.write_bytes(left)
+                frames = [left, fresh_right]
+                if fault == "left-elsewhere":
+                    frames[0] = left[:-1] + bytes([left[-1] ^ 16])
+                if fault == "right-stale":
+                    frames[1] = original_right
+                heads = []
+                def dump(path, kind, arguments):
+                    self.assertEqual(kind, "screendump")
+                    heads.append(arguments["head"])
+                    Path(arguments["filename"]).write_bytes(frames[arguments["head"]])
+                def ack(data):
+                    self.assertEqual(data, b"T")
+                    self.assertEqual(heads, [0, 1])
+                    serial.write_text(awaiting + "MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_QMP_CAPTURE_CONFIRMED=true\n")
+                with patch.object(wake, "qmp", side_effect=dump), \
+                     patch.object(Path, "is_socket", return_value=True), \
+                     patch.object(wake.socket, "socket") as socket, \
+                     patch.object(wake.time, "sleep"):
+                    socket.return_value.__enter__.return_value.sendall.side_effect = ack
+                    def capture():
+                        wake.capture_protected_crtc(root / "qmp", serial, root / "barrier", root / "left",
+                            second=root / "right", replay=True, unchanged_left=old_left)
+                    if fault is None:
+                        capture()
+                        socket.assert_called_once()
+                    else:
+                        with self.assertRaises(ValueError):
+                            capture()
+                        socket.assert_not_called()
+
     def test_requires_full_receipt(self):
         for i in range(len(RECEIPT)):
             self.assertFalse(wake.guest_receipt_complete(RECEIPT[:i]))

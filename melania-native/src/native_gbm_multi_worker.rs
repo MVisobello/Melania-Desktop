@@ -88,7 +88,7 @@ fn publish_live_mode(
 
 /// Wait at most one slice for actual DRM event readiness. Deadlines are
 /// enforced by the dispatcher; lack of POLLIN is never a presentation.
-fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
+pub(super) fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
     let mut fds=[PollFd::new(card,PollFlags::IN)];
     match poll(&mut fds,50) {
         Ok(_)=>{},
@@ -1066,6 +1066,8 @@ pub fn run_qemu_multi_shm_worker(
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
+    retirement:Option<QemuSleepRestoreProof>,
+    retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -1077,10 +1079,34 @@ pub fn run_qemu_multi_shm_worker(
         || std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
-    match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,seat_guard),
-        Ok("YES_DISPOSABLE_QEMU")=>crate::native_atomic_output_test::with_qemu_secondary_output(
-            &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,guard)),
+    let bootstrap=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP");
+    if retained_sleep.is_some() && retirement.is_none() {
+        return Err("retained dual wake requires the verified retirement lane".into());
+    }
+    if retirement.is_some() && (bootstrap.as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+        std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
+        return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
+    }
+    match bootstrap.as_deref() {
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,seat_guard),
+        Ok("YES_DISPOSABLE_QEMU")=>{
+            crate::native_atomic_output_test::with_qemu_secondary_output(
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,guard))?;
+            if let Some(retirement)=retirement {
+                // Both the inner renderer and the outer secondary plane
+                // have restored their own baselines. Prove the original
+                // console while this worker still holds DRM master.
+                seat_guard()?;
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                let restored=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                crate::native_output_topology::verify_unchanged_scanout_epoch(
+                    &retirement.original.0,&retirement.original.1,&restored.0,&restored.1)?;
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                seat_guard()?;
+                retirement.receipt.try_send(restored).map_err(|_|"multihead retirement receipt lane unavailable")?;
+            }
+            Ok(())
+        },
         _=>Err("invalid disposable QEMU secondary output opt-in".into()),
     }
 }
@@ -1113,6 +1139,7 @@ fn run_active_multi_shm(
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
+    retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -1457,12 +1484,15 @@ fn run_active_multi_shm(
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
         for route in &topology.active {flips.invalidate_output(route.connector);}
-        let mut black_fronts=std::collections::BTreeMap::new();
+        let mut black_fronts=crate::native_protected_scanout::QemuDualBlackProof::default();
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
             draw(&scene,out,fb,None,black_boot_probe)?;
-            if black_boot_probe && black_fronts.insert(out.native_head().id,fb).is_some() {
-                return Err("duplicate black framebuffer for a boot output".into());
+            if black_boot_probe {
+                let connector=out.native_head().id;
+                let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
+                    .ok_or("black framebuffer has no live output")?;
+                black_fronts.stage(connector,active.crtc.into(),fb.into())?;
             }
             guard()
         })?!=2 {return Err("both heads did not queue the initial frame".into());}
@@ -1475,24 +1505,21 @@ fn run_active_multi_shm(
                 if receipt.generation!=1 || !boot.insert(u32::from(receipt.connector)) {
                     return Err("duplicate or misordered startup CRTC receipt".into());
                 }
-                if black_boot_probe {
-                    let connector=u32::from(receipt.connector);
-                    let active=topology.active.iter().find(|route|route.connector==receipt.connector)
-                        .ok_or("black boot receipt has no active connector")?;
-                    if active.crtc!=receipt.crtc || black_fronts.remove(&connector)!=Some(receipt.framebuffer) {
-                        return Err("black boot readback does not match the live KMS front".into());
-                    }
-                    println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={connector} crtc={} fb={} generation={}",
-                        u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
-                }
+                if black_boot_probe {black_fronts.record(1,receipt)?;}
             }
         }
         guard()?;
-        if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() || !black_fronts.is_empty() {
+        if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
             return Err("initial native multihead scanout did not settle".into());
         }
         guard()?;
-        if black_boot_probe {println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");}
+        if black_boot_probe {
+            for receipt in black_fronts.finish()? {
+                println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={} crtc={} fb={} generation={}",
+                    u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
+            }
+            println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
+        }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         let mut admission=if asynchronous_preview {
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
@@ -1713,6 +1740,14 @@ fn run_active_multi_shm(
                 }
             }
             if !boundary_only {
+                if let Some(cache)=retained_sleep.as_ref() {
+                    if !flips.verify_quiescent_topology()? {
+                        return Err("retained dual scene has an unsettled flip".into());
+                    }
+                    guard()?;
+                    *cache.lock().map_err(|_|"retained dual SHM scene poisoned")?=
+                        crate::retained_gpu_layout::ConfirmedShmRecovery::from_confirmed_multihead_shm(&scene);
+                }
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
                 acknowledge(&mut stream,identity)?;
                 prior=Some(identity);

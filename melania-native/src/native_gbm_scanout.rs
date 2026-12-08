@@ -4414,3 +4414,7 @@ fn qemu_output_gpu_frames(
 #[path="native_gbm_multi_worker.rs"]
 mod multi_worker;
 pub use multi_worker::{QemuLiveModeLane,QemuLiveModeNotice,QemuMultiShmReady,QemuVerifiedOutput,run_qemu_multi_shm_worker};
+
+#[path="native_gbm_dual_wake.rs"]
+mod dual_wake;
+pub use dual_wake::{qemu_protect_dual_after_system_sleep,QemuDualWakeReplay};
