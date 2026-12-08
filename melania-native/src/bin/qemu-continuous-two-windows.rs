@@ -4,7 +4,7 @@
 use std::{error::Error,fs::OpenOptions,io::{Read,Write},net::Shutdown,
     os::{fd::AsFd,unix::net::UnixStream},thread,time::{Duration,Instant}};
 use wayland_client::{
-    Connection,Dispatch,QueueHandle,
+    Connection,Dispatch,Proxy,QueueHandle,
     protocol::{wl_registry,wl_compositor,wl_surface,wl_shm,wl_shm_pool,wl_buffer,wl_output,wl_callback,wl_seat,wl_keyboard,wl_pointer},
 };
 use wayland_protocols::xdg::shell::client::{
@@ -70,6 +70,12 @@ struct Client {
     paired_done:Vec<(wl_output::WlOutput,(i32,i32,i32),(i32,i32),u32)>,
     output_enters:[u32;2],
     output_enter_error:bool,
+    preview_withdrawal:bool,
+    withdrawal_armed:bool,
+    withdrawal_wire_failed:bool,
+    original_output_names:Vec<(u32,wl_output::WlOutput)>,
+    withdrawn_global:Option<u32>,
+    relocated_membership:u8,
     integer_output_scale:Option<i32>,
     fractional_pointer_started:bool,
     fractional_pointer_step:u8,
@@ -88,12 +94,33 @@ struct Client {
 impl Dispatch<wl_registry::WlRegistry,()> for Client {
     fn event(state:&mut Self,registry:&wl_registry::WlRegistry,
              event:wl_registry::Event,_:&(),_:&Connection,qh:&QueueHandle<Self>) {
+        if let wl_registry::Event::GlobalRemove{name}=&event {
+            if state.preview_withdrawal &&
+                state.original_output_names.iter().any(|(id,_)|id==name) {
+                let retired=state.original_membership_outputs[1].as_ref().is_some_and(|right|
+                    state.original_output_names.iter().any(|(id,output)|id==name && output==right));
+                if !state.withdrawal_armed || !retired || state.withdrawn_global.replace(*name).is_some() {
+                    state.withdrawal_wire_failed=true;
+                }
+            }
+        }
         if let wl_registry::Event::Global{name,interface,version}=event {
             match interface.as_str() {
                 "wl_compositor"=>state.compositor=Some(registry.bind(name,version.min(4),qh,())),
                 "xdg_wm_base"=>state.wm=Some(registry.bind(name,version.min(3),qh,())),
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
-                "wl_output"=>state.output=Some(registry.bind(name,version.min(3),qh,())),
+                "wl_output"=>{
+                    let output:wl_output::WlOutput=registry.bind(name,version.min(3),qh,());
+                    if state.preview_withdrawal {
+                        if state.original_output_names.len()>=2 ||
+                            state.original_output_names.iter().any(|(id,_)|*id==name) {
+                            state.withdrawal_wire_failed=true;
+                        } else {
+                            state.original_output_names.push((name,output.clone()));
+                        }
+                    }
+                    state.output=Some(output);
+                },
                 "wl_seat"=>state.seat=Some(registry.bind(name,version.min(7),qh,())),
                 "zwp_linux_dmabuf_v1"=>state.dmabuf_advertised=true,
                 "wp_fractional_scale_manager_v1"=>state.fraction_manager=Some(registry.bind(name,1,qh,())),
@@ -343,6 +370,24 @@ impl Dispatch<wl_compositor::WlCompositor,()> for Client {
 impl Dispatch<wl_surface::WlSurface,()> for Client {
     fn event(state:&mut Self,surface:&wl_surface::WlSurface,event:wl_surface::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>){
+        if state.preview_withdrawal && state.withdrawal_armed {
+            if let wl_surface::Event::Enter{output}|wl_surface::Event::Leave{output}=&event {
+                if state.second_surface.as_ref()!=Some(surface) {
+                    state.withdrawal_wire_failed=true;
+                } else if matches!(&event,wl_surface::Event::Leave{..}) &&
+                    state.original_membership_outputs[1].as_ref()==Some(output) &&
+                    state.relocated_membership==0 {
+                    state.relocated_membership=1;
+                } else if matches!(&event,wl_surface::Event::Enter{..}) &&
+                    state.original_membership_outputs[0].as_ref()==Some(output) &&
+                    state.relocated_membership==1 {
+                    state.relocated_membership=2;
+                } else {
+                    state.withdrawal_wire_failed=true;
+                }
+                return;
+            }
+        }
         if let wl_surface::Event::Enter{output}=event {
             if state.verify_output_membership {
                 for (i,key) in [&state.first_surface,&state.second_surface].into_iter().enumerate() {
@@ -538,6 +583,11 @@ fn main()->Result<(),Box<dyn Error>> {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>true,
         _=>return Err("invalid ordinary XDG mixed scale client opt-in".into()),
+    };
+    state.preview_withdrawal=match std::env::var("MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm && !state.multihead_mixed_scale=>true,
+        _=>return Err("preview survivor client requires the explicit plain two-head fixture".into()),
     };
     state.multihead_pointer_probe=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -774,6 +824,11 @@ fn main()->Result<(),Box<dyn Error>> {
         ((late_kind.as_deref()==Ok("YES_DISPOSABLE_QEMU") || repeat_mode || kept_repeat) && !manual_mode_keep)) {
         return Err("late Settings fixture requires the declared monitor and mode decision".into());
     }
+    if state.preview_withdrawal && (!paced_mode_preview || manual_mode_keep || manual_mode_revert ||
+        preview_secondary || preview_half_turn || late_preview || state.wake_input_probe ||
+        dynamic || managed_role_pixels || state.tab_probe || state.alt_tab_probe) {
+        return Err("preview survivor client must not overlap another fixture".into());
+    }
     let first_candidate=if late_preview {5} else {3};
     let idle_catalog=std::env::var("MELANIA_QEMU_IDLE_CATALOG").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     if idle_catalog && (!state.multihead_shm || paced_mode_preview) {
@@ -802,8 +857,11 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         // The real Wayland windows remain mapped. Produce frames on
         // both sides of the actual 50s native preview deadline.
-        if paced_mode_preview && (4..=11).contains(&index) {
-            let pace=if manual_mode_keep {
+        if paced_mode_preview && (4..=11).contains(&index) &&
+            (!state.preview_withdrawal || index<11) {
+            let pace=if state.preview_withdrawal {
+                Duration::from_millis(350)
+            } else if manual_mode_keep {
                 Duration::from_millis(if index==11 {51000}else{350})
             } else if manual_mode_revert {
                 Duration::from_millis(if index==11 {3000}else{350})
@@ -863,8 +921,33 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             println!("MELANIA_QEMU_XDG_KEEP_FOLLOWUP_SAME_PROXIES_BEFORE_FRAME={index}");
         }
+        if state.preview_withdrawal && index==11 {
+            let heads=saved_heads.as_ref().ok_or("missing original preview head proxies")?;
+            let (a,b)=(&first,&second);
+            let end=Instant::now()+Duration::from_secs(18);
+            loop {
+                queue.roundtrip(&mut state)?;
+                if state.withdrawal_wire_failed || state.frame_done_count!=10 ||
+                    state.first_surface.as_ref()!=Some(a) || state.second_surface.as_ref()!=Some(b) ||
+                    !a.is_alive() || !b.is_alive() {
+                    return Err("preview withdrawal changed the original roles or completed a false frame".into());
+                }
+                if state.withdrawn_global.is_some() && state.relocated_membership==2 &&
+                    state.paired_done.iter().any(|(proxy,mode,origin,done)|
+                        proxy==&heads[0].0 && *mode==(1280,800,74994) &&
+                        *origin==(0,0) && *done>previous_done[0]) {
+                    println!("MELANIA_QEMU_PREVIEW_SURVIVOR_SAME_ROLES role_a={} role_b={} removed_global={}",
+                        a.id().protocol_id(),b.id().protocol_id(),state.withdrawn_global.unwrap());
+                    std::io::stdout().flush()?;
+                    break;
+                }
+                if Instant::now()>=end {return Err("preview survivor did not publish the exact loss and membership".into());}
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
         if let Some(heads)=saved_heads.as_ref().filter(|_|paced_mode_preview &&
-            (index==first_candidate || (index==11 && !kept_repeat) || (repeat_mode && matches!(index,7|8)))) {
+            (index==first_candidate || (index==11 && !kept_repeat && !state.preview_withdrawal) ||
+                (repeat_mode && matches!(index,7|8)))) {
             if late_preview && (index==first_candidate || (repeat_mode && matches!(index,7|8)) ||
                 (preview_half_turn && index==11 && !manual_mode_keep)) {
                 // The verified Wayland transition, not a local sleep,
@@ -1133,6 +1216,16 @@ fn main()->Result<(),Box<dyn Error>> {
             (state.live_mode_error || (index==2 && (!candidate_sent || !state.live_mode_frame_done || state.live_mode_phase!=2))) {
             return Err("live Wayland mode did not complete before frame 2".into());
         }
+        if state.preview_withdrawal {
+            if state.withdrawal_wire_failed || (index>10 && state.relocated_membership!=2) {
+                return Err("preview survivor did not retain only the original role binding".into());
+            }
+            if index==10 {state.withdrawal_armed=true;}
+            if index>10 {
+                println!("MELANIA_QEMU_PREVIEW_SURVIVOR_FRESH_ORIGINAL_CALLBACK={index} role={}",
+                    surface.id().protocol_id());
+            }
+        }
         println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED={index} window={}",
                  if index%2==1 {"A"} else {"B"});
         if managed_role_pixels {
@@ -1218,6 +1311,29 @@ fn main()->Result<(),Box<dyn Error>> {
     // mapped after 12 kernel-confirmed frames. It terminates only when a
     // QMP-injected physical USB F8 arrives following real KMS screenshot
     // acceptance. No compositor IPC or synthetic Wayland input is involved.
+    if state.preview_withdrawal {
+        if state.frame_done_count!=12 || state.withdrawal_wire_failed ||
+            !first.is_alive() || !second.is_alive() {
+            return Err("original survivor client did not keep both live roles".into());
+        }
+        println!("MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT_HELD=true");
+        std::io::stdout().flush()?;
+        // Never destroy an original role just to produce a teardown
+        // signal. Wait for the guest to stop the compositor after its
+        // independent receipt checks.
+        loop {
+            match queue.roundtrip(&mut state) {
+                Ok(_) if !state.withdrawal_wire_failed && state.frame_done_count==12=>
+                    thread::sleep(Duration::from_millis(30)),
+                Err(error) if connection.protocol_error().is_none()=>{
+                    println!("MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT_SERVER_CLOSED=true");
+                    let _=error;
+                    return Ok(());
+                }
+                _=>return Err("unexpected protocol event during guarded survivor shutdown".into()),
+            }
+        }
+    }
     if state.tab_probe && !state.combined_probe {
         if managed_role_pixels || dynamic || state.alt_tab_probe {
             return Err("tab QEMU test requires stable normal XDG client pixels".into());
