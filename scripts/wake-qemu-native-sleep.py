@@ -45,6 +45,7 @@ def guest_receipt_complete(
     require_authenticated: bool = False, require_dual_retained: bool = False,
     require_dual_pam: bool = False, require_dual_replay: bool = False,
     require_dual_input: bool = False, require_dual_redraw: bool = False,
+    require_dual_x11_identity: bool = False,
 ) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
@@ -58,6 +59,12 @@ def guest_receipt_complete(
     if require_dual_redraw and not (require_dual_retained and require_dual_pam and
                                     require_dual_replay and require_dual_input):
         raise ValueError("dual redraw requires the full protected, authenticated input chain")
+    if require_dual_x11_identity and not (require_dual_retained and require_dual_pam and
+                                         not require_dual_replay and not require_dual_input and
+                                         not require_dual_redraw):
+        raise ValueError("X11 identity requires the protected dual PAM-only chain")
+    identity = (r"gtk=[1-9][0-9]* gtk_start=[1-9][0-9]* xid=0x[1-9a-f][0-9a-f]* "
+                r"xwayland=[1-9][0-9]* xwayland_start=[1-9][0-9]*")
     wake_proof = (
         r"MELANIA_NATIVE_SLEEP_AUTH_PROTECTED_READY=true",
         r"MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
@@ -82,6 +89,7 @@ def guest_receipt_complete(
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_HEAD_ARMED=true",
             *((r"MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true",) if require_dual_pam else ()),
             r"MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true",
+            *((r"MELANIA_NATIVE_X11_SLEEP_BEFORE " + identity,) if require_dual_x11_identity else ()),
             r"MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true",
             r"MELANIA_NATIVE_SLEEP_RETAINED_SHM_STAGED=2",
             r"MELANIA_NATIVE_DUAL_SLEEP_PRIOR_DRM_RELEASE_VERIFIED=true",
@@ -106,6 +114,7 @@ def guest_receipt_complete(
                   r"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1",) if require_dual_redraw else ()),
                r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true",) if require_dual_replay else ()),
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true",
+            *((r"MELANIA_NATIVE_X11_SLEEP_AFTER " + identity,) if require_dual_x11_identity else ()),
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_BASELINE_RESTORED=true",
         ) if require_dual_retained else (
@@ -132,7 +141,8 @@ def guest_receipt_complete(
         r"MELANIA_QEMU_KERNEL_PM_RECEIPT=.*PM: suspend exit",
         *((r"MELANIA_QEMU_DUAL_REPLAY_RIGHT_WAYLAND_INPUT=true",) if require_dual_input else ()),
         *((r"MELANIA_QEMU_DUAL_REDRAW_RIGHT_WAYLAND_CALLBACK=1",) if require_dual_redraw else ()),
-        *((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge or require_dual_retained else ()),
+        *((r"MELANIA_QEMU_X11_SLEEP_ORIGINAL_GTK_IDENTITY_VERIFIED=true",) if require_dual_x11_identity else
+          ((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge or require_dual_retained else ()) ),
         r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
         r"MELANIA_NATIVE_SESSION_READY=false",
         r"MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
@@ -157,6 +167,15 @@ def guest_receipt_complete(
             raise RuntimeError("protected wake frames used different connectors")
         if old_fb == front or any(number > 0xFFFFFFFF for number in (connector, crtc, old_fb, front, vblank)):
             raise RuntimeError("protected wake did not attest a distinct DRM front and valid kernel IDs")
+    if require_dual_x11_identity:
+        evidence = [[line[len(prefix):] for line in lines if line.startswith(prefix)]
+                    for prefix in ("MELANIA_NATIVE_X11_SLEEP_BEFORE ", "MELANIA_NATIVE_X11_SLEEP_AFTER ")]
+        if len(evidence[0]) != 1 or evidence[0] != evidence[1]:
+            raise RuntimeError("original X11 kernel process or role identity changed")
+        if any(line.startswith(("MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=",
+                                "MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=",
+                                "MELANIA_NATIVE_CONTROL_SOCKET_READY=")) for line in lines):
+            raise RuntimeError("identity-only X11 lane reopened presentation/input/IPC")
     if require_dual_redraw:
         first_replay = next(m for line in lines if (m := re.fullmatch(
             r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=1 connector=([1-9][0-9]*) "
@@ -182,6 +201,7 @@ def wait_for_guest_receipt(
     require_authenticated: bool = False, require_dual_retained: bool = False,
     require_dual_pam: bool = False, require_dual_replay: bool = False,
     require_dual_input: bool = False, require_dual_redraw: bool = False,
+    require_dual_x11_identity: bool = False,
 ) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
@@ -189,7 +209,7 @@ def wait_for_guest_receipt(
         lines = serial[:serial.rfind("\n") + 1].splitlines()
         if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated,
                                   require_dual_retained, require_dual_pam, require_dual_replay,
-                                  require_dual_input, require_dual_redraw):
+                                  require_dual_input, require_dual_redraw, require_dual_x11_identity):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -473,6 +493,7 @@ def main() -> None:
     parser.add_argument("--require-dual-replay", action="store_true")
     parser.add_argument("--require-dual-input", action="store_true")
     parser.add_argument("--require-dual-redraw", action="store_true")
+    parser.add_argument("--require-dual-x11-identity", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
@@ -489,6 +510,9 @@ def main() -> None:
         parser.error("dual USB input requires both independently captured retained windows")
     if args.require_dual_redraw and not args.require_dual_input:
         parser.error("dual Wayland redraw requires the exact retained USB-input target")
+    if args.require_dual_x11_identity and not (args.require_dual_retained and args.require_dual_pam and
+                                              not args.require_dual_replay):
+        parser.error("X11 identity requires a protected dual-PAM-only guest")
     needs_screens = args.require_bridge or args.require_dual_retained
     if ((args.screen_socket is not None) != needs_screens or
             (args.screen_report is not None) != needs_screens):
@@ -575,7 +599,7 @@ def main() -> None:
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
                            args.require_bridge, args.require_authenticated, args.require_dual_retained,
                            args.require_dual_pam, args.require_dual_replay, args.require_dual_input,
-                           args.require_dual_redraw)
+                           args.require_dual_redraw, args.require_dual_x11_identity)
     if args.require_input:
         require_authenticated_stream(args.serial.read_text(errors="replace"))
     if state() != "running":

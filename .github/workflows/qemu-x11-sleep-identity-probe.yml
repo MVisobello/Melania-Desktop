@@ -1,0 +1,50 @@
+name: Melania XWayland original-client S3 identity
+on:
+  push:
+    branches:
+      - 'probe/x11-s3-identity/**'
+permissions:
+  contents: read
+jobs:
+  identity-only:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build exact compositor and original GTK/X11 test client
+        run: |
+          set -euxo pipefail
+          mkdir -p reports/x11-sleep-identity target/debug
+          git rev-parse HEAD | tee reports/x11-sleep-identity/checkout-sha.txt
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libgtk-4-dev libx11-dev \
+            qemu-system-x86 qemu-utils ovmf-generic cloud-image-utils genisoimage curl
+          bash -n scripts/run-qemu-native-sleep-evidence.sh
+          python3 -m unittest discover -s tests -p test_qemu_native_sleep.py
+          python3 -m unittest discover -s tests -p test_qemu_x11_sleep_continuity.py
+          cargo test -p melania-native --lib native_system_sleep::tests
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-two-windows
+          cc -O2 -Wall -Wextra -Werror -std=c11 -DMELANIA_QEMU_X11_SLEEP_TEST \
+            scripts/melania-qemu-clipboard-gtk.c -o target/debug/melania-qemu-x11-sleep-gtk \
+            $(pkg-config --cflags --libs gtk4 x11)
+      - name: Prove actual S3, denied and accepted PAM, and retained original X11 identities
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/x11-sleep-identity
+          MELANIA_QEMU_SLEEP_SOURCE: bridge
+          MELANIA_QEMU_SLEEP_IMAGE: forky
+          MELANIA_QEMU_SLEEP_AUTH: retained-dual-pam
+          MELANIA_QEMU_SLEEP_X11_IDENTITY: enabled
+        run: bash scripts/run-qemu-native-sleep-evidence.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-x11-sleep-identity-only
+          path: reports/x11-sleep-identity/
+          if-no-files-found: warn

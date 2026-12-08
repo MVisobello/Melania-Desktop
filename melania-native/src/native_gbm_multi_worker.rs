@@ -1157,6 +1157,11 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
         _=>return Err("black boot requires the isolated two-output pixel oracle".into()),
     };
+    let x11_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && black_boot_probe=>true,
+        _=>return Err("X11 identity requires the isolated black GPU boot oracle".into()),
+    };
     let preview_preflight=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
@@ -1658,7 +1663,7 @@ fn run_active_multi_shm(
                     }
                     egl_retry_head.set(Some(*head));
                 }
-                let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
+                let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false))?;
