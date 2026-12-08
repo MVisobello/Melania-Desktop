@@ -637,21 +637,44 @@ fn observe_preview_connector_loss(
     let [plane]=attached.as_slice() else {return Err("lost head lacks its pinned primary plane".into());};
     // Prepare recovery without touching the still-visible scanout.
     // The QEMU trial covers only the proved, disconnected cohort.
-    let mut detach=AtomicModeReq::new();
-    for (object,property) in [
-        (gone.connector.into(),get_property(card,gone.connector,b"CRTC_ID")?.0),
-        (gone.crtc.into(),get_property(card,gone.crtc,b"ACTIVE")?.0),
-        (gone.crtc.into(),get_property(card,gone.crtc,b"MODE_ID")?.0),
-        ((*plane).into(),get_property(card,*plane,b"CRTC_ID")?.0),
-        ((*plane).into(),get_property(card,*plane,b"FB_ID")?.0),
-    ] {detach.add_raw_property(object,property,0);}
-    // Fence once more immediately before TEST_ONLY and independently
-    // verify neither the survivor nor the disconnected route changed.
+    let request=||->Result<AtomicModeReq,Box<dyn Error>> {
+        let mut detach=AtomicModeReq::new();
+        for (object,property) in [
+            (gone.connector.into(),get_property(card,gone.connector,b"CRTC_ID")?.0),
+            (gone.crtc.into(),get_property(card,gone.crtc,b"ACTIVE")?.0),
+            (gone.crtc.into(),get_property(card,gone.crtc,b"MODE_ID")?.0),
+            ((*plane).into(),get_property(card,*plane,b"CRTC_ID")?.0),
+            ((*plane).into(),get_property(card,*plane,b"FB_ID")?.0),
+        ] {detach.add_raw_property(object,property,0);}
+        Ok(detach)
+    };
+    let dry_run=request()?;
     if read()?!=first {return Err("preview loss changed before detach test".into());}
-    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,detach)?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,dry_run)?;
     if read()?!=first {return Err("preview loss changed during detach test".into());}
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_DETACH_TEST_ONLY survivor={} fb={} removed={}",
         u32::from(survivor.connector),u32::from(survivor.original_fb),u32::from(gone.connector));
+    match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref() {
+        Err(std::env::VarError::NotPresent)=>return Ok(()),
+        Ok("YES_DISPOSABLE_QEMU")
+            if std::env::args_os().nth(1).is_some_and(|a|a=="--experimental-wayland-seat")=>{},
+        _=>return Err("preview detach requires the guarded QEMU Wayland seat".into()),
+    }
+    // This diagnostic never changes the survivor mode or hands off a
+    // Wayland layout. It proves solely that the orphan can be disabled
+    // while the same surviving scanout is still owned by this process.
+    let detach=request()?;
+    if read()?!=first {return Err("preview loss changed before real detach".into());}
+    card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,detach)?;
+    let settled=read()?;
+    if settled.0!=*survivor || settled.1!=*gone || settled.2 || settled.3!=0 ||
+        !settled.4.is_empty() || get_property(card,*plane,b"CRTC_ID")?.1!=0 ||
+        get_property(card,*plane,b"FB_ID")?.1!=0 || read()?!=settled {
+        return Err("preview loss detach did not preserve the exact survivor".into());
+    }
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REAL_DETACH survivor={} crtc={} fb={} removed={}",
+        u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
+        u32::from(gone.connector));
     Ok(())
 }
 

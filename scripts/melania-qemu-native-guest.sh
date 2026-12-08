@@ -1982,6 +1982,9 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'unknown_display_selection_fixture_head'
   fi
   local -a server_environment=() client_environment=()
+  if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
+    server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH=YES_DISPOSABLE_QEMU)
+  fi
   if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT=YES_DISPOSABLE_QEMU)
   fi
@@ -2173,6 +2176,18 @@ run_native_xdg_multihead_shm_probe() (
       if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(KEEP_ADOPTED_CRTCS|LIVE_MODE_RESTORED_CRTCS|LIVE_MODE_RESTORE_COHORT|LIVE_MODE_(TIMEOUT|MANUAL_REVERT)_MS|PINNED_CONSOLE_RESTORED)=' "$dir/server.log"; then
         fatal 'preview_unplug_claimed_recovery_or_adoption'
       fi
+      awk '
+        /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_READBACK .* route=retained$/ {
+          if (++pinned!=1) exit 1; connector=$2; crtc=$3; fb=$4; removed=$5
+        }
+        /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_DETACH_TEST_ONLY / {
+          if (pinned!=1 || ++tested!=1 || $2!=connector || $3!=fb || $4!=removed) exit 1
+        }
+        /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REAL_DETACH / {
+          if (tested!=1 || ++done!=1 || $2!=connector || $3!=crtc || $4!=fb || $5!=removed) exit 1
+        }
+        END {if (pinned!=1 || tested!=1 || done!=1) exit 1}
+      ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_unchanged_survivor_missing'
       report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
       return 0
     fi
