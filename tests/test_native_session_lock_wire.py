@@ -32,6 +32,14 @@ class LockWire(unittest.TestCase):
         self.assertIn('surface.attach(Some(&buffer)',CLIENT)
         self.assertIn('if s.locked{return Err',CLIENT)
         self.assertIn('!s.finished||!s.released',CLIENT)
+    def test_kms_client_does_not_conflate_protocol_ack_with_scanout(self):
+        self.assertIn('if kms_locker && std::env::var("MELANIA_QEMU_LOCK_WIRE_KMS")',CLIENT)
+        self.assertLess(CLIENT.index('||s.locked||s.finished'),CLIENT.index('surface.commit()'))
+        branch=CLIENT.split('if kms_locker {',1)[1].split('for _ in 0..4{',1)[0]
+        self.assertLess(branch.index('if s.finished'),branch.index('if s.locked'))
+        self.assertLess(branch.index('MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true'),
+                        branch.index('std::process::exit(0)'))
+        self.assertNotIn('.unlock_and_destroy(',branch)
     def test_guest_and_host_require_separate_wire_evidence(self):
         for marker in ('LOCK_WIRE_PEER_TRUSTED=false','LOCK_WIRE_PEER_TRUSTED=true',
                        'LOCK_WIRE_SURFACE_CONFIGURED=true','LOCK_WIRE_CONFIGURED_BUFFER=true',

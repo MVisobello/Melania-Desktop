@@ -1,6 +1,7 @@
 //! Separate-process, disposable QEMU ext-session-lock wire probe.
-//! No authentication or display ownership: a successful test receives
-//! configure/ack/SHM release and FINISHED, never LOCKED.
+//! The headless baseline receives FINISHED and never LOCKED. A separately
+//! opted-in KMS fixture awaits LOCKED, then exits without requesting unlock.
+//! The external watchdog and independent scanout observer certify timing.
 use std::{error::Error,fs::File,io::Write,os::fd::{AsFd,FromRawFd},time::{Duration,Instant}};
 use wayland_client::{Connection,Dispatch,QueueHandle,delegate_noop,
     protocol::{wl_registry,wl_compositor,wl_surface,wl_output,wl_shm,wl_shm_pool,wl_buffer}};
@@ -58,7 +59,11 @@ fn run()->Result<(),Box<dyn Error>>{
         return Err("disposable QEMU opt-in missing".into());
     }
     let mode=std::env::args().nth(1).ok_or("missing mode")?;
-    if mode=="locker"{
+    let kms_locker=mode=="kms-locker-exit";
+    if kms_locker && std::env::var("MELANIA_QEMU_LOCK_WIRE_KMS").as_deref()!=Ok("YES_QEMU_VM"){
+        return Err("disposable KMS lock opt-in missing".into());
+    }
+    if mode=="locker"||kms_locker{
         let path=std::env::args().nth(2).ok_or("missing socket-name file")?;
         let deadline=Instant::now()+Duration::from_secs(15);
         loop{
@@ -96,6 +101,22 @@ fn run()->Result<(),Box<dyn Error>>{
     let pool=shm.create_pool(file.as_fd(),bytes,&q,());
     let buffer=pool.create_buffer(0,1280,800,1280*4,wl_shm::Format::Xrgb8888,&q,());
     surface.attach(Some(&buffer),0,0);surface.damage(0,0,1280,800);surface.commit();
+    if kms_locker {
+        let deadline=Instant::now()+Duration::from_secs(8);
+        loop {
+            queue.roundtrip(&mut s)?;
+            if s.finished{return Err("KMS fixture received FINISHED instead of LOCKED".into());}
+            if s.locked{break;}
+            if Instant::now()>=deadline{return Err("missing KMS fixture LOCKED event".into());}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        queue.roundtrip(&mut s)?;
+        if s.finished{return Err("KMS fixture was immediately unlocked".into());}
+        println!("MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true");
+        std::io::stdout().flush()?;
+        // Simulate process death: do not send a protocol destroy or unlock.
+        std::process::exit(0);
+    }
     for _ in 0..4{
         queue.roundtrip(&mut s)?;
         if s.locked{return Err("unsafe locked event without real KMS coverage".into());}
