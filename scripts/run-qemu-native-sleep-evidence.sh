@@ -15,6 +15,11 @@ case "$sleep_auth:$source_mode:$guest_image" in
   disabled:*|authenticated:bridge:forky|retained-dual:bridge:forky|retained-dual-pam:bridge:forky|retained-dual-replay:bridge:forky|retained-dual-input:bridge:forky|retained-dual-redraw:bridge:forky) ;;
   *) echo "Authenticated wake is only available in the disposable Forky bridge" >&2; exit 78;;
 esac
+fresh_import="${MELANIA_QEMU_SLEEP_FRESH_IMPORT:-disabled}"
+case "$fresh_import:$sleep_auth:$source_mode:$guest_image" in
+  disabled:*|enabled:retained-dual-redraw:bridge:forky) ;;
+  *) echo "Fresh GPU import requires the isolated Forky retained-redraw fixture" >&2; exit 78;;
+esac
 qmp_flags=()
 vm_options=(-vga none -net none)
 payload_files=()
@@ -166,6 +171,12 @@ cleanup() {
 trap cleanup EXIT
 source_mode="$(cat /mnt/melania-native-sleep/sleep-source)"
 sleep_auth="$(cat /mnt/melania-native-sleep/sleep-auth)"
+fresh_import="$(cat /mnt/melania-native-sleep/sleep-fresh-import)"
+case "$fresh_import:$sleep_auth" in
+  disabled:*|enabled:retained-dual-redraw) ;;
+  *) fail invalid_fresh_import_fixture ;;
+esac
+unset MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT
 case "$sleep_auth" in disabled|authenticated|retained-dual|retained-dual-pam|retained-dual-replay|retained-dual-input|retained-dual-redraw) ;; *) fail invalid_wake_fixture ;; esac
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
 if [[ "$(cat /mnt/melania-native-sleep/sleep-image)" == forky ]]; then
@@ -252,6 +263,9 @@ if [[ "$source_mode" == bridge ]]; then
       if [[ "$sleep_auth" == retained-dual-redraw ]]; then
         export MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW=YES_DISPOSABLE_QEMU
         export MELANIA_QEMU_DUAL_WAKE_REDRAW=YES_DISPOSABLE_QEMU
+        if [[ "$fresh_import" == enabled ]]; then
+          export MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT=YES_DISPOSABLE_QEMU
+        fi
       else
         export MELANIA_QEMU_DUAL_WAKE_INPUT_ONLY=YES_DISPOSABLE_QEMU
       fi
@@ -384,6 +398,7 @@ cp "$binary" probe
 printf '%s\n' "$source_mode" > sleep-source
 printf '%s\n' "$guest_image" > sleep-image
 printf '%s\n' "$sleep_auth" > sleep-auth
+printf '%s\n' "$fresh_import" > sleep-fresh-import
 if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
   cp "$root/melania-native/auth/pam-verifier.c" "$root/scripts/qemu-wake-ordinary-account.py" .
   payload_files+=(pam-verifier.c qemu-wake-ordinary-account.py)
@@ -392,7 +407,7 @@ if [[ "$source_mode" == bridge ]]; then
   cp "$client" client
   payload_files+=(client)
 fi
-genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth "${payload_files[@]}"
+genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth sleep-fresh-import "${payload_files[@]}"
 printf '%s\n' '#cloud-config' > user-data
 if [[ "$source_mode" == bridge ]]; then
   cat >> user-data <<'PACKAGES'
@@ -504,6 +519,18 @@ if [[ "$sleep_auth" == retained-dual* ]]; then
       [[ -s "$report/dual-redraw-wake-0.ppm" && -s "$report/dual-redraw-wake-1.ppm" ]]
     fi
   fi
+fi
+if [[ "$fresh_import" == enabled ]]; then
+  awk '
+    /^MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1$/ { callback=NR }
+    /^MELANIA_NATIVE_DUAL_WAKE_LOCAL_DMABUF_IMPORT=true formats=[1-9][0-9]*$/ { imports++; import_line=NR }
+    /^MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true$/ { revoked=NR }
+    END { exit !(callback && imports==1 && callback<import_line && import_line<revoked) }
+  ' "$report/serial.normalized.log" ||
+    { echo "Missing or out-of-order local DMA-BUF import after replay" >&2; exit 1; }
+else
+  ! grep -q '^MELANIA_NATIVE_DUAL_WAKE_LOCAL_DMABUF_IMPORT=' "$report/serial.normalized.log" ||
+    { echo "Unexpected fresh import outside the opted-in sleep fixture" >&2; exit 1; }
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
   { echo 'Guest kernel panicked' >&2; exit 1; }

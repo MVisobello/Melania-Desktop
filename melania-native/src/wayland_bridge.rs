@@ -7884,6 +7884,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_input=>true,
         _=>return Err("dual wake redraw requires the isolated right-role input proof".into()),
     };
+    let qemu_dual_fresh_import=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_redraw=>true,
+        _=>return Err("fresh dual-wake import requires the isolated authenticated redraw proof".into()),
+    };
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
@@ -8665,6 +8670,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                             if qemu_dual_redraw {
                                                 probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
                                                     &roles,eligible,redraw,1,b'T',"DUAL_REDRAW")?;
+                                            }
+                                            if qemu_dual_fresh_import {
+                                                // Exercise a new local texture after the authenticated
+                                                // redraw, with both fronts still owned and verified.
+                                                // This must not publish the protocol or retain a renderer.
+                                                if !eligible() || state.client_dmabuf_global.is_some() ||
+                                                    state.client_dmabuf_renderer.is_some() {
+                                                    return Err("fresh dual-wake import requires an unpublished verified scene".into());
+                                                }
+                                                let (importer,formats)=stage_wayland_dmabuf_importer(&owner,path,true,true)?;
+                                                drop(importer);
+                                                if !eligible() || state.client_dmabuf_global.is_some() ||
+                                                    state.client_dmabuf_renderer.is_some() {
+                                                    return Err("fresh dual-wake import disturbed the verified replay scope".into());
+                                                }
+                                                println!("MELANIA_NATIVE_DUAL_WAKE_LOCAL_DMABUF_IMPORT=true formats={}",formats.len());
                                             }
                                         }
                                         Ok(())
