@@ -1593,6 +1593,39 @@ pub fn with_qemu_secondary_output(
     let restored=(||->Result<(),Box<dyn Error>> {
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        // A narrowly opted-in preview may already have detached this exact
+        // secondary and restored the primary's original console. Replaying a
+        // second two-head detach would fail on a legitimately missing route.
+        // Confirm the original single console and every owned atomic binding,
+        // twice under the live seat. This is cleanup only: the inner result
+        // still governs whether the protocol/worker succeeded.
+        if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::args_os().nth(1).is_some_and(|a|a=="--experimental-wayland-seat") &&
+            card.get_connector(secondary,false)?.state()==connector::State::Disconnected {
+            let detached_console=||->Result<(),Box<dyn Error>> {
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                verify_lower(false)?;
+                if card.get_connector(secondary,false)?.state()!=connector::State::Disconnected ||
+                    get_property(card,secondary,b"CRTC_ID")?.1!=0 ||
+                    get_property(card,second,b"ACTIVE")?.1!=0 ||
+                    get_property(card,second,b"MODE_ID")?.1!=0 ||
+                    get_property(card,plane,b"CRTC_ID")?.1!=0 ||
+                    get_property(card,plane,b"FB_ID")?.1!=0 ||
+                    read_orientation(card,first)?!=crate::native_mode_preview::OutputOrientation::Normal {
+                    return Err("disconnected secondary or original console changed during final readback".into());
+                }
+                Ok(())
+            };
+            detached_console()?;
+            guard()?;
+            detached_console()?;
+            guard()?;
+            blobs.close()?;
+            println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SINGLE_CONSOLE_RESTORED survivor={} crtc={} fb={} removed={}",
+                u32::from(first.connector),u32::from(first.crtc),u32::from(first.original_fb),
+                u32::from(secondary));
+            return Ok(());
+        }
         // Never disable an unknown scanout, even after an inner failure.
         verify_lower(true)?;
         card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,detach.clone())?;
