@@ -22,7 +22,7 @@ QMP = load_sibling("qemu_monitor", "wake-qemu-native-sleep.py").qmp
 PHASE = {
     # Barrier ACK tokens are disjoint from the S3 test's B/D/S/T.
     "VISIBLE": ("visible", b"v"),
-    "PRECONFIRM": ("preconfirm", b"p"),
+    "PRECONFIRM": ("preconfirm", None),
     "POSTEXIT": ("after-exit", b"x"),
 }
 
@@ -71,8 +71,27 @@ def output_routes(lines, head_indices):
     return routes
 
 
+def preconfirm_challenge(lines, head_count):
+    challenge_prefix = ORACLE.PREFIX + "PRECONFIRM_CHALLENGE"
+    awaiting = "MELANIA_LOCK_PROBE_AWAITING_PRECONFIRM=true"
+    challenges = [(i, s) for i, s in enumerate(lines) if s.startswith(challenge_prefix)]
+    flips = [i for i, s in enumerate(lines) if s.startswith(ORACLE.PREFIX + "BLACK_FLIP ")]
+    if len(challenges) != 1 or lines.count(awaiting) != 1 or len(flips) != head_count:
+        raise ValueError("missing or duplicate pre-confirmation challenge evidence")
+    index, candidate = challenges[0]
+    match = re.fullmatch(rf"{challenge_prefix} nonce=({ORACLE.NONCE})", candidate)
+    if not match or not max(flips) < index < lines.index(awaiting):
+        raise ValueError("malformed or out-of-order pre-confirmation challenge")
+    if any(s.startswith((ORACLE.PREFIX + "LOCKED_", ORACLE.PREFIX + "PRECONFIRM_QMP_ACK",
+                         "MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT"))
+           for s in lines):
+        raise RuntimeError("LOCKED or ACK was reported before independent capture acknowledgement")
+    return bytes.fromhex(match[1])
+
+
 def capture(qmp, barrier, serial, report, stage, routes):
     phase, token = PHASE[stage]
+    nonce = preconfirm_challenge(read_serial(serial), len(routes)) if stage == "PRECONFIRM" else None
     for connector, (head, width, height) in routes.items():
         path = report / f"ordinary-lock-{phase}-{connector}.ppm"
         if path.exists() or path.is_symlink():
@@ -82,11 +101,10 @@ def capture(qmp, barrier, serial, report, stage, routes):
         valid = any(ORACLE.ppm_pixels(path, width, height))
         if valid != (stage == "VISIBLE"):
             raise ValueError(f"{path.name}: incorrect scanout for ordinary lock stage")
-    if stage == "PRECONFIRM" and any(
-        line.startswith(("MELANIA_LOCK_PROOF_LOCKED_", "MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT"))
-        for line in read_serial(serial)
-    ):
-        raise RuntimeError("LOCKED was reported before independent capture acknowledgement")
+    if nonce is not None:
+        if preconfirm_challenge(read_serial(serial), len(routes)) != nonce:
+            raise RuntimeError("pre-confirmation challenge changed during capture")
+        token = b"P" + nonce
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as transport:
         transport.settimeout(4)
         transport.connect(str(barrier))

@@ -15,6 +15,7 @@ OBSERVER_SPEC = importlib.util.spec_from_file_location(
 OBSERVER = importlib.util.module_from_spec(OBSERVER_SPEC)
 OBSERVER_SPEC.loader.exec_module(OBSERVER)
 
+NONCE = "7caf217aecc19d72b2473604138c5f6e"
 RECEIPTS = (
     "DISPOSABLE_ORDINARY_LOCK=true",
     "VISIBLE connector=41 crtc=40 fb=50 width=2 height=2",
@@ -22,7 +23,8 @@ RECEIPTS = (
     "LOCK_REQUEST locker=42 ordinary=43",
     "BLACK_FLIP connector=41 crtc=40 old_fb=50 fb=60",
     "BLACK_FLIP connector=49 crtc=48 old_fb=51 fb=61",
-    "PRECONFIRM_QMP_ACK=true",
+    f"PRECONFIRM_CHALLENGE nonce={NONCE}",
+    f"PRECONFIRM_QMP_ACK nonce={NONCE}",
     "LOCKED_SENT locker=42",
     "LOCKED_RECEIVED locker=42",
     "LOCKER_DIED locker=42",
@@ -33,6 +35,12 @@ RECEIPTS = (
     "POSTEXIT_QMP_ACK=true",
     "EXIT=0",
 )
+
+
+def preconfirm_serial():
+    return [ORACLE.PREFIX + row for row in RECEIPTS[4:7]] + [
+        "MELANIA_LOCK_PROBE_AWAITING_PRECONFIRM=true",
+    ]
 
 
 class OrdinaryLockReceipts(unittest.TestCase):
@@ -56,6 +64,62 @@ class OrdinaryLockReceipts(unittest.TestCase):
     def test_exact_two_head_sequence(self):
         ORACLE.verify(self.report, 2)
 
+    def test_static_or_replayed_ack_is_rejected(self):
+        for ack in ("PRECONFIRM_QMP_ACK=true", "PRECONFIRM_QMP_ACK nonce=" + "a" * 32):
+            self.write(RECEIPTS[:7] + (ack,) + RECEIPTS[8:])
+            with self.assertRaises(ValueError):
+                ORACLE.verify(self.report, 2)
+
+    def test_host_rejects_malformed_duplicate_late_or_already_acked_challenge(self):
+        rows = preconfirm_serial()
+        self.assertEqual(OBSERVER.preconfirm_challenge(rows, 2), bytes.fromhex(NONCE))
+        for bad in (rows[:2] + [rows[-1], rows[-2]], rows[:-1] + rows[-2:],
+                    rows[:2] + [rows[2].replace(NONCE, "0" * 32), rows[3]]):
+            with self.assertRaises(ValueError):
+                OBSERVER.preconfirm_challenge(bad, 2)
+        for ack in ("PRECONFIRM_QMP_ACK=true", RECEIPTS[7]):
+            with self.assertRaises(RuntimeError):
+                OBSERVER.preconfirm_challenge(rows + [ORACLE.PREFIX + ack], 2)
+
+    def test_host_echoes_exact_nonce_only_after_both_real_capture_requests(self):
+        serial = self.report / "serial.log"
+        serial.write_text("\n".join(preconfirm_serial()) + "\n")
+        events = []
+        for connector in (41, 49):
+            (self.report / f"ordinary-lock-preconfirm-{connector}.ppm").unlink()
+
+        def mock_qmp(qmp, verb, args):
+            self.assertEqual(verb, "screendump")
+            events.append(args["head"])
+            Path(args["filename"]).write_bytes(b"P6\n2 2\n255\n" + bytes(12))
+
+        with patch.object(OBSERVER, "QMP", side_effect=mock_qmp), \
+                patch.object(OBSERVER.socket, "socket") as barrier:
+            wire = barrier.return_value.__enter__.return_value
+            wire.sendall.side_effect = events.append
+            OBSERVER.capture(self.report / "qmp", self.report / "barrier", serial,
+                             self.report, "PRECONFIRM", {41: (0, 2, 2), 49: (1, 2, 2)})
+            self.assertEqual(events, [0, 1, b"P" + bytes.fromhex(NONCE)])
+
+    def test_challenge_replaced_while_qmp_captures_is_not_echoed(self):
+        serial = self.report / "serial.log"
+        rows = preconfirm_serial()
+        serial.write_text("\n".join(rows) + "\n")
+        for connector in (41, 49):
+            (self.report / f"ordinary-lock-preconfirm-{connector}.ppm").unlink()
+
+        def mock_qmp(qmp, verb, args):
+            Path(args["filename"]).write_bytes(b"P6\n2 2\n255\n" + bytes(12))
+            if args["head"] == 1:
+                serial.write_text("\n".join(line.replace(NONCE, "4" * 32) for line in rows) + "\n")
+
+        with patch.object(OBSERVER, "QMP", side_effect=mock_qmp), \
+                patch.object(OBSERVER.socket, "socket") as barrier:
+            with self.assertRaisesRegex(RuntimeError, "changed during capture"):
+                OBSERVER.capture(self.report / "qmp", self.report / "barrier", serial,
+                                 self.report, "PRECONFIRM", {41: (0, 2, 2), 49: (1, 2, 2)})
+            barrier.assert_not_called()
+
     def test_each_receipt_is_required(self):
         for i in range(len(RECEIPTS)):
             with self.subTest(missing=RECEIPTS[i]):
@@ -65,8 +129,8 @@ class OrdinaryLockReceipts(unittest.TestCase):
 
     def test_duplicate_trailing_and_premature_locked_are_rejected(self):
         early = list(RECEIPTS)
-        early[6], early[7] = early[7], early[6]
-        for rows in (early, RECEIPTS + (RECEIPTS[7],), RECEIPTS[:9] + RECEIPTS[8:]):
+        early[7], early[8] = early[8], early[7]
+        for rows in (early, RECEIPTS + (RECEIPTS[8],), RECEIPTS[:10] + RECEIPTS[9:]):
             self.write(rows)
             with self.assertRaises(ValueError):
                 ORACLE.verify(self.report, 2)
@@ -75,10 +139,10 @@ class OrdinaryLockReceipts(unittest.TestCase):
         for i, forged in (
             (4, "BLACK_FLIP connector=41 crtc=48 old_fb=50 fb=60"),
             (4, "BLACK_FLIP connector=41 crtc=40 old_fb=50 fb=51"),
-            (12, "AFTER_EXIT connector=49 crtc=48 fb=60"),
-            (12, "AFTER_EXIT connector=41 crtc=40 fb=60"),
-            (11, "INPUT_BLOCKED ordinary=42 key=1 click=1"),
-            (9, "LOCKER_DIED locker=43"),
+            (13, "AFTER_EXIT connector=49 crtc=48 fb=60"),
+            (13, "AFTER_EXIT connector=41 crtc=40 fb=60"),
+            (12, "INPUT_BLOCKED ordinary=42 key=1 click=1"),
+            (10, "LOCKER_DIED locker=43"),
         ):
             with self.subTest(forged=forged):
                 self.write(RECEIPTS[:i] + (forged,) + RECEIPTS[i+1:])
@@ -109,7 +173,7 @@ class OrdinaryLockReceipts(unittest.TestCase):
 
     def test_observer_will_not_ack_if_locked_is_already_reported(self):
         serial = self.report / "serial.log"
-        serial.write_text(ORACLE.PREFIX + RECEIPTS[7] + "\n")
+        serial.write_text("\n".join(preconfirm_serial() + [ORACLE.PREFIX + RECEIPTS[8]]) + "\n")
         for connector in (41, 49):
             (self.report / f"ordinary-lock-preconfirm-{connector}.ppm").unlink()
 

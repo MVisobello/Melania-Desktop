@@ -13,6 +13,7 @@ PREFIX = "MELANIA_LOCK_PROOF_"
 MAX_LOG = 4 * 1024 * 1024
 MAX_SIDE = 4096
 MAX_HEADS = 2
+NONCE = r"(?!0{32})[0-9a-f]{32}"
 
 
 def read_bounded(path, limit):
@@ -40,7 +41,7 @@ class Receipts:
             raise ValueError("too many ordinary-lock receipts")
         self.index = 0
 
-    def next(self, pattern):
+    def match(self, pattern):
         if self.index == len(self.lines):
             raise ValueError(f"missing receipt: {pattern}")
         actual = self.lines[self.index]
@@ -48,7 +49,10 @@ class Receipts:
         match = re.fullmatch(pattern, actual)
         if not match:
             raise ValueError(f"expected {pattern}, observed {actual}")
-        return tuple(map(int, match.groups()))
+        return match
+
+    def next(self, pattern):
+        return tuple(map(int, self.match(pattern).groups()))
 
     def finish(self):
         if self.index != len(self.lines):
@@ -89,7 +93,8 @@ def verify(report, expected_heads):
             raise ValueError("black flip did not prove a distinct fresh front")
         frames.add(front)
         black_frames[conn] = (crtc, front)
-    r.next(r"PRECONFIRM_QMP_ACK=true")
+    nonce = r.match(rf"PRECONFIRM_CHALLENGE nonce=({NONCE})")[1]
+    r.next(rf"PRECONFIRM_QMP_ACK nonce={nonce}")
     for conn, (_, _, w, h) in heads.items():
         if any(ppm_pixels(report / f"ordinary-lock-preconfirm-{conn}.ppm", w, h)):
             raise ValueError("a pre-confirmation head was not all black")
