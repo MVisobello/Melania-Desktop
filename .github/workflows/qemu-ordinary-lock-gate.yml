@@ -6,6 +6,7 @@ on:
       - 'probe/lock/ordinary-virtio/**'
       - 'probe/lock/ordinary-optics/**'
       - 'probe/lock/ordinary-role-vm/**'
+      - 'probe/lock/ordinary-held-vm/**'
 permissions:
   contents: read
 jobs:
@@ -89,7 +90,11 @@ jobs:
           cargo check -p melania-native --lib --bin melania-native
           python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v
   role-optics:
-    if: startsWith(github.ref_name, 'probe/lock/ordinary-role-vm/')
+    if: startsWith(github.ref_name, 'probe/lock/ordinary-role-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/')
+    strategy:
+      fail-fast: false
+      matrix:
+        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/') && fromJSON('["refusal", "held"]') || fromJSON('["refusal"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     permissions:
@@ -112,9 +117,10 @@ jobs:
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage ovmf
           cargo build -p melania-native --bin melania-native --bin qemu-lock-wire-client
-      - name: Observe actual optical fronts for the real Wayland role and verify refusal
+      - name: Observe actual optical fronts for the real Wayland role (${{ matrix.plan }})
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_LOCK_ROLE_VM_PLAN: ${{ matrix.plan }}
         run: |
           set -euo pipefail
           mkdir -p reports/ordinary-lock-role
@@ -123,5 +129,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ordinary-lock-role-optics
+          name: ordinary-lock-role-optics-${{ matrix.plan }}
           path: reports/ordinary-lock-role/

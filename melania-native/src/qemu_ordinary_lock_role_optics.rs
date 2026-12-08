@@ -1,11 +1,13 @@
-//! First real ordinary lock role/optics fixture. No LOCKED or unlock.
+//! Disposable ordinary-lock optical evidence. This module cannot unlock.
 use super::qemu_ordinary_lock_echo::EchoChannel;
 use melania_native::native_gbm_scanout::{qemu_ordinary_lock_optics,QemuOrdinaryLockOpticalFront};
 use std::{error::Error,io::{Read,Write},os::fd::OwnedFd,time::Instant};
 
 /// Observe the same actual singleton route before/after a held black flip.
 /// The deadline is inherited from the real trusted Wayland lock request.
-pub(super) fn observe(fd:OwnedFd,live:&dyn Fn()->bool,deadline:Instant)
+pub(super) fn observe(fd:OwnedFd,live:&dyn Fn()->bool,deadline:Instant,
+    mut observed:impl FnMut(QemuOrdinaryLockOpticalFront,&dyn Fn()->Result<(),Box<dyn Error>>, [u8;16], Option<[u8;16]>)
+        ->Result<(),Box<dyn Error>>)
     ->Result<(),Box<dyn Error>>
 {
     let mut previous:Option<QemuOrdinaryLockOpticalFront>=None;
@@ -28,26 +30,42 @@ pub(super) fn observe(fd:OwnedFd,live:&dyn Fn()->bool,deadline:Instant)
             }
             "black"
         };
-        let echo=EchoChannel::open_private()?;
-        let mut nonce=[0u8;16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-        if nonce==[0;16] || previous_nonce==Some(nonce) {
-            return Err("invalid or reused ordinary-lock optics nonce".into());
-        }
-        let challenge=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
-        println!("MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_AWAITING phase={marker} connector={} crtc={} old_fb={} fb={} nonce={challenge}",
-            front.connector,front.crtc,front.previous_fb,front.fb);
-        std::io::stdout().flush()?;
-        let receipt=echo.receive(nonce,deadline)?;
-        verify()?;
-        if receipt.into_nonce()!=nonce || Instant::now()>=deadline {
-            return Err("ordinary lock optics QMP receipt did not match".into());
-        }
-        println!("MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_RECEIVED={marker}");
+        let nonce=fresh_nonce(&previous_nonce.into_iter().collect::<Vec<_>>())?;
+        observed(front,verify,nonce,None)?;
+        let receipt=exchange(front,marker,nonce,deadline,verify)?;
+        observed(front,verify,nonce,Some(receipt))?;
         previous_nonce=Some(nonce);
         if front.black {black_seen=true;} else {previous=Some(front);}
         Ok(())
     })?;
     if !black_seen {return Err("ordinary lock optics lacked black capture".into());}
     Ok(())
+}
+
+
+pub(super) fn fresh_nonce(previous:&[[u8;16]])->Result<[u8;16],Box<dyn Error>> {
+    let mut nonce=[0u8;16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    if nonce==[0;16] || previous.contains(&nonce) {
+        return Err("invalid or reused ordinary-lock optics nonce".into());
+    }
+    Ok(nonce)
+}
+
+pub(super) fn exchange(front:QemuOrdinaryLockOpticalFront,marker:&str,nonce:[u8;16],deadline:Instant,
+    verify:&dyn Fn()->Result<(),Box<dyn Error>>)->Result<[u8;16],Box<dyn Error>>
+{
+    verify()?;
+    let echo=EchoChannel::open_private()?;
+    let challenge=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+    println!("MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_AWAITING phase={marker} connector={} crtc={} old_fb={} fb={} nonce={challenge}",
+        front.connector,front.crtc,front.previous_fb,front.fb);
+    std::io::stdout().flush()?;
+    let receipt=echo.receive(nonce,deadline)?.into_nonce();
+    verify()?;
+    if receipt!=nonce || Instant::now()>=deadline {
+        return Err("ordinary lock optics QMP receipt did not match".into());
+    }
+    println!("MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_RECEIVED={marker}");
+    Ok(receipt)
 }

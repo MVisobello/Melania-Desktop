@@ -25,7 +25,13 @@ class LockWire(unittest.TestCase):
         self.assertIn('self.output.owns(&output)',handler)
         self.assertIn('surface.with_pending_state',handler)
         self.assertNotIn('confirmation.lock()',handler)
-        self.assertNotIn('confirm_outputs_covered(',BRIDGE)
+        self.assertNotIn('confirm_outputs_covered(',handler)
+        headless=BRIDGE.split("if !lock_wire_held {return Ok(());}",1)[0]
+        refusal=BRIDGE.split("owner.release()?;\n                result?;",1)[1].split(
+            "if state.lock_wire_pending.is_some()&&",1)[0]
+        self.assertNotIn('confirm_outputs_covered(',headless)
+        self.assertNotIn('locker.lock()',refusal)
+        self.assertIn('state.lock_wire_pending.take();',refusal)
         self.assertIn('self.lock_wire_pending.take()',BRIDGE)
         self.assertIn('metadata.width==1280&&metadata.height==800',BRIDGE)
         self.assertIn('r.ack_configure(serial)',CLIENT)
