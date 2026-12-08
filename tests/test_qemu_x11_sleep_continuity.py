@@ -206,3 +206,21 @@ class X11SleepContinuity(unittest.TestCase):
                         else:
                             capture()
                             socket.assert_called_once()
+
+class X11FreshKmsPixels(unittest.TestCase):
+    def test_exact_green_only_inside_original_right_window(self):
+        import runpy
+        verify = runpy.run_path(str(ROOT / "scripts/wake-qemu-native-sleep.py"))["require_x11_fresh_right"]
+        header = b"P6\n1024 768\n255\n"
+        bg = bytes((20,31,46))
+        red = bytes((214,59,36))
+        green = bytes((94,201,88))
+        def make_frame(color):
+            row = bg * 1024
+            region = bg * 650 + color * 280 + bg * 94
+            return header + row * 190 + region * 180 + row * 398
+        prior, fresh = make_frame(red), make_frame(green)
+        verify(prior, fresh)
+        for malformed in (prior, fresh[:-1], fresh[:-1] + b"\x00"):
+            with self.assertRaises(ValueError):
+                verify(prior, malformed)

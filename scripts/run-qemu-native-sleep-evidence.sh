@@ -23,7 +23,7 @@ esac
 x11_identity="${MELANIA_QEMU_SLEEP_X11_IDENTITY:-disabled}"
 x11_replay="${MELANIA_QEMU_SLEEP_X11_REPLAY:-disabled}"
 case "$x11_replay:$x11_identity:$sleep_auth:$source_mode:$guest_image:$fresh_import" in
-  disabled:disabled:*|disabled:enabled:retained-dual-pam:bridge:forky:disabled|enabled:enabled:retained-dual-replay:bridge:forky:disabled) ;;
+  disabled:disabled:*|disabled:enabled:retained-dual-pam:bridge:forky:disabled|enabled:enabled:retained-dual-replay:bridge:forky:disabled|redraw:enabled:retained-dual-replay:bridge:forky:disabled) ;;
   *) echo "X11 identity/replay requires the isolated Forky dual-PAM fixture without input" >&2; exit 78;;
 esac
 qmp_flags=()
@@ -70,7 +70,8 @@ if [[ "$x11_identity" == enabled ]]; then
   gtk="$root/target/debug/melania-qemu-x11-sleep-gtk"
   [[ -x "$gtk" ]] || { echo "Build the real GTK/X11 identity fixture first" >&2; exit 78; }
   qmp_flags+=(--require-dual-x11-identity)
-  [[ "$x11_replay" != enabled ]] || qmp_flags+=(--require-dual-x11-replay)
+  [[ "$x11_replay" == disabled ]] || qmp_flags+=(--require-dual-x11-replay)
+  [[ "$x11_replay" != redraw ]] || qmp_flags+=(--require-dual-x11-redraw)
 fi
 [[ -x "$binary" ]] || { echo "Build the $source_mode sleep probe first" >&2; exit 78; }
 report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-system-sleep-$source_mode}"
@@ -118,7 +119,10 @@ case "$guest_image" in
     ;;
   *) echo 'Unknown disposable guest image' >&2; exit 78 ;;
 esac
-if [[ "$sleep_auth" == authenticated ]]; then
+if [[ "$x11_replay" == redraw ]]; then
+  vm_options+=(-device qemu-xhci,id=wake-usb
+               -device usb-kbd,bus=wake-usb.0 -device usb-tablet,bus=wake-usb.0)
+elif [[ "$sleep_auth" == authenticated ]]; then
   vm_options+=(-device qemu-xhci,id=wake-usb
                -device usb-kbd,bus=wake-usb.0 -device usb-tablet,bus=wake-usb.0)
   qmp_flags+=(--require-input)
@@ -194,10 +198,10 @@ esac
 x11_identity="$(cat /mnt/melania-native-sleep/sleep-x11-identity)"
 x11_replay="$(cat /mnt/melania-native-sleep/sleep-x11-replay)"
 case "$x11_replay:$x11_identity:$sleep_auth:$source_mode:$fresh_import" in
-  disabled:disabled:*|disabled:enabled:retained-dual-pam:bridge:disabled|enabled:enabled:retained-dual-replay:bridge:disabled) ;;
+  disabled:disabled:*|disabled:enabled:retained-dual-pam:bridge:disabled|enabled:enabled:retained-dual-replay:bridge:disabled|redraw:enabled:retained-dual-replay:bridge:disabled) ;;
   *) fail invalid_x11_identity_fixture ;;
 esac
-unset MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY MELANIA_NATIVE_QEMU_X11_SLEEP_REPLAY
+unset MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY MELANIA_NATIVE_QEMU_X11_SLEEP_REPLAY MELANIA_NATIVE_QEMU_X11_SLEEP_REDRAW
 unset MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT
 case "$sleep_auth" in disabled|authenticated|retained-dual|retained-dual-pam|retained-dual-replay|retained-dual-input|retained-dual-redraw) ;; *) fail invalid_wake_fixture ;; esac
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
@@ -272,9 +276,10 @@ if [[ "$source_mode" == bridge ]]; then
       install -m 0555 /mnt/melania-native-sleep/gtk-client "$fixture/gtk-client"
       (cd "$fixture" && sha256sum -c --strict gtk.manifest) || fail x11_gtk_payload_mismatch
       export MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY=YES_DISPOSABLE_QEMU
-      if [[ "$x11_replay" == enabled ]]; then
+      if [[ "$x11_replay" != disabled ]]; then
         export MELANIA_NATIVE_QEMU_X11_SLEEP_REPLAY=YES_DISPOSABLE_QEMU
       fi
+      [[ "$x11_replay" != redraw ]] || export MELANIA_NATIVE_QEMU_X11_SLEEP_REDRAW=YES_DISPOSABLE_QEMU
       export MELANIA_NATIVE_XWAYLAND=YES_QEMU_VM MELANIA_NATIVE_PERSISTENT_GPU_RESIZE=YES_QEMU_VM
     fi
   fi
@@ -423,7 +428,17 @@ awk 'NR==1 && /PM: suspend entry \(deep\)$/ {entered=1}
   fail no_matching_suspend_resume
 sed 's/^/MELANIA_QEMU_KERNEL_PM_RECEIPT=/' "$work/kernel-sleep.log" > /dev/ttyS0
 if [[ "$source_mode" == bridge && "$x11_identity" == enabled ]]; then
-  ! grep -Eq '^MELANIA_QEMU_X11_CONTINUITY_(AFTER |FAIL=)' "$work/x11.log" || fail unexpected_x11_input
+  if [[ "$x11_replay" == redraw ]]; then
+    ! grep -Eq '^MELANIA_QEMU_X11_CONTINUITY_FAIL=' "$work/x11.log" || fail x11_original_roundtrip_failed
+    gtk_before="$(sed -n 's/^MELANIA_QEMU_X11_CONTINUITY_BEFORE //p' "$work/x11.log")"
+    gtk_after="$(sed -n 's/^MELANIA_QEMU_X11_CONTINUITY_AFTER //p' "$work/x11.log")"
+    [[ -n "$gtk_before" && "$gtk_before" == "$gtk_after" ]] || fail x11_original_f9_roundtrip_missing
+    [[ "$(grep -Ec '^MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true protocol_callback=(true|false)$' "$work/clock.log")" == 1 ]] || fail x11_f9_kms_receipt_missing
+    ! grep -Eq '^MELANIA_QEMU_CLIP_(X11|WAYLAND)_(COPY|PASTE)' "$work/x11.log" "$work/client.log" || fail x11_unexpected_clipboard
+    log 'MELANIA_QEMU_X11_RIGHT_ORIGINAL_GTK_F9_ROUNDTRIP=true'
+  else
+    ! grep -Eq '^MELANIA_QEMU_X11_CONTINUITY_(AFTER |FAIL=)' "$work/x11.log" || fail unexpected_x11_input
+  fi
   before="$(sed -n 's/^MELANIA_NATIVE_X11_SLEEP_BEFORE //p' "$work/clock.log")"
   after="$(sed -n 's/^MELANIA_NATIVE_X11_SLEEP_AFTER //p' "$work/clock.log")"
   [[ -n "$before" && "$before" == "$after" ]] || fail x11_sleep_identity_changed
@@ -610,12 +625,17 @@ if [[ "$sleep_auth" == retained-dual* ]]; then
     fi
   fi
 fi
-if [[ "$x11_replay" == enabled ]]; then
+if [[ "$x11_replay" != disabled ]]; then
   grep -Fqx 'MELANIA_QEMU_X11_PRESLEEP_QMP_CAPTURE_CONFIRMED=true' "$report/qmp-wake.log"
   grep -Fqx 'MELANIA_QEMU_X11_RETAINED_PIXELS_BOTH_HEADS_UNCHANGED=true' "$report/qmp-wake.log"
   for head in 0 1; do
     cmp "$report/x11-presleep-$head.ppm" "$report/dual-scene-wake-$head.ppm"
   done
+fi
+if [[ "$x11_replay" == redraw ]]; then
+  grep -Fqx 'MELANIA_QEMU_X11_RIGHT_ORIGINAL_GTK_F9_ROUNDTRIP=true' "$report/serial.normalized.log"
+  grep -Fqx 'MELANIA_QEMU_DUAL_REPLAY_REAL_USB_INPUT=true' "$report/qmp-wake.log"
+  grep -Fqx 'MELANIA_QEMU_X11_FRESH_RIGHT_AND_UNCHANGED_LEFT=true' "$report/qmp-wake.log"
 fi
 if [[ "$fresh_import" == enabled ]]; then
   awk '

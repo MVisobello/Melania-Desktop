@@ -4,6 +4,7 @@ on:
     branches:
       - 'probe/x11-s3-identity/**'
       - 'probe/x11-s3-replay/**'
+      - 'probe/x11-s3-redraw/**'
 permissions:
   contents: read
 jobs:
@@ -73,9 +74,9 @@ jobs:
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/x11-sleep-identity
           MELANIA_QEMU_SLEEP_SOURCE: bridge
           MELANIA_QEMU_SLEEP_IMAGE: forky
-          MELANIA_QEMU_SLEEP_AUTH: ${{ startsWith(github.ref_name, 'probe/x11-s3-replay/') && 'retained-dual-replay' || 'retained-dual-pam' }}
+          MELANIA_QEMU_SLEEP_AUTH: ${{ (startsWith(github.ref_name, 'probe/x11-s3-replay/') || startsWith(github.ref_name, 'probe/x11-s3-redraw/')) && 'retained-dual-replay' || 'retained-dual-pam' }}
           MELANIA_QEMU_SLEEP_X11_IDENTITY: enabled
-          MELANIA_QEMU_SLEEP_X11_REPLAY: ${{ startsWith(github.ref_name, 'probe/x11-s3-replay/') && 'enabled' || 'disabled' }}
+          MELANIA_QEMU_SLEEP_X11_REPLAY: ${{ startsWith(github.ref_name, 'probe/x11-s3-redraw/') && 'redraw' || startsWith(github.ref_name, 'probe/x11-s3-replay/') && 'enabled' || 'disabled' }}
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - uses: actions/upload-artifact@v4
         if: always()

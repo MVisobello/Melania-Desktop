@@ -84,8 +84,20 @@ impl Identity {
 // Only the dedicated GTK fixture paints this deterministic full-color
 // window. The independent dual-head QMP capture still proves scanout.
 pub(super) fn original_gtk_paint(source:&melania_native::owned_shm::RetainedShmPixels)->bool {
+    gtk_paint(source,[36,59,214])
+}
+
+pub(super) fn original_gtk_wake_paint(source:&melania_native::owned_shm::RetainedShmPixels)->bool {
+    gtk_paint(source,[88,201,94])
+}
+
+fn gtk_paint(source:&melania_native::owned_shm::RetainedShmPixels,bgr:[u8;3])->bool {
     source.dimensions()==(280,180) && [(70,45),(140,90),(210,135)].into_iter().all(|(x,y)|{
         let pixel=4*(y*280+x);
-        source.bytes().get(pixel..pixel+3)==Some(&[36,59,214][..])
+        source.bytes().get(pixel..pixel+3)==Some(&bgr[..])
     })
+}
+
+pub(super) fn matches_optional(state:&BridgeState,expected:Option<&Identity>)->bool {
+    expected.is_none_or(|pin|capture(state).as_ref().is_ok_and(|actual|actual==pin))
 }
