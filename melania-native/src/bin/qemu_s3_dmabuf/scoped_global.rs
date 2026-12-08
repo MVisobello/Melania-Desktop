@@ -24,7 +24,7 @@ impl RetainedPeer {
     }
 
     pub(crate) fn accepts_import(&self, client: &Client) -> bool {
-        client.id() == self.id && self.surface.client().is_some_and(|owner| owner.id() == self.id)
+        self.surface.is_alive() && client.id() == self.id && self.surface.client().is_some_and(|owner| owner.id() == self.id)
     }
 
     pub(crate) fn accepts_commit(&self, client: &Client, surface: &WlSurface) -> bool {

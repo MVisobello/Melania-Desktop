@@ -25,10 +25,18 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
+          # This repository does not track a workspace Cargo.lock. Resolve
+          # once, preserve the concrete lock, then enforce it for every test.
+          cargo generate-lockfile
+          sha256sum Cargo.lock | tee cargo-lock.sha256
           env -u MELANIA_QEMU_S3_DMABUF_CLIENT cargo test --locked -p melania-native --bin qemu-s3-dmabuf-compile
+          sha256sum -c cargo-lock.sha256
           python3 -m unittest discover -s tests -p test_qemu_s3_client_dmabuf_evidence.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: isolated-s3-client-dmabuf-compile-receipt
-          path: checkout-sha.txt
+          path: |
+            checkout-sha.txt
+            cargo-lock.sha256
+            Cargo.lock
