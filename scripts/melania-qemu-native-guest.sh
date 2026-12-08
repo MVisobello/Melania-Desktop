@@ -2170,7 +2170,7 @@ run_native_xdg_multihead_shm_probe() (
       [[ "$(cat /sys/class/drm/card0-Virtual-2/status)" == disconnected ]] ||
         fatal 'preview_unplug_secondary_no_longer_disconnected'
       grep -Eq '^MELANIA_QEMU_PREVIEW_UNPLUG_DECISION=(rejected|endpoint-closed)$' "$dir/mode-control.log" &&
-        grep -Eq '(^MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED=Changed$|live roundtrip output inventory changed)' "$dir/server.log" &&
+        grep -Eq '(^MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED=Changed$|live roundtrip output inventory changed|^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY )' "$dir/server.log" &&
         grep -Fqx 'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true' "$dir/server.log" ||
         fatal 'preview_unplug_topology_loss_or_lease_release_not_confirmed'
       if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(KEEP_ADOPTED_CRTCS|LIVE_MODE_RESTORED_CRTCS|LIVE_MODE_RESTORE_COHORT|LIVE_MODE_(TIMEOUT|MANUAL_REVERT)_MS|PINNED_CONSOLE_RESTORED)=' "$dir/server.log"; then
@@ -2191,8 +2191,13 @@ run_native_xdg_multihead_shm_probe() (
               $4!~/^fb=[0-9]+$/ || $4==fb || $5!=removed ||
               $6!="size=1280x800" || $7!="refresh_millihz=74994" ||
               $8!~/^vblank=[0-9]+$/) exit 1
+          vblank=$8
         }
-        END {if (pinned!=1 || tested!=1 || done!=1 || restored!=1) exit 1}
+        /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY / {
+          if (restored!=1 || ++typed!=1 || NF!=4 || $2!=connector ||
+              $3!=removed || $4!=vblank) exit 1
+        }
+        END {if (pinned!=1 || tested!=1 || done!=1 || restored!=1 || typed!=1) exit 1}
       ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_survivor_restore_missing'
       report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
       return 0

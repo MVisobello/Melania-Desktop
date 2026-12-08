@@ -1015,6 +1015,11 @@ fn preflight_qemu_live_scene<'card>(
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true");
                 Ok(())
             }) {
+            if let Some(withdrawal)=error.downcast_ref::<crate::native_atomic_output_test::LivePreviewWithdrawal>() {
+                println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY survivor={} removed={} vblank={}",
+                    u32::from(withdrawal.survivor.connector),u32::from(withdrawal.withdrawn.connector),
+                    withdrawal.restored_vblank);
+            }
             // Dropping a framebuffer still scanned out can issue RMFB
             // and disable that CRTC. On uncertain ownership, don't let
             // the disposable fixture remove its candidates while this

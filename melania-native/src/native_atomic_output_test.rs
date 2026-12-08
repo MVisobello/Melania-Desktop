@@ -565,14 +565,35 @@ impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
     }
 }
 
-/// Read-only classification of an interrupted preview. Establish what
-/// remains scanned before any future code attempts to transfer resources.
-/// A missing route alone never authorizes framebuffer removal.
+/// One exact KMS-side termination of a two-head preview. This is not
+/// authority to publish Wayland state or release any candidate BO: the
+/// consumer must still bind the receipt to its live seat and verify a
+/// fresh surviving-head flip from the original client scene.
+#[derive(Debug)]
+pub(crate) struct LivePreviewWithdrawal {
+    pub(crate) survivor: ActiveOutputRoute,
+    pub(crate) withdrawn: ActiveOutputRoute,
+    pub(crate) restored_mode: Mode,
+    pub(crate) restored_vblank: u32,
+}
+impl std::fmt::Display for LivePreviewWithdrawal {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        let (width,height)=self.restored_mode.size();
+        write!(f,"isolated preview lost connector {}; survivor {} restored to {}x{} at event {}",
+            u32::from(self.withdrawn.connector),u32::from(self.survivor.connector),
+            width,height,self.restored_vblank)
+    }
+}
+impl Error for LivePreviewWithdrawal {}
+
+/// Classify a missing route and optionally perform the tightly guarded
+/// physical detach and KMS rollback. Observing absence or TEST_ONLY
+/// success alone does not produce a withdrawal receipt.
 fn observe_preview_connector_loss(
     card:&DrmDeviceFd,pinned:&QemuPairedModeBaseline,
     expected:&native_output_topology::NativeOutputTopology,
     timings:&[native_output_topology::ActiveOutputTiming<Mode>],
-)->Result<(),Box<dyn Error>> {
+)->Result<Option<LivePreviewWithdrawal>,Box<dyn Error>> {
     use native_output_topology::{inspect_stable_active_outputs_with_timings,verify_single_preview_survivor};
     let read=||->Result<_,Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -633,7 +654,7 @@ fn observe_preview_connector_loss(
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_READBACK survivor={} crtc={} fb={} removed={} route={}",
         u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
         u32::from(gone.connector),if *retained {"retained"} else {"detached"});
-    if !*retained {return Ok(());}
+    if !*retained {return Ok(None);}
     let [plane]=attached.as_slice() else {return Err("lost head lacks its pinned primary plane".into());};
     // Prepare recovery without touching the still-visible scanout.
     // The QEMU trial covers only the proved, disconnected cohort.
@@ -655,7 +676,7 @@ fn observe_preview_connector_loss(
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_DETACH_TEST_ONLY survivor={} fb={} removed={}",
         u32::from(survivor.connector),u32::from(survivor.original_fb),u32::from(gone.connector));
     match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref() {
-        Err(std::env::VarError::NotPresent)=>return Ok(()),
+        Err(std::env::VarError::NotPresent)=>return Ok(None),
         Ok("YES_DISPOSABLE_QEMU")
             if std::env::args_os().nth(1).is_some_and(|a|a=="--experimental-wayland-seat")=>{},
         _=>return Err("preview detach requires the guarded QEMU Wayland seat".into()),
@@ -723,7 +744,9 @@ fn observe_preview_connector_loss(
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SURVIVOR_RESTORED survivor={} crtc={} fb={} removed={} size={}x{} refresh_millihz={} vblank={}",
         u32::from(stable.connector),u32::from(stable.crtc),u32::from(stable.original_fb),
         u32::from(gone.connector),key.width,key.height,key.refresh_millihz,vblank);
-    Ok(())
+    Ok(Some(LivePreviewWithdrawal{
+        survivor:*stable,withdrawn:*gone,restored_mode:old.mode,restored_vblank:vblank,
+    }))
 }
 
 /// Run one real candidate-and-restore transaction while the isolated
@@ -775,6 +798,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
     if !change.validates(selected_connector,picked.route.original_fb,picked.owned_framebuffer,before,&selected_mode) {
         return Err("live roundtrip lacks a valid timing change or verified software rotation front".into());
     }
+    let withdrawn=std::cell::RefCell::new(None);
     let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool|
         ->Result<Vec<ActiveTarget>,Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -804,7 +828,8 @@ pub(crate) fn qemu_live_scene_roundtrip(
                     })();
                     match expected.and_then(|(routes,timings)|
                         observe_preview_connector_loss(card,&pinned,&routes,&timings)) {
-                        Ok(())=>{},
+                        Ok(Some(receipt))=>{withdrawn.replace(Some(receipt));},
+                        Ok(None)=>{},
                         Err(error)=>println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_UNCLASSIFIED={error}"),
                     }
                 }
@@ -886,6 +911,13 @@ pub(crate) fn qemu_live_scene_roundtrip(
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_{cause}_MS={}",visible.elapsed().as_millis());
         Ok(())
     })();
+    if let Some(receipt)=withdrawn.borrow_mut().take() {
+        // Do not run paired cleanup over a proved single-head topology.
+        // The worker still treats this as terminal until it can stage
+        // the surviving scene and prove fresh scanout before publishing.
+        guard()?;
+        return Err(Box::new(receipt));
+    }
     if work.is_err() {
         // An event can fail after commit. If the lease is still ours and
         // both candidate heads match exactly, restore both together even
