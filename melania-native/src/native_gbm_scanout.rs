@@ -623,13 +623,66 @@ pub fn qemu_timed_mode_preview(
     Ok(())
 }
 
+/// Read-only observation of one actual, bounded VirtIO head. The caller
+/// must neither unlock nor publish a session lock solely from this receipt.
+#[derive(Clone, Copy, Debug)]
+pub struct QemuOrdinaryLockOpticalFront {
+    pub connector: u32,
+    pub encoder: u32,
+    pub crtc: u32,
+    pub previous_fb: u32,
+    pub fb: u32,
+    pub mode: drm::control::Mode,
+    pub position: (u32,u32),
+    pub black: bool,
+}
+
+pub type OrdinaryOpticsObserver<'a> = dyn FnMut(
+    QemuOrdinaryLockOpticalFront,
+    &dyn Fn()->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> + 'a;
+
+/// On the isolated dedicated QEMU VT, observe the known visible precursor
+/// and the first verified black flip before restoring the original console.
+/// The borrowed verifier is valid only while this presenter owns its BOs
+/// and must be used after waiting on external evidence. No Wayland lock
+/// request or authentication is performed by this render helper.
+pub fn qemu_ordinary_lock_optics(
+    card_fd:OwnedFd,
+    lease_live:&dyn Fn()->bool,
+    observe:&mut OrdinaryOpticsObserver<'_>,
+)->Result<(),Box<dyn Error>> {
+    let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
+    let model=std::fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
+    let disposable=["QEMU","Bochs"].iter().any(|id|vendor.contains(id)||model.contains(id));
+    let dedicated=std::fs::read_link("/proc/self/fd/0")
+        .is_ok_and(|path|path==std::path::Path::new("/dev/tty1"));
+    if !disposable || !dedicated || !lease_live() ||
+        std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_OPTICS").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return Err("ordinary lock optics requires its dedicated disposable QEMU seat".into());
+    }
+    qemu_gpu_frames_observed(card_fd,4,true,Some((lease_live,observe)))
+}
+
 fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     ->Result<(),Box<dyn Error>>
+{
+    qemu_gpu_frames_observed(card_fd,total_frames,blackout_proof,None)
+}
+
+fn qemu_gpu_frames_observed(
+    card_fd:OwnedFd,total_frames:u32,blackout_proof:bool,
+    mut optics:Option<(&dyn Fn()->bool,&mut OrdinaryOpticsObserver<'_>)>,
+)->Result<(),Box<dyn Error>>
 {
     if !(2..=24).contains(&total_frames) || (blackout_proof&&total_frames!=4) {
         return Err("GBM KMS frame count exceeds isolated QEMU limits".into());
     }
     let card=DrmDeviceFd::new(DeviceFd::from(card_fd));
+    if optics.is_some() {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    }
     let resources=card.resource_handles()?;
     if resources.crtcs().len()!=1 || resources.connectors().is_empty() {
         return Err("QEMU GBM scanout requires exactly one active CRTC".into());
@@ -689,7 +742,7 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     let mut event_router=crate::native_drm_flip::DrmFlipEventRouter::default();
     event_router.bind_active_crtcs(&[crtc])?;
     let mut rollback=Restore {
-        card:&card, original, connector, original_encoder, submitted:false, restored:false, ownership_lost:false,persistent_master_fence:false,owned_fbs:handles,
+        card:&card, original, connector, original_encoder, submitted:false, restored:false, ownership_lost:false,persistent_master_fence:optics.is_some(),owned_fbs:handles,
     };
     // The test owns a single real route. Multi-output coverage uses the same
     // ledger, but this probe does not claim that multiple CRTCs were tested.
@@ -697,8 +750,20 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
         Some(crate::session_lock::BlackoutCoverage::new(1,&[crtc])
             .ok_or("invalid blackout output inventory")?)
     }else{None};
+    let optical_live=optics.as_ref().map(|(live,_)|*live);
+    let require_optical_seat=|rollback:&mut Restore<'_>|->Result<(),Box<dyn Error>> {
+        if let Some(live)=optical_live {
+            if !live() {
+                rollback.ownership_lost=true;
+                return Err("ordinary lock optics lost live seat".into());
+            }
+            rollback.require_persistent_master()?;
+        }
+        Ok(())
+    };
     let work=(||->Result<(),Box<dyn Error>> {
         for index in 0..total_frames {
+            require_optical_seat(&mut rollback).inspect_err(|_|event_router.revoke())?;
             // Never render into the currently visible buffer: the preceding
             // flip's DRM event AND actual scanout verification have completed.
             // Two GPU DMA-BUFs are reused without per-frame allocations.
@@ -747,6 +812,7 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
                 rollback.ownership_lost=true;
                 return Err("GPU stress scanout owner changed before KMS submission".into());
             }
+            require_optical_seat(&mut rollback).inspect_err(|_|event_router.revoke())?;
             if index==0 {
                 // Even a failed initial modeset requires restoration.
                 rollback.submitted=true;
@@ -774,6 +840,7 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
                         rollback.ownership_lost=true;
                         return Err("GBM stress page-flip retry lost original DRM ownership".into());
                     }
+                    require_optical_seat(&mut rollback).inspect_err(|_|event_router.revoke())?;
                     match card.page_flip(crtc,handles[index as usize%2],PageFlipFlags::EVENT,None) {
                         Ok(())=>{
                             event_router.arm_flip(crtc)?;
@@ -824,6 +891,38 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
                 }
                 println!("MELANIA_NATIVE_LOCK_PROOF_BLACK_SCANOUT_ACK={} buffer={}",index+1,index%2);
             }
+            if matches!(index,1|2) {
+                if let Some((lease_live,observe))=optics.as_mut() {
+                    let front=handles[index as usize%2];
+                    let verify=||->Result<(),Box<dyn Error>> {
+                        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                        if !lease_live() ||
+                            !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                                &card,crtc,connector,original_encoder,front,(w,h),
+                                mode,original.position())? {
+                            return Err("ordinary lock optics lost exact seat or KMS front".into());
+                        }
+                        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                        if !lease_live() {return Err("ordinary lock optics lost seat after readback".into());}
+                        Ok(())
+                    };
+                    if let Err(failure)=verify() {
+                        rollback.ownership_lost=true;
+                        event_router.revoke();
+                        return Err(failure);
+                    }
+                    let result=observe(QemuOrdinaryLockOpticalFront{
+                        connector:connector.into(),encoder:original_encoder.into(),crtc:crtc.into(),
+                        previous_fb:prior_fb.into(),fb:front.into(),mode,position:original.position(),black:blackout,
+                    },&verify);
+                    if let Err(failure)=verify() {
+                        rollback.ownership_lost=true;
+                        event_router.revoke();
+                        return Err(failure);
+                    }
+                    result?;
+                }
+            }
             // Keep a visible interval for an isolated future QMP pixel check.
             thread::sleep(Duration::from_millis(if blackout_proof||total_frames==2 {450}else{75}));
         }
@@ -832,7 +931,7 @@ fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     // IMPORTANT: restoration must precede dropping the GBM DMA-BUFs and
     // GbmFramebuffer kernel FB_ID handles, also when work failed.
     if work.is_err(){if let Some(ledger)=coverage.as_mut(){ledger.revoke();}}
-    let restore=rollback.restore();
+    let restore=require_optical_seat(&mut rollback).and_then(|_|rollback.restore());
     work?;
     restore?;
     if blackout_proof{

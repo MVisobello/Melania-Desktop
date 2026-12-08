@@ -4,6 +4,7 @@ on:
     branches:
       - 'probe/lock/ordinary-gate/**'
       - 'probe/lock/ordinary-virtio/**'
+      - 'probe/lock/ordinary-optics/**'
 permissions:
   contents: read
 jobs:
@@ -62,3 +63,27 @@ jobs:
         with:
           name: ordinary-lock-virtio-proof
           path: reports/ordinary-lock-virtio/
+  optics-compile:
+    if: startsWith(github.ref_name, 'probe/lock/ordinary-optics/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile real GBM/KMS code and existing blackout contracts
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            sudo sed -i -E 's#https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/apt-mirrors.txt
+          fi
+          sudo apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
+          cargo check -p melania-native --lib
+          python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v
