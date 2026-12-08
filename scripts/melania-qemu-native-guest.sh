@@ -2821,6 +2821,39 @@ run_dual_output_probe() (
   [[ "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_ACK connector=[0-9]+ ' "$log")" == 4 &&
      "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_GPU_PASS surviving=[0-9]+ withdrawn=[0-9]+$' "$log")" == 2 ]] ||
     fatal 'dual_output_retained_logical_withdrawal_scanout_missing'
+  # Optional system-level prerequisite only: no running compositor or
+  # retained Wayland session is carried across this S3 boundary.
+  case "${MELANIA_QEMU_DUAL_S3_PRELUDE:-}" in
+    '') ;;
+    YES_DISPOSABLE_QEMU)
+      local boot_id before_power after_power
+      [[ "$vendor $model" == *QEMU* || "$vendor $model" == *Bochs* ]] ||
+        fatal 'dual_s3_requires_disposable_QEMU_ACPI'
+      grep -qw mem /sys/power/state && grep -qw deep /sys/power/mem_sleep ||
+        fatal 'dual_s3_deep_sleep_unavailable'
+      printf '%s\n' deep > /sys/power/mem_sleep || fatal 'dual_s3_cannot_select_deep'
+      grep -Fq '[deep]' /sys/power/mem_sleep || fatal 'dual_s3_wrong_sleep_mode'
+      boot_id="$(cat /proc/sys/kernel/random/boot_id)"
+      before_power="$(dmesg --color=never | awk '/PM: suspend (entry|exit)/')"
+      report 'MELANIA_QEMU_DUAL_S3_ARMED=true'
+      printf '%s\n' mem > /sys/power/state || fatal 'dual_s3_guest_sleep_failed'
+      [[ "$(cat /proc/sys/kernel/random/boot_id)" == "$boot_id" ]] || fatal 'dual_s3_guest_rebooted'
+      after_power="$(dmesg --color=never | awk '/PM: suspend (entry|exit)/')"
+      local fresh_power="${after_power#"$before_power"}"
+      [[ "$fresh_power" != "$after_power" || -z "$before_power" ]] ||
+        fatal 'dual_s3_existing_power_log_changed'
+      printf '%s\n' "$fresh_power" | awk '
+        /PM: suspend entry/ {if (step != 0 || !/PM: suspend entry \(deep\)/) exit 1; step=1}
+        /PM: suspend exit/ {if (step != 1) exit 1; step=2}
+        END {if (step != 2) exit 1}
+      ' || fatal 'dual_s3_kernel_entry_exit_unproven'
+      report 'MELANIA_QEMU_DUAL_S3_KERNEL_DEEP_RESUMED=true'
+      [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+         "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
+        fatal 'dual_s3_resume_console_or_connector_changed'
+      ;;
+    *) fatal 'dual_s3_invalid_opt_in' ;;
+  esac
   run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no YES_DISPOSABLE_QEMU
   run_native_xdg_multihead_shm_probe 0 1
   run_native_xdg_multihead_shm_probe 0 2

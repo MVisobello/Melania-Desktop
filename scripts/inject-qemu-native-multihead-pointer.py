@@ -24,13 +24,44 @@ def motion(path: Path, x: float, y: float) -> None:
     qmp(path, {"execute": "input-send-event", "arguments": {"events": axes}})
 
 
+def confirm_s3(path: Path, serial: Path, deadline: float) -> None:
+    sleep_qmp = runpy.run_path(str(Path(__file__).with_name("wake-qemu-native-sleep.py")))["qmp"]
+    wait_marker(serial, "MELANIA_QEMU_DUAL_S3_ARMED=true", deadline)
+    if path.parent.stat().st_mode & 0o077:
+        raise RuntimeError("QEMU monitor directory must be private")
+    machine = sleep_qmp(path, "query-current-machine")
+    if machine.get("wakeup-suspend-support") is not True:
+        raise RuntimeError("QEMU did not advertise wakeup-suspend-support")
+    suspend_deadline = min(deadline, time.monotonic() + 30)
+    while time.monotonic() < suspend_deadline:
+        if sleep_qmp(path, "query-status")["status"] == "suspended":
+            break
+        if "MELANIA_QEMU_NATIVE_GUEST_EXIT=" in serial.read_text(errors="replace"):
+            raise RuntimeError("guest exited before confirmed deep suspend")
+        time.sleep(0.15)
+    else:
+        raise TimeoutError("guest never entered real ACPI S3")
+    time.sleep(4.0)
+    if sleep_qmp(path, "query-status")["status"] != "suspended":
+        raise RuntimeError("guest woke independently of the QMP wake")
+    sleep_qmp(path, "system_wakeup")
+    wait_marker(serial, "MELANIA_QEMU_DUAL_S3_KERNEL_DEEP_RESUMED=true", time.monotonic() + 25)
+    if sleep_qmp(path, "query-status")["status"] != "running":
+        raise RuntimeError("guest did not resume running")
+    print("MELANIA_QEMU_DUAL_S3_HOST_SUSPENDED_AND_WOKE=true", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", type=Path, required=True)
     parser.add_argument("--qmp", type=Path, required=True)
     parser.add_argument("--timeout", type=float, required=True)
+    parser.add_argument("--s3-preflight", action="store_true")
     args = parser.parse_args()
-    wait_marker(args.serial, PREFIX + "READY=true", time.monotonic() + args.timeout)
+    deadline = time.monotonic() + args.timeout
+    if args.s3_preflight:
+        confirm_s3(args.qmp, args.serial, deadline)
+    wait_marker(args.serial, PREFIX + "READY=true", deadline)
     deadline = time.monotonic() + 30.0
     # A at (160,120), B at (1597,190); both must receive (60,37.25)
     # then (100,74.5) locally. Crossing the seam generates A leave

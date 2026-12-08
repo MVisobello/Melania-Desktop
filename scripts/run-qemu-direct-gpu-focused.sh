@@ -148,8 +148,10 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
       proof=MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2
     fi
     focused=MELANIA_QEMU_GTK_NATIVE_DISPLAY_PASS=true ;;
-  dual-output)
+  dual-output|dual-output-after-s3)
     guest_arg=--dual-output-only
+    dual_guest_sleep=''
+    [[ "${MELANIA_QEMU_FOCUSED_MODE:-direct}" != dual-output-after-s3 ]] || dual_guest_sleep=YES_DISPOSABLE_QEMU
     # Host budget includes cloud provisioning, three separate preview
     # decisions and the pointer/mixed-DPI trials. Keep also sends new
     # frames after the real 50-second guest deadline. This does not
@@ -243,7 +245,7 @@ write_files:
     encoding: b64
     content: $encoded
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; MELANIA_QEMU_DUAL_S3_PRELUDE=${dual_guest_sleep:-} MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
@@ -277,8 +279,10 @@ elif [[ "$guest_arg" == --direct-shm-fractional ]]; then
   drag_pid=$!
 elif [[ "$guest_arg" == --dual-output-only ]]; then
   observer_log="$report/qmp-native-multihead-pointer.log"
+  observer_flags=()
+  [[ -z "${dual_guest_sleep:-}" ]] || observer_flags+=(--s3-preflight)
   python3 "$root/scripts/inject-qemu-native-multihead-pointer.py" \
-    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" "${observer_flags[@]}" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   observer_log="$report/qmp-native-xwayland-multihead.log"
@@ -301,11 +305,15 @@ if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
 elif [[ "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
+sleep_device=()
+if [[ -n "${dual_guest_sleep:-}" ]]; then
+  sleep_device=(-global ICH9-LPC.disable_s3=0 -rtc base=utc,clock=host)
+fi
 set +e
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
+  -display none "${display_device[@]}" "${sleep_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/melania-qmp.sock,server=on,wait=off" \
   -device qemu-xhci,id=melania-usb \
   -device usb-kbd,bus=melania-usb.0 -device usb-tablet,bus=melania-usb.0 \
@@ -337,6 +345,16 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
   fi
 done
 if [[ "$guest_arg" == --dual-output-only ]]; then
+  if [[ -n "${dual_guest_sleep:-}" ]]; then
+    grep -Fxq 'MELANIA_QEMU_DUAL_S3_HOST_SUSPENDED_AND_WOKE=true' "$observer_log"
+    awk '
+      /^MELANIA_QEMU_DUAL_S3_ARMED=true$/ {if (armed++) exit 1}
+      /^MELANIA_QEMU_DUAL_S3_KERNEL_DEEP_RESUMED=true$/ {if (armed!=1 || resumed++) exit 1}
+      /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK / {if (resumed!=1 || pass || ++black>2) exit 1; next}
+      /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true$/ {if (black!=2 || pass++) exit 1}
+      END {if (armed!=1 || resumed!=1 || black!=2 || pass!=1) exit 1}
+    ' "$normalized"
+  fi
   for angle in 90 270; do
     grep -Fxq "MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_PORTRAIT_${angle}_VISIBLE_PASS=true" "$normalized"
   done
