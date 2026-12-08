@@ -94,6 +94,9 @@ static gboolean await_original_x11(gpointer data) {
     Probe *p = data;
     if (query_original_x11(p, &p->sleep_before)) {
         log_sleep_identity("BEFORE", &p->sleep_before);
+        // Xwayland may have committed the map-time black backing by now.
+        // Ask GTK to paint again on the very same realized native surface.
+        gtk_widget_queue_draw(p->sleep_canvas);
     } else if (++p->sleep_attempts < 250) {
         return G_SOURCE_CONTINUE;
     } else {

@@ -80,3 +80,12 @@ impl Identity {
             self.gtk.pid,self.gtk.start,self.xid,self.server.pid,self.server.start);
     }
 }
+
+// Only the dedicated GTK fixture paints this deterministic full-color
+// window. The independent dual-head QMP capture still proves scanout.
+pub(super) fn original_gtk_paint(source:&melania_native::owned_shm::RetainedShmPixels)->bool {
+    source.dimensions()==(280,180) && [(70,45),(140,90),(210,135)].into_iter().all(|(x,y)|{
+        let pixel=4*(y*280+x);
+        source.bytes().get(pixel..pixel+3)==Some(&[36,59,214][..])
+    })
+}

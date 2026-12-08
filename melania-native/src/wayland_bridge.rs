@@ -301,6 +301,8 @@ struct BridgeState {
     vt_pending_shm:Option<(WlSurface,wl_buffer::WlBuffer)>,
     compositor: CompositorState,
     qemu_x11_sleep_identity:bool,
+    qemu_x11_sleep_replay:bool,
+    qemu_x11_sleep_painted:bool,
     native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     native_xwm:Option<smithay::xwayland::X11Wm>,
     native_x11_clipboard_loop:Option<calloop::LoopHandle<'static,BridgeState>>,
@@ -7266,7 +7268,8 @@ fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
     state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
     state.direct_gpu_visibility_inflight.is_none() &&
     retained_sleep_or_vt_roles(state,2,true,state.qemu_x11_sleep_identity).is_ok() &&
-    (!state.qemu_x11_sleep_identity || qemu_x11_sleep_identity::capture(state).is_ok())
+    (!state.qemu_x11_sleep_identity || qemu_x11_sleep_identity::capture(state).is_ok()) &&
+    (!state.qemu_x11_sleep_replay || state.qemu_x11_sleep_painted)
 }
 
 pub fn run() -> Result<(),Box<dyn Error>> {
@@ -7332,7 +7335,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut state=BridgeState{
         qemu_wake_frame:None,
         compositor:CompositorState::new::<BridgeState>(&handle),
-        qemu_x11_sleep_identity:false,native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
+        qemu_x11_sleep_identity:false,qemu_x11_sleep_replay:false,qemu_x11_sleep_painted:false,native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
         native_x11_clipboard_revision:0,native_x11_clipboard_offer:None,
         native_wayland_clipboard:None,native_x11_roles:Vec::new(),
         native_x11_initial_buffers:Vec::new(),native_x11_resize:None,
@@ -7880,6 +7883,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         _=>return Err("X11 sleep identity requires a protected, plain dual-output guest without input or clipboard".into()),
     };
     state.qemu_x11_sleep_identity=qemu_x11_sleep_identity;
+    state.qemu_x11_sleep_replay=qemu_x11_sleep_replay;
 
     let qemu_dual_retained_sleep=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_RETAINED_SLEEP").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -10011,6 +10015,14 @@ impl BridgeState {
         };
         match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {
             GpuQueueAdmission::Queued(replaced)=>{
+                if self.qemu_x11_sleep_replay {
+                    // Xwayland can attach a black map-time SHM buffer before
+                    // GTK paints. Keep dispatching until a matching paint is
+                    // accepted and all queues/real KMS receipts have drained.
+                    self.qemu_x11_sleep_painted=source.as_ref()
+                        .is_some_and(qemu_x11_sleep_identity::original_gtk_paint);
+                    println!("MELANIA_NATIVE_X11_PRESLEEP_SHM_HAS_GTK_PAINT={}",self.qemu_x11_sleep_painted);
+                }
                 if let Some(old)=replaced {
                     self.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=&old);
                     self.release_unsampled_x11_buffer(old);
