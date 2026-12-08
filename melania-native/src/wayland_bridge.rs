@@ -7081,7 +7081,7 @@ fn read_qemu_wake_credential(mut channel:fs::File)
 /// the regular Wayland event loop, graphics worker or old seat epoch.
 fn probe_qemu_authenticated_wake_input(
     mut probe:libinput::Libinput,state:&mut BridgeState,display:&mut Display<BridgeState>,
-    retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,
+    retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,required_slot:Option<u64>,
 )->Result<WlSurface,Box<dyn Error>> {
     use libinput::event::{
         keyboard::{KeyState as DeviceKeyState,KeyboardEvent as LibinputKeyboard,KeyboardEventTrait},
@@ -7123,6 +7123,7 @@ fn probe_qemu_authenticated_wake_input(
                         ).into();
                         let hit=state.direct_gpu_layout.hit_test(point.x,point.y)
                             .and_then(|id|retained.iter().find(|(slot,role)|*slot==id && role.is_alive()));
+                        let hit=hit.filter(|(slot,_)|required_slot.is_none_or(|target|*slot==target));
                         let Some((id,surface))=hit else {
                             pointed=None;
                             pointer.motion(state,None,&MotionEvent{location:point,
@@ -7873,6 +7874,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_pam=>true,
         _=>return Err("dual replay requires the isolated dual PAM guest".into()),
     };
+    let qemu_dual_input=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_replay=>true,
+        _=>return Err("dual wake input requires separately opted-in authenticated replay".into()),
+    };
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
@@ -8614,7 +8620,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         if qemu_dual_retained_sleep {
                             // Verify the exact retained scene before painting black
                             // on the fresh seat. The isolated renderer accepts
-                            // neither these client pixels nor ordinary input.
+                            // neither client pixels before PAM nor ordinary input.
                             let (staged_epoch,roles,plan)=sleep_retained_pair.take()
                                 .ok_or("dual wake lacks the pre-sleep SHM scene")?;
                             if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
@@ -8625,9 +8631,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 cache.validate_live_renderer_replay(&state.direct_gpu_layout,&plan)?;
                             }
                             println!("MELANIA_NATIVE_DUAL_SLEEP_RETAINED_SCENE_VERIFIED=2");
-                            melania_native::native_gbm_scanout::qemu_protect_dual_after_system_sleep(
-                                owner.duplicate_live_fd()?,&fresh_route,&mut sleep_gate,epoch,
-                                &state.native_presentation_guard,
+                            let fd=owner.duplicate_live_fd()?;
+                            let live=state.direct_gpu_layout.clone();
+                            let mut sentinel=NativePresentationGuard::default();
+                            sentinel.revoke();
+                            let revoked=std::mem::replace(&mut state.native_presentation_guard,sentinel);
+                            let wake=melania_native::native_gbm_scanout::qemu_protect_dual_after_system_sleep(
+                                fd,&fresh_route,&mut sleep_gate,epoch,&revoked,
                                 ||session.is_active() && owner.verify_identity().is_ok(),
                                 ||wait_for_qemu_wake_capture(b'D',"DUAL_BLACKOUT"),
                                 ||if qemu_dual_pam {
@@ -8635,10 +8645,25 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                         .ok_or("missing disposable dual PAM credential")?).map(Some)
                                 } else {Ok(None)},
                                 qemu_dual_replay.then(||melania_native::native_gbm_scanout::QemuDualWakeReplay{
-                                    scene:plan,cache:&recovery,live:&state.direct_gpu_layout,
-                                    observe:Box::new(||wait_for_qemu_wake_capture(b'S',"DUAL_SCENE")),
+                                    scene:plan,cache:&recovery,live:&live,
+                                    observe:Box::new(|eligible|{
+                                        wait_for_qemu_wake_capture(b'S',"DUAL_SCENE")?;
+                                        if qemu_dual_input {
+                                            let target=probe_qemu_authenticated_wake_input(
+                                                resume_input_context.clone(),&mut state,&mut display,
+                                                &roles,eligible,Some(2))?;
+                                            if !roles.iter().any(|(slot,surface)|*slot==2 && *surface==target)
+                                                || !eligible() {
+                                                return Err("scoped dual wake input lost the right retained role".into());
+                                            }
+                                            println!("MELANIA_NATIVE_DUAL_SLEEP_REPLAY_RIGHT_INPUT=true");
+                                        }
+                                        Ok(())
+                                    }),
                                 }),
-                            )?;
+                            );
+                            state.native_presentation_guard=revoked;
+                            wake?;
                         } else if let Some(channel)=qemu_wake_credential.take() {
                             use melania_native::native_gbm_scanout::{
                                 qemu_replay_after_authenticated_sleep,QemuAuthenticatedWake,
@@ -8674,7 +8699,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                         ==Ok("YES_DISPOSABLE_QEMU") {
                                         let eligible=||session.is_active() && owner.verify_identity().is_ok();
                                         let target=probe_qemu_authenticated_wake_input(resume_input_context.clone(),
-                                            &mut state,&mut display,&roles,&eligible)?;
+                                            &mut state,&mut display,&roles,&eligible,None)?;
                                         probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
                                             &roles,eligible,redraw)?;
                                     }

@@ -567,7 +567,12 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
-    state.wake_input_probe=std::env::var("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").as_deref()
+    let wake_input_only=match std::env::var("MELANIA_QEMU_DUAL_WAKE_INPUT_ONLY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>true,
+        _=>return Err("dual retained input fixture requires two verified outputs".into()),
+    };
+    state.wake_input_probe=wake_input_only || std::env::var("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").as_deref()
         ==Ok("YES_DISPOSABLE_QEMU");
     state.alt_tab_probe=std::env::var("MELANIA_QEMU_ALT_TAB_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
@@ -1152,6 +1157,10 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("authenticated wake client observed incorrect event routing".into());
             }
             println!("MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true");
+            if wake_input_only {
+                std::io::stdout().flush()?;
+                return Ok(());
+            }
             use melania_native::native_gbm_scanout::QEMU_AUTH_WAKE_STREAM_FRAMES;
             for step in 0..QEMU_AUTH_WAKE_STREAM_FRAMES {
                 let path=format!("/run/melania-native-qemu/wake-redraw-{}-{step}.bgra",std::process::id());

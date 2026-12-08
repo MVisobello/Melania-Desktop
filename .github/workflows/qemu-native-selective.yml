@@ -73,7 +73,7 @@ jobs:
           mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
           git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
           if [[ "$MELANIA_QEMU_FOCUSED_MODE" == dual-retained-s3-forky ]]; then
-            MELANIA_QEMU_SLEEP_SOURCE=bridge MELANIA_QEMU_SLEEP_IMAGE=forky MELANIA_QEMU_SLEEP_AUTH=retained-dual-replay \
+            MELANIA_QEMU_SLEEP_SOURCE=bridge MELANIA_QEMU_SLEEP_IMAGE=forky MELANIA_QEMU_SLEEP_AUTH=retained-dual-input \
               bash scripts/run-qemu-native-sleep-evidence.sh
           else
             bash scripts/run-qemu-direct-gpu-focused.sh

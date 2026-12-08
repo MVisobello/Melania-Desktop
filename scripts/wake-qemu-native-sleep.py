@@ -44,6 +44,7 @@ def guest_receipt_complete(
     lines: list[str], require_logind: bool = False, require_bridge: bool = False,
     require_authenticated: bool = False, require_dual_retained: bool = False,
     require_dual_pam: bool = False, require_dual_replay: bool = False,
+    require_dual_input: bool = False,
 ) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
@@ -95,6 +96,7 @@ def guest_receipt_complete(
                r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=2 connector=[1-9][0-9]* crtc=[1-9][0-9]* old_fb=[1-9][0-9]* fb=[1-9][0-9]*",
                r"MELANIA_NATIVE_SLEEP_DUAL_SCENE_AWAITING_QMP=true",
                r"MELANIA_NATIVE_SLEEP_DUAL_SCENE_QMP_CAPTURE_CONFIRMED=true",
+               *((r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_RIGHT_INPUT=true",) if require_dual_input else ()),
                r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true",) if require_dual_replay else ()),
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true",
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
@@ -121,6 +123,7 @@ def guest_receipt_complete(
         ) if require_bridge else (r"MELANIA_NATIVE_KERNEL_SLEEP_MIN_NS=([0-9]+)",)),
         r"MELANIA_QEMU_KERNEL_PM_RECEIPT=.*PM: suspend entry \(deep\)",
         r"MELANIA_QEMU_KERNEL_PM_RECEIPT=.*PM: suspend exit",
+        *((r"MELANIA_QEMU_DUAL_REPLAY_RIGHT_WAYLAND_INPUT=true",) if require_dual_input else ()),
         *((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge or require_dual_retained else ()),
         r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
         r"MELANIA_NATIVE_SESSION_READY=false",
@@ -153,13 +156,15 @@ def wait_for_guest_receipt(
     path: Path, deadline: float, require_logind: bool, require_bridge: bool,
     require_authenticated: bool = False, require_dual_retained: bool = False,
     require_dual_pam: bool = False, require_dual_replay: bool = False,
+    require_dual_input: bool = False,
 ) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
         # Never decide on a marker that is still being written.
         lines = serial[:serial.rfind("\n") + 1].splitlines()
         if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated,
-                                  require_dual_retained, require_dual_pam, require_dual_replay):
+                                  require_dual_retained, require_dual_pam, require_dual_replay,
+                                  require_dual_input):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -298,7 +303,7 @@ def require_authenticated_stream(serial: str) -> None:
     print(f"MELANIA_QEMU_AUTHENTICATED_REDRAW_TOTAL_UPLOAD_BYTES={uploaded_bytes}",flush=True)
 
 
-def probe_authenticated_usb(qmp_path: Path, serial: Path) -> None:
+def probe_authenticated_usb(qmp_path: Path, serial: Path, *, dual: bool = False) -> None:
     def wait(marker: str, budget: float) -> None:
         deadline = time.monotonic() + budget
         while time.monotonic() < deadline:
@@ -315,17 +320,20 @@ def probe_authenticated_usb(qmp_path: Path, serial: Path) -> None:
     wait("MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true", 5)
     def event(tag: str, data: dict) -> None:
         qmp(qmp_path,"input-send-event",{"events":[{"type":tag,"data":data}]})
-    # Click the visible interior of retained window B at (830,302).
+    # Click the center in the full desktop viewport. The dual fixture
+    # targets global (1280+838,302) on a 2304x768 layout, not head-local pixels.
+    x_raw, y_raw = (30122, 12885) if dual else (21247, 12370)
     qmp(qmp_path,"input-send-event",{"events":[
-        {"type":"abs","data":{"axis":"x","value":21247}},
-        {"type":"abs","data":{"axis":"y","value":12370}},
+        {"type":"abs","data":{"axis":"x","value":x_raw}},
+        {"type":"abs","data":{"axis":"y","value":y_raw}},
     ]})
     for down in (True,False):
         event("btn",{"down":down,"button":"left"})
     for down in (True,False):
         event("key",{"down":down,"key":{"type":"qcode","data":"f9"}})
     wait("MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true", 6)
-    print("MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
+    print("MELANIA_QEMU_DUAL_REPLAY_REAL_USB_INPUT=true" if dual else
+          "MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
 
 
 def require_dual_replay_ppm(data: bytes, index: int) -> None:
@@ -428,6 +436,7 @@ def main() -> None:
     parser.add_argument("--require-authenticated", action="store_true")
     parser.add_argument("--require-dual-pam", action="store_true")
     parser.add_argument("--require-dual-replay", action="store_true")
+    parser.add_argument("--require-dual-input", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
@@ -440,6 +449,8 @@ def main() -> None:
         parser.error("dual PAM requires the retained two-head proof")
     if args.require_dual_replay and not args.require_dual_pam:
         parser.error("dual replay requires the isolated PAM proof")
+    if args.require_dual_input and not args.require_dual_replay:
+        parser.error("dual USB input requires both independently captured retained windows")
     needs_screens = args.require_bridge or args.require_dual_retained
     if ((args.screen_socket is not None) != needs_screens or
             (args.screen_report is not None) != needs_screens):
@@ -507,6 +518,8 @@ def main() -> None:
         capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
                                args.screen_report.resolve() / "dual-scene-wake-0.ppm",
                                second=args.screen_report.resolve() / "dual-scene-wake-1.ppm", replay=True)
+    if args.require_dual_input:
+        probe_authenticated_usb(args.qmp, args.serial, dual=True)
     if args.require_authenticated:
         capture_authenticated_crtc(args.qmp,args.serial,args.screen_socket,
                                    args.screen_report.resolve() / "authenticated-wake.ppm")
@@ -518,7 +531,7 @@ def main() -> None:
                                        redraw_frame=frame)
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
                            args.require_bridge, args.require_authenticated, args.require_dual_retained,
-                           args.require_dual_pam, args.require_dual_replay)
+                           args.require_dual_pam, args.require_dual_replay, args.require_dual_input)
     if args.require_input:
         require_authenticated_stream(args.serial.read_text(errors="replace"))
     if state() != "running":

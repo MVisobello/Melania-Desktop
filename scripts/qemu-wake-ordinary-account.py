@@ -53,7 +53,7 @@ def check_real_pam_as_guest(account, verifier: Path, token: bytes) -> None:
 
 def provision() -> None:
     mode = (PAYLOAD / "sleep-auth").read_text().strip()
-    dual = mode in ("retained-dual-pam", "retained-dual-replay")
+    dual = mode in ("retained-dual-pam", "retained-dual-replay", "retained-dual-input")
     vendor = Path("/sys/class/dmi/id/sys_vendor").read_text()
     model = Path("/sys/class/dmi/id/product_name").read_text()
     if (os.getuid() != 0 or os.environ.get("MELANIA_QEMU_SYSTEM_SLEEP") != OPT_IN

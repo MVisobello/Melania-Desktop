@@ -13,7 +13,7 @@ pub struct QemuDualWakeReplay<'a> {
     pub scene:crate::retained_gpu_layout::ConfirmedShmReplay,
     pub cache:&'a crate::retained_gpu_layout::SharedShmRecovery,
     pub live:&'a crate::retained_gpu_layout::RetainedGpuLayout,
-    pub observe: Box<dyn FnOnce()->Result<(),Box<dyn Error>>+'a>,
+    pub observe: Box<dyn FnOnce(&dyn Fn()->bool)->Result<(),Box<dyn Error>>+'a>,
 }
 
 pub fn qemu_protect_dual_after_system_sleep(
@@ -303,7 +303,11 @@ fn render_black_cohort(
                     Ok(())
                 };
                 verify_replay()?;
-                (replay.observe)()?;
+                if !gate.permits_replayed_input(&local,true,generation) ||
+                    gate.allows_ordinary_input() || !revoked.permanently_revoked() {
+                    return Err("scoped probe lacks both authenticated fronts or lost its revoked guard".into());
+                }
+                (replay.observe)(&||verify_replay().is_ok())?;
                 verify_replay()?;
                 gate.fail_closed();
                 if gate.permits_replayed_input(&local,true,generation) || gate.allows_ordinary_input() {
