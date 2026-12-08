@@ -1,0 +1,34 @@
+name: Melania S3 client DMA-BUF compile probe
+on:
+  push:
+    branches:
+      - 'probe/gpu/s3-client-dmabuf/**'
+permissions:
+  contents: read
+jobs:
+  compile-locked:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile real helper against locked Rust/Smithay dependencies
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD | tee checkout-sha.txt
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            sudo sed -i -E 's#https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/apt-mirrors.txt
+          fi
+          apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
+          env -u MELANIA_QEMU_S3_DMABUF_CLIENT cargo test --locked -p melania-native --bin qemu-s3-dmabuf-compile
+          python3 -m unittest discover -s tests -p test_qemu_s3_client_dmabuf_evidence.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isolated-s3-client-dmabuf-compile-receipt
+          path: checkout-sha.txt
