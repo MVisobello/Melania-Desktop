@@ -110,7 +110,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "xdg_wm_base"=>state.wm=Some(registry.bind(name,version.min(3),qh,())),
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
                 "wl_output"=>{
-                    let output=registry.bind(name,version.min(3),qh,());
+                    let output:wl_output::WlOutput=registry.bind(name,version.min(3),qh,());
                     if state.preview_withdrawal {
                         if state.original_output_names.len()>=2 ||
                             state.original_output_names.iter().any(|(id,_)|*id==name) {
