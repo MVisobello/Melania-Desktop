@@ -20,6 +20,11 @@ case "$fresh_import:$sleep_auth:$source_mode:$guest_image" in
   disabled:*|enabled:retained-dual-redraw:bridge:forky) ;;
   *) echo "Fresh GPU import requires the isolated Forky retained-redraw fixture" >&2; exit 78;;
 esac
+client_protocol="${MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL:-disabled}"
+case "$client_protocol:$fresh_import:$sleep_auth:$source_mode:$guest_image" in
+  disabled:*|enabled:enabled:retained-dual-redraw:bridge:forky) ;;
+  *) echo "Client protocol scope requires the isolated Forky fresh-import fixture" >&2; exit 78;;
+esac
 qmp_flags=()
 vm_options=(-vga none -net none)
 payload_files=()
@@ -176,7 +181,17 @@ case "$fresh_import:$sleep_auth" in
   disabled:*|enabled:retained-dual-redraw) ;;
   *) fail invalid_fresh_import_fixture ;;
 esac
-unset MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT
+client_protocol="$(cat /mnt/melania-native-sleep/sleep-client-protocol)"
+case "$client_protocol:$fresh_import:$sleep_auth" in
+  disabled:*|enabled:enabled:retained-dual-redraw) ;;
+  *) fail invalid_client_protocol_fixture ;;
+esac
+unset MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL MELANIA_QEMU_S3_DMABUF_CLIENT
+client_protocol_env=()
+if [[ "$client_protocol" == enabled ]]; then
+  export MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL=YES_DISPOSABLE_QEMU
+  client_protocol_env+=(MELANIA_QEMU_S3_DMABUF_CLIENT=YES_DISPOSABLE_QEMU)
+fi
 case "$sleep_auth" in disabled|authenticated|retained-dual|retained-dual-pam|retained-dual-replay|retained-dual-input|retained-dual-redraw) ;; *) fail invalid_wake_fixture ;; esac
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
 if [[ "$(cat /mnt/melania-native-sleep/sleep-image)" == forky ]]; then
@@ -301,7 +316,7 @@ if [[ "$source_mode" == bridge ]]; then
   # callbacks. No VT switch is requested, and we never open the barrier.
   MELANIA_QEMU_PREPARED_VT_CLIENT=DUAL_IDLE_LOSS_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
-  WAYLAND_DISPLAY="$socket" timeout --kill-after=2s "${client_timeout}s" "$fixture/client" \
+  WAYLAND_DISPLAY="$socket" env "${client_protocol_env[@]}" timeout --kill-after=2s "${client_timeout}s" "$fixture/client" \
     > "$work/client.log" 2>&1 &
   client_pid=$!
   ready_marker=MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true
@@ -315,6 +330,15 @@ for _ in $(seq 1 150); do
   sleep .1
 done
 grep -Fqx "$ready_marker" "$work/clock.log" || fail clock_probe_not_ready
+if [[ "$client_protocol" == enabled ]]; then
+  for _ in $(seq 1 150); do
+    grep -Eq '^MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface=[1-9][0-9]* registry=[1-9][0-9]*$' "$work/client.log" && break
+    kill -0 "$client_pid" 2>/dev/null || fail client_protocol_closed_before_retirement
+    sleep .1
+  done
+  [[ "$(grep -Ec '^MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface=[1-9][0-9]* registry=[1-9][0-9]*$' "$work/client.log")" == 1 ]] ||
+    fail client_protocol_old_params_not_staged
+fi
 if [[ "$source_mode" != bridge ]]; then log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'; fi
 # Kernel ACPI S3, not a VT change or a host VM freeze. The isolated
 # private QMP observer checks the "suspended" state before waking it.
@@ -399,6 +423,7 @@ printf '%s\n' "$source_mode" > sleep-source
 printf '%s\n' "$guest_image" > sleep-image
 printf '%s\n' "$sleep_auth" > sleep-auth
 printf '%s\n' "$fresh_import" > sleep-fresh-import
+printf '%s\n' "$client_protocol" > sleep-client-protocol
 if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
   cp "$root/melania-native/auth/pam-verifier.c" "$root/scripts/qemu-wake-ordinary-account.py" .
   payload_files+=(pam-verifier.c qemu-wake-ordinary-account.py)
@@ -407,7 +432,7 @@ if [[ "$source_mode" == bridge ]]; then
   cp "$client" client
   payload_files+=(client)
 fi
-genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth sleep-fresh-import "${payload_files[@]}"
+genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth sleep-fresh-import sleep-client-protocol "${payload_files[@]}"
 printf '%s\n' '#cloud-config' > user-data
 if [[ "$source_mode" == bridge ]]; then
   cat >> user-data <<'PACKAGES'
@@ -536,6 +561,43 @@ if [[ "$fresh_import" == enabled ]]; then
 else
   ! grep -q '^MELANIA_NATIVE_DUAL_WAKE_LOCAL_DMABUF_IMPORT=' "$report/serial.normalized.log" ||
     { echo "Unexpected fresh import outside the opted-in sleep fixture" >&2; exit 1; }
+fi
+if [[ "$client_protocol" == enabled ]]; then
+  awk '
+    /^MELANIA_NATIVE_S3_PROTOCOL_OLD_EXPORTED surface=[1-9][0-9]*$/ { old=NR; surface=$2; olds++ }
+    /^MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true$/ { retire=NR }
+    /^MELANIA_NATIVE_DUAL_SLEEP_PAM_ACCEPTED_WITH_BLACK_FRONTS=true$/ { pam=NR }
+    /^MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1$/ { callback=NR; callbacks++ }
+    /^MELANIA_NATIVE_S3_DMA_COMMIT surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { commit=NR; commits++; if ($2!=surface || $3!=buffer) bad=1 }
+    /^MELANIA_NATIVE_S3_DMA_KMS_FRONT_VERIFIED connector=[1-9][0-9]* crtc=[1-9][0-9]* old_fb=[1-9][0-9]* fb=[1-9][0-9]* vblank=[0-9]+$/ {
+      flip=NR; flips++; split($4,before,"="); split($5,after,"="); if (before[2]==after[2]) bad=1
+    }
+    /^MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_QMP_CAPTURE_CONFIRMED=true$/ { captured=NR; captures++ }
+    /^MELANIA_NATIVE_S3_DMA_ACK_AFTER_CAPTURE surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { ack=NR; acks++; if ($2!=surface || $3!=buffer) bad=1 }
+    /^MELANIA_NATIVE_S3_PROTOCOL_FRESH_EXPORTED surface=[1-9][0-9]*$/ { fresh=NR; exports++; if ($2!=surface) bad=1 }
+    /^MELANIA_NATIVE_S3_PROTOCOL_OLD_PARAMS_REFUSED surface=[1-9][0-9]*$/ { stale=NR; refusals++; if ($2!=surface) bad=1 }
+    /^MELANIA_NATIVE_S3_PROTOCOL_FRESH_CREATED surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { create=NR; creates++; buffer=$3; if ($2!=surface) bad=1 }
+    /^MELANIA_NATIVE_S3_PROTOCOL_FRESH_DESTROYED surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { closed=NR; closes++; if ($2!=surface || $3!=buffer) bad=1 }
+    /^MELANIA_NATIVE_S3_DMA_SAME_PEER_PRESENTED=true$/ { proof=NR; proofs++ }
+    /^MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true$/ { revoke=NR }
+    /^MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_old=NR; oldreg=$3; if ($2!=surface) bad=1 }
+    /^MELANIA_CLIENT_S3_PROTOCOL_STALE_REFUSED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_stale=NR; if ($2!=surface || $3!=oldreg) bad=1 }
+    /^MELANIA_CLIENT_S3_PROTOCOL_FRESH_CREATED surface=[1-9][0-9]* registry=[1-9][0-9]* buffer=[1-9][0-9]*$/ { client_new=NR; newreg=$3; if ($2!=surface || newreg==oldreg || $4!=buffer) bad=1 }
+    /^MELANIA_CLIENT_S3_PROTOCOL_SCOPE_RETIRED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_exit=NR; if ($2!=surface || $3!=newreg) bad=1 }
+    /^MELANIA_CLIENT_S3_DMA_COMMIT surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { client_commit=NR; client_commits++; if ($2!=surface || $3!=buffer) bad=1 }
+    /^MELANIA_CLIENT_S3_DMA_ACK surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { client_ack=NR; client_acks++; if ($2!=surface || $3!=buffer) bad=1 }
+    END { exit !(olds==1 && callbacks==1 && exports==1 && refusals==1 && creates==1 && closes==1 && proofs==1 &&
+      commits==1 && flips==1 && captures==1 && acks==1 && client_commits==1 && client_acks==1 &&
+      old<retire && retire<pam && pam<fresh && fresh<stale && stale<create && create<commit && commit<flip &&
+      flip<captured && captured<ack && ack<callback && callback<closed && closed<proof && proof<revoke &&
+      client_old && client_old<client_stale && client_stale<client_new &&
+      client_new<client_commit && client_commit<client_ack && client_ack<client_exit && !bad) }
+  ' "$report/serial.normalized.log" ||
+    { echo "Missing or out-of-order scoped DMA-BUF KMS presentation" >&2; exit 1; }
+  printf '%s\n' 'MELANIA_QEMU_S3_SAME_CLIENT_DMABUF_KMS_PASS=true'
+else
+  ! grep -Eq '^MELANIA_(NATIVE|CLIENT)_S3_(PROTOCOL|DMA)_' "$report/serial.normalized.log" ||
+    { echo "Unexpected client protocol scope in baseline" >&2; exit 1; }
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
   { echo 'Guest kernel panicked' >&2; exit 1; }

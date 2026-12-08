@@ -1,5 +1,8 @@
 name: Melania native system sleep evidence
 on:
+  push:
+    branches:
+      - 'probe/gpu/s3-client-dmabuf-integration/**'
   pull_request:
     paths:
       - melania-native/src/native_system_sleep.rs
@@ -12,6 +15,8 @@ on:
       - melania-native/src/native_sleep_dispatch.rs
       - melania-native/src/wayland_bridge.rs
       - melania-native/src/bin/qemu-continuous-two-windows.rs
+      - melania-native/src/bin/qemu_s3_dmabuf/**
+      - melania-native/tests/qemu_s3_dmabuf_scope.rs
       - melania-native/src/bin/melania-native-logind-sleep-evidence.rs
       - melania-native/src/bin/melania-native-sleep-evidence.rs
       - scripts/run-qemu-native-sleep-evidence.sh
@@ -62,6 +67,13 @@ jobs:
             image: forky
             wake: retained-dual-redraw
             fresh_import: enabled
+          # Original retained client submits a new GPU buffer after PAM.
+          # The distinct baseline above remains protocol-free.
+          - source: bridge
+            image: forky
+            wake: retained-dual-redraw
+            fresh_import: enabled
+            client_dmabuf: enabled
           - source: logind
             image: forky
             wake: disabled
@@ -86,11 +98,18 @@ jobs:
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils "$firmware" cloud-image-utils genisoimage curl
-          cargo test -p melania-native --lib native_system_sleep::tests
-          cargo test -p melania-native --lib native_protected_scanout::tests
-          cargo build -p melania-native --bin melania-native-sleep-evidence \
+          test -f Cargo.lock || cargo generate-lockfile
+          sha256sum Cargo.lock | tee cargo-lock.sha256
+          env -u MELANIA_QEMU_S3_DMABUF_CLIENT cargo test --locked -p melania-native --test qemu_s3_dmabuf_scope
+          cargo test --locked -p melania-native --lib native_system_sleep::tests
+          cargo test --locked -p melania-native --lib native_protected_scanout::tests
+          cargo build --locked -p melania-native --bin melania-native-sleep-evidence \
             --bin melania-native-logind-sleep-evidence \
             --bin melania-native --bin qemu-continuous-two-windows
+          mkdir -p reports/qemu-system-sleep
+          git rev-parse HEAD > reports/qemu-system-sleep/checkout-sha.txt
+          sha256sum -c cargo-lock.sha256
+          cp cargo-lock.sha256 reports/qemu-system-sleep/lock-sha.txt
       - name: Require actual suspend-to-RAM and QMP wake inside disposable guest
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
@@ -99,10 +118,11 @@ jobs:
           MELANIA_QEMU_SLEEP_IMAGE: ${{ matrix.image }}
           MELANIA_QEMU_SLEEP_AUTH: ${{ matrix.wake }}
           MELANIA_QEMU_SLEEP_FRESH_IMPORT: ${{ matrix.fresh_import || 'disabled' }}
+          MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL: ${{ matrix.client_dmabuf || 'disabled' }}
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake != 'disabled' && format('-{0}', matrix.wake) || '' }}${{ matrix.fresh_import == 'enabled' && '-fresh-import' || '' }}-suspend-evidence
+          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake != 'disabled' && format('-{0}', matrix.wake) || '' }}${{ matrix.fresh_import == 'enabled' && '-fresh-import' || '' }}${{ matrix.client_dmabuf == 'enabled' && '-same-client-dmabuf' || '' }}-suspend-evidence
           path: reports/qemu-system-sleep/
           if-no-files-found: warn
