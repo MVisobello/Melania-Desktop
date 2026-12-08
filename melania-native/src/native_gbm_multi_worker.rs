@@ -207,7 +207,7 @@ impl<T> PreviewTextureCache<T> {
     ) -> Result<PreviewUploads, E> {
         let mut replacements=Vec::new();
         let mut uploads=PreviewUploads::default();
-        for window in scene.windows() {
+        for window in scene.windows().iter().filter(|window|window.visible) {
             if self.entries.get(&window.id).is_some_and(|(source,_)|
                 std::ptr::eq(source.pixels(),window.pixels())) {
                 continue;
@@ -220,10 +220,14 @@ impl<T> PreviewTextureCache<T> {
             uploads.bytes+=window.pixels().data.len();
             replacements.push((window.id,(window.clone(),tex)));
         }
-        self.entries.retain(|id,_|scene.get(*id).is_some());
+        // Hidden windows keep their owned CPU pixels in the scene. Drop
+        // their renderer-owned textures and only re-import on reveal.
+        self.entries.retain(|id,_|scene.get(*id).is_some_and(|window|window.visible));
         self.entries.extend(replacements);
         Ok(uploads)
     }
+
+    fn clear(&mut self) {self.entries.clear();}
 
     fn texture(&self,id:u64)->Option<&T> {self.entries.get(&id).map(|(_,tex)|tex)}
 }
@@ -1299,8 +1303,7 @@ fn run_active_multi_shm(
     let mut adopted_session=None;
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
-        let mut texture_source=RecoverableLogicalScene::default();
-        let mut textures=std::collections::BTreeMap::new();
+        let mut textures=PreviewTextureCache::empty();
         let mut draw=|candidate:&RecoverableLogicalScene,
             projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>|->Result<(),String>{
             let output=projection.native_head();
@@ -1316,19 +1319,13 @@ fn run_active_multi_shm(
                         MakeCurrentError::from(EGLError::ContextLost)).into());
                 }
                 let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
-                textures.retain(|id,_|candidate.get(*id).is_some());
-                for window in candidate.windows() {
-                    let id=window.id;
-                    if texture_source.get(id).is_some_and(|prior|std::ptr::eq(prior.pixels(),window.pixels()))
-                        && textures.contains_key(&id) {continue;}
+                textures.synchronize(candidate,|window|{
                     let image=window.pixels();
-                    let texture=renderer.import_memory(&image.data,window.format(),
-                        (i32::try_from(image.width)?,i32::try_from(image.height)?).into(),false)?;
-                    textures.insert(id,texture);
-                }
-                texture_source=candidate.clone();
+                    Ok::<_,Box<dyn Error>>(renderer.import_memory(&image.data,window.format(),
+                        (i32::try_from(image.width)?,i32::try_from(image.height)?).into(),false)?)
+                })?;
                 let windows=candidate.windows().iter().filter(|window|window.visible).map(|window|{
-                    let texture=textures.get(&window.id).ok_or("missing persistent SHM texture")?;
+                    let texture=textures.texture(window.id).ok_or("missing persistent SHM texture")?;
                     let rect=window.rect;
                     Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
                         width:rect.width as u32,height:rect.height as u32})
@@ -1426,7 +1423,6 @@ fn run_active_multi_shm(
                             return Err("EGL retry refused an unsettled two-output scanout".into());
                         }
                         textures.clear();
-                        texture_source=RecoverableLogicalScene::default();
                         drop(renderer.take().ok_or("lost original EGL renderer")?);
                         renderer=Some(unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?);
                         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -1847,6 +1843,36 @@ mod tests {
         assert!(scene.remove(1));
         assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads::default()));
         assert!(cache.texture(1).is_none());
+    }
+
+    #[test]
+    fn hidden_shm_releases_texture_then_reveals_latest_owned_pixels() {
+        use crate::owned_shm::{AlphaType,OwnedClientPixels};
+        use crate::retained_gpu_layout::GpuRect;
+        use std::rc::Rc;
+        let pixels=|bytes|OwnedClientPixels{width:3,height:2,alpha:AlphaType::Opaque,data:vec![bytes;24]};
+        let rect=GpuRect{x:0,y:0,width:3,height:2};
+        let mut scene=RecoverableLogicalScene::default();
+        scene.upsert(1,rect,pixels(3)).unwrap();
+        scene.upsert(2,rect,pixels(7)).unwrap();
+        let mut cache=PreviewTextureCache::empty();
+        let load=|window:&RecoverableLogicalWindow|Ok::<_,&str>(Rc::new(window.pixels().data[0]));
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads{textures:2,bytes:48}));
+        let removed=Rc::downgrade(cache.texture(1).unwrap());
+        let surviving=Rc::downgrade(cache.texture(2).unwrap());
+        scene.set_visible(1,false).unwrap();
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads::default()));
+        assert!(removed.upgrade().is_none());
+        assert_eq!(scene.used_bytes(),48);
+        assert!(cache.texture(1).is_none());
+        scene.upsert(1,rect,pixels(9)).unwrap();
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads::default()));
+        assert_eq!(scene.get(1).unwrap().pixels().data[0],9);
+        assert!(cache.texture(1).is_none());
+        scene.set_visible(1,true).unwrap();
+        assert_eq!(cache.synchronize(&scene,load),Ok(PreviewUploads{textures:1,bytes:24}));
+        assert_eq!(**cache.texture(1).unwrap(),9);
+        assert!(Rc::ptr_eq(cache.texture(2).unwrap(),&surviving.upgrade().unwrap()));
     }
 
     #[test]
