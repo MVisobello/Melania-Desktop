@@ -5,6 +5,20 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+#include <gdk/x11/gdkx.h>
+#include <X11/Xlib.h>
+#include <unistd.h>
+
+typedef struct {
+    long pid;
+    guint64 start;
+    Display *connection;
+    Window xid;
+    int width, height;
+} SleepIdentity;
+#endif
+
 typedef struct {
     const char *role, *own, *peer;
     GMainLoop *loop;
@@ -12,11 +26,110 @@ typedef struct {
     gboolean x11, pending, verified, allow_geometry;
     guint geometry_key;
     int status;
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+    gboolean sleep_probe, sleep_redraw;
+    guint sleep_source, sleep_attempts;
+    GtkWidget *sleep_canvas, *sleep_window;
+    SleepIdentity sleep_before;
+#endif
 } Probe;
+
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+static guint64 process_start(void) {
+    g_autofree char *record = NULL;
+    if (!g_file_get_contents("/proc/self/stat", &record, NULL, NULL))
+        return 0;
+    /* comm, field 2, is enclosed by parentheses and can contain spaces
+     * or ')'. The last ')' precedes state, field 3. Start time is field 22. */
+    const char *end = strrchr(record, ')');
+    if (!end || end[1] != ' ')
+        return 0;
+    g_auto(GStrv) fields = g_strsplit(end + 2, " ", 21);
+    if (g_strv_length(fields) != 21 || !fields[19][0] ||
+        strspn(fields[19], "0123456789") != strlen(fields[19]))
+        return 0;
+    return g_ascii_strtoull(fields[19], NULL, 10);
+}
+
+static gboolean query_original_x11(Probe *p, SleepIdentity *identity) {
+    GdkNative *native = gtk_widget_get_native(p->sleep_window);
+    GdkSurface *surface = native ? gtk_native_get_surface(native) : NULL;
+    if (!surface || !GDK_IS_X11_SURFACE(surface))
+        return FALSE;
+    GdkDisplay *display = gdk_surface_get_display(surface);
+    if (!GDK_IS_X11_DISPLAY(display))
+        return FALSE;
+    /* Deliberately use the existing GDK connection, never XOpenDisplay or a
+     * helper process. XGetWindowAttributes waits for a server reply. */
+    Display *xdisplay = gdk_x11_display_get_xdisplay(display);
+    Window xid = gdk_x11_surface_get_xid(surface);
+    if (!xdisplay || xid == None)
+        return FALSE;
+    XWindowAttributes attr = {0};
+    gdk_x11_display_error_trap_push(display);
+    Status queried = XGetWindowAttributes(xdisplay, xid, &attr);
+    int xerror = gdk_x11_display_error_trap_pop(display);
+    if (!queried || xerror || attr.map_state != IsViewable ||
+        attr.override_redirect || attr.width < 5 || attr.height < 5)
+        return FALSE;
+    *identity = (SleepIdentity) {
+        .pid = (long)getpid(), .start = process_start(),
+        .connection = xdisplay, .xid = xid,
+        .width = attr.width, .height = attr.height,
+    };
+    return identity->pid > 0 && identity->start != 0;
+}
+
+static void log_sleep_identity(const char *phase, const SleepIdentity *id) {
+    printf("MELANIA_QEMU_X11_CONTINUITY_%s role=X11 pid=%ld start=%" G_GUINT64_FORMAT
+           " xid=0x%lx size=%dx%d\n",
+           phase, id->pid, id->start, id->xid, id->width, id->height);
+}
+
+static gboolean await_original_x11(gpointer data) {
+    Probe *p = data;
+    if (query_original_x11(p, &p->sleep_before)) {
+        log_sleep_identity("BEFORE", &p->sleep_before);
+    } else if (++p->sleep_attempts < 250) {
+        return G_SOURCE_CONTINUE;
+    } else {
+        fputs("MELANIA_QEMU_X11_CONTINUITY_FAIL=initial_x11_roundtrip\n", stderr);
+        p->status = 1;
+        g_main_loop_quit(p->loop);
+    }
+    p->sleep_source = 0;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean request_sleep_redraw(Probe *p) {
+    if (p->sleep_redraw)
+        return TRUE; /* Do not admit a second paint on F9 auto-repeat. */
+    SleepIdentity after;
+    if (p->sleep_source || !query_original_x11(p, &after) ||
+        after.pid != p->sleep_before.pid || after.start != p->sleep_before.start ||
+        after.connection != p->sleep_before.connection ||
+        after.xid != p->sleep_before.xid || after.width != p->sleep_before.width ||
+        after.height != p->sleep_before.height) {
+        fputs("MELANIA_QEMU_X11_CONTINUITY_FAIL=changed_x11_identity\n", stderr);
+        p->status = 1;
+        g_main_loop_quit(p->loop);
+        return TRUE;
+    }
+    log_sleep_identity("AFTER", &after);
+    p->sleep_redraw = TRUE;
+    gtk_widget_queue_draw(p->sleep_canvas);
+    return TRUE;
+}
+#endif
 
 static void draw(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer data) {
     (void)area; (void)w; (void)h;
     const Probe *probe = data;
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+    if (probe->sleep_probe && probe->sleep_redraw)
+        cairo_set_source_rgb(cr, 94.0/255, 201.0/255, 88.0/255);
+    else
+#endif
     if (probe->x11)
         cairo_set_source_rgb(cr, 214.0/255, 59.0/255, 36.0/255);
     else
@@ -76,6 +189,10 @@ static gboolean key(GtkEventControllerKey *controller, guint keyval, guint keyco
                     GdkModifierType modifiers, gpointer data) {
     (void)controller; (void)keycode; (void)modifiers;
     Probe *p = data;
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+    if (p->sleep_probe && keyval == GDK_KEY_F9)
+        return request_sleep_redraw(p);
+#endif
     if (keyval == GDK_KEY_F6) {
         gdk_clipboard_set_text(p->clipboard, p->own);
         printf("MELANIA_QEMU_CLIP_%s_COPY_REQUEST=true\n", p->role);
@@ -102,6 +219,17 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     Probe p = {.role=argv[1], .x11=strcmp(argv[1], "X11")==0};
     p.allow_geometry = g_strcmp0(g_getenv("MELANIA_QEMU_X11_MULTIHEAD_GEOMETRY"), "YES_DISPOSABLE_QEMU") == 0;
+    const char *sleep = g_getenv("MELANIA_QEMU_X11_SLEEP_ROUNDTRIP");
+    if (sleep) {
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+        if (!p.x11 || p.allow_geometry || strcmp(sleep, "YES_DISPOSABLE_QEMU"))
+            return 2;
+        p.sleep_probe = TRUE;
+#else
+        fputs("X11 sleep fixture requires an explicitly built test binary\n", stderr);
+        return 2;
+#endif
+    }
 
     const char *x11_text = "native-xwayland clipboard test: X11 -> Wayland #301";
     const char *wayland_text = "native-xwayland clipboard test: Wayland -> X11 #602";
@@ -134,8 +262,19 @@ int main(int argc, char **argv) {
     }
 
     gtk_window_present(GTK_WINDOW(window));
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+    if (p.sleep_probe) {
+        p.sleep_canvas = canvas;
+        p.sleep_window = window;
+        p.sleep_source = g_timeout_add(20, await_original_x11, &p);
+    }
+#endif
     printf("MELANIA_QEMU_CLIP_%s_CLIENT_READY=true\n", p.role);
     g_main_loop_run(p.loop);
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+    if (p.sleep_source)
+        g_source_remove(p.sleep_source);
+#endif
     gtk_window_destroy(GTK_WINDOW(window));
     gdk_display_flush(display);
     g_main_loop_unref(p.loop);

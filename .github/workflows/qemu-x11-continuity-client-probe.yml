@@ -1,0 +1,44 @@
+name: Melania X11 continuity client probe
+on:
+  push:
+    branches:
+      - 'probe/x11-s3-client-fixture/**'
+permissions:
+  contents: read
+jobs:
+  gtk-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install isolated GTK and virtual X11 server dependencies
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libx11-dev xvfb xauth xdotool x11-apps imagemagick
+      - name: Compile normal and opt-in X11 fixtures and verify evidence model
+        run: |
+          set -euxo pipefail
+          mkdir -p reports/x11-client-probe target/debug
+          git rev-parse HEAD | tee reports/x11-client-probe/checkout-sha.txt
+          cc -O2 -Wall -Wextra -Werror -std=c11 scripts/melania-qemu-clipboard-gtk.c \
+            -o target/debug/melania-gtk-normal $(pkg-config --cflags --libs gtk4)
+          cc -O2 -Wall -Wextra -Werror -std=c11 -DMELANIA_QEMU_X11_SLEEP_TEST \
+            scripts/melania-qemu-clipboard-gtk.c -o target/debug/melania-gtk-x11-sleep \
+            $(pkg-config --cflags --libs gtk4 x11)
+          sha256sum target/debug/melania-gtk-{normal,x11-sleep} > reports/x11-client-probe/binaries.sha256
+          python3 -m unittest discover -s tests -p test_qemu_x11_sleep_continuity.py -v \
+            2>&1 | tee reports/x11-client-probe/unit.log
+      - name: Confirm original GTK/Xlib round-trip and one actual Xvfb paint
+        run: |
+          set -euxo pipefail
+          xvfb-run -a bash scripts/test-qemu-x11-sleep-gtk-xvfb.sh \
+            target/debug/melania-gtk-normal target/debug/melania-gtk-x11-sleep \
+            reports/x11-client-probe 2>&1 | tee reports/x11-client-probe/xvfb.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x11-client-probe-evidence
+          path: reports/x11-client-probe/
+          if-no-files-found: warn
