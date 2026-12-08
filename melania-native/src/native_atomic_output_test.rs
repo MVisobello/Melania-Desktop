@@ -22,7 +22,7 @@ pub struct ActiveTarget {
     pub owned_framebuffer:framebuffer::Handle,
 }
 
-fn find_property(card:&DrmDeviceFd,object:impl ResourceHandle,name:&[u8])
+fn find_property(card:&impl ControlDevice,object:impl ResourceHandle,name:&[u8])
     ->Result<Option<(property::Handle,u64)>,Box<dyn Error>> {
     let properties=card.get_properties(object)?;
     if properties.iter().count()>MAX_PROPERTIES {
@@ -39,7 +39,7 @@ fn find_property(card:&DrmDeviceFd,object:impl ResourceHandle,name:&[u8])
     Ok(matched)
 }
 
-fn get_property(card:&DrmDeviceFd,object:impl ResourceHandle,name:&[u8])
+pub(crate) fn get_property(card:&impl ControlDevice,object:impl ResourceHandle,name:&[u8])
     ->Result<(property::Handle,u64),Box<dyn Error>> {
     find_property(card,object,name)?.ok_or_else(||
         format!("required KMS atomic property missing: {}",String::from_utf8_lossy(name)).into())
@@ -119,7 +119,7 @@ fn apply_qemu_modes(
 }
 
 pub(crate) fn read_orientation(
-    card:&DrmDeviceFd,route:ActiveOutputRoute,
+    card:&impl ControlDevice,route:ActiveOutputRoute,
 )->Result<crate::native_mode_preview::OutputOrientation,Box<dyn Error>> {
     use crate::native_mode_preview::OutputOrientation::*;
     let plane=primary_plane(card,route,&card.plane_handles()?)?;
@@ -130,7 +130,7 @@ pub(crate) fn read_orientation(
 }
 
 fn primary_plane(
-    card:&DrmDeviceFd,route:ActiveOutputRoute,planes:&[drm::control::plane::Handle],
+    card:&impl ControlDevice,route:ActiveOutputRoute,planes:&[drm::control::plane::Handle],
 )->Result<drm::control::plane::Handle,Box<dyn Error>> {
     if planes.is_empty() || planes.len()>MAX_PLANES {
         return Err("invalid DRM plane inventory for atomic output test".into());

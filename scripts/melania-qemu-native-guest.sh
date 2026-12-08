@@ -1933,7 +1933,11 @@ run_native_xdg_multihead_shm_probe() (
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
-  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}"
+  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no
+  if [[ "$unplug" == SURVIVOR_DISPOSABLE_QEMU ]]; then
+    survivor=YES_DISPOSABLE_QEMU
+    unplug=YES_DISPOSABLE_QEMU
+  fi
   [[ "$unplug" == no || ( "$unplug" == YES_DISPOSABLE_QEMU &&
     "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot" == 0:0:ipc:primary:no:no:no:no:no:no ) ]] ||
     fatal 'preview_unplug_requires_plain_two_output_fixture'
@@ -1984,6 +1988,9 @@ run_native_xdg_multihead_shm_probe() (
   local -a server_environment=() client_environment=()
   if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH=YES_DISPOSABLE_QEMU)
+    if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+      server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR=YES_DISPOSABLE_QEMU)
+    fi
   fi
   if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT=YES_DISPOSABLE_QEMU)
@@ -2012,7 +2019,11 @@ run_native_xdg_multihead_shm_probe() (
   fi
   if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
     mode_control=live-unplug
-    client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_KEEP=YES_DISPOSABLE_QEMU)
+    if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+      client_environment+=(MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT=YES_DISPOSABLE_QEMU)
+    else
+      client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_KEEP=YES_DISPOSABLE_QEMU)
+    fi
   fi
   if [[ "$manual" == 1 ]]; then
     [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_revert_fixture_scope_conflict'
@@ -2155,24 +2166,83 @@ run_native_xdg_multihead_shm_probe() (
     fi
     control_pid=$!
     local live_code=0 control_code=0
-    run_native_xdg_multihead_client || live_code=$?
+    if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+      run_native_xdg_multihead_client &
+      client_pid=$!
+      for _ in $(seq 1 420); do
+        grep -Fxq 'MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT_HELD=true' "$dir/client.log" 2>/dev/null && break
+        kill -0 "$client_pid" 2>/dev/null && kill -0 "$server_pid" 2>/dev/null || break
+        sleep .1
+      done
+      grep -Fxq 'MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT_HELD=true' "$dir/client.log" ||
+        fatal 'preview_survivor_original_client_did_not_complete_frames'
+      kill -TERM "$server_pid"
+      wait "$client_pid" || live_code=$?
+      client_pid=''
+    else
+      run_native_xdg_multihead_client || live_code=$?
+    fi
     wait "$control_pid" || control_code=$?
     control_pid=''
     cat "$dir/mode-control.log"
     if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
       local server_code=0
-      ((live_code==1 && control_code==0)) || fatal "preview_unplug_unexpected_client_or_controller_${live_code}_${control_code}"
+      if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+        ((live_code==0 && control_code==0)) || fatal "preview_survivor_unexpected_client_or_controller_${live_code}_${control_code}"
+      else
+        ((live_code==1 && control_code==0)) || fatal "preview_unplug_unexpected_client_or_controller_${live_code}_${control_code}"
+      fi
       for _ in $(seq 1 80); do kill -0 "$server_pid" 2>/dev/null || break; sleep .1; done
       if kill -0 "$server_pid" 2>/dev/null; then fatal 'preview_unplug_server_did_not_end'; fi
       wait "$server_pid" || server_code=$?
       server_pid=''
-      ((server_code==1)) || fatal 'preview_unplug_expected_compositor_error'
       [[ "$(cat /sys/class/drm/card0-Virtual-2/status)" == disconnected ]] ||
         fatal 'preview_unplug_secondary_no_longer_disconnected'
-      grep -Eq '^MELANIA_QEMU_PREVIEW_UNPLUG_DECISION=(rejected|endpoint-closed)$' "$dir/mode-control.log" &&
+      grep -Eq '^MELANIA_QEMU_PREVIEW_UNPLUG_DECISION=(rejected|endpoint-closed)$' "$dir/mode-control.log" ||
+        fatal 'preview_unplug_old_keep_not_rejected'
+      if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+        ((server_code==0)) || fatal 'preview_survivor_compositor_did_not_exit_cleanly'
+        grep -Fqx 'MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT_SERVER_CLOSED=true' "$dir/client.log" &&
+          grep -Fqx 'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true' "$dir/server.log" ||
+          fatal 'preview_survivor_did_not_cleanly_release_lease_and_client'
+        ! grep -Fxq 'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true' "$dir/server.log" ||
+          fatal 'preview_survivor_took_the_error_cleanup_path'
+        awk '
+          /^MELANIA_QEMU_PREVIEW_SURVIVOR_SAME_ROLES / {
+            if (++roles!=1 || NF!=4 || $2!~/^role_a=[1-9][0-9]*$/ || $3!~/^role_b=[1-9][0-9]*$/ ||
+                $4!~/^removed_global=[1-9][0-9]*$/) exit 1
+            a=substr($2,8); b=substr($3,8); if (a==b) exit 1
+          }
+          /^MELANIA_QEMU_PREVIEW_SURVIVOR_FRESH_ORIGINAL_CALLBACK=11 / {
+            if (roles!=1 || ++eleven!=1 || $2!="role=" a) exit 1
+          }
+          /^MELANIA_QEMU_PREVIEW_SURVIVOR_FRESH_ORIGINAL_CALLBACK=12 / {
+            if (eleven!=1 || ++twelve!=1 || $2!="role=" b) exit 1
+          }
+          END {if (roles!=1 || eleven!=1 || twelve!=1) exit 1}
+        ' "$dir/client.log" || fatal 'preview_survivor_client_replaced_roles_or_lost_frame'
+        awk '
+          /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_CANDIDATES_RELEASED=4$/ {if (++released!=1) exit 1}
+          /^MELANIA_NATIVE_XDG_SHM_PREVIEW_SURVIVOR_WAYLAND / {
+            if (released!=1 || ++published!=1 || NF!=4 || $2=="" || $3=="" || $4!="original_roles=2") exit 1
+            id=substr($2,10)
+          }
+          /^MELANIA_NATIVE_XDG_SHM_PREVIEW_SURVIVOR_FRESH_FRAME / {
+            if (published!=1 || NF!=7 || ++new>2 || $2!="sequence=" (10+new) ||
+                $4!="connector=" id || $7!="role=" new || $6!~/^fb=[1-9][0-9]*$/ ||
+                (new==2 && $6==fb)) exit 1
+            fb=$6
+          }
+          /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SINGLE_CONSOLE_RESTORED / {if (new!=2 || ++console!=1) exit 1}
+          /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {if (console!=1 || ++closed!=1) exit 1}
+          END {if (released!=1 || published!=1 || new!=2 || console!=1 || closed!=1) exit 1}
+        ' "$dir/server.log" || fatal 'preview_survivor_missing_real_frames_or_ordered_console_restore'
+      else
+        ((server_code==1)) || fatal 'preview_unplug_expected_compositor_error'
         grep -Eq '(^MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED=Changed$|live roundtrip output inventory changed|^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY )' "$dir/server.log" &&
-        grep -Fqx 'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true' "$dir/server.log" ||
-        fatal 'preview_unplug_topology_loss_or_lease_release_not_confirmed'
+          grep -Fqx 'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true' "$dir/server.log" ||
+          fatal 'preview_unplug_topology_loss_or_lease_release_not_confirmed'
+      fi
       if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(KEEP_ADOPTED_CRTCS|LIVE_MODE_RESTORED_CRTCS|LIVE_MODE_RESTORE_COHORT|LIVE_MODE_(TIMEOUT|MANUAL_REVERT)_MS|PINNED_CONSOLE_RESTORED)=' "$dir/server.log"; then
         fatal 'preview_unplug_claimed_recovery_or_adoption'
       fi
@@ -2221,7 +2291,11 @@ run_native_xdg_multihead_shm_probe() (
         END {if (pinned!=1 || tested!=1 || done!=1 || restored!=1 || typed!=1 ||
                  staged!=1 || repainted!=1 || released!=1 || console!=1) exit 1}
       ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_survivor_restore_missing'
-      report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
+      if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+        report 'MELANIA_QEMU_PREVIEW_SURVIVOR_CONTINUED_PASS=true'
+      else
+        report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
+      fi
       return 0
     fi
     ((live_code==0 && control_code==0)) || fatal "native_xdg_multihead_live_client_or_control_failed_${live_code}_${control_code}"
@@ -2748,7 +2822,7 @@ run_preview_hot_unplug_probe() (
   [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'preview_unplug_second_virtual_output_not_ready'
   report 'MELANIA_QEMU_PREVIEW_UNPLUG_SECOND_CONNECTED_UNUSED=true'
-  run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no YES_DISPOSABLE_QEMU
+  run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no "${1:-YES_DISPOSABLE_QEMU}"
 )
 
 run_dual_output_probe() (
@@ -2991,7 +3065,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -3017,6 +3091,8 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --direct-gpu-only || 
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
   elif [[ "$1" == --preview-hot-unplug-only ]]; then
     run_preview_hot_unplug_probe
+  elif [[ "$1" == --preview-survivor-only ]]; then
+    run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-only ]]; then
     run_gtk_display_probe primary YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-secondary-only ]]; then

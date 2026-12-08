@@ -59,8 +59,88 @@ pub struct QemuLiveModeNotice {
     pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
     pub observed:std::sync::mpsc::SyncSender<()>,
 }
+pub enum QemuLiveModeEvent {
+    Preview(QemuLiveModeNotice),
+    Withdrawal(QemuLiveWithdrawalNotice),
+}
 pub type QemuLiveModeLane=(crate::native_presentation_guard::PresentationToken,
-    std::sync::mpsc::SyncSender<QemuLiveModeNotice>);
+    std::sync::mpsc::SyncSender<QemuLiveModeEvent>);
+
+/// The event-loop verifies this exact picture against its *borrowed* DRM
+/// primary FD. It is not a request from a Wayland client or Settings, does
+/// not acquire a new lease, and never authorizes an old frame callback.
+pub struct QemuLiveWithdrawalNotice {
+    pub before:crate::native_presentation_guard::PresentationToken,
+    pub key:crate::native_presentation_guard::QemuPreviewTopologyKey,
+    pub proof:crate::native_presentation_guard::QemuPreviewSurvivorProof,
+    pub output:QemuVerifiedOutput,
+    pub viewport:GpuViewport,
+    pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
+    pub observed:std::sync::mpsc::SyncSender<()>,
+    survivor:crate::native_output_topology::ActiveOutputRoute,
+    removed:crate::native_output_topology::ActiveOutputRoute,
+    mode:control::Mode,
+}
+
+struct BorrowedPreviewCard<'fd>(std::os::fd::BorrowedFd<'fd>);
+impl AsFd for BorrowedPreviewCard<'_> {
+    fn as_fd(&self)->std::os::fd::BorrowedFd<'_> {self.0}
+}
+impl drm::Device for BorrowedPreviewCard<'_> {}
+impl drm::control::Device for BorrowedPreviewCard<'_> {}
+
+/// Confirm the missing route has not reappeared, including bindings on
+/// inactive planes, without touching any connector, CRTC or input state.
+fn verify_departed_route(card:&impl ControlDevice,
+    gone:crate::native_output_topology::ActiveOutputRoute)->Result<(),Box<dyn Error>> {
+    use crate::native_atomic_output_test::get_property;
+    let c=card.get_connector(gone.connector,false)?;
+    let scanout=card.get_crtc(gone.crtc)?;
+    if c.interface()!=connector::Interface::Virtual || c.interface_id()!=2 ||
+        c.state()!=connector::State::Disconnected || c.current_encoder().is_some() ||
+        scanout.mode().is_some() || scanout.framebuffer().is_some() ||
+        get_property(card,gone.connector,b"CRTC_ID")?.1!=0 ||
+        get_property(card,gone.crtc,b"ACTIVE")?.1!=0 ||
+        get_property(card,gone.crtc,b"MODE_ID")?.1!=0 {
+        return Err("preview survivor no longer owns the proved disconnected cohort".into());
+    }
+    let planes=card.plane_handles()?;
+    if planes.is_empty() || planes.len()>32 {return Err("unexpected survivor plane inventory".into());}
+    for plane in planes {
+        if card.get_plane(plane)?.crtc()==Some(gone.crtc) ||
+            get_property(card,plane,b"CRTC_ID")?.1==u64::from(u32::from(gone.crtc)) {
+            return Err("departed CRTC has a live plane".into());
+        }
+    }
+    Ok(())
+}
+
+impl QemuLiveWithdrawalNotice {
+    pub fn verify_live_scanout(&self,fd:std::os::fd::BorrowedFd<'_>)->Result<(),Box<dyn Error>> {
+        use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
+            verify_unchanged_scanout_epoch,NativeOutputTopology,ActiveOutputTiming};
+        let card=BorrowedPreviewCard(fd);
+        let (crtc,_,front)=self.proof.scanout();
+        if self.key.survivor!=u32::from(self.survivor.connector) ||
+            self.key.removed!=u32::from(self.removed.connector) ||
+            self.output.0.id!=self.key.survivor ||
+            crtc!=u32::from(self.survivor.crtc) || front!=u32::from(self.survivor.original_fb) {
+            return Err("survivor receipt disagrees with its immutable scene notice".into());
+        }
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        verify_departed_route(&card,self.removed)?;
+        let (live,timings)=inspect_stable_active_outputs_with_timings(&card)?;
+        verify_unchanged_scanout_epoch(&NativeOutputTopology{active:vec![self.survivor]},
+            &[ActiveOutputTiming{crtc:self.survivor.crtc,mode:self.mode,position:(0,0)}],
+            &live,&timings)?;
+        if crate::native_atomic_output_test::read_orientation(&card,self.survivor)?!=OutputOrientation::Normal {
+            return Err("survivor orientation changed before protocol publication".into());
+        }
+        verify_departed_route(&card,self.removed)?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok(())
+    }
+}
 
 fn publish_live_mode(
     lane:&QemuLiveModeLane,catalog_revision:u64,
@@ -80,7 +160,8 @@ fn publish_live_mode(
     }).collect::<Result<Vec<_>,_>>()?;
     let rects=scene.windows().iter().map(|window|(window.id,window.rect)).collect();
     let (observed,ack)=std::sync::mpsc::sync_channel(1);
-    lane.1.try_send(QemuLiveModeNotice{epoch:lane.0,catalog_revision,restored,kept,rearm_after_keep,outputs,viewport,rects,observed})
+    lane.1.try_send(QemuLiveModeEvent::Preview(QemuLiveModeNotice{
+        epoch:lane.0,catalog_revision,restored,kept,rearm_after_keep,outputs,viewport,rects,observed}))
         .map_err(|_|"live Wayland mode notice lane is full or closed")?;
     ack.recv_timeout(Duration::from_secs(2))?;
     Ok(())
@@ -365,6 +446,7 @@ enum LivePreviewEnd<'card> {
     PreflightOnly,
     Restored(ExpiredLivePreview),
     Adopted(KeptLivePreview<'card>),
+    Withdrawn(PresentedPreviewSurvivor<'card>),
 }
 
 /// A preview may replace pixels for a previously confirmed role, but
@@ -750,9 +832,20 @@ struct StagedPreviewWithdrawal {
     layout:crate::output_scale::ScaledDesktopLayout,
     last:FrameIdentity,
 }
-type RepaintPreviewSurvivor<'a>=dyn FnMut(StagedPreviewWithdrawal,
+struct PresentedPreviewSurvivor<'card> {
+    flips:NativeMultiOutputFlips<'card,DrmDeviceFd>,
+    scene:RecoverableLogicalScene,
+    last:FrameIdentity,
+    survivor:crate::native_output_topology::ActiveOutputRoute,
+    removed:crate::native_output_topology::ActiveOutputRoute,
+    restored_mode:control::Mode,
+    originally_restored_fb:framebuffer::Handle,
+    preview_revision:u64,
+}
+
+type RepaintPreviewSurvivor<'a,'card>=dyn FnMut(StagedPreviewWithdrawal,
     &crate::native_atomic_output_test::LivePreviewWithdrawal,
-    &mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>+'a;
+    &mut dyn FnMut()->Result<(),String>)->Result<PresentedPreviewSurvivor<'card>,Box<dyn Error>>+'a;
 
 /// Independent samples from each opaque fixture texture must be visible
 /// in the same scanout BO (not inferred from a renderer import or flip).
@@ -841,13 +934,13 @@ fn stage_preview_withdrawal(
 /// Test the newly staged scene on the original owned survivor swapchain.
 /// The returned proof remains local to the fixture: do not publish output
 /// removal or ACK an additional Wayland frame merely from this repaint.
-fn repaint_preview_survivor(
-    card:&DrmDeviceFd,stage:StagedPreviewWithdrawal,
+fn repaint_preview_survivor<'card>(
+    card:&'card DrmDeviceFd,stage:StagedPreviewWithdrawal,
     loss:&crate::native_atomic_output_test::LivePreviewWithdrawal,
     swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
     mut guard:impl FnMut()->Result<(),String>,
     mut paint:impl FnMut(&RecoverableLogicalScene,ScanoutProjection,framebuffer::Handle)->Result<(),String>,
-)->Result<(),Box<dyn Error>> {
+)->Result<PresentedPreviewSurvivor<'card>,Box<dyn Error>> {
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
         verify_unchanged_scanout_epoch,NativeOutputTopology,ActiveOutputTiming};
     let mut validate_loss=||->Result<(),String> {
@@ -910,14 +1003,112 @@ fn repaint_preview_survivor(
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_REPAINTED survivor={} crtc={} old_fb={} fb={} source_sequence={} generation={} roles=2",
         u32::from(presented.connector),u32::from(presented.crtc),u32::from(front),
         u32::from(presented.framebuffer),last.sequence,presented.generation);
-    Ok(())
+    let mut survivor=loss.survivor;
+    survivor.original_fb=presented.framebuffer;
+    Ok(PresentedPreviewSurvivor{flips,scene:source,last,survivor,removed:loss.withdrawn,
+        restored_mode:loss.restored_mode,originally_restored_fb:front,preview_revision:0})
+}
+
+impl PresentedPreviewSurvivor<'_> {
+    fn continue_original_pair(
+        &mut self,card:&DrmDeviceFd,stream:&mut UnixStream,gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
+        lane:&QemuLiveModeLane,mut guard:impl FnMut()->Result<(),String>,
+        mut paint:impl FnMut(&RecoverableLogicalScene,ScanoutProjection,framebuffer::Handle,FrameIdentity,u64)->Result<(),String>,
+    )->Result<(),Box<dyn Error>> {
+        use crate::native_presentation_guard::{QemuPreviewTopologyKey,QemuPreviewSurvivorProof};
+        let departed=self.removed;
+        let check=|guard:&mut dyn FnMut()->Result<(),String>|->Result<(),String> {
+            guard()?;
+            crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|e|e.to_string())?;
+            verify_departed_route(card,departed).map_err(|e|e.to_string())
+        };
+        check(&mut guard)?;
+        if self.last.sequence!=10 || self.scene.windows().len()!=2 || !self.flips.verify_quiescent_topology()? {
+            return Err("continued fixture did not start at the expected retained frame boundary".into());
+        }
+        let key=QemuPreviewTopologyKey{catalog_revision:self.preview_revision,
+            survivor:u32::from(self.survivor.connector),removed:u32::from(self.removed.connector)};
+        let proof=QemuPreviewSurvivorProof::from_verified_flip(lane.0,key,u32::from(self.survivor.crtc),
+            u32::from(self.originally_restored_fb),u32::from(self.survivor.original_fb))
+            .ok_or("no verified fresh survivor front")?;
+        let [projection]=self.flips.scaled_layout().projections() else {
+            return Err("continued fixture did not acquire exactly one renderer projection".into());
+        };
+        let output=projection.native_head();
+        let timing=crate::outputs::exact_mode_key(&self.restored_mode).ok_or("survivor has no exact mode")?;
+        let viewport=GpuViewport::new(i32::from(timing.width),i32::from(timing.height))?;
+        let rects=self.scene.windows().iter().map(|w|(w.id,w.rect)).collect();
+        let (observed,ack)=std::sync::mpsc::sync_channel(1);
+        lane.1.try_send(QemuLiveModeEvent::Withdrawal(QemuLiveWithdrawalNotice{
+            before:lane.0,key,proof,output:(output,timing,projection.orientation()),
+            viewport,rects,observed,survivor:self.survivor,removed:self.removed,mode:self.restored_mode,
+        })).map_err(|_|"survivor notice could not reach the original Wayland event loop")?;
+        ack.recv_timeout(Duration::from_secs(8))?;
+        check(&mut guard)?;
+        let deadline=Instant::now()+Duration::from_secs(18);
+        let mut presenter=NativeShmMultiPresenter::default();
+        for index in 11..=12 {
+            let frame=read_frame_event(stream,gpu,Some(self.last),||check(&mut guard).map_err(io::Error::other),
+                ||Ok((Instant::now()>=deadline).then_some(())))?;
+            let ReadEvent::Frame(identity,job)=frame else {
+                return Err("original client did not provide both post-withdrawal frames".into());
+            };
+            let slot=if index==11 {1}else{2};
+            let before=self.scene.get(slot).ok_or("original survivor role disappeared")?;
+            if identity.sequence!=index || job.1!=slot || !before.visible {
+                return Err("survivor got a replacement role or reordered frame".into());
+            }
+            inspect_fresh_preview_shm(&job.2,before,self.flips.scaled_layout())?;
+            let geometry=before.rect;
+            let ticket=job.0;
+            let old=self.survivor.original_fb;
+            presenter.submit_projected(&mut self.flips,&self.scene,job,Some(geometry),Duration::from_secs(3),
+                ||check(&mut guard),|scene,projection,fb,_|paint(scene,projection,fb,identity,slot))?;
+            let mut shown=None;
+            loop {
+                check(&mut guard)?;
+                presenter.check_deadline(&mut self.flips,Instant::now())?;
+                if !drm_readable(card)? {continue;}
+                let expected_connector=self.survivor.connector;
+                let expected_crtc=self.survivor.crtc;
+                if let Some(done)=presenter.on_drm_readable_with(&mut self.flips,&mut self.scene,||check(&mut guard),|r|{
+                    if r.connector!=expected_connector || r.crtc!=expected_crtc || r.framebuffer==old ||
+                        r.generation!=identity.generation || shown.replace(*r).is_some() {
+                        return Err("foreign post-withdrawal flip".to_string());
+                    }
+                    Ok(())
+                })? {
+                    if done!=ticket {return Err("foreign post-withdrawal scheduler ticket".into());}
+                    break;
+                }
+            }
+            let shown=shown.ok_or("original client damage did not reach the survivor")?;
+            self.survivor.original_fb=shown.framebuffer;
+            check(&mut guard)?;
+            if !self.flips.verify_quiescent_topology()? {
+                return Err("post-withdrawal framebuffer not confirmed".into());
+            }
+            println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_SURVIVOR_FRESH_FRAME sequence={} generation={} connector={} crtc={} fb={} role={slot}",
+                identity.sequence,identity.generation,key.survivor,u32::from(shown.crtc),u32::from(shown.framebuffer));
+            acknowledge(stream,identity)?;
+            self.last=identity;
+        }
+        // The guest signals the compositor only after both client frame
+        // callbacks. Keep the original stream and scene until clean EOF.
+        let stop_deadline=Instant::now()+Duration::from_secs(12);
+        match read_frame_event(stream,gpu,Some(self.last),||check(&mut guard).map_err(io::Error::other),
+            ||Ok((Instant::now()>=stop_deadline).then_some(())))? {
+            ReadEvent::Closed=>Ok(()),
+            _=>Err("surviving fixture did not close at its guarded frame boundary".into()),
+        }
+    }
 }
 
 fn preflight_qemu_live_scene<'card>(
     card:&'card DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
     live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,half:Option<SoftwareRotationHead>,
-    mut repaint_survivor:Option<&mut RepaintPreviewSurvivor<'_>>,
-    mut guard:impl FnMut()->Result<(),String>,
+    mut repaint_survivor:Option<&mut RepaintPreviewSurvivor<'_,'card>>,
+    continue_survivor:bool,mut guard:impl FnMut()->Result<(),String>,
 )->Result<(LivePreviewEnd<'card>,(u16,u16)),Box<dyn Error>> {
     let roundtrip=input.is_some();
     use crate::native_mode_preview_ipc::LiveModeChoice;
@@ -1202,6 +1393,7 @@ fn preflight_qemu_live_scene<'card>(
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true");
                 Ok(())
             }) {
+            let mut presented_survivor=None;
             if let Some(withdrawal)=error.downcast_ref::<crate::native_atomic_output_test::LivePreviewWithdrawal>() {
                 println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY survivor={} removed={} vblank={}",
                     u32::from(withdrawal.survivor.connector),u32::from(withdrawal.withdrawn.connector),
@@ -1212,8 +1404,12 @@ fn preflight_qemu_live_scene<'card>(
                             u32::from(withdrawal.survivor.connector),last.sequence,last.generation,
                             stage.plan.candidate().windows().len());
                         if let Some(repaint)=repaint_survivor.as_mut() {
-                            if let Err(reason)=repaint(stage,withdrawal,&mut guard) {
-                                eprintln!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REPAINT_FAILED={reason}");
+                            match repaint(stage,withdrawal,&mut guard) {
+                                Ok(mut presented)=>{
+                                    presented.preview_revision=generation;
+                                    presented_survivor=Some(presented);
+                                }
+                                Err(reason)=>eprintln!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REPAINT_FAILED={reason}"),
                             }
                         }
                     },
@@ -1246,6 +1442,12 @@ fn preflight_qemu_live_scene<'card>(
                 let count=resources.len();
                 drop(resources);
                 println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_CANDIDATES_RELEASED={count}");
+                if continue_survivor {
+                    if let Some(presented)=presented_survivor {
+                        guard()?;
+                        return Ok((LivePreviewEnd::Withdrawn(presented),size));
+                    }
+                }
             } else if !restored {
                 std::mem::forget(resources);
             }
@@ -1397,6 +1599,13 @@ fn run_active_multi_shm(
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if asynchronous_preview=>true,
         _=>return Err("rearm after Keep requires isolated asynchronous QEMU preview".into()),
+    };
+    let continue_survivor=match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip && !asynchronous_preview && !rearm_after_keep &&
+            std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("preview survivor requires the isolated synchronous detached-head fixture".into()),
     };
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     // A session that runs display previews must preserve its console
@@ -1554,6 +1763,7 @@ fn run_active_multi_shm(
     let mut rebuilt_egl=false;
     let egl_retry_head=std::cell::Cell::new(None::<u32>);
     let mut adopted_session=None;
+    let mut withdrawn_session=None;
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
@@ -1914,7 +2124,14 @@ fn run_active_multi_shm(
                     preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity,admitted,rearm_after_keep}),
                     &mode_lane,half,Some(&mut |stage,loss,check|repaint_preview_survivor(
                         &card,stage,loss,&swapchains,check,|scene,mapping,fb|
-                            draw(scene,mapping,fb,None,false,true))),&mut guard)?;
+                            draw(scene,mapping,fb,None,false,true))),continue_survivor,&mut guard)?;
+                if let LivePreviewEnd::Withdrawn(mut survivor)=expired {
+                    flips.revoke();
+                    let work=survivor.continue_original_pair(&card,&mut stream,&gpu,&mode_lane,&mut guard,
+                        |scene,projection,fb,identity,slot|draw(scene,projection,fb,Some((identity.sequence,slot)),false,false));
+                    withdrawn_session=Some(survivor);
+                    return work;
+                }
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT={trial_width}x{trial_height} outputs=2 test_only=1 fronts_preserved=1");
                 if let LivePreviewEnd::Adopted(kept)=expired {
                     adopted_session=Some(kept);
@@ -2013,7 +2230,7 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEPT_PREVIEW_AFTER={}",kept.state.last.sequence);
             let (outcome,_)=preflight_qemu_live_scene(&card,kept.state.flips.scaled_layout(),&kept.state.scene,
                 Some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:kept.state.last,
-                    admitted:Some(request),rearm_after_keep}),&mode_lane,kept.half,None,&mut guard)?;
+                    admitted:Some(request),rearm_after_keep}),&mode_lane,kept.half,None,false,&mut guard)?;
             match outcome {
                 LivePreviewEnd::Restored(restored)=>{
                     kept.repaint_restored(&card,restored.scene,restored.last,&mut guard)?;
@@ -2038,7 +2255,8 @@ fn run_active_multi_shm(
                     *kept=next;
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_SESSION_HANDOFF=true");
                 },
-                LivePreviewEnd::PreflightOnly=>return Err("a selected kept-mode change never activated".into()),
+                LivePreviewEnd::PreflightOnly|LivePreviewEnd::Withdrawn(_)=>
+                    return Err("an unsupported kept-mode continuation was attempted".into()),
             }
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2");
@@ -2047,8 +2265,10 @@ fn run_active_multi_shm(
     // On a clean exit from the isolated preview session, return
     // both heads to the independently pinned console atomically.
     // The usual non-preview path retains its existing per-CRTC rollback.
-    let atomic=pinned_console.is_some() && (work.is_ok() || adopted_session.is_some());
+    let atomic=withdrawn_session.is_none() && pinned_console.is_some() &&
+        (work.is_ok() || adopted_session.is_some());
     let mut cleanup=None;
+    let mut retain_owned_buffers=false;
     if atomic {
         let settled=(||->Result<(),Box<dyn Error>>{
             guard()?;
@@ -2068,7 +2288,7 @@ fn run_active_multi_shm(
             for entry in &mut rollback {entry.ownership_lost=true;}
             // The currently scanned GBM set is uncertain after an error.
             // Avoid implicit RMFB on drop; the process owns a bounded set.
-            std::mem::forget(buffers);
+            retain_owned_buffers=true;
             if let Some(kept)=adopted_session.take() {std::mem::forget(kept.draw);}
             cleanup=Some(error);
         } else {
@@ -2077,7 +2297,36 @@ fn run_active_multi_shm(
     }
     flips.revoke();
     drop(flips);
-    if !atomic {
+    let withdrawn=withdrawn_session.is_some();
+    if let Some(mut survivor)=withdrawn_session.take() {
+        let settled=(||->Result<(),Box<dyn Error>>{
+            guard()?;
+            verify_departed_route(&card,survivor.removed)?;
+            if !survivor.flips.verify_quiescent_topology()? {
+                return Err("single-screen fixture cannot drop a pending scanout".into());
+            }
+            // The original owner of the surviving two-slot swapchain
+            // restores only its own console. Never try to reattach the
+            // vanished output or carry an earlier two-head proof forward.
+            let index=rollback.iter().position(|entry|entry.connector==survivor.survivor.connector)
+                .ok_or("survivor console lacks its original rollback owner")?;
+            if rollback.len()!=2 || !rollback.iter().any(|entry|entry.connector==survivor.removed.connector) {
+                return Err("survivor console cleanup lost the departed owner identity".into());
+            }
+            rollback[index].restore()?;
+            verify_departed_route(&card,survivor.removed)?;
+            guard()?;
+            for entry in &mut rollback {entry.restored=true;}
+            survivor.flips.revoke();
+            Ok(())
+        })();
+        if let Err(error)=settled {
+            for entry in &mut rollback {entry.ownership_lost=true;}
+            retain_owned_buffers=true;
+            cleanup=Some(error);
+        }
+    }
+    if !atomic && !withdrawn {
         if let Err(error)=guard() {
             for entry in &mut rollback {entry.ownership_lost=true;}
             cleanup=Some(Box::<dyn Error>::from(error));
@@ -2091,7 +2340,7 @@ fn run_active_multi_shm(
             }
         }
     }
-    if cleanup.is_none() {
+    if cleanup.is_none() && !withdrawn {
         if let Some(pinned)=pinned_console {
             let settled=(||->Result<(),Box<dyn Error>>{
                 guard()?;
@@ -2102,6 +2351,7 @@ fn run_active_multi_shm(
             cleanup=settled.err();
         }
     }
+    if retain_owned_buffers {std::mem::forget(buffers);}
     match (work,cleanup) {
         (Ok(()),None)=>Ok(()),
         (Err(error),None)|(Ok(()),Some(error))=>Err(error),
