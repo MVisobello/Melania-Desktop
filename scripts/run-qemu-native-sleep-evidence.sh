@@ -140,10 +140,14 @@ work="$(mktemp -d -t melania-guest-sleep-XXXXXXXX)"
 observer=''
 client_pid=''
 relay_pid=''
+forced_second=''
 cleanup() {
   [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
   [[ -z "$relay_pid" ]] || kill -TERM "$relay_pid" 2>/dev/null || true
   [[ -z "$observer" ]] || kill -TERM "$observer" 2>/dev/null || true
+  if [[ -n "$forced_second" && "$(cat "${forced_second%/*}/enabled" 2>/dev/null)" == disabled ]]; then
+    printf '%s\n' detect > "$forced_second" || true
+  fi
   if [[ -s "$work/client.log" ]]; then sed -e '/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true$/d' -e '/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=[0-9][0-9]*$/d' "$work/client.log" > /dev/ttyS0; fi
   if [[ -s "$work/clock.log" && ! -f "$work/server_log_reported" ]]; then
     cat "$work/clock.log" > /dev/ttyS0
@@ -189,6 +193,23 @@ if [[ "$source_mode" == bridge ]]; then
   log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
   fixture=/mnt/melania-native-sleep
   if [[ "$sleep_auth" == retained-dual ]]; then
+    # Match the proven two-head fixture: force only the dormant virtual
+    # connector's detect state; the compositor owns the actual modeset.
+    first=/sys/class/drm/card0-Virtual-1
+    second=/sys/class/drm/card0-Virtual-2
+    virtio_bound=0
+    for link in /sys/class/drm/card0/device/driver /sys/class/drm/card0/device/virtio*/driver; do
+      if [[ -L "$link" && "$(basename "$(readlink -f "$link")")" == virtio_gpu ]]; then virtio_bound=1; fi
+    done
+    [[ "$virtio_bound" == 1 && -w "$second/status" &&
+       "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+       "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+      fail dual_retained_virtual_baseline_unavailable
+    forced_second="$second/status"
+    printf '%s\n' on > "$forced_second" || fail dual_retained_virtual_connect_failed
+    [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
+      fail dual_retained_virtual_secondary_not_dormant
+    log 'MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_HEAD_ARMED=true'
     # Keep both existing processes independent of an optical drive that
     # can lose its read queue when the virtual machine resumes.
     fixture="$(mktemp -d /run/melania-dual-sleep.XXXXXX)"
@@ -273,6 +294,14 @@ else
 fi
 ((status==0)) || fail "no_confirmed_sleep_gap_exit_$status"
 [[ "$(cat /proc/sys/kernel/random/boot_id)" == "$boot_id" ]] || fail guest_rebooted
+if [[ "$sleep_auth" == retained-dual ]]; then
+  [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/enabled")" == disabled ]] || fail dual_retained_virtual_baseline_not_restored
+  printf '%s\n' detect > "$forced_second" || fail dual_retained_virtual_redetect_failed
+  [[ "$(cat "$second/status")" == disconnected ]] || fail dual_retained_virtual_connector_not_restored
+  forced_second=''
+  log 'MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_BASELINE_RESTORED=true'
+fi
 dmesg --color=never | grep -E 'PM: suspend (entry|exit)' > "$work/kernel-sleep.log" || fail power_log_missing
 # Tag the actual post-wake dmesg readout. Live printk also emits the same
 # lines before ordinary userspace resumes; never mix the two sources.

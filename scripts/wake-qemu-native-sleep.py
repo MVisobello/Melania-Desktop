@@ -74,6 +74,7 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_LOGIND_RESUME=true",
         ) if require_logind else ()),
         *((
+            r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_HEAD_ARMED=true",
             r"MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true",
             r"MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true",
             r"MELANIA_NATIVE_SLEEP_RETAINED_SHM_STAGED=2",
@@ -82,6 +83,7 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=([0-9]+)",
             r"MELANIA_NATIVE_DUAL_SLEEP_RETAINED_SCENE_VERIFIED=2",
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
+            r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_BASELINE_RESTORED=true",
         ) if require_dual_retained else (
             r"MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=1",
             r"MELANIA_NATIVE_DIRECT_SHM_ONLY_GPU_PAIR_VISIBLE=true",
