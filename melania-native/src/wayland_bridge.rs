@@ -8596,9 +8596,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             return Err("wake DRM route changed before protected scanout".into());
                         }
                         if qemu_dual_retained_sleep {
-                            // This first retained-dual probe never reopens graphics,
-                            // authentication or input. Verify the same scene under
-                            // the still-revoked Wayland guard and close this readback.
+                            // Verify the exact retained scene before painting black
+                            // on the fresh seat. The isolated renderer accepts
+                            // neither these client pixels nor input or credentials.
                             let (staged_epoch,roles,plan)=sleep_retained_pair.take()
                                 .ok_or("dual wake lacks the pre-sleep SHM scene")?;
                             if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
@@ -8609,6 +8609,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 cache.validate_live_renderer_replay(&state.direct_gpu_layout,&plan)?;
                             }
                             println!("MELANIA_NATIVE_DUAL_SLEEP_RETAINED_SCENE_VERIFIED=2");
+                            melania_native::native_gbm_scanout::qemu_protect_dual_after_system_sleep(
+                                owner.duplicate_live_fd()?,&fresh_route,&mut sleep_gate,epoch,
+                                &state.native_presentation_guard,
+                                ||session.is_active() && owner.verify_identity().is_ok(),
+                            )?;
                         } else if let Some(channel)=qemu_wake_credential.take() {
                             use melania_native::native_gbm_scanout::{
                                 qemu_replay_after_authenticated_sleep,QemuAuthenticatedWake,

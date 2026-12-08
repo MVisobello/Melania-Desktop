@@ -88,7 +88,7 @@ fn publish_live_mode(
 
 /// Wait at most one slice for actual DRM event readiness. Deadlines are
 /// enforced by the dispatcher; lack of POLLIN is never a presentation.
-fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
+pub(super) fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
     let mut fds=[PollFd::new(card,PollFlags::IN)];
     match poll(&mut fds,50) {
         Ok(_)=>{},

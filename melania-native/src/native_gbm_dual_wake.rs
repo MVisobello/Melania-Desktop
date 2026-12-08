@@ -1,0 +1,169 @@
+//! Isolated two-CRTC black-only wake producer. No Wayland transport,
+//! client image, credential, or ordinary input is admitted on this path.
+use super::*;
+use crate::{
+    native_output_dispatch::NativeMultiOutputFlips,
+    native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch},
+    native_presentation_guard::NativePresentationGuard,
+    native_system_sleep::{QemuDualWakeKmsCohort,SleepEpoch,SystemSleepGate},
+};
+use std::num::NonZeroU64;
+
+pub fn qemu_protect_dual_after_system_sleep(
+    fd:OwnedFd, expected:&QemuSleepRoute,
+    gate:&mut SystemSleepGate, epoch:SleepEpoch, revoked:&NativePresentationGuard,
+    eligible:impl Fn()->bool,
+)->Result<(),Box<dyn Error>> {
+    let disposable=["/sys/class/dmi/id/sys_vendor","/sys/class/dmi/id/product_name"].iter()
+        .filter_map(|path|std::fs::read_to_string(path).ok())
+        .any(|value|["QEMU","Bochs","KVM"].iter().any(|name|value.contains(*name)));
+    let dedicated=std::fs::read_link("/proc/self/fd/0")
+        .is_ok_and(|path|path==std::path::Path::new("/dev/tty1"));
+    if !disposable || !dedicated || !revoked.permanently_revoked() ||
+        std::env::var("MELANIA_NATIVE_QEMU_DUAL_RETAINED_SLEEP").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return Err("dual protected wake requires a revoked bridge on the isolated QEMU VT".into());
+    }
+    crate::native_drm_master::verify_drm_master(fd.as_fd())?;
+    let card=DrmDeviceFd::new(DeviceFd::from(fd));
+    let mut guard=||->Result<(),String> {
+        if !eligible() {return Err("dual protected wake lease is inactive".into());}
+        crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
+    };
+    guard()?;
+    expected.0.single_active()?;
+    let (active,timings)=inspect_stable_active_outputs_with_timings(&card)?;
+    verify_unchanged_scanout_epoch(&expected.0,&expected.1,&active,&timings)?;
+    crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
+        |guard|render_black_cohort(&card,gate,epoch,revoked,guard))?;
+    guard()?;
+    let (active,timings)=inspect_stable_active_outputs_with_timings(&card)?;
+    verify_unchanged_scanout_epoch(&expected.0,&expected.1,&active,&timings)?;
+    guard()?;
+    println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true");
+    Ok(())
+}
+
+fn render_black_cohort(
+    card:&DrmDeviceFd,gate:&mut SystemSleepGate,epoch:SleepEpoch,revoked:&NativePresentationGuard,
+    guard:&mut dyn FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    guard()?;
+    let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
+    let cohort=QemuDualWakeKmsCohort::pin(baseline.clone(),timings.clone())
+        .map_err(|e|format!("dual wake timing pin: {e:?}"))?;
+    let budget=baseline.active.iter().map(|r|u64::from(r.width)*u64::from(r.height)*8).sum::<u64>();
+    if budget>64*1024*1024 {return Err("dual protected wake exceeds its 64 MiB image budget".into());}
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+        GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
+    let mut buffers=Vec::new();
+    let mut swapchains=Vec::new();
+    let mut rollback=Vec::new();
+    for route in &baseline.active {
+        guard()?;
+        let original=card.get_crtc(route.crtc)?;
+        let timing=timings.iter().find(|t|t.crtc==route.crtc).ok_or("lost pinned wake timing")?;
+        if original.framebuffer()!=Some(route.original_fb) ||
+            original.mode()!=Some(timing.mode) || original.position()!=timing.position {
+            return Err("wake CRTC changed while allocating black scanouts".into());
+        }
+        let mut slots=Vec::new();
+        for _ in 0..2 {
+            let buffer=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
+                Fourcc::Argb8888,&[Modifier::Linear])?;
+            let resource=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+            let id=*resource.as_ref();
+            slots.push(id);
+            buffers.push((id,buffer,resource));
+        }
+        let ids:[framebuffer::Handle;2]=slots.try_into().map_err(|_|"missing exact wake swapchain")?;
+        swapchains.push((route.connector,ids));
+        rollback.push(Restore{card,original,connector:route.connector,original_encoder:route.original_encoder,
+            submitted:false,restored:false,ownership_lost:false,persistent_master_fence:true,owned_fbs:ids});
+    }
+    let display=unsafe {EGLDisplay::new(gbm)}?;
+    let mut renderer=unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?;
+    let (active,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    verify_unchanged_scanout_epoch(&baseline,&timings,&active,&modes)?;
+    guard()?;
+    let mut flips=NativeMultiOutputFlips::capture_qemu(card,&swapchains)?;
+    let work=(||->Result<(),Box<dyn Error>> {
+        let (generation,routes)=cohort.admission();
+        let (local,target)=gate.qemu_fresh_authenticated_dual_wake(epoch,revoked,true,generation,routes)
+            .map_err(|e|format!("dual wake fresh presentation gate: {e:?}"))?;
+        let frame=NonZeroU64::MIN;
+        let mut coverage=target.begin_black_coverage(frame);
+        for route in &baseline.active {flips.invalidate_output(route.connector);}
+        if flips.render_projected_dirty_outputs(frame.get(),Duration::from_secs(3),|mapping,fb,_|{
+            guard()?;
+            let output=mapping.native_head();
+            let route=routes.iter().find(|r|r.connector.get()==output.id).ok_or("foreign black wake output")?;
+            let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost owned black wake buffer")?;
+            let size=(output.physical_width as i32,output.physical_height as i32);
+            {
+                let mut target=renderer.bind(buffer).map_err(|e|e.to_string())?;
+                let mut draw=renderer.render(&mut target,size.into(),Transform::Normal).map_err(|e|e.to_string())?;
+                draw.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])
+                    .map_err(|e|e.to_string())?;
+                draw.finish().map_err(|e|e.to_string())?.wait().map_err(|e|e.to_string())?;
+                verify_blackout_pixels(&mut renderer,size.0,size.1,true).map_err(|e|e.to_string())?;
+            }
+            coverage.stage(*route,fb.into()).map_err(|e|format!("stage black wake scanout: {e:?}"))?;
+            rollback.iter_mut().find(|record|record.owned_fbs.contains(&fb))
+                .ok_or("missing black wake rollback owner")?.submitted=true;
+            guard()
+        })?!=2 {return Err("both heads did not queue a fresh black wake scanout".into());}
+        let mut receipts=Vec::new();
+        while receipts.len()<2 {
+            guard()?;
+            flips.check_deadlines(Instant::now())?;
+            if !super::multi_worker::drm_readable(card)? {continue;}
+            for receipt in flips.receive_ready()? {
+                coverage.record(receipt).map_err(|e|format!("black wake flip evidence: {e:?}"))?;
+                receipts.push(receipt);
+            }
+        }
+        let receipts=receipts.try_into().map_err(|_|"expected exactly two black wake flip receipts")?;
+        guard()?;
+        if !flips.verify_quiescent_topology()? {return Err("black wake scanout did not settle".into());}
+        let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+        let admitted=cohort.verify_fronts(&live,&modes,receipts,frame)
+            .map_err(|e|format!("black wake DRM timing/front readback: {e:?}"))?;
+        guard()?;
+        coverage.confirm(gate,&local,true,generation,admitted)
+            .map_err(|e|format!("dual wake protection coverage: {e:?}"))?;
+        if gate.allows_ordinary_input() || gate.permits_replayed_input(&local,true,generation) ||
+            !revoked.permanently_revoked() {
+            return Err("isolated black wake must not authorize input".into());
+        }
+        for receipt in receipts {
+            println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_ACK connector={} crtc={} fb={} generation={}",
+                u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
+        }
+        println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_COVERAGE=true");
+        Ok(())
+    })();
+    flips.revoke();
+    drop(flips);
+    let restored=(||->Result<(),Box<dyn Error>> {
+        for entry in &mut rollback {
+            guard()?;
+            entry.restore()?;
+        }
+        guard()?;
+        let (active,modes)=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&baseline,&timings,&active,&modes)?;
+        Ok(())
+    })();
+    if restored.is_err() {
+        // With unknown ownership, neither Drop modesets nor RMFB is safe.
+        for entry in &mut rollback {entry.ownership_lost=true;}
+        std::mem::forget(buffers);
+    }
+    match (work,restored) {
+        (Ok(()),Ok(()))=>Ok(()),
+        (Err(error),Ok(()))|(Ok(()),Err(error))=>Err(error),
+        (Err(error),Err(restore))=>Err(format!("{error}; dual black wake rollback: {restore}").into()),
+    }
+}
