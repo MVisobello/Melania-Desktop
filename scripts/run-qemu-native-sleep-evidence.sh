@@ -576,11 +576,12 @@ if [[ "$client_protocol" == enabled ]]; then
     /^MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true$/ { revoke=NR }
     /^MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_old=NR; oldreg=$3; if ($2!=surface) bad=1 }
     /^MELANIA_CLIENT_S3_PROTOCOL_STALE_REFUSED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_stale=NR; if ($2!=surface || $3!=oldreg) bad=1 }
-    /^MELANIA_CLIENT_S3_PROTOCOL_FRESH_CREATED surface=[1-9][0-9]* registry=[1-9][0-9]* buffer=[1-9][0-9]*$/ { client_new=NR; if ($2!=surface || $3==oldreg || $4!=buffer) bad=1 }
+    /^MELANIA_CLIENT_S3_PROTOCOL_FRESH_CREATED surface=[1-9][0-9]* registry=[1-9][0-9]* buffer=[1-9][0-9]*$/ { client_new=NR; newreg=$3; if ($2!=surface || newreg==oldreg || $4!=buffer) bad=1 }
+    /^MELANIA_CLIENT_S3_PROTOCOL_SCOPE_RETIRED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_exit=NR; if ($2!=surface || $3!=newreg) bad=1 }
     /^MELANIA_NATIVE_S3_DMA_(CALLBACK|RIGHT_FLIP)/ { bad=1 }
     END { exit !(olds==1 && shms==1 && exports==1 && refusals==1 && creates==1 && closes==1 && proofs==1 &&
       old<retire && retire<pam && pam<shm && shm<fresh && fresh<stale && stale<create && create<closed &&
-      closed<proof && proof<revoke && client_old && client_old<client_stale && client_stale<client_new && !bad) }
+      closed<proof && proof<revoke && client_old && client_old<client_stale && client_stale<client_new && client_new<client_exit && !bad) }
   ' "$report/serial.normalized.log" ||
     { echo "Missing or out-of-order scoped protocol-only import" >&2; exit 1; }
   printf '%s\n' 'MELANIA_QEMU_S3_SAME_CLIENT_PROTOCOL_ONLY_PASS=true'

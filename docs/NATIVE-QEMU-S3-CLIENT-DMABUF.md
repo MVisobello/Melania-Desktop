@@ -10,7 +10,21 @@ oracle (`scripts/verify-qemu-s3-client-dmabuf.py`) reads independent QMP and cli
 logs plus compositor serial and captures; its Python tests use synthetic
 receipts only. Neither file changes the existing runtime path on its own.
 
-## Wire and render seam (exact main a32139c7)
+## Protocol-only integration milestone
+
+The isolated probe workflow additionally runs the existing real Forky
+retained dual redraw lane with `MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL=enabled`
+on top of the explicit fresh EGL import lane. In that case the original
+two-window client stages async old params before sleep; after PAM and the
+separate verified SHM redraw, the compositor rejects those stale params and
+imports a newly allocated GPU buffer only for the original peer. The client
+receives a protocol `created` event, destroys the buffer without attaching
+it to a surface, then waits for the scoped global to retire. The extra
+protocol operation has no frame callback, KMS commit, or presentation ACK.
+The dedicated host pass marker ends in `PROTOCOL_ONLY_PASS` and is
+intentionally not consumed by the full KMS evidence oracle below.
+
+## Wire and render seam (base a32139c7)
 
 1. Include the helper in `qemu-continuous-two-windows.rs` with
    `#[path="qemu_s3_dmabuf/client_transport.rs"] mod s3_dmabuf;`. Keep its

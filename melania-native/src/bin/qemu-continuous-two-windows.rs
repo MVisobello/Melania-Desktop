@@ -1267,7 +1267,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 while state.s3_globals.len()<2 && !state.s3_error {
                     queue.blocking_dispatch(&mut state)?;
                 }
-                let [(original,_),(name,fresh_global)]=state.s3_globals.as_slice() else {
+                let [(original,old_global),(name,fresh_global)]=state.s3_globals.as_slice() else {
                     return Err("scoped DMA-BUF fresh registry inventory is ambiguous".into());
                 };
                 if *original!=old_name || *name==old_name || state.s3_removed.as_slice()!=[old_name]
@@ -1276,6 +1276,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     return Err("scoped DMA-BUF lost the original surface/registry retirement".into());
                 }
                 let name=*name;
+                let old_global=old_global.clone();
                 let fresh_global=fresh_global.clone();
                 qemu_s3_transport::FixtureImage::create(&old_params);
                 connection.flush()?;
@@ -1286,6 +1287,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     return Err("old params were not refused nonfatally on the same connection".into());
                 }
                 old_params.destroy();
+                old_global.destroy();
                 println!("MELANIA_CLIENT_S3_PROTOCOL_STALE_REFUSED surface={} registry={old_name}",
                     surface.id().protocol_id());
                 let image=qemu_s3_transport::FixtureImage::for_authenticated_right_redraw()?;
@@ -1311,7 +1313,20 @@ fn main()->Result<(),Box<dyn Error>> {
                 // any presentation ACK. The original SHM redraw is separate.
                 new_buffer.destroy();
                 fresh_params.destroy();
+                fresh_global.destroy();
                 connection.flush()?;
+                // Do not race disconnection against the compositor on
+                // the same dispatch as the fresh buffer destruction.
+                while !state.s3_removed.contains(&name) && !state.s3_error {
+                    queue.blocking_dispatch(&mut state)?;
+                }
+                if state.s3_error || state.s3_removed.as_slice()!=[old_name,name] ||
+                    state.frame_done_count!=3 || state.buffer_released
+                {
+                    return Err("scoped protocol teardown did not preserve the no-presentation boundary".into());
+                }
+                println!("MELANIA_CLIENT_S3_PROTOCOL_SCOPE_RETIRED surface={} registry={name}",
+                    surface.id().protocol_id());
                 std::io::stdout().flush()?;
             }
             return Ok(());

@@ -196,8 +196,6 @@ struct QemuWakeFrame {
     pixels:melania_native::owned_shm::RetainedShmPixels,
 }
 
-// Only active inside a disposable, authenticated S3 scope. This is not
-// a token for the regular client queues, nor does it readmit the seat.
 #[path="bin/qemu_s3_dmabuf/scoped_global.rs"]
 mod qemu_s3_scoped_peer;
 
@@ -215,6 +213,8 @@ struct QemuS3DmaProtocol {
     failed:bool,
 }
 
+// Only active inside a disposable, authenticated S3 scope. This is not
+// a token for the regular client queues, nor does it readmit the seat.
 struct QemuWakeFrameSlot {
     role:WlSurface,
     size:(i32,i32),
@@ -7390,9 +7390,12 @@ fn qemu_s3_probe_fresh_protocol(
     state.dmabuf.disable_global::<BridgeState>(&state.display_handle,&fresh);
     state.dmabuf.destroy_global::<BridgeState>(&state.display_handle,fresh);
     state.dmabuf.destroy_global::<BridgeState>(&state.display_handle,scope.old);
-    scope.imported.take();
-    scope.renderer.take();
+    drop(scope.imported.take());
+    drop(scope.renderer.take());
     drop(scope);
+    // Notify registry removal before the retained client is allowed to
+    // disconnect, so the exact right role stays alive through import.
+    display.flush_clients()?;
     result
 }
 
