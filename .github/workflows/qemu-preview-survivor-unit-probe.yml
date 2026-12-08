@@ -17,8 +17,12 @@ jobs:
         run: |
           set -euo pipefail
           git rev-parse HEAD
-          sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
+          # Avoid the repeatedly timing-out regional EC2 mirror. Apt signatures stay required.
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            sudo sed -i -E 's#https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/apt-mirrors.txt
+          fi
+          sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
           cargo test -p melania-native --lib native_output_topology::tests
