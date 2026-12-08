@@ -1,0 +1,25 @@
+name: Melania ordinary lock proof contracts
+on:
+  push:
+    branches:
+      - 'probe/lock/ordinary-gate/**'
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test proof state and QMP evidence contracts; no runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf '#[path="%s/melania-native/src/qemu_ordinary_lock_gate.rs"]\nmod qemu_ordinary_lock_gate;\n' "$PWD" > "$RUNNER_TEMP/lock_gate.rs"
+          rustc --test --edition=2021 -D warnings "$RUNNER_TEMP/lock_gate.rs" -o "$RUNNER_TEMP/lock-gate-test"
+          "$RUNNER_TEMP/lock-gate-test"
+          python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v
