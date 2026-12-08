@@ -629,10 +629,29 @@ fn observe_preview_connector_loss(
     };
     let first=read()?;
     if read()?!=first {return Err("preview loss readback changed between samples".into());}
-    let (survivor,gone,retained,_,_)=first;
+    let (survivor,gone,retained,_,attached)=&first;
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_READBACK survivor={} crtc={} fb={} removed={} route={}",
         u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
-        u32::from(gone.connector),if retained {"retained"} else {"detached"});
+        u32::from(gone.connector),if *retained {"retained"} else {"detached"});
+    if !*retained {return Ok(());}
+    let [plane]=attached.as_slice() else {return Err("lost head lacks its pinned primary plane".into());};
+    // Prepare recovery without touching the still-visible scanout.
+    // The QEMU trial covers only the proved, disconnected cohort.
+    let mut detach=AtomicModeReq::new();
+    for (object,property) in [
+        (gone.connector.into(),get_property(card,gone.connector,b"CRTC_ID")?.0),
+        (gone.crtc.into(),get_property(card,gone.crtc,b"ACTIVE")?.0),
+        (gone.crtc.into(),get_property(card,gone.crtc,b"MODE_ID")?.0),
+        ((*plane).into(),get_property(card,*plane,b"CRTC_ID")?.0),
+        ((*plane).into(),get_property(card,*plane,b"FB_ID")?.0),
+    ] {detach.add_raw_property(object,property,0);}
+    // Fence once more immediately before TEST_ONLY and independently
+    // verify neither the survivor nor the disconnected route changed.
+    if read()?!=first {return Err("preview loss changed before detach test".into());}
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,detach)?;
+    if read()?!=first {return Err("preview loss changed during detach test".into());}
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_DETACH_TEST_ONLY survivor={} fb={} removed={}",
+        u32::from(survivor.connector),u32::from(survivor.original_fb),u32::from(gone.connector));
     Ok(())
 }
 
