@@ -80,6 +80,20 @@ receipts only. Neither file changes the existing runtime path on its own.
    guaranteed console/ACL restoration. The oracle is additional, never a
    replacement for the existing wake observers and release checks.
 
+## Distinct compositor and wire identities
+
+Smithay 0.7's `DmabufGlobal` has opaque equality and no exposed Wayland
+registry name. Bind the actual object to the server's scoped epoch and
+locally assigned export ordinal; emit `epoch`/`export` only from that pairing.
+Let the client independently log the real pre-sleep global, its removal, and
+the distinct numeric registry name of the fresh advertisement. A backend
+may send a bare removal notice to a client that never received the filtered
+advertisement. This is not a grant. Do not copy IDs across logs by convention
+or trust client-supplied names for server admission. Join the evidence on
+the actual retained surface ID, the freshly allocated server-created Wayland
+buffer ID, and the frame ordinal, while checking the original server
+`ClientId` and scope separately.
+
 ## Scope of the first implementation
 
 The current two-head worker and the S3 retained scene are SHM-only. The first

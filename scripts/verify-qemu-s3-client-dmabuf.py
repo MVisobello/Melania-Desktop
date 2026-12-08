@@ -23,7 +23,8 @@ def evidence(pattern, log, label):
 
 def verify_callbacks(server, client, qmp):
     identity = r"peer=([1-9][0-9]*) surface=([1-9][0-9]*)"
-    export = r" epoch=([1-9][0-9]*) registry=([1-9][0-9]*)"
+    export = r" epoch=([1-9][0-9]*) export=([1-9][0-9]*)"
+    registry = r" registry=([1-9][0-9]*)"
     frame = r" buffer=([1-9][0-9]*) frame=([1-9][0-9]*)"
     def s(pattern, label):
         return evidence(pattern, server, label)
@@ -50,11 +51,15 @@ def verify_callbacks(server, client, qmp):
                 "private authenticated scope revoked")
 
     submitted = evidence(r"MELANIA_CLIENT_S3_DMA_SUBMITTED surface=([1-9][0-9]*)"
-                         + export + frame, client, "client allocated and submitted DMA-BUF")
+                         + registry + frame, client, "client allocated and submitted DMA-BUF")
     observed = evidence(r"MELANIA_CLIENT_S3_DMA_CALLBACK surface=([1-9][0-9]*)"
-                        + export + frame, client, "same client consumed callback")
+                        + registry + frame, client, "same client consumed callback")
+    old_name = evidence(r"MELANIA_CLIENT_S3_DMA_PRE_SLEEP surface=([1-9][0-9]*)"
+                        + registry, client, "client observed pre-sleep global")
+    removed_name = evidence(r"MELANIA_CLIENT_S3_DMA_REMOVED_OLD surface=([1-9][0-9]*)"
+                            + registry, client, "client observed pre-sleep global removal")
     submitted_old = evidence(r"MELANIA_CLIENT_S3_DMA_OLD_PARAMS_FAILED "
-                             r"surface=([1-9][0-9]*)" + export, client,
+                             r"surface=([1-9][0-9]*)" + registry, client,
                              "client consumed nonfatal stale-params rejection")
     replay_right = s(r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=2 "
                      r"connector=([1-9][0-9]*) crtc=([1-9][0-9]*) "
@@ -67,18 +72,21 @@ def verify_callbacks(server, client, qmp):
              scoped, old, imported, flip, capture, callback, revoked]
     if any(a.start() >= b.start() for a, b in zip(order, order[1:])):
         raise BadEvidence("server receipts are out of causal order")
-    if not submitted_old.start() < submitted.start() < observed.start():
+    if not old_name.start() < removed_name.start() < submitted_old.start() < submitted.start() < observed.start():
         raise BadEvidence("client receipts are out of causal order")
-    if old.groups() != staged.groups() or submitted_old.groups() != staged.groups()[1:]:
-        raise BadEvidence("old rejection is not from pre-suspend registry/epoch and surface")
+    if old.groups() != staged.groups() or not (
+        old_name.groups() == removed_name.groups() == submitted_old.groups()
+        and old_name[1] == staged[2] and old_name[2] != submitted[2]
+    ):
+        raise BadEvidence("stale refusal does not bind old scope and retained surface")
     if scoped.groups()[:2] != staged.groups()[:2] or any(
         before == after for before, after in zip(staged.groups()[2:], scoped.groups()[2:])
     ):
-        raise BadEvidence("connection/surface changed, or epoch/registry name was not replaced")
+        raise BadEvidence("connection/surface changed, or server epoch/export was not replaced")
     if (submitted.groups() != observed.groups()
             or imported.groups() != callback.groups()
             or imported.groups()[:4] != scoped.groups()
-            or imported.groups()[1:] != observed.groups()):
+            or (imported[2], imported[5], imported[6]) != (observed[1], observed[3], observed[4])):
         raise BadEvidence("fresh import, original surface, buffer and callback identities differ")
     if (flip.groups()[:3] != replay_right.groups()
             or any(left == right for left, right in zip(replay_left.groups()[:2], flip.groups()[:2]))

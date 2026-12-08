@@ -9,25 +9,27 @@ SPEC = importlib.util.spec_from_file_location("s3_client_dmabuf_evidence", PATH)
 ORACLE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ORACLE)
 
-S = """MELANIA_NATIVE_S3_DMA_PRE_SLEEP peer=9 surface=4 epoch=7 registry=30
+S = """MELANIA_NATIVE_S3_DMA_PRE_SLEEP peer=9 surface=4 epoch=7 export=30
 MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_COVERAGE=true
 MELANIA_NATIVE_DUAL_SLEEP_PAM_DENIED_WITH_BLACK_FRONTS=true
 MELANIA_NATIVE_DUAL_SLEEP_PAM_ACCEPTED_WITH_BLACK_FRONTS=true
 MELANIA_NATIVE_DUAL_SLEEP_PAM_INPUT_STILL_BLOCKED=true
 MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=1 connector=41 crtc=40 old_fb=57 fb=58
 MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=2 connector=49 crtc=48 old_fb=59 fb=60
-MELANIA_NATIVE_S3_DMA_SCOPED peer=9 surface=4 epoch=8 registry=31
-MELANIA_NATIVE_S3_DMA_REJECTED_OLD peer=9 surface=4 epoch=7 registry=30
-MELANIA_NATIVE_S3_DMA_IMPORTED peer=9 surface=4 epoch=8 registry=31 buffer=16 frame=3 format=XRGB8888 modifier=LINEAR
+MELANIA_NATIVE_S3_DMA_SCOPED peer=9 surface=4 epoch=8 export=31
+MELANIA_NATIVE_S3_DMA_REJECTED_OLD peer=9 surface=4 epoch=7 export=30
+MELANIA_NATIVE_S3_DMA_IMPORTED peer=9 surface=4 epoch=8 export=31 buffer=16 frame=3 format=XRGB8888 modifier=LINEAR
 MELANIA_NATIVE_S3_DMA_RIGHT_FLIP connector=49 crtc=48 old_fb=60 fb=59 vblank=577 frame=3
 MELANIA_NATIVE_S3_DMA_CAPTURE_CONFIRMED frame=3
-MELANIA_NATIVE_S3_DMA_CALLBACK peer=9 surface=4 epoch=8 registry=31 buffer=16 frame=3
+MELANIA_NATIVE_S3_DMA_CALLBACK peer=9 surface=4 epoch=8 export=31 buffer=16 frame=3
 MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true
 MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0
 """
-C = """MELANIA_CLIENT_S3_DMA_OLD_PARAMS_FAILED surface=4 epoch=7 registry=30
-MELANIA_CLIENT_S3_DMA_SUBMITTED surface=4 epoch=8 registry=31 buffer=16 frame=3
-MELANIA_CLIENT_S3_DMA_CALLBACK surface=4 epoch=8 registry=31 buffer=16 frame=3
+C = """MELANIA_CLIENT_S3_DMA_PRE_SLEEP surface=4 registry=61
+MELANIA_CLIENT_S3_DMA_REMOVED_OLD surface=4 registry=61
+MELANIA_CLIENT_S3_DMA_OLD_PARAMS_FAILED surface=4 registry=61
+MELANIA_CLIENT_S3_DMA_SUBMITTED surface=4 registry=65 buffer=16 frame=3
+MELANIA_CLIENT_S3_DMA_CALLBACK surface=4 registry=65 buffer=16 frame=3
 """
 Q = """MELANIA_QEMU_ACPI_S3_SUSPENDED=true
 MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true
@@ -48,13 +50,20 @@ class ProtectedClientDmaBufEvidence(unittest.TestCase):
     def test_disallows_misattribution_and_same_epoch_protocol_reuse(self):
         for old, new in (("CALLBACK peer=9", "CALLBACK peer=8"),
                          ("IMPORTED peer=9 surface=4", "IMPORTED peer=9 surface=5"),
-                         ("registry=31", "registry=30"),
+                         ("export=31", "export=30"),
                          ("SCOPED peer=9 surface=4 epoch=8", "SCOPED peer=9 surface=4 epoch=7"),
                          ("REJECTED_OLD peer=9", "REJECTED_OLD peer=8"),
                          ("old_fb=60 fb=59", "old_fb=60 fb=60"),
                          ("RIGHT_FLIP connector=49", "RIGHT_FLIP connector=41")):
             with self.subTest(old=old), self.assertRaises(ORACLE.BadEvidence):
                 ORACLE.verify_callbacks(S.replace(old, new), C, Q)
+
+    def test_independent_registry_name_must_change_and_be_removed(self):
+        for old, new in (("registry=65", "registry=61"),
+                         ("REMOVED_OLD", "NOT_REMOVED"),
+                         ("buffer=16", "buffer=17")):
+            with self.subTest(old=old), self.assertRaises(ORACLE.BadEvidence):
+                ORACLE.verify_callbacks(S, C.replace(old, new), Q)
 
     def test_requires_actual_qmp_wake_and_capture_before_callback(self):
         with self.assertRaises(ORACLE.BadEvidence):

@@ -18,11 +18,13 @@ mod tests {
         reexports::wayland_server::{backend::ClientData, protocol::wl_buffer::WlBuffer, Display},
         wayland::{buffer::BufferHandler, dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier}},
     };
-    use std::{os::unix::net::UnixStream, sync::Arc};
-    use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
+    use std::{os::{fd::AsFd, unix::net::UnixStream}, sync::Arc};
+    use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+        zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
+    };
 
     use wayland_client::{
-        protocol::{wl_callback, wl_registry},
+        protocol::{wl_buffer, wl_callback, wl_registry},
         Connection, Dispatch, EventQueue, QueueHandle,
     };
 
@@ -31,6 +33,7 @@ mod tests {
         dma: Vec<u32>,
         removed: Vec<u32>,
         barrier_done: bool,
+        params_failed: u32,
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for ObservedGlobals {
@@ -61,6 +64,25 @@ mod tests {
             _: &mut Self, _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
             _: zwp_linux_dmabuf_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>,
         ) {}
+    }
+
+    impl Dispatch<wl_buffer::WlBuffer, ()> for ObservedGlobals {
+        fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event,
+                 _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+
+    impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ()> for ObservedGlobals {
+        fn event(state: &mut Self, _: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+                 event: zwp_linux_buffer_params_v1::Event, _: &(), _: &Connection,
+                 _: &QueueHandle<Self>) {
+            match event {
+                zwp_linux_buffer_params_v1::Event::Failed => state.params_failed += 1,
+                _ => panic!("stale params must not create a buffer"),
+            }
+        }
+
+        wayland_client::event_created_child!(ObservedGlobals,
+            zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, [0 => (wl_buffer::WlBuffer, ())]);
     }
 
     struct WirePeer {
@@ -96,7 +118,10 @@ mod tests {
     struct PeerData;
     impl ClientData for PeerData {}
 
-    struct TestDisplay(DmabufState);
+    struct TestDisplay(
+        DmabufState,
+        Vec<(DmabufGlobal, smithay::reexports::wayland_server::backend::ClientId)>,
+    );
     smithay::delegate_dmabuf!(TestDisplay);
 
     impl BufferHandler for TestDisplay {
@@ -104,8 +129,9 @@ mod tests {
     }
     impl DmabufHandler for TestDisplay {
         fn dmabuf_state(&mut self) -> &mut DmabufState { &mut self.0 }
-        fn dmabuf_imported(&mut self, _: &DmabufGlobal, _: Dmabuf, notifier: ImportNotifier) {
-            notifier.failed(); // never import or claim rendering in this test
+        fn dmabuf_imported(&mut self, global: &DmabufGlobal, _: Dmabuf, notifier: ImportNotifier) {
+            self.1.push((global.clone(), notifier.client().expect("same live peer must be visible").id()));
+            notifier.failed(); // deliberately no GPU import in this transport test
         }
     }
 
@@ -120,7 +146,7 @@ mod tests {
         let compare = scoped_global::filter_client(original.id());
         assert!(compare(&original));
         assert!(!compare(&other)); // Same process, UID and GID; distinct client ID.
-        let mut state = TestDisplay(DmabufState::new());
+        let mut state = TestDisplay(DmabufState::new(), Vec::new());
         let global = state.0.create_global_with_filter::<TestDisplay, _>(
             &dh, scoped_global::fixture_formats(), compare);
         let mut authorised = WirePeer::new(original_socket);
@@ -157,7 +183,7 @@ mod tests {
         let (other, other_socket) = UnixStream::pair().unwrap();
         let original = dh.insert_client(original, Arc::new(PeerData)).unwrap();
         dh.insert_client(other, Arc::new(PeerData)).unwrap();
-        let mut state = TestDisplay(DmabufState::new());
+        let mut state = TestDisplay(DmabufState::new(), Vec::new());
         let global = state.0.create_global_with_filter::<TestDisplay, _>(
             &dh, scoped_global::fixture_formats(), scoped_global::filter_client(original.id()));
         let mut authorised = WirePeer::new(original_socket);
@@ -184,6 +210,51 @@ mod tests {
         assert!(foreign.connection.protocol_error().is_some(), "unrelated bind was not rejected by Wayland");
         assert!(!foreign.observed.barrier_done);
         state.0.disable_global::<TestDisplay>(&dh, &global);
+        state.0.destroy_global::<TestDisplay>(&dh, global);
+    }
+
+    #[test]
+    fn disabled_global_bound_old_params_fail_without_losing_original_connection() {
+        let mut display = Display::<TestDisplay>::new().unwrap();
+        let mut dh = display.handle();
+        let (original, client_socket) = UnixStream::pair().unwrap();
+        let original = dh.insert_client(original, Arc::new(PeerData)).unwrap();
+        let mut state = TestDisplay(DmabufState::new(), Vec::new());
+        let global = state.0.create_global_with_filter::<TestDisplay, _>(
+            &dh, scoped_global::fixture_formats(), scoped_global::filter_client(original.id()));
+        let mut owner = WirePeer::new(client_socket);
+        fn roundtrip(owner: &mut WirePeer, display: &mut Display<TestDisplay>, state: &mut TestDisplay) {
+            owner.barrier_start();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            owner.consume_after_server_flush();
+        }
+        roundtrip(&mut owner, &mut display, &mut state);
+        let name = owner.observed.dma[0];
+        let bound: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
+            owner.registry.bind(name, 3, &owner.queue.handle(), ());
+        let params = bound.create_params(&owner.queue.handle(), ());
+        // This anonymous regular test file is only for well-formed planes
+        // metadata on the wire. The fake importer must never claim a GPU
+        // import or allocate a wl_buffer from this backing.
+        let path = std::env::temp_dir().join(format!("melania-s3-stale-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(360 * 224 * 4).unwrap();
+        params.add(file.as_fd(), 0, 0, 360 * 4, 0, 0);
+        roundtrip(&mut owner, &mut display, &mut state);
+        assert!(state.1.is_empty());
+        state.0.disable_global::<TestDisplay>(&dh, &global);
+        roundtrip(&mut owner, &mut display, &mut state);
+        assert_eq!(owner.observed.removed, [name]);
+        client_transport::FixtureImage::create(&params);
+        roundtrip(&mut owner, &mut display, &mut state);
+        assert_eq!(owner.observed.params_failed, 1);
+        assert_eq!(state.1, [(global.clone(), original.id())]);
+        assert!(owner.connection.protocol_error().is_none());
+        params.destroy();
+        bound.destroy();
+        roundtrip(&mut owner, &mut display, &mut state);
         state.0.destroy_global::<TestDisplay>(&dh, global);
     }
 
