@@ -1,0 +1,162 @@
+name: Melania native diagnostic package lifecycle
+on:
+  push:
+    branches:
+      - 'probe/packaging/native-diagnostic/**'
+  pull_request:
+    paths:
+      - .github/workflows/native-diagnostic-deb.yml
+      - scripts/package-native-diagnostic-deb.py
+      - tests/test_native_diagnostic_deb.py
+      - docs/NATIVE-DIAGNOSTIC-DEB.md
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:bookworm', 'ubuntu:24.04']
+    container: ${{ matrix.image }}
+    timeout-minutes: 30
+    steps:
+      - name: Install build tools in disposable container
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get -o Acquire::http::No-Cache=true update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential binutils python3 dpkg-dev pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
+          if grep -qx 'ID=ubuntu' /etc/os-release; then
+            apt-get install -y --no-install-recommends labwc
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the two real native builds and installed package lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$candidate" = "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD^1)
+          else
+            # Standalone probes compare to the original main runtime, not
+            # the preceding packaging-only probe commit.
+            base=4da4092bab0594716a604bb0d45c6b7a6634bf91
+            git -c safe.directory="$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin "$base"
+          fi
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse --verify "$base^{commit}")" = "$base"
+          test "$base" != "$candidate"
+          work=$(mktemp -d)
+          base_src="$work/baseline"
+          cleanup() {
+            apt-get remove -y melania-native-diagnostic >/dev/null 2>&1 || true
+            git -c safe.directory="$GITHUB_WORKSPACE" worktree remove --force "$base_src" 2>/dev/null || true
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          python3 -m unittest discover -s tests -p test_native_diagnostic_deb.py -v
+          export CARGO_TARGET_DIR="$work/target"
+          builder="$GITHUB_WORKSPACE/scripts/package-native-diagnostic-deb.py"
+          git -c safe.directory="$GITHUB_WORKSPACE" worktree add --detach "$base_src" "$base"
+          report="$GITHUB_WORKSPACE/reports/native-diagnostic-deb"
+          mkdir -p "$report"
+          cargo --version | tee "$report/cargo-version.txt"
+          rustc --version | tee "$report/rustc-version.txt"
+          (
+            cd "$base_src"
+            test "$(git -c safe.directory="$base_src" rev-parse HEAD)" = "$base"
+            [[ -f Cargo.lock ]] || cargo generate-lockfile
+            test -s Cargo.lock
+          )
+          # Share one resolution when the resolver inputs are identical.
+          dependency_diff=0
+          git -c safe.directory="$GITHUB_WORKSPACE" diff --quiet "$base" "$candidate" -- \
+            Cargo.toml ':(glob)**/Cargo.toml' Cargo.lock ':(glob)**/Cargo.lock' \
+            .cargo ':(glob)**/.cargo/**' rust-toolchain rust-toolchain.toml \
+            ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml' || dependency_diff=$?
+          case "$dependency_diff" in
+            0)
+              if [[ -f Cargo.lock ]]; then
+                cmp "$base_src/Cargo.lock" Cargo.lock
+              else
+                cp "$base_src/Cargo.lock" Cargo.lock
+              fi
+              lock_policy=shared
+              ;;
+            1)
+              [[ -f Cargo.lock ]] || cargo generate-lockfile
+              lock_policy=separate
+              ;;
+            *) exit "$dependency_diff" ;;
+          esac
+          test -s Cargo.lock
+          (
+            cd "$base_src"
+            sha256sum Cargo.lock
+          ) | tee "$report/baseline-cargo-lock.sha256"
+          sha256sum Cargo.lock | tee "$report/candidate-cargo-lock.sha256"
+          printf 'baseline=%s\ncandidate=%s\nlock_policy=%s\n' \
+            "$base" "$candidate" "$lock_policy" | tee "$report/source-pair.txt"
+          (
+            cd "$base_src"
+            cargo build --locked -p melania-native --bin melania-native
+            strip --strip-debug "$CARGO_TARGET_DIR/debug/melania-native"
+            python3 "$builder" --binary "$CARGO_TARGET_DIR/debug/melania-native" --commit "$base" --version 0.1~vm1 --output "$work/packages"
+          )
+          # Force Cargo to rebuild the candidate binary even if the package
+          # files changed but the Rust source stayed identical.
+          cargo clean -p melania-native
+          cargo build --locked -p melania-native --bin melania-native
+          strip --strip-debug "$CARGO_TARGET_DIR/debug/melania-native"
+          python3 "$builder" --binary "$CARGO_TARGET_DIR/debug/melania-native" --commit "$candidate" --version 0.1~vm2 --output "$work/packages"
+          old="$work/packages/melania-native-diagnostic_0.1~vm1_amd64.deb"
+          new="$work/packages/melania-native-diagnostic_0.1~vm2_amd64.deb"
+          snapshot_sessions() {
+            local dir
+            for dir in /usr/share/wayland-sessions /usr/share/xsessions /etc/lightdm /etc/gdm3 /etc/sddm.conf.d; do
+              if [[ -d "$dir" ]]; then find "$dir" -type f -print0; fi
+            done | LC_ALL=C sort -z | xargs -0r sha256sum
+          }
+          snapshot_sessions > "$work/sessions.before"
+          if grep -qx 'ID=ubuntu' /etc/os-release; then
+            grep -iF 'labwc.desktop' "$work/sessions.before"
+          fi
+          verify_installed() {
+            local expected_version="$1" expected_source="$2" code=0
+            test "$(dpkg-query -W -f='${Status}' melania-native-diagnostic)" = 'install ok installed'
+            test "$(dpkg-query -W -f='${Version}' melania-native-diagnostic)" = "$expected_version"
+            test "$(cat /usr/lib/melania-native-diagnostic/COMMIT)" = "$expected_source"
+            test -z "$(find /usr/lib/melania-native-diagnostic /usr/bin/melania-native-diagnostic -perm /6000 -print)"
+            runuser -u nobody -- env -i PATH=/usr/bin:/bin melania-native-diagnostic --capabilities > "$work/cap"
+            grep -Fx 'NATIVE_SESSION_READY=false' "$work/cap"
+            runuser -u nobody -- env -i PATH=/usr/bin:/bin melania-native-diagnostic --experimental-wayland-seat </dev/null > "$work/refused" 2>&1 || code=$?
+            test "$code" -eq 78
+            grep -F 'NATIVE_STAGE1_BLOCKED:' "$work/refused"
+            snapshot_sessions > "$work/sessions.after"
+            cmp "$work/sessions.before" "$work/sessions.after"
+          }
+          chmod 755 "$work" "$work/packages"
+          apt-get install -y --no-install-recommends "$old"
+          verify_installed 0.1~vm1 "$base"
+          apt-get install -y --no-install-recommends "$new"
+          verify_installed 0.1~vm2 "$candidate"
+          apt-get install -y --no-install-recommends --allow-downgrades "$old"
+          verify_installed 0.1~vm1 "$base"
+          apt-get remove -y melania-native-diagnostic
+          test ! -e /usr/bin/melania-native-diagnostic
+          test ! -e /usr/lib/melania-native-diagnostic/melania-native
+          snapshot_sessions > "$work/sessions.after"
+          cmp "$work/sessions.before" "$work/sessions.after"
+          echo MELANIA_NATIVE_DIAGNOSTIC_APT_LIFECYCLE_PASS=true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-diagnostic-deb-dependency-evidence-${{ strategy.job-index }}
+          path: reports/native-diagnostic-deb/
+          if-no-files-found: warn
