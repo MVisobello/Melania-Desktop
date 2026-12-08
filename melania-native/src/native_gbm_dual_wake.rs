@@ -1,0 +1,445 @@
+//! Isolated two-CRTC wake producer. A distinct guest lane can replay a
+//! verified retained scene after PAM, but never reopens ordinary input.
+use super::*;
+use crate::{
+    native_output_dispatch::NativeMultiOutputFlips,
+    native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch},
+    native_presentation_guard::NativePresentationGuard,
+    native_system_sleep::{QemuDualWakeKmsCohort,SleepEpoch,SystemSleepGate},
+};
+use std::num::NonZeroU64;
+
+pub struct QemuDualWakeReplay<'a> {
+    pub scene:crate::retained_gpu_layout::ConfirmedShmReplay,
+    pub cache:&'a crate::retained_gpu_layout::SharedShmRecovery,
+    pub live:&'a crate::retained_gpu_layout::RetainedGpuLayout,
+    pub observe: Box<dyn FnOnce(&dyn Fn()->bool,&mut QemuWakeRedraw<'_>)
+        ->Result<(),Box<dyn Error>>+'a>,
+}
+
+pub fn qemu_protect_dual_after_system_sleep(
+    fd:OwnedFd, expected:&QemuSleepRoute,
+    gate:&mut SystemSleepGate, epoch:SleepEpoch, revoked:&NativePresentationGuard,
+    eligible:impl Fn()->bool, observe:impl FnOnce()->Result<(),Box<dyn Error>>,
+    credential:impl FnOnce()->Result<Option<crate::native_wake_auth::Password>,Box<dyn Error>>,
+    replay:Option<QemuDualWakeReplay<'_>>,
+)->Result<(),Box<dyn Error>> {
+    let disposable=["/sys/class/dmi/id/sys_vendor","/sys/class/dmi/id/product_name"].iter()
+        .filter_map(|path|std::fs::read_to_string(path).ok())
+        .any(|value|["QEMU","Bochs","KVM"].iter().any(|name|value.contains(*name)));
+    let dedicated=std::fs::read_link("/proc/self/fd/0")
+        .is_ok_and(|path|path==std::path::Path::new("/dev/tty1"));
+    if !disposable || !dedicated || !revoked.permanently_revoked() ||
+        std::env::var("MELANIA_NATIVE_QEMU_DUAL_RETAINED_SLEEP").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return Err("dual protected wake requires a revoked bridge on the isolated QEMU VT".into());
+    }
+    crate::native_drm_master::verify_drm_master(fd.as_fd())?;
+    let card=DrmDeviceFd::new(DeviceFd::from(fd));
+    let mut guard=||->Result<(),String> {
+        if !eligible() {return Err("dual protected wake lease is inactive".into());}
+        crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
+    };
+    guard()?;
+    expected.0.single_active()?;
+    let (active,timings)=inspect_stable_active_outputs_with_timings(&card)?;
+    verify_unchanged_scanout_epoch(&expected.0,&expected.1,&active,&timings)?;
+    crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
+        |guard|render_black_cohort(&card,gate,epoch,revoked,guard,observe,credential,replay))?;
+    guard()?;
+    let (active,timings)=inspect_stable_active_outputs_with_timings(&card)?;
+    verify_unchanged_scanout_epoch(&expected.0,&expected.1,&active,&timings)?;
+    guard()?;
+    println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true");
+    Ok(())
+}
+
+fn render_black_cohort(
+    card:&DrmDeviceFd,gate:&mut SystemSleepGate,epoch:SleepEpoch,revoked:&NativePresentationGuard,
+    guard:&mut dyn FnMut()->Result<(),String>, observe:impl FnOnce()->Result<(),Box<dyn Error>>,
+    credential:impl FnOnce()->Result<Option<crate::native_wake_auth::Password>,Box<dyn Error>>,
+    replay:Option<QemuDualWakeReplay<'_>>,
+)->Result<(),Box<dyn Error>> {
+    guard()?;
+    let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
+    let cohort=QemuDualWakeKmsCohort::pin(baseline.clone(),timings.clone())
+        .map_err(|e|format!("dual wake timing pin: {e:?}"))?;
+    let budget=baseline.active.iter().map(|r|u64::from(r.width)*u64::from(r.height)*8).sum::<u64>();
+    if budget>64*1024*1024 {return Err("dual protected wake exceeds its 64 MiB image budget".into());}
+    let gbm=GbmDevice::new(card.clone())?;
+    let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
+        GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
+    let mut buffers=Vec::new();
+    let mut swapchains=Vec::new();
+    let mut rollback=Vec::new();
+    for route in &baseline.active {
+        guard()?;
+        let original=card.get_crtc(route.crtc)?;
+        let timing=timings.iter().find(|t|t.crtc==route.crtc).ok_or("lost pinned wake timing")?;
+        if original.framebuffer()!=Some(route.original_fb) ||
+            original.mode()!=Some(timing.mode) || original.position()!=timing.position {
+            return Err("wake CRTC changed while allocating black scanouts".into());
+        }
+        let mut slots=Vec::new();
+        for _ in 0..2 {
+            let buffer=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
+                Fourcc::Argb8888,&[Modifier::Linear])?;
+            let resource=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+            let id=*resource.as_ref();
+            slots.push(id);
+            buffers.push((id,buffer,resource));
+        }
+        let ids:[framebuffer::Handle;2]=slots.try_into().map_err(|_|"missing exact wake swapchain")?;
+        swapchains.push((route.connector,ids));
+        rollback.push(Restore{card,original,connector:route.connector,original_encoder:route.original_encoder,
+            submitted:false,restored:false,ownership_lost:false,persistent_master_fence:true,owned_fbs:ids});
+    }
+    let display=unsafe {EGLDisplay::new(gbm)}?;
+    let mut renderer=unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?;
+    let (active,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    verify_unchanged_scanout_epoch(&baseline,&timings,&active,&modes)?;
+    guard()?;
+    let mut flips=NativeMultiOutputFlips::capture_qemu(card,&swapchains)?;
+    let work=(||->Result<(),Box<dyn Error>> {
+        let (generation,routes)=cohort.admission();
+        let (local,target)=gate.qemu_fresh_authenticated_dual_wake(epoch,revoked,true,generation,routes)
+            .map_err(|e|format!("dual wake fresh presentation gate: {e:?}"))?;
+        let frame=NonZeroU64::MIN;
+        let mut coverage=target.begin_black_coverage(frame);
+        for route in &baseline.active {flips.invalidate_output(route.connector);}
+        if flips.render_projected_dirty_outputs(frame.get(),Duration::from_secs(3),|mapping,fb,_|{
+            guard()?;
+            let output=mapping.native_head();
+            let route=routes.iter().find(|r|r.connector.get()==output.id).ok_or("foreign black wake output")?;
+            let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost owned black wake buffer")?;
+            let size=(output.physical_width as i32,output.physical_height as i32);
+            {
+                let mut target=renderer.bind(buffer).map_err(|e|e.to_string())?;
+                let mut draw=renderer.render(&mut target,size.into(),Transform::Normal).map_err(|e|e.to_string())?;
+                draw.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])
+                    .map_err(|e|e.to_string())?;
+                draw.finish().map_err(|e|e.to_string())?.wait().map_err(|e|e.to_string())?;
+                verify_blackout_pixels(&mut renderer,size.0,size.1,true).map_err(|e|e.to_string())?;
+            }
+            coverage.stage(*route,fb.into()).map_err(|e|format!("stage black wake scanout: {e:?}"))?;
+            rollback.iter_mut().find(|record|record.owned_fbs.contains(&fb))
+                .ok_or("missing black wake rollback owner")?.submitted=true;
+            guard()
+        })?!=2 {return Err("both heads did not queue a fresh black wake scanout".into());}
+        let mut receipts=Vec::new();
+        while receipts.len()<2 {
+            guard()?;
+            flips.check_deadlines(Instant::now())?;
+            if !super::multi_worker::drm_readable(card)? {continue;}
+            for receipt in flips.receive_ready()? {
+                coverage.record(receipt).map_err(|e|format!("black wake flip evidence: {e:?}"))?;
+                receipts.push(receipt);
+            }
+        }
+        let receipts=receipts.try_into().map_err(|_|"expected exactly two black wake flip receipts")?;
+        guard()?;
+        if !flips.verify_quiescent_topology()? {return Err("black wake scanout did not settle".into());}
+        let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+        let admitted=cohort.verify_fronts(&live,&modes,receipts,frame)
+            .map_err(|e|format!("black wake DRM timing/front readback: {e:?}"))?;
+        guard()?;
+        coverage.confirm(gate,&local,true,generation,admitted)
+            .map_err(|e|format!("dual wake protection coverage: {e:?}"))?;
+        if gate.allows_ordinary_input() || gate.permits_replayed_input(&local,true,generation) ||
+            !revoked.permanently_revoked() {
+            return Err("isolated black wake must not authorize input".into());
+        }
+        for receipt in receipts {
+            println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_ACK connector={} crtc={} fb={} generation={}",
+                u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
+        }
+        println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_COVERAGE=true");
+        // Keep both exact fronts owned until the independent observer has
+        // sampled them. A successful barrier alone is not KMS evidence.
+        observe()?;
+        guard()?;
+        if !flips.verify_quiescent_topology()? {
+            return Err("black wake changed during independent capture".into());
+        }
+        let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+        cohort.verify_fronts(&live,&modes,receipts,frame)
+            .map_err(|e|format!("dual wake post-capture DRM readback: {e:?}"))?;
+        guard()?;
+        println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_POST_CAPTURE_VERIFIED=true");
+        if let Some(password)=credential()? {
+            use crate::native_wake_auth::{AttemptStatus,Password,WakeAuthSupervisor};
+            if std::env::var("MELANIA_NATIVE_QEMU_DUAL_RETAINED_PAM").as_deref()!=Ok("YES_DISPOSABLE_QEMU")
+                || unsafe{libc::getuid()}==0 {
+                return Err("dual protected PAM requires the isolated ordinary account".into());
+            }
+            let scope=gate.wake_auth_scope(&local,true,generation)
+                .map_err(|e|format!("dual wake authentication scope: {e:?}"))?;
+            let mut supervisor=WakeAuthSupervisor::default();
+            let mut still_protected=||->Result<(),Box<dyn Error>> {
+                guard()?;
+                if !flips.verify_quiescent_topology()? ||
+                    gate.wake_auth_scope(&local,true,generation).ok()!=Some(scope) ||
+                    gate.allows_ordinary_input() || gate.permits_replayed_input(&local,true,generation) ||
+                    !revoked.permanently_revoked() {
+                    return Err("dual wake PAM lost its protected presentation scope".into());
+                }
+                let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+                cohort.verify_fronts(&live,&modes,receipts,frame)
+                    .map_err(|e|format!("dual wake PAM black front changed: {e:?}"))?;
+                guard()?;
+                Ok(())
+            };
+            // The test account secret is hex. This deliberate non-hex
+            // credential cannot equal it, and goes through the real PAM verifier.
+            let wrong=Password::from_owned(vec![b'z';64].into_boxed_slice())
+                .ok_or("invalid synthetic PAM denial canary")?;
+            let mut auth=None;
+            for (candidate,should_accept) in [(wrong,false),(password,true)] {
+                still_protected()?;
+                supervisor.begin(scope,candidate)?;
+                let deadline=Instant::now()+Duration::from_secs(8);
+                loop {
+                    if Instant::now()>=deadline {return Err("dual wake PAM timed out".into());}
+                    still_protected()?;
+                    match supervisor.poll(scope) {
+                        AttemptStatus::Waiting=>thread::sleep(Duration::from_millis(25)),
+                        AttemptStatus::Denied if !should_accept=>{
+                            println!("MELANIA_NATIVE_DUAL_SLEEP_PAM_DENIED_WITH_BLACK_FRONTS=true");
+                            break;
+                        }
+                        AttemptStatus::Verified(receipt) if should_accept=>{
+                            still_protected()?;
+                            auth=Some(receipt);
+                            println!("MELANIA_NATIVE_DUAL_SLEEP_PAM_ACCEPTED_WITH_BLACK_FRONTS=true");
+                            break;
+                        }
+                        _=>return Err("dual wake PAM returned the wrong outcome".into()),
+                    }
+                }
+            }
+            still_protected()?;
+            println!("MELANIA_NATIVE_DUAL_SLEEP_PAM_INPUT_STILL_BLOCKED=true");
+            let auth=auth.ok_or("dual wake PAM lost its successful receipt")?;
+            if let Some(replay)=replay {
+                if std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
+                    return Err("missing isolated dual replay opt-in".into());
+                }
+                let snapshot={
+                    let cache=replay.cache.lock().map_err(|_|"dual replay backing poisoned")?;
+                    gate.begin_confirmed_scene_replay(&mut supervisor,auth,&local,true,generation,
+                        &cache,replay.live,replay.scene).map_err(|e|format!("dual replay admission: {e:?}"))?;
+                    gate.take_confirmed_scene_for_renderer(&local,true,generation,&cache,replay.live)
+                        .map_err(|e|format!("dual replay scene handoff: {e:?}"))?.into_parts().0
+                };
+                if snapshot.windows().len()!=2 || snapshot.windows().iter().any(|w|!w.visible) {
+                    return Err("dual wake replay requires the original two visible windows".into());
+                }
+                let outputs=flips.scaled_layout().outputs().to_vec();
+                guard()?;
+                if !flips.verify_quiescent_topology()? {
+                    return Err("dual wake replay requires settled black fronts".into());
+                }
+                let (black,black_modes)=inspect_stable_active_outputs_with_timings(card)?;
+                cohort.verify_fronts(&black,&black_modes,receipts,frame)
+                    .map_err(|e|format!("dual replay lost black cohort: {e:?}"))?;
+                // All further flips belong to a separate first-frame router.
+                flips.revoke();
+                let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
+                router.bind_active_crtcs(&black.active.iter().map(|r|r.crtc).collect::<Vec<_>>())?;
+                let textures=rebuild_logical_scene_textures(&mut renderer,&snapshot)?;
+                let windows=snapshot.windows().iter().map(|window|{
+                    Ok::<_,&str>(LogicalGpuWindow{
+                        texture:textures.get(&window.id).ok_or("lost dual replay texture")?,
+                        x:window.rect.x,y:window.rect.y,
+                        width:window.rect.width as u32,height:window.rect.height as u32,
+                    })
+                }).collect::<Result<Vec<_>,_>>()?;
+                let mut expected=black.clone();
+                let mut submissions=Vec::new();
+                // Paint both inactive BOs before changing even one live front.
+                for route in &black.active {
+                    guard()?;
+                    let output=*outputs.iter().find(|o|o.id==u32::from(route.connector))
+                        .ok_or("missing retained output mapping")?;
+                    let (_,slots)=swapchains.iter().find(|(id,_)|*id==route.connector)
+                        .ok_or("missing retained output swapchain")?;
+                    if !slots.contains(&route.original_fb) {return Err("replay front not owned".into());}
+                    let pending=*slots.iter().find(|&&fb|fb!=route.original_fb)
+                        .ok_or("missing inactive replay framebuffer")?;
+                    let (_,buffer,_)=buffers.iter_mut().find(|(fb,_,_)|*fb==pending)
+                        .ok_or("missing replay DMA buffer")?;
+                    let size=(i32::from(route.width),i32::from(route.height));
+                    let mut target=renderer.bind(buffer)?;
+                    let mut draw=renderer.render(&mut target,size.into(),Transform::Normal)?;
+                    draw.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),
+                        &[Rectangle::from_size(size.into())])?;
+                    draw_logical_output_scene(&mut draw,output,&windows)?;
+                    draw.finish()?.wait()?;
+                    let timing=*black_modes.iter().find(|t|t.crtc==route.crtc)
+                        .ok_or("missing retained output timing")?;
+                    let token=*routes.iter().find(|r|r.connector.get()==u32::from(route.connector))
+                        .ok_or("missing retained replay route token")?;
+                    submissions.push((token,*route,timing,pending));
+                }
+                let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+                verify_unchanged_scanout_epoch(&black,&black_modes,&live,&modes)?;
+                let guard=std::cell::RefCell::new(&mut *guard);
+                for (i,(token,route,timing,pending)) in submissions.into_iter().enumerate() {
+                    let allowed=crate::native_wake_scanout::present_first_wake_frame(card,&mut router,gate,
+                        &local,generation,||guard.borrow_mut()().is_ok(),token,route,timing,pending)?;
+                    if allowed!=(i==1) || gate.allows_ordinary_input() || !revoked.permanently_revoked() {
+                        return Err("dual wake replay advanced before both live flips".into());
+                    }
+                    expected.active.iter_mut().find(|r|r.connector==route.connector)
+                        .ok_or("missing replay coverage route")?.original_fb=pending;
+                    println!("MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK={} connector={} crtc={} old_fb={} fb={}",
+                        i+1,u32::from(route.connector),u32::from(route.crtc),
+                        u32::from(route.original_fb),u32::from(pending));
+                }
+                let redrawn=std::cell::Cell::new(None::<(connector::Handle,framebuffer::Handle)>);
+                let verify_replay=||->Result<(),Box<dyn Error>> {
+                    guard.borrow_mut()()?;
+                    let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+                    let mut fronts=expected.clone();
+                    if let Some((connector,front))=redrawn.get() {
+                        fronts.active.iter_mut().find(|r|r.connector==connector)
+                            .ok_or("lost authenticated redraw route")?.original_fb=front;
+                    }
+                    verify_unchanged_scanout_epoch(&fronts,&black_modes,&live,&modes)?;
+                    guard.borrow_mut()()?;
+                    Ok(())
+                };
+                verify_replay()?;
+                if !gate.permits_replayed_input(&local,true,generation) ||
+                    gate.allows_ordinary_input() || !revoked.permanently_revoked() {
+                    return Err("scoped probe lacks both authenticated fronts or lost its revoked guard".into());
+                }
+                // The gate can revoke itself when checking permission.
+                // Keep that mutation scoped to this synchronous diagnostic;
+                // never lend a mutable borrow across input or redraw calls.
+                let scoped_gate=std::cell::RefCell::new(&mut *gate);
+                let eligible=|| {
+                    let Ok(mut gate)=scoped_gate.try_borrow_mut() else {return false;};
+                    if verify_replay().is_err() || !revoked.permanently_revoked() ||
+                        gate.allows_ordinary_input() {
+                        gate.fail_closed();
+                        return false;
+                    }
+                    gate.permits_replayed_input(&local,true,generation)
+                };
+                let mut redraw=|slot,pixels:crate::owned_shm::RetainedShmPixels,
+                                capture:&mut dyn FnMut()->Result<(),Box<dyn Error>>|
+                    ->Result<(),Box<dyn Error>> {
+                    use rustix::event::{poll,PollFd,PollFlags};
+                    if redrawn.get().is_some() || slot!=2 || !eligible() {
+                        return Err("dual wake permits only one scoped right-role frame".into());
+                    }
+                    let right=*outputs.iter().max_by_key(|head|head.logical_x)
+                        .ok_or("dual redraw requires the right output")?;
+                    let previous=snapshot.get(slot).filter(|window|window.visible)
+                        .ok_or("dual redraw lost its retained right window")?;
+                    let rect=previous.rect;
+                    let width=u32::try_from(rect.width)?;
+                    let height=u32::try_from(rect.height)?;
+                    let mapping=right.logical_rect().ok_or("right output has no valid geometry")?;
+                    if !mapping.contains(rect.x.into(),rect.y.into()) ||
+                        !mapping.contains(f64::from(rect.x)+f64::from(width)-1.0,
+                            f64::from(rect.y)+f64::from(height)-1.0) ||
+                        outputs.iter().any(|head|head.id!=right.id &&
+                            head.physical_damage(rect.x,rect.y,width,height).is_some()) {
+                        return Err("dual redraw must fit only within the right retained scanout".into());
+                    }
+                    let route=expected.active.iter().find(|r|u32::from(r.connector)==right.id)
+                        .ok_or("right output lost its verified DRM route")?;
+                    let (_,slots)=swapchains.iter().find(|(id,_)|*id==route.connector)
+                        .ok_or("right redraw has no owned swapchain")?;
+                    if !slots.contains(&route.original_fb) ||
+                        !router.ready_for_first_wake_flip(route.crtc) {
+                        return Err("right redraw has a foreign front or busy event route".into());
+                    }
+                    let pending=*slots.iter().find(|&&fb|fb!=route.original_fb)
+                        .ok_or("right redraw lacks an owned inactive buffer")?;
+                    let (_,buffer,_)=buffers.iter_mut().find(|(fb,_,_)|*fb==pending)
+                        .ok_or("missing owned redraw DMA buffer")?;
+                    let update=pixels.into_owned_pixels();
+                    let old=previous.pixels();
+                    if (update.width,update.height,update.alpha)!=(old.width,old.height,old.alpha) ||
+                        update.data==old.data {
+                        return Err("dual redraw did not replace the exact retained shape with changed pixels".into());
+                    }
+                    let mut next=snapshot.clone();
+                    next.upsert(slot,rect,update)?;
+                    let changed=next.get(slot).ok_or("right redraw lost its staged SHM backing")?;
+                    let replacement=import_recovered_window_texture(&mut renderer,changed)?;
+                    let scene=next.windows().iter().map(|w|{
+                        let texture=if w.id==slot { &replacement } else {
+                            textures.get(&w.id).ok_or("left retained texture missing during right redraw")?
+                        };
+                        Ok::<_,&str>(LogicalGpuWindow{texture,x:w.rect.x,y:w.rect.y,
+                            width:w.rect.width as u32,height:w.rect.height as u32})
+                    }).collect::<Result<Vec<_>,_>>()?;
+                    {
+                        let size=(i32::from(route.width),i32::from(route.height));
+                        let mut target=renderer.bind(buffer)?;
+                        let mut draw=renderer.render(&mut target,size.into(),Transform::Normal)?;
+                        draw.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),
+                            &[Rectangle::from_size(size.into())])?;
+                        draw_logical_output_scene(&mut draw,right,&scene)?;
+                        draw.finish()?.wait()?;
+                    }
+                    if !eligible() || poll(&mut [PollFd::new(card,PollFlags::IN)],0)?!=0 {
+                        return Err("right redraw lost the authenticated cohort or quiet event queue".into());
+                    }
+                    card.page_flip(route.crtc,pending,PageFlipFlags::EVENT,None)?;
+                    router.arm_flip(route.crtc)?;
+                    let vblank=crate::native_drm_flip::wait_for_kms_page_flip_routed(
+                        card,route.crtc,Duration::from_secs(2),&mut router)?;
+                    redrawn.set(Some((route.connector,pending)));
+                    verify_replay()?;
+                    println!("MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector={} crtc={} old_fb={} fb={} vblank={vblank}",
+                        u32::from(route.connector),u32::from(route.crtc),
+                        u32::from(route.original_fb),u32::from(pending));
+                    capture()?;
+                    verify_replay()?;
+                    Ok(())
+                };
+                (replay.observe)(&eligible,&mut redraw)?;
+                verify_replay()?;
+                let gate=scoped_gate.into_inner();
+                gate.fail_closed();
+                if gate.permits_replayed_input(&local,true,generation) || gate.allows_ordinary_input() {
+                    return Err("isolated dual wake replay reopened a real session".into());
+                }
+                println!("MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true");
+            } else if !supervisor.consume(auth,scope) {
+                return Err("dual wake PAM receipt expired".into());
+            }
+        } else if replay.is_some() {
+            return Err("dual wake replay requires real PAM".into());
+        }
+        Ok(())
+    })();
+    if work.is_err() {gate.fail_closed();}
+    flips.revoke();
+    drop(flips);
+    let restored=(||->Result<(),Box<dyn Error>> {
+        for entry in &mut rollback {
+            guard()?;
+            entry.restore()?;
+        }
+        guard()?;
+        let (active,modes)=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&baseline,&timings,&active,&modes)?;
+        Ok(())
+    })();
+    if restored.is_err() {
+        // With unknown ownership, neither Drop modesets nor RMFB is safe.
+        for entry in &mut rollback {entry.ownership_lost=true;}
+        std::mem::forget(buffers);
+    }
+    match (work,restored) {
+        (Ok(()),Ok(()))=>Ok(()),
+        (Err(error),Ok(()))|(Ok(()),Err(error))=>Err(error),
+        (Err(error),Err(restore))=>Err(format!("{error}; dual black wake rollback: {restore}").into()),
+    }
+}

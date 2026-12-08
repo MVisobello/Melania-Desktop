@@ -971,6 +971,12 @@ impl ConfirmedShmModeScenes {
 }
 
 impl ConfirmedShmRecovery {
+    /// Transfer the multihead presenter's immutable scene only after
+    /// its real confirmation. Replay still checks the live role layout.
+    pub(crate) fn from_confirmed_multihead_shm(scene:&RecoverableLogicalScene)->Self {
+        Self{scene:scene.clone(),unbacked:BTreeSet::new()}
+    }
+
     pub fn scene(&self)->&RecoverableLogicalScene {&self.scene}
     pub fn unbacked(&self)->&BTreeSet<u64> {&self.unbacked}
 

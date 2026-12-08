@@ -12,7 +12,7 @@ source_mode="${MELANIA_QEMU_SLEEP_SOURCE:-kernel}"
 guest_image="${MELANIA_QEMU_SLEEP_IMAGE:-noble}"
 sleep_auth="${MELANIA_QEMU_SLEEP_AUTH:-disabled}"
 case "$sleep_auth:$source_mode:$guest_image" in
-  disabled:*|authenticated:bridge:forky) ;;
+  disabled:*|authenticated:bridge:forky|retained-dual:bridge:forky|retained-dual-pam:bridge:forky|retained-dual-replay:bridge:forky|retained-dual-input:bridge:forky|retained-dual-redraw:bridge:forky) ;;
   *) echo "Authenticated wake is only available in the disposable Forky bridge" >&2; exit 78;;
 esac
 qmp_flags=()
@@ -31,14 +31,24 @@ case "$source_mode" in
     binary="$root/target/debug/melania-native"
     client="$root/target/debug/qemu-continuous-two-windows"
     [[ -x "$client" ]] || { echo "Build the real SHM client first" >&2; exit 78; }
-    qmp_flags+=(--require-bridge)
+    if [[ "$sleep_auth" == retained-dual* ]]; then
+      qmp_flags+=(--require-dual-retained)
+      [[ "$sleep_auth" == retained-dual ]] || qmp_flags+=(--require-dual-pam)
+      if [[ "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+        qmp_flags+=(--require-dual-replay)
+      fi
+    else
+      qmp_flags+=(--require-bridge)
+    fi
     if [[ "$sleep_auth" == authenticated ]]; then
       qmp_flags+=(--require-authenticated)
     fi
     # Dedicated VM only: user-mode networking is needed for Ubuntu libs.
     # Do not route the S3 pixel proof through the legacy VGA wrapper.
     # QEMU issue #2520 shows an inactive display after wake with -vga virtio.
-    vm_options=(-vga none -device virtio-gpu-pci,id=sleep-gpu,max_outputs=1
+    outputs=1
+    [[ "$sleep_auth" != retained-dual* ]] || outputs=2
+    vm_options=(-vga none -device "virtio-gpu-pci,id=sleep-gpu,max_outputs=$outputs"
                 -netdev user,id=net0 -device virtio-net-pci,netdev=net0)
     vm_timeout=960
     wake_timeout=900
@@ -95,6 +105,11 @@ if [[ "$sleep_auth" == authenticated ]]; then
   vm_options+=(-device qemu-xhci,id=wake-usb
                -device usb-kbd,bus=wake-usb.0 -device usb-tablet,bus=wake-usb.0)
   qmp_flags+=(--require-input)
+elif [[ "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+  vm_options+=(-device qemu-xhci,id=wake-usb
+               -device usb-kbd,bus=wake-usb.0 -device usb-tablet,bus=wake-usb.0)
+  qmp_flags+=(--require-dual-input)
+  [[ "$sleep_auth" != retained-dual-redraw ]] || qmp_flags+=(--require-dual-redraw)
 fi
 if [[ "$source_mode" == bridge || "$guest_image" == forky ]]; then
   screen_socket="$work/sleep-proof.sock"
@@ -134,10 +149,14 @@ work="$(mktemp -d -t melania-guest-sleep-XXXXXXXX)"
 observer=''
 client_pid=''
 relay_pid=''
+forced_second=''
 cleanup() {
   [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
   [[ -z "$relay_pid" ]] || kill -TERM "$relay_pid" 2>/dev/null || true
   [[ -z "$observer" ]] || kill -TERM "$observer" 2>/dev/null || true
+  if [[ -n "$forced_second" && "$(cat "${forced_second%/*}/enabled" 2>/dev/null)" == disabled ]]; then
+    printf '%s\n' detect > "$forced_second" || true
+  fi
   if [[ -s "$work/client.log" ]]; then sed -e '/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true$/d' -e '/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=[0-9][0-9]*$/d' "$work/client.log" > /dev/ttyS0; fi
   if [[ -s "$work/clock.log" && ! -f "$work/server_log_reported" ]]; then
     cat "$work/clock.log" > /dev/ttyS0
@@ -147,7 +166,7 @@ cleanup() {
 trap cleanup EXIT
 source_mode="$(cat /mnt/melania-native-sleep/sleep-source)"
 sleep_auth="$(cat /mnt/melania-native-sleep/sleep-auth)"
-case "$sleep_auth" in disabled|authenticated) ;; *) fail invalid_wake_fixture ;; esac
+case "$sleep_auth" in disabled|authenticated|retained-dual|retained-dual-pam|retained-dual-replay|retained-dual-input|retained-dual-redraw) ;; *) fail invalid_wake_fixture ;; esac
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
 if [[ "$(cat /mnt/melania-native-sleep/sleep-image)" == forky ]]; then
   # Only in the disposable comparison guests. Keep serial alive through
@@ -181,10 +200,65 @@ if [[ "$source_mode" == bridge ]]; then
   relay_pid=$!
   : > "$work/server_log_reported"
   log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
-  bridge=(timeout --signal=TERM --kill-after=3s 45s /mnt/melania-native-sleep/probe --experimental-wayland-seat)
+  fixture=/mnt/melania-native-sleep
+  if [[ "$sleep_auth" == retained-dual* ]]; then
+    # Match the proven two-head fixture: force only the dormant virtual
+    # connector's detect state; the compositor owns the actual modeset.
+    first=/sys/class/drm/card0-Virtual-1
+    second=/sys/class/drm/card0-Virtual-2
+    virtio_bound=0
+    for link in /sys/class/drm/card0/device/driver /sys/class/drm/card0/device/virtio*/driver; do
+      if [[ -L "$link" && "$(basename "$(readlink -f "$link")")" == virtio_gpu ]]; then virtio_bound=1; fi
+    done
+    [[ "$virtio_bound" == 1 && -w "$second/status" &&
+       "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+       "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+      fail dual_retained_virtual_baseline_unavailable
+    forced_second="$second/status"
+    printf '%s\n' on > "$forced_second" || fail dual_retained_virtual_connect_failed
+    [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
+      fail dual_retained_virtual_secondary_not_dormant
+    log 'MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_HEAD_ARMED=true'
+    # Keep both existing processes independent of an optical drive that
+    # can lose its read queue when the virtual machine resumes.
+    fixture="$(mktemp -d /run/melania-dual-sleep.XXXXXX)"
+    [[ "$(stat -f -c %T "$fixture")" == tmpfs ]] || fail dual_payload_not_ram
+    (cd /mnt/melania-native-sleep && sha256sum probe client) > "$fixture/manifest"
+    install -m 0500 /mnt/melania-native-sleep/{probe,client} "$fixture"
+    (cd "$fixture" && sha256sum -c --strict manifest) || fail dual_payload_mismatch
+    export MELANIA_NATIVE_QEMU_DUAL_RETAINED_SLEEP=YES_DISPOSABLE_QEMU
+    export MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU
+    export MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU
+    # Black boot requires the existing GPU readback oracle; it also checks
+    # the expected client colors on each output before the suspend request.
+    export MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU
+    export MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT=YES_DISPOSABLE_QEMU
+    export MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU
+  fi
+  bridge=(timeout --signal=TERM --kill-after=3s 45s "$fixture/probe" --experimental-wayland-seat)
   client_timeout=45
   socket_retries=200
-  if [[ "$sleep_auth" == authenticated ]]; then
+  if [[ "$sleep_auth" == retained-dual* ]]; then
+    bridge=(timeout --signal=TERM --kill-after=3s 90s "$fixture/probe" --experimental-wayland-seat)
+    client_timeout=90
+  fi
+  if [[ "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+    export MELANIA_NATIVE_QEMU_DUAL_RETAINED_PAM=YES_DISPOSABLE_QEMU
+    if [[ "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+      export MELANIA_NATIVE_QEMU_DUAL_REPLAY=YES_DISPOSABLE_QEMU
+    fi
+    if [[ "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+      export MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT=YES_DISPOSABLE_QEMU
+      if [[ "$sleep_auth" == retained-dual-redraw ]]; then
+        export MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW=YES_DISPOSABLE_QEMU
+        export MELANIA_QEMU_DUAL_WAKE_REDRAW=YES_DISPOSABLE_QEMU
+      else
+        export MELANIA_QEMU_DUAL_WAKE_INPUT_ONLY=YES_DISPOSABLE_QEMU
+      fi
+    fi
+    bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py "$fixture")
+    socket_retries=800
+  elif [[ "$sleep_auth" == authenticated ]]; then
     bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py)
     client_timeout=80
     socket_retries=400
@@ -213,7 +287,7 @@ if [[ "$source_mode" == bridge ]]; then
   # callbacks. No VT switch is requested, and we never open the barrier.
   MELANIA_QEMU_PREPARED_VT_CLIENT=DUAL_IDLE_LOSS_DISPOSABLE_QEMU \
   MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
-  WAYLAND_DISPLAY="$socket" timeout --kill-after=2s "${client_timeout}s" /mnt/melania-native-sleep/client \
+  WAYLAND_DISPLAY="$socket" timeout --kill-after=2s "${client_timeout}s" "$fixture/client" \
     > "$work/client.log" 2>&1 &
   client_pid=$!
   ready_marker=MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true
@@ -248,6 +322,14 @@ else
 fi
 ((status==0)) || fail "no_confirmed_sleep_gap_exit_$status"
 [[ "$(cat /proc/sys/kernel/random/boot_id)" == "$boot_id" ]] || fail guest_rebooted
+if [[ "$sleep_auth" == retained-dual* ]]; then
+  [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/enabled")" == disabled ]] || fail dual_retained_virtual_baseline_not_restored
+  printf '%s\n' detect > "$forced_second" || fail dual_retained_virtual_redetect_failed
+  [[ "$(cat "$second/status")" == disconnected ]] || fail dual_retained_virtual_connector_not_restored
+  forced_second=''
+  log 'MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_BASELINE_RESTORED=true'
+fi
 dmesg --color=never | grep -E 'PM: suspend (entry|exit)' > "$work/kernel-sleep.log" || fail power_log_missing
 # Tag the actual post-wake dmesg readout. Live printk also emits the same
 # lines before ordinary userspace resumes; never mix the two sources.
@@ -276,6 +358,20 @@ if [[ "$source_mode" == bridge ]]; then
       log "MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=$frame"
     done
   fi
+  if [[ "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+    wait "$client_pid" || fail restored_dual_wayland_client_input_missing
+    client_pid=''
+    [[ "$(grep -Fxc 'MELANIA_QEMU_AUTHENTICATED_WAYLAND_WINDOW_B_INPUT=true' "$work/client.log")" == 1 ]] ||
+      fail wrong_dual_wayland_client_target
+    log 'MELANIA_QEMU_DUAL_REPLAY_RIGHT_WAYLAND_INPUT=true'
+    if [[ "$sleep_auth" == retained-dual-redraw ]]; then
+      [[ "$(sed -n 's/^MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=//p' "$work/client.log")" == 1 ]] ||
+        fail bad_dual_wayland_redraw_callback
+      log 'MELANIA_QEMU_DUAL_REDRAW_RIGHT_WAYLAND_CALLBACK=1'
+    elif grep -q '^MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=' "$work/client.log"; then
+      fail unexpected_dual_input_only_redraw
+    fi
+  fi
   log 'MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true'
 fi
 awk -F= '/^MELANIA_NATIVE_(KERNEL_SLEEP_MIN|SLEEP_KERNEL_GAP)_NS=[0-9]+$/ {
@@ -288,7 +384,7 @@ cp "$binary" probe
 printf '%s\n' "$source_mode" > sleep-source
 printf '%s\n' "$guest_image" > sleep-image
 printf '%s\n' "$sleep_auth" > sleep-auth
-if [[ "$sleep_auth" == authenticated ]]; then
+if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
   cp "$root/melania-native/auth/pam-verifier.c" "$root/scripts/qemu-wake-ordinary-account.py" .
   payload_files+=(pam-verifier.c qemu-wake-ordinary-account.py)
 fi
@@ -313,7 +409,7 @@ packages:
   - libwayland-client0
   - libwayland-server0
 PACKAGES
-  if [[ "$sleep_auth" == authenticated ]]; then
+  if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
     printf '%s\n' '  - gcc' '  - libc6-dev' '  - libpam0g-dev' >> user-data
   fi
 fi
@@ -374,7 +470,7 @@ cat "$report/serial.normalized.log"
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_SUSPENDED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_ACPI_S3_WAKE_CONFIRMED=true' "$report/qmp-wake.log"
 grep -Fqx 'MELANIA_QEMU_POST_RESUME_TEARDOWN=true' "$report/qmp-wake.log"
-if [[ "$source_mode" == bridge ]]; then
+if [[ "$source_mode" == bridge && "$sleep_auth" != retained-dual* ]]; then
   grep -Fqx 'MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
   [[ -s "$report/protected-wake.ppm" ]]
   if [[ "$sleep_auth" == authenticated ]]; then
@@ -390,6 +486,23 @@ if [[ "$source_mode" == bridge ]]; then
       grep -Fqx "MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=$frame" "$report/serial.normalized.log"
       [[ -s "$report/authenticated-redraw-$frame.ppm" ]]
     done
+  fi
+fi
+if [[ "$sleep_auth" == retained-dual* ]]; then
+  grep -Fqx 'MELANIA_QEMU_DUAL_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
+  [[ -s "$report/dual-protected-wake-0.ppm" && -s "$report/dual-protected-wake-1.ppm" ]]
+  if [[ "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+    grep -Fqx 'MELANIA_QEMU_DUAL_REPLAY_CRTC_WINDOWS_VERIFIED=true' "$report/qmp-wake.log"
+    [[ -s "$report/dual-scene-wake-0.ppm" && -s "$report/dual-scene-wake-1.ppm" ]]
+  fi
+  if [[ "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+    grep -Fqx 'MELANIA_QEMU_DUAL_REPLAY_REAL_USB_INPUT=true' "$report/qmp-wake.log"
+    grep -Fqx 'MELANIA_QEMU_DUAL_REPLAY_RIGHT_WAYLAND_INPUT=true' "$report/serial.normalized.log"
+    if [[ "$sleep_auth" == retained-dual-redraw ]]; then
+      grep -Fqx 'MELANIA_QEMU_DUAL_REDRAW_CRTC_WINDOWS_VERIFIED=true' "$report/qmp-wake.log"
+      grep -Fqx 'MELANIA_QEMU_DUAL_REDRAW_RIGHT_WAYLAND_CALLBACK=1' "$report/serial.normalized.log"
+      [[ -s "$report/dual-redraw-wake-0.ppm" && -s "$report/dual-redraw-wake-1.ppm" ]]
+    fi
   fi
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||

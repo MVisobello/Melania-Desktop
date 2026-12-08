@@ -3,6 +3,11 @@ on:
   pull_request:
     paths:
       - melania-native/src/native_system_sleep.rs
+      - melania-native/src/native_gbm_dual_wake.rs
+      - melania-native/src/native_gbm_multi_worker.rs
+      - melania-native/src/native_gbm_scanout.rs
+      - melania-native/src/native_protected_scanout.rs
+      - melania-native/src/retained_gpu_layout.rs
       - melania-native/src/native_logind_sleep.rs
       - melania-native/src/native_sleep_dispatch.rs
       - melania-native/src/wayland_bridge.rs
@@ -47,6 +52,11 @@ jobs:
           - source: bridge
             image: forky
             wake: authenticated
+          # Separately verify two protected scanouts, real PAM, retained
+          # Wayland content and input, and one independently captured update.
+          - source: bridge
+            image: forky
+            wake: retained-dual-redraw
           - source: logind
             image: forky
             wake: disabled
@@ -72,6 +82,7 @@ jobs:
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils "$firmware" cloud-image-utils genisoimage curl
           cargo test -p melania-native --lib native_system_sleep::tests
+          cargo test -p melania-native --lib native_protected_scanout::tests
           cargo build -p melania-native --bin melania-native-sleep-evidence \
             --bin melania-native-logind-sleep-evidence \
             --bin melania-native --bin qemu-continuous-two-windows
@@ -86,6 +97,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake == 'authenticated' && '-authenticated' || '' }}-suspend-evidence
+          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake != 'disabled' && format('-{0}', matrix.wake) || '' }}-suspend-evidence
           path: reports/qemu-system-sleep/
           if-no-files-found: warn

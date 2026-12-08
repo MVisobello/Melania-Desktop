@@ -98,6 +98,72 @@ impl QemuProtectedWakeTarget {
     }
 }
 
+/// Binds opaque wake route tokens to a full, independently read KMS
+/// cohort. Construct only after proving the new DRM lease and the isolated
+/// secondary activation. Unlike a resolution hash, this retains the exact
+/// kernel mode, encoder, CRTC and FB-relative viewport for both heads.
+pub(crate) struct QemuDualWakeKmsCohort<M> {
+    baseline:crate::native_output_topology::NativeOutputTopology,
+    timings:Vec<crate::native_output_topology::ActiveOutputTiming<M>>,
+    topology:NonZeroU64,
+    routes:[Route;2],
+}
+
+impl<M:PartialEq> QemuDualWakeKmsCohort<M> {
+    pub(crate) fn pin(
+        baseline:crate::native_output_topology::NativeOutputTopology,
+        timings:Vec<crate::native_output_topology::ActiveOutputTiming<M>>,
+    )->Result<Self,SleepGateError> {
+        use crate::native_output_topology::verify_unchanged_scanout_epoch;
+        static NEXT_KMS_COHORT_TOKEN:AtomicU64=AtomicU64::new(1);
+        let [first,second]=baseline.active.as_slice() else {return Err(SleepGateError::InvalidOutputs);};
+        verify_unchanged_scanout_epoch(&baseline,&timings,&baseline,&timings)
+            .map_err(|_|SleepGateError::InvalidOutputs)?;
+        let token=||fresh_generation(&NEXT_KMS_COHORT_TOKEN).ok_or(SleepGateError::GenerationExhausted);
+        let route=|r:&crate::native_output_topology::ActiveOutputRoute|->Result<Route,SleepGateError>{
+            Ok(Route{
+                connector:std::num::NonZeroU32::new(r.connector.into()).ok_or(SleepGateError::InvalidOutputs)?,
+                crtc:std::num::NonZeroU32::new(r.crtc.into()).ok_or(SleepGateError::InvalidOutputs)?,
+                mode:token()?,
+            })
+        };
+        let routes=[route(first)?,route(second)?];
+        Ok(Self{baseline,timings,topology:token()?,routes})
+    }
+
+    pub(crate) fn admission(&self)->(NonZeroU64,[Route;2]) {(self.topology,self.routes)}
+
+    /// Compare a new stable DRM read after both flips. The only approved
+    /// differences from the pinned cohort are two exactly identified, new
+    /// framebuffer IDs; a substituted head, timing or viewport fails closed.
+    pub(crate) fn verify_fronts(
+        &self,
+        observed:&crate::native_output_topology::NativeOutputTopology,
+        timings:&[crate::native_output_topology::ActiveOutputTiming<M>],
+        receipts:[crate::native_output_dispatch::MultiOutputFlipReceipt;2],
+        frame:NonZeroU64,
+    )->Result<[Route;2],SleepGateError> {
+        use crate::native_output_topology::verify_unchanged_scanout_epoch;
+        let mut expected=self.baseline.clone();
+        if receipts[0].connector==receipts[1].connector ||
+            receipts[0].framebuffer==receipts[1].framebuffer {
+            return Err(SleepGateError::UnexpectedOutput);
+        }
+        for receipt in receipts {
+            if receipt.generation!=frame.get() ||
+                self.baseline.active.iter().any(|r|r.original_fb==receipt.framebuffer) {
+                return Err(SleepGateError::UnexpectedOutput);
+            }
+            let route=expected.active.iter_mut().find(|r|r.connector==receipt.connector && r.crtc==receipt.crtc)
+                .ok_or(SleepGateError::UnexpectedOutput)?;
+            route.original_fb=receipt.framebuffer;
+        }
+        verify_unchanged_scanout_epoch(&expected,&self.timings,observed,timings)
+            .map_err(|_|SleepGateError::UnexpectedOutput)?;
+        Ok(self.routes)
+    }
+}
+
 /// One-shot admission for a future two-output QEMU protected presenter.
 /// Both entries must come from verified KMS black scanouts, not Wayland
 /// releases or a framebuffer on loan from the previous lease.
@@ -108,10 +174,58 @@ pub(crate) struct QemuDualProtectedWakeTarget {
     routes: [Route;2],
 }
 
+/// Handoff from the isolated renderer to the wake gate. Unlike the
+/// boot proof, it owns a one-shot target scoped to a fresh sleep lease.
+/// An error poisons the whole attempt, even if later frames look valid.
+pub(crate) struct QemuDualWakeCoverage {
+    target:QemuDualProtectedWakeTarget,
+    proofs:crate::native_protected_scanout::QemuDualBlackProof,
+    frame:NonZeroU64,
+    failed:bool,
+}
+
+impl QemuDualWakeCoverage {
+    /// After opaque-black pixel verification on the same live lease. The
+    /// caller derives the observed route from its verified KMS topology.
+    pub(crate) fn stage(&mut self,route:Route,framebuffer:u32)->Result<(),SleepGateError> {
+        if self.failed || !self.target.routes.contains(&route) ||
+            self.proofs.stage(route.connector.get(),route.crtc.get(),framebuffer).is_err() {
+            self.failed=true;
+            return Err(SleepGateError::UnexpectedOutput);
+        }
+        Ok(())
+    }
+
+    /// Accept only the renderer's live KMS readback, not a Wayland ACK.
+    pub(crate) fn record(&mut self,receipt:crate::native_output_dispatch::MultiOutputFlipReceipt)
+        ->Result<(),SleepGateError>
+    {
+        if self.failed || self.proofs.record(self.frame.get(),receipt).is_err() {
+            self.failed=true;
+            return Err(SleepGateError::UnexpectedOutput);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn confirm(
+        self,gate:&mut SystemSleepGate,guard:&NativePresentationGuard,seat_active:bool,
+        live_topology:NonZeroU64,live_routes:[Route;2],
+    )->Result<(),SleepGateError> {
+        if self.failed || self.proofs.finish().is_err() {
+            return Err(SleepGateError::UnexpectedOutput);
+        }
+        self.target.complete_verified(gate,guard,seat_active,live_topology,live_routes)
+    }
+}
+
 impl QemuDualProtectedWakeTarget {
+    pub(crate) fn begin_black_coverage(self,frame:NonZeroU64)->QemuDualWakeCoverage {
+        QemuDualWakeCoverage{target:self,proofs:Default::default(),frame,failed:false}
+    }
+
     /// Validate the complete output set before updating coverage: a partial,
     /// duplicate or substituted readback may not advance authentication.
-    pub(crate) fn complete_verified(
+    fn complete_verified(
         self,gate:&mut SystemSleepGate,guard:&NativePresentationGuard,seat_active:bool,
         topology:NonZeroU64,observed:[Route;2],
     )->Result<(),SleepGateError> {
@@ -815,6 +929,121 @@ mod tests {
             assert_eq!(gate.wake_auth_scope(&fresh,true,topology),Err(SleepGateError::WrongPhase));
             assert!(!gate.allows_ordinary_input());
         }
+    }
+
+    fn wake_flip(route:Route,fb:u32,generation:u64)->crate::native_output_dispatch::MultiOutputFlipReceipt {
+        crate::native_output_dispatch::MultiOutputFlipReceipt{
+            connector:drm::control::from_u32(route.connector.get()).unwrap(),
+            crtc:drm::control::from_u32(route.crtc.get()).unwrap(),
+            framebuffer:drm::control::from_u32(fb).unwrap(),generation,vblank:1,
+        }
+    }
+
+    #[test]
+    fn dual_wake_black_cohort_confirms_both_rendered_fronts_but_not_ordinary_input() {
+        let routes=outputs();
+        let topology=NonZeroU64::MIN;
+        let (mut gate,owner,epoch)=dual_wake_setup();
+        let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
+            epoch,&owner,true,topology,routes).unwrap();
+        let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap());
+        coverage.stage(routes[0],110).unwrap();
+        coverage.stage(routes[1],120).unwrap();
+        coverage.record(wake_flip(routes[1],120,7)).unwrap();
+        assert_eq!(gate.wake_auth_scope(&fresh,true,topology),Err(SleepGateError::WrongPhase));
+        coverage.record(wake_flip(routes[0],110,7)).unwrap();
+        assert_eq!(coverage.confirm(&mut gate,&fresh,true,topology,[routes[1],routes[0]]),Ok(()));
+        assert!(gate.wake_auth_scope(&fresh,true,topology).is_ok());
+        assert!(!gate.permits_replayed_input(&fresh,true,topology));
+        assert!(owner.permanently_revoked());
+    }
+
+    #[test]
+    fn dual_wake_black_cohort_refuses_partial_or_poisoned_receipts() {
+        let routes=outputs();
+        let topology=NonZeroU64::MIN;
+        for bad in [None,Some(wake_flip(routes[1],120,8)),Some(wake_flip(routes[1],110,7))] {
+            let (mut gate,owner,epoch)=dual_wake_setup();
+            let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
+                epoch,&owner,true,topology,routes).unwrap();
+            let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap());
+            coverage.stage(routes[0],110).unwrap();
+            coverage.stage(routes[1],120).unwrap();
+            coverage.record(wake_flip(routes[0],110,7)).unwrap();
+            if let Some(bad)=bad {
+                assert!(coverage.record(bad).is_err());
+                assert!(coverage.record(wake_flip(routes[1],120,7)).is_err());
+            }
+            assert_eq!(coverage.confirm(&mut gate,&fresh,true,topology,routes),Err(SleepGateError::UnexpectedOutput));
+            assert_eq!(gate.wake_auth_scope(&fresh,true,topology),Err(SleepGateError::WrongPhase));
+            assert!(!gate.allows_ordinary_input());
+        }
+    }
+
+    #[test]
+    fn dual_wake_black_cohort_requires_same_timing_at_staging_and_after_scanout() {
+        let routes=outputs();
+        let changed=Route{mode:NonZeroU64::new(99).unwrap(),..routes[1]};
+        let topology=NonZeroU64::MIN;
+        for change_at_stage in [true,false] {
+            let (mut gate,owner,epoch)=dual_wake_setup();
+            let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
+                epoch,&owner,true,topology,routes).unwrap();
+            let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap());
+            coverage.stage(routes[0],110).unwrap();
+            if change_at_stage {
+                assert_eq!(coverage.stage(changed,120),Err(SleepGateError::UnexpectedOutput));
+            } else {
+                coverage.stage(routes[1],120).unwrap();
+                coverage.record(wake_flip(routes[0],110,7)).unwrap();
+                coverage.record(wake_flip(routes[1],120,7)).unwrap();
+            }
+            assert_eq!(coverage.confirm(&mut gate,&fresh,true,topology,[routes[0],changed]),
+                Err(SleepGateError::UnexpectedOutput));
+            assert_eq!(gate.wake_auth_scope(&fresh,true,topology),Err(SleepGateError::WrongPhase));
+        }
+    }
+
+    #[test]
+    fn dual_wake_black_cohort_pins_full_kms_timings_and_approved_live_fronts() {
+        use crate::native_output_topology::{ActiveOutputRoute,ActiveOutputTiming,NativeOutputTopology};
+        use drm::control::from_u32;
+        let routes:Vec<_>=(0..2).map(|i|ActiveOutputRoute{
+            connector:from_u32(21+i).unwrap(),crtc:from_u32(31+i).unwrap(),
+            original_encoder:from_u32(41+i).unwrap(),original_fb:from_u32(51+i).unwrap(),
+            width:1024,height:768,
+        }).collect();
+        // Keep dimensions fixed while changing a clock or the viewport.
+        let timings:Vec<_>=routes.iter().map(|r|ActiveOutputTiming{
+            crtc:r.crtc,mode:(1024,768,65000),position:(0,0),
+        }).collect();
+        let initial=NativeOutputTopology{active:routes};
+        assert!(QemuDualWakeKmsCohort::pin(initial.clone(),vec![timings[0];2]).is_err());
+        let pinned=QemuDualWakeKmsCohort::pin(initial.clone(),timings.clone()).unwrap();
+        let next=QemuDualWakeKmsCohort::pin(initial.clone(),timings.clone()).unwrap();
+        let (topology,[a,b])=pinned.admission();
+        assert_ne!(a.mode,b.mode);
+        assert_ne!(topology,next.admission().0);
+        let frame=NonZeroU64::new(7).unwrap();
+        let receipts=[wake_flip(a,61,7),wake_flip(b,62,7)];
+        let mut live=initial.clone();
+        live.active[0].original_fb=receipts[0].framebuffer;
+        live.active[1].original_fb=receipts[1].framebuffer;
+        assert_eq!(pinned.verify_fronts(&live,&timings,[receipts[1],receipts[0]],frame),Ok([a,b]));
+        for i in [0,1] {
+            let mut observed=timings.clone();
+            observed[i].mode.2+=1;
+            assert!(pinned.verify_fronts(&live,&observed,receipts,frame).is_err());
+            observed[i]=timings[i];
+            observed[i].position.0+=1;
+            assert!(pinned.verify_fronts(&live,&observed,receipts,frame).is_err());
+        }
+        for bad in [wake_flip(a,62,7),wake_flip(b,61,7),wake_flip(b,62,8),
+                    wake_flip(Route{crtc:a.crtc,..b},62,7),wake_flip(b,51,7)] {
+            assert!(pinned.verify_fronts(&live,&timings,[receipts[0],bad],frame).is_err());
+        }
+        live.active[1].original_encoder=from_u32(99).unwrap();
+        assert!(pinned.verify_fronts(&live,&timings,receipts,frame).is_err());
     }
 
     #[test]
