@@ -6613,6 +6613,7 @@ type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeNotice>;
 
 fn stage_embedded_multi_shm(
     owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_bound_input:bool,
+    retirement:Option<QemuSleepRestoreProof>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
@@ -6627,7 +6628,7 @@ fn stage_embedded_multi_shm(
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),||
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,||
             melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|()))
             .map_err(EmbeddedKmsFailure::from_error)
@@ -8100,6 +8101,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     };
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
+    let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut direct_shm_connector=None;
     if integrated_kms {
@@ -8180,7 +8182,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let staged=if multihead_shm {
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for multihead worker")?;
-            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute)?;
+            let retirement=if std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()
+                ==Ok("YES_DISPOSABLE_QEMU") {
+                let original=read_vt_route(owner)?;
+                let (receipt,rx)=std::sync::mpsc::sync_channel(1);
+                multi_retire_rx=Some((original.clone(),rx));
+                Some(QemuSleepRestoreProof{original,receipt})
+            } else {None};
+            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute,retirement)?;
             multi_mode_rx=Some(modes);
             state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
             multi_head_ready=Some(ready);
@@ -9382,6 +9391,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         } else {
             return Err("persistent DRM missing owned presenter thread".into());
         }
+        let multi_restored=if let Some((original,receipt))=multi_retire_rx.take() {
+            if receipt.try_recv()?!=original {
+                return Err("multihead retirement returned the wrong original console route".into());
+            }
+            println!("MELANIA_NATIVE_QEMU_DUAL_CONSOLE_RETIREMENT_CONSUMED=true");
+            true
+        } else {false};
         let Some(mut owner)=integrated_drm.take() else {
             return Err("persistent DRM lost its libseat owner".into());
         };
@@ -9408,6 +9424,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true");
         println!("MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true");
         println!("MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true");
+        if multi_restored {
+            println!("MELANIA_NATIVE_QEMU_DUAL_CONSOLE_RETIREMENT_RELEASED=true");
+        }
         println!("NATIVE_SESSION_READY=false");
         return Ok(());
     }

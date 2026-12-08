@@ -1066,6 +1066,7 @@ pub fn run_qemu_multi_shm_worker(
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
+    retirement:Option<QemuSleepRestoreProof>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -1077,10 +1078,31 @@ pub fn run_qemu_multi_shm_worker(
         || std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
-    match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref() {
+    let bootstrap=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP");
+    if retirement.is_some() && (bootstrap.as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+        std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
+        return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
+    }
+    match bootstrap.as_deref() {
         Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,seat_guard),
-        Ok("YES_DISPOSABLE_QEMU")=>crate::native_atomic_output_test::with_qemu_secondary_output(
-            &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,guard)),
+        Ok("YES_DISPOSABLE_QEMU")=>{
+            crate::native_atomic_output_test::with_qemu_secondary_output(
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,guard))?;
+            if let Some(retirement)=retirement {
+                // Both the inner renderer and the outer secondary plane
+                // have restored their own baselines. Prove the original
+                // console while this worker still holds DRM master.
+                seat_guard()?;
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                let restored=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                crate::native_output_topology::verify_unchanged_scanout_epoch(
+                    &retirement.original.0,&retirement.original.1,&restored.0,&restored.1)?;
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                seat_guard()?;
+                retirement.receipt.try_send(restored).map_err(|_|"multihead retirement receipt lane unavailable")?;
+            }
+            Ok(())
+        },
         _=>Err("invalid disposable QEMU secondary output opt-in".into()),
     }
 }

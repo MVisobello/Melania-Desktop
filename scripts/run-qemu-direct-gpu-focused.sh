@@ -391,7 +391,11 @@ if [[ "$guest_arg" == --dual-output-only ]]; then
       /^MELANIA_QEMU_DUAL_S3_PAYLOAD_VERIFIED_AFTER_WAKE=true$/ {if (resumed!=1 || ram++) exit 1}
       /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK / {if (ram!=1 || pass || ++black>2) exit 1; next}
       /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true$/ {if (black!=2 || pass++) exit 1}
-      END {if (staged!=1 || armed!=1 || resumed!=1 || ram!=1 || black!=2 || pass!=1) exit 1}
+      pass && /^MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true$/ {disabled=1}
+      /^MELANIA_NATIVE_QEMU_DUAL_CONSOLE_RETIREMENT_CONSUMED=true$/ {if (!disabled || retired++) exit 1}
+      retired && /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {seat_released=1}
+      /^MELANIA_NATIVE_QEMU_DUAL_CONSOLE_RETIREMENT_RELEASED=true$/ {if (retired!=1 || !seat_released || released++) exit 1}
+      END {if (staged!=1 || armed!=1 || resumed!=1 || ram!=1 || black!=2 || pass!=1 || retired!=1 || released!=1) exit 1}
     ' "$normalized"
   fi
   for angle in 90 270; do
