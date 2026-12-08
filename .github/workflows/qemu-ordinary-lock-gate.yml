@@ -5,6 +5,7 @@ on:
       - 'probe/lock/ordinary-gate/**'
       - 'probe/lock/ordinary-virtio/**'
       - 'probe/lock/ordinary-optics/**'
+      - 'probe/lock/ordinary-role-vm/**'
 permissions:
   contents: read
 jobs:
@@ -87,3 +88,40 @@ jobs:
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
           cargo check -p melania-native --lib --bin melania-native
           python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v
+  role-optics:
+    if: startsWith(github.ref_name, 'probe/lock/ordinary-role-vm/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile exact native compositor and trusted role client
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            sudo sed -i -E 's#https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/apt-mirrors.txt
+          fi
+          sudo apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage ovmf
+          cargo build -p melania-native --bin melania-native --bin qemu-lock-wire-client
+      - name: Observe actual optical fronts for the real Wayland role and verify refusal
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+        run: |
+          set -euo pipefail
+          mkdir -p reports/ordinary-lock-role
+          git rev-parse HEAD > reports/ordinary-lock-role/checkout-sha.txt
+          bash scripts/run-qemu-native-lock-role-optics.sh target/debug/melania-native target/debug/qemu-lock-wire-client reports/ordinary-lock-role
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ordinary-lock-role-optics
+          path: reports/ordinary-lock-role/

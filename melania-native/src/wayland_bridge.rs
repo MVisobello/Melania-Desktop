@@ -3812,7 +3812,8 @@ impl CompositorHandler for BridgeState {
             });
             if let Some(BufferAssignment::NewBuffer(buffer))=assignment{
                 let valid=with_buffer_contents(&buffer,|ptr,len,metadata|{
-                    if metadata.width!=1280 || metadata.height!=800 {return false;}
+                    let exact=metadata.width==1280&&metadata.height==800;
+                    if !exact {return false;}
                     if !self.lock_wire_optics {return true;}
                     use melania_native::owned_shm::{copy_bounded_client_shm,AlphaType};
                     !self.lock_wire_optical_commit &&
@@ -9098,7 +9099,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 return Err("lock wire configure/commit deadline exceeded".into());
             }
             if state.lock_wire_finished_at.is_some_and(|t|t.elapsed()>=Duration::from_secs(3)){
-                println!("MELANIA_NATIVE_LOCK_WIRE_REFUSED_NO_SCANOUT=true");
+                if !state.lock_wire_optics {println!("MELANIA_NATIVE_LOCK_WIRE_REFUSED_NO_SCANOUT=true");}
                 println!("MELANIA_NATIVE_SESSION_READY=false");
                 return Ok(());
             }

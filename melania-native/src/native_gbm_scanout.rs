@@ -931,8 +931,11 @@ fn qemu_gpu_frames_observed(
     // IMPORTANT: restoration must precede dropping the GBM DMA-BUFs and
     // GbmFramebuffer kernel FB_ID handles, also when work failed.
     if work.is_err(){if let Some(ledger)=coverage.as_mut(){ledger.revoke();}}
-    let restore=require_optical_seat(&mut rollback).and_then(|_|rollback.restore());
+    // A failed optical fence marks ownership lost before restore is attempted.
+    let seat_restore=require_optical_seat(&mut rollback);
+    let restore=rollback.restore();
     work?;
+    seat_restore?;
     restore?;
     if blackout_proof{
         if !coverage.as_ref().is_some_and(|ledger|ledger.complete()){

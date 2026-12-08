@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Disposable Ubuntu guest for ordinary lock trusted role + actual KMS optics.
+# This first slice refuses LOCKED; no session authentication or unlock.
+set -euo pipefail
+[[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
+guest="$(realpath "$1")"
+locker="$(realpath "$2")"
+report="$(realpath "$3")"
+root="$(cd "$(dirname "$0")" && pwd)"
+[[ -x "$guest" && -x "$locker" && -d "$report" && ! -e "$report/serial.log" && ! -e "$report/host.log" ]] || exit 78
+work="$(mktemp -d)"
+vm=''
+trap '[[ -z "$vm" ]] || { kill -TERM "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true; }; rm -rf "$work"' EXIT
+cd "$work"
+base=https://cloud-images.ubuntu.com/noble/current
+name=noble-server-cloudimg-amd64.img
+curl -fsSL --retry 2 --connect-timeout 20 --max-time 240 "$base/$name" -o base.qcow2
+curl -fsSL --retry 2 --connect-timeout 20 --max-time 60 "$base/SHA256SUMS" -o SHA256SUMS
+digest="$(awk -v name="$name" '$2==name || $2=="*"name {print $1}' SHA256SUMS)"
+[[ "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+printf '%s  base.qcow2\n' "$digest" | sha256sum --strict -c -
+printf '%s  %s/%s\n' "$digest" "$base" "$name" > "$report/image.digest"
+qemu-img create -q -f qcow2 -F qcow2 -b "$work/base.qcow2" guest.qcow2
+install -m 0555 "$guest" melania-native
+install -m 0555 "$locker" lock-wire-client
+cat > guest.sh <<'GUEST'
+#!/bin/bash
+set -euo pipefail
+exec > /dev/ttyS0 2>&1
+code=1
+client=''
+server=''
+trap 'for pid in "$client" "$server"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then echo "MELANIA_LOCK_ROLE_VM_FAIL=fixture_exit_$code"; fi; systemctl --no-block poweroff' EXIT
+install -d -m 0700 /run/melania-native-qemu
+modprobe virtio_console
+modprobe virtio_gpu
+for _ in $(seq 1 50); do
+  [[ ! -c /dev/virtio-ports/org.melania.qemu.ordinary-lock-proof ]] || break
+  sleep .1
+done
+[[ -c /dev/virtio-ports/org.melania.qemu.ordinary-lock-proof && -c /dev/dri/card0 ]]
+systemctl start seatd
+chvt 1
+export XDG_RUNTIME_DIR=/run/melania-native-qemu
+unset DISPLAY WAYLAND_DISPLAY
+fifo="$XDG_RUNTIME_DIR/server.pipe"
+target="$XDG_RUNTIME_DIR/socket-name"
+log="$XDG_RUNTIME_DIR/server.log"
+client_log="$XDG_RUNTIME_DIR/client.log"
+mkfifo -m 0600 "$fifo"
+tee "$log" < "$fifo" &
+relay=$!
+MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM /mnt/lock-proof/lock-wire-client locker "$target" > "$client_log" 2>&1 &
+client=$!
+MELANIA_NATIVE_QEMU_ORDINARY_LOCK=YES_DISPOSABLE_QEMU \
+MELANIA_NATIVE_QEMU_ORDINARY_LOCK_OPTICS=YES_DISPOSABLE_QEMU \
+MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+MELANIA_NATIVE_LOCK_WIRE_PROBE=YES_QEMU_VM \
+MELANIA_NATIVE_TRUSTED_LOCK_PID="$client" \
+timeout --signal=TERM --kill-after=3s 32s /mnt/lock-proof/melania-native \
+  --experimental-wayland-seat < /dev/tty1 > "$fifo" 2>&1 &
+server=$!
+name=''
+for _ in $(seq 1 180); do
+  name="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$log" | head -n 1)"
+  [[ -z "$name" ]] || break
+  kill -0 "$server" 2>/dev/null || break
+  sleep .05
+done
+[[ -n "$name" && -S "$XDG_RUNTIME_DIR/$name" ]]
+MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM WAYLAND_DISPLAY="$name" \
+  timeout --signal=TERM --kill-after=2s 5s /mnt/lock-proof/lock-wire-client intruder
+(umask 077; printf '%s\n' "$name" > "$target.tmp"; mv "$target.tmp" "$target")
+for _ in $(seq 1 220); do
+  kill -0 "$client" 2>/dev/null || break
+  sleep .05
+done
+if kill -0 "$client" 2>/dev/null || ! wait "$client"; then
+  cat "$client_log"
+  exit 1
+fi
+client=''
+wait "$server"
+server=''
+wait "$relay"
+cat "$client_log"
+grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true' "$client_log"
+grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_REFUSED=true' "$client_log"
+grep -Fxq 'MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_REFUSES_LOCKED=true' "$log"
+echo 'MELANIA_LOCK_ROLE_VM_GUEST_EXIT=0'
+code=0
+GUEST
+genisoimage -quiet -r -V MELANIALOCK -o probe.iso melania-native lock-wire-client guest.sh
+cat > user-data <<'SEED'
+#cloud-config
+package_update: true
+package_upgrade: false
+packages:
+  - seatd
+  - libinput10
+  - libdrm2
+  - libgbm1
+  - libegl1
+  - libgles2
+  - libgl1-mesa-dri
+  - libxkbcommon0
+  - libwayland-client0
+  - libwayland-server0
+runcmd:
+  - [mkdir, -p, /mnt/lock-proof]
+  - [mount, -o, ro, /dev/disk/by-label/MELANIALOCK, /mnt/lock-proof]
+  - [bash, /mnt/lock-proof/guest.sh]
+SEED
+printf '%s\n' 'instance-id: melania-lock-virtio-qemu' 'local-hostname: lock-virtio-qemu' > meta-data
+cat > network-config <<'NET'
+version: 2
+ethernets:
+  proofnic:
+    match:
+      macaddress: "52:54:00:12:34:56"
+    dhcp4: true
+    optional: true
+NET
+cloud-localds --network-config=network-config seed.iso user-data meta-data
+cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+: > "$report/serial.log"
+timeout --signal=TERM --kill-after=5s 900s qemu-system-x86_64 \
+  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 1536 -display none \
+  -netdev user,id=bootdhcp -device virtio-net-pci,netdev=bootdhcp,mac=52:54:00:12:34:56 \
+  -monitor none -no-reboot -serial "file:$report/serial.log" \
+  -device virtio-vga,id=lockgpu -qmp "unix:$work/optics.qmp,server=on,wait=off" \
+  -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive "if=pflash,unit=1,format=raw,file=$work/vars.fd" \
+  -device virtio-scsi-pci,id=scsi \
+  -drive "if=none,file=$work/guest.qcow2,id=disk,format=qcow2" -device scsi-hd,drive=disk \
+  -drive "if=none,file=$work/seed.iso,id=seed,format=raw,media=cdrom,readonly=on" -device scsi-cd,drive=seed \
+  -drive "if=none,file=$work/probe.iso,id=probe,format=raw,media=cdrom,readonly=on" -device scsi-cd,drive=probe \
+  -device virtio-serial-pci,id=lockbus \
+  -chardev "socket,id=lockproof,path=$work/lock.sock,server=on,wait=off" \
+  -device virtserialport,bus=lockbus.0,chardev=lockproof,name=org.melania.qemu.ordinary-lock-proof &
+vm=$!
+if ! python3 "$root/observe-qemu-native-lock-role-optics.py" "$work/optics.qmp" "$work/lock.sock" "$report/serial.log" "$report" > "$report/host.log" 2>&1; then
+  cat "$report/host.log"
+  tail -n 150 "$report/serial.log"
+  exit 1
+fi
+wait "$vm"
+vm=''
+cat "$report/host.log"
