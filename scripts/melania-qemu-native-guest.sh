@@ -2051,7 +2051,33 @@ run_native_xdg_multihead_shm_probe() (
     kill -0 "$server_pid" 2>/dev/null || break
     sleep .05
   done
-  [[ -n "$socket" ]] || fatal 'native_xdg_multihead_wayland_socket_missing'
+  if [[ -z "$socket" ]]; then
+    # Observe before the EXIT trap signals the worker. Only the explicit
+    # post-S3 black-frame probe in the disposable guest gets this snapshot.
+    if [[ "${MELANIA_QEMU_DUAL_S3_PRELUDE:-}" == YES_DISPOSABLE_QEMU &&
+          "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
+      report 'MELANIA_QEMU_DUAL_S3_STALL_SNAPSHOT_BEGIN'
+      timeout -k 1s 3s bash -c '
+        count=0
+        for task in "/proc/$1/task/"*; do
+          [[ -d "$task" ]] || continue
+          printf "MELANIA_QEMU_DUAL_S3_STALL_TID=%s\n" "${task##*/}"
+          grep -E "^(Name|State):" "$task/status" 2>/dev/null || true
+          printf "wchan="; cat "$task/wchan" 2>/dev/null || true; printf "\n"
+          sed -n "1,12p" "$task/stack" 2>/dev/null || true
+          count=$((count+1))
+          ((count<12)) || break
+        done
+      ' _ "$server_pid" || report 'MELANIA_QEMU_DUAL_S3_TASK_SNAPSHOT_INCOMPLETE'
+      if [[ -w /proc/sysrq-trigger ]]; then
+        timeout -k 1s 2s bash -c 'printf w > /proc/sysrq-trigger' ||
+          report 'MELANIA_QEMU_DUAL_S3_BLOCKED_TASK_DUMP_UNAVAILABLE'
+        timeout -k 1s 2s bash -c 'dmesg --color=never | tail -n 120' || true
+      fi
+      report 'MELANIA_QEMU_DUAL_S3_STALL_SNAPSHOT_END'
+    fi
+    fatal 'native_xdg_multihead_wayland_socket_missing'
+  fi
   if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
     awk '
       /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+ generation=1$/ {
