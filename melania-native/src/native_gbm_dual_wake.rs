@@ -314,9 +314,19 @@ fn render_black_cohort(
                     gate.allows_ordinary_input() || !revoked.permanently_revoked() {
                     return Err("scoped probe lacks both authenticated fronts or lost its revoked guard".into());
                 }
-                let eligible=||verify_replay().is_ok() &&
-                    gate.permits_replayed_input(&local,true,generation) &&
-                    !gate.allows_ordinary_input() && revoked.permanently_revoked();
+                // The gate can revoke itself when checking permission.
+                // Keep that mutation scoped to this synchronous diagnostic;
+                // never lend a mutable borrow across input or redraw calls.
+                let scoped_gate=std::cell::RefCell::new(&mut *gate);
+                let eligible=|| {
+                    let Ok(mut gate)=scoped_gate.try_borrow_mut() else {return false;};
+                    if verify_replay().is_err() || !revoked.permanently_revoked() ||
+                        gate.allows_ordinary_input() {
+                        gate.fail_closed();
+                        return false;
+                    }
+                    gate.permits_replayed_input(&local,true,generation)
+                };
                 let mut redraw=|slot,pixels:crate::owned_shm::RetainedShmPixels,
                                 capture:&mut dyn FnMut()->Result<(),Box<dyn Error>>|
                     ->Result<(),Box<dyn Error>> {
@@ -395,6 +405,7 @@ fn render_black_cohort(
                 };
                 (replay.observe)(&eligible,&mut redraw)?;
                 verify_replay()?;
+                let gate=scoped_gate.into_inner();
                 gate.fail_closed();
                 if gate.permits_replayed_input(&local,true,generation) || gate.allows_ordinary_input() {
                     return Err("isolated dual wake replay reopened a real session".into());
