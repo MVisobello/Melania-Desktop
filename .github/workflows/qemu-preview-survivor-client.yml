@@ -1,0 +1,30 @@
+name: Melania preview survivor client compile probe
+on:
+  push:
+    branches:
+      - 'probe/preview-survivor-client/**'
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile the real Wayland fixture with both paths
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
+          test -f Cargo.lock || cargo generate-lockfile
+          cargo build --locked -p melania-native --bin qemu-continuous-two-windows
+          # Missing VM opt-in must refuse before connecting to any session.
+          if target/debug/qemu-continuous-two-windows > "$RUNNER_TEMP/fixture-errors" 2>&1; then
+            exit 1
+          fi
+          grep -F 'explicit disposable VM opt-in' "$RUNNER_TEMP/fixture-errors"
