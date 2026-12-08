@@ -30,8 +30,8 @@ installs it, the guest checks version, source marker and exact executable
 digest, and an ordinary account confirms the launcher refuses non-VT input
 even with diagnostic opt-ins. The compositor must run via the installed
 launcher on `/dev/tty1`; the kernel executable path must be the installed
-package's native binary. A real separate Wayland client submits DMA-BUF
-buffers received by GPU/KMS: the guest requires 12 unique kernel receipts
+package's native binary. A real separate Wayland client submits two DMA-BUF frames followed by ten
+SHM frames: the guest requires 12 unique kernel receipts
 and 12 matching client callbacks, KMS/connector restore, device release in
 order, socket and compositor exit, and package removal. The fixture compares
 existing login files before and after the runtime and removal.
@@ -39,5 +39,6 @@ existing login files before and after the runtime and removal.
 Archive SHA, image SHA and original normalized serial log are sufficient to
 investigate a failed attempt. This does not substitute for the existing apt
 upgrade/downgrade lane, a full login or secure lock, nor for a real graphics
-device. Integrate with GitHub Actions only after the standalone lane passes
-on an exact commit; do not make unsupported Mint or hardware claims.
+device. The GitHub Actions check runs on dedicated probe branches and on pull
+requests that change the package builder or this check. Do not make
+unsupported Mint or hardware claims.

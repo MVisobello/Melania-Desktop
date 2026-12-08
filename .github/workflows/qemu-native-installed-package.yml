@@ -3,6 +3,13 @@ on:
   push:
     branches:
       - 'probe/packaging/native-installed/**'
+  pull_request:
+    paths:
+      - '.github/workflows/qemu-native-installed-package.yml'
+      - 'scripts/package-native-diagnostic-deb.py'
+      - 'scripts/qemu-native-diagnostic-package-guest.sh'
+      - 'scripts/run-qemu-native-diagnostic-package.sh'
+      - 'tests/test_native_installed_qemu_runtime.py'
 permissions:
   contents: read
 jobs:
