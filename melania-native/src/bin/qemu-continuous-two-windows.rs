@@ -4,7 +4,7 @@
 use std::{error::Error,fs::OpenOptions,io::{Read,Write},net::Shutdown,
     os::{fd::AsFd,unix::net::UnixStream},thread,time::{Duration,Instant}};
 use wayland_client::{
-    Connection,Dispatch,QueueHandle,
+    Connection,Dispatch,Proxy,QueueHandle,
     protocol::{wl_registry,wl_compositor,wl_surface,wl_shm,wl_shm_pool,wl_buffer,wl_output,wl_callback,wl_seat,wl_keyboard,wl_pointer},
 };
 use wayland_protocols::xdg::shell::client::{
@@ -14,6 +14,12 @@ use wayland_protocols::xdg::shell::client::{
 use wayland_protocols::wp::{
     fractional_scale::v1::client::{wp_fractional_scale_manager_v1 as fraction_manager,wp_fractional_scale_v1 as fraction},
     viewporter::client::{wp_viewport,wp_viewporter},
+};
+
+#[path="qemu_s3_dmabuf/client_transport.rs"]
+mod qemu_s3_transport;
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1 as s3_params,zwp_linux_dmabuf_v1 as s3_dmabuf,
 };
 
 const W:usize=360;
@@ -39,6 +45,11 @@ struct Client {
     wake_clicked_b:u8,
     wake_f9_b:u8,
     wake_wrong_target:bool,
+    wake_s3_protocol:bool,
+    s3_globals:Vec<(u32,s3_dmabuf::ZwpLinuxDmabufV1)>,
+    s3_removed:Vec<u32>,
+    s3_events:Vec<(s3_params::ZwpLinuxBufferParamsV1,Option<wl_buffer::WlBuffer>)>,
+    s3_error:bool,
     first_surface:Option<wl_surface::WlSurface>,
     second_surface:Option<wl_surface::WlSurface>,
     saw_focus_b:bool,
@@ -88,6 +99,13 @@ struct Client {
 impl Dispatch<wl_registry::WlRegistry,()> for Client {
     fn event(state:&mut Self,registry:&wl_registry::WlRegistry,
              event:wl_registry::Event,_:&(),_:&Connection,qh:&QueueHandle<Self>) {
+        if let wl_registry::Event::GlobalRemove{name}=event {
+            if state.wake_s3_protocol && state.s3_globals.iter().any(|(id,_)|*id==name) {
+                if state.s3_removed.contains(&name) {state.s3_error=true;}
+                else {state.s3_removed.push(name);}
+            }
+            return;
+        }
         if let wl_registry::Event::Global{name,interface,version}=event {
             match interface.as_str() {
                 "wl_compositor"=>state.compositor=Some(registry.bind(name,version.min(4),qh,())),
@@ -95,6 +113,11 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
                 "wl_output"=>state.output=Some(registry.bind(name,version.min(3),qh,())),
                 "wl_seat"=>state.seat=Some(registry.bind(name,version.min(7),qh,())),
+                "zwp_linux_dmabuf_v1" if state.wake_s3_protocol=>{
+                    if version<3 || state.s3_globals.len()>=2 || state.s3_globals.iter().any(|(id,_)|*id==name) {
+                        state.s3_error=true;
+                    } else {state.s3_globals.push((name,registry.bind(name,3,qh,())));}
+                }
                 "zwp_linux_dmabuf_v1"=>state.dmabuf_advertised=true,
                 "wp_fractional_scale_manager_v1"=>state.fraction_manager=Some(registry.bind(name,1,qh,())),
                 "wp_viewporter"=>state.viewporter=Some(registry.bind(name,1,qh,())),
@@ -102,6 +125,23 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
             }
         }
     }
+}
+impl Dispatch<s3_dmabuf::ZwpLinuxDmabufV1,()> for Client {
+    fn event(_: &mut Self,_:&s3_dmabuf::ZwpLinuxDmabufV1,_:s3_dmabuf::Event,
+             _:&(),_:&Connection,_:&QueueHandle<Self>) {}
+}
+impl Dispatch<s3_params::ZwpLinuxBufferParamsV1,()> for Client {
+    fn event(state:&mut Self,proxy:&s3_params::ZwpLinuxBufferParamsV1,event:s3_params::Event,
+             _:&(),_:&Connection,_:&QueueHandle<Self>) {
+        if !state.wake_s3_protocol || !state.s3_events.is_empty() {state.s3_error=true;return;}
+        match event {
+            s3_params::Event::Failed=>state.s3_events.push((proxy.clone(),None)),
+            s3_params::Event::Created{buffer}=>state.s3_events.push((proxy.clone(),Some(buffer))),
+            _=>state.s3_error=true,
+        }
+    }
+    wayland_client::event_created_child!(Client,s3_params::ZwpLinuxBufferParamsV1,
+        [0 => (wl_buffer::WlBuffer,())]);
 }
 impl Dispatch<wl_seat::WlSeat,()> for Client {
     fn event(_: &mut Self,_:&wl_seat::WlSeat,_:wl_seat::Event,
@@ -576,6 +616,11 @@ fn main()->Result<(),Box<dyn Error>> {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm && !wake_input_only=>true,
         _=>return Err("dual redraw fixture requires two verified outputs and its own mode".into()),
+    };
+    state.wake_s3_protocol=match std::env::var("MELANIA_QEMU_S3_DMABUF_CLIENT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if dual_wake_redraw=>true,
+        _=>return Err("scoped DMA-BUF client needs the retained authenticated dual redraw proof".into()),
     };
     state.wake_input_probe=wake_input_only || dual_wake_redraw || std::env::var("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").as_deref()
         ==Ok("YES_DISPOSABLE_QEMU");
@@ -1149,6 +1194,25 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         if state.wake_input_probe && index==2 {
             connection.flush()?;
+            let old_s3=if state.wake_s3_protocol {
+                while state.s3_globals.is_empty() && !state.s3_error {
+                    queue.blocking_dispatch(&mut state)?;
+                }
+                let [(name,old_global)]=state.s3_globals.as_slice() else {
+                    return Err("scoped DMA-BUF original global inventory is ambiguous".into());
+                };
+                if state.s3_error || !state.s3_removed.is_empty() {
+                    return Err("scoped original DMA-BUF export retired too early".into());
+                }
+                let name=*name;
+                let image=qemu_s3_transport::FixtureImage::for_pre_sleep_stale_params()?;
+                let params=image.stage_params(old_global,&qh)?;
+                queue.roundtrip(&mut state)?;
+                println!("MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface={} registry={name}",
+                    surface.id().protocol_id());
+                std::io::stdout().flush()?;
+                Some((name,image,params))
+            } else {None};
             // Wait for real input at the retained window and submit a
             // fresh, conspicuously different image only in response to it.
             while state.wake_clicked_b!=2 || state.wake_f9_b!=2 {
@@ -1198,6 +1262,57 @@ fn main()->Result<(),Box<dyn Error>> {
                 if step+1<redraw_count {
                     thread::sleep(Duration::from_millis(80));
                 }
+            }
+            if let Some((old_name,_old_image,old_params))=old_s3 {
+                while state.s3_globals.len()<2 && !state.s3_error {
+                    queue.blocking_dispatch(&mut state)?;
+                }
+                let [(original,_),(name,fresh_global)]=state.s3_globals.as_slice() else {
+                    return Err("scoped DMA-BUF fresh registry inventory is ambiguous".into());
+                };
+                if *original!=old_name || *name==old_name || state.s3_removed.as_slice()!=[old_name]
+                    || state.s3_error || state.second_surface.as_ref()!=Some(surface)
+                {
+                    return Err("scoped DMA-BUF lost the original surface/registry retirement".into());
+                }
+                let name=*name;
+                let fresh_global=fresh_global.clone();
+                qemu_s3_transport::FixtureImage::create(&old_params);
+                connection.flush()?;
+                while state.s3_events.is_empty() && !state.s3_error {
+                    queue.blocking_dispatch(&mut state)?;
+                }
+                if state.s3_error || state.s3_events.pop()!=Some((old_params.clone(),None)) {
+                    return Err("old params were not refused nonfatally on the same connection".into());
+                }
+                old_params.destroy();
+                println!("MELANIA_CLIENT_S3_PROTOCOL_STALE_REFUSED surface={} registry={old_name}",
+                    surface.id().protocol_id());
+                let image=qemu_s3_transport::FixtureImage::for_authenticated_right_redraw()?;
+                let fresh_params=image.stage_params(&fresh_global,&qh)?;
+                state.buffer_released=false;
+                qemu_s3_transport::FixtureImage::create(&fresh_params);
+                connection.flush()?;
+                while state.s3_events.is_empty() && !state.s3_error {
+                    queue.blocking_dispatch(&mut state)?;
+                }
+                let Some((params,Some(new_buffer)))=state.s3_events.pop() else {
+                    return Err("fresh GPU buffer was not accepted as a protocol object".into());
+                };
+                if state.s3_error || params!=fresh_params || state.frame_done_count!=3 ||
+                    state.buffer_released || state.second_surface.as_ref()!=Some(surface)
+                {
+                    return Err("protocol-only import got an unexpected frame callback or release".into());
+                }
+                println!("MELANIA_CLIENT_S3_PROTOCOL_FRESH_CREATED surface={} registry={name} buffer={}",
+                    surface.id().protocol_id(),new_buffer.id().protocol_id());
+                // This milestone waits for the real protocol created event
+                // but never attaches the DMA-BUF to a surface or asks for
+                // any presentation ACK. The original SHM redraw is separate.
+                new_buffer.destroy();
+                fresh_params.destroy();
+                connection.flush()?;
+                std::io::stdout().flush()?;
             }
             return Ok(());
         }

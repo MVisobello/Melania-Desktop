@@ -40,3 +40,45 @@ jobs:
             checkout-sha.txt
             cargo-lock.sha256
             Cargo.lock
+  direct-client-protocol-after-s3:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile the real scoped client and bridge; keep exact locked inputs
+        run: |
+          set -euo pipefail
+          mkdir -p reports/qemu-system-sleep
+          git rev-parse HEAD | tee reports/qemu-system-sleep/checkout-sha.txt
+          bash -n scripts/run-qemu-native-sleep-evidence.sh
+          python3 -m unittest discover -s tests -p test_qemu_native_sleep.py
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            sudo sed -i -E 's#https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/apt-mirrors.txt
+          fi
+          apt_opts=(-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=2)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils ovmf-generic cloud-image-utils genisoimage curl
+          cargo generate-lockfile
+          sha256sum Cargo.lock | tee reports/qemu-system-sleep/lock-sha.txt
+          cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-two-windows
+          sha256sum -c reports/qemu-system-sleep/lock-sha.txt
+      - name: Disposable real S3, preserved SHM redraw, scoped new protocol object only
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-system-sleep
+          MELANIA_QEMU_SLEEP_SOURCE: bridge
+          MELANIA_QEMU_SLEEP_IMAGE: forky
+          MELANIA_QEMU_SLEEP_AUTH: retained-dual-redraw
+          MELANIA_QEMU_SLEEP_FRESH_IMPORT: enabled
+          MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL: enabled
+        run: bash scripts/run-qemu-native-sleep-evidence.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isolated-dual-wake-same-client-protocol-only
+          path: reports/qemu-system-sleep/
