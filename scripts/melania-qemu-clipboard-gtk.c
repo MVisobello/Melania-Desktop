@@ -52,7 +52,7 @@ static guint64 process_start(void) {
 }
 
 static gboolean query_original_x11(Probe *p, SleepIdentity *identity) {
-    GdkNative *native = gtk_widget_get_native(p->sleep_window);
+    GtkNative *native = gtk_widget_get_native(p->sleep_window);
     GdkSurface *surface = native ? gtk_native_get_surface(native) : NULL;
     if (!surface || !GDK_IS_X11_SURFACE(surface))
         return FALSE;
