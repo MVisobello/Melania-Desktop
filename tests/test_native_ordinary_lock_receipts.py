@@ -2,6 +2,7 @@
 import importlib.util
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,6 +10,10 @@ SPEC = importlib.util.spec_from_file_location(
     "ordinary_lock", ROOT / "scripts/verify-qemu-native-ordinary-lock.py")
 ORACLE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ORACLE)
+OBSERVER_SPEC = importlib.util.spec_from_file_location(
+    "ordinary_lock_observer", ROOT / "scripts/observe-qemu-native-ordinary-lock.py")
+OBSERVER = importlib.util.module_from_spec(OBSERVER_SPEC)
+OBSERVER_SPEC.loader.exec_module(OBSERVER)
 
 RECEIPTS = (
     "DISPOSABLE_ORDINARY_LOCK=true",
@@ -94,6 +99,31 @@ class OrdinaryLockReceipts(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     ORACLE.verify(self.report, 2)
                 self.picture(phase, connector, bytes([15 if phase == "visible" else 0]) * 12)
+
+
+    def test_host_map_requires_every_named_connector(self):
+        lines = [ORACLE.PREFIX + row for row in RECEIPTS[1:3]]
+        self.assertEqual(OBSERVER.output_routes(lines, {41: 0, 49: 1}),
+                         {41: (0, 2, 2), 49: (1, 2, 2)})
+        self.assertRaises(ValueError, OBSERVER.output_routes, lines, {41: 0, 50: 1})
+
+    def test_observer_will_not_ack_if_locked_is_already_reported(self):
+        serial = self.report / "serial.log"
+        serial.write_text(ORACLE.PREFIX + RECEIPTS[7] + "\n")
+        for connector in (41, 49):
+            (self.report / f"ordinary-lock-preconfirm-{connector}.ppm").unlink()
+
+        def mock_qmp(qmp, verb, args):
+            self.assertEqual(verb, "screendump")
+            self.assertEqual(args["device"], "ordinary-lock-gpu")
+            Path(args["filename"]).write_bytes(b"P6\n2 2\n255\n" + bytes(12))
+
+        with patch.object(OBSERVER, "QMP", side_effect=mock_qmp), \
+                patch.object(OBSERVER.socket, "socket") as barrier:
+            with self.assertRaisesRegex(RuntimeError, "before independent"):
+                OBSERVER.capture(self.report / "qmp", self.report / "barrier", serial,
+                                 self.report, "PRECONFIRM", {41: (0, 2, 2), 49: (1, 2, 2)})
+            barrier.assert_not_called()
 
 
 if __name__ == "__main__":
