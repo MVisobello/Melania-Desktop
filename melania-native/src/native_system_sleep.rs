@@ -98,6 +98,49 @@ impl QemuProtectedWakeTarget {
     }
 }
 
+/// One-shot admission for a future two-output QEMU protected presenter.
+/// Both entries must come from verified KMS black scanouts, not Wayland
+/// releases or a framebuffer on loan from the previous lease.
+pub(crate) struct QemuDualProtectedWakeTarget {
+    epoch: SleepEpoch,
+    lease: PresentationToken,
+    topology: NonZeroU64,
+    routes: [Route;2],
+}
+
+impl QemuDualProtectedWakeTarget {
+    /// Validate the complete output set before updating coverage: a partial,
+    /// duplicate or substituted readback may not advance authentication.
+    pub(crate) fn complete_verified(
+        self,gate:&mut SystemSleepGate,guard:&NativePresentationGuard,seat_active:bool,
+        topology:NonZeroU64,observed:[Route;2],
+    )->Result<(),SleepGateError> {
+        if gate.epoch!=self.epoch {return Err(SleepGateError::StaleEpoch);}
+        if self.topology!=topology || !guard.accepts(self.lease,seat_active) {
+            return Err(SleepGateError::StaleLease);
+        }
+        let Phase::NeedCoverage{lease,pending,layout:Some(layout)}=&gate.phase else {
+            return Err(SleepGateError::WrongPhase);
+        };
+        if *lease!=self.lease || layout.generation!=topology {
+            return Err(SleepGateError::StaleLease);
+        }
+        if layout.routes.as_slice()!=self.routes.as_slice() || pending.len()!=2 ||
+            !self.routes.iter().all(|route|pending.contains(&route.connector.get())) {
+            return Err(SleepGateError::WrongPhase);
+        }
+        if !self.routes.iter().all(|route|observed.contains(route)) {
+            return Err(SleepGateError::UnexpectedOutput);
+        }
+        // The entire set was checked above, so no failure can leave one of
+        // these outputs counted while the other one is missing.
+        gate.phase=Phase::Locked{lease:self.lease,layout:Some(WakeLayout{
+            generation:layout.generation,lock:layout.lock,routes:layout.routes.clone(),
+        })};
+        Ok(())
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum SleepGateError {
     WrongPhase,
@@ -266,6 +309,19 @@ impl SystemSleepGate {
         let lease=local.ticket(seat_active).ok_or(SleepGateError::StaleLease)?;
         Ok((local,QemuProtectedWakeTarget{epoch,lease,output:route.connector.get(),
             replay_crtc:Some(route.crtc.get())}))
+    }
+
+    /// Stage a new isolated wake with two exact, distinct routes. This only
+    /// creates a proof target; it neither touches KMS nor exposes input.
+    pub(crate) fn qemu_fresh_authenticated_dual_wake(
+        &mut self,epoch:SleepEpoch,revoked:&NativePresentationGuard,seat_active:bool,
+        topology:NonZeroU64,routes:[Route;2],
+    )->Result<(NativePresentationGuard,QemuDualProtectedWakeTarget),SleepGateError> {
+        let local=revoked.qemu_replay_successor(seat_active)
+            .map_err(|_|SleepGateError::StaleLease)?;
+        self.fresh_replay_lease(epoch,&local,seat_active,topology,&routes)?;
+        let lease=local.ticket(seat_active).ok_or(SleepGateError::StaleLease)?;
+        Ok((local,QemuDualProtectedWakeTarget{epoch,lease,topology,routes}))
     }
 
     /// Accept only a trusted, protected KMS receipt on the fresh route.
@@ -700,6 +756,65 @@ mod tests {
         assert!(!gate.permits_replayed_input(&isolated,true,topology));
         assert!(owner.permanently_revoked());
         assert!(owner.ticket(true).is_none());
+    }
+
+    fn dual_wake_setup()->(SystemSleepGate,NativePresentationGuard,SleepEpoch) {
+        let (mut owner,old)=leased();
+        let mut gate=SystemSleepGate::default();
+        let epoch=gate.preparing(old,None).unwrap();
+        gate.resumed(epoch,None).unwrap();
+        owner.revoke();
+        (gate,owner,epoch)
+    }
+
+    #[test]
+    fn dual_wake_requires_complete_exact_black_route_set_before_authentication() {
+        let (mut gate,owner,epoch)=dual_wake_setup();
+        let topology=NonZeroU64::MIN;
+        let [first,second]=outputs();
+        let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
+            epoch,&owner,true,topology,[first,second]).unwrap();
+        assert_eq!(gate.wake_auth_scope(&fresh,true,topology),Err(SleepGateError::WrongPhase));
+        assert_eq!(target.complete_verified(&mut gate,&fresh,true,topology,[second,first]),Ok(()));
+        assert!(gate.wake_auth_scope(&fresh,true,topology).is_ok());
+        assert!(!gate.permits_replayed_input(&fresh,true,topology));
+        assert!(!gate.allows_ordinary_input());
+        assert!(owner.permanently_revoked());
+    }
+
+    #[test]
+    fn dual_wake_rejects_duplicate_wrong_crtc_and_wrong_mode_without_counting_a_head() {
+        let topology=NonZeroU64::MIN;
+        let [first,second]=outputs();
+        for bad in [first,Route{crtc:first.crtc,..second},
+            Route{mode:NonZeroU64::new(2).unwrap(),..second}] {
+            let (mut gate,owner,epoch)=dual_wake_setup();
+            let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
+                epoch,&owner,true,topology,[first,second]).unwrap();
+            assert_eq!(target.complete_verified(&mut gate,&fresh,true,topology,[first,bad]),
+                Err(SleepGateError::UnexpectedOutput));
+            assert!(matches!(&gate.phase,Phase::NeedCoverage{pending,..} if pending.len()==2));
+            assert_eq!(gate.wake_auth_scope(&fresh,true,topology),Err(SleepGateError::WrongPhase));
+            assert!(!gate.allows_ordinary_input());
+        }
+    }
+
+    #[test]
+    fn dual_wake_rejects_duplicate_inventory_changed_topology_and_inactive_seat() {
+        let topology=NonZeroU64::MIN;
+        let routes=outputs();
+        let (mut gate,owner,epoch)=dual_wake_setup();
+        assert!(matches!(gate.qemu_fresh_authenticated_dual_wake(
+            epoch,&owner,true,topology,[routes[0],routes[0]]),Err(SleepGateError::InvalidOutputs)));
+        for (seat,current) in [(false,topology),(true,NonZeroU64::new(2).unwrap())] {
+            let (mut gate,owner,epoch)=dual_wake_setup();
+            let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
+                epoch,&owner,true,topology,routes).unwrap();
+            assert_eq!(target.complete_verified(&mut gate,&fresh,seat,current,routes),
+                Err(SleepGateError::StaleLease));
+            assert_eq!(gate.wake_auth_scope(&fresh,true,topology),Err(SleepGateError::WrongPhase));
+            assert!(!gate.allows_ordinary_input());
+        }
     }
 
     #[test]

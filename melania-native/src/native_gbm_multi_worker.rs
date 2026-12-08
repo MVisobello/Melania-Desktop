@@ -1125,6 +1125,11 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("invalid isolated native XDG pixel oracle opt-in".into()),
     };
+    let black_boot_probe=match std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
+        _=>return Err("black boot requires the isolated two-output pixel oracle".into()),
+    };
     let preview_preflight=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
@@ -1305,7 +1310,7 @@ fn run_active_multi_shm(
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
         let mut draw=|candidate:&RecoverableLogicalScene,
-            projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>|->Result<(),String>{
+            projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>,black_boot:bool|->Result<(),String>{
             let output=projection.native_head();
             loop {
             let result=(||->Result<(),Box<dyn Error>>{
@@ -1334,9 +1339,17 @@ fn run_active_multi_shm(
                 let size=(output.physical_width as i32,output.physical_height as i32);
                 let mut target=renderer.bind(buffer)?;
                 let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
-                frame.clear(Color32F::new(0.08,0.12,0.18,1.0),&[Rectangle::from_size(size.into())])?;
-                draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
+                if black_boot && (!windows.is_empty() || oracle.is_some()) {
+                    return Err("isolated black boot must not access client pixels".into());
+                }
+                let color=if black_boot {Color32F::new(0.0,0.0,0.0,1.0)}
+                    else {Color32F::new(0.08,0.12,0.18,1.0)};
+                frame.clear(color,&[Rectangle::from_size(size.into())])?;
+                if !black_boot {
+                    draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
+                }
                 frame.finish()?.wait()?;
+                if black_boot {verify_blackout_pixels(renderer,size.0,size.1,true)?;}
                 if let Some((sequence,role))=oracle {
                     let window=candidate.get(role).ok_or("missing client role for real scanout pixel check")?;
                     let rect=window.rect;
@@ -1444,9 +1457,13 @@ fn run_active_multi_shm(
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
         for route in &topology.active {flips.invalidate_output(route.connector);}
+        let mut black_fronts=std::collections::BTreeMap::new();
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
-            draw(&scene,out,fb,None)?;
+            draw(&scene,out,fb,None,black_boot_probe)?;
+            if black_boot_probe && black_fronts.insert(out.native_head().id,fb).is_some() {
+                return Err("duplicate black framebuffer for a boot output".into());
+            }
             guard()
         })?!=2 {return Err("both heads did not queue the initial frame".into());}
         let mut boot=std::collections::BTreeSet::new();
@@ -1458,12 +1475,24 @@ fn run_active_multi_shm(
                 if receipt.generation!=1 || !boot.insert(u32::from(receipt.connector)) {
                     return Err("duplicate or misordered startup CRTC receipt".into());
                 }
+                if black_boot_probe {
+                    let connector=u32::from(receipt.connector);
+                    let active=topology.active.iter().find(|route|route.connector==receipt.connector)
+                        .ok_or("black boot receipt has no active connector")?;
+                    if active.crtc!=receipt.crtc || black_fronts.remove(&connector)!=Some(receipt.framebuffer) {
+                        return Err("black boot readback does not match the live KMS front".into());
+                    }
+                    println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={connector} crtc={} fb={} generation={}",
+                        u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
+                }
             }
         }
         guard()?;
-        if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
+        if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() || !black_fronts.is_empty() {
             return Err("initial native multihead scanout did not settle".into());
         }
+        guard()?;
+        if black_boot_probe {println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");}
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         let mut admission=if asynchronous_preview {
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
@@ -1544,7 +1573,7 @@ fn run_active_multi_shm(
                             failing=Some(id);
                             return Err(INJECTED.to_owned());
                         }
-                        draw(&scene,out,fb,None)?;
+                        draw(&scene,out,fb,None,false)?;
                         first=Some(id);
                         Ok(())
                     });
@@ -1605,7 +1634,7 @@ fn run_active_multi_shm(
                 let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
-                    &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle))?;
+                    &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false))?;
                 egl_retry_head.set(None);
                 loop {
                     guard()?;
@@ -1649,7 +1678,7 @@ fn run_active_multi_shm(
                     for route in &topology.active {flips.invalidate_output(route.connector);}
                     if flips.render_projected_dirty_outputs(expired.last.generation,Duration::from_secs(3),|out,fb,_|{
                         guard()?;
-                        draw(&scene,out,fb,None)?;
+                        draw(&scene,out,fb,None,false)?;
                         guard()
                     })?!=2 {return Err("both heads did not queue the restored client scene".into());}
                     let mut restored_heads=std::collections::BTreeSet::new();

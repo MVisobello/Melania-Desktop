@@ -1901,7 +1901,10 @@ run_native_xdg_multihead_shm_probe() (
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
-  local bound_absolute="${9:-no}"
+  local bound_absolute="${9:-no}" black_boot="${10:-no}"
+  [[ "$black_boot" == no || ( "$black_boot" == YES_DISPOSABLE_QEMU &&
+    "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute" == 0:0:ipc:primary:no:no:no:no:no ) ]] ||
+    fatal 'dual_black_boot_requires_plain_two_output_fixture'
   case "$portrait:$mixed:$driver:$side:$late:$manual" in
     no:*) ;;
     90:1:gtk:half-turn:HALF_TURN_KEEP:2) preview_angle=90 ;;
@@ -1944,6 +1947,9 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'unknown_display_selection_fixture_head'
   fi
   local -a server_environment=() client_environment=()
+  if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
+    server_environment+=(MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT=YES_DISPOSABLE_QEMU)
+  fi
   if [[ "$half_settlement" != no ]]; then
     first_candidate=5
     server_environment+=(MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW=YES_DISPOSABLE_QEMU)
@@ -2046,6 +2052,17 @@ run_native_xdg_multihead_shm_probe() (
     sleep .05
   done
   [[ -n "$socket" ]] || fatal 'native_xdg_multihead_wayland_socket_missing'
+  if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
+    awk '
+      /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+ generation=1$/ {
+        if (done || seen[$2]++ || crtcs[$3]++ || fronts[$4]++) exit 1
+        count++
+      }
+      /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true$/ { if (count != 2 || done++) exit 1 }
+      /^MELANIA_NATIVE_WAYLAND_SOCKET_READY=/ { if (done != 1 || ++sockets != 1) exit 1 }
+      END { if (count != 2 || done != 1 || sockets != 1) exit 1 }
+    ' "$dir/server.log" || fatal 'dual_black_boot_did_not_cover_distinct_live_fronts_before_wayland'
+  fi
   run_native_xdg_multihead_client() {
     MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
     MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
@@ -2804,7 +2821,7 @@ run_dual_output_probe() (
   [[ "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_ACK connector=[0-9]+ ' "$log")" == 4 &&
      "$(grep -Ec '^MELANIA_NATIVE_RETAINED_LOGICAL_WITHDRAWAL_GPU_PASS surviving=[0-9]+ withdrawn=[0-9]+$' "$log")" == 2 ]] ||
     fatal 'dual_output_retained_logical_withdrawal_scanout_missing'
-  run_native_xdg_multihead_shm_probe
+  run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no YES_DISPOSABLE_QEMU
   run_native_xdg_multihead_shm_probe 0 1
   run_native_xdg_multihead_shm_probe 0 2
   run_native_xdg_multihead_shm_probe 1
