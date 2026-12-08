@@ -85,5 +85,5 @@ jobs:
           sudo apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
-          cargo check -p melania-native --lib
+          cargo check -p melania-native --lib --bin melania-native
           python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v

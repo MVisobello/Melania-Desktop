@@ -82,6 +82,10 @@ use crate::{native_client_frame,qemu_continuous_receiver};
 use smithay::reexports::rustix::fs::OFlags;
 use std::os::fd::OwnedFd;
 use crate::seat_drm_lease::OwnedSeatCard;
+#[path="qemu_ordinary_lock_echo.rs"]
+mod qemu_ordinary_lock_echo;
+#[path="qemu_ordinary_lock_role_optics.rs"]
+mod qemu_ordinary_lock_role_optics;
 use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
@@ -503,6 +507,8 @@ struct BridgeState {
     lock_input_probe:bool,
     lock_wire_manager:Option<SessionLockManagerState>,
     lock_wire_pending:Option<SessionLocker>,
+    lock_wire_optics:bool,
+    lock_wire_optical_commit:bool,
     lock_wire_surface:Option<LockSurface>,
     lock_wire_requested_at:Option<Instant>,
     lock_wire_finished_at:Option<Instant>,
@@ -3805,16 +3811,25 @@ impl CompositorHandler for BridgeState {
                 states.cached_state.get::<SurfaceAttributes>().current().buffer.take()
             });
             if let Some(BufferAssignment::NewBuffer(buffer))=assignment{
-                let valid=with_buffer_contents(&buffer,|_,_,metadata|{
-                    metadata.width==1280&&metadata.height==800
+                let valid=with_buffer_contents(&buffer,|ptr,len,metadata|{
+                    if metadata.width!=1280 || metadata.height!=800 {return false;}
+                    if !self.lock_wire_optics {return true;}
+                    use melania_native::owned_shm::{copy_bounded_client_shm,AlphaType};
+                    !self.lock_wire_optical_commit &&
+                    copy_bounded_client_shm(ptr,len,metadata).is_ok_and(|pixels|
+                        pixels.alpha==AlphaType::Opaque && pixels.data.iter().all(|byte|*byte==0))
                 }).unwrap_or(false);
                 buffer.release();
                 if valid&&self.lock_wire_pending.is_some()&&!self.lock_wire_error{
                     println!("MELANIA_NATIVE_LOCK_WIRE_CONFIGURED_BUFFER=true");
                     // No protected KMS receipt: dropping SessionLocker
                     // sends finished, NEVER locked. This is a safe refusal.
-                    self.lock_wire_pending.take();
-                    self.lock_wire_finished_at=Some(Instant::now());
+                    if self.lock_wire_optics {
+                        self.lock_wire_optical_commit=true;
+                    } else {
+                        self.lock_wire_pending.take();
+                        self.lock_wire_finished_at=Some(Instant::now());
+                    }
                 }else{self.lock_wire_error=true;}
             }else{self.lock_wire_error=true;}
             return;
@@ -7310,6 +7325,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .and_then(|v|v.parse::<u32>().ok()).filter(|pid|*pid>1)
             .ok_or("lock wire probe requires trusted locker PID")?)
     }else{None};
+    let lock_wire_optics=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_OPTICS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if trusted_lock_pid.is_some() &&
+            std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("ordinary lock optics requires its private QEMU trusted locker".into()),
+    };
     let lock_wire_manager=trusted_lock_pid.map(|pid|
         SessionLockManagerState::new::<BridgeState,_>(&handle,move|client|{
             client.get_data::<BridgeClientState>().is_some_and(|data|data.kernel_peer_pid==Some(pid))
@@ -7522,6 +7543,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
         lock_input:Default::default(),blocked_keys:0,blocked_buttons:0,
         lock_wire_manager,lock_wire_pending:None,lock_wire_surface:None,
+        lock_wire_optics,lock_wire_optical_commit:false,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
         delivered_scroll_frames:0,
@@ -9044,6 +9066,33 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.persistent_stop_pending() {break;}
         if trusted_lock_pid.is_some(){
             if state.lock_wire_error{return Err("invalid lock wire request or buffer".into());}
+            if state.lock_wire_optics && state.lock_wire_optical_commit &&
+                state.lock_wire_pending.is_some() {
+                let pending=state.lock_wire_pending.as_ref().ok_or("missing optical role")?;
+                let role=state.lock_wire_surface.as_ref().ok_or("missing optical role surface")?;
+                let peer=pending.ext_session_lock().client().ok_or("optical locker disappeared")?.id();
+                if !role.wl_surface().client().is_some_and(|client|client.id()==peer) ||
+                    !state.lock_input.input_blocked() || integrated_drm.is_some() {
+                    return Err("ordinary lock optics requires a pinned isolated role".into());
+                }
+                let deadline=state.lock_wire_requested_at
+                    .and_then(|at|at.checked_add(Duration::from_secs(8)))
+                    .ok_or("missing ordinary lock optics deadline")?;
+                if Instant::now()>=deadline {return Err("ordinary lock optics expired before scanout".into());}
+                let path=state.gpu_watch.single_primary_card()
+                    .map_err(|error|format!("ordinary lock DRM card: {error:?}"))?;
+                let mut owner=OwnedSeatCard::acquire(&mut session,path,None)?;
+                let still_active=||session.is_active() && owner.verify_identity().is_ok();
+                let result=qemu_ordinary_lock_role_optics::observe(owner.duplicate_live_fd()?,&still_active,deadline);
+                owner.release()?;
+                result?;
+                // This slice does not yet retain scanout after owner death.
+                // Keep refusal/input isolation, even after hardware evidence.
+                state.lock_wire_pending.take();
+                state.lock_wire_finished_at=Some(Instant::now());
+                println!("MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_REFUSES_LOCKED=true");
+                display.flush_clients()?;
+            }
             if state.lock_wire_pending.is_some()&&state.lock_wire_requested_at.is_some_and(|t|t.elapsed()>=Duration::from_secs(8)){
                 state.lock_wire_pending.take();display.flush_clients()?;
                 return Err("lock wire configure/commit deadline exceeded".into());
