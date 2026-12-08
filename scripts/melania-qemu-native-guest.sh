@@ -1678,7 +1678,8 @@ run_prepared_vt_probe() (
 # Force the test connector inside the disposable guest; the kernel and
 # compositor must still create two independent active CRTC routes.
 probe_two_head_private_mode() {
-  python3 - "$1" "$2" <<'PY_DUAL_PREVIEW'
+  python3 - "$1" "$2" "${3:-}" <<'PY_DUAL_PREVIEW'
+import errno
 import os
 import re
 import socket
@@ -1689,15 +1690,15 @@ from pathlib import Path
 
 log = Path(sys.argv[1])
 kind = sys.argv[2]
-if kind not in {"live", "live-revert", "live-keep", "console"}:
+if kind not in {"live", "live-unplug", "live-revert", "live-keep", "console"}:
     raise RuntimeError("invalid test probe scope")
 is_live = kind != "console"
 
 
-def wait_for(pattern):
+def wait_for(pattern, source=log):
     until = time.monotonic() + 10
     while time.monotonic() < until:
-        match = re.search(pattern, log.read_text(errors="replace"), re.MULTILINE)
+        match = re.search(pattern, source.read_text(errors="replace") if source.is_file() else "", re.MULTILINE)
         if match:
             return match
         time.sleep(0.05)
@@ -1717,7 +1718,7 @@ if (not path.is_absolute() or path.parent != runtime
     raise RuntimeError("expected the private native display socket")
 
 
-def request(text):
+def request(text, allow_closed=False):
     with socket.socket(socket.AF_UNIX) as peer:
         peer.settimeout(2)
         peer.connect(str(path))
@@ -1725,6 +1726,8 @@ def request(text):
         peer.shutdown(socket.SHUT_WR)
         with peer.makefile("rb") as stream:
             reply = stream.read(81)
+    if allow_closed and not reply:
+        return None
     if len(reply) > 80 or not reply.endswith(b"\n") or reply.count(b"\n") != 1:
         raise RuntimeError("malformed display socket response")
     return reply.decode("ascii").strip()
@@ -1790,6 +1793,35 @@ time.sleep(0.35)
 new_generation, second = status()
 if not (0 < second < first <= 50_000 and generation > 0 and generation == new_generation):
     raise RuntimeError("reconnected client did not see the same decreasing deadline")
+if kind == "live-unplug":
+    wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
+    wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=10 window=B$", Path(sys.argv[3]))
+    live_gen, remaining = status()
+    if live_gen != generation or not 0 < remaining <= 50_000:
+        raise RuntimeError("no live preview when preparing virtual disconnect")
+    drm = Path("/sys/class/drm")
+    device = drm / "card0/device"
+    drivers = [device / "driver", *device.glob("virtio*/driver")]
+    first, second = (drm / f"card0-Virtual-{i}" for i in (1, 2))
+    if os.geteuid() != 0 or not any(p.is_symlink() and p.resolve().name == "virtio_gpu" for p in drivers):
+        raise RuntimeError("refusing loss injection without isolated virtio DRM")
+    if any((p / "status").read_text().strip() != "connected" or
+           (p / "enabled").read_text().strip() != "enabled" for p in (first, second)):
+        raise RuntimeError("both virtual outputs must be active before loss")
+    (second / "status").write_text("off\n")
+    if (second / "status").read_text().strip() != "disconnected" or (first / "status").read_text().strip() != "connected":
+        raise RuntimeError("did not isolate the named virtual connector loss")
+    try:
+        decision = request(f"MODE KEEP {generation}\n", allow_closed=True)
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE):
+            raise
+        decision = None
+    if decision not in (None, "MODE REJECTED"):
+        raise RuntimeError(f"obsolete preview was not rejected: {decision}")
+    print("MELANIA_QEMU_PREVIEW_UNPLUG_DECISION=" +
+          ("endpoint-closed" if decision is None else "rejected"), flush=True)
+    sys.exit(0)
 if kind == "live-revert":
     if request(f"MODE REVERT {generation+1}\n") != "MODE REJECTED":
         raise RuntimeError("stale revert generation accepted")
@@ -1901,7 +1933,10 @@ run_native_xdg_multihead_shm_probe() (
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
-  local bound_absolute="${9:-no}" black_boot="${10:-no}"
+  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}"
+  [[ "$unplug" == no || ( "$unplug" == YES_DISPOSABLE_QEMU &&
+    "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot" == 0:0:ipc:primary:no:no:no:no:no:no ) ]] ||
+    fatal 'preview_unplug_requires_plain_two_output_fixture'
   [[ "$black_boot" == no || ( "$black_boot" == YES_DISPOSABLE_QEMU &&
     "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute" == 0:0:ipc:primary:no:no:no:no:no ) ]] ||
     fatal 'dual_black_boot_requires_plain_two_output_fixture'
@@ -1971,6 +2006,10 @@ run_native_xdg_multihead_shm_probe() (
       fatal 'idle_display_catalog_fixture_scope_conflict'
     server_environment+=(MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW=YES_DISPOSABLE_QEMU)
     client_environment+=(MELANIA_QEMU_IDLE_CATALOG=YES_DISPOSABLE_QEMU)
+  fi
+  if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
+    mode_control=live-unplug
+    client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_KEEP=YES_DISPOSABLE_QEMU)
   fi
   if [[ "$manual" == 1 ]]; then
     [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_revert_fixture_scope_conflict'
@@ -2109,7 +2148,7 @@ run_native_xdg_multihead_shm_probe() (
       probe_two_head_gtk_mode "$dir/server.log" "$side" "$secondary_choice" "$late" "$idle" "$portrait" >"$dir/mode-control.log" 2>&1 &
     else
       [[ "$driver" == ipc ]] || fatal 'native_xdg_multihead_invalid_fixture_driver'
-      probe_two_head_private_mode "$dir/server.log" "$mode_control" >"$dir/mode-control.log" 2>&1 &
+      probe_two_head_private_mode "$dir/server.log" "$mode_control" "$dir/client.log" >"$dir/mode-control.log" 2>&1 &
     fi
     control_pid=$!
     local live_code=0 control_code=0
@@ -2117,6 +2156,26 @@ run_native_xdg_multihead_shm_probe() (
     wait "$control_pid" || control_code=$?
     control_pid=''
     cat "$dir/mode-control.log"
+    if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
+      local server_code=0
+      ((live_code==1 && control_code==0)) || fatal "preview_unplug_unexpected_client_or_controller_${live_code}_${control_code}"
+      for _ in $(seq 1 80); do kill -0 "$server_pid" 2>/dev/null || break; sleep .1; done
+      if kill -0 "$server_pid" 2>/dev/null; then fatal 'preview_unplug_server_did_not_end'; fi
+      wait "$server_pid" || server_code=$?
+      server_pid=''
+      ((server_code==1)) || fatal 'preview_unplug_expected_compositor_error'
+      [[ "$(cat /sys/class/drm/card0-Virtual-2/status)" == disconnected ]] ||
+        fatal 'preview_unplug_secondary_no_longer_disconnected'
+      grep -Eq '^MELANIA_QEMU_PREVIEW_UNPLUG_DECISION=(rejected|endpoint-closed)$' "$dir/mode-control.log" &&
+        grep -Eq '(^MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED=Changed$|live roundtrip output inventory changed)' "$dir/server.log" &&
+        grep -Fqx 'MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true' "$dir/server.log" ||
+        fatal 'preview_unplug_topology_loss_or_lease_release_not_confirmed'
+      if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(KEEP_ADOPTED_CRTCS|LIVE_MODE_RESTORED_CRTCS|LIVE_MODE_RESTORE_COHORT|LIVE_MODE_(TIMEOUT|MANUAL_REVERT)_MS|PINNED_CONSOLE_RESTORED)=' "$dir/server.log"; then
+        fatal 'preview_unplug_claimed_recovery_or_adoption'
+      fi
+      report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
+      return 0
+    fi
     ((live_code==0 && control_code==0)) || fatal "native_xdg_multihead_live_client_or_control_failed_${live_code}_${control_code}"
     if [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then
       grep -Fq 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_IDLE_OBSERVED=true' "$dir/mode-control.log" &&
@@ -2858,7 +2917,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -2882,6 +2941,8 @@ if [[ "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
   elif [[ "$1" == --idle-vt-only ]]; then
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
+  elif [[ "$1" == --preview-hot-unplug-only ]]; then
+    run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-only ]]; then
     run_gtk_display_probe primary YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-secondary-only ]]; then
