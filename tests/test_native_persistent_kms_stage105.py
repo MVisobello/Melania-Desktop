@@ -53,7 +53,9 @@ class PersistentKmsStage105(unittest.TestCase):
         self.assertIn("finite_deadline.ok_or(",RECEIVER)
         self.assertIn("Ok(0)=> {",READER)
         self.assertIn("stream.set_read_timeout(None)?;",READER)
-        self.assertIn("read_exact_before_deadline_guarded(stream,&mut header[1..],&mut guard)?;",READER)
+        self.assertRegex(READER,
+                         r"reader\.read_exact_before_deadline_guarded\(stream,&mut header\[1\.\.\],\|\|\s*"
+                         r"guard\(FrameReadPhase::InFlight\)\)\?;")
         self.assertIn("self.read_exact_before_deadline_guarded(stream,pixels,&mut guard)?;",READER)
         self.assertIn("ErrorKind::UnexpectedEof",READER)
         self.assertIn("saturating_duration_since(Instant::now())",READER)
