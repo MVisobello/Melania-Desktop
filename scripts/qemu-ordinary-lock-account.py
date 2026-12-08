@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Private guest-only ordinary PAM lock probe; never launch on the runner."""
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+
+PAYLOAD=Path("/mnt/lock-proof")
+RUNTIME=Path("/run/melania-native-qemu")
+ACCOUNT="melania-lock-fixture"
+SEAT=Path("/run/seatd.sock")
+PORT=Path("/dev/virtio-ports/org.melania.qemu.ordinary-lock-proof")
+OPT="YES_DISPOSABLE_QEMU"
+HELPER=Path("/usr/libexec/melania/pam-verifier")
+PROFILE=Path("/etc/pam.d/melania-native-lock")
+
+
+def reflect(stream, path):
+    with path.open("wb") as file:
+        for line in stream:
+            file.write(line)
+            file.flush()
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+
+
+def wait_for_socket(log):
+    end=time.monotonic()+12
+    while time.monotonic()<end:
+        if log.exists():
+            names=re.findall(r"^MELANIA_NATIVE_WAYLAND_SOCKET_READY=(melania-native-seat-[0-9]+)$",
+                             log.read_text(errors="replace"),re.M)
+            if len(names)==1 and (RUNTIME/names[0]).is_socket():
+                return names[0]
+        time.sleep(.025)
+    raise RuntimeError("private Wayland socket did not start")
+
+
+def verify_guest(card_name):
+    if (os.getuid()!=0 or os.environ.get("MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST")!=OPT
+            or (PAYLOAD/"plan").read_text().strip()!="auth"
+            or Path("/sys/class/tty/tty0/active").read_text().strip()!="tty1"
+            or not any(marker in (Path("/sys/class/dmi/id/sys_vendor").read_text()+
+                                  Path("/sys/class/dmi/id/product_name").read_text())
+                       for marker in ("QEMU","Bochs"))
+            or not SEAT.is_socket() or not re.fullmatch(r"card[0-9]+",card_name)):
+        raise RuntimeError("not a disposable ordinary-lock guest")
+    card=Path("/dev/dri")/card_name
+    syscard=Path("/sys/class/drm")/card_name/"device"
+    driver=[syscard/"driver",*syscard.glob("virtio*/driver")]
+    port=PORT.resolve(strict=True)
+    if (not stat.S_ISCHR(card.lstat().st_mode) or not stat.S_ISCHR(port.lstat().st_mode)
+            or not any(p.is_symlink() and p.resolve(strict=True).name=="virtio_gpu" for p in driver)):
+        raise RuntimeError("fixture requires verified virtio devices")
+    return card,port
+
+
+def run(card_name):
+    card,port=verify_guest(card_name)
+    if os.path.lexists(HELPER) or os.path.lexists(PROFILE):
+        raise RuntimeError("not overwriting an existing PAM configuration")
+    sp.run(["/usr/sbin/useradd","--no-create-home","--shell","/usr/sbin/nologin",ACCOUNT],
+           check=True,timeout=10)
+    account=pwd.getpwnam(ACCOUNT)
+    acl={}
+    created=[]
+    children=[]
+    try:
+        # Leave ACLs on the targeted guest resources only; never chmod a card
+        # or add the account to a privileged group. Preserve preexisting ACLs.
+        for path in (card,port,SEAT):
+            acl[path]=sp.check_output(["/usr/bin/getfacl","-p","--",str(path)],timeout=5)
+            sp.run(["/usr/bin/setfacl","-m",f"u:{account.pw_uid}:rw","--",str(path)],
+                   check=True,timeout=5)
+        os.chown(RUNTIME,account.pw_uid,account.pw_gid)
+        secret=secrets.token_hex(32).encode("ascii")
+        sp.run(["/usr/sbin/chpasswd"],input=ACCOUNT.encode()+b":"+secret+b"\n",
+               check=True,timeout=10,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+        with tempfile.TemporaryDirectory(prefix="melania-ordinary-pam-") as build:
+            helper=Path(build)/"pam-verifier"
+            sp.run(["/usr/bin/cc","-std=c17","-Wall","-Wextra","-Werror",
+                    str(PAYLOAD/"pam-verifier.c"),"-lpam","-o",str(helper)],
+                   check=True,timeout=25)
+            sp.run(["/usr/bin/install","-D","-m","0755",str(helper),str(HELPER)],check=True,timeout=10)
+            created.append(HELPER)
+        fd=os.open(PROFILE,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o644)
+        created.append(PROFILE)
+        with os.fdopen(fd,"wb") as file:
+            file.write(b"auth required pam_unix.so\naccount required pam_unix.so\n")
+        launch=["/usr/bin/setpriv",f"--reuid={account.pw_uid}",f"--regid={account.pw_gid}","--clear-groups"]
+        base={"PATH":"/usr/bin:/bin","XDG_RUNTIME_DIR":str(RUNTIME),"HOME":"/",
+              "MELANIA_QEMU_LOCK_WIRE":"YES_QEMU_VM","MELANIA_QEMU_LOCK_WIRE_KMS":"YES_QEMU_VM"}
+        target=RUNTIME/"socket-name"
+        client=sp.Popen([*launch,str(PAYLOAD/"lock-wire-client"),"kms-locker-exit",str(target)],
+                        stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,env=base)
+        children.append(client)
+        fd,write=os.pipe()
+        try:
+            try:
+                if os.write(write,secret*2)!=128:
+                    raise RuntimeError("short credential frame")
+            finally:
+                os.close(write)
+                del secret
+            server_env=dict(base,MELANIA_EXPERIMENTAL_SEAT="1",MELANIA_KMS_TEST_ONLY="YES_QEMU_VM",
+                            MELANIA_NATIVE_QEMU_ORDINARY_LOCK=OPT,MELANIA_NATIVE_QEMU_ORDINARY_LOCK_OPTICS=OPT,
+                            MELANIA_NATIVE_QEMU_ORDINARY_LOCK_HELD=OPT,MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PAM=OPT,
+                            MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD=str(fd),
+                            MELANIA_NATIVE_LOCK_WIRE_PROBE="YES_QEMU_VM",MELANIA_NATIVE_WAYLAND_EXPERIMENT="YES_QEMU_VM",
+                            MELANIA_NATIVE_TRUSTED_LOCK_PID=str(client.pid))
+            with open("/dev/tty1","rb",buffering=0) as tty:
+                server=sp.Popen([*launch,str(PAYLOAD/"melania-native"),"--experimental-wayland-seat"],
+                                stdin=tty,stdout=sp.PIPE,stderr=sp.STDOUT,env=server_env,pass_fds=(fd,))
+                children.append(server)
+        finally:
+            os.close(fd)
+        log=RUNTIME/"server.log"
+        relay=threading.Thread(target=reflect,args=(server.stdout,log),daemon=True)
+        relay.start()
+        display=wait_for_socket(log)
+        sp.run([*launch,str(PAYLOAD/"lock-wire-client"),"intruder"],
+               stdin=sp.DEVNULL,env=dict(base,WAYLAND_DISPLAY=display),check=True,timeout=5)
+        # Root owns the socket name file; the private locker may only read it.
+        temp=RUNTIME/"socket-name.tmp"
+        temp.write_text(display+"\n")
+        os.chmod(temp,0o400)
+        os.chown(temp,account.pw_uid,account.pw_gid)
+        temp.rename(target)
+        data=client.communicate(timeout=14)[0]
+        for marker in (b"MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true",b"MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"):
+            if client.returncode!=0 or data.splitlines().count(marker)!=1:
+                raise RuntimeError("ordinary PAM locker did not exit after LOCKED")
+            print(marker.decode("ascii"),flush=True)
+        print("MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true",flush=True)
+        # The host QMP watchdog quits the disposable VM while black is
+        # still held. Returning here is failure; never expose the console.
+        server.wait(timeout=55)
+        raise RuntimeError("PAM fixture compositor exited before host QMP cutoff")
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+        for saved in acl.values():
+            sp.run(["/usr/bin/setfacl","--restore=-"],input=saved,check=True,timeout=5)
+        for path in reversed(created):
+            path.unlink()
+        sp.run(["/usr/sbin/userdel",ACCOUNT],check=True,timeout=10)
+
+
+if __name__=="__main__":
+    try:
+        if len(sys.argv)!=2:
+            raise RuntimeError("missing exact virtio card")
+        run(sys.argv[1])
+    except (OSError,ValueError,RuntimeError,sp.SubprocessError) as error:
+        # Never log exception values: subprocess errors can carry argv.
+        print(f"MELANIA_LOCK_ROLE_VM_FAIL=ordinary_pam_{type(error).__name__}",flush=True)
+        raise SystemExit(1)

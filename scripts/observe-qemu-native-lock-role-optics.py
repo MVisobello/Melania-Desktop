@@ -72,9 +72,10 @@ def run(qmp, barrier, serial, report):
     role_marker = "MELANIA_NATIVE_LOCK_WIRE_CONFIGURED_BUFFER=true"
     same_peer = "MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED=true"
     plan = os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN", "refusal")
-    if plan not in ("refusal", "held"):
+    if plan not in ("refusal", "held", "auth"):
         raise RuntimeError("unknown lock fixture plan")
-    held = plan == "held"
+    held = plan in ("held", "auth")
+    auth = plan == "auth"
     lock_published = "MELANIA_NATIVE_ORDINARY_LOCK_HELD_PUBLISHED=true"
     locker_disconnected = "MELANIA_NATIVE_ORDINARY_LOCK_HELD_EXACT_DISCONNECT=true"
     client_locked = "MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"
@@ -91,7 +92,13 @@ def run(qmp, barrier, serial, report):
             raise RuntimeError("unordered held-lock evidence: " + repr(keys))
 
     proof = []
-    for phase in ("visible", "black", "dead", "input") if held else ("visible", "black"):
+    phases=("visible","black","dead","input") if held else ("visible","black")
+    auth_markers={"pam-denied":"MELANIA_NATIVE_ORDINARY_PAM_DENIED_WITH_BLACK=true",
+                  "pam-poison":"MELANIA_NATIVE_ORDINARY_PAM_REVOKED_RECEIPT_REJECTED=true",
+                  "pam-staged":"MELANIA_NATIVE_ORDINARY_PAM_STAGED_NO_RELEASE=true"}
+    if auth:
+        phases+=tuple(auth_markers)
+    for phase in phases:
         gate = re.compile(rf"{PREFIX}AWAITING phase={phase} connector=([1-9][0-9]*) "
                           r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*) nonce=([0-9a-f]{32})")
         ready, lines = await_line(serial, gate, deadline, held)
@@ -101,12 +108,15 @@ def run(qmp, barrier, serial, report):
             if current[:2]!=proof[0][:2] or current[2]!=proof[0][3] or current[3]==current[2]:
                 raise RuntimeError("black KMS front does not replace the exact visible predecessor")
             ordered(lines, PREFIX+"RECEIVED=visible", ready[0])
-        elif phase in ("dead", "input"):
+        elif phase in ("dead", "input", *auth_markers):
             if current[:4]!=proof[1][:4]:
                 raise RuntimeError("held black FB changed after LOCKED")
             ordered(lines, PREFIX+"RECEIVED=black", lock_published, locker_disconnected, ready[0])
             if phase == "input":
                 ordered(lines, PREFIX+"RECEIVED=dead", input_armed, input_blocked, ready[0])
+            if phase in auth_markers:
+                previous={"pam-denied":"input","pam-poison":"pam-denied","pam-staged":"pam-poison"}[phase]
+                ordered(lines, PREFIX+"RECEIVED="+previous, auth_markers[phase], ready[0])
         nonce = bytes.fromhex(current[4])
         if nonce == bytes(16) or any(row[4]==current[4] for row in proof):
             raise RuntimeError("zero or repeated optical challenge")
@@ -137,12 +147,18 @@ def run(qmp, barrier, serial, report):
         ordered(lines, PREFIX+"RECEIVED=black", lock_published, locker_disconnected,
                 PREFIX+"RECEIVED=dead",input_armed,input_blocked,PREFIX+"RECEIVED=input",passed)
         ordered(lines, lock_published, client_locked, client_reaped)
+        if auth:
+            ordered(lines, PREFIX+"RECEIVED=input", *[marker for phase in auth_markers
+                for marker in (auth_markers[phase], PREFIX+"RECEIVED="+phase)], passed)
+            if any("ORDINARY_PAM_RELEASED" in line for line in lines):
+                raise RuntimeError("PAM staging must not release input")
         if any(k in lines for k in (PREFIX+"REFUSES_LOCKED=true","MELANIA_NATIVE_SESSION_READY=true",
                                     "MELANIA_NATIVE_LOCK_WIRE_CLIENT_REFUSED=true")):
             raise RuntimeError("unexpected readiness or refusal after held-lock publication")
         snap(qmp,report/"role-optics-final.ppm",True)
         QMP.qmp(qmp, "quit")
-        print("MELANIA_LOCK_ROLE_VM_HOST_HELD_PASS=true",flush=True)
+        print("MELANIA_LOCK_ROLE_VM_HOST_AUTH_STAGED_PASS=true" if auth else
+              "MELANIA_LOCK_ROLE_VM_HOST_HELD_PASS=true",flush=True)
         return
     _, lines=await_line(serial,re.compile("MELANIA_LOCK_ROLE_VM_GUEST_EXIT=0"),deadline)
     keys=[PREFIX+"RECEIVED=black",PREFIX+"REFUSES_LOCKED=true",

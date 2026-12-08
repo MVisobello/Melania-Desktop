@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
 plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
-[[ "$plan" == refusal || "$plan" == held ]] || exit 78
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth ]] || exit 78
 guest="$(realpath "$1")"
 locker="$(realpath "$2")"
 report="$(realpath "$3")"
@@ -29,7 +29,7 @@ cat > guest.sh <<'GUEST'
 #!/bin/bash
 set -euo pipefail
 plan="$(cat /mnt/lock-proof/plan)"
-[[ "$plan" == refusal || "$plan" == held ]]
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth ]]
 exec > /dev/ttyS0 2>&1
 code=1
 stage=runtime_dir
@@ -69,6 +69,11 @@ chvt 1
 [[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]]
 export XDG_RUNTIME_DIR=/run/melania-native-qemu
 unset DISPLAY WAYLAND_DISPLAY
+if [[ "$plan" == auth ]]; then
+  stage=ordinary_pam
+  exec env MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST=YES_DISPOSABLE_QEMU \
+    python3 /mnt/lock-proof/qemu-ordinary-lock-account.py "${cards[0]}"
+fi
 fifo="$XDG_RUNTIME_DIR/server.pipe"
 target="$XDG_RUNTIME_DIR/socket-name"
 log="$XDG_RUNTIME_DIR/server.log"
@@ -139,7 +144,12 @@ echo 'MELANIA_LOCK_ROLE_VM_GUEST_EXIT=0'
 code=0
 GUEST
 printf '%s\n' "$plan" > plan
-genisoimage -quiet -r -V MELANIALOCK -o probe.iso melania-native lock-wire-client guest.sh plan
+payload=(melania-native lock-wire-client guest.sh plan)
+if [[ "$plan" == auth ]]; then
+  cp "$root/qemu-ordinary-lock-account.py" "$root/../melania-native/auth/pam-verifier.c" .
+  payload+=(qemu-ordinary-lock-account.py pam-verifier.c)
+fi
+genisoimage -quiet -r -V MELANIALOCK -o probe.iso "${payload[@]}"
 cat > user-data <<'SEED'
 #cloud-config
 package_update: true
@@ -155,6 +165,16 @@ packages:
   - libxkbcommon0
   - libwayland-client0
   - libwayland-server0
+SEED
+if [[ "$plan" == auth ]]; then
+  cat >> user-data <<'SEED'
+  - acl
+  - gcc
+  - libc6-dev
+  - libpam0g-dev
+SEED
+fi
+cat >> user-data <<'SEED'
 runcmd:
   - [mkdir, -p, /mnt/lock-proof]
   - [mount, -o, ro, /dev/disk/by-label/MELANIALOCK, /mnt/lock-proof]

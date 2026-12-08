@@ -88,6 +88,8 @@ mod qemu_ordinary_lock_echo;
 mod qemu_ordinary_lock_role_optics;
 #[path="qemu_ordinary_lock_gate.rs"]
 mod qemu_ordinary_lock_gate;
+#[path="qemu_ordinary_lock_pam.rs"]
+mod qemu_ordinary_lock_pam;
 use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
@@ -7341,6 +7343,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if lock_wire_optics=>true,
         _=>return Err("held black lock requires the isolated role optics gate".into()),
     };
+    let lock_wire_pam=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PAM").as_deref() {
+        Err(std::env::VarError::NotPresent) if std::env::var_os("MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD").is_none()=>false,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_held &&
+            std::env::var_os("MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD").is_some() &&
+            unsafe{libc::getuid()}!=0=>true,
+        _=>return Err("ordinary PAM requires the isolated nonroot held-black fixture".into()),
+    };
     let lock_wire_manager=trusted_lock_pid.map(|pid|
         SessionLockManagerState::new::<BridgeState,_>(&handle,move|client|{
             client.get_data::<BridgeClientState>().is_some_and(|data|data.kernel_peer_pid==Some(pid))
@@ -9213,6 +9222,30 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             let after_nonce=fresh_nonce(&[visible_nonce,nonce,death_nonce])?;
                             exchange(front,"input",after_nonce,Instant::now()+Duration::from_secs(5),verify)?;
                             verify()?;
+                            if lock_wire_pam {
+                                let mut current=||->Result<(),Box<dyn Error>>{
+                                    events.dispatch(Some(Duration::ZERO),&mut state)?;
+                                    display.dispatch_clients(&mut state)?;
+                                    display.flush_clients()?;
+                                    verify()?;
+                                    if state.lock_wire_error || state.lock_input.phase()!=LockPhase::Locked ||
+                                        !state.lock_input.input_blocked() || state.focused.is_some() ||
+                                        state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                        state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) ||
+                                        !gate.post_death_coverage(lease,&exact) {
+                                        return Err("ordinary PAM lost exact black/input/seat scope".into());
+                                    }
+                                    Ok(())
+                                };
+                                let mut challenged=vec![visible_nonce,nonce,death_nonce,after_nonce];
+                                qemu_ordinary_lock_pam::prove(lease,exact[0],front.previous_fb,&mut current,|phase|{
+                                    let auth_nonce=fresh_nonce(&challenged)?;
+                                    exchange(front,phase,auth_nonce,Instant::now()+Duration::from_secs(5),verify)?;
+                                    challenged.push(auth_nonce);
+                                    Ok(())
+                                })?;
+                                current()?;
+                            }
                             println!("MELANIA_NATIVE_SESSION_READY=false");
                             println!("MELANIA_NATIVE_ORDINARY_LOCK_HELD_PASS=true");
                             std::io::stdout().flush()?;

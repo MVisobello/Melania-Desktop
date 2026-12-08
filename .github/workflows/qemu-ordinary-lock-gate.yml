@@ -7,6 +7,7 @@ on:
       - 'probe/lock/ordinary-optics/**'
       - 'probe/lock/ordinary-role-vm/**'
       - 'probe/lock/ordinary-held-vm/**'
+      - 'probe/lock/ordinary-auth-vm/**'
 permissions:
   contents: read
 jobs:
@@ -90,11 +91,11 @@ jobs:
           cargo check -p melania-native --lib --bin melania-native
           python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v
   role-optics:
-    if: startsWith(github.ref_name, 'probe/lock/ordinary-role-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/')
+    if: startsWith(github.ref_name, 'probe/lock/ordinary-role-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-auth-vm/')
     strategy:
       fail-fast: false
       matrix:
-        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/') && fromJSON('["refusal", "held"]') || fromJSON('["refusal"]') }}
+        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-auth-vm/') && fromJSON('["auth"]') || startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/') && fromJSON('["refusal", "held"]') || fromJSON('["refusal"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     permissions:
@@ -117,6 +118,11 @@ jobs:
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage ovmf
           cargo build -p melania-native --bin melania-native --bin qemu-lock-wire-client
+          if [[ "$GITHUB_REF_NAME" == probe/lock/ordinary-auth-vm/* ]]; then
+            cargo test -p melania-native --bin melania-native qemu_ordinary_lock_pam::tests::
+            rustc --edition 2021 -D warnings --test melania-native/auth/supervisor.rs -o "$RUNNER_TEMP/native-supervisor"
+            "$RUNNER_TEMP/native-supervisor"
+          fi
       - name: Observe actual optical fronts for the real Wayland role (${{ matrix.plan }})
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
