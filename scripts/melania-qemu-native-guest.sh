@@ -2826,9 +2826,31 @@ run_dual_output_probe() (
   case "${MELANIA_QEMU_DUAL_S3_PRELUDE:-}" in
     '') ;;
     YES_DISPOSABLE_QEMU)
-      local boot_id before_power after_power
+      local boot_id before_power after_power payload_ram payload=/mnt/melania-native
       [[ "$vendor $model" == *QEMU* || "$vendor $model" == *Bochs* ]] ||
         fatal 'dual_s3_requires_disposable_QEMU_ACPI'
+      # The read-only CD can disappear after S3. Stage the identical ELF
+      # files in guest-only RAM; no executable will page in from that CD.
+      local -a s3_payload=(melania-native melania-two-continuous-client)
+      payload_ram="$(mktemp -d /run/melania-s3-payload.XXXXXX)"
+      mount -t tmpfs -o size=640m,mode=0700,nosuid,nodev,exec tmpfs "$payload_ram" ||
+        fatal 'dual_s3_payload_tmpfs_unavailable'
+      (cd "$payload" && sha256sum -- "${s3_payload[@]}") > "$payload_ram/manifest" ||
+        fatal 'dual_s3_payload_source_read_failed'
+      for elf in "${s3_payload[@]}"; do
+        [[ ! -L "$payload/$elf" && -f "$payload/$elf" && -x "$payload/$elf" ]] ||
+          fatal 'dual_s3_payload_not_regular_executable'
+        install -m 0500 -- "$payload/$elf" "$payload_ram/$elf" ||
+          fatal 'dual_s3_payload_copy_failed'
+      done
+      (cd "$payload_ram" && sha256sum -c --strict manifest) ||
+        fatal 'dual_s3_payload_copy_did_not_match'
+      mount -o remount,ro,nosuid,nodev,exec "$payload_ram" ||
+        fatal 'dual_s3_payload_not_immutable'
+      umount "$payload" || fatal 'dual_s3_payload_cd_still_in_use'
+      mount --bind "$payload_ram" "$payload" || fatal 'dual_s3_payload_ram_bind_failed'
+      [[ "$(stat -f -c %T "$payload")" == tmpfs ]] || fatal 'dual_s3_payload_not_memory_backed'
+      report 'MELANIA_QEMU_DUAL_S3_PAYLOAD_STAGED_IN_RAM=true'
       grep -qw mem /sys/power/state && grep -qw deep /sys/power/mem_sleep ||
         fatal 'dual_s3_deep_sleep_unavailable'
       printf '%s\n' deep > /sys/power/mem_sleep || fatal 'dual_s3_cannot_select_deep'
@@ -2848,6 +2870,9 @@ run_dual_output_probe() (
         END {if (step != 2) exit 1}
       ' || fatal 'dual_s3_kernel_entry_exit_unproven'
       report 'MELANIA_QEMU_DUAL_S3_KERNEL_DEEP_RESUMED=true'
+      (cd "$payload" && sha256sum -c --strict manifest) ||
+        fatal 'dual_s3_payload_hash_changed_after_wake'
+      report 'MELANIA_QEMU_DUAL_S3_PAYLOAD_VERIFIED_AFTER_WAKE=true'
       [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
          "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
         fatal 'dual_s3_resume_console_or_connector_changed'

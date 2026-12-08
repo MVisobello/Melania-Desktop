@@ -348,11 +348,13 @@ if [[ "$guest_arg" == --dual-output-only ]]; then
   if [[ -n "${dual_guest_sleep:-}" ]]; then
     grep -Fxq 'MELANIA_QEMU_DUAL_S3_HOST_SUSPENDED_AND_WOKE=true' "$observer_log"
     awk '
-      /^MELANIA_QEMU_DUAL_S3_ARMED=true$/ {if (armed++) exit 1}
+      /^MELANIA_QEMU_DUAL_S3_PAYLOAD_STAGED_IN_RAM=true$/ {if (armed || staged++) exit 1}
+      /^MELANIA_QEMU_DUAL_S3_ARMED=true$/ {if (staged!=1 || armed++) exit 1}
       /^MELANIA_QEMU_DUAL_S3_KERNEL_DEEP_RESUMED=true$/ {if (armed!=1 || resumed++) exit 1}
-      /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK / {if (resumed!=1 || pass || ++black>2) exit 1; next}
+      /^MELANIA_QEMU_DUAL_S3_PAYLOAD_VERIFIED_AFTER_WAKE=true$/ {if (resumed!=1 || ram++) exit 1}
+      /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK / {if (ram!=1 || pass || ++black>2) exit 1; next}
       /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true$/ {if (black!=2 || pass++) exit 1}
-      END {if (armed!=1 || resumed!=1 || black!=2 || pass!=1) exit 1}
+      END {if (staged!=1 || armed!=1 || resumed!=1 || ram!=1 || black!=2 || pass!=1) exit 1}
     ' "$normalized"
   fi
   for angle in 90 270; do
