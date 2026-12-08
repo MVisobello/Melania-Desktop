@@ -565,6 +565,77 @@ impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
     }
 }
 
+/// Read-only classification of an interrupted preview. Establish what
+/// remains scanned before any future code attempts to transfer resources.
+/// A missing route alone never authorizes framebuffer removal.
+fn observe_preview_connector_loss(
+    card:&DrmDeviceFd,pinned:&QemuPairedModeBaseline,
+    expected:&native_output_topology::NativeOutputTopology,
+    timings:&[native_output_topology::ActiveOutputTiming<Mode>],
+)->Result<(),Box<dyn Error>> {
+    use native_output_topology::{inspect_stable_active_outputs_with_timings,verify_single_preview_survivor};
+    let read=||->Result<_,Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        pinned.check_inventory(card)?;
+        let (live,live_timings)=inspect_stable_active_outputs_with_timings(card)?;
+        let survivor=live.single_active()?;
+        let gone=expected.active.iter().find(|r|r.connector!=survivor.connector)
+            .ok_or("preview loss has no named connector")?;
+        verify_single_preview_survivor(expected,timings,gone.connector,&live,&live_timings)?;
+        let descriptor=card.get_connector(gone.connector,false)?;
+        if descriptor.state()!=connector::State::Disconnected {
+            return Err("unavailable preview route did not report disconnected".into());
+        }
+        let crtc=card.get_crtc(gone.crtc)?;
+        let id=u64::from(u32::from(gone.crtc));
+        let binding=get_property(card,gone.connector,b"CRTC_ID")?.1;
+        let active=get_property(card,gone.crtc,b"ACTIVE")?.1;
+        let mode=get_property(card,gone.crtc,b"MODE_ID")?.1;
+        let planes=card.plane_handles()?;
+        if planes.is_empty() || planes.len()>MAX_PLANES {
+            return Err("invalid plane inventory during preview loss".into());
+        }
+        let mut attached=Vec::new();
+        for plane in planes {
+            let state=card.get_plane(plane)?;
+            let bound=get_property(card,plane,b"CRTC_ID")?.1;
+            let plane_front=get_property(card,plane,b"FB_ID")?.1;
+            let legacy_bound=state.crtc()==Some(gone.crtc);
+            let reuses_gone_front=state.framebuffer()==Some(gone.original_fb) ||
+                plane_front==u64::from(u32::from(gone.original_fb));
+            if bound==id || legacy_bound || reuses_gone_front {
+                if bound!=id || !legacy_bound || state.framebuffer()!=Some(gone.original_fb) ||
+                    plane_front!=u64::from(u32::from(gone.original_fb)) ||
+                    get_property(card,plane,b"type")?.1!=PlaneType::Primary as u64 {
+                    return Err("lost preview route has a foreign or inconsistent plane".into());
+                }
+                attached.push(plane);
+            }
+        }
+        let expected_timing=timings.iter().find(|t|t.crtc==gone.crtc)
+            .ok_or("lost preview route has no pinned timing")?;
+        let retained=if binding==0 && active==0 && mode==0 && crtc.mode().is_none() &&
+            crtc.framebuffer().is_none() && attached.is_empty() {
+            false
+        } else if binding==id && active==1 && mode!=0 && crtc.mode()==Some(expected_timing.mode) &&
+            crtc.position()==expected_timing.position && crtc.framebuffer()==Some(gone.original_fb) &&
+            attached.len()==1 {
+            true
+        } else {
+            return Err("lost preview CRTC is neither detached nor exactly retained".into());
+        };
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok((survivor,*gone,retained,mode,attached))
+    };
+    let first=read()?;
+    if read()?!=first {return Err("preview loss readback changed between samples".into());}
+    let (survivor,gone,retained,_,_)=first;
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_READBACK survivor={} crtc={} fb={} removed={} route={}",
+        u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
+        u32::from(gone.connector),if retained {"retained"} else {"detached"});
+    Ok(())
+}
+
 /// Run one real candidate-and-restore transaction while the isolated
 /// persistent worker is between client frames. Both candidate BOs
 /// already contain that worker's retained scene. A timely Keep may hand
@@ -620,6 +691,34 @@ pub(crate) fn qemu_live_scene_roundtrip(
         pinned.check_inventory(card)?;
         let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
         if live.active.len()!=targets.len() {
+            if live.active.len()==1 {
+                if let Some(fronts)=expected_fronts.filter(|fronts|fronts.len()==targets.len()) {
+                    let expected=(||->Result<_,Box<dyn Error>> {
+                        let mut routes=Vec::with_capacity(targets.len());
+                        let mut timings=Vec::with_capacity(targets.len());
+                        for (target,&front) in targets.iter().zip(fronts) {
+                            let mut route=target.route;
+                            let (_,mode)=desired.iter().find(|(id,_)|*id==route.connector)
+                                .or_else(||old_modes.iter().find(|(id,_)|*id==route.connector))
+                                .ok_or("missing expected preview timing")?;
+                            let (_,slots)=candidate_slots.iter().find(|(id,_)|*id==route.connector)
+                                .ok_or("missing expected preview scanout slots")?;
+                            if !slots.contains(&front) {return Err("unowned preview front evidence".into());}
+                            route.original_fb=front;
+                            (route.width,route.height)=mode.size();
+                            routes.push(route);
+                            timings.push(native_output_topology::ActiveOutputTiming{
+                                crtc:route.crtc,mode:*mode,position:(0,0)});
+                        }
+                        Ok((native_output_topology::NativeOutputTopology{active:routes},timings))
+                    })();
+                    match expected.and_then(|(routes,timings)|
+                        observe_preview_connector_loss(card,&pinned,&routes,&timings)) {
+                        Ok(())=>{},
+                        Err(error)=>println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_UNCLASSIFIED={error}"),
+                    }
+                }
+            }
             return Err("live roundtrip output inventory changed".into());
         }
         let mut restore=Vec::new();
