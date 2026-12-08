@@ -72,6 +72,23 @@ class GuestReceiptTests(unittest.TestCase):
                         socket.assert_not_called()
                         self.assertEqual(captures, [0, 1] * 10)
 
+    def test_dual_replay_captures_distinct_retained_color_on_each_head(self):
+        for head, (w, h, x, y, color) in enumerate((
+            (1280, 800, 340, 232, (47, 71, 68)),
+            (1024, 768, 838, 302, (64, 102, 111)),
+        )):
+            with self.subTest(head=head):
+                header = f"P6\n{w} {h}\n255\n".encode()
+                rgb = bytearray(bytes((27, 33, 58)) * (w * h))
+                with self.assertRaises(ValueError):
+                    wake.require_dual_replay_ppm(header + rgb, head)
+                for dx, dy in ((0, 0), (-100, -70), (100, 70)):
+                    offset = 3 * ((y + dy) * w + x + dx)
+                    rgb[offset:offset+3] = bytes(color)
+                wake.require_dual_replay_ppm(header + rgb, head)
+                with self.assertRaises(ValueError):
+                    wake.require_dual_replay_ppm(header + rgb, 1-head)
+
     def test_requires_full_receipt(self):
         for i in range(len(RECEIPT)):
             self.assertFalse(wake.guest_receipt_complete(RECEIPT[:i]))

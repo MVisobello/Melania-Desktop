@@ -43,7 +43,7 @@ PROTECTED_FLIP_RECEIPT = (
 def guest_receipt_complete(
     lines: list[str], require_logind: bool = False, require_bridge: bool = False,
     require_authenticated: bool = False, require_dual_retained: bool = False,
-    require_dual_pam: bool = False,
+    require_dual_pam: bool = False, require_dual_replay: bool = False,
 ) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
@@ -91,6 +91,11 @@ def guest_receipt_complete(
             *((r"MELANIA_NATIVE_DUAL_SLEEP_PAM_DENIED_WITH_BLACK_FRONTS=true",
                r"MELANIA_NATIVE_DUAL_SLEEP_PAM_ACCEPTED_WITH_BLACK_FRONTS=true",
                r"MELANIA_NATIVE_DUAL_SLEEP_PAM_INPUT_STILL_BLOCKED=true",) if require_dual_pam else ()),
+            *((r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=1 connector=[1-9][0-9]* crtc=[1-9][0-9]* old_fb=[1-9][0-9]* fb=[1-9][0-9]*",
+               r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=2 connector=[1-9][0-9]* crtc=[1-9][0-9]* old_fb=[1-9][0-9]* fb=[1-9][0-9]*",
+               r"MELANIA_NATIVE_SLEEP_DUAL_SCENE_AWAITING_QMP=true",
+               r"MELANIA_NATIVE_SLEEP_DUAL_SCENE_QMP_CAPTURE_CONFIRMED=true",
+               r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true",) if require_dual_replay else ()),
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true",
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_BASELINE_RESTORED=true",
@@ -147,14 +152,14 @@ def guest_receipt_complete(
 def wait_for_guest_receipt(
     path: Path, deadline: float, require_logind: bool, require_bridge: bool,
     require_authenticated: bool = False, require_dual_retained: bool = False,
-    require_dual_pam: bool = False,
+    require_dual_pam: bool = False, require_dual_replay: bool = False,
 ) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
         # Never decide on a marker that is still being written.
         lines = serial[:serial.rfind("\n") + 1].splitlines()
         if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated,
-                                  require_dual_retained, require_dual_pam):
+                                  require_dual_retained, require_dual_pam, require_dual_replay):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -323,11 +328,36 @@ def probe_authenticated_usb(qmp_path: Path, serial: Path) -> None:
     print("MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
 
 
+def require_dual_replay_ppm(data: bytes, index: int) -> None:
+    if index not in (0, 1):
+        raise ValueError("unrecognized retained replay output")
+    width, height = ((1280, 800), (1024, 768))[index]
+    header = re.match(rb"P6\s+([0-9]{1,5})\s+([0-9]{1,5})\s+255\s", data)
+    if not header or tuple(map(int, header.groups())) != (width, height):
+        raise ValueError("dual retained replay has the wrong PPM geometry")
+    pixels = memoryview(data)[header.end():]
+    if len(pixels) != width * height * 3:
+        raise ValueError("dual retained replay is missing visible pixels")
+    # Independent fixed fixture coordinates. The second window clamps
+    # to the inner right margin of the physically narrower 1024 head.
+    center, rgb = (((340, 232), (47, 71, 68)), ((838, 302), (64, 102, 111)))[index]
+    x, y = center
+    samples = ((20, 20, (27, 33, 58)), (x, y, rgb),
+               (x - 100, y - 70, rgb), (x + 100, y + 70, rgb))
+    for x, y, expected in samples:
+        offset = 3 * (width * y + x)
+        actual = tuple(pixels[offset:offset+3])
+        if any(abs(a-b) > 4 for a,b in zip(actual,expected)):
+            raise ValueError(f"dual retained head {index} pixel ({x},{y}) is {actual}, expected {expected}")
+
+
 def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path,
-                           *, second: Path | None = None) -> None:
+                           *, second: Path | None = None, replay: bool = False) -> None:
+    if replay and second is None:
+        raise ValueError("dual retained replay requires two captured heads")
     if second is not None and second == output:
         raise ValueError("dual protected heads must use separate evidence files")
-    stage = "DUAL_BLACKOUT" if second is not None else "BLACKOUT"
+    stage = "DUAL_SCENE" if replay else ("DUAL_BLACKOUT" if second is not None else "BLACKOUT")
     awaiting = f"MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true"
     confirmed = f"MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true"
     restored = ("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true"
@@ -358,7 +388,11 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
                 qmp(qmp_path, "screendump", {
                     "filename": str(filename), "format": "ppm", "device": "sleep-gpu", "head": index,
                 })
-                require_all_black_ppm(filename.read_bytes(), size)
+                data = filename.read_bytes()
+                if replay:
+                    require_dual_replay_ppm(data, index)
+                else:
+                    require_all_black_ppm(data, size)
             break
         except ValueError:
             if attempt == 9:
@@ -367,7 +401,7 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(2)
         conn.connect(str(barrier))
-        conn.sendall(b"D" if second is not None else b"B")
+        conn.sendall(b"S" if replay else (b"D" if second is not None else b"B"))
         ack_deadline = time.monotonic() + 4
         while time.monotonic() < ack_deadline:
             if confirmed in serial.read_text(errors="replace").splitlines():
@@ -375,8 +409,11 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
             time.sleep(0.08)
         else:
             raise TimeoutError("guest did not acknowledge the protected screenshot")
-    print("MELANIA_QEMU_DUAL_PROTECTED_CRTC_QMP_ALL_BLACK=true" if second is not None else
-          "MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true", flush=True)
+    if replay:
+        print("MELANIA_QEMU_DUAL_REPLAY_CRTC_WINDOWS_VERIFIED=true", flush=True)
+    else:
+        print("MELANIA_QEMU_DUAL_PROTECTED_CRTC_QMP_ALL_BLACK=true" if second is not None else
+              "MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true", flush=True)
 
 
 def main() -> None:
@@ -390,6 +427,7 @@ def main() -> None:
     proof.add_argument("--require-dual-retained", action="store_true")
     parser.add_argument("--require-authenticated", action="store_true")
     parser.add_argument("--require-dual-pam", action="store_true")
+    parser.add_argument("--require-dual-replay", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
@@ -400,6 +438,8 @@ def main() -> None:
         parser.error("authenticated proof requires the screen bridge")
     if args.require_dual_pam and not args.require_dual_retained:
         parser.error("dual PAM requires the retained two-head proof")
+    if args.require_dual_replay and not args.require_dual_pam:
+        parser.error("dual replay requires the isolated PAM proof")
     needs_screens = args.require_bridge or args.require_dual_retained
     if ((args.screen_socket is not None) != needs_screens or
             (args.screen_report is not None) != needs_screens):
@@ -463,6 +503,10 @@ def main() -> None:
         capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
                                args.screen_report.resolve() / "dual-protected-wake-0.ppm",
                                second=args.screen_report.resolve() / "dual-protected-wake-1.ppm")
+    if args.require_dual_replay:
+        capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
+                               args.screen_report.resolve() / "dual-scene-wake-0.ppm",
+                               second=args.screen_report.resolve() / "dual-scene-wake-1.ppm", replay=True)
     if args.require_authenticated:
         capture_authenticated_crtc(args.qmp,args.serial,args.screen_socket,
                                    args.screen_report.resolve() / "authenticated-wake.ppm")
@@ -474,7 +518,7 @@ def main() -> None:
                                        redraw_frame=frame)
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
                            args.require_bridge, args.require_authenticated, args.require_dual_retained,
-                           args.require_dual_pam)
+                           args.require_dual_pam, args.require_dual_replay)
     if args.require_input:
         require_authenticated_stream(args.serial.read_text(errors="replace"))
     if state() != "running":

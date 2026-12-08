@@ -12,7 +12,7 @@ source_mode="${MELANIA_QEMU_SLEEP_SOURCE:-kernel}"
 guest_image="${MELANIA_QEMU_SLEEP_IMAGE:-noble}"
 sleep_auth="${MELANIA_QEMU_SLEEP_AUTH:-disabled}"
 case "$sleep_auth:$source_mode:$guest_image" in
-  disabled:*|authenticated:bridge:forky|retained-dual:bridge:forky|retained-dual-pam:bridge:forky) ;;
+  disabled:*|authenticated:bridge:forky|retained-dual:bridge:forky|retained-dual-pam:bridge:forky|retained-dual-replay:bridge:forky) ;;
   *) echo "Authenticated wake is only available in the disposable Forky bridge" >&2; exit 78;;
 esac
 qmp_flags=()
@@ -33,7 +33,8 @@ case "$source_mode" in
     [[ -x "$client" ]] || { echo "Build the real SHM client first" >&2; exit 78; }
     if [[ "$sleep_auth" == retained-dual* ]]; then
       qmp_flags+=(--require-dual-retained)
-      [[ "$sleep_auth" != retained-dual-pam ]] || qmp_flags+=(--require-dual-pam)
+      [[ "$sleep_auth" == retained-dual ]] || qmp_flags+=(--require-dual-pam)
+      [[ "$sleep_auth" != retained-dual-replay ]] || qmp_flags+=(--require-dual-replay)
     else
       qmp_flags+=(--require-bridge)
     fi
@@ -158,7 +159,7 @@ cleanup() {
 trap cleanup EXIT
 source_mode="$(cat /mnt/melania-native-sleep/sleep-source)"
 sleep_auth="$(cat /mnt/melania-native-sleep/sleep-auth)"
-case "$sleep_auth" in disabled|authenticated|retained-dual|retained-dual-pam) ;; *) fail invalid_wake_fixture ;; esac
+case "$sleep_auth" in disabled|authenticated|retained-dual|retained-dual-pam|retained-dual-replay) ;; *) fail invalid_wake_fixture ;; esac
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
 if [[ "$(cat /mnt/melania-native-sleep/sleep-image)" == forky ]]; then
   # Only in the disposable comparison guests. Keep serial alive through
@@ -234,8 +235,11 @@ if [[ "$source_mode" == bridge ]]; then
     bridge=(timeout --signal=TERM --kill-after=3s 90s "$fixture/probe" --experimental-wayland-seat)
     client_timeout=90
   fi
-  if [[ "$sleep_auth" == retained-dual-pam ]]; then
+  if [[ "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay ]]; then
     export MELANIA_NATIVE_QEMU_DUAL_RETAINED_PAM=YES_DISPOSABLE_QEMU
+    if [[ "$sleep_auth" == retained-dual-replay ]]; then
+      export MELANIA_NATIVE_QEMU_DUAL_REPLAY=YES_DISPOSABLE_QEMU
+    fi
     bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py "$fixture")
     socket_retries=800
   elif [[ "$sleep_auth" == authenticated ]]; then
@@ -350,7 +354,7 @@ cp "$binary" probe
 printf '%s\n' "$source_mode" > sleep-source
 printf '%s\n' "$guest_image" > sleep-image
 printf '%s\n' "$sleep_auth" > sleep-auth
-if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam ]]; then
+if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay ]]; then
   cp "$root/melania-native/auth/pam-verifier.c" "$root/scripts/qemu-wake-ordinary-account.py" .
   payload_files+=(pam-verifier.c qemu-wake-ordinary-account.py)
 fi
@@ -375,7 +379,7 @@ packages:
   - libwayland-client0
   - libwayland-server0
 PACKAGES
-  if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam ]]; then
+  if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay ]]; then
     printf '%s\n' '  - gcc' '  - libc6-dev' '  - libpam0g-dev' >> user-data
   fi
 fi
@@ -457,6 +461,10 @@ fi
 if [[ "$sleep_auth" == retained-dual* ]]; then
   grep -Fqx 'MELANIA_QEMU_DUAL_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
   [[ -s "$report/dual-protected-wake-0.ppm" && -s "$report/dual-protected-wake-1.ppm" ]]
+  if [[ "$sleep_auth" == retained-dual-replay ]]; then
+    grep -Fqx 'MELANIA_QEMU_DUAL_REPLAY_CRTC_WINDOWS_VERIFIED=true' "$report/qmp-wake.log"
+    [[ -s "$report/dual-scene-wake-0.ppm" && -s "$report/dual-scene-wake-1.ppm" ]]
+  fi
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
   { echo 'Guest kernel panicked' >&2; exit 1; }

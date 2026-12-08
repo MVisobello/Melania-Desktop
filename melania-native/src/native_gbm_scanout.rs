@@ -4417,4 +4417,4 @@ pub use multi_worker::{QemuLiveModeLane,QemuLiveModeNotice,QemuMultiShmReady,Qem
 
 #[path="native_gbm_dual_wake.rs"]
 mod dual_wake;
-pub use dual_wake::qemu_protect_dual_after_system_sleep;
+pub use dual_wake::{qemu_protect_dual_after_system_sleep,QemuDualWakeReplay};

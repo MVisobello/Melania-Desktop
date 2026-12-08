@@ -7868,6 +7868,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         return Err("ordinary retained-dual wake cannot consume a credential".into());
     }
 
+    let qemu_dual_replay=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_pam=>true,
+        _=>return Err("dual replay requires the isolated dual PAM guest".into()),
+    };
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
@@ -8629,6 +8634,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                     read_qemu_wake_credential(qemu_wake_credential.take()
                                         .ok_or("missing disposable dual PAM credential")?).map(Some)
                                 } else {Ok(None)},
+                                qemu_dual_replay.then(||melania_native::native_gbm_scanout::QemuDualWakeReplay{
+                                    scene:plan,cache:&recovery,live:&state.direct_gpu_layout,
+                                    observe:Box::new(||wait_for_qemu_wake_capture(b'S',"DUAL_SCENE")),
+                                }),
                             )?;
                         } else if let Some(channel)=qemu_wake_credential.take() {
                             use melania_native::native_gbm_scanout::{

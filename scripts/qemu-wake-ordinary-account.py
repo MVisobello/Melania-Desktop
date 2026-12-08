@@ -53,12 +53,12 @@ def check_real_pam_as_guest(account, verifier: Path, token: bytes) -> None:
 
 def provision() -> None:
     mode = (PAYLOAD / "sleep-auth").read_text().strip()
-    dual = mode == "retained-dual-pam"
+    dual = mode in ("retained-dual-pam", "retained-dual-replay")
     vendor = Path("/sys/class/dmi/id/sys_vendor").read_text()
     model = Path("/sys/class/dmi/id/product_name").read_text()
     if (os.getuid() != 0 or os.environ.get("MELANIA_QEMU_SYSTEM_SLEEP") != OPT_IN
             or not any(marker in vendor + model for marker in ("QEMU", "Bochs"))
-            or mode not in ("authenticated", "retained-dual-pam")
+            or not (mode == "authenticated" or dual)
             or not SOCKET.is_socket() or not CAPTURE.exists()):
         raise RuntimeError("not a disposable authenticated sleep guest")
     probe = PAYLOAD / "probe"
