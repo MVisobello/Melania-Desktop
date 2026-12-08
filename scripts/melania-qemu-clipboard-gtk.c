@@ -51,6 +51,9 @@ static guint64 process_start(void) {
     return g_ascii_strtoull(fields[19], NULL, 10);
 }
 
+/* Newer GTK deprecates its X11 interop surface. This test deliberately
+ * needs that API on the original connection rather than external XOpen. */
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 static gboolean query_original_x11(Probe *p, SleepIdentity *identity) {
     GtkNative *native = gtk_widget_get_native(p->sleep_window);
     GdkSurface *surface = native ? gtk_native_get_surface(native) : NULL;
@@ -79,6 +82,7 @@ static gboolean query_original_x11(Probe *p, SleepIdentity *identity) {
     };
     return identity->pid > 0 && identity->start != 0;
 }
+G_GNUC_END_IGNORE_DEPRECATIONS
 
 static void log_sleep_identity(const char *phase, const SleepIdentity *id) {
     printf("MELANIA_QEMU_X11_CONTINUITY_%s role=X11 pid=%ld start=%" G_GUINT64_FORMAT
