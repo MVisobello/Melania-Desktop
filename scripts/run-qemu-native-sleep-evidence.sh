@@ -567,26 +567,36 @@ if [[ "$client_protocol" == enabled ]]; then
     /^MELANIA_NATIVE_S3_PROTOCOL_OLD_EXPORTED surface=[1-9][0-9]*$/ { old=NR; surface=$2; olds++ }
     /^MELANIA_NATIVE_SLEEP_DRM_RESTORED_AND_RELEASED=true$/ { retire=NR }
     /^MELANIA_NATIVE_DUAL_SLEEP_PAM_ACCEPTED_WITH_BLACK_FRONTS=true$/ { pam=NR }
-    /^MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1$/ { shm=NR; shms++ }
+    /^MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1$/ { callback=NR; callbacks++ }
+    /^MELANIA_NATIVE_S3_DMA_COMMIT surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { commit=NR; commits++; if ($2!=surface || $3!=buffer) bad=1 }
+    /^MELANIA_NATIVE_S3_DMA_KMS_FRONT_VERIFIED connector=[1-9][0-9]* crtc=[1-9][0-9]* old_fb=[1-9][0-9]* fb=[1-9][0-9]* vblank=[0-9]+$/ {
+      flip=NR; flips++; split($4,before,"="); split($5,after,"="); if (before[2]==after[2]) bad=1
+    }
+    /^MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_QMP_CAPTURE_CONFIRMED=true$/ { captured=NR; captures++ }
+    /^MELANIA_NATIVE_S3_DMA_ACK_AFTER_CAPTURE surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { ack=NR; acks++; if ($2!=surface || $3!=buffer) bad=1 }
     /^MELANIA_NATIVE_S3_PROTOCOL_FRESH_EXPORTED surface=[1-9][0-9]*$/ { fresh=NR; exports++; if ($2!=surface) bad=1 }
     /^MELANIA_NATIVE_S3_PROTOCOL_OLD_PARAMS_REFUSED surface=[1-9][0-9]*$/ { stale=NR; refusals++; if ($2!=surface) bad=1 }
     /^MELANIA_NATIVE_S3_PROTOCOL_FRESH_CREATED surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { create=NR; creates++; buffer=$3; if ($2!=surface) bad=1 }
     /^MELANIA_NATIVE_S3_PROTOCOL_FRESH_DESTROYED surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { closed=NR; closes++; if ($2!=surface || $3!=buffer) bad=1 }
-    /^MELANIA_NATIVE_S3_PROTOCOL_ONLY_IMPORT_VERIFIED=true$/ { proof=NR; proofs++ }
+    /^MELANIA_NATIVE_S3_DMA_SAME_PEER_PRESENTED=true$/ { proof=NR; proofs++ }
     /^MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true$/ { revoke=NR }
     /^MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_old=NR; oldreg=$3; if ($2!=surface) bad=1 }
     /^MELANIA_CLIENT_S3_PROTOCOL_STALE_REFUSED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_stale=NR; if ($2!=surface || $3!=oldreg) bad=1 }
     /^MELANIA_CLIENT_S3_PROTOCOL_FRESH_CREATED surface=[1-9][0-9]* registry=[1-9][0-9]* buffer=[1-9][0-9]*$/ { client_new=NR; newreg=$3; if ($2!=surface || newreg==oldreg || $4!=buffer) bad=1 }
     /^MELANIA_CLIENT_S3_PROTOCOL_SCOPE_RETIRED surface=[1-9][0-9]* registry=[1-9][0-9]*$/ { client_exit=NR; if ($2!=surface || $3!=newreg) bad=1 }
-    /^MELANIA_NATIVE_S3_DMA_(CALLBACK|RIGHT_FLIP)/ { bad=1 }
-    END { exit !(olds==1 && shms==1 && exports==1 && refusals==1 && creates==1 && closes==1 && proofs==1 &&
-      old<retire && retire<pam && pam<shm && shm<fresh && fresh<stale && stale<create && create<closed &&
-      closed<proof && proof<revoke && client_old && client_old<client_stale && client_stale<client_new && client_new<client_exit && !bad) }
+    /^MELANIA_CLIENT_S3_DMA_COMMIT surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { client_commit=NR; client_commits++; if ($2!=surface || $3!=buffer) bad=1 }
+    /^MELANIA_CLIENT_S3_DMA_ACK surface=[1-9][0-9]* buffer=[1-9][0-9]*$/ { client_ack=NR; client_acks++; if ($2!=surface || $3!=buffer) bad=1 }
+    END { exit !(olds==1 && callbacks==1 && exports==1 && refusals==1 && creates==1 && closes==1 && proofs==1 &&
+      commits==1 && flips==1 && captures==1 && acks==1 && client_commits==1 && client_acks==1 &&
+      old<retire && retire<pam && pam<fresh && fresh<stale && stale<create && create<commit && commit<flip &&
+      flip<captured && captured<ack && ack<callback && callback<closed && closed<proof && proof<revoke &&
+      client_old && client_old<client_stale && client_stale<client_new &&
+      client_new<client_commit && client_commit<client_ack && client_ack<client_exit && !bad) }
   ' "$report/serial.normalized.log" ||
-    { echo "Missing or out-of-order scoped protocol-only import" >&2; exit 1; }
-  printf '%s\n' 'MELANIA_QEMU_S3_SAME_CLIENT_PROTOCOL_ONLY_PASS=true'
+    { echo "Missing or out-of-order scoped DMA-BUF KMS presentation" >&2; exit 1; }
+  printf '%s\n' 'MELANIA_QEMU_S3_SAME_CLIENT_DMABUF_KMS_PASS=true'
 else
-  ! grep -Eq '^MELANIA_(NATIVE|CLIENT)_S3_PROTOCOL_' "$report/serial.normalized.log" ||
+  ! grep -Eq '^MELANIA_(NATIVE|CLIENT)_S3_(PROTOCOL|DMA)_' "$report/serial.normalized.log" ||
     { echo "Unexpected client protocol scope in baseline" >&2; exit 1; }
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||

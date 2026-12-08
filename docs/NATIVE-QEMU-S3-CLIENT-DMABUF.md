@@ -10,19 +10,26 @@ oracle (`scripts/verify-qemu-s3-client-dmabuf.py`) reads independent QMP and cli
 logs plus compositor serial and captures; its Python tests use synthetic
 receipts only. Neither file changes the existing runtime path on its own.
 
-## Protocol-only integration milestone
+## Isolated hardware presentation milestone
 
-The isolated probe workflow additionally runs the existing real Forky
-retained dual redraw lane with `MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL=enabled`
-on top of the explicit fresh EGL import lane. In that case the original
-two-window client stages async old params before sleep; after PAM and the
-separate verified SHM redraw, the compositor rejects those stale params and
-imports a newly allocated GPU buffer only for the original peer. The client
-receives a protocol `created` event, destroys the buffer without attaching
-it to a surface, then waits for the scoped global to retire. The extra
-protocol operation has no frame callback, KMS commit, or presentation ACK.
-The dedicated host pass marker ends in `PROTOCOL_ONLY_PASS` and is
-intentionally not consumed by the full KMS evidence oracle below.
+With `MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL=enabled`, the retained right
+client stages old async params before sleep. After genuine Forky S3,
+both black fronts, PAM denial/acceptance and scoped input, it checks that
+old params fail nonfatally, then attaches a distinct GPU buffer to the
+same surface. This **replaces**, not follows, the post-wake SHM redraw
+so the QMP oracle's expected new pixels cannot originate from SHM.
+The protocol import is checked for the exact object, then the live KMS
+renderer samples those same DMA-BUF planes directly. Neither ordinary
+input nor the ordinary DMA-BUF presenter can be reopened.
+
+The dedicated host marker `MELANIA_QEMU_S3_SAME_CLIENT_DMABUF_KMS_PASS`
+requires a distinct right DRM front, routed flip, both-head independent
+QMP capture, and exactly one subsequent release and callback for the
+new buffer's client transaction. The old left front remains byte-for-byte
+unchanged across the two scene captures. The protocol-only milestone
+remains available as the earlier commit `57654999` and is not sufficient
+for this marker. The generic synthetic oracle below is separate;
+this lane's executable acceptance lives in the Forky sleep runner.
 
 ## Wire and render seam (base a32139c7)
 

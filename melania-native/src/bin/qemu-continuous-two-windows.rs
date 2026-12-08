@@ -89,6 +89,10 @@ struct Client {
     xdg_acked:bool,
     buffer_released:bool,
     frame_done_count:u32,
+    s3_expected_buffer:Option<wl_buffer::WlBuffer>,
+    s3_expected_callback:Option<wl_callback::WlCallback>,
+    s3_releases:u32,
+    s3_callbacks:u32,
     dynamic_xdg_resize:bool,
     resize_requested_a:Option<(usize,usize)>,
     resize_requested_b:Option<(usize,usize)>,
@@ -484,9 +488,12 @@ impl Dispatch<wl_shm_pool::WlShmPool,()> for Client {
              _:&(),_:&Connection,_:&QueueHandle<Self>){}
 }
 impl Dispatch<wl_callback::WlCallback,()> for Client {
-    fn event(state:&mut Self,_:&wl_callback::WlCallback,event:wl_callback::Event,
+    fn event(state:&mut Self,proxy:&wl_callback::WlCallback,event:wl_callback::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
         if let wl_callback::Event::Done{callback_data}=event {
+            if let Some(expected)=state.s3_expected_callback.as_ref() {
+                if expected==proxy {state.s3_callbacks+=1;} else {state.s3_error=true;}
+            }
             state.frame_done_count=state.frame_done_count.saturating_add(1);
             println!("MELANIA_NATIVE_CLIENT_FRAME_CALLBACK_DONE={} at_ms={}",
                      state.frame_done_count,callback_data);
@@ -514,9 +521,14 @@ impl Dispatch<wl_callback::WlCallback,LiveCandidateCallback> for Client {
 }
 
 impl Dispatch<wl_buffer::WlBuffer,()> for Client {
-    fn event(state: &mut Self,_:&wl_buffer::WlBuffer,event:wl_buffer::Event,
+    fn event(state: &mut Self,proxy:&wl_buffer::WlBuffer,event:wl_buffer::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
-        if let wl_buffer::Event::Release=event {state.buffer_released=true;}
+        if let wl_buffer::Event::Release=event {
+            if let Some(expected)=state.s3_expected_buffer.as_ref() {
+                if expected==proxy {state.s3_releases+=1;} else {state.s3_error=true;}
+            }
+            state.buffer_released=true;
+        }
     }
 }
 
@@ -1232,7 +1244,7 @@ fn main()->Result<(),Box<dyn Error>> {
             }
             use melania_native::native_gbm_scanout::QEMU_AUTH_WAKE_STREAM_FRAMES;
             let redraw_count=if dual_wake_redraw {1} else {QEMU_AUTH_WAKE_STREAM_FRAMES};
-            for step in 0..redraw_count {
+            for step in 0..if old_s3.is_some() {0} else {redraw_count} {
                 let path=format!("/run/melania-native-qemu/wake-redraw-{}-{step}.bgra",std::process::id());
                 let mut file=OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
                 std::fs::remove_file(&path)?;
@@ -1301,16 +1313,31 @@ fn main()->Result<(),Box<dyn Error>> {
                 let Some((params,Some(new_buffer)))=state.s3_events.pop() else {
                     return Err("fresh GPU buffer was not accepted as a protocol object".into());
                 };
-                if state.s3_error || params!=fresh_params || state.frame_done_count!=3 ||
+                if state.s3_error || params!=fresh_params || state.frame_done_count!=2 ||
                     state.buffer_released || state.second_surface.as_ref()!=Some(surface)
                 {
-                    return Err("protocol-only import got an unexpected frame callback or release".into());
+                    return Err("unattached DMA-BUF got an unexpected frame callback or release".into());
                 }
                 println!("MELANIA_CLIENT_S3_PROTOCOL_FRESH_CREATED surface={} registry={name} buffer={}",
                     surface.id().protocol_id(),new_buffer.id().protocol_id());
-                // This milestone waits for the real protocol created event
-                // but never attaches the DMA-BUF to a surface or asks for
-                // any presentation ACK. The original SHM redraw is separate.
+                let buffer=new_buffer.id().protocol_id();
+                state.s3_expected_buffer=Some(new_buffer.clone());
+                state.s3_expected_callback=Some(surface.frame(&qh,()));
+                surface.attach(Some(&new_buffer),0,0);
+                surface.damage_buffer(0,0,W as i32,H as i32);
+                surface.commit();
+                println!("MELANIA_CLIENT_S3_DMA_COMMIT surface={} buffer={buffer}",surface.id().protocol_id());
+                connection.flush()?;
+                while (state.s3_callbacks==0 || state.s3_releases==0) && !state.s3_error {
+                    queue.blocking_dispatch(&mut state)?;
+                }
+                if state.s3_error || state.wake_wrong_target || state.frame_done_count!=3 ||
+                    state.s3_callbacks!=1 || state.s3_releases!=1 {
+                    return Err("scoped DMA-BUF did not receive exactly its own frame done and release".into());
+                }
+                println!("MELANIA_CLIENT_S3_DMA_ACK surface={} buffer={buffer}",surface.id().protocol_id());
+                println!("MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=1");
+                std::io::stdout().flush()?;
                 new_buffer.destroy();
                 fresh_params.destroy();
                 fresh_global.destroy();
@@ -1321,9 +1348,9 @@ fn main()->Result<(),Box<dyn Error>> {
                     queue.blocking_dispatch(&mut state)?;
                 }
                 if state.s3_error || state.s3_removed.as_slice()!=[old_name,name] ||
-                    state.frame_done_count!=3 || state.buffer_released
+                    state.frame_done_count!=3 || state.s3_callbacks!=1 || state.s3_releases!=1
                 {
-                    return Err("scoped protocol teardown did not preserve the no-presentation boundary".into());
+                    return Err("scoped protocol teardown observed an unexpected frame done or release".into());
                 }
                 println!("MELANIA_CLIENT_S3_PROTOCOL_SCOPE_RETIRED surface={} registry={name}",
                     surface.id().protocol_id());

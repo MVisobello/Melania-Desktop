@@ -200,14 +200,16 @@ struct QemuWakeFrame {
 mod qemu_s3_scoped_peer;
 
 // A one-use protocol probe. This slot is never the ordinary DMA-BUF
-// epoch, and its buffers must not be attached or sent to normal KMS.
+// epoch. Only the exact retained right surface can attach to this local presenter.
 struct QemuS3DmaProtocol {
     peer:qemu_s3_scoped_peer::RetainedPeer,
     role:WlSurface,
     old:DmabufGlobal,
     fresh:Option<DmabufGlobal>,
     renderer:Option<GlesRenderer>,
-    imported:Option<(wl_buffer::WlBuffer,GlesTexture)>,
+    imported:Option<(wl_buffer::WlBuffer,GlesTexture,Dmabuf)>,
+    pending:Option<WlCallback>,
+    presented:bool,
     old_failed:bool,
     returned:bool,
     failed:bool,
@@ -3469,7 +3471,8 @@ fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
 impl BufferHandler for BridgeState {
     fn buffer_destroyed(&mut self,buffer:&wl_buffer::WlBuffer) {
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut() {
-            if scope.imported.as_ref().is_some_and(|(known,_)|known==buffer) {
+            if scope.imported.as_ref().is_some_and(|(known,_,_)|known==buffer) {
+                if !scope.presented {scope.failed=true;}
                 println!("MELANIA_NATIVE_S3_PROTOCOL_FRESH_DESTROYED surface={} buffer={}",
                     scope.role.id().protocol_id(),buffer.id().protocol_id());
                 scope.returned=true;
@@ -3512,7 +3515,7 @@ impl BridgeState {
         if let Some(texture)=texture {
             if let Ok(buffer)=notifier.successful::<BridgeState>() {
                 println!("MELANIA_NATIVE_S3_PROTOCOL_FRESH_CREATED surface={surface} buffer={}",buffer.id().protocol_id());
-                scope.imported=Some((buffer,texture));
+                scope.imported=Some((buffer,texture,dmabuf));
                 return;
             }
         } else {
@@ -3843,14 +3846,26 @@ impl CompositorHandler for BridgeState {
     }
     fn commit(&mut self,surface:&WlSurface) {
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.fresh.is_some()) {
-            let (assignment,callbacks)=with_states(surface,|states|{
+            let (assignment,mut callbacks)=with_states(surface,|states|{
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
                 let attrs=attrs.current();
                 (attrs.buffer.take(),std::mem::take(&mut attrs.frame_callbacks))
             });
-            if assignment.is_some() || !callbacks.is_empty() {scope.failed=true;}
-            // The milestone intentionally accepts protocol import only.
-            // No renderer dispatch, frame done or buffer release here.
+            if assignment.is_none() && callbacks.is_empty() {return;}
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
+                if !scope.failed && scope.old_failed && !scope.presented && !scope.returned &&
+                    scope.pending.is_none() && callbacks.len()==1 &&
+                    surface.client().is_some_and(|peer|scope.peer.accepts_commit(&peer,surface)) &&
+                    scope.imported.as_ref().is_some_and(|(known,_,_)|*known==buffer && buffer.is_alive())
+                {
+                    scope.pending=callbacks.pop();
+                    println!("MELANIA_NATIVE_S3_DMA_COMMIT surface={} buffer={}",
+                        surface.id().protocol_id(),buffer.id().protocol_id());
+                    return;
+                }
+            }
+            // No release or callback for invalid, foreign or duplicate work.
+            scope.failed=true;
             return;
         }
         if let Some(slot)=self.qemu_wake_frame.as_mut() {
@@ -7302,7 +7317,8 @@ fn probe_qemu_authenticated_wake_redraw(
             if let Some(frame)=slot.frame.take() {
                 if !ready(state) {return Err("seat lost before scoped wake redraw".into());}
                 let stage=format!("{capture_stage}_{}",completed+1);
-                redraw(*id,frame.pixels,&mut ||wait_for_qemu_wake_capture(capture_byte,&stage))?;
+                redraw(*id,melania_native::native_gbm_scanout::QemuWakeImage::Shm(frame.pixels),
+                    &mut ||wait_for_qemu_wake_capture(capture_byte,&stage))?;
                 if !ready(state) {return Err("seat lost before wake callback".into());}
                 frame.buffer.release();
                 frame.callback.done(started.elapsed().as_millis() as u32);
@@ -7332,7 +7348,7 @@ fn qemu_s3_start_old_protocol_global(state:&mut BridgeState)->Result<(),Box<dyn 
         &state.display_handle,qemu_s3_scoped_peer::fixture_formats(),peer.filter());
     println!("MELANIA_NATIVE_S3_PROTOCOL_OLD_EXPORTED surface={}",role.id().protocol_id());
     state.qemu_s3_dma_protocol=Some(QemuS3DmaProtocol{
-        peer,role,old,fresh:None,renderer:None,imported:None,old_failed:false,returned:false,failed:false,
+        peer,role,old,fresh:None,renderer:None,imported:None,pending:None,presented:false,old_failed:false,returned:false,failed:false,
     });
     Ok(())
 }
@@ -7340,12 +7356,13 @@ fn qemu_s3_start_old_protocol_global(state:&mut BridgeState)->Result<(),Box<dyn 
 fn qemu_s3_probe_fresh_protocol(
     state:&mut BridgeState,display:&mut Display<BridgeState>,role:&WlSurface,
     retained:&[(u64,WlSurface)],eligible:&dyn Fn()->bool,owner:&OwnedSeatCard,path:&Path,
+    redraw:&mut melania_native::native_gbm_scanout::QemuWakeRedraw<'_>,
 )->Result<(),Box<dyn Error>> {
     let ready=|state:&BridgeState| eligible() && !state.gpu_watch.revoked() &&
         !state.lifecycle.seat_active() && state.native_presentation_guard.permanently_revoked() &&
         state.client_dmabuf_global.is_none() && state.client_dmabuf_renderer.is_none() &&
         vt_live_shm_roles(state,2,true).is_ok_and(|roles|roles==retained);
-    if !ready(state) || state.qemu_wake_frame.is_some() {
+    if !ready(state) || state.qemu_wake_frame.is_some() || state.explicit_syncobj.is_some() {
         return Err("fresh protocol scope requires protected replay on the exact retained roles".into());
     }
     let (renderer,available)=stage_wayland_dmabuf_importer(owner,path,true,false)?;
@@ -7375,16 +7392,39 @@ fn qemu_s3_probe_fresh_protocol(
             // original two roles. Do not accept new transport connections.
             display.dispatch_clients(state)?;
             if !ready(state) {return Err("fresh protocol lost its protected scope".into());}
-            let current=state.qemu_s3_dma_protocol.as_ref().ok_or("fresh protocol slot disappeared")?;
+            let current=state.qemu_s3_dma_protocol.as_mut().ok_or("fresh protocol slot disappeared")?;
             if current.failed {return Err("unexpected scoped protocol operation".into());}
+            if let Some(callback)=current.pending.take() {
+                let (buffer,_,dmabuf)=current.imported.as_ref().ok_or("frame lost its exact imported object")?;
+                if !buffer.is_alive() || !callback.is_alive() {
+                    return Err("scoped DMA-BUF or callback died before KMS".into());
+                }
+                let buffer=buffer.clone();
+                let dmabuf=dmabuf.clone();
+                let slot=retained.iter().find(|(slot,surface)|*slot==2 && surface==role)
+                    .map(|(slot,_)|*slot).ok_or("scoped DMA-BUF lost retained right slot")?;
+                redraw(slot,melania_native::native_gbm_scanout::QemuWakeImage::Dmabuf(dmabuf),
+                    &mut ||wait_for_qemu_wake_capture(b'T',"DUAL_REDRAW_1"))?;
+                if !ready(state) || !buffer.is_alive() || !callback.is_alive() {
+                    return Err("scoped DMA-BUF lost ownership after the independent capture".into());
+                }
+                println!("MELANIA_NATIVE_S3_DMA_ACK_AFTER_CAPTURE surface={} buffer={}",
+                    role.id().protocol_id(),buffer.id().protocol_id());
+                buffer.release();
+                callback.done(start.elapsed().as_millis() as u32);
+                state.qemu_s3_dma_protocol.as_mut().ok_or("fresh protocol slot disappeared after capture")?
+                    .presented=true;
+                println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1");
+            }
             display.flush_clients()?;
-            if current.old_failed && current.returned {
-                println!("MELANIA_NATIVE_S3_PROTOCOL_ONLY_IMPORT_VERIFIED=true");
+            let current=state.qemu_s3_dma_protocol.as_ref().ok_or("fresh protocol slot disappeared")?;
+            if current.old_failed && current.presented && current.returned {
+                println!("MELANIA_NATIVE_S3_DMA_SAME_PEER_PRESENTED=true");
                 return Ok(());
             }
             std::thread::park_timeout(Duration::from_millis(10));
         }
-        Err("original peer did not complete the scoped protocol-only import".into())
+        Err("original peer did not complete the scoped DMA-BUF presentation".into())
     })();
     let mut scope=state.qemu_s3_dma_protocol.take().ok_or("scoped protocol cleanup lost ownership")?;
     state.dmabuf.disable_global::<BridgeState>(&state.display_handle,&fresh);
@@ -8837,7 +8877,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                                 return Err("scoped dual wake input lost the right retained role".into());
                                             }
                                             println!("MELANIA_NATIVE_DUAL_SLEEP_REPLAY_RIGHT_INPUT=true");
-                                            if qemu_dual_redraw {
+                                            if qemu_dual_client_protocol {
+                                                qemu_s3_probe_fresh_protocol(&mut state,&mut display,&target,
+                                                    &roles,eligible,&owner,path,redraw)?;
+                                            } else if qemu_dual_redraw {
                                                 probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target.clone(),
                                                     &roles,eligible,redraw,1,b'T',"DUAL_REDRAW")?;
                                             }
@@ -8856,10 +8899,6 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                                     return Err("fresh dual-wake import disturbed the verified replay scope".into());
                                                 }
                                                 println!("MELANIA_NATIVE_DUAL_WAKE_LOCAL_DMABUF_IMPORT=true formats={}",formats.len());
-                                            }
-                                            if qemu_dual_client_protocol {
-                                                qemu_s3_probe_fresh_protocol(&mut state,&mut display,&target,
-                                                    &roles,eligible,&owner,path)?;
                                             }
                                         }
                                         Ok(())

@@ -1084,7 +1084,12 @@ pub const QEMU_AUTH_WAKE_STREAM_FRAMES:u32=8;
 
 /// The bridge provides the scoped SHM update and an independent observer
 /// that must sample the new CRTC front before the client callback is sent.
-pub type QemuWakeRedraw<'a> = dyn FnMut(u64,crate::owned_shm::RetainedShmPixels,
+pub enum QemuWakeImage {
+    Shm(crate::owned_shm::RetainedShmPixels),
+    Dmabuf(smithay::backend::allocator::dmabuf::Dmabuf),
+}
+
+pub type QemuWakeRedraw<'a> = dyn FnMut(u64,QemuWakeImage,
     &mut dyn FnMut()->Result<(),Box<dyn Error>>)->Result<(),Box<dyn Error>>+'a;
 
 /// Keep both real GBM buffers and the DRM event owner alive from black
@@ -1203,7 +1208,7 @@ pub fn qemu_replay_after_authenticated_sleep(
         let mut current=back.target;
         let mut count=0u32;
         let mut last_vblank=None::<u32>;
-        let mut redraw=|slot,pixels:crate::owned_shm::RetainedShmPixels,
+        let mut redraw=|slot,image:QemuWakeImage,
                         capture:&mut dyn FnMut()->Result<(),Box<dyn Error>>|
         ->Result<(),Box<dyn Error>> {
             use rustix::event::{poll,PollFd,PollFlags};
@@ -1224,6 +1229,9 @@ pub fn qemu_replay_after_authenticated_sleep(
             };
             let previous=snapshot.get(slot).filter(|window|window.visible)
                 .ok_or("redraw role was not part of the authenticated scene")?;
+            let QemuWakeImage::Shm(pixels)=image else {
+                return Err("single-output sleep replay accepts only its SHM fixture".into());
+            };
             let update=pixels.into_owned_pixels();
             let old=previous.pixels();
             if (update.width,update.height,update.alpha)!=(old.width,old.height,old.alpha) ||
