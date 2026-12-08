@@ -54,6 +54,7 @@ pub mod native_presentation_guard;
 #[path = "../auth/supervisor.rs"]
 pub mod native_wake_auth;
 pub mod native_system_sleep;
+mod native_protected_scanout;
 mod native_wake_scanout;
 pub mod native_logind_sleep;
 pub mod native_sleep_dispatch;
