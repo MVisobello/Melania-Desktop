@@ -220,6 +220,9 @@ if [[ "$source_mode" == bridge ]]; then
     export MELANIA_NATIVE_QEMU_DUAL_RETAINED_SLEEP=YES_DISPOSABLE_QEMU
     export MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU
     export MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU
+    # Black boot requires the existing GPU readback oracle; it also checks
+    # the expected client colors on each output before the suspend request.
+    export MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU
     export MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT=YES_DISPOSABLE_QEMU
     export MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU
   fi
