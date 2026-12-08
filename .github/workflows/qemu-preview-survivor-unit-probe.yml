@@ -1,0 +1,24 @@
+name: Melania preview survivor unit probe
+on:
+  push:
+    branches:
+      - 'probe/monitor/preview-survivor/**'
+permissions:
+  contents: read
+jobs:
+  survivor-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test full DRM route equality after a single output loss
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
+          cargo test -p melania-native --lib native_output_topology::tests
