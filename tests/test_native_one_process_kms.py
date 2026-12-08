@@ -4,6 +4,7 @@ These are source-level checks. Only the isolated QEMU guest may prove the
 actual wl_shm -> KMS framebuffer -> kernel CRTC -> rollback sequence.
 """
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +53,16 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         call=BRIDGE.index("stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore)?")
         self.assertLess(call,BRIDGE.index("state.continuous_worker=Some(staged.worker)",call))
         self.assertLess(call,BRIDGE.index("state.direct_gpu_sender=staged.gpu_sender",call))
-        multi=BRIDGE.index("let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute)?;")
+        m=re.search(r"let \(staged,ready,modes\)=stage_embedded_multi_shm\("
+                    r"owner,card_path,epoch,bound_absolute(?:,[^;]*?)?\)\?;",
+                    BRIDGE)
+        self.assertIsNotNone(m, "multi-head startup must propagate staging errors")
+        multi_call=m.group(0)
+        multi=BRIDGE.index(multi_call)
+        for installation in ("state.continuous_worker=Some(staged.worker)",
+                             "state.direct_gpu_sender=staged.gpu_sender",
+                             "integrated_thread=Some(staged.presenter)"):
+            self.assertLess(multi, BRIDGE.index(installation, multi))
         active=BRIDGE.index("let active=route.0.single_active()?;", BRIDGE.index("let mut multi_head_ready=None;"))
         self.assertIn("if !multihead_shm && (prepared_vt_enabled || direct_shm_only)", BRIDGE[active-400:active])
         self.assertLess(multi, call)
