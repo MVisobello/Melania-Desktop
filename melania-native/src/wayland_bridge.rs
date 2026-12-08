@@ -7861,16 +7861,23 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         _=>return Err("system sleep requires the isolated direct SHM guest".into()),
     };
 
+    let qemu_x11_sleep_replay=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_REPLAY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_system_sleep &&
+            std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("X11 pixel replay requires the isolated original-client S3 fixture".into()),
+    };
     let qemu_x11_sleep_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if qemu_system_sleep &&
             std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
             std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM") &&
-            ["MELANIA_NATIVE_QEMU_DUAL_REPLAY","MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT",
-             "MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW","MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT",
+            (qemu_x11_sleep_replay || std::env::var_os("MELANIA_NATIVE_QEMU_DUAL_REPLAY").is_none()) &&
+            ["MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT","MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW","MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT",
              "MELANIA_NATIVE_XWAYLAND_MIXED_QEMU","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
              "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT"].iter().all(|key|std::env::var_os(*key).is_none())=>true,
-        _=>return Err("X11 sleep identity requires a protected, plain dual-output guest without replay".into()),
+        _=>return Err("X11 sleep identity requires a protected, plain dual-output guest without input or clipboard".into()),
     };
     state.qemu_x11_sleep_identity=qemu_x11_sleep_identity;
 
@@ -8694,7 +8701,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 qemu_dual_replay.then(||melania_native::native_gbm_scanout::QemuDualWakeReplay{
                                     scene:plan,cache:&recovery,live:&live,
                                     observe:Box::new(|eligible,redraw|{
+                                        if qemu_x11_sleep_replay &&
+                                            (!eligible() || original_sleep_x11.as_ref()!=Some(&qemu_x11_sleep_identity::capture(&state)?)) {
+                                            return Err("scoped X11 replay lost its original mapped client".into());
+                                        }
                                         wait_for_qemu_wake_capture(b'S',"DUAL_SCENE")?;
+                                        if qemu_x11_sleep_replay &&
+                                            (!eligible() || original_sleep_x11.as_ref()!=Some(&qemu_x11_sleep_identity::capture(&state)?)) {
+                                            return Err("original mapped X11 client changed during verified replay capture".into());
+                                        }
                                         if qemu_dual_input {
                                             let target=probe_qemu_authenticated_wake_input(
                                                 resume_input_context.clone(),&mut state,&mut display,
@@ -8845,6 +8860,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 if qemu_x11_sleep_identity {
                     let before=qemu_x11_sleep_identity::capture(&state)?;
                     before.report("BEFORE");
+                    if qemu_x11_sleep_replay {
+                        verify_live_presentation(&mut state,integrated_drm.as_ref())?;
+                        wait_for_qemu_wake_capture(b'X',"X11_PRESLEEP")?;
+                        verify_live_presentation(&mut state,integrated_drm.as_ref())?;
+                        if !qemu_sleep_idle_pair(&state) ||
+                            qemu_x11_sleep_identity::capture(&state)?!=before {
+                            return Err("original X11 scene changed across pre-sleep capture".into());
+                        }
+                    }
                     original_sleep_x11=Some(before);
                 }
                 sleep_ready=true;

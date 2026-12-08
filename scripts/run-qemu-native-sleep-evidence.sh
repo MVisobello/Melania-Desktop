@@ -21,9 +21,10 @@ case "$fresh_import:$sleep_auth:$source_mode:$guest_image" in
   *) echo "Fresh GPU import requires the isolated Forky retained-redraw fixture" >&2; exit 78;;
 esac
 x11_identity="${MELANIA_QEMU_SLEEP_X11_IDENTITY:-disabled}"
-case "$x11_identity:$sleep_auth:$source_mode:$guest_image:$fresh_import" in
-  disabled:*|enabled:retained-dual-pam:bridge:forky:disabled) ;;
-  *) echo "X11 identity requires the isolated Forky dual-PAM fixture" >&2; exit 78;;
+x11_replay="${MELANIA_QEMU_SLEEP_X11_REPLAY:-disabled}"
+case "$x11_replay:$x11_identity:$sleep_auth:$source_mode:$guest_image:$fresh_import" in
+  disabled:disabled:*|disabled:enabled:retained-dual-pam:bridge:forky:disabled|enabled:enabled:retained-dual-replay:bridge:forky:disabled) ;;
+  *) echo "X11 identity/replay requires the isolated Forky dual-PAM fixture without input" >&2; exit 78;;
 esac
 qmp_flags=()
 vm_options=(-vga none -net none)
@@ -69,6 +70,7 @@ if [[ "$x11_identity" == enabled ]]; then
   gtk="$root/target/debug/melania-qemu-x11-sleep-gtk"
   [[ -x "$gtk" ]] || { echo "Build the real GTK/X11 identity fixture first" >&2; exit 78; }
   qmp_flags+=(--require-dual-x11-identity)
+  [[ "$x11_replay" != enabled ]] || qmp_flags+=(--require-dual-x11-replay)
 fi
 [[ -x "$binary" ]] || { echo "Build the $source_mode sleep probe first" >&2; exit 78; }
 report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-system-sleep-$source_mode}"
@@ -190,11 +192,12 @@ case "$fresh_import:$sleep_auth" in
   *) fail invalid_fresh_import_fixture ;;
 esac
 x11_identity="$(cat /mnt/melania-native-sleep/sleep-x11-identity)"
-case "$x11_identity:$sleep_auth:$source_mode:$fresh_import" in
-  disabled:*|enabled:retained-dual-pam:bridge:disabled) ;;
+x11_replay="$(cat /mnt/melania-native-sleep/sleep-x11-replay)"
+case "$x11_replay:$x11_identity:$sleep_auth:$source_mode:$fresh_import" in
+  disabled:disabled:*|disabled:enabled:retained-dual-pam:bridge:disabled|enabled:enabled:retained-dual-replay:bridge:disabled) ;;
   *) fail invalid_x11_identity_fixture ;;
 esac
-unset MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY
+unset MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY MELANIA_NATIVE_QEMU_X11_SLEEP_REPLAY
 unset MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT
 case "$sleep_auth" in disabled|authenticated|retained-dual|retained-dual-pam|retained-dual-replay|retained-dual-input|retained-dual-redraw) ;; *) fail invalid_wake_fixture ;; esac
 case "$source_mode" in kernel|logind|bridge) ;; *) fail invalid_sleep_source ;; esac
@@ -269,6 +272,9 @@ if [[ "$source_mode" == bridge ]]; then
       install -m 0555 /mnt/melania-native-sleep/gtk-client "$fixture/gtk-client"
       (cd "$fixture" && sha256sum -c --strict gtk.manifest) || fail x11_gtk_payload_mismatch
       export MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY=YES_DISPOSABLE_QEMU
+      if [[ "$x11_replay" == enabled ]]; then
+        export MELANIA_NATIVE_QEMU_X11_SLEEP_REPLAY=YES_DISPOSABLE_QEMU
+      fi
       export MELANIA_NATIVE_XWAYLAND=YES_QEMU_VM MELANIA_NATIVE_PERSISTENT_GPU_RESIZE=YES_QEMU_VM
     fi
   fi
@@ -472,6 +478,7 @@ printf '%s\n' "$guest_image" > sleep-image
 printf '%s\n' "$sleep_auth" > sleep-auth
 printf '%s\n' "$fresh_import" > sleep-fresh-import
 printf '%s\n' "$x11_identity" > sleep-x11-identity
+printf '%s\n' "$x11_replay" > sleep-x11-replay
 if [[ "$x11_identity" == enabled ]]; then
   cp "$gtk" gtk-client
   payload_files+=(gtk-client)
@@ -484,7 +491,7 @@ if [[ "$source_mode" == bridge ]]; then
   cp "$client" client
   payload_files+=(client)
 fi
-genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth sleep-fresh-import sleep-x11-identity "${payload_files[@]}"
+genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth sleep-fresh-import sleep-x11-identity sleep-x11-replay "${payload_files[@]}"
 printf '%s\n' '#cloud-config' > user-data
 if [[ "$source_mode" == bridge ]]; then
   cat >> user-data <<'PACKAGES'
@@ -602,6 +609,13 @@ if [[ "$sleep_auth" == retained-dual* ]]; then
       [[ -s "$report/dual-redraw-wake-0.ppm" && -s "$report/dual-redraw-wake-1.ppm" ]]
     fi
   fi
+fi
+if [[ "$x11_replay" == enabled ]]; then
+  grep -Fqx 'MELANIA_QEMU_X11_PRESLEEP_QMP_CAPTURE_CONFIRMED=true' "$report/qmp-wake.log"
+  grep -Fqx 'MELANIA_QEMU_X11_RETAINED_PIXELS_BOTH_HEADS_UNCHANGED=true' "$report/qmp-wake.log"
+  for head in 0 1; do
+    cmp "$report/x11-presleep-$head.ppm" "$report/dual-scene-wake-$head.ppm"
+  done
 fi
 if [[ "$fresh_import" == enabled ]]; then
   awk '

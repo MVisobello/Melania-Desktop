@@ -151,3 +151,58 @@ class X11SleepContinuity(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 wake.guest_receipt_complete(bad, **opts)
         self.assertFalse(wake.guest_receipt_complete(events[:16]+events[17:], **opts))
+
+    def test_pixel_replay_requires_two_complete_independent_original_images(self):
+        from unittest.mock import patch
+        wake_path = ROOT / "scripts/wake-qemu-native-sleep.py"
+        spec = importlib.util.spec_from_file_location("x11_retained_replay", wake_path)
+        wake = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wake)
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            p0, p1 = (folder/f"original-{i}.ppm" for i in (0,1))
+            s0, s1 = (folder/f"replay-{i}.ppm" for i in (0,1))
+            serial = folder / "serial"
+            serial.write_text("MELANIA_NATIVE_SLEEP_DUAL_SCENE_AWAITING_QMP=true\n")
+
+            def image(head):
+                w, h, x, y, color = ((1280,800,300,210,(31,135,204)),
+                                      (1024,768,790,280,(214,59,36)))[head]
+                data = bytearray(bytes((27,33,58))*(w*h))
+                for dx, dy in ((0,0),(-70,-45),(70,45)):
+                    start = 3*((y+dy)*w+x+dx)
+                    data[start:start+3] = bytes(color)
+                return f"P6\n{w} {h}\n255\n".encode() + data
+
+            original = (image(0), image(1))
+            p0.write_bytes(original[0])
+            p1.write_bytes(original[1])
+            for failure in (False, True):
+                with self.subTest(failure=failure):
+                    def screendump(qmp_path, command, args):
+                        index = args["head"]
+                        data = original[index]
+                        if index==0 and failure:
+                            data = data[:-1] + bytes((data[-1]^3,))
+                        Path(args["filename"]).write_bytes(data)
+
+                    def ack(data):
+                        self.assertEqual(data, b"S")
+                        with serial.open("a") as log:
+                            log.write("MELANIA_NATIVE_SLEEP_DUAL_SCENE_QMP_CAPTURE_CONFIRMED=true\n")
+
+                    with patch.object(wake, "qmp", side_effect=screendump), \
+                         patch.object(Path, "is_socket", return_value=True), \
+                         patch.object(wake.socket, "socket") as socket, \
+                         patch.object(wake.time, "sleep"):
+                        socket.return_value.__enter__.return_value.sendall.side_effect = ack
+                        def capture():
+                            wake.capture_protected_crtc(folder/"qmp", serial, folder/"barrier", s0,
+                                                        second=s1, replay=True, x11_reference=(p0,p1))
+                        if failure:
+                            with self.assertRaisesRegex(ValueError, "independent pre-sleep"):
+                                capture()
+                            socket.assert_not_called()
+                        else:
+                            capture()
+                            socket.assert_called_once()
