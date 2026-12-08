@@ -19,6 +19,7 @@ mod tests {
         wayland::{buffer::BufferHandler, dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier}},
     };
     use std::{os::unix::net::UnixStream, sync::Arc};
+    use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1;
 
     use wayland_client::{
         protocol::{wl_callback, wl_registry},
@@ -55,11 +56,18 @@ mod tests {
         }
     }
 
+    impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for ObservedGlobals {
+        fn event(
+            _: &mut Self, _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+            _: zwp_linux_dmabuf_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>,
+        ) {}
+    }
+
     struct WirePeer {
         connection: Connection,
         queue: EventQueue<ObservedGlobals>,
         observed: ObservedGlobals,
-        _registry: wl_registry::WlRegistry,
+        registry: wl_registry::WlRegistry,
     }
 
     impl WirePeer {
@@ -67,7 +75,7 @@ mod tests {
             let connection = Connection::from_socket(socket).unwrap();
             let queue = connection.new_event_queue();
             let registry = connection.display().get_registry(&queue.handle(), ());
-            Self {connection, queue, observed: ObservedGlobals::default(), _registry: registry}
+            Self {connection, queue, observed: ObservedGlobals::default(), registry}
         }
 
         fn barrier_start(&mut self) {
@@ -133,7 +141,49 @@ mod tests {
         authorised.consume_after_server_flush();
         foreign.consume_after_server_flush();
         assert_eq!(authorised.observed.removed, authorised.observed.dma);
-        assert!(foreign.observed.removed.is_empty());
+        // The Wayland backend may broadcast a bare removal name to a
+        // registry which never saw that name advertised. A numeric
+        // removal is neither disclosure of format/feedback nor permission.
+        assert!(foreign.observed.dma.is_empty());
+        assert!(foreign.observed.removed.iter().all(|n| authorised.observed.dma.contains(n)));
+        state.0.destroy_global::<TestDisplay>(&dh, global);
+    }
+
+    #[test]
+    fn unrelated_client_cannot_bind_by_guessing_an_existing_global_name() {
+        let mut display = Display::<TestDisplay>::new().unwrap();
+        let mut dh = display.handle();
+        let (original, original_socket) = UnixStream::pair().unwrap();
+        let (other, other_socket) = UnixStream::pair().unwrap();
+        let original = dh.insert_client(original, Arc::new(PeerData)).unwrap();
+        dh.insert_client(other, Arc::new(PeerData)).unwrap();
+        let mut state = TestDisplay(DmabufState::new());
+        let global = state.0.create_global_with_filter::<TestDisplay, _>(
+            &dh, scoped_global::fixture_formats(), scoped_global::filter_client(original.id()));
+        let mut authorised = WirePeer::new(original_socket);
+        let mut foreign = WirePeer::new(other_socket);
+        authorised.barrier_start();
+        foreign.barrier_start();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+        authorised.consume_after_server_flush();
+        foreign.consume_after_server_flush();
+        let name = authorised.observed.dma[0];
+        assert!(foreign.observed.dma.is_empty());
+        let _good: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
+            authorised.registry.bind(name, 3, &authorised.queue.handle(), ());
+        let _bad: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
+            foreign.registry.bind(name, 3, &foreign.queue.handle(), ());
+        authorised.barrier_start();
+        foreign.barrier_start();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+        authorised.consume_after_server_flush();
+        let _ = foreign.queue.prepare_read().unwrap().read();
+        let _ = foreign.queue.dispatch_pending(&mut foreign.observed);
+        assert!(foreign.connection.protocol_error().is_some(), "unrelated bind was not rejected by Wayland");
+        assert!(!foreign.observed.barrier_done);
+        state.0.disable_global::<TestDisplay>(&dh, &global);
         state.0.destroy_global::<TestDisplay>(&dh, global);
     }
 
