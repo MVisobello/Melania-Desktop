@@ -743,6 +743,54 @@ fn qemu_fixture_modes(
     Ok(FixtureModes{original:original_labels,supported,primary})
 }
 
+struct StagedPreviewWithdrawal {
+    plan:crate::output_hotplug::RetainedPlacementRecovery,
+    source:RecoverableLogicalScene,
+    topology:crate::output_hotplug::OutputTopology,
+    layout:crate::output_scale::ScaledDesktopLayout,
+    last:FrameIdentity,
+}
+type RepaintPreviewSurvivor<'a>=dyn FnMut(StagedPreviewWithdrawal,
+    &crate::native_atomic_output_test::LivePreviewWithdrawal,
+    &mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>+'a;
+
+/// Independent samples from each opaque fixture texture must be visible
+/// in the same scanout BO (not inferred from a renderer import or flip).
+fn sample_preview_survivor_roles(
+    renderer:&mut GlesRenderer,scene:&RecoverableLogicalScene,projection:ScanoutProjection,
+)->Result<(),Box<dyn Error>> {
+    let head=projection.native_head();
+    if projection.orientation()!=OutputOrientation::Normal || head.scale.numerator()!=120 ||
+        (head.logical_x,head.logical_y)!=(0,0) || scene.windows().len()!=2 {
+        return Err("retained survivor samples require two roles on the unrotated 1x fixture".into());
+    }
+    let mut samples=std::collections::BTreeSet::new();
+    for window in scene.windows() {
+        let r=window.rect;
+        let source=window.pixels();
+        if !window.visible || source.alpha!=crate::owned_shm::AlphaType::Opaque ||
+            (i32::try_from(source.width)?,i32::try_from(source.height)?)!=(r.width,r.height) {
+            return Err("retained survivor role did not have original opaque 1x pixels".into());
+        }
+        let (x,y)=(r.x+r.width/2,r.y+r.height/2);
+        if x<0 || y<0 || u32::try_from(x)?>=head.physical_width ||
+            u32::try_from(y)?>=head.physical_height ||
+            scene.windows().iter().filter(|other|other.visible).filter(|other|{
+                let r=other.rect;
+                r.x<=x && x<r.x+r.width && r.y<=y && y<r.y+r.height
+            }).count()!=1 {
+            return Err("retained survivor sample is occluded or outside scanout".into());
+        }
+        let at=((source.height/2)*source.width+source.width/2)*4;
+        let rgb=[source.data[at+2],source.data[at+1],source.data[at]];
+        let actual=sample_direct_gpu_pixel(renderer,x,y)?;
+        if !samples.insert(rgb) || !actual.into_iter().zip(rgb).all(|(a,b)|a.abs_diff(b)<=4) {
+            return Err(format!("retained survivor role {} sample mismatch: {actual:?} != {rgb:?}",window.id).into());
+        }
+    }
+    Ok(())
+}
+
 /// Select the surviving display from the previous confirmed geometry,
 /// then place the exact confirmed role pixels in its viewport. This
 /// creates a plan only; a later single-head paint must verify a new
@@ -753,7 +801,7 @@ fn stage_preview_withdrawal(
     last_confirmed:&RecoverableLogicalScene,
     last:FrameIdentity,
     receipt:&crate::native_atomic_output_test::LivePreviewWithdrawal,
-)->Result<crate::output_hotplug::RetainedPlacementRecovery,Box<dyn Error>> {
+)->Result<StagedPreviewWithdrawal,Box<dyn Error>> {
     use crate::output_hotplug::{OutputTopology,RetainedPlacementRecovery};
     let survivor=u32::from(receipt.survivor.connector);
     let withdrawn=u32::from(receipt.withdrawn.connector);
@@ -784,12 +832,91 @@ fn stage_preview_withdrawal(
         !roles.iter().zip(source.windows()).any(|(new,old)|new.rect!=old.rect) {
         return Err("preview withdrawal did not relocate the same visible roles and pixels".into());
     }
-    Ok(plan)
+    let mut layout=crate::output_scale::ScaledDesktopLayout::default();
+    layout.reconfigure_projected(vec![*head])
+        .map_err(|e|format!("preview withdrawal projection: {e:?}"))?;
+    Ok(StagedPreviewWithdrawal{plan,source,topology,layout,last})
+}
+
+/// Test the newly staged scene on the original owned survivor swapchain.
+/// The returned proof remains local to the fixture: do not publish output
+/// removal or ACK an additional Wayland frame merely from this repaint.
+fn repaint_preview_survivor(
+    card:&DrmDeviceFd,stage:StagedPreviewWithdrawal,
+    loss:&crate::native_atomic_output_test::LivePreviewWithdrawal,
+    swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    mut guard:impl FnMut()->Result<(),String>,
+    mut paint:impl FnMut(&RecoverableLogicalScene,ScanoutProjection,framebuffer::Handle)->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
+        verify_unchanged_scanout_epoch,NativeOutputTopology,ActiveOutputTiming};
+    let mut validate_loss=||->Result<(),String> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|e|e.to_string())?;
+        let missing=card.get_connector(loss.withdrawn.connector,false).map_err(|e|e.to_string())?;
+        let disabled=card.get_crtc(loss.withdrawn.crtc).map_err(|e|e.to_string())?;
+        if missing.state()!=connector::State::Disconnected ||
+            disabled.framebuffer().is_some() || disabled.mode().is_some() {
+            return Err("withdrawn route changed before the retained-scene repaint".into());
+        }
+        Ok(())
+    };
+    validate_loss()?;
+    let (outputs,timings)=inspect_stable_active_outputs_with_timings(card)?;
+    verify_unchanged_scanout_epoch(&NativeOutputTopology{active:vec![loss.survivor]},
+        &[ActiveOutputTiming{crtc:loss.survivor.crtc,mode:loss.restored_mode,position:(0,0)}],
+        &outputs,&timings)?;
+    let own=swapchains.iter().filter(|(id,_)|*id==loss.survivor.connector).copied().collect::<Vec<_>>();
+    let [(_,slots)]=own.as_slice() else { return Err("survivor lacks exactly one original swapchain".into()); };
+    let front=loss.survivor.original_fb;
+    let back=slots.iter().copied().find(|fb|*fb!=front).filter(|_|slots.contains(&front))
+        .ok_or("survivor front is not in the original swapchain")?;
+    let fronts=[(loss.survivor.connector,front)];
+    let StagedPreviewWithdrawal{plan,mut source,mut topology,layout,last}=stage;
+    let mut flips=NativeMultiOutputFlips::capture_qemu_preview_layout(card,&own,Some(&fronts),&layout)?;
+    let epoch=flips.presentation_epoch().ok_or("survivor dispatcher lost its own epoch")?;
+    let generation=last.generation.checked_add(1).ok_or("survivor repaint generation exhausted")?;
+    if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|mapping,fb,_|{
+        validate_loss()?;
+        if mapping.native_head().id!=u32::from(loss.survivor.connector) || fb!=back {
+            return Err("retained-scene repaint selected a foreign framebuffer".into());
+        }
+        paint(plan.candidate(),mapping,fb)?;
+        validate_loss()
+    })?!=1 {return Err("retained-scene recovery did not queue one real flip".into());}
+    let mut proof=plan.require_scanout(epoch,generation,[(u32::from(loss.survivor.connector),
+        loss.survivor.crtc,back)]).map_err(|e|format!("survivor scanout proof: {e:?}"))?;
+    let mut actual=None;
+    while !proof.ready() {
+        validate_loss()?;
+        flips.check_deadlines(Instant::now())?;
+        if !drm_readable(card)? {continue;}
+        for receipt in flips.receive_ready()? {
+            proof.observe(flips.presentation_epoch(),&receipt)
+                .map_err(|e|format!("survivor frame receipt: {e:?}"))?;
+            actual=Some(receipt);
+        }
+    }
+    validate_loss()?;
+    if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
+        return Err("retained scene never settled on the surviving scanout".into());
+    }
+    let presented=actual.ok_or("no verified retained-scene flip")?;
+    let placements=proof.publish(flips.presentation_epoch(),&mut topology,last.generation,&mut source)
+        .map_err(|e|format!("survivor local scene acquisition: {e:?}"))?;
+    if topology.layout().outputs().len()!=1 || placements.len()!=2 || source.windows().len()!=2 {
+        return Err("retained-scene proof did not keep both original roles".into());
+    }
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_REPAINTED survivor={} crtc={} old_fb={} fb={} source_sequence={} generation={} roles=2",
+        u32::from(presented.connector),u32::from(presented.crtc),u32::from(front),
+        u32::from(presented.framebuffer),last.sequence,presented.generation);
+    Ok(())
 }
 
 fn preflight_qemu_live_scene<'card>(
     card:&'card DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
     live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,half:Option<SoftwareRotationHead>,
+    mut repaint_survivor:Option<&mut RepaintPreviewSurvivor<'_>>,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<(LivePreviewEnd<'card>,(u16,u16)),Box<dyn Error>> {
     let roundtrip=input.is_some();
@@ -1080,9 +1207,16 @@ fn preflight_qemu_live_scene<'card>(
                     u32::from(withdrawal.survivor.connector),u32::from(withdrawal.withdrawn.connector),
                     withdrawal.restored_vblank);
                 match stage_preview_withdrawal(current,live,&last_scene,last,withdrawal) {
-                    Ok(plan)=>println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_STAGED survivor={} sequence={} generation={} roles={}",
-                        u32::from(withdrawal.survivor.connector),last.sequence,last.generation,
-                        plan.candidate().windows().len()),
+                    Ok(stage)=>{
+                        println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_STAGED survivor={} sequence={} generation={} roles={}",
+                            u32::from(withdrawal.survivor.connector),last.sequence,last.generation,
+                            stage.plan.candidate().windows().len());
+                        if let Some(repaint)=repaint_survivor.as_mut() {
+                            if let Err(reason)=repaint(stage,withdrawal,&mut guard) {
+                                eprintln!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REPAINT_FAILED={reason}");
+                            }
+                        }
+                    },
                     Err(reason)=>eprintln!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_STAGE_FAILED={reason}"),
                 }
             }
@@ -1408,7 +1542,8 @@ fn run_active_multi_shm(
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
         let mut draw=|candidate:&RecoverableLogicalScene,
-            projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>,black_boot:bool|->Result<(),String>{
+            projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>,black_boot:bool,
+            retained_samples:bool|->Result<(),String>{
             let output=projection.native_head();
             loop {
             let result=(||->Result<(),Box<dyn Error>>{
@@ -1448,6 +1583,11 @@ fn run_active_multi_shm(
                 }
                 frame.finish()?.wait()?;
                 if black_boot {verify_blackout_pixels(renderer,size.0,size.1,true)?;}
+                if retained_samples {
+                    sample_preview_survivor_roles(renderer,candidate,projection)?;
+                    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_BOTH_SOURCES_SAMPLED connector={} fb={}",
+                        output.id,u32::from(fb));
+                }
                 if let Some((sequence,role))=oracle {
                     let window=candidate.get(role).ok_or("missing client role for real scanout pixel check")?;
                     let rect=window.rect;
@@ -1558,7 +1698,7 @@ fn run_active_multi_shm(
         let mut black_fronts=crate::native_protected_scanout::QemuDualBlackProof::default();
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
-            draw(&scene,out,fb,None,black_boot_probe)?;
+            draw(&scene,out,fb,None,black_boot_probe,false)?;
             if black_boot_probe {
                 let connector=out.native_head().id;
                 let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
@@ -1671,7 +1811,7 @@ fn run_active_multi_shm(
                             failing=Some(id);
                             return Err(INJECTED.to_owned());
                         }
-                        draw(&scene,out,fb,None,false)?;
+                        draw(&scene,out,fb,None,false,false)?;
                         first=Some(id);
                         Ok(())
                     });
@@ -1732,7 +1872,7 @@ fn run_active_multi_shm(
                 let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
-                    &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false))?;
+                    &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false,false))?;
                 egl_retry_head.set(None);
                 loop {
                     guard()?;
@@ -1756,7 +1896,9 @@ fn run_active_multi_shm(
                 }
                 let (expired,(trial_width,trial_height))=preflight_qemu_live_scene(&card,flips.scaled_layout(),&scene,
                     preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity,admitted,rearm_after_keep}),
-                    &mode_lane,half,&mut guard)?;
+                    &mode_lane,half,Some(&mut |stage,loss,check|repaint_preview_survivor(
+                        &card,stage,loss,&swapchains,check,|scene,mapping,fb|
+                            draw(scene,mapping,fb,None,false,true))),&mut guard)?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT={trial_width}x{trial_height} outputs=2 test_only=1 fronts_preserved=1");
                 if let LivePreviewEnd::Adopted(kept)=expired {
                     adopted_session=Some(kept);
@@ -1776,7 +1918,7 @@ fn run_active_multi_shm(
                     for route in &topology.active {flips.invalidate_output(route.connector);}
                     if flips.render_projected_dirty_outputs(expired.last.generation,Duration::from_secs(3),|out,fb,_|{
                         guard()?;
-                        draw(&scene,out,fb,None,false)?;
+                        draw(&scene,out,fb,None,false,false)?;
                         guard()
                     })?!=2 {return Err("both heads did not queue the restored client scene".into());}
                     let mut restored_heads=std::collections::BTreeSet::new();
@@ -1855,7 +1997,7 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEPT_PREVIEW_AFTER={}",kept.state.last.sequence);
             let (outcome,_)=preflight_qemu_live_scene(&card,kept.state.flips.scaled_layout(),&kept.state.scene,
                 Some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:kept.state.last,
-                    admitted:Some(request),rearm_after_keep}),&mode_lane,kept.half,&mut guard)?;
+                    admitted:Some(request),rearm_after_keep}),&mode_lane,kept.half,None,&mut guard)?;
             match outcome {
                 LivePreviewEnd::Restored(restored)=>{
                     kept.repaint_restored(&card,restored.scene,restored.last,&mut guard)?;

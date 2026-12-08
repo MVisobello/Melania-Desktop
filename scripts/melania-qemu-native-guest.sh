@@ -2191,7 +2191,7 @@ run_native_xdg_multihead_shm_probe() (
               $4!~/^fb=[0-9]+$/ || $4==fb || $5!=removed ||
               $6!="size=1280x800" || $7!="refresh_millihz=74994" ||
               $8!~/^vblank=[0-9]+$/) exit 1
-          vblank=$8
+          vblank=$8; restored_fb=$4
         }
         /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY / {
           if (restored!=1 || ++typed!=1 || NF!=4 || $2!=connector ||
@@ -2201,7 +2201,17 @@ run_native_xdg_multihead_shm_probe() (
           if (typed!=1 || ++staged!=1 || NF!=5 || $2!=connector ||
               $3!="sequence=10" || $4!~/^generation=[1-9][0-9]*$/ || $5!="roles=2") exit 1
         }
-        END {if (pinned!=1 || tested!=1 || done!=1 || restored!=1 || typed!=1 || staged!=1) exit 1}
+        /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_BOTH_SOURCES_SAMPLED / {
+          if (staged!=1 || ++sampled!=1 || NF!=3 ||
+              substr($2,11)!=substr(connector,10) || $3!~/^fb=[0-9]+$/ || $3==restored_fb) exit 1
+          sampled_fb=$3
+        }
+        /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_REPAINTED / {
+          if (sampled!=1 || ++repainted!=1 || NF!=8 || $2!=connector || $3!=crtc ||
+              $4!="old_" restored_fb || $5!=sampled_fb ||
+              $6!="source_sequence=10" || $7!~/^generation=[1-9][0-9]*$/ || $8!="roles=2") exit 1
+        }
+        END {if (pinned!=1 || tested!=1 || done!=1 || restored!=1 || typed!=1 || staged!=1 || repainted!=1) exit 1}
       ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_survivor_restore_missing'
       report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
       return 0
