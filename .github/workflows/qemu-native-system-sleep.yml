@@ -57,6 +57,11 @@ jobs:
           - source: bridge
             image: forky
             wake: retained-dual-redraw
+          # The distinct fault-recovery probe does not publish DMA-BUF.
+          - source: bridge
+            image: forky
+            wake: retained-dual-redraw
+            fresh_import: enabled
           - source: logind
             image: forky
             wake: disabled
@@ -93,10 +98,11 @@ jobs:
           MELANIA_QEMU_SLEEP_SOURCE: ${{ matrix.source }}
           MELANIA_QEMU_SLEEP_IMAGE: ${{ matrix.image }}
           MELANIA_QEMU_SLEEP_AUTH: ${{ matrix.wake }}
+          MELANIA_QEMU_SLEEP_FRESH_IMPORT: ${{ matrix.fresh_import || 'disabled' }}
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake != 'disabled' && format('-{0}', matrix.wake) || '' }}-suspend-evidence
+          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake != 'disabled' && format('-{0}', matrix.wake) || '' }}${{ matrix.fresh_import == 'enabled' && '-fresh-import' || '' }}-suspend-evidence
           path: reports/qemu-system-sleep/
           if-no-files-found: warn

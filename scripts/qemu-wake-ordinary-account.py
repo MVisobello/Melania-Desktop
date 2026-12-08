@@ -80,7 +80,28 @@ def provision() -> None:
     useradd = ["/usr/sbin/useradd", "--no-create-home", "--shell", "/usr/sbin/nologin", ACCOUNT]
     subprocess.run(useradd, check=True, timeout=10)
     account = pwd.getpwnam(ACCOUNT)
+    gpu_acl = None
     try:
+        if os.environ.get("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT") == OPT_IN:
+            if (mode != "retained-dual-redraw"
+                    or (PAYLOAD / "sleep-image").read_text().strip() != "forky"
+                    or (PAYLOAD / "sleep-fresh-import").read_text().strip() != "enabled"):
+                raise RuntimeError("fresh import ACL requested outside the isolated guest lane")
+            card = Path("/dev/dri/card0")
+            driver_paths = [Path("/sys/class/drm/card0/device/driver")]
+            driver_paths.extend(Path("/sys/class/drm/card0/device").glob("virtio*/driver"))
+            if (not stat.S_ISCHR(card.lstat().st_mode)
+                    or not any(link.is_symlink() and link.resolve(strict=True).name == "virtio_gpu"
+                               for link in driver_paths)):
+                raise RuntimeError("fixture ACL requires the single expected virtio DRM card")
+            # Narrow to the ephemeral account and one disposable card; libseat
+            # continues to own the KMS lease. Normal guest lanes get no grant.
+            gpu_acl = subprocess.check_output(
+                ["/usr/bin/getfacl", "-p", "--", str(card)], timeout=5)
+            subprocess.run(
+                ["/usr/bin/setfacl", "-m", f"u:{account.pw_uid}:rw", "--", str(card)],
+                check=True, timeout=5)
+            print("MELANIA_QEMU_DUAL_FRESH_IMPORT_GUEST_ACL_ONLY=true", flush=True)
         # Keep the secret in guest memory and the private pipe only.
         secret = secrets.token_hex(32).encode("ascii")
         subprocess.run(["/usr/sbin/chpasswd"], input=ACCOUNT.encode() + b":" + secret + b"\n",
@@ -127,9 +148,19 @@ def provision() -> None:
         if result.returncode:
             raise SystemExit(result.returncode)
     finally:
-        subprocess.run(["/usr/sbin/userdel", ACCOUNT], check=True, timeout=10)
-        profile.unlink(missing_ok=True)
-        verifier.unlink(missing_ok=True)
+        try:
+            if gpu_acl is not None:
+                subprocess.run(["/usr/bin/setfacl", "--restore=-"],
+                               input=gpu_acl, check=True, timeout=5)
+                restored_acl = subprocess.check_output(
+                    ["/usr/bin/getfacl", "-p", "--", str(card)], timeout=5)
+                if restored_acl != gpu_acl:
+                    raise RuntimeError("fixture did not restore the original DRM ACL")
+                print("MELANIA_QEMU_DUAL_FRESH_IMPORT_GUEST_ACL_RESTORED=true", flush=True)
+        finally:
+            subprocess.run(["/usr/sbin/userdel", ACCOUNT], check=True, timeout=10)
+            profile.unlink(missing_ok=True)
+            verifier.unlink(missing_ok=True)
 
 if __name__ == "__main__":
     try:
