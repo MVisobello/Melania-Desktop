@@ -22,4 +22,7 @@ jobs:
           printf '#[path="%s/melania-native/src/qemu_ordinary_lock_gate.rs"]\nmod qemu_ordinary_lock_gate;\n' "$PWD" > "$RUNNER_TEMP/lock_gate.rs"
           rustc --test --edition=2021 -D warnings "$RUNNER_TEMP/lock_gate.rs" -o "$RUNNER_TEMP/lock-gate-test"
           "$RUNNER_TEMP/lock-gate-test"
+          printf '#[path="%s/melania-native/src/qemu_ordinary_lock_echo.rs"]\nmod qemu_ordinary_lock_echo;\n' "$PWD" > "$RUNNER_TEMP/lock_echo.rs"
+          rustc --test --edition=2021 -D warnings "$RUNNER_TEMP/lock_echo.rs" -o "$RUNNER_TEMP/lock-echo-test"
+          "$RUNNER_TEMP/lock-echo-test"
           python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v
