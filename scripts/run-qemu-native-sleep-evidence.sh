@@ -427,6 +427,9 @@ PACKAGES
   if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
     printf '%s\n' '  - gcc' '  - libc6-dev' '  - libpam0g-dev' >> user-data
   fi
+  if [[ "$fresh_import" == enabled ]]; then
+    printf '%s\n' '  - acl' >> user-data
+  fi
 fi
 cat >> user-data <<'USER'
 runcmd:
@@ -522,10 +525,12 @@ if [[ "$sleep_auth" == retained-dual* ]]; then
 fi
 if [[ "$fresh_import" == enabled ]]; then
   awk '
+    /^MELANIA_QEMU_DUAL_FRESH_IMPORT_GUEST_ACL_ONLY=true$/ { grant=NR }
+    /^MELANIA_QEMU_DUAL_FRESH_IMPORT_GUEST_ACL_RESTORED=true$/ { restored=NR }
     /^MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1$/ { callback=NR }
     /^MELANIA_NATIVE_DUAL_WAKE_LOCAL_DMABUF_IMPORT=true formats=[1-9][0-9]*$/ { imports++; import_line=NR }
     /^MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true$/ { revoked=NR }
-    END { exit !(callback && imports==1 && callback<import_line && import_line<revoked) }
+    END { exit !(grant && grant<callback && imports==1 && callback<import_line && import_line<revoked && revoked<restored) }
   ' "$report/serial.normalized.log" ||
     { echo "Missing or out-of-order local DMA-BUF import after replay" >&2; exit 1; }
 else
