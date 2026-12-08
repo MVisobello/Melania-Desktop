@@ -7194,6 +7194,7 @@ fn probe_qemu_authenticated_wake_redraw(
     state:&mut BridgeState,display:&mut Display<BridgeState>,role:WlSurface,
     retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,
     redraw:&mut melania_native::native_gbm_scanout::QemuWakeRedraw<'_>,
+    count:u32, capture_byte:u8, capture_stage:&str,
 )->Result<(),Box<dyn Error>> {
     let (id,_) = retained.iter().find(|(_,candidate)|candidate==&role)
         .ok_or("post-wake input target is no longer retained")?;
@@ -7208,7 +7209,6 @@ fn probe_qemu_authenticated_wake_redraw(
     }
     state.qemu_wake_frame=Some(QemuWakeFrameSlot{role,size:(rect.width,rect.height),
         frame:None,failed:false});
-    use melania_native::native_gbm_scanout::QEMU_AUTH_WAKE_STREAM_FRAMES;
     let started=Instant::now();
     let result=(||->Result<(),Box<dyn Error>>{
         let mut completed=0u32;
@@ -7221,8 +7221,8 @@ fn probe_qemu_authenticated_wake_redraw(
             if slot.failed || !slot.role.is_alive() {return Err("unexpected wake redraw request".into());}
             if let Some(frame)=slot.frame.take() {
                 if !ready(state) {return Err("seat lost before scoped wake redraw".into());}
-                let stage=format!("AUTH_REDRAW_{}",completed+1);
-                redraw(*id,frame.pixels,&mut ||wait_for_qemu_wake_capture(b'R',&stage))?;
+                let stage=format!("{capture_stage}_{}",completed+1);
+                redraw(*id,frame.pixels,&mut ||wait_for_qemu_wake_capture(capture_byte,&stage))?;
                 if !ready(state) {return Err("seat lost before wake callback".into());}
                 frame.buffer.release();
                 frame.callback.done(started.elapsed().as_millis() as u32);
@@ -7230,7 +7230,7 @@ fn probe_qemu_authenticated_wake_redraw(
                 completed+=1;
                 println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE={completed}");
                 std::io::stdout().flush()?;
-                if completed==QEMU_AUTH_WAKE_STREAM_FRAMES {return Ok(());}
+                if completed==count {return Ok(());}
             }
             std::thread::park_timeout(Duration::from_millis(10));
         }
@@ -7878,6 +7878,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_replay=>true,
         _=>return Err("dual wake input requires separately opted-in authenticated replay".into()),
+    };
+    let qemu_dual_redraw=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_input=>true,
+        _=>return Err("dual wake redraw requires the isolated right-role input proof".into()),
     };
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
@@ -8646,7 +8651,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 } else {Ok(None)},
                                 qemu_dual_replay.then(||melania_native::native_gbm_scanout::QemuDualWakeReplay{
                                     scene:plan,cache:&recovery,live:&live,
-                                    observe:Box::new(|eligible|{
+                                    observe:Box::new(|eligible,redraw|{
                                         wait_for_qemu_wake_capture(b'S',"DUAL_SCENE")?;
                                         if qemu_dual_input {
                                             let target=probe_qemu_authenticated_wake_input(
@@ -8657,6 +8662,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                                 return Err("scoped dual wake input lost the right retained role".into());
                                             }
                                             println!("MELANIA_NATIVE_DUAL_SLEEP_REPLAY_RIGHT_INPUT=true");
+                                            if qemu_dual_redraw {
+                                                probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
+                                                    &roles,eligible,redraw,1,b'T',"DUAL_REDRAW")?;
+                                            }
                                         }
                                         Ok(())
                                     }),
@@ -8701,7 +8710,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                         let target=probe_qemu_authenticated_wake_input(resume_input_context.clone(),
                                             &mut state,&mut display,&roles,&eligible,None)?;
                                         probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
-                                            &roles,eligible,redraw)?;
+                                            &roles,eligible,redraw,
+                                            melania_native::native_gbm_scanout::QEMU_AUTH_WAKE_STREAM_FRAMES,b'R',"AUTH_REDRAW")?;
                                     }
                                     Ok(())
                                 },

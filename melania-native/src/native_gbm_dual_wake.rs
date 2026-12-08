@@ -13,7 +13,8 @@ pub struct QemuDualWakeReplay<'a> {
     pub scene:crate::retained_gpu_layout::ConfirmedShmReplay,
     pub cache:&'a crate::retained_gpu_layout::SharedShmRecovery,
     pub live:&'a crate::retained_gpu_layout::RetainedGpuLayout,
-    pub observe: Box<dyn FnOnce(&dyn Fn()->bool)->Result<(),Box<dyn Error>>+'a>,
+    pub observe: Box<dyn FnOnce(&dyn Fn()->bool,&mut QemuWakeRedraw<'_>)
+        ->Result<(),Box<dyn Error>>+'a>,
 }
 
 pub fn qemu_protect_dual_after_system_sleep(
@@ -295,10 +296,16 @@ fn render_black_cohort(
                         i+1,u32::from(route.connector),u32::from(route.crtc),
                         u32::from(route.original_fb),u32::from(pending));
                 }
+                let redrawn=std::cell::Cell::new(None::<(connector::Handle,framebuffer::Handle)>);
                 let verify_replay=||->Result<(),Box<dyn Error>> {
                     guard.borrow_mut()()?;
                     let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
-                    verify_unchanged_scanout_epoch(&expected,&black_modes,&live,&modes)?;
+                    let mut fronts=expected.clone();
+                    if let Some((connector,front))=redrawn.get() {
+                        fronts.active.iter_mut().find(|r|r.connector==connector)
+                            .ok_or("lost authenticated redraw route")?.original_fb=front;
+                    }
+                    verify_unchanged_scanout_epoch(&fronts,&black_modes,&live,&modes)?;
                     guard.borrow_mut()()?;
                     Ok(())
                 };
@@ -307,7 +314,86 @@ fn render_black_cohort(
                     gate.allows_ordinary_input() || !revoked.permanently_revoked() {
                     return Err("scoped probe lacks both authenticated fronts or lost its revoked guard".into());
                 }
-                (replay.observe)(&||verify_replay().is_ok())?;
+                let eligible=||verify_replay().is_ok() &&
+                    gate.permits_replayed_input(&local,true,generation) &&
+                    !gate.allows_ordinary_input() && revoked.permanently_revoked();
+                let mut redraw=|slot,pixels:crate::owned_shm::RetainedShmPixels,
+                                capture:&mut dyn FnMut()->Result<(),Box<dyn Error>>|
+                    ->Result<(),Box<dyn Error>> {
+                    use rustix::event::{poll,PollFd,PollFlags};
+                    if redrawn.get().is_some() || slot!=2 || !eligible() {
+                        return Err("dual wake permits only one scoped right-role frame".into());
+                    }
+                    let right=*outputs.iter().max_by_key(|head|head.logical_x)
+                        .ok_or("dual redraw requires the right output")?;
+                    let previous=snapshot.get(slot).filter(|window|window.visible)
+                        .ok_or("dual redraw lost its retained right window")?;
+                    let rect=previous.rect;
+                    let width=u32::try_from(rect.width)?;
+                    let height=u32::try_from(rect.height)?;
+                    let mapping=right.logical_rect().ok_or("right output has no valid geometry")?;
+                    if !mapping.contains(rect.x.into(),rect.y.into()) ||
+                        !mapping.contains(f64::from(rect.x)+f64::from(width)-1.0,
+                            f64::from(rect.y)+f64::from(height)-1.0) ||
+                        outputs.iter().any(|head|head.id!=right.id &&
+                            head.physical_damage(rect.x,rect.y,width,height).is_some()) {
+                        return Err("dual redraw must fit only within the right retained scanout".into());
+                    }
+                    let route=expected.active.iter().find(|r|u32::from(r.connector)==right.id)
+                        .ok_or("right output lost its verified DRM route")?;
+                    let (_,slots)=swapchains.iter().find(|(id,_)|*id==route.connector)
+                        .ok_or("right redraw has no owned swapchain")?;
+                    if !slots.contains(&route.original_fb) ||
+                        !router.ready_for_first_wake_flip(route.crtc) {
+                        return Err("right redraw has a foreign front or busy event route".into());
+                    }
+                    let pending=*slots.iter().find(|&&fb|fb!=route.original_fb)
+                        .ok_or("right redraw lacks an owned inactive buffer")?;
+                    let (_,buffer,_)=buffers.iter_mut().find(|(fb,_,_)|*fb==pending)
+                        .ok_or("missing owned redraw DMA buffer")?;
+                    let update=pixels.into_owned_pixels();
+                    let old=previous.pixels();
+                    if (update.width,update.height,update.alpha)!=(old.width,old.height,old.alpha) ||
+                        update.data==old.data {
+                        return Err("dual redraw did not replace the exact retained shape with changed pixels".into());
+                    }
+                    let mut next=snapshot.clone();
+                    next.upsert(slot,rect,update)?;
+                    let changed=next.get(slot).ok_or("right redraw lost its staged SHM backing")?;
+                    let replacement=import_recovered_window_texture(&mut renderer,changed)?;
+                    let scene=next.windows().iter().map(|w|{
+                        let texture=if w.id==slot { &replacement } else {
+                            textures.get(&w.id).ok_or("left retained texture missing during right redraw")?
+                        };
+                        Ok::<_,&str>(LogicalGpuWindow{texture,x:w.rect.x,y:w.rect.y,
+                            width:w.rect.width as u32,height:w.rect.height as u32})
+                    }).collect::<Result<Vec<_>,_>>()?;
+                    {
+                        let size=(i32::from(route.width),i32::from(route.height));
+                        let mut target=renderer.bind(buffer)?;
+                        let mut draw=renderer.render(&mut target,size.into(),Transform::Normal)?;
+                        draw.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),
+                            &[Rectangle::from_size(size.into())])?;
+                        draw_logical_output_scene(&mut draw,right,&scene)?;
+                        draw.finish()?.wait()?;
+                    }
+                    if !eligible() || poll(&mut [PollFd::new(card,PollFlags::IN)],0)?!=0 {
+                        return Err("right redraw lost the authenticated cohort or quiet event queue".into());
+                    }
+                    card.page_flip(route.crtc,pending,PageFlipFlags::EVENT,None)?;
+                    router.arm_flip(route.crtc)?;
+                    let vblank=crate::native_drm_flip::wait_for_kms_page_flip_routed(
+                        card,route.crtc,Duration::from_secs(2),&mut router)?;
+                    redrawn.set(Some((route.connector,pending)));
+                    verify_replay()?;
+                    println!("MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector={} crtc={} old_fb={} fb={} vblank={vblank}",
+                        u32::from(route.connector),u32::from(route.crtc),
+                        u32::from(route.original_fb),u32::from(pending));
+                    capture()?;
+                    verify_replay()?;
+                    Ok(())
+                };
+                (replay.observe)(&eligible,&mut redraw)?;
                 verify_replay()?;
                 gate.fail_closed();
                 if gate.permits_replayed_input(&local,true,generation) || gate.allows_ordinary_input() {
