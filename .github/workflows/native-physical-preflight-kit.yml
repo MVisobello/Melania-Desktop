@@ -1,0 +1,90 @@
+name: Melania read-only physical preflight kit
+on:
+  pull_request:
+    paths:
+      - .github/workflows/native-physical-preflight-kit.yml
+      - docs/NATIVE-PHYSICAL-PREFLIGHT-KIT.md
+      - scripts/melania-native-physical-preflight.sh
+      - tests/test_native_physical_preflight_kit.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    timeout-minutes: 30
+    steps:
+      - name: Install Debian 12 build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential binutils pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and verify the non-presenting kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --package melania-native --bin melania-native
+          mkdir -p kit/scripts kit/target/debug
+          install -m 755 target/debug/melania-native kit/target/debug/melania-native
+          strip --strip-debug kit/target/debug/melania-native
+          install -m 755 scripts/melania-native-physical-preflight.sh kit/scripts/
+          install -m 644 docs/NATIVE-PHYSICAL-PREFLIGHT-KIT.md kit/README.md
+          # Inside the build container the checked-out worktree is owned
+          # by the runner. Trust only that path, only for this invocation.
+          git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD > kit/COMMIT
+          test "$(cat kit/COMMIT)" = "$GITHUB_SHA"
+          (
+            cd kit
+            bash -n scripts/melania-native-physical-preflight.sh
+            LC_ALL=C ldd target/debug/melania-native > DEBIAN12-LDD.txt
+            ! grep -F 'not found' DEBIAN12-LDD.txt
+            target/debug/melania-native --capabilities > CAPABILITIES.txt
+            grep -Fx 'NATIVE_SESSION_READY=false' CAPABILITIES.txt
+            sha256sum COMMIT README.md CAPABILITIES.txt DEBIAN12-LDD.txt scripts/melania-native-physical-preflight.sh target/debug/melania-native > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          tar -czf melania-physical-preflight-amd64.tar.gz -C kit COMMIT README.md CAPABILITIES.txt DEBIAN12-LDD.txt SHA256SUMS scripts target
+          sha256sum melania-physical-preflight-amd64.tar.gz > ARCHIVE-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melania-native-physical-preflight-amd64
+          path: |
+            melania-physical-preflight-amd64.tar.gz
+            ARCHIVE-SHA256SUMS
+          if-no-files-found: error
+  check-ubuntu-runtime:
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: melania-native-physical-preflight-amd64
+      - name: Verify the Debian build on the Mint 22 Ubuntu base
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-server0 libxkbcommon0 libegl1 libgles2 libudev1 libseat1 libdrm2 libgbm1 libinput10
+          sha256sum -c ARCHIVE-SHA256SUMS
+          mkdir kit
+          tar -xzf melania-physical-preflight-amd64.tar.gz -C kit
+          cd kit
+          test "$(cat COMMIT)" = "$GITHUB_SHA"
+          sha256sum -c SHA256SUMS
+          LC_ALL=C ldd target/debug/melania-native > /tmp/melania-physical-kit-ldd
+          ! grep -F 'not found' /tmp/melania-physical-kit-ldd
+          target/debug/melania-native --capabilities | grep -Fx 'NATIVE_SESSION_READY=false'
+          code=0
+          env -i PATH=/usr/bin:/bin HOME="$HOME" MELANIA_NATIVE_PHYSICAL_ACK=READ_ONLY_HARDWARE_PREFLIGHT \
+            MELANIA_NATIVE_PHYSICAL_REPORT_DIR="$RUNNER_TEMP/should-not-exist" \
+            bash scripts/melania-native-physical-preflight.sh </dev/null > /tmp/melania-preflight-blocked.log 2>&1 || code=$?
+          test "$code" -eq 78
+          grep -F 'dedicated /dev/ttyN required' /tmp/melania-preflight-blocked.log
+          grep -Fx 'NATIVE_SESSION_READY=false' /tmp/melania-preflight-blocked.log
+          test ! -e "$RUNNER_TEMP/should-not-exist"
+          echo MELANIA_PHYSICAL_PREFLIGHT_KIT_RUNTIME_ONLY_PASS=true
