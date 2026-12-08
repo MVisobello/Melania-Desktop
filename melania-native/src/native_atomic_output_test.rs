@@ -675,6 +675,54 @@ fn observe_preview_connector_loss(
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REAL_DETACH survivor={} crtc={} fb={} removed={}",
         u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
         u32::from(gone.connector));
+    // Only the surviving route may change from the candidate to its
+    // previously confirmed exact mode. The pair-wide baseline still
+    // cannot be restored, and this is not a Wayland handoff.
+    let stable=pinned.topology.active.iter().find(|r|r.connector==survivor.connector &&
+        r.crtc==survivor.crtc && r.original_encoder==survivor.original_encoder)
+        .ok_or("no previous survivor route in the pinned preview baseline")?;
+    let old=pinned.timings.iter().find(|t|t.crtc==stable.crtc)
+        .ok_or("no previous survivor mode in the pinned preview baseline")?;
+    let candidate_timing=timings.iter().find(|t|t.crtc==survivor.crtc)
+        .ok_or("no current survivor preview timing")?;
+    if stable.original_fb==survivor.original_fb || old.mode==candidate_timing.mode ||
+        old.position!=(0,0) || old.mode.size()!=(stable.width,stable.height) ||
+        read_orientation(card,*survivor)?!=crate::native_mode_preview::OutputOrientation::Normal ||
+        !card.get_connector(stable.connector,false)?.modes().contains(&old.mode) {
+        return Err("preview survivor has no distinct restorable previous timing".into());
+    }
+    let guard_loss=||->Result<(),String> {
+        crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|e|e.to_string())?;
+        pinned.check_inventory(card).map_err(|e|e.to_string())?;
+        let absent=card.get_connector(gone.connector,false).map_err(|e|e.to_string())?;
+        let disabled=card.get_crtc(gone.crtc).map_err(|e|e.to_string())?;
+        if absent.state()!=connector::State::Disconnected ||
+            disabled.framebuffer().is_some() || disabled.mode().is_some() ||
+            get_property(card,gone.connector,b"CRTC_ID").map_err(|e|e.to_string())?.1!=0 ||
+            get_property(card,gone.crtc,b"ACTIVE").map_err(|e|e.to_string())?.1!=0 ||
+            get_property(card,gone.crtc,b"MODE_ID").map_err(|e|e.to_string())?.1!=0 ||
+            get_property(card,*plane,b"CRTC_ID").map_err(|e|e.to_string())?.1!=0 ||
+            get_property(card,*plane,b"FB_ID").map_err(|e|e.to_string())?.1!=0 {
+            return Err("withdrawn scanout changed during survivor rollback".into());
+        }
+        Ok(())
+    };
+    if read()?!=settled {return Err("preview survivor changed before rollback".into());}
+    let vblank=apply_qemu_mode(card,ActiveTarget{route:*survivor,owned_framebuffer:stable.original_fb},
+        old.mode,guard_loss)?;
+    guard_loss()?;
+    let (observed,observed_timings)=inspect_stable_active_outputs_with_timings(card)?;
+    native_output_topology::verify_unchanged_scanout_epoch(
+        &native_output_topology::NativeOutputTopology{active:vec![*stable]},
+        std::slice::from_ref(old),&observed,&observed_timings)?;
+    if read_orientation(card,*stable)?!=crate::native_mode_preview::OutputOrientation::Normal {
+        return Err("survivor rollback changed the pinned KMS orientation".into());
+    }
+    guard_loss()?;
+    let key=crate::outputs::exact_mode_key(&old.mode).ok_or("invalid restored timing label")?;
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SURVIVOR_RESTORED survivor={} crtc={} fb={} removed={} size={}x{} refresh_millihz={} vblank={}",
+        u32::from(stable.connector),u32::from(stable.crtc),u32::from(stable.original_fb),
+        u32::from(gone.connector),key.width,key.height,key.refresh_millihz,vblank);
     Ok(())
 }
 

@@ -2186,8 +2186,14 @@ run_native_xdg_multihead_shm_probe() (
         /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REAL_DETACH / {
           if (tested!=1 || ++done!=1 || $2!=connector || $3!=crtc || $4!=fb || $5!=removed) exit 1
         }
-        END {if (pinned!=1 || tested!=1 || done!=1) exit 1}
-      ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_unchanged_survivor_missing'
+        /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SURVIVOR_RESTORED / {
+          if (done!=1 || ++restored!=1 || NF!=8 || $2!=connector || $3!=crtc ||
+              $4!~/^fb=[0-9]+$/ || $4==fb || $5!=removed ||
+              $6!="size=1280x800" || $7!="refresh_millihz=74994" ||
+              $8!~/^vblank=[0-9]+$/) exit 1
+        }
+        END {if (pinned!=1 || tested!=1 || done!=1 || restored!=1) exit 1}
+      ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_survivor_restore_missing'
       report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
       return 0
     fi
