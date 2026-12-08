@@ -67,7 +67,7 @@ jobs:
           sha256sum Cargo.lock | tee reports/qemu-system-sleep/lock-sha.txt
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-two-windows
           sha256sum -c reports/qemu-system-sleep/lock-sha.txt
-      - name: Disposable real S3, preserved SHM redraw, scoped new protocol object only
+      - name: Same retained Wayland peer presents GPU frames before and after authenticated S3
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-system-sleep
@@ -76,9 +76,10 @@ jobs:
           MELANIA_QEMU_SLEEP_AUTH: retained-dual-redraw
           MELANIA_QEMU_SLEEP_FRESH_IMPORT: enabled
           MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL: enabled
+          MELANIA_QEMU_SLEEP_PRE_DMA: enabled
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: isolated-dual-wake-same-client-protocol-only
+          name: isolated-dual-wake-same-client-dmabuf-before-after
           path: reports/qemu-system-sleep/

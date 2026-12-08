@@ -361,7 +361,7 @@ def probe_authenticated_usb(qmp_path: Path, serial: Path, *, dual: bool = False)
           "MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
 
 
-def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False) -> None:
+def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False, pre_dma: bool = False) -> None:
     if index not in (0, 1):
         raise ValueError("unrecognized retained replay output")
     width, height = ((1280, 800), (1024, 768))[index]
@@ -376,8 +376,11 @@ def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False) ->
     center, rgb = (((340, 232), (47, 71, 68)), ((838, 302), (64, 102, 111)))[index]
     if redraw and index == 1:
         rgb = (211, 93, 167)
+    if pre_dma and index == 1:
+        rgb = (222, 143, 45)
     x, y = center
-    samples = ((20, 20, (27, 33, 58)), (x, y, rgb),
+    background = (20, 31, 46) if pre_dma else (27, 33, 58)
+    samples = ((20, 20, background), (x, y, rgb),
                (x - 100, y - 70, rgb), (x + 100, y + 70, rgb))
     for x, y, expected in samples:
         offset = 3 * (width * y + x)
@@ -388,7 +391,7 @@ def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False) ->
 
 def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path,
                            *, second: Path | None = None, replay: bool = False,
-                           unchanged_left: Path | None = None) -> None:
+                           unchanged_left: Path | None = None, pre_dma: bool = False) -> None:
     redraw = unchanged_left is not None
     if redraw and (not replay or unchanged_left in (output, second)):
         raise ValueError("dual redraw requires independent earlier left-front evidence")
@@ -396,8 +399,8 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
         raise ValueError("dual retained replay requires two captured heads")
     if second is not None and second == output:
         raise ValueError("dual protected heads must use separate evidence files")
-    stage = ("DUAL_REDRAW_1" if redraw else "DUAL_SCENE") if replay else (
-        "DUAL_BLACKOUT" if second is not None else "BLACKOUT")
+    stage = "PRE_DMA" if pre_dma else (("DUAL_REDRAW_1" if redraw else "DUAL_SCENE") if replay else (
+        "DUAL_BLACKOUT" if second is not None else "BLACKOUT"))
     awaiting = f"MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true"
     confirmed = f"MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true"
     restored = ("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true"
@@ -430,7 +433,7 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
                 })
                 data = filename.read_bytes()
                 if replay:
-                    require_dual_replay_ppm(data, index, redraw=redraw)
+                    require_dual_replay_ppm(data, index, redraw=redraw, pre_dma=pre_dma)
                     if redraw and index == 0 and data != unchanged_left.read_bytes():
                         raise ValueError("unaffected left front differs from the independent restored image")
                 else:
@@ -443,7 +446,7 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(2)
         conn.connect(str(barrier))
-        conn.sendall((b"T" if redraw else b"S") if replay else (b"D" if second is not None else b"B"))
+        conn.sendall(b"P" if pre_dma else ((b"T" if redraw else b"S") if replay else (b"D" if second is not None else b"B")))
         ack_deadline = time.monotonic() + 4
         while time.monotonic() < ack_deadline:
             if confirmed in serial.read_text(errors="replace").splitlines():
@@ -451,7 +454,9 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
             time.sleep(0.08)
         else:
             raise TimeoutError("guest did not acknowledge the protected screenshot")
-    if replay:
+    if pre_dma:
+        print("MELANIA_QEMU_PRE_DMA_CRTC_WINDOWS_VERIFIED=true", flush=True)
+    elif replay:
         print("MELANIA_QEMU_DUAL_REDRAW_CRTC_WINDOWS_VERIFIED=true" if redraw else
               "MELANIA_QEMU_DUAL_REPLAY_CRTC_WINDOWS_VERIFIED=true", flush=True)
     else:
@@ -473,6 +478,7 @@ def main() -> None:
     parser.add_argument("--require-dual-replay", action="store_true")
     parser.add_argument("--require-dual-input", action="store_true")
     parser.add_argument("--require-dual-redraw", action="store_true")
+    parser.add_argument("--require-pre-dma", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
@@ -489,6 +495,8 @@ def main() -> None:
         parser.error("dual USB input requires both independently captured retained windows")
     if args.require_dual_redraw and not args.require_dual_input:
         parser.error("dual Wayland redraw requires the exact retained USB-input target")
+    if args.require_pre_dma and not args.require_dual_redraw:
+        parser.error("pre-S3 DMA-BUF belongs only to the scoped dual redraw")
     needs_screens = args.require_bridge or args.require_dual_retained
     if ((args.screen_socket is not None) != needs_screens or
             (args.screen_report is not None) != needs_screens):
@@ -514,12 +522,22 @@ def main() -> None:
 
     # Wait for the guest's opt-in and for the hypervisor to observe
     # actual hardware suspend. Never substitute QMP stop/cont for that.
+    saw_pre_dma = False
     while time.monotonic() < deadline:
         lines = args.serial.read_text(errors="replace").splitlines()
         if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=", "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT="))
                for line in lines):
             raise RuntimeError("guest ended before confirmed ACPI S3")
+        if args.require_pre_dma and not saw_pre_dma and "MELANIA_NATIVE_SLEEP_PRE_DMA_AWAITING_QMP=true" in lines:
+            if state() != "running":
+                raise RuntimeError("pre-S3 DMA-BUF observer missed the live run")
+            capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
+                args.screen_report / "pre-dma-0.ppm", second=args.screen_report / "pre-dma-1.ppm",
+                replay=True, pre_dma=True)
+            saw_pre_dma = True
         if "MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true" in lines and state() == "suspended":
+            if args.require_pre_dma and not saw_pre_dma:
+                raise RuntimeError("S3 began before independently verified initial DMA-BUF scanout")
             break
         time.sleep(0.15)
     else:

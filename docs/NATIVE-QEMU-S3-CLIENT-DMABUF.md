@@ -31,6 +31,20 @@ remains available as the earlier commit `57654999` and is not sufficient
 for this marker. The generic synthetic oracle below is separate;
 this lane's executable acceptance lives in the Forky sleep runner.
 
+## Opt-in pre-S3 client evidence
+
+`MELANIA_QEMU_SLEEP_PRE_DMA=enabled` additionally asks that same original
+client to commit a different GPU-backed buffer before entering S3. Only
+the pinned right surface may submit it, in the existing live presenter
+lease and at its retained dimensions. The KMS worker directly samples
+the DMA-BUF planes, checks one right-only routed event and exact readback,
+then holds the front for private QMP capture. It deliberately repaints the
+original SHM recovery backing and retires the pre-sleep GPU resources.
+The three distinguishable right frames are pre-S3 GPU, restored SHM, and
+post-S3 GPU. This is same-connection resume with new buffers, not retention
+of an old GPU allocation, a continuously displayed image through sleep,
+or a claim about a production seat.
+
 ## Wire and render seam (base a32139c7)
 
 1. Include the helper in `qemu-continuous-two-windows.rs` with
