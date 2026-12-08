@@ -83,6 +83,9 @@ def guest_receipt_complete(
             r"MELANIA_NATIVE_SLEEP_KERNEL_GAP_NS=([0-9]+)",
             r"MELANIA_NATIVE_DUAL_SLEEP_RETAINED_SCENE_VERIFIED=2",
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_COVERAGE=true",
+            r"MELANIA_NATIVE_SLEEP_DUAL_BLACKOUT_AWAITING_QMP=true",
+            r"MELANIA_NATIVE_SLEEP_DUAL_BLACKOUT_QMP_CAPTURE_CONFIRMED=true",
+            r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_POST_CAPTURE_VERIFIED=true",
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true",
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_BASELINE_RESTORED=true",
@@ -150,12 +153,13 @@ def wait_for_guest_receipt(
     raise TimeoutError("no complete guest suspend receipt after wake")
 
 
-def require_all_black_ppm(data: bytes) -> None:
-    header = re.match(rb"P6\s+(1280)\s+(800)\s+255\s", data)
-    if not header:
-        raise ValueError("QMP protected scanout is not a 1280x800 PPM")
+def require_all_black_ppm(data: bytes, size: tuple[int, int] = (1280, 800)) -> None:
+    width, height = size
+    header = re.match(rb"P6\s+([0-9]{1,5})\s+([0-9]{1,5})\s+255\s", data)
+    if not header or tuple(map(int, header.groups())) != size:
+        raise ValueError(f"QMP protected scanout is not a {width}x{height} PPM")
     pixels = memoryview(data)[header.end():]
-    if len(pixels) != 1280 * 800 * 3 or any(pixels):
+    if len(pixels) != width * height * 3 or any(pixels):
         raise ValueError("QMP protected scanout has missing or non-black visible pixels")
 
 
@@ -312,16 +316,24 @@ def probe_authenticated_usb(qmp_path: Path, serial: Path) -> None:
     print("MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
 
 
-def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path) -> None:
+def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path,
+                           *, second: Path | None = None) -> None:
+    if second is not None and second == output:
+        raise ValueError("dual protected heads must use separate evidence files")
+    stage = "DUAL_BLACKOUT" if second is not None else "BLACKOUT"
+    awaiting = f"MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true"
+    confirmed = f"MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true"
+    restored = ("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true"
+                if second is not None else "MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true")
     deadline = time.monotonic() + 16
     while time.monotonic() < deadline:
         lines = serial.read_text(errors="replace").splitlines()
         if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=",
                                 "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=")) for line in lines):
             raise RuntimeError("guest ended before independent protected scanout capture")
-        if "MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true" in lines:
+        if restored in lines:
             raise RuntimeError("QMP capture missed the protected scanout")
-        if "MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true" in lines:
+        if awaiting in lines:
             break
         time.sleep(0.10)
     else:
@@ -330,12 +342,16 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
     # or a splash cannot silently replace the protected image in this test.
     if barrier.parent != qmp_path.parent or not barrier.is_socket():
         raise RuntimeError("missing private protected capture barrier socket")
+    heads = [(0, output, (1280, 800))]
+    if second is not None:
+        heads.append((1, second, (1024, 768)))
     for attempt in range(10):
-        qmp(qmp_path, "screendump", {
-            "filename": str(output), "format": "ppm", "device": "sleep-gpu", "head": 0,
-        })
         try:
-            require_all_black_ppm(output.read_bytes())
+            for index, filename, size in heads:
+                qmp(qmp_path, "screendump", {
+                    "filename": str(filename), "format": "ppm", "device": "sleep-gpu", "head": index,
+                })
+                require_all_black_ppm(filename.read_bytes(), size)
             break
         except ValueError:
             if attempt == 9:
@@ -344,17 +360,16 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(2)
         conn.connect(str(barrier))
-        conn.sendall(b"B")
+        conn.sendall(b"D" if second is not None else b"B")
         ack_deadline = time.monotonic() + 4
         while time.monotonic() < ack_deadline:
-            if "MELANIA_NATIVE_SLEEP_BLACKOUT_QMP_CAPTURE_CONFIRMED=true" in serial.read_text(
-                errors="replace"
-            ).splitlines():
+            if confirmed in serial.read_text(errors="replace").splitlines():
                 break
             time.sleep(0.08)
         else:
             raise TimeoutError("guest did not acknowledge the protected screenshot")
-    print("MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true", flush=True)
+    print("MELANIA_QEMU_DUAL_PROTECTED_CRTC_QMP_ALL_BLACK=true" if second is not None else
+          "MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true", flush=True)
 
 
 def main() -> None:
@@ -375,7 +390,9 @@ def main() -> None:
         parser.error("USB wake proof requires authenticated scanout")
     if args.require_authenticated and not args.require_bridge:
         parser.error("authenticated proof requires the screen bridge")
-    if args.require_bridge != (args.screen_socket is not None and args.screen_report is not None):
+    needs_screens = args.require_bridge or args.require_dual_retained
+    if ((args.screen_socket is not None) != needs_screens or
+            (args.screen_report is not None) != needs_screens):
         parser.error("bridge proof requires both protected screenshot flags")
     if os.environ.get("MELANIA_QEMU_NATIVE_VM") != "YES_DISPOSABLE_QEMU":
         parser.error("disposable QEMU opt-in required")
@@ -432,6 +449,10 @@ def main() -> None:
     if args.require_bridge:
         capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
                                args.screen_report.resolve() / "protected-wake.ppm")
+    if args.require_dual_retained:
+        capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
+                               args.screen_report.resolve() / "dual-protected-wake-0.ppm",
+                               second=args.screen_report.resolve() / "dual-protected-wake-1.ppm")
     if args.require_authenticated:
         capture_authenticated_crtc(args.qmp,args.serial,args.screen_socket,
                                    args.screen_report.resolve() / "authenticated-wake.ppm")

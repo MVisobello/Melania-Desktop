@@ -107,7 +107,7 @@ if [[ "$source_mode" == bridge || "$guest_image" == forky ]]; then
   vm_options+=(-device virtio-serial-pci,id=sleep-proof-bus
                -chardev "socket,id=sleep-proof,path=$screen_socket,server=on,wait=off"
                -device virtserialport,bus=sleep-proof-bus.0,chardev=sleep-proof,name=org.melania.qemu.sleep-proof)
-  if [[ "$source_mode" == bridge && "$sleep_auth" != retained-dual ]]; then
+  if [[ "$source_mode" == bridge ]]; then
     qmp_flags+=(--screen-socket "$screen_socket" --screen-report "$report")
   fi
 fi
@@ -448,6 +448,10 @@ if [[ "$source_mode" == bridge && "$sleep_auth" != retained-dual ]]; then
       [[ -s "$report/authenticated-redraw-$frame.ppm" ]]
     done
   fi
+fi
+if [[ "$sleep_auth" == retained-dual ]]; then
+  grep -Fqx 'MELANIA_QEMU_DUAL_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
+  [[ -s "$report/dual-protected-wake-0.ppm" && -s "$report/dual-protected-wake-1.ppm" ]]
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||
   { echo 'Guest kernel panicked' >&2; exit 1; }

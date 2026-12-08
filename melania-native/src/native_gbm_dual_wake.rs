@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 pub fn qemu_protect_dual_after_system_sleep(
     fd:OwnedFd, expected:&QemuSleepRoute,
     gate:&mut SystemSleepGate, epoch:SleepEpoch, revoked:&NativePresentationGuard,
-    eligible:impl Fn()->bool,
+    eligible:impl Fn()->bool, observe:impl FnOnce()->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     let disposable=["/sys/class/dmi/id/sys_vendor","/sys/class/dmi/id/product_name"].iter()
         .filter_map(|path|std::fs::read_to_string(path).ok())
@@ -35,7 +35,7 @@ pub fn qemu_protect_dual_after_system_sleep(
     let (active,timings)=inspect_stable_active_outputs_with_timings(&card)?;
     verify_unchanged_scanout_epoch(&expected.0,&expected.1,&active,&timings)?;
     crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
-        |guard|render_black_cohort(&card,gate,epoch,revoked,guard))?;
+        |guard|render_black_cohort(&card,gate,epoch,revoked,guard,observe))?;
     guard()?;
     let (active,timings)=inspect_stable_active_outputs_with_timings(&card)?;
     verify_unchanged_scanout_epoch(&expected.0,&expected.1,&active,&timings)?;
@@ -46,7 +46,7 @@ pub fn qemu_protect_dual_after_system_sleep(
 
 fn render_black_cohort(
     card:&DrmDeviceFd,gate:&mut SystemSleepGate,epoch:SleepEpoch,revoked:&NativePresentationGuard,
-    guard:&mut dyn FnMut()->Result<(),String>,
+    guard:&mut dyn FnMut()->Result<(),String>, observe:impl FnOnce()->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     guard()?;
     let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
@@ -142,6 +142,18 @@ fn render_black_cohort(
                 u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
         }
         println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_COVERAGE=true");
+        // Keep both exact fronts owned until the independent observer has
+        // sampled them. A successful barrier alone is not KMS evidence.
+        observe()?;
+        guard()?;
+        if !flips.verify_quiescent_topology()? {
+            return Err("black wake changed during independent capture".into());
+        }
+        let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+        cohort.verify_fronts(&live,&modes,receipts,frame)
+            .map_err(|e|format!("dual wake post-capture DRM readback: {e:?}"))?;
+        guard()?;
+        println!("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_POST_CAPTURE_VERIFIED=true");
         Ok(())
     })();
     flips.revoke();

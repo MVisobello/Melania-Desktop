@@ -8613,6 +8613,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 owner.duplicate_live_fd()?,&fresh_route,&mut sleep_gate,epoch,
                                 &state.native_presentation_guard,
                                 ||session.is_active() && owner.verify_identity().is_ok(),
+                                ||wait_for_qemu_wake_capture(b'D',"DUAL_BLACKOUT"),
                             )?;
                         } else if let Some(channel)=qemu_wake_credential.take() {
                             use melania_native::native_gbm_scanout::{
