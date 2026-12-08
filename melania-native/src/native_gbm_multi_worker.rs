@@ -735,6 +735,50 @@ fn qemu_fixture_modes(
     Ok(FixtureModes{original:original_labels,supported,primary})
 }
 
+/// Select the surviving display from the previous confirmed geometry,
+/// then place the exact confirmed role pixels in its viewport. This
+/// creates a plan only; a later single-head paint must verify a new
+/// scanout before any Wayland output or window event can use it.
+fn stage_preview_withdrawal(
+    previous:&crate::output_scale::ScaledDesktopLayout,
+    base_scene:&RecoverableLogicalScene,
+    last_confirmed:&RecoverableLogicalScene,
+    last:FrameIdentity,
+    receipt:&crate::native_atomic_output_test::LivePreviewWithdrawal,
+)->Result<crate::output_hotplug::RetainedPlacementRecovery,Box<dyn Error>> {
+    use crate::output_hotplug::{OutputTopology,RetainedPlacementRecovery};
+    let survivor=u32::from(receipt.survivor.connector);
+    let withdrawn=u32::from(receipt.withdrawn.connector);
+    let outputs=previous.logical().outputs();
+    if outputs.len()!=2 || survivor==withdrawn ||
+        !outputs.iter().any(|head|head.id==withdrawn) {
+        return Err("preview withdrawal does not match the confirmed desktops".into());
+    }
+    let head=previous.projections().iter().find(|projection|
+        projection.native_head().id==survivor).ok_or("lost surviving confirmed desktop")?;
+    let native=head.native_head();
+    if (native.physical_width,native.physical_height)!=
+        (u32::from(receipt.survivor.width),u32::from(receipt.survivor.height)) ||
+        (native.logical_x,native.logical_y)!=(0,0) {
+        return Err("preview withdrawal does not match the restored output geometry".into());
+    }
+    let remaining=previous.logical().get(survivor).ok_or("missing surviving output rect")?;
+    let mut topology=OutputTopology::default();
+    topology.replace_all(outputs).map_err(|e|format!("preview withdrawal baseline: {e:?}"))?;
+    let source=last_confirmed.restore_mode_geometry(base_scene)?;
+    let plan=RetainedPlacementRecovery::stage(&topology,last.generation,&[remaining],&source)
+        .map_err(|e|format!("preview withdrawal placement: {e:?}"))?;
+    let roles=plan.candidate().windows();
+    if roles.len()!=2 || roles.iter().zip(source.windows()).any(|(new,old)|
+        new.id!=old.id || !new.visible || new.visible!=old.visible ||
+        (new.rect.width,new.rect.height)!=(old.rect.width,old.rect.height) ||
+        !std::ptr::eq(new.pixels(),old.pixels())) ||
+        !roles.iter().zip(source.windows()).any(|(new,old)|new.rect!=old.rect) {
+        return Err("preview withdrawal did not relocate the same visible roles and pixels".into());
+    }
+    Ok(plan)
+}
+
 fn preflight_qemu_live_scene<'card>(
     card:&'card DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
     live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,half:Option<SoftwareRotationHead>,
@@ -861,6 +905,9 @@ fn preflight_qemu_live_scene<'card>(
         let rearm_after_keep=input.rearm_after_keep;
         let (stream,gpu)=(&mut *input.stream,input.gpu);
         let mut last=input.presented;
+        // Hold only the last *acknowledged* pixels, never the updated
+        // staging buffer if a hotplug interrupted its scanout or ACK.
+        let mut last_scene=candidate.clone();
         let mut handoff=None;
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
             card,&targets,&desired,&candidate_slots,
@@ -945,6 +992,7 @@ fn preflight_qemu_live_scene<'card>(
                         identity.sequence,identity.generation,head,u32::from(targets[index].route.crtc),u32::from(verified[index]));
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
                     acknowledge(stream,identity)?;
+                    last_scene.clone_from(&updated);
                     candidate_frames+=1;
                     fronts=verified;
                     last=identity;
@@ -1019,6 +1067,12 @@ fn preflight_qemu_live_scene<'card>(
                 println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY survivor={} removed={} vblank={}",
                     u32::from(withdrawal.survivor.connector),u32::from(withdrawal.withdrawn.connector),
                     withdrawal.restored_vblank);
+                match stage_preview_withdrawal(current,live,&last_scene,last,withdrawal) {
+                    Ok(plan)=>println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_STAGED survivor={} sequence={} generation={} roles={}",
+                        u32::from(withdrawal.survivor.connector),last.sequence,last.generation,
+                        plan.candidate().windows().len()),
+                    Err(reason)=>eprintln!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_STAGE_FAILED={reason}"),
+                }
             }
             // Dropping a framebuffer still scanned out can issue RMFB
             // and disable that CRTC. On uncertain ownership, don't let
