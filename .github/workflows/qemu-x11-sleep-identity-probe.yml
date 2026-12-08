@@ -6,7 +6,35 @@ on:
 permissions:
   contents: read
 jobs:
+  gtk-guest-payload:
+    # Preserve the already verified Forky TCG CPU (AVX2 disabled). The
+    # Ubuntu 26.04 C startup objects require an incompatible newer ISA.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the exact GTK/X11 payload for the guest CPU
+        run: |
+          set -euxo pipefail
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libx11-dev
+          mkdir -p guest-payload
+          cc -O2 -Wall -Wextra -Werror -std=c11 -DMELANIA_QEMU_X11_SLEEP_TEST \
+            scripts/melania-qemu-clipboard-gtk.c -o guest-payload/melania-qemu-x11-sleep-gtk \
+            $(pkg-config --cflags --libs gtk4 x11)
+          git rev-parse HEAD > guest-payload/checkout-sha.txt
+          readelf -n guest-payload/melania-qemu-x11-sleep-gtk | tee guest-payload/elf-notes.txt
+          ! grep -Eq 'x86-64-v[34]' guest-payload/elf-notes.txt
+          (cd guest-payload && sha256sum melania-qemu-x11-sleep-gtk checkout-sha.txt elf-notes.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isolated-x11-gtk-guest-payload
+          path: guest-payload/
+          if-no-files-found: error
   identity-only:
+    needs: gtk-guest-payload
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -15,7 +43,11 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build exact compositor and original GTK/X11 test client
+      - uses: actions/download-artifact@v4
+        with:
+          name: isolated-x11-gtk-guest-payload
+          path: gtk-guest-payload/
+      - name: Build exact compositor and verify original GTK/X11 payload
         run: |
           set -euxo pipefail
           mkdir -p reports/x11-sleep-identity target/debug
@@ -23,16 +55,17 @@ jobs:
           sudo apt-get -o Acquire::http::No-Cache=true update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \
-            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libgtk-4-dev libx11-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils ovmf-generic cloud-image-utils genisoimage curl
           bash -n scripts/run-qemu-native-sleep-evidence.sh
           python3 -m unittest discover -s tests -p test_qemu_native_sleep.py
           python3 -m unittest discover -s tests -p test_qemu_x11_sleep_continuity.py
           cargo test -p melania-native --lib native_system_sleep::tests
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-two-windows
-          cc -O2 -Wall -Wextra -Werror -std=c11 -DMELANIA_QEMU_X11_SLEEP_TEST \
-            scripts/melania-qemu-clipboard-gtk.c -o target/debug/melania-qemu-x11-sleep-gtk \
-            $(pkg-config --cflags --libs gtk4 x11)
+          (cd gtk-guest-payload && sha256sum -c --strict SHA256SUMS)
+          cmp reports/x11-sleep-identity/checkout-sha.txt gtk-guest-payload/checkout-sha.txt
+          install -m 0555 gtk-guest-payload/melania-qemu-x11-sleep-gtk target/debug/melania-qemu-x11-sleep-gtk
+          cp gtk-guest-payload/{SHA256SUMS,elf-notes.txt} reports/x11-sleep-identity/
       - name: Prove actual S3, denied and accepted PAM, and retained original X11 identities
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
