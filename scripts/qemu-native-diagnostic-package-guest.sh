@@ -62,6 +62,20 @@ runuser -u nobody -- env -i PATH=/usr/bin:/bin MELANIA_EXPERIMENTAL_SEAT=1 \
   "$launcher" --experimental-wayland-seat </dev/null > "$work/closed" 2>&1 || code=$?
 [[ $code == 78 ]] && grep -Fxq 'NATIVE_STAGE1_BLOCKED: Only a dedicated /dev/ttyN console is permitted' "$work/closed" || fail launcher_failed_to_refuse_non_vt
 printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_NON_VT_REFUSED=true'
+if [[ -f "$payload/login-opt-in" ]]; then
+  [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU ]] || fail invalid_display_manager_opt_in
+  MELANIA_QEMU_INSTALLED_NATIVE_LOGIN=YES_DISPOSABLE_QEMU bash "$payload/login-guest.sh" ||
+    fail actual_display_manager_lifecycle_failed
+  snapshot > "$work/sessions.after"
+  cmp "$work/sessions.before" "$work/sessions.after"
+  apt-get remove -y melania-native-diagnostic
+  installed=0
+  [[ ! -e "$launcher" && ! -e "$native" ]] || fail uninstall_left_runtime
+  snapshot > "$work/sessions.after"
+  cmp "$work/sessions.before" "$work/sessions.after"
+  printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true'
+  exit 0
+fi
 # The first two buffers are DMA-BUF, but the client creates its frame 3-12
 # wl_shm backing files under this canonical runtime path from the existing
 # direct GPU fixture. Do not follow or reuse any pre-existing directory.

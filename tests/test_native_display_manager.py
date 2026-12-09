@@ -1,0 +1,109 @@
+"""Contract tests for the disposable authenticated login fixture, not runtime proof."""
+import importlib.util
+import json
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts/qemu-native-session-greeter.py"
+spec = importlib.util.spec_from_file_location("qemu_native_session_greeter", SCRIPT)
+greeter = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(greeter)
+
+
+class GreetdHandshake(unittest.TestCase):
+    def exchange(self, messages, check):
+        first, peer = socket.socketpair()
+        first.settimeout(2)
+        peer.settimeout(2)
+        seen = []
+        probe_errors = []
+        def server():
+            try:
+                for reply in messages:
+                    (size,) = struct.unpack("=I", greeter.read_exact(peer, 4))
+                    seen.append(json.loads(greeter.read_exact(peer, size)))
+                    data = json.dumps(reply).encode()
+                    # Preserve the exact framing even when the daemon's writes split.
+                    for part in (struct.pack("=I", len(data))[:2], struct.pack("=I", len(data))[2:], data):
+                        peer.sendall(part)
+            except Exception as error:
+                probe_errors.append(error)
+            finally:
+                peer.close()
+        worker = threading.Thread(target=server)
+        worker.start()
+        try:
+            with first:
+                check(first)
+        finally:
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(probe_errors, [])
+        return seen
+
+    def test_password_roundtrip_requires_real_secret_challenge_then_the_expected_reply(self):
+        challenge = {"type": "auth_message", "auth_message_type": "secret", "auth_message": "Password:"}
+        wrong = self.exchange([challenge, {"type": "error", "error_type": "auth_error"}],
+                              lambda s: greeter.authenticate(s, "wrong", False))
+        self.assertEqual(wrong[0], {"type": "create_session", "username": "melania-vm-user"})
+        self.assertEqual(wrong[1], {"type": "post_auth_message_response", "response": "wrong"})
+        correct = self.exchange([challenge, {"type": "success"}],
+                                lambda s: greeter.authenticate(s, "correct", True))
+        self.assertEqual(correct[1]["response"], "correct")
+
+    def test_unprompted_or_wrong_password_success_cannot_launch(self):
+        def unprompted(connection):
+            with self.assertRaises(RuntimeError):
+                greeter.authenticate(connection, "correct", True)
+        self.exchange([{"type": "success"}], unprompted)
+        def wrong(connection):
+            with self.assertRaises(RuntimeError):
+                greeter.authenticate(connection, "wrong", False)
+        self.exchange([{"type": "auth_message", "auth_message_type": "secret"}, {"type": "success"}], wrong)
+
+    def test_declared_frame_length_is_bounded_before_requester_reads_body(self):
+        client, peer = socket.socketpair()
+        with client, peer:
+            peer.sendall(struct.pack("=I", greeter.MAX_MESSAGE + 1))
+            with self.assertRaisesRegex(RuntimeError, "response size"):
+                greeter.roundtrip(client, {"type": "cancel_session"})
+
+
+class AuthenticatedGuestContract(unittest.TestCase):
+    def test_only_exact_guest_opt_in_can_prepare_a_login_manager(self):
+        shell = ROOT / "scripts/qemu-native-login-guest.sh"
+        checked = subprocess.run(["bash", shell], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 1)
+        self.assertIn("disposable_QEMU_only", checked.stdout)
+        source = shell.read_text()
+        self.assertLess(source.index("QEMU_DMI_required"), source.index('useradd --create-home'))
+        self.assertIn('greetd --config "$base/greetd.toml"', source)
+        self.assertNotIn("[initial_session]", source)
+        self.assertNotIn("greetd-greeter", source)
+
+    def test_native_session_and_fallback_require_distinct_real_session_ids_and_release(self):
+        source = (ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        collector = (ROOT / "scripts/qemu-native-login-guest.sh").read_text()
+        self.assertIn('loginctl show-session "$XDG_SESSION_ID" -p Service --value', source)
+        self.assertIn('readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native', source)
+        self.assertIn('frame<restore && restore<closed', source)
+        self.assertIn('"$native_id" != "$labwc_id"', collector)
+        self.assertIn('n<bad && bad<first && first<l && l<second && second<d', collector)
+
+    def test_payload_and_workflow_enable_real_login_only_on_explicit_probe_ref(self):
+        host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()
+        self.assertIn('files+=(login-greeter.py login-guest.sh login-session.sh login-labwc-client.sh login-opt-in)', host)
+        self.assertIn("probe/packaging/native-greetd/", workflow)
+        self.assertIn("mask, --runtime, greetd.service", host)
+        self.assertIn("MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true", host)
+
+
+if __name__ == "__main__":
+    unittest.main()
