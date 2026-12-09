@@ -1,5 +1,6 @@
 """Focused VM uses the same full-suite direct GPU validation, not fake receipts."""
 from pathlib import Path
+import subprocess
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -8,6 +9,18 @@ HOST=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
 CI=(ROOT/".github/workflows/qemu-direct-gpu-focused.yml").read_text()
 
 class NativeFocusedGpu(unittest.TestCase):
+    def test_exact_translated_integration_ref_uses_the_real_revert_probe(self):
+        picker=ROOT/"scripts/select-native-qemu-probe.sh"
+        command=["bash",str(picker),"probe/native/translated-preview-main/1604"]
+        selected=subprocess.run(command,capture_output=True,text=True,check=True)
+        self.assertEqual(selected.stdout,"translated-preview-revert\n")
+        for unwitnessed in ("probe/native/translated-preview-main/1605",
+                              "probe/native/translated-preview-main/123abcd"):
+            command[-1]=unwitnessed
+            refused=subprocess.run(command,capture_output=True)
+            self.assertEqual(refused.returncode,78)
+            self.assertEqual(refused.stdout,b"")
+
     def test_translated_revert_has_separate_entrypoint_and_no_disconnect(self):
         fixture=GUEST.split("run_translated_preview_revert_probe() (",1)[1].split("\n)",1)[0]
         self.assertIn("run_native_xdg_multihead_shm_probe 0 1 ipc primary no no no no no no no YES_DISPOSABLE_QEMU",fixture)
