@@ -1,10 +1,16 @@
 # Melania Desktop — Avvio di sessione: stato reale e obiettivi
 
 ## Stato verificato
-Il compositore corrente usa **Smithay 0.7 con backend Winit** e si avvia dentro una
-sessione grafica Linux già funzionante. Il test CI include GTK4/Wayland reali,
-un desktop layer, menu Start, finestre, IPC per gli spazi di lavoro e screenshot,
-ma **non equivale** a un compositor autonomo DRM/KMS.
+L’anteprima annidata usa **Smithay 0.7 con backend Winit** e richiede una
+sessione grafica Linux già aperta. Il diagnostico separato `melania-native`
+usa DRM/KMS, GBM e libseat in collaudi isolati e può presentare finestre
+Wayland in QEMU. Queste prove non abilitano l’accesso nativo dal display
+manager e non sostituiscono il collaudo su hardware reale. Labwc rimane la
+sessione predefinita.
+
+Le sezioni «fase» qui sotto documentano le tappe del progetto. Le loro
+limitazioni valgono per la singola prova descritta, non per tutto il
+diagnostico di oggi.
 
 ## Prova immediata: senza sostituire Linux
 Da una sessione Linux funzionante:
@@ -29,9 +35,9 @@ Per verificare la disponibilità dell'avvio nativo:
 bash scripts/melania-session --check-native
 ```
 
-La risposta è intenzionalmente `NATIVE_BACKEND_UNAVAILABLE` (exit code 78)
-finché non vengono completate le dipendenze sottostanti; non si tentano
-operazioni su KMS, VT, logind o arresto del computer host.
+Il comando mantiene il codice 78 e il marcatore `NATIVE_BACKEND_UNAVAILABLE`
+per compatibilità: significa che l’accesso nativo non è abilitato, anche se
+il diagnostico è installato. Non acquisisce KMS, VT o logind.
 
 ## Diagnostica hardware preliminare, senza privilegi
 
@@ -45,8 +51,9 @@ bash scripts/melania-session --probe-native
 ```
 
 L'output è JSON per agevolare una successiva pipeline di test hardware, e il
-comando termina **sempre con codice 78** finché Melania usa Smithay/Winit.
-L'esistenza di un `card0`, di un monitor collegato o di un
+comando termina **con codice 78** finché l’accesso nativo non è autorizzato.
+La presenza del file del diagnostico non implica che possa avviare una
+sessione. L'esistenza di un `card0`, di un monitor collegato o di un
 `XDG_RUNTIME_DIR` valido non dimostra che libseat e DRM/KMS siano operativi.
 Le prove automatiche usano una struttura `/dev` e `/sys` sintetica, mai i
 dispositivi reali dell'host CI. Per un confronto riproducibile si può usare

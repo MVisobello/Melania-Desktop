@@ -3,7 +3,7 @@
 
 This DOES NOT start DRM/KMS, acquire libseat, run a display manager, change
 permissions, open hardware nodes, or advertise a working native compositor.
-The current compositor unconditionally uses Smithay's winit backend.
+The nested launcher uses Winit; a separate native diagnostic is not release authorization.
 """
 from __future__ import annotations
 
@@ -78,8 +78,17 @@ def probe(root: Path = Path("/"), environment: Mapping[str, str] | None = None) 
     result = {
         "schema_version": 1,
         "backend": "winit-nested",
+        # Legacy readiness field: it never authorizes a released native
+        # login. An installed diagnostic is reported separately.
         "native_backend_compiled": False,
         "native_session_ready": False,
+        "native_diagnostic": {
+            "installed_artifact_present": (
+                root / "usr/lib/melania-native-diagnostic/melania-native"
+            ).is_file(),
+            "checked_hardware": False,
+            "opens_login_session": False,
+        },
         "status": "blocked",
         "drm_cards": graphics,
         "connectors": connections,
@@ -91,10 +100,10 @@ def probe(root: Path = Path("/"), environment: Mapping[str, str] | None = None) 
             "already_in_graphical_session": bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")),
         },
         "blocking_requirements": [
-            "Implementare e compilare il backend Smithay DRM/KMS/GBM",
-            "Gestire seat e VT con libseat/logind e chiusura sicura",
-            "Integrare input libinput/udev e aggiornamenti degli output",
-            "Verificare login/logout reale in una VM o macchina dedicata",
+            "Convalidare DRM/KMS, GPU e più monitor su hardware reale",
+            "Integrare accesso, blocco e sblocco nella sessione nativa Debian/Mint",
+            "Verificare input, sospensione e recupero dei monitor nella sessione reale",
+            "Verificare aggiornamento e ritorno sicuro alla sessione Labwc",
         ],
     }
     return result
@@ -113,7 +122,8 @@ def main() -> int:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print("Melania native preflight — SOLA LETTURA")
-        print("Stato: BLOCCATO. Il compositore attuale usa Smithay/Winit annidato.")
+        print("Stato: accesso nativo non abilitato. Labwc resta la sessione predefinita.")
+        print("File del diagnostico nativo presente:", "sì" if result["native_diagnostic"]["installed_artifact_present"] else "no")
         print("Schede DRM visibili:", len(report["drm_cards"]))
         print("Connettori con stato collegato:", sum(
             item["status"] == "connected" for item in report["connectors"]

@@ -126,10 +126,10 @@ fn assert_qemu_test_guest() {
 }
 
 fn print_capabilities() {
-    println!("Melania native stage1 backend (Smithay 0.7)");
-    println!("Compiled: libseat session, udev hotplug, DRM/GBM and libinput libraries");
-    println!("Present: session pause/resume registry and live GPU discovery");
-    println!("Not implemented: KMS output manager, GBM renderer, libinput event routing, VT lifecycle");
+    println!("Melania native diagnostics (Smithay 0.7)");
+    println!("Compiled: libseat, udev, DRM/KMS, GBM/EGL, libinput and Wayland");
+    println!("Available: read-only device checks and guarded QEMU rendering, input and VT diagnostics");
+    println!("Not authorized: native login or production desktop; use Labwc for a normal session");
     println!("NATIVE_SESSION_READY=false");
 }
 

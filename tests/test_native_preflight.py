@@ -31,6 +31,23 @@ class NativePreflightTests(unittest.TestCase):
             self.assertEqual(report["input_event_node_count"], 0)
             self.assertFalse((root / "dev").exists(), "probe cannot create devices")
 
+    def test_installed_diagnostic_is_never_run_or_reported_as_a_login(self):
+        with tempfile.TemporaryDirectory(prefix="melania-native-diagnostic-") as tmp:
+            root = Path(tmp)
+            marker = root / "would-have-run"
+            native = root / "usr/lib/melania-native-diagnostic/melania-native"
+            native.parent.mkdir(parents=True)
+            native.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+            native.chmod(0o755)
+            report = preflight.probe(root, {})
+            self.assertEqual(report["native_diagnostic"], {
+                "installed_artifact_present": True,
+                "checked_hardware": False,
+                "opens_login_session": False,
+            })
+            self.assertFalse(report["native_session_ready"])
+            self.assertFalse(marker.exists())
+
     def test_synthetic_drm_connector_and_input_do_not_claim_native_support(self):
         with tempfile.TemporaryDirectory(prefix="melania-native-fixture-") as tmp:
             root = Path(tmp)

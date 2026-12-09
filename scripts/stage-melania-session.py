@@ -3,7 +3,7 @@
 
 This writes only inside the git checkout's ignored Cargo target directory.
 There is deliberately no way to install a wayland-sessions/*.desktop entry:
-the native Rust backend still has no Wayland client socket or input routing.
+the QEMU-native diagnostic is distinct from a supported login session.
 """
 from __future__ import annotations
 import argparse
@@ -36,10 +36,9 @@ def readiness() -> dict:
         "nested_preview_available": PREVIEW.is_file(),
         "compiled_native_kms_test_only": (ROOT / "melania-native/src/kms_test.rs").is_file(),
         "blocking_reasons": [
-            "No kernel framebuffer and mode-blob ownership for DRM rollback",
-            "No verified atomic rollback after visible KMS scanout",
-            "No native Wayland wl_seat input forwarding",
-            "No standalone Wayland protocol session lifecycle",
+            "No released native display-manager startup and rollback",
+            "No verified physical multi-output DRM and GPU support",
+            "No integrated normal-session lock, suspend and recovery acceptance",
         ],
         "fail_closed_markers_present": native_blocked,
     }

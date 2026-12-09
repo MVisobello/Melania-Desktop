@@ -26,8 +26,9 @@ case "$1" in
     exec /usr/bin/env bash "$ROOT/scripts/run-melania-v018-nested.sh"
     ;;
   --check-native)
-    echo 'NATIVE_BACKEND_UNAVAILABLE: current compositor initializes smithay::backend::winit.' >&2
-    echo 'No DRM/KMS + libseat/logind backend, VT/input lifecycle or tested native session yet.' >&2
+    echo 'NATIVE_BACKEND_UNAVAILABLE: native DRM/KMS login is not enabled for release.' >&2
+    echo 'The separate Smithay diagnostic can use DRM/KMS in isolated tests. It does not enable a login session.' >&2
+    echo 'Labwc remains the default. The Winit preview still needs an existing graphical session.' >&2
     exit 78
     ;;
   --probe-native)
