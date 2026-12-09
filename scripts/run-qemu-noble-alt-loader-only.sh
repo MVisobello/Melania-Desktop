@@ -21,6 +21,8 @@ checked() {
 }
 checked "$image" "$img_sha"
 checked "$bundle" "${MELANIA_NOBLE_ALT_BUNDLE_SHA256:?}"
+bundle_bytes="$(wc -c < "$bundle")"
+((bundle_bytes > 0 && bundle_bytes <= 48 * 1024 * 1024 && bundle_bytes % 512 == 0))
 checked "$policy" "${MELANIA_NOBLE_ALT_POLICY_SHA256:?}"
 checked "$helper" "${MELANIA_NOBLE_ALT_HELPER_SHA256:?}"
 checked "$plan" fcda097ed4d4bc32736120b9955fb18b272d2a81b0b8be6db0fd1ad3c19bdd78
@@ -59,11 +61,15 @@ seed_file() {
     seed_file libseat1.deb "$seat/libseat1.deb"
     seed_file policy.json "$policy"
     seed_file mesa-plan.json "$plan"
-    seed_file mesa-additions.tar "$bundle"
-    printf "runcmd:\n  - [ bash, -c, 'code=0; echo MELANIA_NOBLE_ALT_LOADER_STAGE=runcmd > /dev/ttyS0; MELANIA_QEMU_LOADER_ONLY=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s 170s python3 /opt/melania-loader-only/guest.py --policy-sha %s --bundle-sha %s > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_NOBLE_ALT_LOADER_ONLY_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]\n" \
-      "$MELANIA_NOBLE_ALT_POLICY_SHA256" "$MELANIA_NOBLE_ALT_BUNDLE_SHA256"
+      printf "runcmd:\n  - [ bash, -c, 'code=0; echo MELANIA_NOBLE_ALT_LOADER_STAGE=runcmd > /dev/ttyS0; MELANIA_QEMU_LOADER_ONLY=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s 170s python3 /opt/melania-loader-only/guest.py --policy-sha %s --bundle-sha %s --bundle-bytes %s > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_NOBLE_ALT_LOADER_ONLY_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]\n" \
+      "$MELANIA_NOBLE_ALT_POLICY_SHA256" "$MELANIA_NOBLE_ALT_BUNDLE_SHA256" "$bundle_bytes"
 } >> user-data
+# Keep NoCloud small; present only the separately sealed exact package
+# bytes as a read-only raw disk (no filesystem, mount or shared host path).
+[[ "$(wc -c < user-data)" -le 1048576 ]]
 cloud-localds seed.iso user-data meta-data
+cp --reflink=auto -- "$bundle" payload.raw
+checked payload.raw "$MELANIA_NOBLE_ALT_BUNDLE_SHA256"
 qemu_status=0
 timeout --signal=TERM --kill-after=5s 800s qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
@@ -74,6 +80,8 @@ timeout --signal=TERM --kill-after=5s 800s qemu-system-x86_64 \
   -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
   -drive if=none,file=seed.iso,id=seed,format=raw,media=cdrom -device scsi-cd,drive=seed \
+  -drive if=none,file=payload.raw,id=loader-payload,format=raw,readonly=on \
+  -device virtio-blk-pci,drive=loader-payload,serial=melania-mesa-bundle \
   -nic none > "$report/qemu.log" 2>&1 || qemu_status=$?
 checked "$image" "$img_sha"
 # Preserve only a bounded, whitelisted diagnostic before propagating failure.

@@ -1,11 +1,13 @@
 """One disposable VM loader verdict; never starts seatd, renderer, or a DRM test."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import struct
 import tarfile
 import subprocess
 
@@ -131,6 +133,54 @@ def probe(policy, run=subprocess.run):
     return guest
 
 
+BUNDLE_SERIAL="melania-mesa-bundle"
+BUNDLE_CAP=48*1024*1024
+
+
+def copy_exact_stream(src,dst,length,digest):
+    need(0<length<=BUNDLE_CAP and length%512==0 and HEX.fullmatch(digest),
+         "invalid signed optical-independent payload bound")
+    h=hashlib.sha256()
+    remaining=length
+    while remaining:
+        block=src.read(min(remaining,128*1024))
+        need(block,"short read-only signed payload")
+        dst.write(block)
+        h.update(block)
+        remaining-=len(block)
+    need(not src.read(1) and h.hexdigest()==digest,"signed payload has trailing bytes or bad SHA256")
+
+
+def stage_bundle(payload,length,digest):
+    need(0<length<=BUNDLE_CAP and length%512==0 and HEX.fullmatch(digest),
+         "invalid read-only payload role bounds")
+    alias=Path("/dev/disk/by-id")/("virtio-"+BUNDLE_SERIAL)
+    node=alias.resolve(strict=True)
+    need(alias.is_symlink() and node.parent==Path("/dev") and re.fullmatch(r"vd[a-z]",node.name),
+         "expected unique enrolled VirtIO bundle device")
+    sys=Path("/sys/class/block")/node.name
+    need((sys/"device/driver").resolve(strict=True)==Path("/sys/bus/virtio/drivers/virtio_blk")
+         and (sys/"serial").read_text()==BUNDLE_SERIAL+"\n" and (sys/"ro").read_bytes()==b"1\n",
+         "wrong read-only VirtIO bundle identity")
+    fd=os.open(node,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    out=payload/"mesa-additions.tar"
+    try:
+        st=os.fstat(fd)
+        need(stat.S_ISBLK(st.st_mode) and
+             (sys/"dev").read_text()==f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}\n" and
+             (sys/"size").read_text()==f"{length//512}\n" and
+             struct.unpack("=Q",fcntl.ioctl(fd,0x80081272,bytes(8)))[0]==length and
+             struct.unpack("=i",fcntl.ioctl(fd,0x125e,bytes(4)))[0]==1,
+             "wrong held read-only block size, type or identity")
+        with os.fdopen(os.open(out,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),"wb") as target:
+            # Hash through the actual held descriptor, never through an
+            # arbitrary guest mount, partition table or host bind.
+            with os.fdopen(os.dup(fd),"rb") as source:
+                copy_exact_stream(source,target,length,digest)
+    finally:
+        os.close(fd)
+
+
 PLAN_SHA="fcda097ed4d4bc32736120b9955fb18b272d2a81b0b8be6db0fd1ad3c19bdd78"
 SEAT_PINS={"seatd.deb":"63e1380bc564cb5e55e730e811d62b08bb6d1f9e5a4bb04ae22760dbc78adf6a",
            "libseat1.deb":"d6b1e6f19609044a6fc5f69a01305f3b869b588927ab3074e8a1dcea8d1c394f"}
@@ -177,6 +227,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy-sha",required=True)
     parser.add_argument("--bundle-sha",required=True)
+    parser.add_argument("--bundle-bytes",type=int,required=True)
     a=parser.parse_args()
     prove_vm()
     progress("vm-admitted")
@@ -184,6 +235,9 @@ def main():
     need(HEX.fullmatch(a.policy_sha) and sha(path,256*1024)==a.policy_sha,
          "wrong root-approved sealed loader policy")
     policy=json.loads(path.read_text())
+    need(a.bundle_sha==policy["bundle_sha256"],"wrong private signed bundle pin")
+    progress("reading-bundle")
+    stage_bundle(PAYLOAD,a.bundle_bytes,a.bundle_sha)
     progress("extracting-seed")
     extract(PAYLOAD,policy,a.bundle_sha)
     progress("listing-dependencies")

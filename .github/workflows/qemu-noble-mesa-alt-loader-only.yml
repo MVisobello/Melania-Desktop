@@ -1,7 +1,7 @@
 name: Melania disposable Noble .5 actual loader only
 on:
   push:
-    branches: ['probe/graphics-noble-alt-loader-only/diagnostics']
+    branches: ['probe/graphics-noble-alt-loader-only/bundle-transport']
     paths: ['.github/workflows/qemu-noble-mesa-alt-loader-only.yml']
 permissions:
   contents: read
@@ -27,19 +27,19 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Pin reviewed probes and prerequisite code
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/probe/graphics-noble-alt-loader-only/diagnostics
+          test "$GITHUB_REF" = refs/heads/probe/graphics-noble-alt-loader-only/bundle-transport
           # Deliberately disabled until the actual recipe provenance is pinned.
           [[ "$RECIPE_HEAD" =~ ^[0-9a-f]{40}$ && "$RECIPE_TREE" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RECIPE_ARTIFACT" =~ ^[1-9][0-9]{6,14}$ ]]
           for pin in "$RECIPE_ARCHIVE_SHA" "$RECIPE_MEMBER_SHA" "$MEASURED_POLICY_SHA"; do
             [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
           done
-          test "$(git rev-parse HEAD^)" = 0bbd5522e9acdd714be24ed73e79c443c0e236c0
+          test "$(git rev-parse HEAD^)" = df2b6be0f8bede840acee306fbfb45595fcde480
           test "$(git rev-parse HEAD^{tree})" != "$RECIPE_TREE"
           test "$(git rev-parse "$RECIPE_HEAD^{tree}")" = "$RECIPE_TREE"
           test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' \

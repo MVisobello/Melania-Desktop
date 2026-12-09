@@ -32,13 +32,15 @@ def verify(policy_bytes,serial):
 
 
 STAGE=b"MELANIA_NOBLE_ALT_LOADER_STAGE="
-PHASES=("runcmd","vm-admitted","extracting-seed","listing-dependencies","closures-checked")
+PHASES=("runcmd","vm-admitted","reading-bundle","extracting-seed","listing-dependencies","closures-checked")
 CAP=1024*1024
 SERIAL_CLUES={
     "pinned_linux":re.compile(rb"^(?:\[ *[0-9.]+\] )?Linux version 6\.8\.0-147-generic(?: |$)"),
     "kernel_panic":re.compile(rb"^(?:\[ *[0-9.]+\] )?Kernel panic - not syncing:"),
     "root_wait":re.compile(rb"^(?:\[ *[0-9.]+\] )?Waiting for root device LABEL=cloudimg-rootfs"),
-    "cloud_init":re.compile(rb"^(?:.* cloud-init\[[0-9]+\]: )?Cloud-init v\. [0-9.]+ running"),
+    "systemd":re.compile(rb"^(?:\[ *[0-9.]+\] )?systemd\[1\]: systemd [0-9][A-Za-z0-9.+~() -]* running in system mode"),
+    "cloud_init":re.compile(rb"^(?:\[ *[0-9.]+\] |.* cloud-init\[[0-9]+\]: )?Cloud-init v\. [0-9][A-Za-z0-9.+:~_-]* running "),
+    "nocloud":re.compile(rb"^(?:\[ *[0-9.]+\] |.* cloud-init\[[0-9]+\]: )?Cloud-init v\. [0-9][A-Za-z0-9.+:~_-]* finished .*Datasource DataSourceNoCloud"),
     "cloud_no_instance":re.compile(rb"^(?:.* cloud-init\[[0-9]+\]: )?No instance datasource found(?:[.!]|$)"),
 }
 QEMU_CLUES={

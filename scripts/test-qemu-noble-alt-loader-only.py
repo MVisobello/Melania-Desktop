@@ -1,5 +1,6 @@
 from pathlib import Path
 import hashlib
+import io
 import json
 import runpy
 import subprocess
@@ -50,6 +51,17 @@ class LoaderContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unproved loader dependency"):
             P["graph_closure"]({"needed":["a"]},{"a":{"needed":["b"]}})
 
+    def test_block_stream_requires_exact_size_sha_and_end_of_file(self):
+        raw=b"X"*1024
+        digest=hashlib.sha256(raw).hexdigest()
+        out=io.BytesIO()
+        G["copy_exact_stream"](io.BytesIO(raw),out,1024,digest)
+        self.assertEqual(out.getvalue(),raw)
+        for data,length,sha in ((raw[:-1],1024,digest),(raw+b"X",1024,digest),
+                                (raw,1024,"0"*64),(raw,1023,digest),(raw,G["BUNDLE_CAP"]+512,digest)):
+            with self.assertRaises(ValueError):
+                G["copy_exact_stream"](io.BytesIO(data),io.BytesIO(),length,sha)
+
     def test_diagnostic_whitelists_ordered_phases_and_never_echoes_serial(self):
         import tempfile
         with tempfile.TemporaryDirectory() as work:
@@ -60,11 +72,14 @@ class LoaderContracts(unittest.TestCase):
             secret=b"confidential-unapproved-test-transcript"
             s.write_bytes(b"[    0.000] Linux version 6.8.0-147-generic test\r\n"+secret+b"\n"+
                           V["STAGE"]+b"runcmd\r\n"+V["STAGE"]+b"vm-admitted\n"+
-                          V["STAGE"]+b"extracting-seed\n"+V["STAGE"]+b"listing-dependencies")
+                          V["STAGE"]+b"reading-bundle\n"+V["STAGE"]+b"extracting-seed\n"+
+                          b"Cloud-init v. 25.3-0ubuntu1~24.04.1 running 'init-local' at test\n"+
+                          b"Cloud-init v. 25.3-0ubuntu1~24.04.1 finished test. Datasource DataSourceNoCloud\n"+
+                          V["STAGE"]+b"listing-dependencies")
             q.write_bytes(b"qemu-system-x86_64: Could not open "+secret+b"\n")
             good=V["classify"](124,s,q)
             self.assertEqual(good["loader_progress"],"extracting-seed")
-            self.assertEqual(good["serial_clues"],["pinned_linux"])
+            self.assertEqual(good["serial_clues"],["pinned_linux","cloud_init","nocloud"])
             self.assertEqual(good["qemu_clues"],["disk_error"])
             self.assertEqual(good["host_outcome"],"deadline")
             self.assertNotIn(secret.decode(),json.dumps(good))
