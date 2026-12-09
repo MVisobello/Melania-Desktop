@@ -1397,6 +1397,18 @@ pub fn with_qemu_secondary_output(
     retain_across_disconnect:bool,
     run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
+    with_qemu_secondary_output_hold(card,guard,observe_active_disconnect,retain_across_disconnect,None,run)
+}
+
+pub(crate) fn with_qemu_secondary_output_hold(
+    card:&DrmDeviceFd,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    observe_active_disconnect:bool,
+    retain_across_disconnect:bool,
+    hold:Option<&crate::terminal_teardown_hold::TerminalTeardownHold>,
+    run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    use crate::terminal_teardown_hold::{TerminalOwner,TerminalTeardownHold};
     use smithay::backend::{
         allocator::{dmabuf::DmabufAllocator,gbm::{GbmAllocator,GbmBufferFlags,GbmDevice},Allocator,Fourcc,Modifier},
         drm::gbm::framebuffer_from_dmabuf,
@@ -1470,21 +1482,22 @@ pub fn with_qemu_secondary_output(
     let gbm=GbmDevice::new(card.clone())?;
     let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
         GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
-    let mut buffer=allocator.create_buffer(w,h,Fourcc::Argb8888,&[Modifier::Linear])?;
+    let mut buffer=TerminalOwner::new(allocator.create_buffer(w,h,Fourcc::Argb8888,&[Modifier::Linear])?,hold);
     let owned_fb=framebuffer_from_dmabuf(card,&gbm,&buffer,true,true)?;
+    let owned_fb=TerminalOwner::new(owned_fb,hold);
     let fb=*owned_fb.as_ref();
     {
         let egl=unsafe {EGLDisplay::new(gbm)}?;
         let context=EGLContext::new(&egl)?;
         let mut renderer=unsafe {GlesRenderer::new(context)}?;
-        let mut target=renderer.bind(&mut buffer)?;
+        let mut target=renderer.bind(&mut *buffer)?;
         let size=(w as i32,h as i32);
         let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
         frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
         frame.finish()?.wait()?;
     }
 
-    let mut blobs=TrialModeBlobs{card,ids:Vec::new()};
+    let mut blobs=TerminalOwner::new(TrialModeBlobs{card,ids:Vec::new()},hold);
     let blob=blobs.create(&mode)?;
     let mut activate=AtomicModeReq::new();
     let mut detach=AtomicModeReq::new();
@@ -1619,6 +1632,7 @@ pub fn with_qemu_secondary_output(
         if mode_timeout {qemu_two_output_mode_timeout(card,guard)?;}
         run(guard)
     })();
+    TerminalTeardownHold::require_cleanup_allowed(hold)?;
     let restored=(||->Result<(),Box<dyn Error>> {
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -1672,5 +1686,168 @@ pub fn with_qemu_secondary_output(
         (Ok(()),Ok(()))=>Ok(()),
         (Err(error),Ok(()))|(Ok(()),Err(error))=>Err(error),
         (Err(error),Err(restore))=>Err(format!("{error}; secondary fixture rollback: {restore}").into()),
+    }
+}
+
+/// Only read-only capture on the existing worker. This capsule carries
+/// neither an FD nor authority; later code must independently consume one
+/// root-confirmed startup request, prove a sole event reader, and retain all
+/// actual owner objects. A future return request is a separate phase, not
+/// implied by this captured row set.
+#[allow(dead_code)]
+pub(crate) struct TerminalFbOnlyBaseline {
+    pub(crate) boot_to_alternate:crate::tagged_atomic_uapi::CheckedBlackRows,
+    pub(crate) alternate_to_boot:crate::tagged_atomic_uapi::CheckedBlackRows,
+}
+
+#[derive(PartialEq,Eq)]
+struct TerminalPrimaryRows {
+    props:crate::atomic_property_rows::AtomicPropertyRows,
+    flips:[crate::atomic_property_rows::RowKey;2],
+}
+
+fn terminal_primary_rows(
+    card:&impl ControlDevice, routes:&[ActiveOutputRoute;2],
+)->Result<TerminalPrimaryRows,Box<dyn Error>> {
+    use crate::atomic_property_rows::AtomicPropertyRows;
+    let planes=card.plane_handles()?;
+    let mut props=AtomicPropertyRows::default();
+    let mut flips=Vec::new();
+    for route in routes {
+        let primary=primary_plane(card,*route,&planes)?;
+        // A cursor or another active overlay cannot hide in this proof.
+        for other in planes.iter().copied().filter(|plane|*plane!=primary) {
+            let state=card.get_plane(other)?;
+            if state.crtc()==Some(route.crtc) && state.framebuffer().is_some() {
+                return Err("terminal black pair has another exposed plane".into());
+            }
+        }
+        let mut row=|object:drm::control::RawResourceHandle, prop:property::Handle, val:u64| {
+            props.insert_once((object,prop.into()),val)
+                .map_err(|_|"ambiguous repeated primary plane/property identity")
+        };
+        let (fb_key,fb)=get_property(card,primary,b"FB_ID")?;
+        if fb!=u64::from(u32::from(route.original_fb)) {
+            return Err("terminal primary framebuffer not the verified boot front".into());
+        }
+        flips.push((primary.into(),fb_key.into()));
+        row(primary.into(),fb_key,fb)?;
+        let crtc=u64::from(u32::from(route.crtc));
+        for key in [b"CRTC_ID".as_slice(), b"SRC_X",b"SRC_Y",b"SRC_W",b"SRC_H",b"CRTC_X",b"CRTC_Y",b"CRTC_W",b"CRTC_H"] {
+            let (property,value)=get_property(card,primary,key)?;
+            let w=u64::from(route.width);
+            let h=u64::from(route.height);
+            let required=match key {
+                b"CRTC_ID"=>crtc,b"SRC_W"=>w<<16,b"SRC_H"=>h<<16,b"CRTC_W"=>w,b"CRTC_H"=>h,_=>0,
+            };
+            if value!=required {return Err("terminal pair lacks exact full-screen primary plane geometry".into());}
+            row(primary.into(),property,value)?;
+        }
+        if let Some((rotation,value))=find_property(card,primary,b"rotation")? {
+            if value!=1 {return Err("terminal pair cannot use rotated primary plane".into());}
+            row(primary.into(),rotation,value)?;
+        }
+        if let Some((alpha,value))=find_property(card,primary,b"alpha")? {
+            if value!=u64::from(u16::MAX) {return Err("terminal primary plane is not globally opaque".into());}
+            row(primary.into(),alpha,value)?;
+        }
+        let (key,actual)=get_property(card,route.connector,b"CRTC_ID")?;
+        if actual!=crtc {return Err("terminal connector changed CRTC".into());}
+        row(route.connector.into(),key,actual)?;
+        for name in [b"MODE_ID".as_slice(),b"ACTIVE"] {
+            let (key,value)=get_property(card,route.crtc,name)?;
+            if (name==b"MODE_ID" && value==0)||(name==b"ACTIVE" && value!=1) {
+                return Err("terminal CRTC lost its active native mode".into());
+            }
+            row(route.crtc.into(),key,value)?;
+        }
+    }
+    let flips=flips.try_into().map_err(|_|"terminal primary pair needs exactly two FB_ID properties")?;
+    Ok(TerminalPrimaryRows{props,flips})
+}
+
+fn prepare_terminal_pair_rows(
+    before:TerminalPrimaryRows, mut mirrored:TerminalPrimaryRows,
+    desired:[u64;2],
+)->Result<TerminalFbOnlyBaseline,Box<dyn Error>> {
+    use crate::tagged_atomic_uapi::CheckedBlackRows;
+    if before!=mirrored {return Err("terminal atomic row map changed between independent reads".into());}
+    for ((object,prop),value) in mirrored.flips.into_iter().zip(desired) {
+        mirrored.props.set(object,prop.into(),value);
+    }
+    let boot_to_alternate=CheckedBlackRows::prepare(&before.props,&mirrored.props,before.flips)
+        .map_err(|_|"invalid terminal boot-to-alternate FB-only properties")?;
+    let alternate_to_boot=CheckedBlackRows::prepare(&mirrored.props,&before.props,before.flips)
+        .map_err(|_|"invalid terminal alternate-to-boot FB-only properties")?;
+    Ok(TerminalFbOnlyBaseline{boot_to_alternate,alternate_to_boot})
+}
+
+/// Read the actual paired boot and property snapshot twice on the same
+/// borrowed worker card. The caller still owns renderer-painted BOs and
+/// original same-seat lifecycle. Does not read/drain events, acquire master,
+/// change client capabilities, call TEST_ONLY, or submit anything.
+#[allow(dead_code)]
+pub(crate) fn capture_terminal_fb_only_baseline(
+    card:&impl ControlDevice,
+    boot:&crate::native_gbm_scanout::GreetdBootReadback<Mode>,
+    targets:[ActiveTarget;2],
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<TerminalFbOnlyBaseline,Box<dyn Error>> {
+    let capture=|guard:&mut dyn FnMut()->Result<(),String>|->Result<_,Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (active,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        let routes=targets.map(|t|t.route);
+        if !boot.matches_current(&active,&timings) ||
+            routes[0].connector==routes[1].connector ||
+            !routes.iter().all(|route|active.active.contains(route)) ||
+            timings.iter().any(|mode|mode.position!=(0,0)) {
+            return Err("terminal targets are not current exact proved boot pair".into());
+        }
+        let mut virtual_heads=BTreeSet::new();
+        for target in &targets {
+            let info=card.get_connector(target.route.connector,false)?;
+            if info.interface()!=connector::Interface::Virtual ||
+                ![1,2].contains(&info.interface_id()) || !virtual_heads.insert(info.interface_id()) ||
+                info.state()!=connector::State::Connected ||
+                info.current_encoder()!=Some(target.route.original_encoder) {
+                return Err("terminal candidate is not the fixed live virtual cohort".into());
+            }
+            if card.get_framebuffer(target.owned_framebuffer)?.size()!=
+                (u32::from(target.route.width),u32::from(target.route.height)) {
+                return Err("terminal candidate framebuffer has the wrong geometry".into());
+            }
+        }
+        let rows=terminal_primary_rows(card,&routes)?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        guard()?;
+        Ok(rows)
+    };
+    let before=capture(&mut guard)?;
+    let mirrored=capture(&mut guard)?;
+    prepare_terminal_pair_rows(before,mirrored,targets.map(|target|u64::from(u32::from(target.owned_framebuffer))))
+}
+
+#[cfg(test)]
+mod terminal_capture_tests {
+    use super::*;
+    use crate::atomic_property_rows::AtomicPropertyRows;
+    fn mock(width:u64)->TerminalPrimaryRows {
+        let p=|o:u32,n:u32|(o.try_into().unwrap(),n.try_into().unwrap());
+        let keys=[p(14,32),p(21,32)];
+        let mut props=AtomicPropertyRows::default();
+        for (key,value) in [(keys[0],13),(keys[1],15),(p(21,41),width),(p(21,42),0)] {
+            props.insert_once(key,value).unwrap();
+        }
+        TerminalPrimaryRows{props,flips:keys}
+    }
+    #[test]
+    fn exact_repeated_primary_rows_allow_distinct_forward_and_reverse_only() {
+        let staged=prepare_terminal_pair_rows(mock(800),mock(800),[20,24]).unwrap();
+        let _owned_rows=(staged.boot_to_alternate,staged.alternate_to_boot);
+        assert!(prepare_terminal_pair_rows(mock(800),mock(801),[20,24]).is_err());
+        for pair in [[13,24],[15,13],[20,20],[0,24],[u64::MAX,24]] {
+            assert!(prepare_terminal_pair_rows(mock(800),mock(800),pair).is_err());
+        }
     }
 }

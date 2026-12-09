@@ -66,6 +66,15 @@ if [[ -e "$terminal_profile" || -L "$terminal_profile" ]]; then
     fail invalid_terminal_boot_profile
   dual_terminal=yes
 fi
+parked_profile="$payload/login-terminal-parked-profile"
+if [[ -e "$parked_profile" || -L "$parked_profile" ]]; then
+  [[ "$dual_admission:$dual_prepare:$dual_terminal" == yes:no:no && -f "$parked_profile" &&
+     ! -L "$parked_profile" && "$(stat -c '%u:%a:%s' "$parked_profile")" == 0:444:35 &&
+     "$(cat "$parked_profile")" == greetd-terminal-parked-readonly-v1 &&
+     "$(findmnt -no FSTYPE,OPTIONS --target "$parked_profile")" =~ ^iso9660[[:space:]]ro(,|$) ]] ||
+    fail invalid_terminal_parked_profile
+  dual_terminal=yes
+fi
 child=''
 cleanup() {
   if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi

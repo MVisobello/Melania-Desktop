@@ -247,3 +247,7 @@ pub mod session_lock;
 pub mod kms_watchdog;
 pub mod managed_window;
 pub mod layer_surface_layout;
+
+mod terminal_teardown_hold;
+
+mod terminal_parked_mailbox;

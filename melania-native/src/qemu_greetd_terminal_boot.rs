@@ -91,6 +91,193 @@ mod isolated {
         Ok(Some(bytes))
     }
 
+    // Reserved for a distinct immutable fixture. The published boot-only
+    // selector does not call this reader or enable the alternate plan.
+    const PARKED_PROFILE:&str="/mnt/melania-native-package/login-terminal-parked-profile";
+    const PARKED_PROFILE_BYTES:&[u8]=b"greetd-terminal-parked-readonly-v1\n";
+
+    #[derive(Clone,Copy)]
+    enum ParkedRootPhase {
+        Start {fresh:std::num::NonZeroU64},
+        Return {start:std::num::NonZeroU64,alternate:std::num::NonZeroU64,fresh:std::num::NonZeroU64},
+    }
+    fn parked_root_bytes(phase:ParkedRootPhase,id:&str,pid:u32)->Option<String> {
+        if !session_name(id) || pid<=1 {return None;}
+        match phase {
+            ParkedRootPhase::Start{fresh}=>Some(format!("start-v1 {id} {pid} {fresh:016x}\n")),
+            ParkedRootPhase::Return{start,alternate,fresh} if start!=fresh=>
+                Some(format!("return-v1 {id} {pid} {start:016x} {alternate:016x} {fresh:016x}\n")),
+            _=>None,
+        }
+    }
+    #[allow(dead_code)]
+    fn read_parked_root_witness(phase:ParkedRootPhase,id:&str,pid:u32,
+        deadline:Instant)->Result<bool,Box<dyn Error>> {
+        if Instant::now()>=deadline ||
+            root_record(PARKED_PROFILE,64,true)?.as_deref()!=Some(PARKED_PROFILE_BYTES) {
+            return Err("parked root witness requires separate immutable disposable profile".into());
+        }
+        let path=match phase {
+            ParkedRootPhase::Start{..}=>"/run/melania-native-login/greetd-terminal-parked-start",
+            ParkedRootPhase::Return{..}=>"/run/melania-native-login/greetd-terminal-parked-return",
+        };
+        let expected=parked_root_bytes(phase,id,pid).ok_or("invalid parked root witness identity")?;
+        let actual=root_record(path,160,false)?;
+        if Instant::now()>=deadline {return Err("parked root witness deadline passed".into());}
+        match actual {
+            None=>Ok(false),
+            Some(bytes) if bytes==expected.as_bytes()=>Ok(true),
+            _=>Err("parked root witness bytes differ from fresh phase and exact session/process".into()),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn parked_boot_witness_and_return_records_never_alias() {
+        let n=|v|std::num::NonZeroU64::new(v).unwrap();
+        let start=ParkedRootPhase::Start{fresh:n(0x11)};
+        let ret=ParkedRootPhase::Return{start:n(0x11),alternate:n(0x22),fresh:n(0x33)};
+        assert_ne!(parked_root_bytes(start,"s19",27),parked_root_bytes(ret,"s19",27));
+        assert_eq!(parked_root_bytes(ret,"s19",27).as_deref(),Some(
+          "return-v1 s19 27 0000000000000011 0000000000000022 0000000000000033\n"));
+        assert_ne!(parked_root_bytes(ret,"s19",27),parked_root_bytes(ret,"s19",28));
+        assert_eq!(parked_root_bytes(start,"../s19",27),None);
+        assert_eq!(parked_root_bytes(ParkedRootPhase::Return{start:n(11),alternate:n(50),fresh:n(11)},"s19",27),None);
+    }
+
+    fn dispatch_terminal_lifecycle(
+        events:&mut calloop::EventLoop<'_,(NativeGpuWatch,bool)>,
+        life:&mut (NativeGpuWatch,bool),
+        timeout:Duration,
+        session:&LibSeatSession,
+        parked:Option<&melania_native::native_gbm_scanout::ParkedLeaseObserver>,
+    )->Result<(),Box<dyn Error>> {
+        let dispatched=events.dispatch(Some(timeout),life);
+        if let Some(parked)=parked {
+            parked.note_dispatched_lifecycle(dispatched.is_ok() && !life.1 && session.is_active(),!life.0.revoked());
+        }
+        dispatched?;
+        Ok(())
+    }
+
+    const PARKED_START:&str="/run/melania-native-login/greetd-terminal-parked-start";
+    const PARKED_RETURN:&str="/run/melania-native-login/greetd-terminal-parked-return";
+    const PARKED_STOP:&str="/run/melania-native-login/greetd-terminal-parked-stop";
+    const LEGACY_STOP:&str="/run/melania-native-login/greetd-terminal-stop";
+
+    fn parse_parked_start(bytes:&[u8],id:&str,pid:u32)->Option<std::num::NonZeroU64> {
+        let candidate=std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?.rsplit_once(' ')?.1;
+        let fresh=std::num::NonZeroU64::new(u64::from_str_radix(candidate,16).ok()?)?;
+        (parked_root_bytes(ParkedRootPhase::Start{fresh},id,pid)?.as_bytes()==bytes).then_some(fresh)
+    }
+
+    fn run_parked(owner:&OwnedSeatCard,path:&Path,ticket:PresentationToken, retirement:QemuSleepRestoreProof,
+        id:&str,session:&LibSeatSession, events:&mut calloop::EventLoop<'_,(NativeGpuWatch,bool)>,
+        life:&mut (NativeGpuWatch,bool))->Result<(), Box<dyn Error>> {
+        use melania_native::native_gbm_scanout::{
+            open_disposable_read_only_lease,run_qemu_multi_shm_worker_parked_readonly,QemuMultiShmStartup,
+        };
+        let (lease,worker_lease)=open_disposable_read_only_lease()?;
+        let fd=owner.duplicate_live_fd()?;
+        let identity_fd=owner.duplicate_live_fd()?;
+        let identity=owner.identity();
+        let path=path.to_owned();
+        let (sender,receiver)=UnixStream::pair()?;
+        let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
+        let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
+        let (mode_tx,_mode_rx)=std::sync::mpsc::sync_channel(1);
+        let join=std::thread::Builder::new().name("melania-kms-parked-readonly".into()).spawn(move||{
+            let card=DrmDeviceFd::new(DeviceFd::from(fd));
+            run_qemu_multi_shm_worker_parked_readonly(receiver,card,gpu_rx,ready_tx,
+                (ticket,mode_tx),Some(retirement),None,None,worker_lease,||
+                    melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                        &path,&identity_fd,Some(identity)).map(|_|())).map_err(|e|e.to_string())
+        })?;
+        let result=(||->Result<(),Box<dyn Error>> {
+            let startup_end=Instant::now()+Duration::from_secs(8);
+            let mut pump=|deadline:Instant|->Result<(),Box<dyn Error>> {
+                let left=deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {return Err("parked bridge deadline reached".into());}
+                dispatch_terminal_lifecycle(events,life,left.min(Duration::from_millis(25)),session,None)?;
+                if !session.is_active() || life.0.revoked() || life.1 || Instant::now()>=deadline {
+                    return Err("parked bridge lease no longer current".into());
+                }
+                owner.live_fd()?;
+                if root_record(PARKED_RETURN,160,false)?.is_some() ||
+                    root_record(LEGACY_STOP,80,false)?.is_some() {
+                    return Err("read-only profile refuses operative return or old stop".into());
+                }
+                Ok(())
+            };
+            let proof=loop {
+                pump(startup_end)?;
+                match ready_rx.try_recv() {
+                    Ok(QemuMultiShmStartup::ParkedReadbackOnly(proof))=>break proof,
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>{},
+                    _=>return Err("parked worker did not give its sealed boot receipt".into()),
+                }
+            };
+            let deadline=Instant::now()+Duration::from_secs(24);
+            let exact=||->Result<(),Box<dyn Error>> {
+                let (current,timings)=read_vt_route_any(owner)?;
+                if !proof.matches_current(&current,&timings) || Instant::now()>=deadline {
+                    return Err("parked boot readback lost exact scope".into());
+                }
+                Ok(())
+            };
+            exact()?;
+            println!("MELANIA_NATIVE_QEMU_GREETD_TERMINAL_BOOT_HELD_NO_WAYLAND=true");
+            std::io::stdout().flush()?;
+            let pid=std::process::id();
+            let fresh=loop {
+                pump(deadline)?;
+                if root_record(PARKED_STOP,160,false)?.is_some() {
+                    return Err("parked cleanup arrived before startup proof".into());
+                }
+                if let Some(bytes)=root_record(PARKED_START,160,false)? {
+                    break parse_parked_start(&bytes,id,pid).ok_or("invalid parked root start")?;
+                }
+            };
+            if !read_parked_root_witness(ParkedRootPhase::Start{fresh},id,pid,deadline)? {
+                return Err("parked root witness disappeared".into());
+            }
+            loop {
+                pump(deadline)?;
+                if root_record(PARKED_STOP,160,false)?.is_some() {
+                    return Err("parked cleanup arrived before worker readback".into());
+                }
+                lease.note_dispatched_lifecycle(true,true);
+                if lease.confirmed_readback() {break;}
+            }
+            exact()?;
+            println!("MELANIA_NATIVE_QEMU_GREETD_PARKED_READBACK_AND_RETURN_DENIED={id} pid={pid} start={fresh:016x}");
+            std::io::stdout().flush()?;
+            loop {
+                pump(deadline)?;
+                if let Some(bytes)=root_record(PARKED_STOP,160,false)? {
+                    if bytes!=format!("cleanup-v1 {id} {pid} {fresh:016x}\n").as_bytes() {
+                        return Err("parked cleanup does not match exact start receipt".into());
+                    }
+                    exact()?;
+                    lease.request_read_only_cleanup()?;
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {lease.note_dispatched_lifecycle(false,false);}
+        drop(gpu_tx);
+        drop(sender);
+        let final_wait=Instant::now()+Duration::from_secs(3);
+        while !join.is_finished() && Instant::now()<final_wait {
+            dispatch_terminal_lifecycle(events,life,Duration::from_millis(20),session,Some(&lease))?;
+        }
+        if !join.is_finished() {return Err("parked worker did not retire in time".into());}
+        let joined=join.join().map_err(|_|"parked worker retirement panicked")?;
+        result?;
+        joined.map_err(Into::into)
+    }
+
     pub(super) fn run() -> Result<(), Box<dyn Error>> {
         let vars = std::env::vars_os().collect::<Vec<_>>();
         let names = vars
@@ -100,6 +287,13 @@ mod isolated {
             .ok_or("non-UTF8 terminal boot environment")?;
         let root_base = std::fs::symlink_metadata(BASE)?;
         let id = std::env::var("XDG_SESSION_ID")?;
+        let parked_profile=root_record(PARKED_PROFILE,64,true)?;
+        let boot_profile=root_record(FIXTURE,64,true)?;
+        let parked=match (parked_profile.as_deref(),boot_profile.as_deref()) {
+            (Some(PARKED_PROFILE_BYTES),None)=>true,
+            (None,Some(b"greetd-terminal-boot-only\n"))=>false,
+            _=>return Err("requires precisely one immutable terminal profile".into()),
+        };
         // SAFETY: this reads the current effective UID, with no side effect.
         let uid = unsafe { libc::geteuid() };
         if uid < 1000
@@ -112,7 +306,9 @@ mod isolated {
             || std::env::var_os("DISPLAY").is_some()
             || std::env::var_os("WAYLAND_DISPLAY").is_some()
             || std::fs::read_link("/proc/self/fd/0")? != std::path::Path::new("/dev/tty1")
-            || root_record(FIXTURE, 64, true)?.as_deref() != Some(b"greetd-terminal-boot-only\n")
+            || (parked && [PARKED_START,PARKED_STOP,PARKED_RETURN].into_iter()
+                .map(|path|root_record(path,160,false)).collect::<Result<Vec<_>,_>>()?
+                .iter().any(Option::is_some))
             || root_record("/run/melania-native-login/greetd-terminal-stop", 80, false)?.is_some()
             || root_record("/run/melania-native-login/native-observed", 66, false)?.as_deref()
                 != Some(format!("{id}\n").as_bytes())
@@ -172,6 +368,22 @@ mod isolated {
             original: original.clone(),
             receipt: tx,
         };
+        if parked {
+            let done=run_parked(&owner,&selected,ticket,retirement,&id,&session,&mut events,&mut life);
+            let verified=(||->Result<(),Box<dyn Error>> {
+                dispatch_terminal_lifecycle(&mut events,&mut life,Duration::ZERO,&session,None)?;
+                if !session.is_active() || life.1 || life.0.revoked() ||
+                    rx.try_recv()?!=original || read_vt_route(&owner)?!=original {
+                    return Err("parked nested original console retirement not verified".into());
+                }
+                Ok(())
+            })();
+            let released=owner.release();
+            done?; verified?; released?;
+            println!("MELANIA_NATIVE_QEMU_GREETD_TERMINAL_ORIGINAL_CONSOLE_RELEASED=true");
+            println!("NATIVE_SESSION_READY=false");
+            return Ok(());
+        }
         let (staged, ready, _mode) =
             stage_embedded_multi_shm(&owner, &selected, ticket, false, Some(retirement), None)?;
         let live =
@@ -183,7 +395,7 @@ mod isolated {
             let deadline = Instant::now()
                 .checked_add(Duration::from_secs(25))
                 .ok_or("terminal hold overflow")?;
-            events.dispatch(Some(Duration::ZERO), &mut life)?;
+            dispatch_terminal_lifecycle(&mut events,&mut life,Duration::ZERO,&session,None)?;
             let (before, before_modes) = read_vt_route_any(&owner)?;
             if !live(&life) || !proof.matches_current(&before, &before_modes) {
                 return Err("terminal boot readback changed before nomination".into());
@@ -195,7 +407,7 @@ mod isolated {
                 if left.is_zero() {
                     return Err("terminal boot root observer deadline exceeded".into());
                 }
-                events.dispatch(Some(left.min(Duration::from_millis(50))), &mut life)?;
+                dispatch_terminal_lifecycle(&mut events,&mut life,left.min(Duration::from_millis(50)),&session,None)?;
                 if !live(&life) || Instant::now() >= deadline {
                     return Err("terminal Greetd scope no longer held".into());
                 }
@@ -230,7 +442,7 @@ mod isolated {
             .map_err(|_| "terminal presenter retirement panicked");
         let retired = (|| -> Result<(), Box<dyn Error>> {
             joined?.map_err(|e| e.to_string())?;
-            events.dispatch(Some(Duration::ZERO), &mut life)?;
+            dispatch_terminal_lifecycle(&mut events,&mut life,Duration::ZERO,&session,None)?;
             if !live(&life) || rx.try_recv()? != original || read_vt_route(&owner)? != original {
                 return Err("terminal nested console retirement not independently verified".into());
             }

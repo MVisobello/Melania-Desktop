@@ -13,6 +13,12 @@ login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 admission=no
 dual_admission=no
 dual_terminal=no
+dual_parked=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-terminal-parked-readonly ]]; then
+  dual_terminal=yes
+  dual_parked=yes
+  login_load=greetd-dual-admission
+fi
 if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-terminal-boot ]]; then
   dual_terminal=yes
   login_load=greetd-dual-admission
@@ -116,11 +122,19 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
         chmod 0444 payload/login-dual-profile
         files+=(login-dual-profile)
         if [[ "$dual_terminal" == yes ]]; then
-          printf '%s\n' greetd-terminal-boot-only > payload/login-terminal-admission-profile
-          chmod 0444 payload/login-terminal-admission-profile
+          if [[ "$dual_parked" == yes ]]; then
+            printf '%s\n' greetd-terminal-parked-readonly-v1 > payload/login-terminal-parked-profile
+            chmod 0444 payload/login-terminal-parked-profile
+            install -m 0444 "$root/scripts/qemu-native-terminal-parked-plan.py" payload/login-terminal-parked-plan.py
+            files+=(login-terminal-parked-profile login-terminal-parked-plan.py)
+          else
+            printf '%s\n' greetd-terminal-boot-only > payload/login-terminal-admission-profile
+            chmod 0444 payload/login-terminal-admission-profile
+            files+=(login-terminal-admission-profile)
+          fi
           install -m 0444 "$root/scripts/qemu-native-terminal-root-witness.py" payload/login-terminal-root-witness.py
           install -m 0444 "$root/scripts/qemu-native-terminal-root-supervisor.py" payload/login-terminal-root-supervisor.py
-          files+=(login-terminal-admission-profile login-terminal-root-witness.py login-terminal-root-supervisor.py)
+          files+=(login-terminal-root-witness.py login-terminal-root-supervisor.py)
         fi
         if [[ "$dual_prepare" == yes ]]; then
           printf '%s\n' greetd-dual-prepare > payload/login-dual-prepare-profile
@@ -217,6 +231,17 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
                   first==handoff && first==last && parts[1]==pin_id && pin_id==gone_id && gone_id==console_id &&
                   pin<held && held<stop && stop<reaped && reaped<gone && gone<console && console<labwc) }
     ' "$normalized" || die 'Wrong terminal root process/retirement proof order'
+    if [[ "$dual_parked" == yes ]]; then
+      awk '
+        /^MELANIA_QEMU_DM_TERMINAL_PARKED_START_ISSUED=/ { a=NR; ac++; start=$0; sub(/^.*ISSUED=/,"",start) }
+        /^MELANIA_NATIVE_QEMU_GREETD_PARKED_READBACK_AND_RETURN_DENIED=/ { b=NR; bc++; readback=$0; sub(/^.*DENIED=/,"",readback) }
+        /^MELANIA_QEMU_DM_TERMINAL_PARKED_RETURN=DENIED_NO_OWNED_ALTERNATE_KERNEL_COMPLETION / { c=NR; cc++; denied=$0; sub(/^.*COMPLETION /,"",denied) }
+        /^MELANIA_QEMU_DM_TERMINAL_ROOT_STOP_ISSUED=/ { d=NR; stop=$0; sub(/^.*ISSUED=/,"",stop) }
+        END { split(start,parts," ");
+          exit !(ac==1 && bc==1 && cc==1 && a<c && c<d && start==readback && start==denied &&
+            stop==parts[1] " " parts[2] && parts[3] ~ /^start=[a-f0-9]+$/ && length(parts[3])==22) }
+      ' "$normalized" || die 'Missing exact parked readback, no-kernel-return denial or separate cleanup'
+    fi
   elif [[ "$dual_admission" == yes ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_GREETD_DUAL_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
        "$(grep -Fxc 'MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2' "$normalized")" == 1 &&

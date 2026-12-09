@@ -33,6 +33,7 @@ registry=$(mktemp)
 forced_second=
 dual_admission=no
 dual_terminal=no
+dual_parked=no
 cleanup() {
   local code=$?
   set +e
@@ -132,6 +133,23 @@ if [[ -e "$payload/login-dual-profile" || -L "$payload/login-dual-profile" ]]; t
       die terminal_initial_primary_not_pinned
     dual_terminal=yes
   fi
+  parked_profile="$payload/login-terminal-parked-profile"
+  if [[ -e "$parked_profile" || -L "$parked_profile" ]]; then
+    [[ "$dual_terminal" == no && ! -e "$payload/login-dual-prepare-profile" && ! -L "$payload/login-dual-prepare-profile" &&
+       -f "$parked_profile" && ! -L "$parked_profile" &&
+       "$(stat -c '%u:%a:%s' "$parked_profile")" == 0:444:35 &&
+       "$(cat "$parked_profile")" == greetd-terminal-parked-readonly-v1 &&
+       "$(findmnt -no FSTYPE,OPTIONS --target "$parked_profile")" =~ ^iso9660[[:space:]]ro(,|$) &&
+       -f "$payload/login-terminal-root-supervisor.py" &&
+       -f "$payload/login-terminal-root-witness.py" ]] || die invalid_terminal_parked_profile
+    terminal_initial_card="$(cat /sys/class/drm/card0/dev)"
+    terminal_initial_primary="$(readlink -f "$first")"
+    terminal_initial_modes="$(cat "$first/modes")"
+    [[ -n "$terminal_initial_modes" && "$terminal_initial_card" =~ ^[0-9]+:[0-9]+$ ]] ||
+      die terminal_initial_primary_not_pinned
+    dual_terminal=yes
+    dual_parked=yes
+  fi
   forced_second="$second/status"
   printf '%s\n' on > "$forced_second"
   [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
@@ -177,7 +195,9 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
   if [[ "$workload" == runtime-incomplete ]]; then
     cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die cannot_query_native_scope
     if [[ "$dual_terminal" == yes ]]; then
-      /usr/bin/python3 "$payload/login-terminal-root-supervisor.py" "$uid" "$old_id" "$cgroup" ||
+      parked_option=()
+      [[ "$dual_parked" == no ]] || parked_option+=(--parked-readonly)
+      /usr/bin/python3 "$payload/login-terminal-root-supervisor.py" "${parked_option[@]}" "$uid" "$old_id" "$cgroup" ||
         die terminal_runtime_not_independently_retired
     else
       /usr/bin/python3 "$payload/login-runtime-witness.py" "$uid" "$old_id" "$cgroup" ||

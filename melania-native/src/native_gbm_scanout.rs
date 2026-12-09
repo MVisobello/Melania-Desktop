@@ -4421,6 +4421,7 @@ fn qemu_output_gpu_frames(
 
 #[path="native_gbm_multi_worker.rs"]
 mod multi_worker;
+pub(crate) use multi_worker::GreetdBootReadback;
 pub use multi_worker::{QemuLiveModeEvent,QemuLiveModeLane,QemuLiveModeNotice,QemuLiveWithdrawalNotice,QemuMultiShmReady,QemuMultiShmStartup,QemuVerifiedOutput,run_qemu_multi_shm_worker};
 
 #[path="native_gbm_dual_wake.rs"]
@@ -4452,3 +4453,8 @@ pub fn qemu_sleep_capture_barrier(expected:u8,stage:&str)->Result<(),Box<dyn Err
     println!("MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true");
     Ok(())
 }
+
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+pub use multi_worker::run_qemu_multi_shm_worker_parked_readonly;
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+pub use crate::terminal_parked_mailbox::{open_disposable_read_only_lease,ParkedLeaseObserver,ParkedWorkerLease};

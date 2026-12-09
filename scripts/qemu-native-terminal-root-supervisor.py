@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import select
+import secrets
 import stat
 import sys
 import time
@@ -37,11 +38,15 @@ def root_regular(path, *, mode=None):
             (mode is None or stat.S_IMODE(info.st_mode)==mode))
 
 
-def require_profile(payload,base):
+def require_profile(payload,base,*,parked=False):
+    side="login-terminal-parked-profile" if parked else SIDE
+    text=b"greetd-terminal-parked-readonly-v1\n" if parked else TEXT
+    other=SIDE if parked else "login-terminal-parked-profile"
     if (os.geteuid()!=0 or not (os.statvfs(payload).f_flag & os.ST_RDONLY) or
             not root_regular(base/"DISPOSABLE") or
-            not root_regular(payload/SIDE,mode=0o444) or
-            (payload/SIDE).stat().st_size!=len(TEXT) or (payload/SIDE).read_bytes()!=TEXT or
+            os.path.lexists(payload/other) or not root_regular(payload/side,mode=0o444) or
+            (payload/side).stat().st_size!=len(text) or (payload/side).read_bytes()!=text or
+            (parked and not root_regular(payload/"login-terminal-parked-plan.py",mode=0o444)) or
             not root_regular(payload/"login-terminal-root-witness.py",mode=0o444) or
             not root_regular(payload/"login-admission.py",mode=0o444)):
         raise ValueError("terminal observer requires exact root-owned disposable read-only package profile")
@@ -85,6 +90,39 @@ def publish_stop(base,session,pid):
         temp.unlink()
 
 
+def publish_parked_phase(base,name,data):
+    if name not in {"greetd-terminal-parked-start","greetd-terminal-parked-stop"}:
+        raise ValueError("parked recipe cannot publish a return operation")
+    if os.path.lexists(base/"greetd-terminal-parked-return") or os.path.lexists(base/"greetd-terminal-stop"):
+        raise ValueError("operative return or old stop present in parked recipe")
+    temp=base/(name+".pending")
+    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o444)
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            os.fchmod(stream.fileno(),0o444)
+            stream.write(data)
+        os.link(temp,base/name,follow_symlinks=False)
+    finally:
+        temp.unlink()
+
+
+def read_parked_marker(path,uid,start):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        st=os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=uid or st.st_mode&0o022:
+            raise ValueError("invalid parked marker source")
+        data=stream.read(65537)
+    if len(data)>65536:
+        raise ValueError("parked marker source exceeded bound")
+    prefix=b"MELANIA_NATIVE_QEMU_GREETD_PARKED_READBACK_AND_RETURN_DENIED="
+    expected=prefix+f"{start.session} pid={start.pid} start={start.challenge:016x}\n".encode("ascii")
+    rows=[line for line in data.splitlines(keepends=True) if line.startswith(prefix) and line.endswith(b"\n")]
+    if rows and rows!=[expected]:
+        raise ValueError("parked phase marker was repeated, stale, or mismatched")
+    return rows==[expected]
+
+
 def verify_then_request_stop(*, helper,pin,read,confirm_root,alive,now,deadline,verify_session,publish):
     """Separate evidence from any privileged file writer for tests/review."""
     def sample():
@@ -111,8 +149,8 @@ def audit_reaped_no_native_paths(*, helper,pin,read,process_exists):
         raise ValueError("native pathname remains in independently observed namespace")
 
 
-def run_observer(uid,session,cgroup):
-    require_profile(PAYLOAD,BASE)
+def run_observer(uid,session,cgroup,*,parked=False):
+    require_profile(PAYLOAD,BASE,parked=parked)
     if (uid<1000 or not re.fullmatch(r"[A-Za-z0-9]{1,64}",session) or
             cgroup!=f"/user.slice/user-{uid}.slice/session-{session}.scope"):
         raise ValueError("invalid root-pinned terminal Greetd scope")
@@ -157,6 +195,39 @@ def run_observer(uid,session,cgroup):
         # proof independently around each rendered-namespace sample.
         verify_session(pid,uid,session)
         def nominate_stop(s,p):
+            if parked:
+                plan=existing_module(PAYLOAD/"login-terminal-parked-plan.py","terminal_parked_readonly_plan")
+                start=plan.preflight(profile=plan.PROFILE_BYTES,root_readonly=True,
+                    confirmed_pin=pin,current_pin=confirm_root,
+                    challenge=secrets.randbits(64) or 1,now=time.monotonic,deadline=deadline,
+                    start_exists=lambda:os.path.lexists(BASE/plan.START_FILE),
+                    return_exists=lambda:os.path.lexists(BASE/plan.RETURN_FILE))
+                print(f"MELANIA_QEMU_DM_TERMINAL_ROOT_STARTUP_NO_LISTENER={s} pid={p}",flush=True)
+                publish_parked_phase(BASE,plan.START_FILE,start.encode())
+                print(f"MELANIA_QEMU_DM_TERMINAL_PARKED_START_ISSUED={s} pid={p} start={start.challenge:016x}",flush=True)
+                while confirm_root()==pin:
+                    if os.path.lexists(BASE/plan.RETURN_FILE):
+                        raise ValueError("read-only recipe refuses any operative return")
+                    if read_parked_marker(BASE/"user/render.log",uid,start):
+                        break
+                    time.sleep(.025)
+                else:
+                    raise ValueError("parked read-only marker timed out or scope revoked")
+                # Child marker is not root, kernel, or tagging authority.
+                # Repeat the independent no-listener + PID + DRM audit before
+                # permitting only existing exact boot-console cleanup.
+                def verified_cleanup(session_now,pid_now):
+                    if (session_now,pid_now)!=(start.session,start.pid) or not read_parked_marker(
+                            BASE/"user/render.log",uid,start):
+                        raise ValueError("parked marker changed before independent cleanup")
+                    decision=plan.reject_return(alternate_kernel_proof=None)
+                    print(f"MELANIA_QEMU_DM_TERMINAL_PARKED_RETURN={decision} {s} pid={p} start={start.challenge:016x}",flush=True)
+                    publish_parked_phase(BASE,"greetd-terminal-parked-stop",
+                        f"cleanup-v1 {s} {p} {start.challenge:016x}\n".encode("ascii"))
+                    print(f"MELANIA_QEMU_DM_TERMINAL_ROOT_STOP_ISSUED={s} pid={p}",flush=True)
+                verify_then_request_stop(helper=helper,pin=pin,read=read,confirm_root=confirm_root,
+                    alive=alive,now=time.monotonic,deadline=deadline,verify_session=verify_session,publish=verified_cleanup)
+                return
             print(f"MELANIA_QEMU_DM_TERMINAL_ROOT_STARTUP_NO_LISTENER={s} pid={p}",flush=True)
             publish_stop(BASE,s,p)
             print(f"MELANIA_QEMU_DM_TERMINAL_ROOT_STOP_ISSUED={s} pid={p}",flush=True)
@@ -178,10 +249,12 @@ def run_observer(uid,session,cgroup):
 
 if __name__=="__main__":
     try:
-        uid,session,cgroup=sys.argv[1:]
+        args=sys.argv[1:]
+        parked=args[:1]==["--parked-readonly"]
+        uid,session,cgroup=args[1:] if parked else args
         if not re.fullmatch(r"[1-9][0-9]{3,9}",uid):
             raise ValueError("invalid terminal UID")
-        run_observer(int(uid),session,cgroup)
+        run_observer(int(uid),session,cgroup,parked=parked)
     except (OSError,ValueError) as error:
         # Keep terminal observations secret-free; do not dump child data.
         print(f"QEMU terminal root observer: {error}",file=sys.stderr)

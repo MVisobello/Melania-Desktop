@@ -1,0 +1,65 @@
+name: Isolated installed Greetd terminal parked read-only control and safe fallback
+on:
+  push:
+    branches: ['probe/packaging/native-greetd-terminal-parked/2305']
+    paths: ['.github/workflows/qemu-native-greetd-terminal-parked.yml']
+permissions:
+  contents: read
+jobs:
+  installed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install host tools and build dependencies
+        run: |
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev qemu-system-x86 qemu-utils cloud-image-utils genisoimage
+      - name: Build exact compositor package and Wayland client
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = '0cf79f0beb79ca47192a0e505111af5b3d50036b'
+          diff -u <(printf 'A\t.github/workflows/qemu-native-greetd-terminal-parked.yml\nM\tmelania-native/src/lib.rs\nM\tmelania-native/src/native_atomic_output_test.rs\nM\tmelania-native/src/native_gbm_multi_worker.rs\nM\tmelania-native/src/native_gbm_scanout.rs\nM\tmelania-native/src/qemu_greetd_terminal_boot.rs\nA\tmelania-native/src/terminal_parked_mailbox.rs\nA\tmelania-native/src/terminal_teardown_hold.rs\nM\tscripts/qemu-native-login-guest.sh\nM\tscripts/qemu-native-login-session.sh\nA\tscripts/qemu-native-terminal-parked-plan.py\nM\tscripts/qemu-native-terminal-root-supervisor.py\nM\tscripts/run-qemu-native-diagnostic-package.sh\nA\tscripts/test-qemu-native-terminal-parked-plan.py\n') <(git diff --name-status HEAD^ HEAD)
+          python3 -m unittest discover -s tests -p test_qemu_native_greetd_dual_profile.py -v
+          python3 -m unittest discover -s tests -p test_qemu_native_greetd_dual_prepare.py -v
+          python3 -m unittest discover -s tests -p test_qemu_native_greetd_admission.py -v
+          python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
+          python3 -m unittest discover -s tests -p test_native_display_manager.py -v
+          python3 -m unittest discover -s tests -p test_qemu_native_greetd_terminal_boot_harness.py -v
+          python3 -m unittest discover -s tests -p "test_qemu_native_terminal_root_*.py" -v
+          python3 scripts/test-qemu-native-terminal-parked-plan.py
+          test -f Cargo.lock || cargo generate-lockfile
+          cargo test --locked -p melania-native --features diagnostic-tagged-drm --lib installed_greetd_dual_readback_tests | tee "$RUNNER_TEMP/melania-greetd-dual-tests.log"
+          grep -Fq "5 passed; 0 failed" "$RUNNER_TEMP/melania-greetd-dual-tests.log"
+          cargo build --locked -p melania-native --features diagnostic-tagged-drm --bin melania-native --bin qemu-continuous-client
+          mkdir -p reports/installed-native-runtime
+          sha256sum Cargo.lock > reports/installed-native-runtime/cargo-lock.sha256
+          printf '%s\n' "$GITHUB_SHA" > reports/installed-native-runtime/checkout-sha.txt
+          strip --strip-debug target/debug/melania-native
+          python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb
+      - name: Exercise actual packaged runtime in a fresh QEMU guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=noble-server-cloudimg-amd64.img
+          official=https://cloud-images.ubuntu.com/noble/current
+          curl -fsSL --retry 3 --connect-timeout 25 --max-time 420 -o "$RUNNER_TEMP/$image" "$official/$image"
+          curl -fsSL --retry 3 --connect-timeout 25 --max-time 60 -o "$RUNNER_TEMP/SHA256SUMS" "$official/SHA256SUMS"
+          hash="$(awk -v wanted="$image" '$2==wanted || $2=="*"wanted {print $1; seen++} END {if (seen!=1) exit 1}' "$RUNNER_TEMP/SHA256SUMS")"
+          MELANIA_QEMU_INSTALLED_NATIVE_LOGIN=YES_DISPOSABLE_QEMU MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD=greetd-dual-terminal-parked-readonly \
+            MELANIA_QEMU_NATIVE_VM=YES_DISPOSABLE_QEMU bash scripts/run-qemu-native-diagnostic-package.sh \
+            reports/native-diagnostic-deb/melania-native-diagnostic_0.1~vm2_amd64.deb \
+            target/debug/qemu-continuous-client "$RUNNER_TEMP/$image" "$hash" \
+            "$GITHUB_SHA" 0.1~vm2 reports/installed-native-runtime
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-greetd-terminal-parked-readonly-qemu
+          path: reports/installed-native-runtime/
+          if-no-files-found: warn
