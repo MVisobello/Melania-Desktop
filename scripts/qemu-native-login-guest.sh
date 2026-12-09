@@ -80,7 +80,17 @@ EOF
 systemctl stop getty@tty1.service
 systemctl mask --runtime getty@tty1.service >/dev/null
 systemd-run --quiet --unit="$session_unit" --property=Type=simple   --property=KillMode=control-group --property=TimeoutStopSec=10   /usr/sbin/greetd --config "$base/greetd.toml"
-deadline=$((SECONDS+210))
+workload=finite
+if [[ -f "$payload/login-workload" ]]; then
+  [[ "$(cat "$payload/login-workload")" == persistent && -f "$payload/login-measure.py" ]] ||
+    die invalid_authenticated_workload
+  workload=persistent
+fi
+# The authenticated workload has its own explicit bounds; keep the
+# already-tested finite login deadline and false-release policy unchanged.
+window=210
+[[ "$workload" != persistent ]] || window=350
+deadline=$((SECONDS+window))
 until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>/dev/null; do
   (( SECONDS < deadline )) || die two_login_sessions_did_not_return_to_greeter
   systemctl is-active --quiet "$session_unit" || die actual_greetd_not_running

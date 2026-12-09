@@ -9,6 +9,11 @@ case "$login_mode" in
   no|YES_DISPOSABLE_QEMU) ;;
   *) die 'Invalid installed native QEMU login opt-in' ;;
 esac
+login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
+case "$login_mode:$login_load" in
+  *:finite|YES_DISPOSABLE_QEMU:persistent) ;;
+  *) die 'Persistent login workload requires the disposable display-manager probe' ;;
+esac
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 deb="$(realpath -e "$1")"
@@ -46,6 +51,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   install -m 0444 "$root/scripts/qemu-native-labwc-client.sh" payload/login-labwc-client.sh
   printf '%s\n' YES_DISPOSABLE_QEMU > payload/login-opt-in
   files+=(login-greeter.py login-guest.sh login-session.sh login-labwc-client.sh login-opt-in)
+  if [[ "$login_load" == persistent ]]; then
+    printf '%s\n' persistent > payload/login-workload
+    install -m 0444 "$root/scripts/measure-native-resources.py" payload/login-measure.py
+    files+=(login-workload login-measure.py)
+  fi
 fi
 (cd payload && sha256sum "${files[@]}" > SHA256SUMS)
 cp payload/SHA256SUMS "$report/payload.sha256"
@@ -102,6 +112,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   proof=MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true
   [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
     die 'No authenticated native and Labwc sequence observed'
+  if [[ "$login_load" == persistent ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true' "$normalized")" == 1 ]] ||
+      die 'No authenticated persistent workload and quiet interval observed'
+  fi
 fi
 for marker in "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" \
               'MELANIA_QEMU_INSTALLED_NATIVE_NON_VT_REFUSED=true' "$proof" \
