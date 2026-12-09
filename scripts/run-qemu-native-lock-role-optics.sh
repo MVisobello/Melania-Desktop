@@ -76,7 +76,6 @@ export XDG_RUNTIME_DIR=/run/melania-native-qemu
 unset DISPLAY WAYLAND_DISPLAY
 if [[ "$plan" == auth ]]; then
   stage=ordinary_pam
-  df -PM /
   exec env MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST=YES_DISPOSABLE_QEMU \
     python3 /mnt/lock-proof/qemu-ordinary-lock-account.py "${cards[0]}"
 fi
