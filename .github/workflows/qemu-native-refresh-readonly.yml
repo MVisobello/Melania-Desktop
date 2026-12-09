@@ -1,0 +1,140 @@
+name: Read-only QEMU evidence for two timings on one connector
+on:
+  push:
+    branches: ['probe/monitor/refresh-readonly/1722']
+    paths: ['.github/workflows/qemu-native-refresh-readonly.yml']
+permissions:
+  contents: read
+jobs:
+  inventory-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 33
+    env:
+      MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+      BASE_IMAGE: https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img
+      BASE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Record and check the isolated inventory probe
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '018517987bc450c80a981aca4f57b9e204672d28'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-native-refresh-readonly.yml')"
+          out="$RUNNER_TEMP/native-refresh-inventory-report"
+          install -d -m 0700 "$out"
+          git rev-parse HEAD > "$out/checkout-sha.txt"
+          git rev-parse HEAD^ > "$out/harness-parent-sha.txt"
+          git write-tree > "$out/source-tree.txt"
+          sha256sum scripts/{qemu-native-refresh-probe.py,qemu-disposable-phase-deadline.py} > "$out/probe.sha256"
+          python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
+          sudo apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils cloud-image-utils
+          qemu-system-x86_64 --version > "$out/qemu-version.txt"
+      - name: Observe stock active CRTC without package operations or display mutation
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          work="$RUNNER_TEMP/native-refresh-inventory-work"
+          out="$RUNNER_TEMP/native-refresh-inventory-report"
+          install -d -m 0700 "$work"
+          cd "$work"
+          curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 \
+            --retry 2 "$BASE_IMAGE" -o base.qcow2
+          printf '%s  %s\n' "$BASE_SHA256" base.qcow2 | tee "$out/base-image.sha256" | sha256sum -c
+          chmod 0444 base.qcow2
+          qemu-img create -f qcow2 -F qcow2 -b "$work/base.qcow2" guest.qcow2 > /dev/null
+          cat > guest.sh <<'GUEST'
+          #!/bin/bash
+          set -euo pipefail
+          exec >/dev/ttyS0 2>&1
+          finalize() {
+            local rc=$?
+            trap - EXIT
+            echo "MELANIA_QEMU_NATIVE_REFRESH_GUEST_EXIT=$rc"
+            sync
+            systemctl --no-block poweroff
+            exit "$rc"
+          }
+          trap finalize EXIT
+          command -v python3 >/dev/null
+          modprobe virtio_gpu
+          deadline=$((SECONDS+25))
+          until [[ -c /dev/dri/card0 && -r /sys/class/drm/card0-Virtual-1/enabled ]] &&
+                [[ "$(cat /sys/class/drm/card0-Virtual-1/enabled)" == enabled ]]; do
+            (( SECONDS < deadline )) || { echo MELANIA_QEMU_NATIVE_REFRESH_BASELINE_NOT_ACTIVE=true; exit 1; }
+            sleep .25
+          done
+          echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true
+          MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+            timeout --signal=TERM --kill-after=2s 5s python3 /usr/local/sbin/melania-refresh-observer.py --phase baseline
+          GUEST
+          bash -n guest.sh
+          cat > meta-data <<'META'
+          instance-id: melania-refresh-inventory
+          local-hostname: melania-refresh-qemu
+          META
+          cat > user-data <<SEED
+          #cloud-config
+          package_update: false
+          package_upgrade: false
+          ssh_pwauth: false
+          ssh_quiet_keygen: true
+          write_files:
+            - path: /usr/local/sbin/melania-refresh-observer.py
+              permissions: '0700'
+              encoding: b64
+              content: $(base64 -w0 "$root/scripts/qemu-native-refresh-probe.py")
+            - path: /usr/local/sbin/melania-refresh-inventory.sh
+              permissions: '0700'
+              encoding: b64
+              content: $(base64 -w0 guest.sh)
+          runcmd:
+            - [ /bin/bash, /usr/local/sbin/melania-refresh-inventory.sh ]
+          SEED
+          cloud-localds seed.iso user-data meta-data
+          : > "$out/serial.log"
+          device=virtio-vga,xres=1024,yres=768
+          printf '%s\n' "$device" > "$out/qemu-display.txt"
+          python3 "$root/scripts/qemu-disposable-phase-deadline.py" --serial "$out/serial.log" --boot 1400 --workload 180 -- \
+            qemu-system-x86_64 -machine q35,accel=tcg -m 3072 -smp 2 \
+            -display none -vga none -device "$device" -monitor none -nic none -no-reboot \
+            -serial "file:$out/serial.log" -drive "file=guest.qcow2,if=virtio,format=qcow2" \
+            -drive "file=seed.iso,if=virtio,format=raw,readonly=on"
+          sed 's/\r$//' "$out/serial.log" > "$out/serial.normalized.log"
+          python3 - "$out/serial.normalized.log" <<'PY'
+          import json,sys
+          from pathlib import Path
+          lines=Path(sys.argv[1]).read_text(errors='replace').splitlines()
+          prefix='MELANIA_QEMU_NATIVE_REFRESH_CRTC='
+          start='MELANIA_QEMU_FOCUSED_WORKLOAD_START=true'
+          done='MELANIA_QEMU_NATIVE_REFRESH_GUEST_EXIT=0'
+          found=[i for i,line in enumerate(lines) if line.startswith(prefix)]
+          assert len(found)==lines.count(start)==lines.count(done)==1
+          assert lines.index(start)<found[0]<lines.index(done)
+          info=json.loads(lines[found[0]][len(prefix):])
+          assert info['phase']=='baseline' and info['refresh_millihz']==74993
+          assert all(type(info[k]) is int and info[k]>0 for k in ('device','connector','encoder','crtc','framebuffer'))
+          assert len({info[k] for k in ('connector','encoder','crtc','framebuffer')})==4
+          assert set(info['rows'])=={'74993','60004'}
+          for rate,expected in [(74993,(82290,1382,794)),(60004,(65000,1344,806))]:
+              row=info['rows'][str(rate)]
+              clock,htotal,vtotal=expected
+              assert (row['clock'],row['htotal'],row['vtotal'])==expected
+              assert (row['hdisplay'],row['vdisplay'])==(1024,768)
+              assert 1024<row['hsync_start']<row['hsync_end']<htotal
+              assert 768<row['vsync_start']<row['vsync_end']<vtotal
+              assert (clock*1000000+htotal*vtotal//2)//(htotal*vtotal)==rate
+          assert info['rows']['74993']!=info['rows']['60004']
+          print('Read-only stock QEMU timing inventory verified; no mode change was attempted.')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: qemu-native-refresh-inventory-only
+          retention-days: 7
+          path: ${{ runner.temp }}/native-refresh-inventory-report/
+          if-no-files-found: warn
