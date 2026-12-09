@@ -98,6 +98,15 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertLess(boundary,BRIDGE.index('std::io::stdout().flush()?',boundary))
         self.assertIn('if integrated_kms && run_result.is_err()', BRIDGE)
         cleanup=BRIDGE[BRIDGE.index('if integrated_kms && run_result.is_err()'):]
+        fence=cleanup.split("state.continuous_worker.take()",1)[0]
+        self.assertLess(fence.index("state.native_presentation_guard.revoke()"),
+                        fence.index("revoke_wayland_input_for_lost_seat(&mut state)"))
+        for obligation in ("SessionEvent::PauseSession", "state.render_scheduler.set_seat_active(false)",
+                           "state.continuous_redraw.set_seat_active(false)", "startup_input_context.suspend()",
+                           "revoke_client_dmabuf_gpu(&mut state)", "state.continuous_pending=None",
+                           "state.continuous_inflight.take()", "state.continuous_presentation_token.take()"):
+            self.assertIn(obligation,fence)
+        self.assertNotIn("flush_clients",fence)
         self.assertLess(cleanup.index('state.continuous_worker.take()'),
                         cleanup.index('join.join()'))
         self.assertLess(cleanup.index('join.join()'),

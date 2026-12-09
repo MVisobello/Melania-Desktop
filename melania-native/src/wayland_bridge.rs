@@ -10247,9 +10247,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     ).into())
     })();
     if integrated_kms && run_result.is_err() {
-        // Release client DMA-BUF EGL images and imported textures before
-        // teardown of their libseat kernel GPU; never reuse the VT epoch.
+        // A terminal presenter/query error need not arrive via the udev or
+        // libseat callbacks. Revoke the same old authority before teardown
+        // even in that case, without dispatching or flushing a stale receipt.
+        if !state.native_presentation_guard.permanently_revoked() {
+            state.native_presentation_guard.revoke();
+        }
+        state.lifecycle.on_session(SessionEvent::PauseSession);
+        state.render_scheduler.set_seat_active(false);
+        state.continuous_redraw.set_seat_active(false);
+        startup_input_context.suspend();
+        revoke_wayland_input_for_lost_seat(&mut state);
         revoke_client_dmabuf_gpu(&mut state);
+        state.continuous_pending=None;
+        state.continuous_inflight.take();
+        state.continuous_presentation_token.take();
+        println!("MELANIA_NATIVE_TERMINAL_KMS_AUTHORITY_REVOKED=true");
         // Close the pending-job producer first, allowing the KMS receiver
         // to observe EOF. Its normal error/Drop path attempts CRTC rollback.
         // Never release the libseat descriptor before this thread ends.
