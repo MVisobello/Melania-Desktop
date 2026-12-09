@@ -318,6 +318,60 @@ struct DirectOutputFlight {
 type ContinuousFlight=(PlannedSceneFrame,Vec<(WlSurface,wl_buffer::WlBuffer)>,
     Option<DirectOutputFlight>);
 
+/// The compositor's exact last internally accepted continuous KMS receipt.
+/// This is historical geometry provenance only, never permission to publish
+/// a different scene or resume protocol callbacks or input.
+#[derive(Default)]
+struct ContinuousKmsBoundary(
+    Option<(PresentationToken,melania_native::native_frame_order::FrameIdentity)>
+);
+
+impl ContinuousKmsBoundary {
+    fn record(
+        &mut self,current:Option<PresentationToken>,accepted:PresentationToken,planned:PlannedSceneFrame,
+    ) {
+        use melania_native::native_frame_order::FrameIdentity;
+        let frame=FrameIdentity::new(planned.ticket.epoch,planned.ticket.sequence,planned.generation);
+        let ordered=self.0.is_none_or(|(owner,old)|owner!=accepted ||
+            (frame.epoch==old.epoch && frame.sequence>old.sequence && frame.generation>=old.generation));
+        self.0=(current==Some(accepted) && ordered && frame.epoch!=0 &&
+            frame.sequence!=0 && frame.generation!=0).then_some((accepted,frame));
+    }
+
+    fn snapshot(
+        &self,current:Option<PresentationToken>,has_unsettled_frame:bool,
+    )->Option<melania_native::native_frame_order::FrameIdentity> {
+        let (owner,frame)=self.0?;
+        (!has_unsettled_frame && current==Some(owner)).then_some(frame)
+    }
+}
+
+#[test]
+fn continuous_boundary_only_names_the_current_accepted_frame() {
+    use melania_native::native_frame_order::FrameIdentity;
+    use melania_native::render_scheduler::FrameTicket;
+    let mut active=NativePresentationGuard::default();
+    active.arm_initial(true).unwrap();
+    let mut foreign=NativePresentationGuard::default();
+    foreign.arm_initial(true).unwrap();
+    let seat=active.ticket(true).unwrap();
+    let other=foreign.ticket(true).unwrap();
+    let plan=|epoch,sequence,generation|PlannedSceneFrame{ticket:FrameTicket{epoch,sequence},generation};
+    let mut ledger=ContinuousKmsBoundary::default();
+    assert_eq!(ledger.snapshot(Some(seat),false),None);
+    ledger.record(Some(seat),seat,plan(4,10,7));
+    assert_eq!(ledger.snapshot(Some(seat),false),Some(FrameIdentity::new(4,10,7)));
+    assert_eq!(ledger.snapshot(Some(seat),true),None);
+    assert_eq!(ledger.snapshot(Some(other),false),None);
+    assert_eq!(ledger.snapshot(active.ticket(false),false),None);
+    ledger.record(Some(seat),seat,plan(4,9,7));
+    assert_eq!(ledger.snapshot(Some(seat),false),None);
+    ledger.record(Some(seat),other,plan(4,11,8));
+    assert_eq!(ledger.snapshot(Some(seat),false),None);
+    ledger.record(Some(seat),seat,plan(4,0,8));
+    assert_eq!(ledger.snapshot(Some(seat),false),None);
+}
+
 struct BridgeState {
     qemu_wake_frame:Option<QemuWakeFrameSlot>,
     qemu_s3_dma_protocol:Option<QemuS3DmaProtocol>,
@@ -429,6 +483,7 @@ struct BridgeState {
     // Stage89: the token is minted at worker enqueue time. A frame ACK
     // after libseat/VT revocation must never release clients or callbacks.
     continuous_presentation_token:Option<PresentationToken>,
+    continuous_kms_boundary:ContinuousKmsBoundary,
     // A Wayland callback cannot return a transport error to the main loop.
     // Preserve the first fatal submission failure until the owner rolls back.
     continuous_submission_failure:melania_native::native_submission_failure::SubmissionFailure,
@@ -1391,6 +1446,10 @@ impl BridgeState {
         // A persistent resize may coalesce many pointer motions while KMS
         // is in flight. Send the next configure only after the actual ACK.
         if self.persistent_gpu_resize() {self.gpu_resize_flush();}
+        // Keep frame identity from the accepted wire ticket, not the
+        // diagnostic callback count or a later repaint on the worker.
+        self.continuous_kms_boundary.record(
+            self.native_presentation_guard.ticket(self.lifecycle.seat_active()),ticket,planned);
         // If more damage arrived while KMS was in flight, render the latest.
         self.submit_continuous_frame()?;
         Ok(())
@@ -8050,6 +8109,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
         continuous_presentation_token:None,
+        continuous_kms_boundary:ContinuousKmsBoundary::default(),
         continuous_submission_failure:Default::default(),
         prepared_vt:if prepared_vt_enabled {PreparedVt::Armed} else {PreparedVt::Off},
         vt_pending_shm:None,
