@@ -13,7 +13,8 @@ jobs:
     # Preserve the already verified Forky TCG CPU (AVX2 disabled). The
     # Ubuntu 26.04 C startup objects require an incompatible newer ISA.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # This is host apt and compilation only; guest/PAM deadlines are separate.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
