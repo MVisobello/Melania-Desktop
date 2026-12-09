@@ -208,6 +208,17 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   payload+=("melania-auth-resize-client=$resize_client")
 fi
 extra_packages=''
+# Only these two focused guest dispatches reach the GDB-backed probe
+# functions. Provisioning it everywhere can pull libc debug/dev packages
+# and regenerate an initramfs before the graphics test even starts.
+gdb_package=''
+gdb_gate=''
+case "$guest_arg" in
+  --direct-gpu-only|--retained-gpu-only)
+    gdb_package='  - gdb'
+    gdb_gate='MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM '
+    ;;
+esac
 if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
   [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
@@ -260,7 +271,7 @@ packages:
   - libwayland-client0
   - libwayland-server0
   - libdisplay-info1
-  - gdb
+$gdb_package
 $extra_packages
 write_files:
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
@@ -268,7 +279,7 @@ write_files:
     encoding: b64
     content: $encoded
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
