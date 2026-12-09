@@ -44,12 +44,12 @@ jobs:
           222541431298a515c46353eb10c5fcedefb98778d34b7ebec2a1e4a674be6e94  scripts/qemu-drm-fresh-gles.c
           16069f824aa6a2a8b674267b0b19889a2c28b3aba14e08da2a565353148c1ef0  scripts/qemu-drm-fresh-gles.h
           845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
-          b00a72967d4ad3eeb2deb9acaceb39e1046dece9a277763de4cb0376fe431fa4  scripts/fetch-qemu-noble-mesa-inputs.py
+          6594da829ccc75ae2461dfdd2212241b00af0978f9ba07c6b5189cdfe215d4e6  scripts/fetch-qemu-noble-mesa-inputs.py
           54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7  docs/NATIVE-QEMU-NOBLE-MESA-PAYLOAD.json
           baf34cd8be55898e0b702f497fd91440269a0e13f2a8a99e55a7df93a533d792  scripts/test-qemu-drm-fresh-renderer-receipt.py
           09d2513969287a124eb63384d1aa5ee5ca48c36dc6669717f5ef92df70f15d1c  scripts/test-qemu-noble-mesa-payload.py
           eba9520a6934c5fc3f687e81175f6c26a5fc85885e190ff8993d5444504effca  docs/NATIVE-QEMU-NOBLE-MESA-TRANSPORT.json
-          608e67a77d1e7489123172871bd956bddae46b3523b1152114d3dd739b2968f4  scripts/test-qemu-noble-mesa-transport.py
+          78398ee92334724a78131e55b620690664a7ae59cd3682f45e8ff3ec8bc8f315  scripts/test-qemu-noble-mesa-transport.py
           c57c02dcd68bdba8eeffd63d3d340c12a87581efad601652eae44973a1a29518  scripts/test-qemu-noble-mesa-release-cache.py
           9d4f4371a10ab9d6210c4cc1c2be3bce6f650aaabce43c654bf1b810adb0b915  tests/fixtures/qemu-noble-mesa-snapshot-20261017/noble-updates.InRelease
           48244416c2ef14cc7aff0da4cd845bfcdcc89173c817ae1fced363831098663b  tests/fixtures/qemu-noble-mesa-snapshot-20261017/noble-security.InRelease

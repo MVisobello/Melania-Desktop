@@ -187,5 +187,66 @@ class FourPackageSnapshot(unittest.TestCase):
                           if '"status"' in l], ["wrong-digest-or-length"] * len(wanted))
 
 
+class ThreeImmutableDirectWindows(unittest.TestCase):
+    setUp = FourPackageSnapshot.setUp
+    arguments = FourPackageSnapshot.arguments
+    def test_limit_applies_to_only_three_immutable_signed_tuples_not_other_origins(self):
+        names = {"libgl1-mesa-dri", "libelf1t64", "libexpat1"}
+        selected = set()
+        for name in self.pins:
+            pin, filename, size, audited = self.arguments(name)
+            routes = LOAD["package_origins"](pin, filename, size, audited, four_package_snapshot=True)
+            window = LOAD["direct_package_window"]
+            for route in routes:
+                extra = window(pin, filename, route, size, size, pin["sha256"])
+                if extra is not None:
+                    selected.add(name)
+                    self.assertEqual(extra, 115)
+                    self.assertEqual(route, audited)
+            self.assertIsNone(window(None, filename, audited, size, size, pin["sha256"]))
+        self.assertEqual(selected, names)
+        self.assertEqual(LOAD["transfer_seconds"](3264314), 115)  # libc6 remains adaptive, not overridden
+
+    def test_immutable_publication_tuple_substitutions_do_not_extend_time(self):
+        pin, filename, size, audited = self.arguments("libgl1-mesa-dri")
+        window = LOAD["direct_package_window"]
+        for url in (audited+"?foo=1", audited.replace("878938916","878938917"),
+                    audited.replace("launchpadlibrarian.net","launchpadlibrarian.net.example"),
+                    audited.replace("https:", "http:")):
+            self.assertIsNone(window(pin, filename, url, size, size, pin["sha256"]))
+        for k, v in {"pocket":"noble", "arch":"arm64", "version":"9", "sha256":"0"*64,
+                     "path":"pool/../" + filename}.items():
+            self.assertIsNone(window(dict(pin, **{k:v}), filename, audited, size, size, pin["sha256"]))
+        self.assertIsNone(window(pin, filename, audited, size+1, size, pin["sha256"]))
+        self.assertIsNone(window(pin, filename, audited, size, size+1, pin["sha256"]))
+        self.assertIsNone(window(pin, filename, audited, size, size, "0"*64))
+        self.assertIsNone(window(pin, "../"+filename, audited, size, size, pin["sha256"]))
+
+    def test_real_fetch_precedence_fallback_and_shared_deadline_bound(self):
+        pin, filename, size, audited = self.arguments("libelf1t64")
+        wanted = LOAD["package_origins"](pin, filename, size, audited, four_package_snapshot=True)
+        for total, pass_through in ((600, [30, 115, 30, 30, 30]), (65, [30, 45, 30, 30, 30])):
+            calls, now = [], [0.]
+            def simulated_curl(args, **kw):
+                calls.append((args[-3], float(args[args.index("--max-time")+1]),
+                              args[args.index("--connect-timeout")+1]))
+                if len(calls) == 1:
+                    now[0] += 20
+                # A 200 of the right byte length and wrong bytes is still rejected.
+                Path(args[-1]).write_bytes(b"z"*size)
+                return subprocess.CompletedProcess(args, 0, "200", "")
+            with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
+                root = Path(work)
+                (root/"debs").mkdir()
+                with patch.object(LOAD["subprocess"], "run", simulated_curl):
+                    with self.assertRaisesRegex(SystemExit, "incomplete exact acquisition"):
+                        LOAD["acquire_packages"](root, {filename:(pin,"debs",size,audited)},
+                            budget=LOAD["StageBudget"](total, clock=lambda:now[0]), four_package_snapshot=True)
+                self.assertEqual(list((root/"debs").iterdir()), [])
+            self.assertEqual([x[0] for x in calls], wanted)
+            self.assertEqual([x[1] for x in calls], pass_through)
+            self.assertEqual([x[2] for x in calls], ["8.000"]*len(calls))
+
+
 if __name__ == "__main__":
     unittest.main()

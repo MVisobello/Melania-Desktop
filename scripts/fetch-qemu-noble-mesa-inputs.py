@@ -37,6 +37,13 @@ FOUR_PACKAGE_RECORDS = {
         "pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.6_amd64.deb",
         98940, "494b8e672f722130c6bca6a7bc4cc31a43ca891a31d60d868bfdd699a3c20b13"),
 }
+DIRECT_PACKAGE_SECONDS = 115
+DIRECT_PACKAGE_FILES = {
+    # Immutable Launchpad publication IDs observed for these exact signed rows.
+    "libgl1-mesa-dri": "878938916",
+    "libelf1t64": "782402155",
+    "libexpat1": "877863681",
+}
 MAX_PACKAGE = 32 * 1024 * 1024
 LOCK_HASH = "54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7"
 TRANSPORT_HASH = "eba9520a6934c5fc3f687e81175f6c26a5fc85885e190ff8993d5444504effca"
@@ -146,12 +153,30 @@ def checked_routes(plan, transport):
     return transport
 
 
-def fetch(out, origins, cap, digest=None, size=None, quick=False, *, budget):
+def direct_package_window(pin, filename, origin, cap, length, digest):
+    if pin is None:
+        return None
+    file_id = DIRECT_PACKAGE_FILES.get(pin["name"])
+    if file_id is None:
+        return None
+    review = FOUR_PACKAGE_RECORDS[pin["name"]]
+    eligible = (pin["pocket"], pin["version"], pin["arch"], pin["path"], length, digest)
+    basename = Path(review[3]).name
+    if eligible != review or pin["sha256"] != digest or cap != length or filename != basename:
+        return None
+    exact = f"https://launchpadlibrarian.net/{file_id}/{basename}"
+    if origin == exact and official_url(origin, {"launchpadlibrarian.net"}):
+        return DIRECT_PACKAGE_SECONDS
+    return None
+
+
+def fetch(out, origins, cap, digest=None, size=None, quick=False, *, budget, direct_package=None):
     temporary = out.with_suffix(out.suffix + ".part")
-    limit = transfer_seconds(size if size is not None else cap)
+    default_limit = transfer_seconds(size if size is not None else cap)
     # Public inputs only. Log flight status for every bounded candidate,
     # including byte-identical-status failures; never log auth or signed URLs.
     for url in dict.fromkeys(origins):
+        limit = direct_package_window(direct_package, out.name, url, cap, size, digest) or default_limit
         for attempt in range(1, 3 if quick else 2):
             temporary.unlink(missing_ok=True)
             left = budget.left()
@@ -434,7 +459,8 @@ def acquire_packages(out, records, *, budget, cache=None, four_package_snapshot=
         dest = out/folder/basename
         fetch(dest, package_origins(pin, basename, length, audited_url,
                                     four_package_snapshot=four_package_snapshot),
-              length, pin["sha256"], length, budget=budget)
+              length, pin["sha256"], length, budget=budget,
+              direct_package=pin if four_package_snapshot else None)
         if cache is not None:
             cache.preserve(dest)
         print(f"Verified package bytes: {name} {version}", flush=True)
