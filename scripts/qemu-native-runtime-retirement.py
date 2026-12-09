@@ -85,6 +85,29 @@ def require_socket_retired(path, lines, inode):
             raise ValueError("old Wayland listener still exists; no fallback")
 
 
+def observe_optional_admission(uid, session, pid, still_alive, pinned, pins_now, deadline):
+    profile=PROFILE.with_name("login-admission-profile")
+    observer=PROFILE.with_name("login-admission.py")
+    if not os.path.lexists(profile) and not os.path.lexists(observer):
+        return
+    # This additional observer has no process launch, retirement, or auth
+    # authority. It is loaded only from the same verified immutable ISO.
+    from importlib.util import module_from_spec, spec_from_file_location
+    for path in (profile,observer):
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            raise ValueError("unexpected disposable admission payload")
+    if not (os.statvfs(PROFILE.parent).f_flag & os.ST_RDONLY):
+        raise ValueError("admission observer payload is not read-only")
+    spec=spec_from_file_location("packaged_greetd_admission", observer)
+    if spec is None or spec.loader is None:
+        raise ValueError("unavailable packaged admission observer")
+    sys.dont_write_bytecode=True
+    module=module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.observe_pinned(uid,session,pid,still_alive,pinned,pins_now,deadline)
+
+
 def main():
     if os.geteuid() != 0 or (BASE / "DISPOSABLE").lstat().st_uid != 0 or PROFILE.read_text().strip() != "runtime-incomplete":
         raise ValueError("runtime teardown observation is disposable-root only")
@@ -116,6 +139,8 @@ def main():
         if watch.poll(0):
             raise ValueError("native PID exited before its live proof")
         print(f"MELANIA_QEMU_DM_ROOT_RUNTIME_PINNED={session} pid={pid} wayland_inode={inode} DRM={device}", flush=True)
+        observe_optional_admission(int(uid),session,pid,lambda:not watch.poll(0),(inode,device),
+                                   lambda:kernel_pins(pid,int(uid),cgroup,path),deadline)
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not any(events & select.POLLIN for _, events in watch.poll(int(remaining * 1000))):
             raise ValueError("pinned native PID did not exit within the original bound")

@@ -10,6 +10,12 @@ case "$login_mode" in
   *) die 'Invalid installed native QEMU login opt-in' ;;
 esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
+admission=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-admission ]]; then
+  admission=yes
+  # The existing PAM, 12-frame failure, teardown and fallback are unchanged.
+  login_load=runtime-incomplete
+fi
 case "$login_mode:$login_load" in
   *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete) ;;
   *) die 'Nondefault login workload requires the disposable display-manager probe' ;;
@@ -86,6 +92,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' runtime-incomplete > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-runtime-retirement.py" payload/login-runtime-witness.py
     files+=(login-workload login-runtime-witness.py)
+    if [[ "$admission" == yes ]]; then
+      printf '%s\n' greetd-admission > payload/login-admission-profile
+      install -m 0444 "$root/scripts/qemu-native-greetd-admission.py" payload/login-admission.py
+      files+=(login-admission-profile login-admission.py)
+    fi
   fi
 fi
 (cd payload && sha256sum "${files[@]}" > SHA256SUMS)
@@ -153,6 +164,18 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   else
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'No authenticated native and Labwc sequence observed'
+  fi
+  if [[ "$admission" == yes ]]; then
+    awk '
+      /^MELANIA_QEMU_DM_ROOT_RUNTIME_PINNED=/ { pinned=NR; p++ }
+      /^MELANIA_QEMU_DM_ADMISSION_GET_SESSION_BY_PID=/ { session=NR; s++ }
+      /^MELANIA_QEMU_DM_ADMISSION_ONLY_LOCK_NOT_STARTED=true$/ { observed=NR; o++ }
+      /^MELANIA_QEMU_DM_ROOT_RUNTIME_RETIRED=/ { retired=NR; r++ }
+      /^MELANIA_QEMU_DM_ROOT_NATIVE_SESSION_GONE=/ { gone=NR; g++ }
+      /^MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true$/ { labwc=NR; l++ }
+      END { exit !(p==1 && s==1 && o==1 && r==1 && g==1 && l==1 &&
+                  pinned<session && session<observed && observed<retired && retired<gone && gone<labwc) }
+    ' "$normalized" || die 'No exact admission-only witness before verified retirement/fresh Labwc login'
   fi
   if [[ "$login_load" == persistent ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true' "$normalized")" == 1 ]] ||
