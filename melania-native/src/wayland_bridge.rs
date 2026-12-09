@@ -7380,8 +7380,35 @@ impl LiveMultiModeBridge {
     fn snapshot_shifted_withdrawal(
         &self,state:&BridgeState,notice:&melania_native::native_gbm_scanout::QemuLiveWithdrawalNotice,
     )->Result<ShiftedWithdrawalBridgeSnapshot,Box<dyn Error>> {
+        let snapshot=self.snapshot_shifted_source(state,notice.before,notice.key)?;
+        let original=self.base.iter().find(|(head,_,_)|head.id==notice.key.survivor)
+            .ok_or("missing shifted survivor baseline")?;
+        if !equal_live_wayland_outputs(&[notice.output],&[*original]) {
+            return Err("shifted withdrawal notice does not preserve the old survivor route".into());
+        }
+        Ok(snapshot)
+    }
+
+    /// The pre-detach responder has no event-loop caller yet. Only the
+    /// bridge can establish the original live WlSurface pair's identity.
+    fn stage_shifted_source(
+        &self,state:&BridgeState,owner:&OwnedSeatCard,
+        request:melania_native::native_gbm_scanout::QemuStageShiftedSource,
+    )->Result<(),Box<dyn Error>> {
+        let (before,key)=request.scope();
+        let _owned=owner.live_fd()?;
+        let snapshot=self.snapshot_shifted_source(state,before,key)?;
+        request.respond(Instant::now(),snapshot.before,snapshot.key,snapshot.accepted,
+            snapshot.projections,snapshot.roles.map(|(slot,_,rect)|(slot,rect)),
+            snapshot.pointer)?;
+        Ok(())
+    }
+
+    fn snapshot_shifted_source(
+        &self,state:&BridgeState,before:PresentationToken,
+        key:melania_native::native_presentation_guard::QemuPreviewTopologyKey,
+    )->Result<ShiftedWithdrawalBridgeSnapshot,Box<dyn Error>> {
         use melania_native::output_scale::ScanoutProjection;
-        let key=notice.key;
         let current=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
         let unsettled=state.continuous_inflight.is_some() ||
             state.continuous_presentation_token.is_some() || state.continuous_pending.is_some() ||
@@ -7394,7 +7421,7 @@ impl LiveMultiModeBridge {
             state.gpu_resize_latest.is_some() || state.gpu_managed_configure.is_some() ||
             state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty();
         let accepted=state.continuous_kms_boundary.snapshot(current,unsettled)
-            .filter(|frame|current==Some(notice.before) &&
+            .filter(|frame|current==Some(before) &&
                 frame.generation==state.presented_layout_generation)
             .ok_or("shifted withdrawal has no current exact accepted KMS boundary")?;
         if state.gpu_watch.revoked() || state.persistent_stop_pending() ||
@@ -7413,11 +7440,8 @@ impl LiveMultiModeBridge {
             head.id==id && (head.logical_x,head.logical_y)==(x,0) &&
             (head.physical_width,head.physical_height)==(w,h) &&
             (u32::from(mode.width),u32::from(mode.height),mode.refresh_millihz)==(w,h,hz));
-        let left=expected(key.survivor,64,1280,800,74994).ok_or("unexpected shifted survivor")?;
+        expected(key.survivor,64,1280,800,74994).ok_or("unexpected shifted survivor")?;
         expected(key.removed,1344,1024,768,60004).ok_or("unexpected shifted departing display")?;
-        if !equal_live_wayland_outputs(&[notice.output],&[*left]) {
-            return Err("shifted withdrawal notice does not preserve the old survivor route".into());
-        }
         let active=state.verified_shm_outputs.as_ref().ok_or("missing current verified layout")?;
         let projections:[ScanoutProjection;2]=active.layout.projections().try_into()
             .map_err(|_|"missing exact two-head preview projections")?;
@@ -7453,7 +7477,7 @@ impl LiveMultiModeBridge {
                 p.desktop_to_scanout(pointer.0,pointer.1).is_some()) {
             return Err("shifted withdrawal pointer/role anchor is unverified".into());
         }
-        Ok(ShiftedWithdrawalBridgeSnapshot{before:notice.before,key,accepted,
+        Ok(ShiftedWithdrawalBridgeSnapshot{before,key,accepted,
             projection_revision:active.layout.logical().revision(),projections,roles,pointer})
     }
 }

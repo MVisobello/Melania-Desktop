@@ -173,6 +173,97 @@ impl<M:PartialEq> WorkerSourceTransaction<M> {
     fn consume_on_withdrawal(&mut self)->Option<WorkerOriginalSource<M>> {self.0.take()}
 }
 
+/// Non-privileged, process-local preview bridge request. No client wire
+/// request can create the private response port. Receiving a reply neither
+/// verifies a connector loss nor grants a new presentation lease.
+pub struct QemuStageShiftedSource {
+    before:crate::native_presentation_guard::PresentationToken,
+    key:crate::native_presentation_guard::QemuPreviewTopologyKey,
+    until:Instant,
+    response:std::sync::mpsc::SyncSender<ShiftedSourceResponse>,
+}
+
+struct ShiftedSourceResponse {
+    accepted:FrameIdentity,
+    projections:[ScanoutProjection;2],
+    roles:[(u64,crate::retained_gpu_layout::GpuRect);2],
+    pointer:(f64,f64),
+}
+
+impl QemuStageShiftedSource {
+    pub fn scope(&self)->(crate::native_presentation_guard::PresentationToken,
+        crate::native_presentation_guard::QemuPreviewTopologyKey) {(self.before,self.key)}
+
+    pub fn respond(
+        self,now:Instant,before:crate::native_presentation_guard::PresentationToken,
+        key:crate::native_presentation_guard::QemuPreviewTopologyKey,accepted:FrameIdentity,
+        projections:[ScanoutProjection;2],roles:[(u64,crate::retained_gpu_layout::GpuRect);2],
+        pointer:(f64,f64),
+    )->Result<(),&'static str> {
+        if now>=self.until || (before,key)!=(self.before,self.key) {
+            return Err("expired or foreign shifted source request");
+        }
+        self.response.try_send(ShiftedSourceResponse{accepted,projections,roles,pointer})
+            .map_err(|_|"expired shifted source receiver")
+    }
+}
+
+struct PendingShiftedSource<M> {
+    source:WorkerSourceTransaction<M>,
+    until:Instant,
+    response:std::sync::mpsc::Receiver<ShiftedSourceResponse>,
+}
+
+impl<M:PartialEq> WorkerSourceTransaction<M> {
+    /// A future event-loop caller must abandon the pending exchange when
+    /// queueing new work or receiving a seat/topology event. This takes the
+    /// original slot now, so a second arm cannot overlap the first.
+    fn stage_shifted_source(
+        &mut self,now:Instant,preview_deadline:Instant,
+    )->Option<(QemuStageShiftedSource,PendingShiftedSource<M>)> {
+        let until=now.checked_add(Duration::from_secs(2))?.min(preview_deadline);
+        let source=self.0.take()?;
+        if now>=until {return None;}
+        let (before,key)=(source.boundary.seat,source.boundary.preview);
+        let (send,response)=std::sync::mpsc::sync_channel(1);
+        Some((QemuStageShiftedSource{before,key,until,response:send},
+            PendingShiftedSource{source:WorkerSourceTransaction(Some(source)),until,response}))
+    }
+}
+
+/// Historical, non-publishing facts only. Does not expose a request port,
+/// cannot re-arm this pass, and presently has no rendering consumer.
+struct ApprovedShiftedSource<M> {
+    source:WorkerOriginalSource<M>,
+    pointer:(f64,f64),
+}
+
+impl<M:PartialEq> PendingShiftedSource<M> {
+    /// Consuming the receiver is terminal even on empty, stale or foreign
+    /// input. Only call at the future bounded rendezvous completion, after
+    /// the request has been handled; never block inside calloop.
+    fn finish(mut self,now:Instant,current:Option<&WorkerSourceBoundary<M>>,
+        scene:&RecoverableLogicalScene,
+    )->Option<ApprovedShiftedSource<M>> {
+        if now>=self.until || !self.source.keep_if_current(current,scene) {return None;}
+        let answer=self.response.try_recv().ok()?;
+        let source=self.source.0.as_ref()?;
+        let left=source.boundary.heads[0].projection;
+        let right=source.boundary.heads[1].projection;
+        if answer.accepted!=source.boundary.frame || left==right ||
+            !answer.projections.contains(&left) || !answer.projections.contains(&right) ||
+            !source.scene.windows().iter().zip(answer.roles).all(|(original,(slot,rect))|
+                (original.id,original.rect)==(slot,rect)) ||
+            left.desktop_to_scanout(answer.pointer.0,answer.pointer.1).is_none() {
+            return None;
+        }
+        // Return original one-use provenance, not a way to re-arm the
+        // rendezvous. Future integration must immediately consume this into
+        // a staged cohort, and still obtain an independent fresh DRM proof.
+        Some(ApprovedShiftedSource{source:self.source.0.take()?,pointer:answer.pointer})
+    }
+}
+
 /// Historical scene bound to an independently verified survivor readback;
 /// even this capsule cannot publish or grant another frame callback.
 struct BoundWorkerOriginalSource<'readback,'card> {
@@ -240,6 +331,52 @@ mod worker_source_transaction_tests {
         (WorkerSourceBoundary{seat:seat(),dispatch:MultiOutputScanoutEpoch::allocate().unwrap(),
             preview:QemuPreviewTopologyKey{catalog_revision:3,survivor:36,removed:43},
             frame:FrameIdentity::new(4,51,13),heads},scene)
+    }
+
+    #[test]
+    fn shifted_request_replies_once_with_same_ordered_source_and_deadline() {
+        let (key,scene)=fixture();
+        let now=Instant::now();
+        let mut transaction=WorkerSourceTransaction::capture(key,key.frame,&scene).unwrap();
+        let (request,pending)=transaction.stage_shifted_source(now,now+Duration::from_secs(50)).unwrap();
+        assert!(transaction.stage_shifted_source(now,now+Duration::from_secs(50)).is_none());
+        assert_eq!(request.scope(),(key.seat,key.preview));
+        let roles=[(7,scene.get(7).unwrap().rect),(9,scene.get(9).unwrap().rect)];
+        let projections=key.heads.map(|head|head.projection);
+        let pointer=(225.5,121.5);
+        request.respond(now,key.seat,key.preview,key.frame,projections,roles,pointer).unwrap();
+        let approved=pending.finish(now,Some(&key),&scene).unwrap();
+        assert_eq!(approved.source.boundary.frame,key.frame);
+        assert!(std::ptr::eq(approved.source.scene.get(7).unwrap().pixels(),scene.get(7).unwrap().pixels()));
+        assert_eq!(approved.pointer,pointer);
+    }
+
+    #[test]
+    fn shifted_rendezvous_rejects_late_reordered_foreign_and_unsettled_replies() {
+        let (key,scene)=fixture();
+        let now=Instant::now();
+        let roles=[(7,scene.get(7).unwrap().rect),(9,scene.get(9).unwrap().rect)];
+        let projections=key.heads.map(|head|head.projection);
+        let pointer=(225.5,121.5);
+        let start=||WorkerSourceTransaction::capture(key,key.frame,&scene).unwrap()
+            .stage_shifted_source(now,now+Duration::from_secs(1)).unwrap();
+        let (request,pending)=start();
+        assert!(request.respond(now+Duration::from_secs(1),key.seat,key.preview,key.frame,
+            projections,roles,pointer).is_err());
+        assert!(pending.finish(now+Duration::from_secs(1),Some(&key),&scene).is_none());
+        let (request,pending)=start();
+        assert!(request.respond(now,seat(),key.preview,key.frame,projections,roles,pointer).is_err());
+        assert!(pending.finish(now,Some(&key),&scene).is_none());
+        for case in 0..5 {
+            let (request,pending)=start();
+            request.respond(now,key.seat,key.preview,
+                if case==0 {FrameIdentity::new(4,51,12)} else {key.frame},
+                if case==1 {[projections[0];2]} else {projections},
+                if case==2 {[roles[1],roles[0]]} else {roles},pointer).unwrap();
+            let advanced=WorkerSourceBoundary{frame:FrameIdentity::new(4,52,13),..key};
+            let current=match case {3=>None,4=>Some(&advanced),_=>Some(&key)};
+            assert!(pending.finish(now,current,&scene).is_none());
+        }
     }
 
     #[test]
