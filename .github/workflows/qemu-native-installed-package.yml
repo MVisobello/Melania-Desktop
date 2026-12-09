@@ -13,6 +13,7 @@ on:
       - '.github/workflows/qemu-native-installed-package.yml'
       - 'scripts/package-native-diagnostic-deb.py'
       - 'scripts/qemu-native-diagnostic-package-guest.sh'
+      - 'scripts/qemu-native-package-apt.sh'
       - 'scripts/run-qemu-native-diagnostic-package.sh'
       - 'scripts/watch-qemu-package-refusal.py'
       - 'tests/test_native_installed_qemu_runtime.py'

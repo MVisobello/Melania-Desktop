@@ -58,9 +58,10 @@ mkdir payload
 cp "$deb" payload/candidate.deb
 install -m 0555 "$client" payload/client
 install -m 0444 "$root/scripts/qemu-native-diagnostic-package-guest.sh" payload/guest.sh
+install -m 0444 "$root/scripts/qemu-native-package-apt.sh" payload/guest-apt.sh
 printf '%s\n' "$source_sha" > payload/expected-commit
 printf '%s\n' "$deb_version" > payload/expected-version
-files=(candidate.deb client guest.sh expected-commit expected-version)
+files=(candidate.deb client guest.sh guest-apt.sh expected-commit expected-version)
 if [[ -n "$previous" ]]; then
   cp "$previous" payload/previous.deb
   printf '%s\n' "$previous_commit" > payload/previous-commit
@@ -102,11 +103,8 @@ growpart:
   devices: ["/"]
 resize_rootfs: true
 ssh_pwauth: false
-packages:
-  - seatd
-  - libwayland-client0
-  - libegl-mesa0
-  - libgl1-mesa-dri
+package_update: false
+package_upgrade: false
 runcmd:
   - [bash, -c, 'code=0; mkdir -p /mnt/melania-native-package; mount -t iso9660 -o ro /dev/disk/by-label/MELANIA_PKG /mnt/melania-native-package && MELANIA_QEMU_INSTALLED_NATIVE=YES_DISPOSABLE_QEMU bash /mnt/melania-native-package/guest.sh > /dev/ttyS0 2>&1 || code=$?; echo MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=$code > /dev/ttyS0; sync; poweroff -f']
 YAML
@@ -114,11 +112,8 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   # The packaged service stays masked; the disposable guest starts a
   # dedicated transient service with its own immutable PAM fixture command.
   awk '
-    /^packages:$/ { print "bootcmd:"; print "  - [systemctl, mask, --runtime, greetd.service]" }
+    /^runcmd:$/ { print "bootcmd:"; print "  - [systemctl, mask, --runtime, greetd.service]" }
     { print }
-    /^  - seatd$/ {
-      print "  - greetd"; print "  - labwc"; print "  - wayland-utils"; print "  - libpam-systemd"
-    }
   ' user-data > user-data.login
   mv user-data.login user-data
 fi
