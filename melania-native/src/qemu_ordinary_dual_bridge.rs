@@ -48,6 +48,9 @@ pub(super) fn observe(
         verify:&dyn Fn()->Result<(),Box<dyn Error>>|->Result<(),Box<dyn Error>> {
         events.dispatch(Some(wait),state)?;
         display.dispatch_clients(state)?;
+        // The trusted locker performs a sync roundtrip after receiving LOCKED.
+        // Send its callback as part of each protected dispatch, not only once.
+        display.flush_clients()?;
         verify()?;
         if state.lock_wire_error || !state.lock_input.input_blocked() || state.focused.is_some() ||
             state.delivered_keys!=0 || state.delivered_buttons!=0 ||

@@ -20,6 +20,24 @@ def stage(phase,front=(43,67),old=(41,66),routes=((36,37,35),(39,40,38))):
 
 
 class OrdinaryDualHost(unittest.TestCase):
+    def test_post_locked_roundtrip_is_serviced_by_protected_pump(self):
+        dual=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
+        pump=dual.split("let pump=",1)[1].split("qemu_ordinary_dual_optics(fd",1)[0]
+        self.assertRegex(pump,r"display\.dispatch_clients\(state\)\?;[\s\S]*?"
+                              r"display\.flush_clients\(\)\?;\s*verify\(\)\?;")
+        stages=("challenge(\"black\"", "gate.confirm(", "locker.lock()",
+                "MELANIA_NATIVE_ORDINARY_DUAL_PUBLISHED=true", "while !watched.load(",
+                "pump(state,display,events,Duration::from_millis(12),verify)?;",
+                "gate.locker_died(")
+        positions=[dual.index(stage) for stage in stages]
+        self.assertEqual(positions, sorted(set(positions)))
+        self.assertEqual(dual.count("locker.lock()"),1)
+        locker=(ROOT/"melania-native/src/bin/qemu-lock-wire-client.rs").read_text()
+        self.assertRegex(locker,r"if s\.locked\{break;\}[\s\S]*?"
+                               r"queue\.roundtrip\(&mut s\)\?;\s*"
+                               r"if s\.finished[^\n]+\n\s*"
+                               r'println!\("MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"\)')
+
     def test_needs_both_unique_complete_routes(self):
         visible=stage("visible")
         self.assertEqual(len(D.exact_pair(visible,"visible",visible[-1])),2)
