@@ -3793,6 +3793,15 @@ impl CompositorHandler for BridgeState {
                 let rejection=if slot.failed || slot.frame.is_some() {
                     "already_submitted"
                 } else if &slot.role!=surface {
+                    let same_proxy=surface.client().is_some_and(|candidate|
+                        slot.role.client().is_some_and(|known|known.id()==candidate.id()));
+                    let role=smithay::wayland::compositor::get_role(surface).unwrap_or("none");
+                    let request=match assignment.as_ref() {
+                        Some(BufferAssignment::NewBuffer(_))=>"attach",
+                        Some(BufferAssignment::Removed)=>"detach",
+                        None=>"callback_only",
+                    };
+                    println!("MELANIA_NATIVE_X11_WAKE_SHM_FOREIGN same_proxy={same_proxy} role={role} request={request} callbacks={}",callbacks.len());
                     "foreign_surface"
                 } else if callbacks.len()+(slot.x11_callback.is_some() as usize)>1 {
                     "multiple_callbacks"
@@ -7204,18 +7213,26 @@ fn probe_qemu_authenticated_wake_input(
                         let hit=hit.filter(|(slot,_)|required_slot.is_none_or(|target|*slot==target));
                         let Some((id,surface))=hit else {
                             pointed=None;
-                            pointer.motion(state,None,&MotionEvent{location:point,
-                                serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32});
-                            pointer.frame(state);
+                            if x11.is_none() {
+                                pointer.motion(state,None,&MotionEvent{location:point,
+                                    serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32});
+                                pointer.frame(state);
+                            }
                             continue;
                         };
-                        let rect=state.direct_gpu_layout.geometry(*id).ok_or("missing wake pointer geometry")?;
-                        let origin:Point<f64,Logical>=(f64::from(rect.x),f64::from(rect.y)).into();
-                        state.pointer_position=point;
-                        pointer.motion(state,Some((surface.clone(),origin)),&MotionEvent{
-                            location:point,serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32,
-                        });
-                        pointer.frame(state);
+                        // X11 only needs trusted real USB hit-testing to
+                        // choose the pinned target for F9. Do not send
+                        // pointer.enter/motion to the Wayland proxy (which
+                        // would open an unrelated cursor-surface stream).
+                        if x11.is_none() {
+                            let rect=state.direct_gpu_layout.geometry(*id).ok_or("missing wake pointer geometry")?;
+                            let origin:Point<f64,Logical>=(f64::from(rect.x),f64::from(rect.y)).into();
+                            state.pointer_position=point;
+                            pointer.motion(state,Some((surface.clone(),origin)),&MotionEvent{
+                                location:point,serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32,
+                            });
+                            pointer.frame(state);
+                        }
                         pointed=Some(surface.clone());
                     },
                     libinput::Event::Pointer(LibinputPointer::Button(button))
@@ -7238,11 +7255,13 @@ fn probe_qemu_authenticated_wake_input(
                             (1,DeviceButtonState::Released)=>{click=2;ButtonState::Released},
                             _=>continue,
                         };
-                        pointer.button(state,&ButtonEvent{
-                            button:button.button(),state:button_state,
-                            serial:SERIAL_COUNTER.next_serial(),time:(button.time_usec()/1000) as u32,
-                        });
-                        pointer.frame(state);
+                        if x11.is_none() {
+                            pointer.button(state,&ButtonEvent{
+                                button:button.button(),state:button_state,
+                                serial:SERIAL_COUNTER.next_serial(),time:(button.time_usec()/1000) as u32,
+                            });
+                            pointer.frame(state);
+                        }
                     },
                     libinput::Event::Keyboard(LibinputKeyboard::Key(key)) if click==2 && key.key()==67=>{
                         let pressed=match (keys,key.key_state()) {
