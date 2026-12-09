@@ -104,7 +104,7 @@ def run(card_name):
         notes=None
         if restore:
             notes=sp.Popen([*launch,str(PAYLOAD/"notes"),str(notes_target)],
-                           stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,
+                           stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,bufsize=0,
                            env=dict(base,MELANIA_QEMU_ORDINARY_NOTES_APP=OPT))
             children.append(notes)
         client=sp.Popen([*launch,str(PAYLOAD/"lock-wire-client"),"kms-locker-exit",str(target)],
@@ -160,10 +160,27 @@ def run(card_name):
             print(marker.decode("ascii"),flush=True)
         if notes is not None:
             import select
-            if (not select.select([notes.stdout],[],[],3)[0] or notes.poll() is not None or
-                notes.stdout.readline().strip()!=b"MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true"):
+            import os as local_os
+            ready=b"MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true"
+            killed=b"MELANIA_ORDINARY_NOTES_DISPATCH_ERROR=true"
+            seen=b""
+            end=time.monotonic()+3
+            while time.monotonic()<end and len(seen)<4096:
+                if not select.select([notes.stdout],[],[],max(0,end-time.monotonic()))[0]:
+                    break
+                chunk=local_os.read(notes.stdout.fileno(),min(4096-len(seen),512))
+                if not chunk:
+                    break
+                seen+=chunk
+                if ready in seen.splitlines() or killed in seen.splitlines():
+                    break
+            if ready not in seen.splitlines() or notes.poll() is not None:
+                # The document is synthetic for the demo; still log only
+                # fixed status tokens, never arbitrary client stdout.
+                print(f"MELANIA_ORDINARY_NOTES_CLIENT_CALLBACK_FAIL=alive:{notes.poll() is None}"
+                      f",dispatch:{killed in seen.splitlines()},bytes:{len(seen)}",flush=True)
                 raise RuntimeError("separate Notes client did not receive real initial KMS callback")
-            print("MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true",flush=True)
+            print(ready.decode("ascii"),flush=True)
         print("MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true",flush=True)
         # The host QMP watchdog quits the disposable VM while black is
         # still held. Returning here is failure; never expose the console.

@@ -9202,8 +9202,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             println!("MELANIA_NATIVE_ORDINARY_NOTES_KMS_FRONT_VERIFIED flip={flip} fb={}",front.fb);
                             let stage_nonce=fresh_nonce(&challenged)?;
                             exchange(front,"restored",stage_nonce,Instant::now()+Duration::from_secs(5),verify)?;
+                            events.dispatch(Some(Duration::ZERO),&mut state)?;
+                            display.dispatch_clients(&mut state)?;
                             verify()?;
-                            if !notes_live() || !state.lock_input.input_blocked() {
+                            if !notes_live() || state.lock_wire_error || !state.lock_input.input_blocked() ||
+                                state.focused.is_some() || state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
                                 return Err("restored Notes lost original protected client after optical check".into());
                             }
                             println!("MELANIA_NATIVE_ORDINARY_NOTES_RESTORED_INPUT_CLOSED=true");

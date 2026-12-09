@@ -705,7 +705,8 @@ fn qemu_gpu_frames_observed(
         return Err("QEMU GPU scanout requires a restorable original FB".into());
     }
     let (w,h)=mode.size();
-    crate::renderer::validate_gbm_output_dimensions(u32::from(w),u32::from(h),2)?;
+    crate::renderer::validate_gbm_output_dimensions(u32::from(w),u32::from(h),
+        if desktop.is_some() {3} else {2})?;
     if original.framebuffer()!=Some(route.original_fb) {
         return Err("QEMU GBM original FB_ID changed after topology capture".into());
     }

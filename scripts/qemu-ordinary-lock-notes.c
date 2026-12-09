@@ -66,13 +66,21 @@ static void ping(void *p,struct xdg_wm_base *wm,uint32_t serial) {
     (void)p;xdg_wm_base_pong(wm,serial);
 }
 static const struct xdg_wm_base_listener wm_listener={.ping=ping};
+static void shm_format(void *p,struct wl_shm *shm,uint32_t format) {
+    (void)p;(void)shm;(void)format;
+}
+static const struct wl_shm_listener shm_listener={.format=shm_format};
+static void buffer_release(void *p,struct wl_buffer *buffer) {(void)p;(void)buffer;}
+static const struct wl_buffer_listener buffer_listener={.release=buffer_release};
 static void global(void *p,struct wl_registry *reg,uint32_t name,const char *interface,uint32_t version) {
     (void)version;
     struct app *app=p;
     if(strcmp(interface,wl_compositor_interface.name)==0)
         app->compositor=wl_registry_bind(reg,name,&wl_compositor_interface,1);
-    else if(strcmp(interface,wl_shm_interface.name)==0)
+    else if(strcmp(interface,wl_shm_interface.name)==0) {
         app->shm=wl_registry_bind(reg,name,&wl_shm_interface,1);
+        wl_shm_add_listener(app->shm,&shm_listener,p);
+    }
     else if(strcmp(interface,xdg_wm_base_interface.name)==0) {
         app->wm=wl_registry_bind(reg,name,&xdg_wm_base_interface,1);
         xdg_wm_base_add_listener(app->wm,&wm_listener,p);
@@ -133,6 +141,7 @@ int main(int argc,char **argv) {
     if(pixels==MAP_FAILED || !paint(pixels)) return 1;
     struct wl_shm_pool *pool=wl_shm_create_pool(app.shm,fd,BYTES);
     struct wl_buffer *buffer=wl_shm_pool_create_buffer(pool,0,W,H,STRIDE,WL_SHM_FORMAT_XRGB8888);
+    wl_buffer_add_listener(buffer,&buffer_listener,&app);
     struct wl_callback *frame=wl_surface_frame(app.surface);
     wl_callback_add_listener(frame,&frame_listener,&app);
     wl_surface_attach(app.surface,buffer,0,0);
@@ -143,6 +152,7 @@ int main(int argc,char **argv) {
     if(wl_display_flush(display)<0) return 1;
     // Keep the original application role alive for the restored frame.
     while(!app.closed && wl_display_dispatch(display)>=0) {}
+    if(!app.closed) fprintf(stderr,"MELANIA_ORDINARY_NOTES_DISPATCH_ERROR=true\n");
     munmap(pixels,BYTES);
     return app.done && app.closed?0:1;
 }
