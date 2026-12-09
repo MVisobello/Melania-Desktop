@@ -41,6 +41,9 @@ jobs:
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+      - name: Check that the isolated mixed-density mode preserves exact scope
+        if: steps.picker.outputs.mode == 'preview-survivor-mixed'
+        run: cargo test -p melania-native --bin melania-native exact_mixed_withdrawal_never_authorizes_new_density_rotation_or_connector
       - name: Build the real GTK display fixture when needed
         if: startsWith(steps.picker.outputs.mode, 'gtk-display-')
         run: |

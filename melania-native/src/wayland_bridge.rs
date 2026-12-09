@@ -95,7 +95,7 @@ use melania_native::native_surface_output_wire::NativeOutputMembership;
 use melania_native::native_absolute_output::{ABSOLUTE_OUTPUT_PROPERTY,AbsoluteOutputDevices,AbsoluteOutputNames,output_local_absolute};
 use melania_native::output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput,SurfaceOutputAssignment};
 use melania_native::continuous_kms_stream::DirectGpuUpdate;
-use melania_native::retained_gpu_layout::{ConfirmedPointerScene,GpuRect,PendingPointerScene,RetainedGpuLayout};
+use melania_native::retained_gpu_layout::{ConfirmedPointerScene,GpuRect,GpuViewport,PendingPointerScene,RetainedGpuLayout};
 use melania_native::native_explicit_acquire::{WaylandAcquireGate,cancel_acquire_transaction};
 use smithay::wayland::compositor::{BlockerState,add_pre_commit_hook};
 use smithay::backend::renderer::sync::Fence;
@@ -6804,6 +6804,64 @@ fn validate_live_display_delta(
     }
 }
 
+/// Exact disposable mixed-density withdrawal fixture. Do not extend
+/// general mixed-DPI timing authorization: the second head keeps its
+/// physical timing and scale, only its logical origin follows the seam.
+fn validate_mixed_withdrawal_timing(
+    settled:&[LiveWaylandOutput],requested:&[LiveWaylandOutput],viewport:GpuViewport,restored:bool,
+)->bool {
+    use DisplayOrientation::Normal;
+    use melania_native::outputs::ExactModeKey;
+    let left_key=ExactModeKey{width:1280,height:800,refresh_millihz:74994};
+    let right_key=ExactModeKey{width:1024,height:768,refresh_millihz:60004};
+    let Some(&(left,_,_))=settled.iter().find(|(head,key,orientation)|
+        (head.logical_x,head.logical_y,head.physical_width,head.physical_height,head.scale.numerator())==
+            (0,0,1280,800,120) && *key==left_key && *orientation==Normal) else {return false;};
+    let Some(&(right,_,_))=settled.iter().find(|(head,key,orientation)|
+        head.id!=left.id && (head.logical_x,head.logical_y,head.physical_width,head.physical_height,head.scale.numerator())==
+            (1280,0,1024,768,180) && *key==right_key && *orientation==Normal) else {return false;};
+    if settled.len()!=2 {return false;}
+    let expected=if restored {
+        [(left,left_key,Normal),(right,right_key,Normal)]
+    } else {
+        [(ScaledOutput{physical_width:1024,physical_height:768,..left},right_key,Normal),
+         (ScaledOutput{logical_x:1024,..right},right_key,Normal)]
+    };
+    viewport.size()==(if restored {1963}else{1707},512) &&
+        equal_live_wayland_outputs(&expected,requested)
+}
+
+#[test]
+fn exact_mixed_withdrawal_never_authorizes_new_density_rotation_or_connector() {
+    use DisplayOrientation::{Normal,Degrees180};
+    use melania_native::outputs::ExactModeKey;
+    let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+        scale:OutputScale120::new(120).unwrap()};
+    let right=ScaledOutput{id:43,logical_x:1280,physical_width:1024,physical_height:768,
+        scale:OutputScale120::new(180).unwrap(),..left};
+    let a=ExactModeKey{width:1280,height:800,refresh_millihz:74994};
+    let b=ExactModeKey{width:1024,height:768,refresh_millihz:60004};
+    let base=[(left,a,Normal),(right,b,Normal)];
+    let trial=[(ScaledOutput{physical_width:1024,physical_height:768,..left},b,Normal),
+               (ScaledOutput{logical_x:1024,..right},b,Normal)];
+    let resized=GpuViewport::new(1707,512).unwrap();
+    let original=GpuViewport::new(1963,512).unwrap();
+    assert!(validate_mixed_withdrawal_timing(&base,&trial,resized,false));
+    assert!(validate_mixed_withdrawal_timing(&base,&base,original,true));
+    assert!(!validate_mixed_withdrawal_timing(&base,&trial,original,false));
+    assert!(!validate_mixed_withdrawal_timing(&base,&trial,resized,true));
+    assert!(!validate_mixed_withdrawal_timing(&base,&[trial[0],trial[0]],resized,false));
+    for bad in [
+        (ScaledOutput{id:51,..trial[1].0},b,Normal),
+        (ScaledOutput{scale:left.scale,..trial[1].0},b,Normal),
+        (ScaledOutput{logical_x:1025,..trial[1].0},b,Normal),
+        (trial[1].0,ExactModeKey{refresh_millihz:60000,..b},Normal),
+        (trial[1].0,b,Degrees180),
+    ] {
+        assert!(!validate_mixed_withdrawal_timing(&base,&[trial[0],bad],resized,false));
+    }
+}
+
 #[test]
 fn live_wayland_settlement_includes_connector_timing_geometry_and_orientation() {
     use DisplayOrientation::*;
@@ -6972,8 +7030,16 @@ impl LiveMultiModeBridge {
         if current.legacy_physical_scale.is_some() || current.layout.outputs().len()!=2 {
             return Err("cannot apply live geometry to a legacy or changed output set".into());
         }
-        if !validate_live_display_delta(&self.base,&notice.outputs,notice.restored,
-            self.half_turn_connector,self.portrait_connector) {
+        let mixed_withdrawal=self.half_turn_connector.is_none() && self.portrait_connector.is_none() &&
+            std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+        let valid_delta=if mixed_withdrawal {
+            !notice.kept && validate_mixed_withdrawal_timing(&self.base,&notice.outputs,notice.viewport,notice.restored)
+        } else {
+            validate_live_display_delta(&self.base,&notice.outputs,notice.restored,
+                self.half_turn_connector,self.portrait_connector)
+        };
+        if !valid_delta {
             return Err("live Wayland preview has an invalid timing or orientation delta".into());
         }
         let advertised=self.saved.as_ref().map_or(self.base.as_slice(),|saved|saved.candidate.as_slice());
@@ -7001,7 +7067,7 @@ impl LiveMultiModeBridge {
                 .ok_or("live Wayland mode notice replaced a connector")?;
             if head.scale!=before.scale ||
                 (head.scale.numerator()!=120 && (head.scale.numerator()!=180 ||
-                    self.half_turn_connector!=Some(head.id))) ||
+                    (!mixed_withdrawal && self.half_turn_connector!=Some(head.id)))) ||
                 (head.physical_width,head.physical_height)!=(u32::from(key.width),u32::from(key.height)) {
                 return Err("invalid scale or timing in live Wayland notice".into());
             }
