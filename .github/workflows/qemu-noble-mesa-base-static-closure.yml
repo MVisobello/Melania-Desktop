@@ -27,7 +27,7 @@ jobs:
           out="$RUNNER_TEMP/noble-base-static-closure-report"
           install -d -m 0700 "$out"
           [[ "$GITHUB_REF" == refs/heads/probe/noble-mesa-base-static-closure/1611 ]]
-          [[ "$(git rev-parse HEAD^)" == 2a6ba10ec378cbce6eee90de29e013848ad00965 ]]
+          [[ "$(git rev-parse HEAD^)" == 7c2e2fd7b165c13b6c99fc966769e30e73ece740 ]]
           git rev-parse HEAD > "$out/checkout-sha.txt"
           git write-tree > "$out/source-tree.txt"
           cat <<'HASHES' | tee "$out/source.sha256" | sha256sum -c
