@@ -158,6 +158,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_CONTINUED_PASS=true
     focused=$proof ;;
+  translated-preview-revert)
+    guest_arg=--translated-preview-revert-only
+    vm_timeout=1200
+    proof=MELANIA_QEMU_TRANSLATED_PREVIEW_REVERT_PASS=true
+    focused=$proof ;;
   preview-rotate-removed)
     guest_arg=--preview-rotate-removed-only
     vm_timeout=1200
@@ -191,6 +196,7 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
 esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$root/scripts/qemu-focused-signed-apt.sh"
+focused_https_canary_valid "$guest_arg" || exit 78
 # Preserve the existing workflow opt-in convention; all accepted focused
 # VM modes now require signed provisioning before the workload may start.
 phase_budget="${MELANIA_QEMU_FOCUSED_PHASE_BUDGET:-}"
@@ -214,7 +220,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
+if [[ "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -272,7 +278,12 @@ for pkg in "${bootstrap_packages[@]}"; do
   [[ "$pkg" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || { echo 'Invalid disposable package token' >&2; exit 78; }
 done
 apt_encoded="$(base64 -w0 "$root/scripts/qemu-focused-signed-apt.sh")"
-strict_command="MELANIA_QEMU_FOCUSED_SIGNED_APT=YES_DISPOSABLE_QEMU bash /usr/local/sbin/melania-qemu-focused-apt.sh $guest_arg ${bootstrap_packages[*]} > /dev/ttyS0 2>&1 || { code=\$?; echo MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f; exit \$code; }; "
+https_canary_prefix=''
+if [[ -n "${MELANIA_QEMU_FOCUSED_APT_HTTPS:-}" ]]; then
+  focused_https_canary_valid "$guest_arg" || exit 78
+  https_canary_prefix='MELANIA_QEMU_FOCUSED_APT_HTTPS=YES_DISPOSABLE_QEMU '
+fi
+strict_command="${https_canary_prefix}MELANIA_QEMU_FOCUSED_SIGNED_APT=YES_DISPOSABLE_QEMU bash /usr/local/sbin/melania-qemu-focused-apt.sh $guest_arg ${bootstrap_packages[*]} > /dev/ttyS0 2>&1 || { code=\$?; echo MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f; exit \$code; }; "
 cat > user-data <<EOF
 #cloud-config
 growpart:
@@ -348,7 +359,7 @@ fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
+elif [[ "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 qemu_bound=(python3 "$root/scripts/qemu-disposable-phase-deadline.py"

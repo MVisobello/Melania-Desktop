@@ -110,12 +110,109 @@ except (OSError, UnicodeError, ValueError) as error:
 PY_APT_ARCHIVES
 }
 
+# This experiment is intentionally unavailable to every other diagnostic.
+focused_https_canary_valid() {
+  case "${MELANIA_QEMU_FOCUSED_APT_HTTPS:-}:${1:-}" in
+    :*|YES_DISPOSABLE_QEMU:--gtk-display-half-turn-only|\
+    YES_DISPOSABLE_QEMU:--gtk-display-half-turn-expiry-only|\
+    YES_DISPOSABLE_QEMU:--gtk-display-half-turn-portrait-keep-only) return 0 ;;
+    *) echo 'Unapproved focused HTTPS APT canary' >&2; return 78 ;;
+  esac
+}
+
+focused_https_canary_sources() {
+  # Same official Noble pockets/components and archive signing key, HTTPS
+  # only. Do not copy ambient source files or modify the cloud image.
+  # Authenticate TLS via the system CA; APT still verifies InRelease.
+  cat <<'EOF_HTTPS_SOURCES'
+Types: deb
+URIs: https://archive.ubuntu.com/ubuntu/
+Suites: noble noble-updates noble-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: https://security.ubuntu.com/ubuntu/
+Suites: noble-security
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF_HTTPS_SOURCES
+}
+
+focused_https_canary_counts() {
+  # APT worker debug is private to this pipe. Never copy raw traffic,
+  # error text, headers, paths, or auth/config fields into the report.
+  python3 -c '
+from collections import Counter
+import re
+import sys
+from urllib.parse import unquote_to_bytes
+
+event = re.compile(rb"^\s*(->|<-)\s+https:(.*)$")
+target = re.compile(
+    rb"https://(archive|security)\.ubuntu\.com/ubuntu/dists/"
+    rb"(noble(?:-updates|-backports|-security)?)/(main|restricted|universe|multiverse)/binary-(amd64|all)/"
+    rb"(by-hash/SHA256/[0-9a-f]{64}|Packages(?:\.(?:xz|gz|bz2|zst|lz4))?)"
+)
+codes = {(b"->", b"600 URI Acquire"): "requested", (b"<-", b"201 URI Done"): "method_done"}
+counts = Counter()
+for raw in sys.stdin.buffer:
+    row = event.fullmatch(raw.strip())
+    if not row:
+        continue
+    fields = unquote_to_bytes(row[2]).splitlines()
+    stage = codes.get((row[1], fields[0])) if fields else None
+    if not stage:
+        continue
+    uris = [field[5:] for field in fields[1:] if field.startswith(b"URI: ")]
+    match = target.fullmatch(uris[0]) if len(uris) == 1 else None
+    if not match:
+        continue
+    security = match[1] == b"security"
+    if security != (match[2] == b"noble-security"):
+        continue
+    source = "security" if security else "archive"
+    flavor = "by_hash" if match[5].startswith(b"by-hash/") else "named"
+    counts[source, flavor, stage] += 1
+attempt = int(sys.argv[1])
+for source in ("archive", "security"):
+    values = " ".join(f"{flavor}_{stage}={counts[source, flavor, stage]}"
+                      for flavor in ("by_hash", "named") for stage in ("requested", "method_done"))
+    print(f"MELANIA_QEMU_APT_HTTPS_INDEX attempt={attempt} source={source} {values}", flush=True)
+' "$1"
+}
+
 apt_install_from_fresh_lists() (
   local scratch attempt rc started plan
   scratch="$(mktemp -d -t melania-apt-XXXXXXXX)" || exit 1
   trap 'rm -rf -- "$scratch"' EXIT
   chmod 0755 "$scratch" || exit 1  # _apt may traverse; only root owns lists/cache.
   mkdir -m 0700 -- "$scratch/carry" || exit 1
+  local -a canary_options=()
+  if [[ "${MELANIA_QEMU_FOCUSED_APT_HTTPS:-}" == YES_DISPOSABLE_QEMU ]]; then
+    [[ -s /etc/ssl/certs/ca-certificates.crt &&
+       -r /usr/share/keyrings/ubuntu-archive-keyring.gpg ]] || return 78
+    mkdir -m 0755 -- "$scratch/empty-sourceparts" || return 78
+    focused_https_canary_sources > "$scratch/ubuntu.sources" || return 78
+    chmod 0644 "$scratch/ubuntu.sources" || return 78
+    canary_options=(
+      -o "Dir::Etc::sourcelist=$scratch/ubuntu.sources"
+      -o "Dir::Etc::sourceparts=$scratch/empty-sourceparts"
+      -o Dir::Etc::netrc=/dev/null -o "Dir::Etc::netrcparts=$scratch/empty-sourceparts"
+      -o Acquire::https::Proxy=DIRECT -o Acquire::https::Proxy-Auto-Detect=
+      -o Acquire::https::Proxy::archive.ubuntu.com=DIRECT
+      -o Acquire::https::Proxy::security.ubuntu.com=DIRECT
+      -o Acquire::https::Verify-Peer=true -o Acquire::https::Verify-Host=true
+      -o Acquire::https::CaInfo=/etc/ssl/certs/ca-certificates.crt
+      -o Acquire::https::AllowRedirect=false -o Acquire::http::AllowRedirect=false
+      -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
+      -o Acquire::IndexTargets::deb::DEP-11-icons-small::DefaultEnabled=false
+      -o Acquire::IndexTargets::deb::DEP-11-icons::DefaultEnabled=false
+      -o Acquire::IndexTargets::deb::DEP-11-icons-hidpi::DefaultEnabled=false
+      -o Acquire::IndexTargets::deb::DEP-11-icons-large::DefaultEnabled=false
+      -o Acquire::IndexTargets::deb::DEP-11-icons-large-hidpi::DefaultEnabled=false
+    )
+  fi
   for attempt in 1 2 3; do
     mkdir -m 0755 -- "$scratch/lists-$attempt" "$scratch/archives-$attempt" || exit 1
     local -a apt=(
@@ -129,8 +226,17 @@ apt_install_from_fresh_lists() (
       -o "Dir::State::lists=$scratch/lists-$attempt"
       -o "Dir::Cache::archives=$scratch/archives-$attempt"
       -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
+      "${canary_options[@]}"
     )
-    if timeout --signal=TERM --kill-after=5s 120s "${apt[@]}" update; then
+    run_index_update() {
+      if (( ${#canary_options[@]} )); then
+        (set -o pipefail; timeout --signal=TERM --kill-after=5s 120s "${apt[@]}" \
+          -o Debug::pkgAcquire::Worker=true update 2>&1 | focused_https_canary_counts "$attempt")
+      else
+        timeout --signal=TERM --kill-after=5s 120s "${apt[@]}" update
+      fi
+    }
+    if run_index_update; then
       # A single preparation budget, including the new local validation:
       # neither the package transfer nor the QEMU workload gets more time.
       started=$SECONDS
@@ -170,6 +276,8 @@ apt_install_from_fresh_lists() (
 # are host ceilings, never deadlines passed into the compositor.
 focused_qemu_phase_budget() {
   case "${1:-}" in
+    --translated-preview-revert-only)
+      printf '%s\n' '960 240' ;;
     --direct-gpu-only|--direct-shm-alt-boot|--native-xwayland-multihead|--native-xwayland-mixed)
       printf '%s\n' '1400 180' ;;
     --gtk-display-only|--gtk-display-secondary-only|--gtk-display-late-only|--gtk-display-idle-only|\
@@ -195,14 +303,20 @@ focused_qemu_phase_budget() {
   esac
 }
 
-focused_signed_apt_main() {
-  local vendor model pkg
-  [[ "${MELANIA_QEMU_FOCUSED_SIGNED_APT:-}" == YES_DISPOSABLE_QEMU && $EUID == 0 ]] ||
+focused_signed_apt_require_guest() {
+  local vendor model
+  [[ "${1:-}" == YES_DISPOSABLE_QEMU && $EUID == 0 ]] ||
     { echo 'Explicit focused disposable guest opt-in required' >&2; return 78; }
   vendor="$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)"
   model="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
   [[ "$vendor $model" == *QEMU* || "$vendor $model" == *Bochs* || "$vendor $model" == *KVM* ]] ||
     { echo 'QEMU DMI required before focused package provisioning' >&2; return 78; }
+}
+
+focused_signed_apt_main() {
+  local pkg
+  focused_signed_apt_require_guest "${MELANIA_QEMU_FOCUSED_SIGNED_APT:-}" || return 78
+  focused_https_canary_valid "${1:-}" || return 78
   focused_qemu_phase_budget "${1:-}" >/dev/null ||
     { echo 'Unapproved focused package mode' >&2; return 78; }
   shift
@@ -216,8 +330,27 @@ focused_signed_apt_main() {
   apt_install_from_fresh_lists -y "$@"
 }
 
+# The stock TEST_ONLY probe uses the same verified installer, not the
+# focused phase scheduler. It cannot supply or override package names.
+focused_stock_kms_signed_apt_main() {
+  [[ $# == 1 && "$1" == --stock-native-kms-test-only ]] || return 78
+  focused_signed_apt_require_guest "${MELANIA_QEMU_STOCK_SIGNED_APT:-}" || return 78
+  local -a packages=(
+    seatd libseat1 libinput10 libudev1 libdrm2 libgbm1 libegl1 libgles2
+    libxkbcommon0 libwayland-client0 libwayland-server0 libdisplay-info1
+    libgtk-4-1 gsettings-desktop-schemas
+  )
+  export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  export DEBIAN_FRONTEND=noninteractive
+  MELANIA_QEMU_FOCUSED_APT_HTTPS=YES_DISPOSABLE_QEMU apt_install_from_fresh_lists -y "${packages[@]}"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
   umask 077
-  focused_signed_apt_main "$@"
+  if [[ "${1:-}" == --stock-native-kms-test-only ]]; then
+    focused_stock_kms_signed_apt_main "$@"
+  else
+    focused_signed_apt_main "$@"
+  fi
 fi

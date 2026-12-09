@@ -1,5 +1,6 @@
 """Focused VM uses the same full-suite direct GPU validation, not fake receipts."""
 from pathlib import Path
+import subprocess
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -8,6 +9,48 @@ HOST=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
 CI=(ROOT/".github/workflows/qemu-direct-gpu-focused.yml").read_text()
 
 class NativeFocusedGpu(unittest.TestCase):
+    def test_exact_translated_integration_ref_uses_the_real_revert_probe(self):
+        picker=ROOT/"scripts/select-native-qemu-probe.sh"
+        command=["bash",str(picker),"probe/native/translated-preview-main/1604"]
+        selected=subprocess.run(command,capture_output=True,text=True,check=True)
+        self.assertEqual(selected.stdout,"translated-preview-revert\n")
+        for unwitnessed in ("probe/native/translated-preview-main/1605",
+                              "probe/native/translated-preview-main/123abcd"):
+            command[-1]=unwitnessed
+            refused=subprocess.run(command,capture_output=True)
+            self.assertEqual(refused.returncode,78)
+            self.assertEqual(refused.stdout,b"")
+
+    def test_translated_revert_has_separate_entrypoint_and_no_disconnect(self):
+        fixture=GUEST.split("run_translated_preview_revert_probe() (",1)[1].split("\n)",1)[0]
+        self.assertIn("run_native_xdg_multihead_shm_probe 0 1 ipc primary no no no no no no no YES_DISPOSABLE_QEMU",fixture)
+        self.assertIn('on > "$second/status"',fixture)
+        self.assertNotIn('off > "$second/status"',fixture)
+        self.assertNotIn('detect > "$second/status"',fixture)
+        self.assertIn('connected && "$(cat "$second/enabled")" == disabled',fixture)
+        self.assertIn("MELANIA_QEMU_TRANSLATED_PREVIEW_REVERT_PASS=true",fixture)
+        self.assertIn("translated-preview-revert)",HOST)
+        self.assertIn("guest_arg=--translated-preview-revert-only",HOST)
+        self.assertNotIn("translated-preview-revert",CI)
+        private_launch=GUEST.split("server_environment+=(MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH=",1)[1].split(")",1)[0]
+        label="MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=translated-preview-revert"
+        self.assertIn(label,private_launch)
+        self.assertEqual(GUEST.count(label),1)
+
+    def test_translated_revert_uses_observed_pair_and_exact_active_revision(self):
+        controller=GUEST.split("<<'PY_DUAL_PREVIEW'\n",1)[1].split("\nPY_DUAL_PREVIEW",1)[0]
+        compile(controller,"private translated display operator","exec")
+        translated=controller.split("if translated_revert:",1)[1].split('if kind == "live-revert":',1)[0]
+        ordered=["0 <= a9 < fresh < b10", 'MODE KEEP {generation}', 'MODE REVERT {generation+1}',
+                 "active_generation != generation", 'MODE REVERT {generation}',
+                 "SAME_PROXIES=0 before_frame=11", "ACKED=12 window=B", "original != final"]
+        offsets=[translated.index(marker) for marker in ordered]
+        self.assertEqual(offsets,sorted(offsets))
+        self.assertIn("generation != revision",translated)
+        self.assertIn("len(candidate_rows) != 12",translated)
+        self.assertNotIn("write_text",translated)
+        self.assertIn("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PINNED_CONSOLE_RESTORED=true",GUEST)
+
     def test_rotated_withdrawal_operator_checks_ordered_right_scanout_before_unplug(self):
         guest=(ROOT/"scripts/melania-qemu-native-guest.sh").read_text()
         probe=guest.split("<<'PY_DUAL_PREVIEW'\n",1)[1].split("\nPY_DUAL_PREVIEW",1)[0]
