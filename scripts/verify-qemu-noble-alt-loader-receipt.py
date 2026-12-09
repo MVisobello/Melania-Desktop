@@ -32,7 +32,8 @@ def verify(policy_bytes,serial):
 
 
 STAGE=b"MELANIA_NOBLE_ALT_LOADER_STAGE="
-PHASES=("runcmd","vm-admitted","reading-bundle","extracting-seed","listing-dependencies","closures-checked")
+PHASES=("runcmd","vm-admitted","reading-bundle","bundle-alias-verified","bundle-sysfs-verified",
+        "bundle-fd-verified","extracting-seed","listing-dependencies","closures-checked")
 CAP=1024*1024
 SERIAL_CLUES={
     "pinned_linux":re.compile(rb"^(?:\[ *[0-9.]+\] )?Linux version 6\.8\.0-147-generic(?: |$)"),

@@ -151,6 +151,12 @@ def copy_exact_stream(src,dst,length,digest):
     need(not src.read(1) and h.hexdigest()==digest,"signed payload has trailing bytes or bad SHA256")
 
 
+def require_bundle_serial(raw):
+    # Linux 6.8 drivers/block/virtio_blk.c serial_show() returns strlen(buf),
+    # not a sysfs_emit("...\n") line. Accept exactly the enrolled bytes.
+    need(raw==BUNDLE_SERIAL.encode("ascii"), "unexpected raw VirtIO serial bytes")
+
+
 def stage_bundle(payload,length,digest):
     need(0<length<=BUNDLE_CAP and length%512==0 and HEX.fullmatch(digest),
          "invalid read-only payload role bounds")
@@ -158,10 +164,13 @@ def stage_bundle(payload,length,digest):
     node=alias.resolve(strict=True)
     need(alias.is_symlink() and node.parent==Path("/dev") and re.fullmatch(r"vd[a-z]",node.name),
          "expected unique enrolled VirtIO bundle device")
+    progress("bundle-alias-verified")
     sys=Path("/sys/class/block")/node.name
+    require_bundle_serial((sys/"serial").read_bytes())
     need((sys/"device/driver").resolve(strict=True)==Path("/sys/bus/virtio/drivers/virtio_blk")
-         and (sys/"serial").read_text()==BUNDLE_SERIAL+"\n" and (sys/"ro").read_bytes()==b"1\n",
+         and (sys/"ro").read_bytes()==b"1\n",
          "wrong read-only VirtIO bundle identity")
+    progress("bundle-sysfs-verified")
     fd=os.open(node,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
     out=payload/"mesa-additions.tar"
     try:
@@ -172,6 +181,7 @@ def stage_bundle(payload,length,digest):
              struct.unpack("=Q",fcntl.ioctl(fd,0x80081272,bytes(8)))[0]==length and
              struct.unpack("=i",fcntl.ioctl(fd,0x125e,bytes(4)))[0]==1,
              "wrong held read-only block size, type or identity")
+        progress("bundle-fd-verified")
         with os.fdopen(os.open(out,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),"wb") as target:
             # Hash through the actual held descriptor, never through an
             # arbitrary guest mount, partition table or host bind.

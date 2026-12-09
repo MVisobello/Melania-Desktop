@@ -51,6 +51,13 @@ class LoaderContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unproved loader dependency"):
             P["graph_closure"]({"needed":["a"]},{"a":{"needed":["b"]}})
 
+    def test_virtio_serial_exact_raw_sysfs_format(self):
+        raw=b"melania-mesa-bundle"
+        G["require_bundle_serial"](raw)
+        for forged in (raw+b"\n", raw+b"\0", b" "+raw, raw[:-1], b"unrelated"):
+            with self.assertRaisesRegex(ValueError,"raw VirtIO serial"):
+                G["require_bundle_serial"](forged)
+
     def test_block_stream_requires_exact_size_sha_and_end_of_file(self):
         raw=b"X"*1024
         digest=hashlib.sha256(raw).hexdigest()
@@ -72,7 +79,9 @@ class LoaderContracts(unittest.TestCase):
             secret=b"confidential-unapproved-test-transcript"
             s.write_bytes(b"[    0.000] Linux version 6.8.0-147-generic test\r\n"+secret+b"\n"+
                           V["STAGE"]+b"runcmd\r\n"+V["STAGE"]+b"vm-admitted\n"+
-                          V["STAGE"]+b"reading-bundle\n"+V["STAGE"]+b"extracting-seed\n"+
+                          V["STAGE"]+b"reading-bundle\n"+V["STAGE"]+b"bundle-alias-verified\n"+
+                          V["STAGE"]+b"bundle-sysfs-verified\n"+V["STAGE"]+b"bundle-fd-verified\n"+
+                          V["STAGE"]+b"extracting-seed\n"+
                           b"Cloud-init v. 25.3-0ubuntu1~24.04.1 running 'init-local' at test\n"+
                           b"Cloud-init v. 25.3-0ubuntu1~24.04.1 finished test. Datasource DataSourceNoCloud\n"+
                           V["STAGE"]+b"listing-dependencies")
