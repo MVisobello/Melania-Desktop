@@ -96,6 +96,211 @@ pub(crate) struct VerifiedWithdrawalReadback<'a> {
     _fd:std::os::fd::BorrowedFd<'a>,
 }
 
+/// Worker-owned pre-withdrawal facts. The dispatcher epoch cannot survive
+/// card/seat reacquisition, even if the kernel recycles every resource ID.
+/// Stored timings are full KMS timings, not modes chosen by the client.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct WorkerSourceHead<M> {
+    route:crate::native_output_topology::ActiveOutputRoute,
+    timing:crate::native_output_topology::ActiveOutputTiming<M>,
+    projection:ScanoutProjection,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct WorkerSourceBoundary<M> {
+    seat:crate::native_presentation_guard::PresentationToken,
+    dispatch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
+    preview:crate::native_presentation_guard::QemuPreviewTopologyKey,
+    frame:FrameIdentity,
+    heads:[WorkerSourceHead<M>;2], // survivor, departing
+}
+
+/// Proof of historical pixel identity only. No framebuffer, lease, or
+/// publication capability is transferred. A future caller must obtain the
+/// complete same-dispatcher receipt before capturing and observing it, and
+/// invalidate on *queueing* a new frame, not only after its successful ACK.
+struct WorkerOriginalSource<M> {
+    boundary:WorkerSourceBoundary<M>,
+    scene:RecoverableLogicalScene,
+}
+
+struct WorkerSourceTransaction<M>(Option<WorkerOriginalSource<M>>);
+
+impl<M:PartialEq> WorkerSourceTransaction<M> {
+    fn capture(
+        boundary:WorkerSourceBoundary<M>,acknowledged:FrameIdentity,
+        scene:&RecoverableLogicalScene,
+    )->Option<Self> {
+        use crate::native_output_topology::validate_active_routes;
+        let [left,right]=&boundary.heads;
+        let frame=boundary.frame;
+        let routes=[left.route,right.route];
+        let roles=scene.windows();
+        if boundary.seat.normal_generation().is_none() || boundary.preview.catalog_revision==0 ||
+            frame!=acknowledged || frame.epoch==0 || frame.sequence==0 || frame.generation==0 ||
+            (u32::from(left.route.connector),u32::from(right.route.connector))!=
+                (boundary.preview.survivor,boundary.preview.removed) ||
+            validate_active_routes(&routes).is_err() ||
+            boundary.heads.iter().any(|head|head.timing.crtc!=head.route.crtc ||
+                head.projection.native_head().id!=u32::from(head.route.connector) ||
+                (head.projection.native_head().physical_width,head.projection.native_head().physical_height)!=
+                    (u32::from(head.route.width),u32::from(head.route.height))) ||
+            roles.len()!=2 || roles[0].id==roles[1].id ||
+            roles.iter().any(|role|role.id==0 || !role.visible || role.rect.width<=0 || role.rect.height<=0) {
+            return None;
+        }
+        // Cloning the scene increments the existing immutable worker Arcs;
+        // it does not duplicate client bytes or derive a compositor cache.
+        Some(Self(Some(WorkerOriginalSource{boundary,scene:scene.clone()})))
+    }
+
+    fn invalidate(&mut self) {self.0.take();}
+
+    /// Once any authority or source observation diverges, returning to the
+    /// same scalar values cannot revive this transaction.
+    fn keep_if_current(&mut self,current:Option<&WorkerSourceBoundary<M>>,scene:&RecoverableLogicalScene)->bool {
+        let matches=self.0.as_ref().is_some_and(|own|current==Some(&own.boundary) &&
+            scene.windows().len()==own.scene.windows().len() &&
+            own.scene.windows().iter().zip(scene.windows()).all(|(original,now)|
+                original.id==now.id && original.rect==now.rect && original.visible==now.visible &&
+                std::ptr::eq(original.pixels(),now.pixels())));
+        if !matches {self.invalidate();}
+        matches
+    }
+
+    /// The observed withdrawal always consumes the ordinary two-head
+    /// authority, even when later readback or bridge acknowledgement fails.
+    fn consume_on_withdrawal(&mut self)->Option<WorkerOriginalSource<M>> {self.0.take()}
+}
+
+/// Historical scene bound to an independently verified survivor readback;
+/// even this capsule cannot publish or grant another frame callback.
+struct BoundWorkerOriginalSource<'readback,'card> {
+    source:WorkerOriginalSource<control::Mode>,
+    _readback:&'readback VerifiedWithdrawalReadback<'card>,
+}
+
+impl WorkerOriginalSource<control::Mode> {
+    /// Keep the readback token private to the worker module. The exact
+    /// readback proves the new front separately from this historical scene.
+    fn bind_readback<'readback,'card>(
+        self,readback:&'readback VerifiedWithdrawalReadback<'card>,
+        seat:Option<crate::native_presentation_guard::PresentationToken>,
+        accepted:Option<FrameIdentity>,
+    )->Option<BoundWorkerOriginalSource<'readback,'card>> {
+        let notice=readback.notice;
+        let saved=&self.boundary;
+        let [left,right]=&saved.heads;
+        let same_original_route=|old:crate::native_output_topology::ActiveOutputRoute,
+            now:crate::native_output_topology::ActiveOutputRoute|
+            old.connector==now.connector && old.crtc==now.crtc && old.original_encoder==now.original_encoder &&
+            (old.width,old.height)==(now.width,now.height);
+        let matches=seat==Some(saved.seat) && saved.seat==notice.before && saved.preview==notice.key &&
+            accepted==Some(saved.frame) && saved.frame==notice.source_frame &&
+            same_original_route(left.route,notice.survivor) && same_original_route(right.route,notice.removed) &&
+            left.timing.mode==notice.mode && left.timing.position==(0,0) &&
+            left.projection.native_head()==notice.output.0 && left.projection.orientation()==notice.output.2;
+        matches.then_some(BoundWorkerOriginalSource{source:self,_readback:readback})
+    }
+}
+
+#[cfg(test)]
+mod worker_source_transaction_tests {
+    use super::*;
+    use crate::{native_output_dispatch::MultiOutputScanoutEpoch,
+        native_output_topology::{ActiveOutputRoute,ActiveOutputTiming},
+        native_presentation_guard::{NativePresentationGuard,PresentationToken,QemuPreviewTopologyKey},
+        owned_shm::{AlphaType,OwnedClientPixels},
+        output_scale::OutputScale120,retained_gpu_layout::GpuRect};
+
+    fn seat()->PresentationToken {
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        guard.ticket(true).unwrap()
+    }
+
+    fn fixture()->(WorkerSourceBoundary<u64>,RecoverableLogicalScene) {
+        use drm::control::from_u32;
+        use OutputOrientation::{Normal,Degrees180};
+        let heads=[(36,64,1280,800,74994,Normal),(43,1344,1024,768,60004,Degrees180)]
+            .map(|(id,x,width,height,timing,orientation)|{
+                let route=ActiveOutputRoute{connector:from_u32(id).unwrap(),crtc:from_u32(id+100).unwrap(),
+                    original_encoder:from_u32(id+200).unwrap(),original_fb:from_u32(id+300).unwrap(),
+                    width,height};
+                let head=ScaledOutput{id,logical_x:x,logical_y:0,physical_width:u32::from(width),
+                    physical_height:u32::from(height),scale:OutputScale120::new(120).unwrap()};
+                WorkerSourceHead{route,timing:ActiveOutputTiming{crtc:route.crtc,mode:timing,position:(0,0)},
+                    projection:ScanoutProjection::new(head,orientation).unwrap()}
+            });
+        let mut scene=RecoverableLogicalScene::default();
+        for (slot,x) in [(7,224),(9,1470)] {
+            scene.upsert(slot,GpuRect{x,y:120,width:4,height:4},
+                OwnedClientPixels{width:4,height:4,alpha:AlphaType::Opaque,data:vec![slot as u8;64]}).unwrap();
+        }
+        (WorkerSourceBoundary{seat:seat(),dispatch:MultiOutputScanoutEpoch::allocate().unwrap(),
+            preview:QemuPreviewTopologyKey{catalog_revision:3,survivor:36,removed:43},
+            frame:FrameIdentity::new(4,51,13),heads},scene)
+    }
+
+    #[test]
+    fn exact_nonordinal_ack_consumes_once_and_preserves_original_backing() {
+        let (key,scene)=fixture();
+        assert!(WorkerSourceTransaction::capture(key,FrameIdentity::new(4,51,12),&scene).is_none());
+        let mut proof=WorkerSourceTransaction::capture(key,key.frame,&scene).unwrap();
+        assert!(proof.keep_if_current(Some(&key),&scene));
+        let frozen=proof.consume_on_withdrawal().unwrap();
+        assert_eq!(frozen.boundary,key);
+        for (old,kept) in scene.windows().iter().zip(frozen.scene.windows()) {
+            assert_eq!((old.id,old.rect,old.visible),(kept.id,kept.rect,kept.visible));
+            assert!(std::ptr::eq(old.pixels(),kept.pixels()));
+        }
+        assert!(proof.consume_on_withdrawal().is_none());
+        assert!(!proof.keep_if_current(Some(&key),&scene));
+    }
+
+    #[test]
+    fn observed_queue_route_or_seat_change_is_terminal_even_if_values_return() {
+        let (original,scene)=fixture();
+        let mut changed_fb=original;
+        changed_fb.heads[0].route.original_fb=drm::control::from_u32(91).unwrap();
+        let mut changed_clock=original;
+        changed_clock.heads[0].timing.mode+=1;
+        let mut changed_encoder=original;
+        changed_encoder.heads[1].route.original_encoder=drm::control::from_u32(619).unwrap();
+        for changed in [None,Some(WorkerSourceBoundary{seat:seat(),..original}),
+            Some(WorkerSourceBoundary{dispatch:MultiOutputScanoutEpoch::allocate().unwrap(),..original}),
+            Some(WorkerSourceBoundary{frame:FrameIdentity::new(4,52,13),..original}),
+            Some(changed_fb),Some(changed_clock),Some(changed_encoder)] {
+            let mut proof=WorkerSourceTransaction::capture(original,original.frame,&scene).unwrap();
+            assert!(!proof.keep_if_current(changed.as_ref(),&scene));
+            assert!(!proof.keep_if_current(Some(&original),&scene));
+            assert!(proof.consume_on_withdrawal().is_none());
+        }
+        let mut queued=WorkerSourceTransaction::capture(original,original.frame,&scene).unwrap();
+        queued.invalidate();
+        assert!(queued.consume_on_withdrawal().is_none());
+    }
+
+    #[test]
+    fn identical_bytes_new_allocation_or_changed_order_cannot_rebind() {
+        let (original,scene)=fixture();
+        let mut replaced=scene.clone();
+        let w=scene.get(7).unwrap();
+        replaced.upsert(w.id,w.rect,w.pixels().clone()).unwrap();
+        let mut moved=scene.clone();
+        moved.move_to(7,225,120).unwrap();
+        let mut reordered=scene.clone();
+        reordered.raise(7).unwrap();
+        let mut hidden=scene.clone();
+        hidden.set_visible(7,false).unwrap();
+        for altered in [replaced,moved,reordered,hidden] {
+            let mut proof=WorkerSourceTransaction::capture(original,original.frame,&scene).unwrap();
+            assert!(!proof.keep_if_current(Some(&original),&altered));
+            assert!(proof.consume_on_withdrawal().is_none());
+        }
+    }
+}
+
 fn matches_rebase_source(expected:FrameIdentity,actual:FrameIdentity,
     painted:&[(u64,crate::retained_gpu_layout::GpuRect)],
     windows:&[crate::output_scale::ViewportWindow])->bool {
