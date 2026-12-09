@@ -21,10 +21,29 @@ enum Phase {
     Idle,
     Open(PreviewFingerprint,Instant),
     Settled(PreviewFingerprint),
+    WorkerFirst(WorkerFirstTicket),
     Rechecking(PreviewFingerprint,Instant),
     Recovered,
     Closed,
 }
+/// Early diagnostic evidence only; never a KMS receipt or a seat lease.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct WorkerFirstTicket {
+    key:PreviewFingerprint,
+    first:Instant,
+    deadline:Instant,
+    raw:bool,
+    fenced:bool,
+}
+impl WorkerFirstTicket {
+    pub fn key(self)->PreviewFingerprint {self.key}
+    pub fn deadline(self)->Instant {self.deadline}
+    fn matches(self,original:Self,now:Instant)->bool {
+        (self.key,self.first,self.deadline)==(original.key,original.first,original.deadline) &&
+            now>=self.first && now<self.deadline
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum HotplugAdmission { Check(PreviewFingerprint,Instant), Revoked }
 
@@ -68,6 +87,72 @@ impl SharedPreviewDecision {
         }
         *state=Phase::Closed;
         HotplugAdmission::Revoked
+    }
+
+    /// Called only after the diagnostic KMS worker double-read the pinned
+    /// departing connector and exact surviving route. Set the admission
+    /// latch before sending the typed notice, or touching either CRTC.
+    pub fn begin_worker_first(&self,key:PreviewFingerprint,now:Instant)->Option<WorkerFirstTicket> {
+        let Ok(mut state)=self.0.lock() else {return None;};
+        let Phase::Open(expected,original)=std::mem::replace(&mut *state,Phase::Closed)
+            else {return None;};
+        if expected!=key || now>=original {return None;}
+        let deadline=original.min(now.checked_add(Self::RECHECK_LIMIT)?);
+        let ticket=WorkerFirstTicket{key,first:now,deadline,raw:false,fenced:false};
+        *state=Phase::WorkerFirst(ticket);
+        Some(ticket)
+    }
+
+    /// This is an ingress veto, not permission to deliver synthetic input,
+    /// publish an output, or use any new DRM resources.
+    pub fn freezes_worker_first_ingress(&self)->bool {
+        self.0.lock().map_or(true,|phase|matches!(*phase,Phase::WorkerFirst(_)|Phase::Closed))
+    }
+
+    /// A udev hint alone can never enter this separate worker-first path.
+    /// The event loop must independently validate the same card and seat.
+    pub fn worker_first_raw_changed(&self,device:u64,seat_valid:bool,now:Instant)->bool {
+        let Ok(mut state)=self.0.lock() else {return false;};
+        let Phase::WorkerFirst(mut p)=std::mem::replace(&mut *state,Phase::Closed)
+            else {return false;};
+        if !seat_valid || p.key.device!=device || p.raw || !p.matches(p,now) {return false;}
+        p.raw=true;
+        *state=Phase::WorkerFirst(p);
+        true
+    }
+
+    /// Call only after the event loop has installed the real presentation
+    /// fence using the still-quiescent old seat and exact armed key.
+    pub fn confirm_worker_first_fence(&self,ticket:WorkerFirstTicket,now:Instant,
+        real_fence_installed:bool)->bool {
+        let Ok(mut state)=self.0.lock() else {return false;};
+        let Phase::WorkerFirst(mut p)=std::mem::replace(&mut *state,Phase::Closed)
+            else {return false;};
+        if !p.matches(ticket,now) || !real_fence_installed || p.fenced {return false;}
+        p.fenced=true;
+        *state=Phase::WorkerFirst(p);
+        true
+    }
+
+    /// The bounded authorization is only to TEST_ONLY or detach the
+    /// independently observed route. Recheck this before each KMS action.
+    pub fn worker_first_may_test_exact_route(&self,ticket:WorkerFirstTicket,now:Instant)->bool {
+        self.0.lock().is_ok_and(|state|matches!(*state,Phase::WorkerFirst(p)
+            if p.matches(ticket,now) && p.raw && p.fenced))
+    }
+
+    /// Final permission follows a fresh exact borrowed-FD readback and
+    /// original-role/seat checks by the event loop, never a worker hint.
+    pub fn finish_worker_first_readback(&self,ticket:WorkerFirstTicket,now:Instant,
+        fresh_readback_and_original_roles:bool)->bool {
+        let Ok(mut state)=self.0.lock() else {return false;};
+        let Phase::WorkerFirst(p)=std::mem::replace(&mut *state,Phase::Closed)
+            else {return false;};
+        if !p.matches(ticket,now) || !p.raw || !p.fenced || !fresh_readback_and_original_roles {
+            return false;
+        }
+        *state=Phase::Recovered;
+        true
     }
 
     /// Evaluate after the actual borrowed-FD readback, not before. The
@@ -165,4 +250,115 @@ mod tests {
             assert!(!gate.finish_readback(key,now,true));
         }
     }
+
+    #[test]
+    fn worker_first_closes_ingress_keep_and_status_before_either_loop_signal() {
+        let now=Instant::now();
+        for raw_before_fence in [false,true] {
+            let (gate,key)=armed(now,50);
+            let ticket=gate.begin_worker_first(key,now).unwrap();
+            assert_eq!(ticket.key(),key);
+            assert_eq!(ticket.deadline(),now+Duration::from_secs(8));
+            assert!(gate.freezes_worker_first_ingress());
+            assert!(!gate.claim_explicit_decision(key.catalog,now));
+            assert!(!gate.can_offer_status(key.catalog,now));
+            assert!(!gate.worker_first_may_test_exact_route(ticket,now));
+            if raw_before_fence {
+                assert!(gate.worker_first_raw_changed(key.device,true,now));
+                assert!(!gate.worker_first_may_test_exact_route(ticket,now));
+                assert!(gate.confirm_worker_first_fence(ticket,now,true));
+            } else {
+                assert!(gate.confirm_worker_first_fence(ticket,now,true));
+                assert!(!gate.worker_first_may_test_exact_route(ticket,now));
+                assert!(gate.worker_first_raw_changed(key.device,true,now));
+            }
+            assert!(gate.worker_first_may_test_exact_route(ticket,now));
+            assert!(gate.finish_worker_first_readback(ticket,now,true));
+            assert!(!gate.freezes_worker_first_ingress());
+            assert!(!gate.claim_explicit_decision(key.catalog,now));
+        }
+    }
+
+    #[test]
+    fn worker_first_missing_duplicate_foreign_or_late_signal_never_grants_kms() {
+        let now=Instant::now();
+        for case in 0..8 {
+            let (gate,key)=armed(now,2);
+            let ticket=gate.begin_worker_first(key,now).unwrap();
+            let late=now+Duration::from_secs(2);
+            assert_eq!(ticket.deadline(),late);
+            match case {
+                0=>{assert!(gate.confirm_worker_first_fence(ticket,now,true));},
+                1=>{assert!(gate.worker_first_raw_changed(key.device,true,now));},
+                2=>{assert!(!gate.worker_first_raw_changed(key.device+1,true,now));},
+                3=>{assert!(!gate.worker_first_raw_changed(key.device,false,now));},
+                4=>{assert!(gate.worker_first_raw_changed(key.device,true,now));
+                    assert!(!gate.worker_first_raw_changed(key.device,true,now));},
+                5=>{assert!(gate.confirm_worker_first_fence(ticket,now,true));
+                    assert!(!gate.confirm_worker_first_fence(ticket,now,true));},
+                6=>{assert!(!gate.confirm_worker_first_fence(ticket,now,false));},
+                7=>{assert!(!gate.worker_first_raw_changed(key.device,true,late));},
+                _=>unreachable!(),
+            }
+            assert!(!gate.worker_first_may_test_exact_route(ticket,now));
+            assert!(!gate.finish_worker_first_readback(ticket,late,true));
+            assert!(gate.freezes_worker_first_ingress());
+        }
+    }
+
+    #[test]
+    fn worker_first_fresh_borrowed_readback_cannot_be_replaced_by_two_hints() {
+        let now=Instant::now();
+        let (gate,key)=armed(now,50);
+        let ticket=gate.begin_worker_first(key,now).unwrap();
+        assert!(gate.confirm_worker_first_fence(ticket,now,true));
+        assert!(gate.worker_first_raw_changed(key.device,true,now));
+        assert!(gate.worker_first_may_test_exact_route(ticket,now));
+        assert!(!gate.worker_first_may_test_exact_route(ticket,now+Duration::from_secs(8)));
+        assert!(!gate.finish_worker_first_readback(ticket,now,false));
+        assert!(gate.freezes_worker_first_ingress());
+    }
+
+    #[test]
+    fn worker_first_uses_the_exact_full_key_and_cannot_overtake_keep_or_raw_first() {
+        let now=Instant::now();
+        for case in 0..3 {
+            let (gate,mut key)=armed(now,50);
+            match case {
+                0=>key.departing+=1,
+                1=>assert!(gate.claim_explicit_decision(key.catalog,now)),
+                2=>assert!(matches!(gate.device_changed(key.device,true,now),HotplugAdmission::Check(_, _))),
+                _=>unreachable!(),
+            }
+            assert!(gate.begin_worker_first(key,now).is_none());
+            assert!(!gate.can_offer_status(key.catalog,now));
+        }
+    }
+
+    #[test]
+    fn worker_first_raw_alone_never_arms_a_worker_ticket() {
+        let now=Instant::now();
+        let (gate,key)=armed(now,50);
+        assert!(!gate.worker_first_raw_changed(key.device,true,now));
+        assert!(gate.begin_worker_first(key,now).is_none());
+        assert!(gate.freezes_worker_first_ingress());
+    }
+
+    #[test]
+    fn worker_first_competes_with_the_same_explicit_decision_lock() {
+        for _ in 0..64 {
+            let now=Instant::now();
+            let (gate,key)=armed(now,50);
+            let start=std::sync::Barrier::new(2);
+            let (kept,worker)=std::thread::scope(|scope|{
+                let ipc=scope.spawn(||{start.wait();gate.claim_explicit_decision(key.catalog,now)});
+                start.wait();
+                let worker=gate.begin_worker_first(key,now);
+                (ipc.join().unwrap(),worker)
+            });
+            assert_ne!(kept,worker.is_some());
+            assert!(!gate.claim_explicit_decision(key.catalog,now));
+        }
+    }
+
 }
