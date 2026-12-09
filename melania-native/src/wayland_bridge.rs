@@ -6879,6 +6879,13 @@ fn stage_embedded_multi_shm(
         "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
         "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
     ].into_iter().all(|flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"));
+    // The Settings keep-then-restore fixture also starts under TCG. Its
+    // extra mailbox budget is private and does not authorize either preview.
+    let gtk_keep_followup_startup=retirement.is_none() && retained_sleep.is_none() && [
+        "MELANIA_NATIVE_QEMU_GTK_KEEP_FOLLOWUP_STARTUP",
+        "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+        "MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP",
+    ].into_iter().all(|flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"));
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
     let identity=owner.identity();
@@ -6901,7 +6908,8 @@ fn stage_embedded_multi_shm(
     // startup spares. Only dedicated input/rotation diagnostics get extra time;
     // no outputs or input are exposed until both real DRM receipts arrive.
     let startup_budget=Duration::from_secs(if slower_qemu_fresh_import {32}
-        else if disposable_input_startup || rotated_withdrawal_startup {16} else {8});
+        else if disposable_input_startup || rotated_withdrawal_startup || gtk_keep_followup_startup {16}
+        else {8});
     if slower_qemu_fresh_import {
         println!("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT_STARTUP_BUDGET_SECONDS={}",startup_budget.as_secs());
     }
@@ -6911,6 +6919,9 @@ fn stage_embedded_multi_shm(
     }
     match ready_rx.recv_timeout(startup_budget) {
         Ok(ready)=>{
+            if gtk_keep_followup_startup {
+                println!("MELANIA_NATIVE_QEMU_GTK_KEEP_FOLLOWUP_STARTUP_READY_MS={}",mailbox_started.elapsed().as_millis());
+            }
             if rotated_withdrawal_startup {
                 println!("MELANIA_NATIVE_QEMU_ROTATED_WITHDRAWAL_STARTUP_READY_MS={}",mailbox_started.elapsed().as_millis());
             }
