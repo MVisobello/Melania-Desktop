@@ -26,22 +26,39 @@ fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant
 }
 
 pub(super) fn observe(
-    fd:OwnedFd,eligible:&dyn Fn()->bool,requested:Instant,
+    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,
     state:&mut BridgeState,display:&mut Display<BridgeState>,events:&mut calloop::EventLoop<'_,BridgeState>,
+    mut desktop_admission:Option<(&ListeningSocket,&mut DisplayHandle)>,
 )->Result<(),Box<dyn Error>> {
-    let locker=state.lock_wire_pending.as_ref().ok_or("dual fixture lacks its pending locker")?;
-    let lock=locker.ext_session_lock().clone();
-    let client=lock.client().ok_or("dual locker died before black")?;
-    let peer=client.id();
-    let watched=client.get_data::<BridgeClientState>().and_then(|data|data.lock_held_disconnected.clone())
-        .ok_or("missing exact dual locker watcher")?;
-    let role=state.lock_wire_surface.as_ref().ok_or("missing real Wayland lock role")?.wl_surface().clone();
-    if !role.client().is_some_and(|owner|owner.id()==peer) {return Err("dual locker role is foreign".into());}
+    let capture_locker=|state:&BridgeState|->Result<_,Box<dyn Error>>{
+        let locker=state.lock_wire_pending.as_ref().ok_or("dual fixture lacks its pending locker")?;
+        let lock=locker.ext_session_lock().clone();
+        let client=lock.client().ok_or("dual locker died before black")?;
+        let data=client.get_data::<BridgeClientState>().ok_or("dual locker lacks kernel credentials")?;
+        if data.kernel_peer_pid!=Some(trusted_pid) || !state.lock_wire_optical_commit ||
+            !state.lock_input.input_blocked() {
+            return Err("dual locker is not the exact trusted pending optical role".into());
+        }
+        let peer=client.id();
+        let watched=data.lock_held_disconnected.clone().ok_or("missing exact dual locker watcher")?;
+        let role=state.lock_wire_surface.as_ref().ok_or("missing real Wayland lock role")?.wl_surface().clone();
+        if !role.client().is_some_and(|owner|owner.id()==peer) {return Err("dual locker role is foreign".into());}
+        let requested=state.lock_wire_requested_at.ok_or("missing dual request time")?;
+        let deadline=requested.checked_add(Duration::from_secs(8)).ok_or("invalid ordinary dual deadline")?;
+        if Instant::now()>=deadline {return Err("dual configure deadline expired".into());}
+        Ok((lock,peer,watched,role,requested,deadline))
+    };
+    let mut wire=if desktop_admission.is_some() {
+        if state.lock_wire_requested_at.is_some() || state.ordinary_dual_notes.is_none() {
+            return Err("dual Notes must be presented before the trusted lock request".into());
+        }
+        None
+    } else {Some(capture_locker(state)?)};
     let notes=state.ordinary_dual_notes.as_ref().map(|slots|->Result<_,Box<dyn Error>>{
         let snapshot=|i:usize|->Result<_,Box<dyn Error>>{
             let slot=&slots[i];
             let top=slot.role.clone().filter(|top|top.alive()).ok_or("unknown original dual Notes role")?;
-            let client=top.wl_surface().client().filter(|c|c.id()!=peer &&
+            let client=top.wl_surface().client().filter(|c|slot.pid!=trusted_pid &&
                 c.get_data::<BridgeClientState>().and_then(|d|d.kernel_peer_pid)==Some(slot.pid))
                 .ok_or("dual Notes role lacks exact nonlocker peer")?;
             Ok((top,client.id(),slot.pixels.clone().ok_or("missing dual Notes SHM")?))
@@ -58,12 +75,11 @@ pub(super) fn observe(
         top.wl_surface().client().is_some_and(|owner|owner.id()==*client)));
     let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
         .ok_or("missing live dual seat token")?;
-    let deadline=requested.checked_add(Duration::from_secs(8)).ok_or("invalid ordinary dual deadline")?;
-    if Instant::now()>=deadline {return Err("dual configure deadline expired".into());}
+    let arranging=Instant::now();
     let published=std::cell::Cell::new(false);
     let (mut proof,mut pre_nonce)=(None,None);
     let pump=|state:&mut BridgeState,display:&mut Display<BridgeState>,
-        events:&mut calloop::EventLoop<'_,BridgeState>,wait:Duration,
+        events:&mut calloop::EventLoop<'_,BridgeState>,wait:Duration,require_blocked:bool,
         verify:&dyn Fn()->Result<(),Box<dyn Error>>|->Result<(),Box<dyn Error>> {
         events.dispatch(Some(wait),state)?;
         display.dispatch_clients(state)?;
@@ -71,7 +87,7 @@ pub(super) fn observe(
         // Send its callback as part of each protected dispatch, not only once.
         display.flush_clients()?;
         verify()?;
-        if !notes_live() || state.lock_wire_error || !state.lock_input.input_blocked() || state.focused.is_some() ||
+        if !notes_live() || state.lock_wire_error || (require_blocked && !state.lock_input.input_blocked()) || state.focused.is_some() ||
             state.delivered_keys!=0 || state.delivered_buttons!=0 ||
             state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
             return Err("dual optics lost exact seat or isolated input".into());
@@ -86,8 +102,11 @@ pub(super) fn observe(
         if !black {
             if proof.is_some() {return Err("duplicate dual visible phase".into());}
             let nonce=fresh_nonce(&[])?;
-            challenge("visible",heads,nonce,deadline,verify)?;
-            pump(state,display,events,Duration::ZERO,verify)?;
+            let cold=wire.is_none();
+            let visible_by=wire.as_ref().map(|t|t.5)
+                .unwrap_or_else(||arranging+Duration::from_secs(8));
+            challenge("visible",heads,nonce,visible_by,verify)?;
+            pump(state,display,events,Duration::ZERO,!cold,verify)?;
             if let Some(slots)=state.ordinary_dual_notes.as_mut() {
                 for (index,slot) in slots.iter_mut().enumerate() {
                     let (buffer,callback)=slot.frame.take().ok_or("missing original dual Notes callback")?;
@@ -97,14 +116,41 @@ pub(super) fn observe(
                 }
                 display.flush_clients()?;
             }
-            proof=OrdinaryLock::begin(lease,peer.clone(),&fronts,requested);
+            if let Some((listener,handle))=desktop_admission.take() {
+                if state.lock_wire_requested_at.is_some() {
+                    return Err("trusted locker arrived before original dual desktop optics".into());
+                }
+                let armed=Instant::now();
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_NOTES_READY_FOR_LOCK_MS={}",armed.duration_since(arranging).as_millis());
+                std::io::stdout().flush()?;
+                let end=armed+Duration::from_secs(5);
+                while !state.lock_wire_optical_commit {
+                    if Instant::now()>=end {return Err("trusted locker did not configure after dual Notes readiness".into());}
+                    accept_prepared_lock_peer(listener,handle,trusted_pid)?;
+                    pump(state,display,events,Duration::from_millis(12),false,verify)?;
+                }
+                let exact=capture_locker(state)?;
+                if exact.4<armed {return Err("dual request preceded desktop readiness".into());}
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_WIRE_AFTER_NOTES_MS={}",exact.4.duration_since(armed).as_millis());
+                wire=Some(exact);
+            }
+            let (_,peer,_,_,requested,_)=wire.as_ref().ok_or("missing trusted dual locker after preparation")?;
+            proof=OrdinaryLock::begin(lease,peer.clone(),&fronts,*requested);
             pre_nonce=Some(nonce);
             return Ok(());
         }
         let gate=proof.as_mut().ok_or("missing complete dual visible proof")?;
+        let (lock,peer,watched,role,requested,deadline)=wire.as_ref().ok_or("missing exact black locker")?;
+        let now=Instant::now();
+        if now>=*deadline {
+            return Err(format!("dual both-head black receipt exhausted the unchanged request deadline ({}ms)",
+                now.duration_since(*requested).as_millis()).into());
+        }
+        println!("MELANIA_NATIVE_ORDINARY_DUAL_BLACK_REQUEST_REMAINING_MS={}",deadline.duration_since(now).as_millis());
         for i in 0..2 {
-            if !gate.record_black(lease,Instant::now(),heads[i].previous_fb,fronts[i]) {
-                return Err("black receipt did not replace exact visible head".into());
+            if !gate.record_black(lease,now,heads[i].previous_fb,fronts[i]) {
+                return Err(format!("black receipt did not replace exact visible head index={} connector={} encoder={} crtc={} old_fb={} fb={}",
+                    i,heads[i].connector,heads[i].encoder,heads[i].crtc,heads[i].previous_fb,heads[i].fb).into());
             }
         }
         let prev=pre_nonce.ok_or("no dual prior challenge")?;
@@ -112,14 +158,14 @@ pub(super) fn observe(
         if !gate.arm_capture(lease,Instant::now(),&fronts,nonce) {
             return Err("ordinary dual requires complete current coverage".into());
         }
-        let ack=challenge("black",heads,nonce,deadline,verify)?;
-        pump(state,display,events,Duration::ZERO,verify)?;
+        let ack=challenge("black",heads,nonce,*deadline,verify)?;
+        pump(state,display,events,Duration::ZERO,true,verify)?;
         if watched.load(Ordering::Acquire) || !lock.is_alive() || !role.is_alive() ||
-            !role.client().is_some_and(|owner|owner.id()==peer) {
+            !role.client().is_some_and(|owner|owner.id()==*peer) {
             return Err("dual locker died before kernel and host verification".into());
         }
         let locker=state.lock_wire_pending.take().ok_or("dual locker vanished")?;
-        if !gate.confirm(lease,Instant::now(),&peer,&fronts,ack,||{
+        if !gate.confirm(lease,Instant::now(),peer,&fronts,ack,||{
             if state.lock_input.confirm_outputs_covered(true,true) {
                 locker.lock();
                 published.set(true);
@@ -130,15 +176,15 @@ pub(super) fn observe(
         let end=Instant::now()+Duration::from_secs(5);
         while !watched.load(Ordering::Acquire) {
             if Instant::now()>=end {return Err("dual locker did not close exact connection".into());}
-            pump(state,display,events,Duration::from_millis(12),verify)?;
+            pump(state,display,events,Duration::from_millis(12),true,verify)?;
         }
-        pump(state,display,events,Duration::ZERO,verify)?;
-        if lock.is_alive() || !gate.locker_died(lease,&peer,&fronts) ||
+        pump(state,display,events,Duration::ZERO,true,verify)?;
+        if lock.is_alive() || !gate.locker_died(lease,peer,&fronts) ||
             !gate.post_death_coverage(lease,&fronts) {return Err("dual role-death mismatch".into());}
         println!("MELANIA_NATIVE_ORDINARY_DUAL_EXACT_DISCONNECT=true");
         let post=fresh_nonce(&[prev,nonce])?;
         challenge("dead",heads,post,Instant::now()+Duration::from_secs(5),verify)?;
-        pump(state,display,events,Duration::ZERO,verify)?;
+        pump(state,display,events,Duration::ZERO,true,verify)?;
         if state.blocked_keys!=0 || state.blocked_buttons!=0 {return Err("unplanned dual input".into());}
         println!("MELANIA_NATIVE_ORDINARY_DUAL_INPUT_ARMED=true");
         std::io::stdout().flush()?;
@@ -147,12 +193,12 @@ pub(super) fn observe(
             if Instant::now()>=end || state.blocked_keys>2 || state.blocked_buttons>2 {
                 return Err("did not block exactly 2+2 real dual input events".into());
             }
-            pump(state,display,events,Duration::from_millis(12),verify)?;
+            pump(state,display,events,Duration::from_millis(12),true,verify)?;
         }
         println!("MELANIA_NATIVE_ORDINARY_DUAL_INPUT_DROPPED=2,2 forwarded=0,0");
         let after=fresh_nonce(&[prev,nonce,post])?;
         challenge("input",heads,after,Instant::now()+Duration::from_secs(5),verify)?;
-        pump(state,display,events,Duration::ZERO,verify)?;
+        pump(state,display,events,Duration::ZERO,true,verify)?;
         if !gate.post_death_coverage(lease,&fronts) {return Err("dual black lost after input".into());}
         println!("MELANIA_NATIVE_SESSION_READY=false");
         println!("MELANIA_NATIVE_ORDINARY_DUAL_PASS=true");

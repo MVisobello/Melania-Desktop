@@ -27,7 +27,7 @@ class OrdinaryDualHost(unittest.TestCase):
                               r"display\.flush_clients\(\)\?;\s*verify\(\)\?;")
         stages=("challenge(\"black\"", "gate.confirm(", "locker.lock()",
                 "MELANIA_NATIVE_ORDINARY_DUAL_PUBLISHED=true", "while !watched.load(",
-                "pump(state,display,events,Duration::from_millis(12),verify)?;",
+                "pump(state,display,events,Duration::from_millis(12),true,verify)?;",
                 "gate.locker_died(")
         positions=[dual.index(stage) for stage in stages]
         self.assertEqual(positions, sorted(set(positions)))
@@ -37,6 +37,20 @@ class OrdinaryDualHost(unittest.TestCase):
                                r"queue\.roundtrip\(&mut s\)\?;\s*"
                                r"if s\.finished[^\n]+\n\s*"
                                r'println!\("MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"\)')
+
+    def test_owned_lobby_does_not_reuse_the_desktop_time_as_lock_request(self):
+        dual=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
+        stages=('challenge("visible"', 'NOTES_READY_FOR_LOCK_MS=', 'accept_prepared_lock_peer(',
+                'let exact=capture_locker(state)?', 'OrdinaryLock::begin(lease,peer.clone(),&fronts,*requested)',
+                'BLACK_REQUEST_REMAINING_MS=', 'challenge("black"', 'locker.lock()')
+        indices=[dual.index(stage) for stage in stages]
+        self.assertEqual(indices,sorted(set(indices)))
+        self.assertIn('requested.checked_add(Duration::from_secs(8))',dual)
+        runner=(ROOT/"scripts/run-qemu-native-lock-role-optics.sh").read_text()
+        guard=runner.index('^MELANIA_NATIVE_ORDINARY_DUAL_NOTES_READY_FOR_LOCK_MS=')
+        self.assertLess(guard,runner.index('stage=trusted_role'))
+        self.assertIn('locker admitted before both original Notes optics',
+                      (ROOT/"scripts/observe-qemu-native-lock-dual.py").read_text())
 
     def test_owned_optics_rejects_solid_flat_or_swapped_pair(self):
         def sample(head,accent,flat=False):

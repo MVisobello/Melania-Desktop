@@ -133,15 +133,31 @@ def run(qmp,barrier,serial,report):
         ready,lines=wait(serial,gate,end)
         previous=visible if phase=="black" else black
         pair=exact_pair(lines,phase,ready[0],previous)
-        marker(lines,W+"PEER_TRUSTED=true",W+"CONFIGURED_BUFFER=true",ready[0])
         if notes and phase=="visible":
+            if any(x in lines for x in (W+"PEER_TRUSTED=true",W+"REQUEST_PENDING=true")):
+                raise RuntimeError("locker admitted before both original Notes optics")
             for head in (0,1):
-                marker(lines,D+f"NOTES_KERNEL_PEER_BOUND={head}",
-                       D+f"NOTES_OWNED_SHM_READY={head}",W+"REQUEST_PENDING=true",ready[0])
+                marker(lines,D+f"NOTES_KERNEL_PEER_BOUND={head}",D+f"NOTES_OWNED_SHM_READY={head}",ready[0])
+        else:
+            marker(lines,W+"PEER_TRUSTED=true",W+"CONFIGURED_BUFFER=true",ready[0])
         if phase=="black":
             marker(lines,D+"RECEIVED=visible",ready[0])
             if notes:
-                marker(lines,D+"RECEIVED=visible",D+"NOTES_FRONT_PRESENTED=0",D+"NOTES_FRONT_PRESENTED=1",ready[0])
+                steps=[]
+                for prefix in ("NOTES_READY_FOR_LOCK_MS","WIRE_AFTER_NOTES_MS","BLACK_REQUEST_REMAINING_MS"):
+                    matches=[(x,int(x.rsplit("=",1)[1])) for x in lines
+                             if re.fullmatch(D+prefix+r"=\d+",x)]
+                    if len(matches)!=1:
+                        raise RuntimeError("missing/restaged dual lobby timing")
+                    steps.append(matches[0])
+                prepared,admit,black_remaining=steps
+                if not (0<=prepared[1]<8000 and 0<=admit[1]<5000 and 0<black_remaining[1]<=8000):
+                    raise RuntimeError("invalid bounded dual lobby or lock request timing")
+                marker(lines,D+"RECEIVED=visible",D+"NOTES_FRONT_PRESENTED=0",D+"NOTES_FRONT_PRESENTED=1",
+                       prepared[0],W+"PEER_TRUSTED=true",W+"REQUEST_PENDING=true",W+"CONFIGURED_BUFFER=true",
+                       admit[0],black_remaining[0],ready[0])
+                print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_TIMING=desktop:{prepared[1]}ms "
+                      f"admit:{admit[1]}ms request_remaining_at_black:{black_remaining[1]}ms",flush=True)
         elif phase in ("dead","input"):
             marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",ready[0])
         if phase=="input":

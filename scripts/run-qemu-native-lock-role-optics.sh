@@ -175,6 +175,13 @@ if [[ "$plan" == dual-owned ]]; then
     done
     grep -Fxq "MELANIA_NATIVE_ORDINARY_DUAL_NOTES_OWNED_SHM_READY=$i" "$log"
   done
+  stage=dual_notes_visible_before_lock
+  for _ in $(seq 1 250); do
+    grep -Eq '^MELANIA_NATIVE_ORDINARY_DUAL_NOTES_READY_FOR_LOCK_MS=[0-9]+$' "$log" && break
+    kill -0 "$server"
+    sleep .04
+  done
+  grep -Eq '^MELANIA_NATIVE_ORDINARY_DUAL_NOTES_READY_FOR_LOCK_MS=[0-9]+$' "$log"
 fi
 stage=trusted_role
 (umask 077; printf '%s\n' "$name" > "$target.tmp"; mv "$target.tmp" "$target")

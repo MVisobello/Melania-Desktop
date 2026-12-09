@@ -5935,6 +5935,12 @@ fn capture_ordinary_notes_input(state:&mut BridgeState,event:&InputEvent<Libinpu
 }
 
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
+    if state.ordinary_dual_notes.is_some() && state.lock_wire_requested_at.is_none() &&
+        !matches!(&event,InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}) {
+        // Do not forward any input while presenting the two original test apps before the locker.
+        // No synthetic lock phase or request timestamp is manufactured.
+        return;
+    }
     // Continue dispatching seat/udev events during shutdown, not user input.
     // No new WM action or pixel request may race the final KMS receipt.
     if state.persistent_stop_pending() {return;}
@@ -10035,7 +10041,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if lock_wire_prewarm && state.lock_wire_requested_at.is_some() {
                 return Err("ordinary test locker arrived before isolated prewarm".into());
             }
-            if state.lock_wire_optics && (optical_role_ready || prepare_ready) {
+            let dual_notes_ready=lock_wire_dual && state.ordinary_dual_notes.as_ref()
+                .is_some_and(|slots|slots.iter().all(|slot|slot.frame.is_some()));
+            if state.lock_wire_optics && (optical_role_ready || prepare_ready || dual_notes_ready) {
                 if integrated_drm.is_some() {return Err("ordinary lock optics may not share a KMS worker".into());}
                 let capture_real_locker=|state:&BridgeState| {
                     let pending=state.lock_wire_pending.as_ref().ok_or("missing optical role")?;
@@ -10052,7 +10060,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     let watched=client.get_data::<BridgeClientState>().and_then(|d|d.lock_held_disconnected.clone());
                     Ok((requested,deadline,peer,pending.ext_session_lock().clone(),watched))
                 };
-                let mut identity=if lock_wire_prewarm {None} else {Some(capture_real_locker(&state)?)};
+                let mut identity=if lock_wire_prewarm || dual_notes_ready {None} else {Some(capture_real_locker(&state)?)};
                 let deadline=std::cell::Cell::new(identity.as_ref().map(|proof|proof.1));
                 let preparing_at=Instant::now();
                 let path=state.gpu_watch.single_primary_card()
@@ -10060,9 +10068,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 let mut owner=OwnedSeatCard::acquire(&mut session,path,None)?;
                 let still_active=||session.is_active() && owner.verify_identity().is_ok();
                 if lock_wire_dual {
-                    let requested=state.lock_wire_requested_at.ok_or("missing dual request time")?;
                     let verdict=qemu_ordinary_dual_bridge::observe(owner.duplicate_live_fd()?,
-                        &still_active,requested,&mut state,&mut display,&mut events);
+                        &still_active,trusted_lock_pid.ok_or("missing dual trusted locker PID")?,
+                        &mut state,&mut display,&mut events,dual_notes_ready.then_some((&listener,&mut handle)));
                     owner.release()?;
                     verdict?;
                     return Err("dual optics returned instead of holding its BOs".into());
