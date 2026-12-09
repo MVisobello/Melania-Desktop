@@ -8,6 +8,7 @@ import subprocess
 import threading
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/qemu-native-session-greeter.py"
@@ -82,6 +83,29 @@ class GreetdHandshake(unittest.TestCase):
             greeter.advance(stage, "labwc")
             self.assertEqual(greeter.private_fixture_file(stage), "done")
 
+    def test_refusal_requires_a_root_read_only_teardown_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "receipt"
+            with self.assertRaisesRegex(RuntimeError, "not witnessed"):
+                greeter.require_retired_native(receipt, timeout=0)
+            receipt.write_text("c123\n")
+            receipt.chmod(0o666)
+            with self.assertRaisesRegex(RuntimeError, "untrusted"):
+                greeter.require_retired_native(receipt)
+            receipt.chmod(0o444)
+            actual = receipt.stat()
+            with patch.object(greeter.os, "fstat", return_value=type(
+                "RootMetadata", (), {"st_uid": 0, "st_mode": actual.st_mode})()):
+                self.assertEqual(greeter.require_retired_native(receipt), "c123")
+                receipt.chmod(0o600)
+                receipt.write_text("not/a/session\n")
+                with self.assertRaisesRegex(RuntimeError, "invalid retired"):
+                    greeter.require_retired_native(receipt)
+            link = receipt.with_name("link")
+            link.symlink_to(receipt)
+            with self.assertRaises(OSError):
+                greeter.require_retired_native(link)
+
     def test_declared_frame_length_is_bounded_before_requester_reads_body(self):
         client, peer = socket.socketpair()
         with client, peer:
@@ -91,6 +115,29 @@ class GreetdHandshake(unittest.TestCase):
 
 
 class AuthenticatedGuestContract(unittest.TestCase):
+    def test_refusal_cannot_reuse_the_clean_native_success_or_authenticate_early(self):
+        session = (ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        root = (ROOT / "scripts/qemu-native-login-guest.sh").read_text()
+        source = SCRIPT.read_text()
+        runner = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        self.assertLess(root.index('loginctl list-sessions'),
+                        root.index('publish_root_observation "$old_id" native-observed'))
+        self.assertLess(root.index('$1==unit && $3!="inactive"'),
+                        root.index('publish_root_observation "$old_id" fresh-login-authorized'))
+        self.assertLess(source.index('retired = require_retired_native'),
+                        source.index('authenticate(connection, secret, should_pass=True)'))
+        self.assertIn('l<gone && gone<second', root)
+        self.assertIn('env -u MELANIA_NATIVE_WAYLAND_EXPERIMENT', session)
+        self.assertIn('wrong_installed_startup_failure', session)
+        self.assertIn('MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true', runner)
+        refused = subprocess.run(["bash", ROOT / "scripts/run-qemu-native-diagnostic-package.sh"],
+                                 env={"PATH": "/usr/bin:/bin", "MELANIA_QEMU_NATIVE_VM": "YES_DISPOSABLE_QEMU",
+                                      "MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD": "startup-refusal"},
+                                 text=True, capture_output=True)
+        self.assertEqual(refused.returncode, 78)
+        self.assertIn("requires the disposable display-manager probe", refused.stderr)
+
+
     def test_only_exact_guest_opt_in_can_prepare_a_login_manager(self):
         shell = ROOT / "scripts/qemu-native-login-guest.sh"
         checked = subprocess.run(["bash", shell], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
