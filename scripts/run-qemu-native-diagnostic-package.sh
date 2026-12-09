@@ -11,7 +11,7 @@ case "$login_mode" in
 esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 case "$login_mode:$login_load" in
-  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal) ;;
+  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete) ;;
   *) die 'Nondefault login workload requires the disposable display-manager probe' ;;
 esac
 previous="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS:-}"
@@ -81,6 +81,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   elif [[ "$login_load" == startup-refusal ]]; then
     printf '%s\n' startup-refusal > payload/login-workload
     files+=(login-workload)
+  elif [[ "$login_load" == runtime-incomplete ]]; then
+    printf '%s\n' runtime-incomplete > payload/login-workload
+    install -m 0444 "$root/scripts/qemu-native-runtime-retirement.py" payload/login-runtime-witness.py
+    files+=(login-workload login-runtime-witness.py)
   fi
 fi
 (cd payload && sha256sum "${files[@]}" > SHA256SUMS)
@@ -121,7 +125,8 @@ fi
 cloud-localds seed.iso user-data meta-data
 status=0
 watchdog=(timeout --signal=TERM --kill-after=10s 1200s)
-if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:startup-refusal ]]; then
+if [[ "$login_mode" == YES_DISPOSABLE_QEMU &&
+      ( "$login_load" == startup-refusal || "$login_load" == runtime-incomplete ) ]]; then
   watchdog=(python3 "$root/scripts/watch-qemu-package-refusal.py" --serial "$report/serial.log"
     --receipt "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" --)
 fi
@@ -145,6 +150,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 0 ]] ||
       die 'No exact packaged startup refusal and fresh Labwc login observed'
+  elif [[ "$login_load" == runtime-incomplete ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 0 &&
+       "$(grep -Fxc 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true' "$normalized")" == 0 ]] ||
+      die 'No exact installed runtime failure and fresh Labwc login observed'
   else
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'No authenticated native and Labwc sequence observed'

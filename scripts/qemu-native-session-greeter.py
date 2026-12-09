@@ -165,7 +165,7 @@ def run() -> None:
                     raise RuntimeError("greetd did not retire the rejected conversation")
             mark("PAM_WRONG_PASSWORD_REJECTED=true")
         workload = Path(PAYLOAD) / "login-workload"
-        if stage == "labwc" and workload.is_file() and workload.read_text().strip() == "startup-refusal":
+        if stage == "labwc" and workload.is_file() and workload.read_text().strip() in {"startup-refusal", "runtime-incomplete"}:
             retired = require_retired_native(BASE / "fresh-login-authorized")
             mark(f"ROOT_TEARDOWN_WITNESSED id={retired}")
         with connect_greetd() as connection:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-only two-phase VM watchdog for the disposable startup-refusal probe."""
+"""Host-only two-phase VM watchdog for disposable native failure probes."""
 
 import argparse
 import os
@@ -78,20 +78,20 @@ def run(serial, receipt, command, *, legacy=LEGACY_SECONDS,
             now = time.monotonic()
             if completion_deadline is None:
                 if now >= provision_deadline:
-                    print("Startup-refusal VM provisioning deadline reached without exact archive receipt", file=sys.stderr)
+                    print("Native-failure VM provisioning deadline reached without exact archive receipt", file=sys.stderr)
                     return 124
                 if reader.seen():
                     completion_deadline = max(start + legacy, now + completion)
-                    print("Startup-refusal VM exact archive receipt observed; switched to completion watchdog", flush=True)
+                    print("Native-failure VM exact archive receipt observed; switched to completion watchdog", flush=True)
             elif now >= completion_deadline:
-                print("Startup-refusal VM completion deadline reached after exact archive receipt", file=sys.stderr)
+                print("Native-failure VM completion deadline reached after exact archive receipt", file=sys.stderr)
                 return 124
             rc = child.poll()
             if rc is not None:
                 if rc == 0 and completion_deadline is None:
                     if reader.more:
                         continue
-                    print("Startup-refusal VM exited without exact archive receipt", file=sys.stderr)
+                    print("Native-failure VM exited without exact archive receipt", file=sys.stderr)
                     return 78
                 return rc if rc >= 0 else 128 - rc
             time.sleep(interval)

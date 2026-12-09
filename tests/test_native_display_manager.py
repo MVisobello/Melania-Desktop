@@ -1,6 +1,7 @@
 """Contract tests for the disposable authenticated login fixture, not runtime proof."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -76,10 +77,116 @@ class StartupRefusalVmWatchdog(unittest.TestCase):
     def test_runner_keeps_default_one_phase_and_lookup_is_scoped(self):
         source = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
         self.assertIn('watchdog=(timeout --signal=TERM --kill-after=10s 1200s)', source)
-        self.assertIn('if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:startup-refusal ]]; then\n  watchdog=(python3', source)
+        self.assertIn('( "$login_load" == startup-refusal || "$login_load" == runtime-incomplete ) ]]; then\n  watchdog=(python3', source)
         self.assertIn('MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version', source)
         self.assertEqual((watchdog.LEGACY_SECONDS, watchdog.PROVISION_SECONDS,
                           watchdog.MIN_COMPLETION_SECONDS), (1200, 1500, 300))
+
+
+WITNESS = ROOT / "scripts/qemu-native-runtime-retirement.py"
+witness_spec = importlib.util.spec_from_file_location("runtime_retirement", WITNESS)
+witness = importlib.util.module_from_spec(witness_spec)
+assert witness_spec.loader is not None
+witness_spec.loader.exec_module(witness)
+
+
+class InstalledRuntimeRetirementContract(unittest.TestCase):
+    def test_nomination_disallows_link_bad_ownership_and_arbitrary_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "nomination"
+            self.assertIsNone(witness.read_candidate(path, os.getuid()))
+            path.write_bytes(b"42 melania-native-seat-1\n")
+            path.chmod(0o600)
+            self.assertEqual(witness.read_candidate(path, os.getuid()), (42, "melania-native-seat-1"))
+            with self.assertRaisesRegex(ValueError, "unsafe"):
+                witness.read_candidate(path, os.getuid() + 1)
+            link = path.with_name("link")
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                witness.read_candidate(link, os.getuid())
+            path.write_bytes(b"42 ../../foreign\n")
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                witness.read_candidate(path, os.getuid())
+
+    def test_unix_listener_and_stale_socket_or_lock_both_block_handoff(self):
+        # socketpair is allowed inside the test sandbox; binding a new
+        # AF_UNIX listener is reserved for the disposable QEMU guest.
+        peer, mate = socket.socketpair()
+        with tempfile.TemporaryDirectory() as temp, peer, mate:
+            path = Path(temp) / "native"
+            inode = os.readlink(f"/proc/self/fd/{peer.fileno()}").split("[")[1].rstrip("]")
+            lines = [f"0000: 0002 00000000 00010000 0001 01 {inode} {path}"]
+            self.assertEqual(witness.unix_listener(lines, path), inode)
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                witness.unix_listener([lines[0].replace("00010000", "00000000")], path)
+            with self.assertRaisesRegex(ValueError, "listener still exists"):
+                witness.require_socket_retired(path, lines, inode)
+            path.touch()
+            with self.assertRaisesRegex(ValueError, "socket or lock"):
+                witness.require_socket_retired(path, [], inode)
+            path.unlink()
+            lock = path.with_suffix(".lock")
+            lock.symlink_to(Path(temp) / "unavailable")
+            with self.assertRaisesRegex(ValueError, "socket or lock"):
+                witness.require_socket_retired(path, [], inode)
+            lock.unlink()
+            witness.require_socket_retired(path, [], inode)
+
+    def test_terminal_evidence_rejects_unordered_cleanup_and_success_target(self):
+        source = (ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        rule = source.split("[[ $code == 1 ]] && awk '", 1)[1].split("' \"$work/render.log\"", 1)[0]
+        transcript = [
+            "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=12",
+            "MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true",
+            "MELANIA_NATIVE_IN_PROCESS_KMS_ERROR=finite KMS frame exceeded its original absolute deadline",
+            "MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true",
+            "MELANIA_NATIVE_IN_PROCESS_KMS_ERROR_CLEANUP_ATTEMPTED=true",
+            "Melania QEMU Wayland input bridge: QEMU Wayland input bridge incomplete: focused=false keys=0 buttons=0",
+        ]
+        def valid(lines):
+            return subprocess.run(["awk", rule], input="\n".join(lines) + "\n", text=True,
+                                  capture_output=True).returncode == 0
+        self.assertTrue(valid(transcript))
+        self.assertFalse(valid(transcript[:2] + transcript[3:]))
+        self.assertFalse(valid(transcript[:2] + [transcript[3], transcript[2]] + transcript[4:]))
+        self.assertFalse(valid(transcript + ["MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=24"]))
+
+    def test_stock_presenter_error_cleanup_and_exact_workflow_gate(self):
+        root = (ROOT / "melania-native/src/wayland_bridge.rs").read_text()
+        renderer = (ROOT / "melania-native/src/native_gbm_scanout.rs").read_text()
+        receiver = (ROOT / "melania-native/src/native_persistent_frame_receive.rs").read_text()
+        main = (ROOT / "melania-native/src/main.rs").read_text()
+        worker = renderer[renderer.index("// The finite transport uses the same absolute budget"):]
+        self.assertIn("Duration::from_secs(12)", worker)
+        self.assertLess(worker.index("let restored=rollback.restore();"), worker.index("attempt?;"))
+        self.assertIn("finite KMS frame exceeded its original absolute deadline", receiver)
+        self.assertIn("saturating_mul(3).clamp(70,240)", root)
+        errored = root[root.index("if integrated_kms && run_result.is_err()"):]
+        self.assertLess(errored.index("join.join()"), errored.index("owner.release()"))
+        self.assertLess(errored.index("MELANIA_NATIVE_IN_PROCESS_KMS_ERROR="),
+                        errored.index("MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true"))
+        entry = main[main.index("if let Err(error)=wayland_bridge::run()"):]
+        self.assertLess(entry.index("Melania QEMU Wayland input bridge: {error}"),
+                        entry.index("std::process::exit(1);"))
+        workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()
+        self.assertIn("'probe/packaging/native-greetd-runtime/**'", workflow)
+        self.assertIn("^probe/packaging/native-greetd-runtime/[0-9a-f]{7,40}$", workflow)
+
+    def test_actual_witness_and_scope_retirement_precede_pam_handoff(self):
+        host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        root = (ROOT / "scripts/qemu-native-login-guest.sh").read_text()
+        session = (ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        self.assertIn('YES_DISPOSABLE_QEMU:runtime-incomplete', host)
+        self.assertLess(root.index('die native_runtime_not_independently_retired'),
+                        root.index('die missing_expected_runtime_failure'))
+        self.assertLess(root.index('die missing_expected_runtime_failure'),
+                        root.index('publish_root_observation "$old_id" fresh-login-authorized'))
+        self.assertLess(session.index('unverified_runtime_Wayland_KMS_frame_'),
+                        session.index('> "$work/runtime-ready.pending"'))
+        self.assertIn('MELANIA_NATIVE_QEMU_FRAME_TARGET=24', session)
+        self.assertIn('runtime_incomplete=yes', session)
+        self.assertIn('require_socket_retired(path', WITNESS.read_text())
+        self.assertNotIn('.unlink(', WITNESS.read_text())
 
 
 class GreetdHandshake(unittest.TestCase):

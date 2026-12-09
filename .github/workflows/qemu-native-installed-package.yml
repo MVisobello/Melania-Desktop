@@ -7,6 +7,7 @@ on:
       - 'probe/packaging/native-greetd-persistent/**'
       - 'probe/packaging/native-greetd-upgrade/**'
       - 'probe/packaging/native-greetd-refusal/**'
+      - 'probe/packaging/native-greetd-runtime/**'
   pull_request:
     paths:
       - '.github/workflows/qemu-native-installed-package.yml'
@@ -17,6 +18,7 @@ on:
       - 'tests/test_native_installed_qemu_runtime.py'
       - 'scripts/qemu-native-login-guest.sh'
       - 'scripts/qemu-native-login-session.sh'
+      - 'scripts/qemu-native-runtime-retirement.py'
       - 'scripts/qemu-native-labwc-client.sh'
       - 'scripts/qemu-native-session-greeter.py'
       - 'tests/test_native_display_manager.py'
@@ -89,6 +91,9 @@ jobs:
           elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-refusal/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
             workload=startup-refusal
+          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-runtime/[0-9a-f]{7,40}$ ]]; then
+            login=YES_DISPOSABLE_QEMU
+            workload=runtime-incomplete
           elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-upgrade/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
             workload=persistent
