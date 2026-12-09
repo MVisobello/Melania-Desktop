@@ -1,0 +1,169 @@
+name: Read-only Noble seat dependency extension before loader test
+on:
+  push:
+    branches: [probe/graphics-noble-seat-closure/1724]
+    paths: [.github/workflows/qemu-noble-loader-seat-closure.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  static-base-closure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PINNED_IMAGE_URL: https://cloud-images.ubuntu.com/noble/20261017
+      PINNED_IMAGE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      PINNED_MANIFEST_SHA256: 78d7da6ab1556daa6c0f685bf4e0e3da36395f170e8fad411d7ba032f14d08c2
+      PINNED_CLOUD_SIGNER: D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Record exact source and run read-only static closure contracts
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/noble-loader-seat-closure-report"
+          install -d -m 0700 "$out"
+          [[ "$GITHUB_REF" == refs/heads/probe/graphics-noble-seat-closure/1724 ]]
+          [[ "$(git rev-parse HEAD^)" == 15e1c70f4ae66512970701b0754a3bda81695646 ]]
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-noble-loader-seat-closure.yml')"
+          git rev-parse HEAD > "$out/checkout-sha.txt"
+          git rev-parse HEAD^ > "$out/source-parent-sha.txt"
+          git write-tree > "$out/source-tree.txt"
+          cat <<'HASHES' | tee "$out/source.sha256" | sha256sum -c
+          8da3afd0e5fcb0c1ce2050d41d99c05d3dcb2051b75d91c2da91f51a266fc79b  scripts/inventory-qemu-noble-mesa-base.py
+          6c0b9ad3f54f6637f948e7353098393002748aab4382df46290b85ba95f83621  scripts/test-inventory-qemu-noble-mesa-base.py
+          845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
+          9f6353da5f60b37257788f0c527f009bbc99dc8acc81ff580e26f049e80213f8  tests/fixtures/qemu-noble-inventory/libguestfs-v1.52.0-lstatns.txt
+          8b405e16a6b367206042dcc554723393a252870491a8147c4ec31b1b32d8dc4c  scripts/inventory-qemu-noble-mesa-immediate-elf.py
+          c0054ebd55933c6f820cfcac8e6238a058d1a5151054c35f1517bd6c36523ae7  scripts/inventory-qemu-noble-mesa-base-closure.py
+          55291bb6d80f8835593fef9ebfebafb60f7375b8b47734dd02e006bdab532144  scripts/test-inventory-qemu-noble-mesa-base-closure.py
+          bcf3631a44cdaf147ac636ec9bfadf5a1441e422c7bc619a3bbb5f0123f08d8c  scripts/test-inventory-qemu-noble-mesa-immediate-elf.py
+          840a991b3805674405fc03f5d720ddb19809962b1f49c5d31b80194169f0cec2  docs/NATIVE-QEMU-NOBLE-MESA-BASE-IMMEDIATE-ELF.json
+          78892bafb8129f9ecea193661d7f383fe0188595b3809efbeb930ab0b9c03882  scripts/inventory-qemu-noble-loader-seat-closure.py
+          HASHES
+          python3 scripts/test-inventory-qemu-noble-mesa-base.py
+          python3 scripts/test-inventory-qemu-noble-mesa-immediate-elf.py
+          python3 scripts/test-inventory-qemu-noble-mesa-base-closure.py
+          python3 scripts/test-qemu-noble-mesa-20261209-alt.py
+          python3 scripts/test-qemu-noble-alt-loader-only.py
+      - name: Authenticate the exact prior 24-provider base receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-loader-seat-closure-prerequisites"
+          install -d -m 0700 "$work"
+          timeout --signal=TERM --kill-after=3s 30s gh api --method GET             "repos/$GITHUB_REPOSITORY/actions/artifacts/16308149587/zip" > "$work/prior.zip"
+          python3 - "$work" <<'PY'
+          import hashlib,sys,zipfile
+          from pathlib import Path
+          work=Path(sys.argv[1])
+          f=work/'prior.zip'
+          assert 0 < f.stat().st_size <= 262144
+          assert hashlib.sha256(f.read_bytes()).hexdigest()=='f1a4fa2f6804f6b7f918cc0058e876c7bf7ece8e6a69f6863a12c087181219d7'
+          with zipfile.ZipFile(f) as z:
+              assert z.testzip() is None and len(z.namelist())==len(set(z.namelist()))
+              assert z.read('checkout-sha.txt').decode().strip()=='f0f0e1b21859949166b79f944f227510f21ac711'
+              assert z.read('source-tree.txt').decode().strip()=='661b1c2f713d33c857e2881583bcc3e9341cc45c'
+              name='static-base-closure-only.json'
+              assert 0 < z.getinfo(name).file_size <= 262144
+              data=z.read(name)
+              assert hashlib.sha256(data).hexdigest()=='dad3d9adaaa47fb8f41068e812d3fb8ed7cc6380efaf06dc8ab1913e6beab14d'
+              (work/name).write_bytes(data)
+          PY
+      - name: Authenticate immutable Canonical image and manifest
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-loader-seat-closure-private"
+          out="$RUNNER_TEMP/noble-loader-seat-closure-report"
+          install -d -m 0700 "$work" "$work/meta" "$work/gpg-home"
+          fetch () {
+            curl -fsS --proto '=https' --connect-timeout 20 --max-time "$1" --max-filesize "$2" "$3" -o "$4"
+          }
+          fetch 60 65536 "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$PINNED_CLOUD_SIGNER" "$work/cloud.asc"
+          gpg --no-options --batch --homedir "$work/gpg-home" --dearmor --output "$work/cloud.gpg" "$work/cloud.asc"
+          fetch 60 65536 "$PINNED_IMAGE_URL/SHA256SUMS" "$work/meta/noble-image-SHA256SUMS"
+          fetch 60 65536 "$PINNED_IMAGE_URL/SHA256SUMS.gpg" "$work/meta/noble-image-SHA256SUMS.gpg"
+          fetch 60 21275 "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.manifest" "$work/meta/noble.manifest"
+          status="$(gpg --no-options --batch --homedir "$work/gpg-home" --no-default-keyring --keyring "$work/cloud.gpg" \
+            --status-fd 1 --verify "$work/meta/noble-image-SHA256SUMS.gpg" "$work/meta/noble-image-SHA256SUMS")"
+          [[ "$(awk '$2=="VALIDSIG" {print $3}' <<< "$status")" == "$PINNED_CLOUD_SIGNER" ]]
+          [[ "$(awk '$2=="*noble-server-cloudimg-amd64.img" {print $1}' "$work/meta/noble-image-SHA256SUMS")" == "$PINNED_IMAGE_SHA256" ]]
+          [[ "$(awk '$2=="*noble-server-cloudimg-amd64.manifest" {print $1}' "$work/meta/noble-image-SHA256SUMS")" == "$PINNED_MANIFEST_SHA256" ]]
+          [[ "$(wc -c < "$work/meta/noble.manifest")" -eq 21275 ]]
+          printf '%s  %s\n' "$PINNED_MANIFEST_SHA256" "$work/meta/noble.manifest" | sha256sum -c
+          fetch 300 1073741824 "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.img" "$work/source.qcow2"
+          printf '%s  %s\n' "$PINNED_IMAGE_SHA256" "$work/source.qcow2" | sha256sum -c
+          printf 'image=%s/noble-server-cloudimg-amd64.img\nimage_sha256=%s\nmanifest_sha256=%s\nsigner=%s\n' \
+            "$PINNED_IMAGE_URL" "$PINNED_IMAGE_SHA256" "$PINNED_MANIFEST_SHA256" "$PINNED_CLOUD_SIGNER" > "$out/canonical-image.txt"
+      - name: Prepare copied appliance kernel on disposable Noble runner
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-loader-seat-closure-private"
+          out="$RUNNER_TEMP/noble-loader-seat-closure-report"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils qemu-system-x86 linux-image-virtual binutils
+          install -d -m 0700 "$work/appliance"
+          boot="$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' -type f | LC_ALL=C sort -V | tail -1)"
+          release="${boot##*/vmlinuz-}"
+          [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic$ && -d "/lib/modules/$release" && ! -L "/lib/modules/$release" ]]
+          [[ "$(dpkg-query -S "$boot")" == "linux-image-$release: $boot" ]]
+          dpkg-query -W libguestfs-tools qemu-utils qemu-system-x86 linux-image-virtual binutils "linux-image-$release" "linux-modules-$release" > "$out/tools.txt"
+          umask 077
+          sudo cat -- "$boot" > "$work/appliance/vmlinuz-$release"
+          source_sha="$(sudo sha256sum -- "$boot" | cut -d' ' -f1)"
+          copied_sha="$(sha256sum -- "$work/appliance/vmlinuz-$release" | cut -d' ' -f1)"
+          [[ "$source_sha" == "$copied_sha" ]]
+          printf '%s\n%s\n' "$release" "$source_sha" > "$work/appliance-identity"
+          printf 'release=%s\nappliance_kernel_sha256=%s\nbackend=direct,force_tcg\npurpose=appliance_only\n' \
+            "$release" "$source_sha" > "$out/appliance.txt"
+      - name: Resolve the pinned systemd seat extension without booting the target
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-loader-seat-closure-private"
+          out="$RUNNER_TEMP/noble-loader-seat-closure-report"
+          mapfile -t pin < "$work/appliance-identity"
+          [[ "${#pin[@]}" -eq 2 ]]
+          timeout --signal=TERM --kill-after=5s 12m python3 scripts/inventory-qemu-noble-loader-seat-closure.py \
+            --image "$work/source.qcow2" --metadata "$work/meta" \
+            --base-closure "$RUNNER_TEMP/noble-loader-seat-closure-prerequisites/static-base-closure-only.json" \
+            --cloud-keyring "$work/cloud.gpg" --gpg-home "$work/gpg-home" \
+            --appliance-kernel "$work/appliance/vmlinuz-${pin[0]}" \
+            --appliance-release "${pin[0]}" --appliance-sha256 "${pin[1]}" > "$work/receipt.json"
+          python3 - "$work/receipt.json" "${pin[0]}" "${pin[1]}" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          r = json.loads(Path(sys.argv[1]).read_text())
+          assert r["installed_manifest_exact"] is True and r["installed_count"] == 664
+          obs=r["read_only_observation"]
+          assert obs["source_base_closure_sha256"]=="dad3d9adaaa47fb8f41068e812d3fb8ed7cc6380efaf06dc8ab1913e6beab14d"
+          providers=obs["seat_base_providers"]
+          assert "libsystemd.so.0" in providers and len(providers)<=5
+          root=providers["libsystemd.so.0"]
+          assert root["owner"]=="libsystemd0" and root["owner_version"]=="255.4-1ubuntu8.18"
+          assert {"LIBSYSTEMD_209","LIBSYSTEMD_213","LIBSYSTEMD_221","LIBSYSTEMD_237","LIBSYSTEMD_238"} <= set(root["present_definitions"])
+          assert obs["no_elf_execution"] is True and obs["target_guest_ran"] is False
+          assert r["image_before_sha256"] == r["image_after_sha256"] == os.environ["PINNED_IMAGE_SHA256"]
+          assert r["signed_manifest_sha256"] == os.environ["PINNED_MANIFEST_SHA256"]
+          assert r["appliance_kernel_release"] == sys.argv[2] and r["appliance_kernel_sha256"] == sys.argv[3]
+          assert r["target_guest_ran"] is False and r["actual_image_abi_verified"] is False
+          PY
+          install -m 0600 "$work/receipt.json" "$out/static-seat-extension-only.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: noble-loader-seat-extension-only
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/noble-loader-seat-closure-report/checkout-sha.txt
+            ${{ runner.temp }}/noble-loader-seat-closure-report/source-tree.txt
+            ${{ runner.temp }}/noble-loader-seat-closure-report/source.sha256
+            ${{ runner.temp }}/noble-loader-seat-closure-report/canonical-image.txt
+            ${{ runner.temp }}/noble-loader-seat-closure-report/tools.txt
+            ${{ runner.temp }}/noble-loader-seat-closure-report/appliance.txt
+            ${{ runner.temp }}/noble-loader-seat-closure-report/source-parent-sha.txt
+            ${{ runner.temp }}/noble-loader-seat-closure-report/static-seat-extension-only.json
+          if-no-files-found: warn
