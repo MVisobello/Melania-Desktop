@@ -1,0 +1,46 @@
+name: Melania disposable standalone EGL recovery
+on:
+  push:
+    branches: [probe/graphics-recovery/ec4172bf]
+    paths:
+      - melania-native/src/native_gbm_multi_worker.rs
+      - scripts/melania-qemu-native-guest.sh
+      - scripts/run-qemu-direct-gpu-focused.sh
+      - scripts/check-qemu-standalone-egl-recovery.py
+      - scripts/test-qemu-standalone-egl-recovery.py
+      - .github/workflows/qemu-native-egl-recovery.yml
+permissions:
+  contents: read
+jobs:
+  focused-context-loss:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check gates and build the actual native worker and original client
+        run: |
+          set -euo pipefail
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          python3 scripts/test-qemu-standalone-egl-recovery.py
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+          cargo generate-lockfile
+          cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+      - name: Disposable QEMU diagnostic through the supported focused runner
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_FOCUSED_MODE: standalone-egl-recovery
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-native-egl-recovery
+        run: bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-egl-recovery-exact
+          path: reports/qemu-native-egl-recovery/
+          if-no-files-found: warn

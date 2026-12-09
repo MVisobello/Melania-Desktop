@@ -1934,6 +1934,10 @@ run_native_xdg_multihead_shm_probe() (
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
   local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no
+  local egl_recovery="${12:-no}" capture_pid=""
+  [[ "$egl_recovery" == no || ( "$egl_recovery" == YES_DISPOSABLE_QEMU &&
+    "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot:$unplug" == 0:0:ipc:primary:no:no:no:no:no:no:no ) ]] ||
+    fatal 'invalid_standalone_egl_recovery_scope'
   if [[ "$unplug" == SURVIVOR_DISPOSABLE_QEMU ]]; then
     survivor=YES_DISPOSABLE_QEMU
     unplug=YES_DISPOSABLE_QEMU
@@ -2064,7 +2068,11 @@ run_native_xdg_multihead_shm_probe() (
     server_environment+=(MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
     client_environment+=(MELANIA_QEMU_EXPECT_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
   fi
-  if [[ "$mixed" == 0 || "$half_settlement" != no || "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$egl_recovery" == YES_DISPOSABLE_QEMU ]]; then
+    [[ -c /dev/virtio-ports/org.melania.qemu.egl-recovery ]] ||
+      fatal 'standalone_egl_recovery_missing_private_capture_port'
+    server_environment+=(MELANIA_NATIVE_QEMU_EGL_RECOVERY=YES_DISPOSABLE_QEMU)
+  elif [[ "$mixed" == 0 || "$half_settlement" != no || "$survivor" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
     if [[ "$idle" != YES_DISPOSABLE_QEMU ]]; then
@@ -2079,7 +2087,7 @@ run_native_xdg_multihead_shm_probe() (
   if [[ "$side" == secondary || "$late" == REPEAT_KEEP_RESTORE ]]; then
     client_environment+=(MELANIA_QEMU_SECONDARY_CHOICE_FILE="$secondary_choice")
   fi
-  trap 'if [[ -n "$control_pid" ]]; then kill -TERM "$control_pid" 2>/dev/null || true; fi; if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
+  trap 'if [[ -n "$capture_pid" ]]; then kill -TERM "$capture_pid" 2>/dev/null || true; fi; if [[ -n "$control_pid" ]]; then kill -TERM "$control_pid" 2>/dev/null || true; fi; if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; fi; if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; fi; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
@@ -2123,7 +2131,28 @@ run_native_xdg_multihead_shm_probe() (
     MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
       env "${client_environment[@]}" timeout --signal=TERM --kill-after=3s 100s "$client" > "$dir/client.log" 2>&1
   }
-  if ((rotation_degrees!=0)) && [[ "$bound_absolute" == no ]]; then
+  if [[ "$egl_recovery" == YES_DISPOSABLE_QEMU ]]; then
+    (
+      local phase
+      # Read from a separate descriptor in this subshell. A regular file
+      # retains the read offset after EOF while the compositor appends.
+      while kill -0 "$server_pid" 2>/dev/null; do
+        if IFS= read -r phase; then
+          case "$phase" in
+            MELANIA_NATIVE_QEMU_EGL_CAPTURE=*)
+              report "MELANIA_QEMU_EGL_CAPTURE_READY=${phase#*=}" ;;
+          esac
+        else
+          sleep .03
+        fi
+      done
+    ) < "$dir/server.log" &
+    capture_pid=$!
+    run_native_xdg_multihead_client || fatal 'standalone_egl_recovery_original_client_failed'
+    kill -TERM "$capture_pid"
+    wait "$capture_pid" || true
+    capture_pid=''
+  elif ((rotation_degrees!=0)) && [[ "$bound_absolute" == no ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
   elif [[ "$mixed" == 1 && "$half_settlement" == no && "$survivor" == no ]]; then
     local ready=0 last=0 done=0 steps=6 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
@@ -2366,7 +2395,25 @@ run_native_xdg_multihead_shm_probe() (
     grep -Fqx "MELANIA_NATIVE_QEMU_ROTATION_SPARE=$orientation scale120=180 samples=4" "$dir/server.log" ||
       fatal "native_xdg_multihead_rotated_renderer_spare_mismatch_${orientation}"
   done
-  if [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
+  if [[ "$egl_recovery" == YES_DISPOSABLE_QEMU ]]; then
+    awk '
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=[1234] / {
+        split($2,s,"="); if (scan[s[2]]++) bad=1; scan[s[2]]=NR
+      }
+      /^MELANIA_NATIVE_QEMU_EGL_CAPTURE=before-fault$/ { if (before) bad=1; before=NR }
+      /^MELANIA_NATIVE_QEMU_EGL_CAPTURE=failed-before-reinit$/ { if (fault) bad=1; fault=NR }
+      /^MELANIA_NATIVE_XDG_SHM_TYPED_EGL_RETRY sequence=3 pinned_fronts=2 injected=true$/ { if (rebuild) bad=1; rebuild=NR }
+      /^MELANIA_NATIVE_QEMU_EGL_CAPTURE=recovered-frame$/ { if (recovered) bad=1; recovered=NR }
+      /^MELANIA_NATIVE_QEMU_EGL_CAPTURE=following-frame$/ { if (following) bad=1; following=NR }
+      /^MELANIA_NATIVE_QEMU_EGL_RECOVERY_CONSOLE_ROLLBACK_CRTCS=2$/ { if (rollback) bad=1; rollback=NR }
+      /^MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true$/ { if (disabled) bad=1; disabled=NR }
+      /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ { if (release) bad=1; release=NR }
+      /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_PREFLIGHT|LIVE_MODE_REQUEST_ACCEPTED)[= ]/ { bad=1 }
+      END {exit !(scan[1] && scan[1]<scan[2] && scan[2]<before && before<fault &&
+        fault<rebuild && rebuild<scan[3] && scan[3]<recovered && recovered<scan[4] &&
+        scan[4]<following && following<rollback && rollback<disabled && disabled<release && !bad)}
+    ' "$dir/server.log" || fatal 'standalone_egl_recovery_render_or_teardown_order_invalid'
+  elif [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
     awk '
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ATOMIC_CONSOLE_RESTORE_CRTCS=2$/ {console=NR; restored++}
       /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PINNED_CONSOLE_RESTORED=true$/ {pin=NR; pins++}
@@ -2374,7 +2421,7 @@ run_native_xdg_multihead_shm_probe() (
       END {exit !(restored==1 && pins==1 && releases==1 && console<pin && pin<release)}
     ' "$dir/server.log" || fatal 'native_xdg_multihead_pinned_console_restore_missing'
   fi
-  if [[ ( "$mixed" == 0 || "$half_settlement" != no ) && "$idle" != YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$egl_recovery" == no && ( "$mixed" == 0 || "$half_settlement" != no ) && "$idle" != YES_DISPOSABLE_QEMU ]]; then
   if [[ "$side" == secondary ]]; then
     local expected_connector width height rate extra secondary_connector
     read -r expected_connector width height rate extra < "$secondary_choice" ||
@@ -2670,6 +2717,16 @@ run_native_xdg_multihead_shm_probe() (
     }
     END {exit !(head[0] && head[1] && head[0]!=head[1] && crtc[0]!=crtc[1] && !bad)}
   ' "$dir/server.log" || fatal 'native_xdg_multihead_clients_did_not_present_on_distinct_crtcs'
+  if [[ "$egl_recovery" == YES_DISPOSABLE_QEMU ]]; then
+    for sequence in 1 2 3 4; do
+      local role=A
+      ((sequence%2)) || role=B
+      [[ "$(grep -Fxc "MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=$sequence window=$role" "$dir/client.log")" == 1 ]] ||
+        fatal "standalone_egl_recovery_invalid_original_callback_$sequence"
+    done
+    report 'MELANIA_QEMU_STANDALONE_EGL_RECOVERY_KMS_AND_CALLBACKS_PASS=true'
+    return 0
+  fi
   if ((rotation_degrees!=0)); then
     # Wayland advertises how the surface is oriented; the software
     # mapping that places upright pixels on raw scanout is its inverse.
@@ -3072,7 +3129,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --standalone-egl-recovery-only || "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -3128,6 +3185,8 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
     run_gtk_display_probe half-turn HALF_TURN_KEEP no 1 90
   elif [[ "$1" == --gtk-display-half-turn-portrait-expiry-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES no 1 270
+  elif [[ "$1" == --standalone-egl-recovery-only ]]; then
+    run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
   elif [[ "$1" == --bound-absolute-only ]]; then

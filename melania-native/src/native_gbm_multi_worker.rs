@@ -1548,6 +1548,28 @@ pub fn run_qemu_multi_shm_worker(
     }
 }
 
+// This private virtio-serial port is present only in the focused disposable VM.
+fn qemu_egl_recovery_capture(stage:&str, expected:u8)->Result<(),Box<dyn Error>> {
+    use std::{io::{Read,Write},os::unix::fs::OpenOptionsExt};
+    let mut port=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
+        .open("/dev/virtio-ports/org.melania.qemu.egl-recovery")?;
+    println!("MELANIA_NATIVE_QEMU_EGL_CAPTURE={stage}");
+    std::io::stdout().flush()?;
+    let end=Instant::now()+Duration::from_secs(2);
+    let mut data=[0;2];
+    loop {
+        if Instant::now()>=end {return Err("EGL recovery capture barrier expired".into());}
+        match port.read(&mut data) {
+            Ok(1) if data[0]==expected=>return Ok(()),
+            Ok(0)=>{},
+            Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>{},
+            Ok(_)=>return Err("unexpected EGL recovery capture receipt".into()),
+            Err(error)=>return Err(error.into()),
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+}
+
 // Do not mistake unrelated device/allocator failures for lost EGL state.
 fn is_typed_egl_context_loss(mut error: &(dyn Error + 'static)) -> bool {
     for _ in 0..8 {
@@ -1761,7 +1783,16 @@ fn run_active_multi_shm(
             half.as_ref().is_some_and(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))=>true,
         _=>return Err("paint failure proof requires isolated mixed-density portrait preview".into()),
     };
-    let egl_retry_probe=match std::env::var("MELANIA_NATIVE_XDG_SHM_EGL_RETRY_PROOF").as_deref() {
+    let standalone_egl_recovery=match std::env::var("MELANIA_NATIVE_QEMU_EGL_RECOVERY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && !preview_preflight && !preview_roundtrip &&
+            !black_boot_probe && retained_sleep.is_none() && half.is_none() && rotated_right.is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_EGL_RETRY_PROOF").is_none() &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("EGL recovery requires the plain isolated two-output SHM fixture".into()),
+    };
+    let egl_retry_probe=standalone_egl_recovery || match std::env::var("MELANIA_NATIVE_XDG_SHM_EGL_RETRY_PROOF").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if paint_failure_probe=>true,
         _=>return Err("EGL retry proof requires isolated mixed-density portrait preview".into()),
@@ -1925,6 +1956,10 @@ fn run_active_multi_shm(
                         let (before,before_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
                         if before.active.len()!=2 || drm_readable(&card)? {
                             return Err("EGL retry refused an unsettled two-output scanout".into());
+                        }
+                        if standalone_egl_recovery {
+                            qemu_egl_recovery_capture("failed-before-reinit",b'F')?;
+                            crate::native_drm_master::verify_drm_master(card.as_fd())?;
                         }
                         textures.clear();
                         drop(renderer.take().ok_or("lost original EGL renderer")?);
@@ -2199,6 +2234,23 @@ fn run_active_multi_shm(
                     }
                     egl_retry_head.set(Some(*head));
                 }
+                if standalone_egl_recovery {
+                    // The client sends each next commit only after the actual callback.
+                    // Hold an unsettled-free visible front, not the unpresented pending image.
+                    let barrier=match identity.sequence {
+                        3=>Some(("before-fault",b'B')),
+                        4=>Some(("recovered-frame",b'R')),
+                        5=>Some(("following-frame",b'N')),
+                        _=>None,
+                    };
+                    if let Some((stage,byte))=barrier {
+                        if !flips.verify_quiescent_topology()? {
+                            return Err("EGL recovery snapshot requires stable confirmed fronts".into());
+                        }
+                        qemu_egl_recovery_capture(stage,byte)?;
+                        guard()?;
+                    }
+                }
                 let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
@@ -2443,6 +2495,17 @@ fn run_active_multi_shm(
                 if cleanup.is_none() {cleanup=Some(error);}
             }
         }
+    }
+    if standalone_egl_recovery && cleanup.is_none() {
+        let settled=(||->Result<(),Box<dyn Error>>{
+            guard()?;
+            let (after,after_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+            crate::native_output_topology::verify_unchanged_scanout_epoch(&topology,&timings,&after,&after_timings)?;
+            guard()?;
+            println!("MELANIA_NATIVE_QEMU_EGL_RECOVERY_CONSOLE_ROLLBACK_CRTCS=2");
+            Ok(())
+        })();
+        cleanup=settled.err();
     }
     if cleanup.is_none() && !withdrawn {
         if let Some(pinned)=pinned_console {
