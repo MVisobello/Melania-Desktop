@@ -40,8 +40,35 @@ pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&
     };
     let mut guard=||master().map_err(|error|error.to_string());
     guard()?;
+    // Observation only: don't force-probe a connector or relax any atomic guard.
+    if let Err(error)=report_disposable_topology(&card) {
+        println!("MELANIA_NATIVE_ORDINARY_DUAL_TOPOLOGY_OBSERVATION_ERROR={error}");
+    }
     crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
         |_| render_dual(&card,&master,published,observe))
+}
+
+fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
+    let resources=card.resource_handles()?;
+    println!("MELANIA_NATIVE_ORDINARY_DUAL_TOPOLOGY connectors={} crtcs={}",
+        resources.connectors().len(),resources.crtcs().len());
+    for &handle in resources.connectors() {
+        let info=card.get_connector(handle,false)?;
+        let encoder=info.current_encoder();
+        let encoder_crtc=match encoder {
+            Some(id)=>card.get_encoder(id)?.crtc().map(u32::from),
+            None=>None,
+        };
+        println!("MELANIA_NATIVE_ORDINARY_DUAL_CONNECTOR handle={} interface={:?} interface_id={} status={:?} current_encoder={:?} encoder_crtc={:?} mode_1024x768={}",
+            u32::from(handle),info.interface(),info.interface_id(),info.state(),
+            encoder.map(u32::from),encoder_crtc,info.modes().iter().any(|mode|mode.size()==(1024,768)));
+    }
+    for &handle in resources.crtcs() {
+        let crtc=card.get_crtc(handle)?;
+        println!("MELANIA_NATIVE_ORDINARY_DUAL_CRTC handle={} mode={:?} framebuffer={:?}",
+            u32::from(handle),crtc.mode().map(|mode|mode.size()),crtc.framebuffer().map(u32::from));
+    }
+    Ok(())
 }
 
 fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,

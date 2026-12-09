@@ -216,17 +216,19 @@ NET
 cloud-localds --network-config=network-config seed.iso user-data meta-data
 cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
 : > "$report/serial.log"
-gpu="virtio-vga,id=lockgpu"
+gpu=(-device "virtio-vga,id=lockgpu")
 observer="$root/observe-qemu-native-lock-role-optics.py"
 if [[ "$plan" == dual-held ]]; then
-  gpu+=,max_outputs=2
+  # Match the verified two-scanout S3 machine; do not add a legacy VGA wrapper.
+  gpu=(-vga none -device "virtio-gpu-pci,id=lockgpu,max_outputs=2")
+  printf '%s\n' 'MELANIA_LOCK_ROLE_VM_HOST_DUAL_GPU=virtio-gpu-pci,max_outputs=2,-vga-none'
   observer="$root/observe-qemu-native-lock-dual.py"
 fi
 timeout --signal=TERM --kill-after=5s 900s qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 1536 -display none \
   -netdev user,id=bootdhcp -device virtio-net-pci,netdev=bootdhcp,mac=52:54:00:12:34:56 \
   -monitor none -no-reboot -serial "file:$report/serial.log" \
-  -device "$gpu" -qmp "unix:$work/optics.qmp,server=on,wait=off" \
+  "${gpu[@]}" -qmp "unix:$work/optics.qmp,server=on,wait=off" \
   -device qemu-xhci,id=lockusb -device usb-kbd,bus=lockusb.0 -device usb-tablet,bus=lockusb.0 \
   -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
   -drive "if=pflash,unit=1,format=raw,file=$work/vars.fd" \
