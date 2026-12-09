@@ -29,3 +29,13 @@ and preserves the departing head’s scale and timing until withdrawal. It
 does not enable general mixed-density mode switching. Arbitrary physical
 hotplug, seat changes, a rotated or high-density survivor, reconnect,
 and real-driver recovery are not certified by these tests.
+
+A separate `preview-survivor-left-150` trial exercises the opposite density
+arrangement. The Virtual-1 survivor remains at its original 1280×800
+physical timing (74.994 Hz), but supplies an 854×534 logical viewport
+after the independently verified Virtual-2 withdrawal. Both original
+clients negotiate 150% and submit new 540×336 buffers for their unchanged
+360×224 logical windows. The test requires visible samples, new kernel
+flips, client callbacks, and cleanup, not only updated scale metadata.
+This is opt-in in the two-head QEMU fixture; it does not admit a different
+connector, rotation, or physical driver on this basis.
