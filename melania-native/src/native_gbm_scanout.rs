@@ -4426,3 +4426,29 @@ pub use multi_worker::{QemuLiveModeEvent,QemuLiveModeLane,QemuLiveModeNotice,Qem
 #[path="native_gbm_dual_wake.rs"]
 mod dual_wake;
 pub use dual_wake::{qemu_protect_dual_after_system_sleep,QemuDualWakeReplay};
+
+/// Diagnostic-only private observer barrier; no device is opened by default.
+pub fn qemu_sleep_capture_barrier(expected:u8,stage:&str)->Result<(),Box<dyn Error>> {
+    use std::io::{Read,Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut proof=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
+        .open("/dev/virtio-ports/org.melania.qemu.sleep-proof")?;
+    println!("MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true");
+    std::io::stdout().flush()?;
+    let end=Instant::now()+Duration::from_secs(8);
+    let mut bytes=[0u8;2];
+    loop {
+        match proof.read(&mut bytes) {
+            Ok(1) if bytes[0]==expected=>break,
+            Ok(0)=>{},
+            Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock |
+                                     std::io::ErrorKind::Interrupted)=>{},
+            Ok(_)=>return Err("unexpected QEMU sleep capture barrier payload".into()),
+            Err(e)=>return Err(e.into()),
+        }
+        if Instant::now()>=end {return Err("QEMU wake capture barrier timed out".into());}
+        std::thread::park_timeout(Duration::from_millis(15));
+    }
+    println!("MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true");
+    Ok(())
+}

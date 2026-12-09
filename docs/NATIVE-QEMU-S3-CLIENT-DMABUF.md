@@ -39,3 +39,7 @@ The pre-S3 retained scene is SHM. This proof demonstrates a new accelerated
 client submission after wake, not acceleration before suspend, application
 compatibility generally, or GPU behavior on physical hardware. Normal
 session input and the ordinary DMA-BUF global stay revoked.
+
+## Complementary before-and-after case
+
+MELANIA_QEMU_SLEEP_PRE_DMA=enabled adds an independent Forky job. The same retained client presents an orange GPU frame on the right before S3 and a newly allocated magenta frame after protected PAM wake. The worker verifies and restores its original SHM backing, then retires the old resource and EGL importer before enabling sleep. The host validator checks route, identity, callback order and all eight independently captured heads. Numeric Wayland buffer IDs may be recycled; the resource retirement and new scoped export distinguish the objects. This is not GPU allocation retention, XWayland, or a hardware readiness claim.

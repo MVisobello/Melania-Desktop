@@ -31,6 +31,11 @@ case "$x11_replay:$x11_identity:$sleep_auth:$source_mode:$guest_image:$fresh_imp
   disabled:disabled:*|disabled:enabled:retained-dual-pam:bridge:forky:disabled|enabled:enabled:retained-dual-replay:bridge:forky:disabled|redraw:enabled:retained-dual-replay:bridge:forky:disabled) ;;
   *) echo "X11 identity/replay/F9 requires the isolated Forky dual-PAM fixture" >&2; exit 78;;
 esac
+pre_dma="${MELANIA_QEMU_SLEEP_PRE_DMA:-disabled}"
+case "$pre_dma:$client_protocol" in
+  disabled:*|enabled:enabled) ;;
+  *) echo "Pre-S3 DMA-BUF requires same-client post-S3 KMS" >&2; exit 78;;
+esac
 qmp_flags=()
 vm_options=(-vga none -net none)
 payload_files=()
@@ -136,6 +141,7 @@ elif [[ "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-r
                -device usb-kbd,bus=wake-usb.0 -device usb-tablet,bus=wake-usb.0)
   qmp_flags+=(--require-dual-input)
   [[ "$sleep_auth" != retained-dual-redraw ]] || qmp_flags+=(--require-dual-redraw)
+  [[ "$pre_dma" != enabled ]] || qmp_flags+=(--require-pre-dma)
 fi
 if [[ "$source_mode" == bridge || "$guest_image" == forky ]]; then
   screen_socket="$work/sleep-proof.sock"
@@ -206,7 +212,17 @@ case "$client_protocol:$fresh_import:$sleep_auth" in
   *) fail invalid_client_protocol_fixture ;;
 esac
 unset MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL MELANIA_QEMU_S3_DMABUF_CLIENT
+pre_dma="$(cat /mnt/melania-native-sleep/sleep-pre-dma)"
+case "$pre_dma:$client_protocol" in
+  disabled:*|enabled:enabled) ;;
+  *) fail invalid_pre_dma_fixture ;;
+esac
+unset MELANIA_NATIVE_QEMU_S3_PRE_DMA MELANIA_QEMU_S3_DMABUF_PRE_CLIENT
 client_protocol_env=()
+if [[ "$pre_dma" == enabled ]]; then
+  export MELANIA_NATIVE_QEMU_S3_PRE_DMA=YES_DISPOSABLE_QEMU
+  client_protocol_env+=(MELANIA_QEMU_S3_DMABUF_PRE_CLIENT=YES_DISPOSABLE_QEMU)
+fi
 if [[ "$client_protocol" == enabled ]]; then
   export MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL=YES_DISPOSABLE_QEMU
   client_protocol_env+=(MELANIA_QEMU_S3_DMABUF_CLIENT=YES_DISPOSABLE_QEMU)
@@ -523,6 +539,7 @@ if [[ "$x11_identity" == enabled ]]; then
   cp "$gtk" gtk-client
   payload_files+=(gtk-client)
 fi
+printf '%s\n' "$pre_dma" > sleep-pre-dma
 if [[ "$sleep_auth" == authenticated || "$sleep_auth" == retained-dual-pam || "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
   cp "$root/melania-native/auth/pam-verifier.c" "$root/scripts/qemu-wake-ordinary-account.py" .
   payload_files+=(pam-verifier.c qemu-wake-ordinary-account.py)
@@ -531,7 +548,7 @@ if [[ "$source_mode" == bridge ]]; then
   cp "$client" client
   payload_files+=(client)
 fi
-genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth sleep-fresh-import sleep-client-protocol sleep-x11-identity sleep-x11-replay "${payload_files[@]}"
+genisoimage -quiet -r -V MELANIASLEEP -o payload.iso guest.sh probe sleep-source sleep-image sleep-auth sleep-fresh-import sleep-client-protocol sleep-x11-identity sleep-x11-replay sleep-pre-dma "${payload_files[@]}"
 printf '%s\n' '#cloud-config' > user-data
 if [[ "$source_mode" == bridge ]]; then
   cat >> user-data <<'PACKAGES'
@@ -709,8 +726,12 @@ if [[ "$client_protocol" == enabled ]]; then
   ' "$report/serial.normalized.log" ||
     { echo "Missing or out-of-order scoped DMA-BUF KMS presentation" >&2; exit 1; }
   printf '%s\n' 'MELANIA_QEMU_S3_SAME_CLIENT_DMABUF_KMS_PASS=true'
+  if [[ "$pre_dma" == enabled ]]; then
+    python3 "$root/scripts/verify-qemu-s3-dmabuf-before-after.py" "$report"
+    printf '%s\n' 'MELANIA_QEMU_S3_SAME_CLIENT_DMABUF_BEFORE_AND_AFTER_PASS=true'
+  fi
 else
-  ! grep -Eq '^MELANIA_(NATIVE|CLIENT)_S3_(PROTOCOL|DMA)_' "$report/serial.normalized.log" ||
+  ! grep -Eq '^MELANIA_(NATIVE|CLIENT)_S3_(PROTOCOL|DMA|PRE_DMA)_' "$report/serial.normalized.log" ||
     { echo "Unexpected client protocol scope in baseline" >&2; exit 1; }
 fi
 ! grep -Fq 'Kernel panic' "$report/serial.normalized.log" ||

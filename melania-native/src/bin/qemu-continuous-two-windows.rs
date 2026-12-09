@@ -99,6 +99,7 @@ struct Client {
     s3_expected_callback:Option<wl_callback::WlCallback>,
     s3_releases:u32,
     s3_callbacks:u32,
+    s3_pre_callbacks:u32,
     dynamic_xdg_resize:bool,
     resize_requested_a:Option<(usize,usize)>,
     resize_requested_b:Option<(usize,usize)>,
@@ -543,6 +544,14 @@ impl Dispatch<wl_callback::WlCallback,()> for Client {
         }
     }
 }
+struct PreSleepGpuCallback;
+impl Dispatch<wl_callback::WlCallback,PreSleepGpuCallback> for Client {
+    fn event(state:&mut Self,_:&wl_callback::WlCallback,event:wl_callback::Event,
+        _:&PreSleepGpuCallback,_:&Connection,_:&QueueHandle<Self>) {
+        if let wl_callback::Event::Done{..}=event {state.s3_pre_callbacks+=1;}
+    }
+}
+
 struct LiveCandidateCallback;
 
 impl Dispatch<wl_callback::WlCallback,LiveCandidateCallback> for Client {
@@ -1308,8 +1317,45 @@ fn main()->Result<(),Box<dyn Error>> {
                     return Err("scoped original DMA-BUF export retired too early".into());
                 }
                 let name=*name;
+                let old_global=old_global.clone();
+                if std::env::var("MELANIA_QEMU_S3_DMABUF_PRE_CLIENT").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+                    let pre=qemu_s3_transport::FixtureImage::for_pre_sleep_presentation()?;
+                    let params=pre.stage_params(&old_global,&qh)?;
+                    state.buffer_released=false;
+                    qemu_s3_transport::FixtureImage::create(&params);
+                    connection.flush()?;
+                    while state.s3_events.is_empty() && !state.s3_error {
+                        queue.blocking_dispatch(&mut state)?;
+                    }
+                    let Some((created,Some(buffer)))=state.s3_events.pop() else {
+                        return Err("pre-S3 GPU client buffer creation was refused".into());
+                    };
+                    if state.s3_error || created!=params || state.frame_done_count!=2 || state.buffer_released {
+                        return Err("pre-S3 DMA-BUF got unexpected Wayland events before attach".into());
+                    }
+                    state.s3_expected_buffer=Some(buffer.clone());
+                    let _callback=surface.frame(&qh,PreSleepGpuCallback);
+                    surface.attach(Some(&buffer),0,0);
+                    surface.damage_buffer(0,0,W as i32,H as i32);
+                    surface.commit();
+                    let object=buffer.id().protocol_id();
+                    println!("MELANIA_CLIENT_S3_PRE_DMA_COMMIT surface={} buffer={object}",surface.id().protocol_id());
+                    connection.flush()?;
+                    while (state.s3_pre_callbacks==0 || state.s3_releases==0) && !state.s3_error {
+                        queue.blocking_dispatch(&mut state)?;
+                    }
+                    if state.s3_error || state.frame_done_count!=2 || state.s3_pre_callbacks!=1 || state.s3_releases!=1 {
+                        return Err("pre-S3 DMA-BUF missing its exact callback or release".into());
+                    }
+                    println!("MELANIA_CLIENT_S3_PRE_DMA_ACK surface={} buffer={object}",surface.id().protocol_id());
+                    state.s3_expected_buffer=None;
+                    state.s3_releases=0;
+                    buffer.destroy();
+                    params.destroy();
+                    connection.flush()?;
+                }
                 let image=qemu_s3_transport::FixtureImage::for_pre_sleep_stale_params()?;
-                let params=image.stage_params(old_global,&qh)?;
+                let params=image.stage_params(&old_global,&qh)?;
                 queue.roundtrip(&mut state)?;
                 println!("MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface={} registry={name}",
                     surface.id().protocol_id());

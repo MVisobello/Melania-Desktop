@@ -212,6 +212,9 @@ struct QemuS3DmaProtocol {
     renderer:Option<GlesRenderer>,
     imported:Option<(wl_buffer::WlBuffer,GlesTexture,Dmabuf)>,
     pending:Option<WlCallback>,
+    pre_epoch:Option<PresentationToken>,
+    pre_buffer:Option<wl_buffer::WlBuffer>,
+    pre_presented:bool,
     presented:bool,
     old_failed:bool,
     returned:bool,
@@ -1197,6 +1200,16 @@ impl BridgeState {
             if is_shm_client && output_update.as_ref().is_some_and(|update|update.role==completed.key) {
                 self.publish_direct_output_membership(output_update.take().expect("checked SHM update"))?;
             }
+            let scoped_pre=self.qemu_s3_dma_protocol.as_ref().filter(|scope|
+                scope.pre_buffer.as_ref()==Some(&completed.resource));
+            if let Some(scope)=scoped_pre {
+                if !is_gpu_client || scope.role!=completed.key || self.continuous_frame_count!=3 ||
+                    self.frame_callback_count!=2 || !is_live || newer_gpu_update ||
+                    !completed.notify_frame || !completed.resource.is_alive() ||
+                    self.native_presentation_guard.ticket(self.lifecycle.seat_active())!=scope.pre_epoch {
+                    return Err("pre-S3 DMA-BUF ACK mismatch".into());
+                }
+            }
             if completed.notify_frame && is_live && !newer_gpu_update {
                 let delivered=complete_presented_frame(
                     &completed.key,(self.continuous_frame_count as u32).saturating_mul(16)
@@ -1204,6 +1217,13 @@ impl BridgeState {
                 self.frame_callback_count=self.frame_callback_count.saturating_add(delivered);
             }
             if !explicit_buffer {completed.resource.release();}
+            if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|scope|
+                scope.pre_buffer.as_ref()==Some(&completed.resource)) {
+                if self.frame_callback_count!=3 {return Err("pre-S3 DMA-BUF lost its callback".into());}
+                scope.pre_presented=true;
+                println!("MELANIA_NATIVE_S3_PRE_DMA_ACK surface={} buffer={}",
+                    scope.role.id().protocol_id(),completed.resource.id().protocol_id());
+            }
             if is_gpu_client {
                 println!("MELANIA_NATIVE_CLIENT_DMABUF_KMS_ACKED={}",
                          self.continuous_frame_count);
@@ -3480,6 +3500,12 @@ fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
 impl BufferHandler for BridgeState {
     fn buffer_destroyed(&mut self,buffer:&wl_buffer::WlBuffer) {
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut() {
+            if scope.pre_buffer.as_ref()==Some(buffer) {
+                if !scope.pre_presented {scope.failed=true;}
+                println!("MELANIA_NATIVE_S3_PRE_DMA_DESTROYED surface={} buffer={}",
+                    scope.role.id().protocol_id(),buffer.id().protocol_id());
+                scope.pre_buffer=None;
+            }
             if scope.imported.as_ref().is_some_and(|(known,_,_)|known==buffer) {
                 if !scope.presented {scope.failed=true;}
                 println!("MELANIA_NATIVE_S3_PROTOCOL_FRESH_DESTROYED surface={} buffer={}",
@@ -3497,6 +3523,32 @@ impl BufferHandler for BridgeState {
 impl BridgeState {
     fn qemu_s3_receive_protocol_import(&mut self,global:&DmabufGlobal,dmabuf:Dmabuf,notifier:ImportNotifier) {
         let scope=self.qemu_s3_dma_protocol.as_mut().expect("scope checked before dispatch");
+        if let Some(epoch)=scope.pre_epoch.filter(|epoch|
+            self.native_presentation_guard.ticket(self.lifecycle.seat_active())==Some(*epoch))
+        {
+            if *global!=scope.old || scope.pre_buffer.is_some() || scope.pre_presented ||
+                scope.failed || self.gpu_watch.revoked() ||
+                !notifier.client().is_some_and(|peer|scope.peer.accepts_import(&peer)) ||
+                !qemu_s3_scoped_peer::fixture_layout(&dmabuf) || !self.client_dmabuf_epochs.has_capacity() {
+                notifier.failed();
+                return;
+            }
+            let texture=scope.renderer.as_mut().and_then(|renderer|
+                melania_native::native_client_dmabuf::import_client_dmabuf(renderer,&dmabuf).ok());
+            if let Some(texture)=texture {
+                if let Ok(buffer)=notifier.successful::<BridgeState>() {
+                    if self.client_dmabuf_epochs.remember(buffer.id(),epoch) {
+                        println!("MELANIA_NATIVE_S3_PRE_DMA_CREATED surface={} buffer={}",
+                            scope.role.id().protocol_id(),buffer.id().protocol_id());
+                        scope.pre_buffer=Some(buffer.clone());
+                        self.client_dmabuf_imports.push((buffer,texture));
+                        return;
+                    }
+                }
+            } else {notifier.failed();}
+            scope.failed=true;
+            return;
+        }
         if !self.native_presentation_guard.permanently_revoked() ||
             self.lifecycle.seat_active() || self.gpu_watch.revoked() ||
             scope.fresh.is_none() || scope.failed ||
@@ -3854,6 +3906,32 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
+        if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.pre_epoch.is_some() && s.fresh.is_none()) {
+            let assignment=with_states(surface,|states|{
+                let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                let attrs=attrs.current();
+                (attrs.buffer.take(),attrs.frame_callbacks.len())
+            });
+            if assignment.0.is_none() && assignment.1==0 {return;}
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment.0 {
+                if assignment.1==1 && !scope.failed && !scope.pre_presented &&
+                    scope.pre_buffer.as_ref()==Some(&buffer) &&
+                    surface.client().is_some_and(|peer|scope.peer.accepts_commit(&peer,surface)) &&
+                    self.native_presentation_guard.ticket(self.lifecycle.seat_active())==scope.pre_epoch &&
+                    self.direct_gpu_clients.is_idle() {
+                    println!("MELANIA_NATIVE_S3_PRE_DMA_COMMIT surface={} buffer={}",
+                        surface.id().protocol_id(),buffer.id().protocol_id());
+                    if matches!(self.direct_gpu_clients.stage(surface.clone(),buffer),GpuQueueAdmission::Queued(None)) {
+                        if let Err(error)=self.submit_continuous_frame() {
+                            self.continuous_submission_failure.record(error.to_string());
+                        }
+                        return;
+                    }
+                }
+            }
+            scope.failed=true;
+            return;
+        }
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.fresh.is_some()) {
             let (assignment,mut callbacks)=with_states(surface,|states|{
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
@@ -7315,27 +7393,7 @@ fn wait_for_qemu_sleep_capture()->Result<(),Box<dyn Error>> {
 }
 
 fn wait_for_qemu_wake_capture(expected:u8,stage:&str)->Result<(),Box<dyn Error>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut proof=fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
-        .open("/dev/virtio-ports/org.melania.qemu.sleep-proof")?;
-    println!("MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true");
-    std::io::stdout().flush()?;
-    let end=Instant::now()+Duration::from_secs(8);
-    let mut bytes=[0u8;2];
-    loop {
-        match proof.read(&mut bytes) {
-            Ok(1) if bytes[0]==expected=>break,
-            Ok(0)=>{},
-            Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock |
-                                     std::io::ErrorKind::Interrupted)=>{},
-            Ok(_)=>return Err("unexpected QEMU sleep capture barrier payload".into()),
-            Err(e)=>return Err(e.into()),
-        }
-        if Instant::now()>=end {return Err("QEMU wake capture barrier timed out".into());}
-        std::thread::park_timeout(Duration::from_millis(15));
-    }
-    println!("MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true");
-    Ok(())
+    melania_native::native_gbm_scanout::qemu_sleep_capture_barrier(expected,stage)
 }
 
 fn read_qemu_wake_credential(mut channel:fs::File)
@@ -7546,7 +7604,9 @@ fn probe_qemu_authenticated_wake_redraw(
     result
 }
 
-fn qemu_s3_start_old_protocol_global(state:&mut BridgeState)->Result<(),Box<dyn Error>> {
+fn qemu_s3_start_old_protocol_global(
+    state:&mut BridgeState,pre_import:Option<GlesRenderer>,
+)->Result<(),Box<dyn Error>> {
     if state.qemu_s3_dma_protocol.is_some() || state.client_dmabuf_global.is_some() ||
         state.client_dmabuf_renderer.is_some() {
         return Err("scoped sleep protocol must be separate from ordinary DMA-BUF".into());
@@ -7557,8 +7617,13 @@ fn qemu_s3_start_old_protocol_global(state:&mut BridgeState)->Result<(),Box<dyn 
     let old=state.dmabuf.create_global_with_filter::<BridgeState,_>(
         &state.display_handle,qemu_s3_scoped_peer::fixture_formats(),peer.filter());
     println!("MELANIA_NATIVE_S3_PROTOCOL_OLD_EXPORTED surface={}",role.id().protocol_id());
+    let pre_epoch=if pre_import.is_some() {
+        Some(state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+            .ok_or("pre-S3 GPU scope requires the live original seat")?)
+    } else {None};
     state.qemu_s3_dma_protocol=Some(QemuS3DmaProtocol{
-        peer,role,old,fresh:None,renderer:None,imported:None,pending:None,presented:false,old_failed:false,returned:false,failed:false,
+        peer,role,old,fresh:None,renderer:pre_import,imported:None,pending:None,
+        pre_epoch,pre_buffer:None,pre_presented:false,presented:false,old_failed:false,returned:false,failed:false,
     });
     Ok(())
 }
@@ -7653,9 +7718,20 @@ fn qemu_s3_probe_fresh_protocol(
 /// ordinary input and frames remain suspended after wake; only a separate
 /// fresh, protected scanout may run.
 fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
-    (if state.qemu_x11_sleep_identity {
-        state.continuous_frame_count>=2
-    } else {state.continuous_frame_count==2 && state.frame_callback_count==2}) &&
+    let stable_frames=if state.qemu_x11_sleep_identity {
+        state.qemu_s3_dma_protocol.is_none() && state.continuous_frame_count>=2
+    } else {
+        let frames=match state.qemu_s3_dma_protocol.as_ref() {
+            Some(scope) if scope.pre_epoch.is_some() => {
+                if scope.failed || !scope.pre_presented || scope.pre_buffer.is_some() ||
+                    !state.client_dmabuf_imports.is_empty() {return false;}
+                3
+            }
+            _=>2,
+        };
+        state.continuous_frame_count==frames && u64::from(state.frame_callback_count)==frames
+    };
+    stable_frames &&
     state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
     state.continuous_client_ledger.waiting_len()==0 &&
     state.direct_gpu_clients.is_idle() && state.direct_gpu_pending.is_none() &&
@@ -8338,6 +8414,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_fresh_import=>true,
         _=>return Err("scoped S3 protocol import requires the isolated fresh GPU lane".into()),
+    };
+    let qemu_dual_pre_dma=match std::env::var("MELANIA_NATIVE_QEMU_S3_PRE_DMA").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_client_protocol=>true,
+        _=>return Err("pre-S3 DMA-BUF requires the isolated same-client GPU lane".into()),
     };
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
@@ -9289,9 +9370,24 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 continue;
             }
             if sleep_armed && !sleep_ready && qemu_sleep_idle_pair(&state) {
-                if qemu_dual_client_protocol {
-                    qemu_s3_start_old_protocol_global(&mut state)?;
+                if qemu_dual_client_protocol && state.qemu_s3_dma_protocol.is_none() {
+                    let pre_import=if qemu_dual_pre_dma {
+                        let owner=integrated_drm.as_ref().ok_or("pre-S3 DMA-BUF lost DRM owner")?;
+                        let path=selected_kms_card.as_deref().ok_or("pre-S3 DMA-BUF lost DRM path")?;
+                        let (renderer,formats)=stage_wayland_dmabuf_importer(owner,path,true,false)?;
+                        if !formats.contains(&qemu_s3_scoped_peer::fixture_formats()[0]) {
+                            return Err("pre-S3 EGL did not admit scoped client format".into());
+                        }
+                        Some(renderer)
+                    } else {None};
+                    qemu_s3_start_old_protocol_global(&mut state,pre_import)?;
                     display.flush_clients()?;
+                    if qemu_dual_pre_dma {continue;}
+                }
+                if qemu_dual_pre_dma {
+                    state.qemu_s3_dma_protocol.as_mut().ok_or("lost pre-S3 DMA-BUF scope")?
+                        .renderer.take();
+                    println!("MELANIA_NATIVE_S3_PRE_DMA_RENDERER_RETIRED=true");
                 }
                 if qemu_x11_sleep_identity {
                     let before=qemu_x11_sleep_identity::capture(&state)?;
