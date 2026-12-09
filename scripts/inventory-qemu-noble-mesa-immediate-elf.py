@@ -171,7 +171,7 @@ def staged_blobs(command, guestfish, work, files, prefix, cap):
     return host
 
 
-def elf_fact(path, name, wanted):
+def elf_fact(path, name, wanted, *, include_dynamic=None):
     info=subprocess.run(["/usr/bin/readelf","--wide","-h","-d","-V",str(path)],check=True,
                         text=True,capture_output=True,timeout=12,env={"LC_ALL":"C","PATH":"/usr/bin:/bin"}).stdout
     NEED(re.search(r"^\s*Class:\s+ELF64$",info,re.M) and "little endian" in info and
@@ -189,11 +189,12 @@ def elf_fact(path, name, wanted):
             if match:
                 defines.add(match[1])
     NEED(set(wanted)<=defines,f"{name}: required direct version definition missing")
-    return {"size":path.stat().st_size,"sha256":C["sha"](path),
+    dynamic = include_dynamic(info) if include_dynamic is not None else {}
+    return {**dynamic, "size":path.stat().st_size,"sha256":C["sha"](path),
             "soname":name,"required_definitions":wanted,"present_definitions":sorted(defines)}
 
 
-def observe(roles, command, guestfish, work, root, status, installed):
+def observe(roles, command, guestfish, work, root, status, installed, *, fact=elf_fact, cap=TOTAL_CAP):
     NEED(root=="/dev/sda1" and hashlib.sha256(status).hexdigest()==roles["expected_dpkg_status_sha256"] and
          len(installed)==664,"status or inspected root differs from exact verified inventory")
     dirs=("/", "/usr", "/usr/lib", TRIPLE, "/usr/lib64", "/var","/var/lib","/var/lib/dpkg",OWNER_DIR)
@@ -225,11 +226,11 @@ def observe(roles, command, guestfish, work, root, status, installed):
         if name==LOADER:
             relevant|={paths[name+"@interp"],*(link["path"] for link in resolved[name+"@interp"][2])}
         NEED(relevant<=owned, f"{name}: exact installed dpkg owner list does not own all selected roles")
-    bodies=staged_blobs(command,guestfish,work,{p:s for p,s,_ in resolved.values()},"elf",TOTAL_CAP)
+    bodies=staged_blobs(command,guestfish,work,{p:s for p,s,_ in resolved.values()},"elf",cap)
     for name,r in provider.items():
         p,_length,chain=resolved[name]
         records.append(dict(path=p,owner=r["owner"],owner_version=r["version"],link_chain=chain,
-                            **elf_fact(bodies[p],name,r["required_versions"])))
+                            **fact(bodies[p],name,r["required_versions"])))
     return {"immediate_base_providers":records,"interpreter_chain":resolved[LOADER+"@interp"][2],
             "pinned_additive_static_graph_sha256":roles["static_additive_graph_sha256"],
             "pinned_inventory_receipt_sha256":roles["base_inventory_receipt_sha256"],
