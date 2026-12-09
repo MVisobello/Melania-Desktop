@@ -1,6 +1,6 @@
 //! Dormant disposable dual-head blackout reset. This does not paint a prompt,
 //! admit input, send unlock events or create auth authority.
-use super::{commit_pair, prompt_prepare, verify_pair, OrdinaryDualHead, Timing, Topology};
+use super::{commit_pair, prompt_prepare, verify_pair, BlackRoundtripObserver, BlackRoundtripPhase, OrdinaryDualHead, Timing, Topology};
 use crate::session_lock::BlackoutCoverage;
 use drm::control::crtc;
 use smithay::backend::drm::DrmDeviceFd;
@@ -37,8 +37,7 @@ pub(super) fn commit_black_roundtrip(
     coverage: &BlackoutCoverage<crtc::Handle>,
     // Must issue an independently verified fresh challenge and pump protected
     // events; it may not read the DRM completion queue or touch any framebuffer.
-    observe_candidate: &mut dyn FnMut([OrdinaryDualHead; 2], [u32; 2], Instant) -> Result<()>,
-    observe_return: &mut dyn FnMut(OriginalBlackRestored, Instant) -> Result<()>,
+    observe: &mut BlackRoundtripObserver<'_>,
 ) -> Result<()> {
     if std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_BLACK_ROUNDTRIP").as_deref()
         != Ok("YES_DISPOSABLE_QEMU") {
@@ -67,8 +66,9 @@ pub(super) fn commit_black_roundtrip(
     let secure = catch_unwind(AssertUnwindSafe(|| -> Result<_> {
         let candidate_events = commit_pair(card, master, baseline, timings, original, candidate, Some(enter_by))?;
         let candidate_by = deadline(Instant::now())?;
+        let verify_candidate=|| verify_pair(card, master, baseline, timings, candidate);
         let independent = catch_unwind(AssertUnwindSafe(||
-            observe_candidate(candidate, candidate_events, candidate_by)))
+            observe(BlackRoundtripPhase::Replacement, candidate, candidate_events, candidate_by, &verify_candidate)))
             .map_err(|_| -> Box<dyn Error> { "independent replacement-black observation panicked".into() })
             .and_then(|result| result)
             .and_then(|_| if Instant::now() < candidate_by { Ok(()) }
@@ -94,7 +94,10 @@ pub(super) fn commit_black_roundtrip(
     // a current front and both true paired CRTC events have been drained.
     unsafe { ManuallyDrop::take(&mut owned) }.discard()?;
     let final_by = deadline(Instant::now())?;
-    catch_unwind(AssertUnwindSafe(|| observe_return(receipt, final_by)))
+    let (fronts, sequences) = receipt.into_evidence();
+    let verify_returned=|| verify_pair(card, master, baseline, timings, returned);
+    catch_unwind(AssertUnwindSafe(||
+        observe(BlackRoundtripPhase::Original, fronts, sequences, final_by, &verify_returned)))
         .map_err(|_| -> Box<dyn Error> { "independent original-black observation panicked".into() })??;
     if Instant::now() >= final_by { return Err("expired fresh original black verification".into()); }
     verify_pair(card, master, baseline, timings, returned)?;

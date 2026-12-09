@@ -10,7 +10,7 @@ use super::qemu_ordinary_lock_pam::{credentials,await_receipt};
 use melania_native::native_wake_auth::{Password,ScopedAuthSupervisor};
 use std::num::NonZeroU64;
 use super::qemu_ordinary_lock_role_optics::fresh_nonce;
-use melania_native::native_gbm_scanout::{OrdinaryDualHead,OrdinaryDualPhase,ObservedInjectedReplay,qemu_ordinary_dual_optics};
+use melania_native::native_gbm_scanout::{OrdinaryDualHead,OrdinaryDualPhase,BlackRoundtripPhase,ObservedInjectedReplay,qemu_ordinary_dual_optics};
 
 fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant,
     verify:&dyn Fn()->Result<(),Box<dyn Error>>)->Result<[u8;16],Box<dyn Error>> {
@@ -93,6 +93,12 @@ pub(super) fn observe(
         Err(_)=>return Err("invalid offscreen protected prompt opt-in".into()),
     };
     let offscreen_requested=preprompt_selected(offscreen_flag.as_deref(),!preprompt)?;
+    let roundtrip_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_BLACK_ROUNDTRIP") {
+        Ok(v)=>Some(v),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(_)=>return Err("invalid strict black roundtrip opt-in".into()),
+    };
+    let roundtrip_requested=preprompt_selected(roundtrip_flag.as_deref(),!preprompt||!offscreen_requested)?;
     let uid=unsafe{libc::getuid()};
     if dual_pam && (uid==0 || uid!=unsafe{libc::geteuid()} || desktop_admission.is_none()) {
         return Err("dual ordinary PAM requires its nonroot same-seat owner".into());
@@ -169,7 +175,7 @@ pub(super) fn observe(
         Ok(())
     };
     let notes_pixels=notes.as_ref().map(|pair|[pair[0].2.as_ref(),pair[1].2.as_ref()]);
-    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,replay,replay_mode == ReplayMode::Fault,&mut |phase,heads,verify,offscreen|{
+    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,replay,replay_mode == ReplayMode::Fault,&mut |phase,heads,verify,offscreen,roundtrip|{
         if !matches!(phase,OrdinaryDualPhase::RolledBack) && !notes_live() {
             return Err("dual Notes original role vanished".into());
         }
@@ -401,13 +407,13 @@ pub(super) fn observe(
         if preprompt {
             let begin=Instant::now();
             let by=begin.checked_add(Duration::from_secs(3)).ok_or("preprompt deadline overflow")?;
-            let nonce=fresh_nonce(&[prev,nonce,post,after])?;
+            let preprompt_nonce=fresh_nonce(&[prev,nonce,post,after])?;
             if !gate.post_death_coverage_for(lease,peer,&fronts) || !watched.load(Ordering::Acquire) ||
                 lock.is_alive() || !state.lock_input.input_blocked() ||
                 state.blocked_keys!=2 || state.blocked_buttons!=2 {
                 return Err("preprompt lost held-black scope before challenge".into());
             }
-            challenge("preprompt",heads,nonce,by,verify)?;
+            challenge("preprompt",heads,preprompt_nonce,by,verify)?;
             pump(state,display,events,Duration::ZERO,true,verify)?;
             if Instant::now()>=by || !gate.post_death_coverage_for(lease,peer,&fronts) ||
                 !watched.load(Ordering::Acquire) || lock.is_alive() ||
@@ -416,7 +422,36 @@ pub(super) fn observe(
             }
             // Not a KMS or allocator grant. Both old black BOs remain owned.
             println!("MELANIA_NATIVE_ORDINARY_DUAL_PREPROMPT_HELD_BLACK_PREPARE_ONLY=true");
-            if offscreen_requested {
+            if roundtrip_requested {
+                let execute=roundtrip.ok_or("no current KMS owner for strict black roundtrip")?;
+                let mut history=vec![prev,nonce,post,after,preprompt_nonce];
+                execute(&mut |phase,actual,sequences,deadline,verify_current| {
+                    let step=match phase {
+                        BlackRoundtripPhase::Replacement=>"replacement-black",
+                        BlackRoundtripPhase::Original=>"original-black",
+                    };
+                    pump(state,display,events,Duration::ZERO,true,verify_current)?;
+                    if lock.is_alive() || !watched.load(Ordering::Acquire) ||
+                        !gate.post_death_coverage_for(lease,peer,&fronts) ||
+                        state.blocked_keys!=2 || state.blocked_buttons!=2 {
+                        return Err("strict black observation lost original locked peer or lease".into());
+                    }
+                    for (h,sequence) in actual.iter().zip(sequences) {
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_ROUNDTRIP_EVENT phase={step} index={} crtc={} sequence={sequence}",h.head,h.crtc);
+                    }
+                    let next=fresh_nonce(&history)?;
+                    challenge(step,actual,next,deadline,verify_current)?;
+                    history.push(next);
+                    pump(state,display,events,Duration::ZERO,true,verify_current)?;
+                    if Instant::now()>=deadline || !gate.post_death_coverage_for(lease,peer,&fronts) ||
+                        state.blocked_keys!=2 || state.blocked_buttons!=2 {
+                        return Err("strict black observation expired or lost blocked input".into());
+                    }
+                    Ok(())
+                })?;
+                pump(state,display,events,Duration::ZERO,true,verify)?;
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_ROUNDTRIP_RETURNED_EXACT=true");
+            } else if offscreen_requested {
                 let started=Instant::now();
                 let prepare_by=started.checked_add(Duration::from_secs(2)).ok_or("offscreen deadline overflow")?;
                 let prepare=offscreen.ok_or("no current KMS owner for offscreen probe")?;

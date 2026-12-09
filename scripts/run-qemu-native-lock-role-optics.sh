@@ -5,13 +5,15 @@ set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
 requested_plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
 plan="$requested_plan"
-unset MELANIA_QEMU_NATIVE_PREPROMPT_PROOF MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN
+unset MELANIA_QEMU_NATIVE_PREPROMPT_PROOF MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP
 preprompt_env=()
-if [[ "$requested_plan" == dual-held-preprompt || "$requested_plan" == dual-held-preprompt-offscreen ]]; then
+if [[ "$requested_plan" == dual-held-preprompt || "$requested_plan" == dual-held-preprompt-offscreen || "$requested_plan" == dual-held-black-roundtrip ]]; then
   plan=dual-held
   preprompt_env=(MELANIA_QEMU_NATIVE_PREPROMPT_PROOF=YES_DISPOSABLE_QEMU)
   if [[ "$requested_plan" == dual-held-preprompt-offscreen ]]; then
     preprompt_env+=(MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN=YES_DISPOSABLE_QEMU)
+  elif [[ "$requested_plan" == dual-held-black-roundtrip ]]; then
+    preprompt_env+=(MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP=YES_DISPOSABLE_QEMU)
   fi
 fi
 [[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]] || exit 78
@@ -44,11 +46,15 @@ cat > guest.sh <<'GUEST'
 #!/bin/bash
 set -euo pipefail
 plan="$(cat /mnt/lock-proof/plan)"
-unset MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPROMPT_PROOF MELANIA_NATIVE_QEMU_ORDINARY_PROMPT_PREPARE
+unset MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPROMPT_PROOF MELANIA_NATIVE_QEMU_ORDINARY_PROMPT_PREPARE MELANIA_NATIVE_QEMU_ORDINARY_BLACK_ROUNDTRIP
+if [[ "$plan" == dual-held-black-roundtrip ]]; then
+  export MELANIA_NATIVE_QEMU_ORDINARY_BLACK_ROUNDTRIP=YES_DISPOSABLE_QEMU
+  export MELANIA_NATIVE_QEMU_ORDINARY_PROMPT_PREPARE=YES_DISPOSABLE_QEMU
+fi
 if [[ "$plan" == dual-held-preprompt-offscreen ]]; then
   export MELANIA_NATIVE_QEMU_ORDINARY_PROMPT_PREPARE=YES_DISPOSABLE_QEMU
 fi
-if [[ "$plan" == dual-held-preprompt || "$plan" == dual-held-preprompt-offscreen ]]; then
+if [[ "$plan" == dual-held-preprompt || "$plan" == dual-held-preprompt-offscreen || "$plan" == dual-held-black-roundtrip ]]; then
   plan=dual-held
   export MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPROMPT_PROOF=YES_DISPOSABLE_QEMU
 fi
@@ -396,6 +402,6 @@ fi
 wait "$vm"
 vm=''
 cat "$report/host.log"
-if [[ "$requested_plan" == dual-held-preprompt || "$requested_plan" == dual-held-preprompt-offscreen ]]; then
+if [[ "$requested_plan" == dual-held-preprompt || "$requested_plan" == dual-held-preprompt-offscreen || "$requested_plan" == dual-held-black-roundtrip ]]; then
   printf '%s\n' 'MELANIA_LOCK_ROLE_VM_HOST_PREPROMPT_QEMU_EXIT=0' | tee -a "$report/host.log"
 fi

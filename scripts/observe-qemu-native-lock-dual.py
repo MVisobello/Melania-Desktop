@@ -197,12 +197,79 @@ def require_offscreen_result(lines,offscreen):
         raise RuntimeError("unexpected offscreen allocation in existing plan")
 
 
+def roundtrip_receipt(lines,phase,challenge,prior,original=None):
+    if phase not in ("replacement-black","original-black"):
+        raise RuntimeError("foreign black roundtrip phase")
+    pair=exact_pair(lines,phase,challenge)
+    if prior is None or any(h[:4]!=p[:4] or h[4]!=p[5] or h[5] in {x[5] for x in prior}
+                            for h,p in zip(pair,prior)):
+        raise RuntimeError("black roundtrip did not replace both exact live fronts")
+    if phase=="original-black" and (original is None or
+            any(h[:4]!=o[:4] or h[5:]!=o[5:] for h,o in zip(pair,original))):
+        raise RuntimeError("roundtrip did not restore both exact original black framebuffers")
+    expr=re.compile(rf"{D}ROUNDTRIP_EVENT phase={phase} index=([01]) crtc=([1-9][0-9]*) sequence=(0|[1-9][0-9]{{0,9}})")
+    hits=[m for line in lines if (m:=expr.fullmatch(line))]
+    if len(hits)!=2:
+        raise RuntimeError("missing or duplicate strict roundtrip CRTC event")
+    sequences=[]
+    for head,m in zip(pair,hits):
+        seq=int(m[3])
+        if (head[0],head[3])!=(int(m[1]),int(m[2])) or seq>0xffffffff:
+            raise RuntimeError("unmatched exact roundtrip CRTC event")
+        sequences.append(seq)
+    raw_heads=[line for line in lines if line.startswith(D+f"HEAD phase={phase} ")]
+    if len(raw_heads)!=2:
+        raise RuntimeError("unexpected raw roundtrip head inventory")
+    marker(lines,hits[0][0],hits[1][0],raw_heads[0],raw_heads[1],challenge)
+    return pair,sequences
+
+
+def observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,prior,original,nonce_set):
+    end=time.monotonic()+1.5
+    nonce=bytes.fromhex(ready[1])
+    if nonce==bytes(16) or nonce in nonce_set:
+        raise RuntimeError("roundtrip optical nonce was zero or reused")
+    nonce_set.add(nonce)
+    def validate(current):
+        step=[line for line in current if line.startswith(D+f"AWAITING phase={phase} ")]
+        if step!=[ready[0]] or D+"RECEIVED="+phase in current or D+"ROUNDTRIP_RETURNED_EXACT=true" in current:
+            raise RuntimeError("roundtrip readiness changed or was accepted before capture")
+        previous="preprompt" if phase=="replacement-black" else "replacement-black"
+        marker(current,D+"RECEIVED=preprompt",D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true",ready[0])
+        pair,seq=roundtrip_receipt(current,phase,ready[0],prior,original)
+        first_event=next(line for line in current if line.startswith(D+f"ROUNDTRIP_EVENT phase={phase} index=0 "))
+        before=D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true" if previous=="preprompt" else D+"RECEIVED="+previous
+        marker(current,before,first_event,ready[0])
+        # VirtIO may repeat raw kernel sequence values. Freshness comes from
+        # the distinct armed atomic requests on the drained DRM queue, exact
+        # in-order CRTC identities, distinct fronts and one-shot optical nonce.
+        return pair,seq
+    pair,seq=validate(lines)
+    capture(qmp,report,phase,pair)
+    if validate(read(serial))!=(pair,seq):
+        raise RuntimeError("black roundtrip route changed during paired capture")
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
+        remaining=end-time.monotonic()
+        if remaining<=0:
+            raise RuntimeError("black roundtrip capture expired")
+        connection.settimeout(remaining)
+        connection.connect(str(barrier))
+        remaining=end-time.monotonic()
+        if remaining<=0:
+            raise RuntimeError("black roundtrip echo expired")
+        connection.settimeout(remaining)
+        connection.sendall(b"P"+nonce)
+    print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_CAPTURED={phase} count=2",flush=True)
+    return pair,seq
+
+
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
     preprompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_PROOF"))
     offscreen=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN"))
-    if offscreen and not preprompt:
-        raise RuntimeError("offscreen diagnostic requires the independent black nonce")
+    roundtrip=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP"))
+    if ((offscreen or roundtrip) and not preprompt) or (offscreen and roundtrip):
+        raise RuntimeError("selected private held-black diagnostic requires exclusive independent nonce")
     scoped=plan=="dual-pam-replay-input"
     fault=plan=="dual-pam-replay-fault"
     replay=plan in ("dual-pam-replay","dual-pam-replay-fault","dual-pam-replay-input")
@@ -226,6 +293,8 @@ def run(qmp,barrier,serial,report):
     exited=W+"CLIENT_LOCKED_EXIT=true"
     phases=["visible","black","dead","input"]
     if preprompt:phases.append("preprompt")
+    if roundtrip:phases.extend(("replacement-black","original-black"))
+    replacement=None
     auth_stages={
         "pam-denied":"PAM_DENIED_WITH_BOTH_BLACK=true",
         "pam-poison":"PAM_FOREIGN_AND_REVOKED_REJECTED=true",
@@ -250,6 +319,12 @@ def run(qmp,barrier,serial,report):
         if phase=="preprompt":
             observe_preprompt(qmp,barrier,serial,report,ready,lines,black,nonce_set)
             end=time.monotonic()+12
+            continue
+        if phase=="replacement-black":
+            replacement,_=observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,black,black,nonce_set)
+            continue
+        if phase=="original-black":
+            observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,replacement,black,nonce_set)
             continue
 
         previous=visible if phase=="black" else restored_pair if phase in ("post-present-canary","scoped-input") else black
@@ -408,6 +483,14 @@ def run(qmp,barrier,serial,report):
         marker(lines,D+"RECEIVED=input",D+"RECEIVED=preprompt",
                D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     require_offscreen_result(lines,offscreen)
+    roundtrip_done=D+"ROUNDTRIP_RETURNED_EXACT=true"
+    if roundtrip:
+        marker(lines,D+"RECEIVED=preprompt",D+"RECEIVED=replacement-black",D+"RECEIVED=original-black",
+               roundtrip_done,"MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
+    elif any(line==roundtrip_done or line.startswith(D+"ROUNDTRIP_EVENT ") or
+             line.startswith(D+"AWAITING phase=replacement-black ") or
+             line.startswith(D+"AWAITING phase=original-black ") for line in lines):
+        raise RuntimeError("unexpected black roundtrip in earlier diagnostic")
     if fault:
         marker(lines,D+"RECEIVED=restored",D+"FAULT_STALE_ECHO_REJECTED=true",
                D+"RECEIVED=rollback",D+"FAULT_REPLAY_ROLLBACK_PASS=true",
@@ -430,6 +513,7 @@ def run(qmp,barrier,serial,report):
     QMP.qmp(qmp,"quit")
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
     if offscreen:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OFFSCREEN_STAYED_BLACK=true",flush=True)
+    if roundtrip:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_BLACK_ROUNDTRIP_PASS=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
     if fault:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_POST_PRESENT_FAULT_ROLLBACK_PASS=true",flush=True)
     elif replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)

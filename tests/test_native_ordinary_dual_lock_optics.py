@@ -21,6 +21,41 @@ def stage(phase,front=(43,67),old=(41,66),routes=((36,37,35),(39,40,38))):
 
 
 class OrdinaryDualHost(unittest.TestCase):
+    def test_roundtrip_requires_exact_paired_original_routes_no_echo_on_route_change(self):
+        black=stage("black")
+        original=D.exact_pair(black,"black",black[-1])
+        def proof(phase,front,old):
+            stages=stage(phase,front=front,old=old)
+            rows=[f"{D.D}ROUNDTRIP_EVENT phase={phase} index={i} crtc={c} sequence={20+i}"
+                  for i,c in enumerate((35,38))]
+            return rows+stages
+        replacement_lines=proof("replacement-black",(91,92),(43,67))
+        replacement,seq=D.roundtrip_receipt(replacement_lines,"replacement-black",replacement_lines[-1],original)
+        returned=proof("original-black",(43,67),(91,92))
+        self.assertEqual(D.roundtrip_receipt(returned,"original-black",returned[-1],replacement,original)[1],seq)
+        for rejected in (returned[1:], [returned[0],returned[0],*returned[1:]],
+                         [*returned[:2],returned[2].replace(" fb=43 "," fb=95 "),*returned[3:]]):
+            with self.assertRaises(RuntimeError):
+                D.roundtrip_receipt(rejected,"original-black",returned[-1],replacement,original)
+
+        nonce="b"*32
+        returned[-1]=returned[-1].replace("a"*32,nonce)
+        lines=[D.D+"RECEIVED=preprompt",D.D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true",
+               D.D+"RECEIVED=replacement-black",*returned]
+        ready=(returned[-1],nonce)
+        with patch.object(D,"capture") as capture, patch.object(D.socket,"socket") as sock:
+            wrong_order=lines[:3]+[lines[4],lines[3]]+lines[5:]
+            with self.assertRaisesRegex(RuntimeError,"unmatched exact roundtrip CRTC"):
+                D.observe_roundtrip(None,None,None,None,"original-black",ready,wrong_order,replacement,original,set())
+            capture.assert_not_called()
+            sock.assert_not_called()
+        with patch.object(D,"capture") as capture, patch.object(D,"read",return_value=lines[:-1]), \
+                patch.object(D.socket,"socket") as sock:
+            with self.assertRaises(RuntimeError):
+                D.observe_roundtrip(None,None,None,None,"original-black",ready,lines,replacement,original,set())
+            capture.assert_called_once()
+            sock.assert_not_called()
+
     def test_offscreen_requires_exactly_two_released_slots_after_nonce_and_in_time(self):
         before=D.D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true"
         check=D.D+"PREPROMPT_OFFSCREEN_READY_DISCARDED=2 elapsed_ms="

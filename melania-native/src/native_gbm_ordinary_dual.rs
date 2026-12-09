@@ -8,7 +8,6 @@ use std::cell::Cell;
 // Private offscreen-only renderer; no foreign or scanout capability.
 #[path = "native_gbm_ordinary_prompt.rs"]
 mod prompt_prepare;
-#[allow(dead_code)]
 #[path = "native_gbm_ordinary_black_rollback.rs"]
 mod black_rollback;
 
@@ -42,8 +41,13 @@ impl std::fmt::Display for ObservedInjectedReplay {
 impl Error for ObservedInjectedReplay {}
 
 type OffscreenOnly<'a> = dyn Fn(Instant)->Result<(),Box<dyn Error>>+'a;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlackRoundtripPhase { Replacement, Original }
+type BlackRoundtripObserver<'a> = dyn FnMut(BlackRoundtripPhase,[OrdinaryDualHead;2],[u32;2],Instant,
+    &dyn Fn()->Result<(),Box<dyn Error>>)->Result<(),Box<dyn Error>>+'a;
+type BlackRoundtripOnly<'a> = dyn Fn(&mut BlackRoundtripObserver<'_>)->Result<(),Box<dyn Error>>+'a;
 pub type OrdinaryDualObserver<'a> = dyn FnMut(OrdinaryDualPhase,[OrdinaryDualHead;2],
-    &dyn Fn()->Result<(),Box<dyn Error>>,Option<&OffscreenOnly<'_>>)->Result<Option<Instant>,Box<dyn Error>>+'a;
+    &dyn Fn()->Result<(),Box<dyn Error>>,Option<&OffscreenOnly<'_>>,Option<&BlackRoundtripOnly<'_>>)->Result<Option<Instant>,Box<dyn Error>>+'a;
 
 pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&Cell<bool>,
     notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,fault:bool,observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
@@ -253,8 +257,15 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 prompt_prepare::prepare_and_discard(card,&verify,&front_set,&timings,pair,&blackout,deadline)?;
                 verify()
             };
+            let roundtrip=|observe: &mut BlackRoundtripObserver<'_>|{
+                if replay || notes.is_some() || !published.get() || used.replace(true) {
+                    return Err("strict black roundtrip lacks its single held route".into());
+                }
+                black_rollback::commit_black_roundtrip(card,master,&front_set,&timings,pair,&blackout,observe)
+            };
             let offscreen=black.then_some(&prepare as &OffscreenOnly<'_>);
-            let response=observe(if black {OrdinaryDualPhase::Black} else {OrdinaryDualPhase::Visible},pair,&verify,offscreen)?;
+            let roundtrip=black.then_some(&roundtrip as &BlackRoundtripOnly<'_>);
+            let response=observe(if black {OrdinaryDualPhase::Black} else {OrdinaryDualPhase::Visible},pair,&verify,offscreen,roundtrip)?;
             verify()?;
             if black && replay {
                 restored_by=response;
@@ -299,7 +310,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
             let restored=std::array::from_fn(|i|OrdinaryDualHead{previous_fb:black[i].fb,fb:u32::from(ids[i]),..black[i]});
             let fence_black=||verify_pair(card,master,&front_set,&timings,black);
             fence_black()?;
-            if observe(OrdinaryDualPhase::RestorePrepared(deadline),restored,&fence_black,None)?.is_some() {
+            if observe(OrdinaryDualPhase::RestorePrepared(deadline),restored,&fence_black,None,None)?.is_some() {
                 return Err("unexpected authority while preparing dual replay".into());
             }
             if Instant::now()>=deadline {return Err("dual replay grant expired before atomic submit".into());}
@@ -309,7 +320,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 let receipt=commit_pair(card,master,&front_set,&timings,black,restored,Some(deadline))?;
                 println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ATOMIC_CRTC_EVENTS={},{}",receipt[0],receipt[1]);
                 let fence=||verify_pair(card,master,&front_set,&timings,restored);
-                if observe(OrdinaryDualPhase::Restored(deadline),restored,&fence,None)?.is_some() {
+                if observe(OrdinaryDualPhase::Restored(deadline),restored,&fence,None,None)?.is_some() {
                     return Err("unexpected authority after dual replay".into());
                 }
                 fence()?;
@@ -332,7 +343,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
             }
             let fence=||verify_pair(card,master,&front_set,&timings,black);
             fence()?;
-            if observe(OrdinaryDualPhase::RolledBack,black,&fence,None)?.is_some() {
+            if observe(OrdinaryDualPhase::RolledBack,black,&fence,None,None)?.is_some() {
                 return Err("unexpected authority after dual black rollback".into());
             }
             if fault {
