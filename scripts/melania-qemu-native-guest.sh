@@ -1684,13 +1684,14 @@ import os
 import re
 import socket
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 log = Path(sys.argv[1])
 kind = sys.argv[2]
-if kind not in {"live", "live-unplug", "live-revert", "live-keep", "console"}:
+if kind not in {"live", "live-unplug", "live-udev-unplug", "live-revert", "live-keep", "console"}:
     raise RuntimeError("invalid test probe scope")
 is_live = kind != "console"
 
@@ -1793,7 +1794,7 @@ time.sleep(0.35)
 new_generation, second = status()
 if not (0 < second < first <= 50_000 and generation > 0 and generation == new_generation):
     raise RuntimeError("reconnected client did not see the same decreasing deadline")
-if kind == "live-unplug":
+if kind in {"live-unplug", "live-udev-unplug"}:
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
     wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=10 window=B$", Path(sys.argv[3]))
     live_gen, remaining = status()
@@ -1808,6 +1809,15 @@ if kind == "live-unplug":
     if any((p / "status").read_text().strip() != "connected" or
            (p / "enabled").read_text().strip() != "enabled" for p in (first, second)):
         raise RuntimeError("both virtual outputs must be active before loss")
+    if kind == "live-udev-unplug":
+        subprocess.run(["udevadm","trigger","--action=change","--subsystem-match=drm",
+                        "--sysname-match=card0"],check=True,timeout=3)
+        wait_for(r"^MELANIA_NATIVE_XDG_SHM_PREVIEW_UDEV_QUARANTINED device=\d+ revision=\d+$")
+        if request(f"MODE KEEP {generation}\n") != "MODE REJECTED":
+            raise RuntimeError("an unproved topology event left the old Keep decision open")
+        if (second / "status").read_text().strip() != "connected":
+            raise RuntimeError("udev and the independent connector loss were not isolated")
+        print("MELANIA_QEMU_PREVIEW_UDEV_OLD_KEEP_REJECTED_BEFORE_LOSS=true",flush=True)
     (second / "status").write_text("off\n")
     if (second / "status").read_text().strip() != "disconnected" or (first / "status").read_text().strip() != "connected":
         raise RuntimeError("did not isolate the named virtual connector loss")
@@ -1933,7 +1943,11 @@ run_native_xdg_multihead_shm_probe() (
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
-  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no
+  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no udev_survivor=no
+  if [[ "$unplug" == UDEV_SURVIVOR_DISPOSABLE_QEMU ]]; then
+    udev_survivor=YES_DISPOSABLE_QEMU
+    unplug=SURVIVOR_DISPOSABLE_QEMU
+  fi
   if [[ "$unplug" == SURVIVOR_DISPOSABLE_QEMU ]]; then
     survivor=YES_DISPOSABLE_QEMU
     unplug=YES_DISPOSABLE_QEMU
@@ -1990,6 +2004,9 @@ run_native_xdg_multihead_shm_probe() (
     server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH=YES_DISPOSABLE_QEMU)
     if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
       server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR=YES_DISPOSABLE_QEMU)
+      if [[ "$udev_survivor" == YES_DISPOSABLE_QEMU ]]; then
+        server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_UDEV_RECOVER=YES_DISPOSABLE_QEMU)
+      fi
     fi
   fi
   if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
@@ -2162,7 +2179,9 @@ run_native_xdg_multihead_shm_probe() (
       probe_two_head_gtk_mode "$dir/server.log" "$side" "$secondary_choice" "$late" "$idle" "$portrait" >"$dir/mode-control.log" 2>&1 &
     else
       [[ "$driver" == ipc ]] || fatal 'native_xdg_multihead_invalid_fixture_driver'
-      probe_two_head_private_mode "$dir/server.log" "$mode_control" "$dir/client.log" >"$dir/mode-control.log" 2>&1 &
+      local control_mode="$mode_control"
+      [[ "$udev_survivor" != YES_DISPOSABLE_QEMU ]] || control_mode=live-udev-unplug
+      probe_two_head_private_mode "$dir/server.log" "$control_mode" "$dir/client.log" >"$dir/mode-control.log" 2>&1 &
     fi
     control_pid=$!
     local live_code=0 control_code=0
@@ -2293,6 +2312,12 @@ run_native_xdg_multihead_shm_probe() (
       ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_survivor_restore_missing'
       if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
         report 'MELANIA_QEMU_PREVIEW_SURVIVOR_CONTINUED_PASS=true'
+        if [[ "$udev_survivor" == YES_DISPOSABLE_QEMU ]]; then
+          grep -Fxq 'MELANIA_QEMU_PREVIEW_UDEV_OLD_KEEP_REJECTED_BEFORE_LOSS=true' "$dir/mode-control.log" &&
+            grep -Fxq 'MELANIA_NATIVE_XDG_SHM_PREVIEW_UDEV_VERIFIED=true' "$dir/server.log" ||
+            fatal 'preview_udev_missing_independent_event_and_connector_receipts'
+          report 'MELANIA_QEMU_PREVIEW_UDEV_SURVIVOR_PASS=true'
+        fi
       else
         report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
       fi
@@ -3065,7 +3090,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-udev-survivor-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -3093,6 +3118,8 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
     run_preview_hot_unplug_probe
   elif [[ "$1" == --preview-survivor-only ]]; then
     run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU
+  elif [[ "$1" == --preview-udev-survivor-only ]]; then
+    run_preview_hot_unplug_probe UDEV_SURVIVOR_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-only ]]; then
     run_gtk_display_probe primary YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-secondary-only ]]; then

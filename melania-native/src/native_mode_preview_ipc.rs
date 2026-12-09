@@ -77,28 +77,35 @@ impl QemuPreviewSocket {
     /// already finished restoring. Keep is likewise a queued decision;
     /// the compositor must still adopt the owned live buffers.
     pub(crate) fn pump_live_status(&mut self,generation:u64,deadline:Instant,
-        can_keep:bool,requested:&std::cell::Cell<Option<LiveModeChoice>>)->io::Result<()> {
-        self.pump_display(|request|{
-                let DisplayRequest::Mode(command)=request else {return CatalogReply::Rejected.wire();};
-                let now=Instant::now();
-                let remaining=deadline.saturating_duration_since(now);
-                let live=generation!=0 && !remaining.is_zero() && requested.get().is_none();
-                match command {
-                    ModeCommand::Status if live=>{
-                        ModeReply::Preview{generation,remaining_ms:remaining.as_nanos().div_ceil(1_000_000) as u64}
-                    },
-                    ModeCommand::Status=>ModeReply::Idle,
-                    ModeCommand::Revert(id) if live && id==generation=>{
-                        requested.set(Some(LiveModeChoice::Revert(now)));
-                        ModeReply::Accepted
-                    },
-                    ModeCommand::Keep(id) if live && can_keep && id==generation=>{
-                        requested.set(Some(LiveModeChoice::Keep(now)));
-                        ModeReply::Accepted
-                    },
-                    _=>ModeReply::Rejected,
-                }.wire()
-            })
+        can_keep:bool,requested:&std::cell::Cell<Option<LiveModeChoice>>,
+        decision:Option<&crate::qemu_preview_decision::SharedPreviewDecision>,
+    )->io::Result<()> {
+        self.pump_display(|request|Self::live_status_reply(
+            request,generation,deadline,can_keep,requested,decision,Instant::now()))
+    }
+
+    fn live_status_reply(request:DisplayRequest,generation:u64,deadline:Instant,
+        can_keep:bool,requested:&std::cell::Cell<Option<LiveModeChoice>>,
+        decision:Option<&crate::qemu_preview_decision::SharedPreviewDecision>,now:Instant,
+    )->String {
+        let DisplayRequest::Mode(command)=request else {return CatalogReply::Rejected.wire();};
+        let remaining=deadline.saturating_duration_since(now);
+        let live=generation!=0 && !remaining.is_zero() && requested.get().is_none();
+        let admitted=||decision.is_none_or(|gate|gate.claim_explicit_decision(generation,now));
+        match command {
+            ModeCommand::Status if live && decision.is_none_or(|gate|gate.can_offer_status(generation,now))=>
+                ModeReply::Preview{generation,remaining_ms:remaining.as_nanos().div_ceil(1_000_000) as u64},
+            ModeCommand::Status=>ModeReply::Idle,
+            ModeCommand::Revert(id) if live && id==generation && admitted()=>{
+                requested.set(Some(LiveModeChoice::Revert(now)));
+                ModeReply::Accepted
+            },
+            ModeCommand::Keep(id) if live && can_keep && id==generation && admitted()=>{
+                requested.set(Some(LiveModeChoice::Keep(now)));
+                ModeReply::Accepted
+            },
+            _=>ModeReply::Rejected,
+        }.wire()
     }
 
     /// Read exact modes and queue one explicitly selected request without
@@ -162,6 +169,24 @@ mod tests {
         assert_eq!(DisplayRequest::parse("MODE TRY 1 43 2 0\n"),None);
         assert_eq!(DisplayRequest::parse("MODE STATUS\nDISP LIST\n"),None);
         assert_eq!(ModeReply::parse(&ModeReply::Pending.wire()),Some(ModeReply::Pending));
+    }
+    #[test]
+    fn quarantined_preview_cannot_report_accepted_keep_or_revert_to_the_old_peer() {
+        use crate::qemu_preview_decision::{HotplugAdmission,PreviewFingerprint,SharedPreviewDecision};
+        let gate=SharedPreviewDecision::new();
+        let key=PreviewFingerprint{device:226,catalog:8,survivor:36,departing:43};
+        let now=Instant::now();
+        let deadline=now+std::time::Duration::from_secs(50);
+        let requested=std::cell::Cell::new(None);
+        assert!(gate.open(key,now,deadline));
+        let reply=|wire|ModeReply::parse(&QemuPreviewSocket::live_status_reply(
+            DisplayRequest::parse(wire).unwrap(),8,deadline,true,&requested,Some(&gate),now));
+        assert!(matches!(reply("MODE STATUS\n"),Some(ModeReply::Preview{generation:8,..})));
+        assert!(matches!(gate.device_changed(key.device,true,now),HotplugAdmission::Check(_, _)));
+        assert_eq!(reply("MODE STATUS\n"),Some(ModeReply::Idle));
+        assert_eq!(reply("MODE KEEP 8\n"),Some(ModeReply::Rejected));
+        assert_eq!(reply("MODE REVERT 8\n"),Some(ModeReply::Rejected));
+        assert!(requested.get().is_none());
     }
     #[test]
     fn credentials_are_from_the_kernel_not_the_request() {

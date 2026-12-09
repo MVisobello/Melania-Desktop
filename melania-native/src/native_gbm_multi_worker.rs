@@ -66,7 +66,8 @@ pub enum QemuLiveModeEvent {
     Withdrawal(QemuLiveWithdrawalNotice),
 }
 pub type QemuLiveModeLane=(crate::native_presentation_guard::PresentationToken,
-    std::sync::mpsc::SyncSender<QemuLiveModeEvent>);
+    std::sync::mpsc::SyncSender<QemuLiveModeEvent>,
+    Option<std::sync::Arc<crate::qemu_preview_decision::SharedPreviewDecision>>);
 
 /// The event-loop verifies this exact picture against its *borrowed* DRM
 /// primary FD. It is not a request from a Wayland client or Settings, does
@@ -1262,7 +1263,7 @@ fn preflight_qemu_live_scene<'card>(
                         let boundary=phase==FrameReadPhase::Boundary;
                         verify_fronts(&fronts,boundary).map_err(|error|io::Error::other(error.to_string()))?;
                         if boundary {
-                            preview_socket.pump_live_status(generation,deadline,candidate_frames>=2,&requested)?;
+                            preview_socket.pump_live_status(generation,deadline,candidate_frames>=2,&requested,lane.2.as_deref())?;
                         }
                         Ok(())
                     })? else {break;};
@@ -2224,7 +2225,7 @@ fn run_active_multi_shm(
                 &card,&mut stream,&gpu,kept.viewport,&kept.slots,kept.deadline,&mut guard,||{
                     if let Some(admission)=admission.as_mut() {return admission.poll(eligible);}
                     kept.endpoint.as_mut().ok_or_else(||io::Error::other("missing kept endpoint"))?
-                        .pump_live_status(kept.revision,kept.deadline,false,&choice)?;
+                        .pump_live_status(kept.revision,kept.deadline,false,&choice,None)?;
                     Ok(None)
                 },&mut kept.draw)?;
             let KeptFrameBoundary::Control(command)=stopped else {break;};
