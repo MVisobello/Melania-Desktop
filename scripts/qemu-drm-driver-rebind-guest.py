@@ -164,6 +164,11 @@ def generation_receipt(cards, render_fd, phase):
           f"fd_dev={descriptor.st_dev} fd_inode={descriptor.st_ino} fd_rdev={descriptor.st_rdev}", flush=True)
 
 
+def verify_dmi(vendor, product):
+    require((vendor, product) == ("QEMU\n", "Melania-Rebind-QEMU-Disposable\n"),
+            "exact disposable rebind SMBIOS vendor/product required")
+
+
 def guard():
     require(sys.argv[1:] == ["--isolated-driver-rebind"] and os.environ.get("MELANIA_QEMU_DRM_PARENT_REBIND") == FIXTURE,
             "explicit isolated launch opt-in required")
@@ -173,7 +178,8 @@ def guard():
     require(any(line.split(" - ", 1)[0].split()[4] == "/sys" and line.split(" - ",1)[1].startswith("sysfs ")
                 for line in Path("/proc/self/mountinfo").read_text().splitlines() if " - " in line),
             "fixture requires actual kernel sysfs")
-    require("QEMU" in (SYS / "class/dmi/id/product_name").read_text(), "exact QEMU DMI required")
+    dmi = SYS / "class/dmi/id"
+    verify_dmi((dmi / "sys_vendor").read_text(), (dmi / "product_name").read_text())
     require(ALIAS.resolve(strict=True) == PARENT and (PARENT / "driver").resolve(strict=True) == DRIVER
             and (PARENT / "vendor").read_bytes() == b"0x1af4\n" and (PARENT / "device").read_bytes() == b"0x1050\n",
             "wrong exact virtio fixture driver/BDF")

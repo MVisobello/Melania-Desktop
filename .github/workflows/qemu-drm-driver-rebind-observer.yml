@@ -30,11 +30,11 @@ jobs:
           sha256sum scripts/{qemu-drm-parent-witness.py,qemu-drm-driver-rebind-guest.py,check-qemu-drm-driver-rebind.py,run-qemu-drm-driver-rebind.sh} > reports/target/source.sha256
           cat <<'HASHES' | sha256sum -c
           f66735b4ac846997f37a1d2f43a43c679600cf69f89f40a33a6c1125cd1630eb  scripts/qemu-drm-parent-witness.py
-          1c3d55159a89a1478f021093399888557c47c7ec5d9b94a08d40f026ba9e20de  scripts/qemu-drm-driver-rebind-guest.py
+          f6611e8984c89fc2680095609f008beb7ad50acb8e499931e6ae99382304b975  scripts/qemu-drm-driver-rebind-guest.py
           c9ed716d1b3f843bcfe6b233ebf87f1097564b67cda46f76d384d716b25a7002  scripts/check-qemu-drm-driver-rebind.py
-          1b8ffb705e76461a91adaf2ae1847713e2a1d0887e999d5e6a963df7e9277ed6  scripts/run-qemu-drm-driver-rebind.sh
+          e0883688b3fe302268d1bbe7205a5d13bb57cfe85b25062fdef48ad00d54626a  scripts/run-qemu-drm-driver-rebind.sh
           HASHES
-          printf 'QEMU q35 TCG x86_64\nPCI 0000:00:05.0 virtio-vga id=melania-rebind-gpu 1af4:1050\nNo NIC, input, host device, PCI passthrough or share\n' > reports/target/device.txt
+          printf 'QEMU q35 TCG x86_64\nPCI 0000:00:05.0 virtio-vga id=melania-rebind-gpu 1af4:1050\nSMBIOS manufacturer=QEMU product=Melania-Rebind-QEMU-Disposable\nNo NIC, input, host device, PCI passthrough or share\n' > reports/target/device.txt
           bash -n scripts/run-qemu-drm-driver-rebind.sh
           for test in test_qemu_drm_driver_rebind_guest.py test_qemu_drm_driver_rebind_host.py test_qemu_drm_parent_witness.py; do
             python3 -m unittest discover -s tests -p "$test"
@@ -59,5 +59,7 @@ jobs:
         if: always()
         with:
           name: native-drm-driver-rebind-custody-exact
-          path: reports/
+          path: |
+            reports/rebind/
+            reports/target/
           if-no-files-found: warn

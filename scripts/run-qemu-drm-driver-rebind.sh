@@ -50,6 +50,7 @@ observer=$!
 code=0
 timeout --signal=TERM --kill-after=5s 1260s qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
+  -smbios type=1,manufacturer=QEMU,product=Melania-Rebind-QEMU-Disposable \
   -display none -vga none -device virtio-vga,id=melania-rebind-gpu,bus=pcie.0,addr=0x5,max_outputs=1 \
   -qmp "unix:$work/rebind-qmp.sock,server=on,wait=off" -monitor none -serial "file:$report/serial.log" -no-reboot \
   -device virtio-serial-pci,id=rebind-bus \

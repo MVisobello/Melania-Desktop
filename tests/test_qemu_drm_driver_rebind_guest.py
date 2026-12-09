@@ -17,6 +17,21 @@ CREDS = [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, struct.pack("3i", 0, 0, 0))
 
 
 class GuestWitness(unittest.TestCase):
+    def test_exact_dedicated_smbios_vendor_and_product_required(self):
+        verify = M["verify_dmi"]
+        correct_vendor, correct_product = "QEMU\n", "Melania-Rebind-QEMU-Disposable\n"
+        verify(correct_vendor, correct_product)
+        for vendor, product in (
+            (correct_vendor, "Standard PC (Q35 + ICH9, 2009)\n"),
+            ("Bochs\n", correct_product),
+            ("QEMU-compatible\n", correct_product),
+            (correct_vendor, "prefix-" + correct_product),
+            (correct_vendor, correct_product.rstrip("\n")),
+        ):
+            with self.subTest(vendor=vendor, product=product):
+                with self.assertRaisesRegex(ValueError, "exact disposable rebind SMBIOS"):
+                    verify(vendor, product)
+
     def test_exact_kernel_framing_and_negative_senders(self):
         data = (f"remove@{PRIMARY}\0ACTION=remove\0DEVPATH={PRIMARY}\0SUBSYSTEM=drm\0SEQNUM=19\0").encode()
         parse = M["parse_event"]

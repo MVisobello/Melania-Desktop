@@ -76,7 +76,8 @@ KMS checks are mandatory in any later real guest proof.
 
 The separate guest-only `qemu-drm-driver-rebind-guest.py` exercises only
 the proposed identity/device lifetime. It requires exact disposable opt-in,
-guest root, real sysfs in PID 1's mount namespace, QEMU DMI, no display
+guest root, real sysfs in PID 1's mount namespace, exact fixture-specific
+QEMU SMBIOS vendor/product, no display
 environment, the exact virtual PCI function and driver, and host arming
 from the private virtio serial port `org.melania.qemu.drm-parent-rebind`.
 A future host workflow must provision that port in a fresh guest and send
