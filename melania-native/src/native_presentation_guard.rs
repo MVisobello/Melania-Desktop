@@ -135,10 +135,24 @@ impl NativePresentationGuard {
     pub fn begin_qemu_preview_withdrawal(
         &mut self,before:PresentationToken,seat_active:bool,key:QemuPreviewTopologyKey,now:Instant,
     )->Result<QemuPreviewTopologyFence,PresentationError> {
+        self.begin_qemu_preview_withdrawal_before(before,seat_active,key,now,None)
+    }
+
+    /// The caller can pin the earlier deadline from a verified preview.
+    /// A topology hint must never extend the confirmation window.
+    pub fn begin_qemu_preview_withdrawal_before(
+        &mut self,before:PresentationToken,seat_active:bool,key:QemuPreviewTopologyKey,
+        now:Instant,preview_deadline:Option<Instant>,
+    )->Result<QemuPreviewTopologyFence,PresentationError> {
         if before.protected_only || !self.accepts(before,seat_active) || !key.valid() {
             return Err(PresentationError::UnverifiedTopology);
         }
-        let deadline=now.checked_add(Duration::from_secs(8)).ok_or(PresentationError::UnverifiedTopology)?;
+        let limit=now.checked_add(Duration::from_secs(8)).ok_or(PresentationError::UnverifiedTopology)?;
+        let deadline=preview_deadline.map_or(limit,|at|at.min(limit));
+        if deadline<=now {
+            self.revoke();
+            return Err(PresentationError::UnverifiedTopology);
+        }
         let next_epoch=self.epoch.checked_add(1).ok_or(PresentationError::GenerationExhausted)?;
         self.phase=PresentationPhase::TopologyQuarantined;
         self.epoch=next_epoch;
@@ -151,14 +165,20 @@ impl NativePresentationGuard {
     /// before the fence. A failed/unverified withdrawal stays fail-closed.
     pub fn finish_qemu_preview_withdrawal(
         &mut self,fence:QemuPreviewTopologyFence,proof:QemuPreviewSurvivorProof,
-        seat_active:bool,now:Instant,verify_live_scanout:impl FnOnce(QemuPreviewSurvivorProof)->bool,
+        seat_active:bool,now:Instant,
+        verify_live_scanout:impl FnOnce(QemuPreviewSurvivorProof)->(bool,Instant),
     )->Result<PresentationToken,PresentationError> {
         if self.phase!=PresentationPhase::TopologyQuarantined {
             return Err(PresentationError::UnverifiedTopology);
         }
         if !seat_active || now>=fence.deadline || self.owner!=Some(fence.previous.owner) ||
             self.epoch!=fence.next_epoch || fence.previous!=proof.before ||
-            fence.key!=proof.key || !verify_live_scanout(proof) {
+            fence.key!=proof.key {
+            self.revoke();
+            return Err(PresentationError::UnverifiedTopology);
+        }
+        let (verified,completed)=verify_live_scanout(proof);
+        if !verified || completed<now || completed>=fence.deadline {
             self.revoke();
             return Err(PresentationError::UnverifiedTopology);
         }
@@ -267,7 +287,7 @@ mod tests {
         assert!(QemuPreviewSurvivorProof::from_verified_flip(old,key,35,52,52).is_none());
         let proof=QemuPreviewSurvivorProof::from_verified_flip(old,key,35,52,51).unwrap();
         let fresh=guard.finish_qemu_preview_withdrawal(fence,proof,true,now,|proof|
-            proof.scanout()==(35,52,51)).unwrap();
+            (proof.scanout()==(35,52,51),now)).unwrap();
         assert!(fresh.is_newer_than(old));
         assert!(guard.accepts(fresh,true));
         assert!(!guard.accepts(old,true));
@@ -286,11 +306,35 @@ mod tests {
             let wrong=QemuPreviewTopologyKey{catalog_revision:8,..key};
             let proof=QemuPreviewSurvivorProof::from_verified_flip(old,if failure==0 {wrong}else{key},35,52,51).unwrap();
             assert_eq!(guard.finish_qemu_preview_withdrawal(fence,proof,failure!=1,
-                now+Duration::from_secs(if failure==2 {8}else{0}),|_|failure!=3),
+                now+Duration::from_secs(if failure==2 {8}else{0}),|_|(failure!=3,now)),
                 Err(PresentationError::UnverifiedTopology));
             assert!(guard.permanently_revoked());
             assert!(guard.ticket(true).is_none());
         }
+    }
+
+    #[test]
+    fn connector_proof_cannot_outlive_the_preview_or_count_readback_after_the_fence() {
+        let now=Instant::now();
+        let key=topology_key();
+        for (limit,completed,reopens) in [(2,1,true),(2,2,false),(50,8,false)] {
+            let mut guard=NativePresentationGuard::default();
+            guard.arm_initial(true).unwrap();
+            let old=guard.ticket(true).unwrap();
+            let fence=guard.begin_qemu_preview_withdrawal_before(
+                old,true,key,now,Some(now+Duration::from_secs(limit))).unwrap();
+            assert!(guard.ticket(true).is_none());
+            let proof=QemuPreviewSurvivorProof::from_verified_flip(old,key,35,52,51).unwrap();
+            let result=guard.finish_qemu_preview_withdrawal(fence,proof,true,now,
+                |_|(true,now+Duration::from_secs(completed)));
+            assert_eq!(result.is_ok(),reopens);
+            assert_eq!(guard.permanently_revoked(),!reopens);
+        }
+        let mut expired=NativePresentationGuard::default();
+        expired.arm_initial(true).unwrap();
+        let old=expired.ticket(true).unwrap();
+        assert!(expired.begin_qemu_preview_withdrawal_before(old,true,key,now,Some(now)).is_err());
+        assert!(expired.permanently_revoked());
     }
 
     #[test]

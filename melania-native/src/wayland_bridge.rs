@@ -6857,6 +6857,7 @@ struct SavedLiveWaylandMode {
     scene:RetainedGpuLayout,
     roles:Vec<WlSurface>,
     candidate:Vec<LiveWaylandOutput>,
+    deadline:Instant,
 }
 
 #[derive(Default)]
@@ -6930,12 +6931,19 @@ impl LiveMultiModeBridge {
         // conditional on exact borrowed-FD readback, not a purported VT
         // reacquisition or blindly trusting an asynchronous udev event.
         let now=Instant::now();
-        let fence=state.native_presentation_guard.begin_qemu_preview_withdrawal(notice.before,seat_active,key,now)
+        let fence=state.native_presentation_guard.begin_qemu_preview_withdrawal_before(
+            notice.before,seat_active,key,now,Some(saved.deadline))
             .map_err(|e|format!("preview topology fence: {e:?}"))?;
-        let verified=owner.live_fd().and_then(|fd|notice.verify_live_scanout(fd.as_fd()).map_err(|e|e.to_string()));
-        state.native_presentation_guard.finish_qemu_preview_withdrawal(
-            fence,notice.proof,state.lifecycle.seat_active(),Instant::now(),|_|verified.is_ok())
-            .map_err(|e|format!("preview topology verification: {e:?}; {verified:?}"))?;
+        let mut verified=None;
+        let result=state.native_presentation_guard.finish_qemu_preview_withdrawal(
+            fence,notice.proof,state.lifecycle.seat_active(),Instant::now(),|_|{
+                let readback=owner.live_fd()
+                    .and_then(|fd|notice.verify_live_scanout(fd.as_fd()).map_err(|e|e.to_string()));
+                let ok=readback.is_ok();
+                verified=Some(readback);
+                (ok,Instant::now())
+            });
+        result.map_err(|e|format!("preview topology verification: {e:?}; {verified:?}"))?;
         let (width,height)=notice.viewport.size();
         if !state.window_interaction.resize_output(width,height) {
             return Err("cannot update input viewport for sole survivor".into());
@@ -6959,6 +6967,11 @@ impl LiveMultiModeBridge {
     }
 
     fn apply(&mut self,state:&mut BridgeState,notice:&LiveMultiModeNotice)->Result<(),Box<dyn Error>> {
+        let candidate_deadline=match (notice.restored || notice.kept,notice.preview_deadline) {
+            (false,Some(deadline)) if Instant::now()<deadline=>Some(deadline),
+            (true,None)=>None,
+            _=>return Err("live Wayland mode notice has a missing, expired or unexpected deadline".into()),
+        };
         if !self.revision.accepts(notice.catalog_revision,notice.restored,notice.kept) ||
             (notice.rearm_after_keep && !notice.kept) ||
             (notice.restored || notice.kept)!=self.saved.is_some() ||
@@ -7077,7 +7090,7 @@ impl LiveMultiModeBridge {
         state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
         if notice.restored {self.saved.take();}
         else {self.saved=Some(SavedLiveWaylandMode{outputs:before,scene:before_scene,roles,
-            candidate:notice.outputs.clone()});}
+            candidate:notice.outputs.clone(),deadline:candidate_deadline.expect("validated candidate deadline")});}
         self.revision.record_verified(notice.catalog_revision,notice.restored,false);
         for (output,mode,location,transform) in updates {
             let changed_transform=(output.current_transform()!=transform).then_some(transform);
