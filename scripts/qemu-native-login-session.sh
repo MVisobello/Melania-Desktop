@@ -36,12 +36,28 @@ cleanup() {
 }
 trap cleanup EXIT
 if [[ "$mode" == native ]]; then
+  frames=24 client_timeout=100s
+  client_extra=()
+  persistent=no
+  if [[ -f "$payload/login-workload" ]]; then
+    [[ "$(cat "$payload/login-workload")" == persistent && -f "$payload/login-measure.py" ]] ||
+      fail invalid_authenticated_workload
+    persistent=yes
+    frames=48 client_timeout=175s
+    client_extra+=(MELANIA_QEMU_CONTINUOUS_CLIENT_IDLE_AFTER=24)
+  fi
   export MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
     MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
     MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
     MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
-    MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_QEMU_FRAME_TARGET=24 \
-    MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU MELANIA_QEMU_CONTINUOUS_FRAMES=24
+    MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
+    MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU
+  if [[ "$persistent" == yes ]]; then
+    export MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU
+    export MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU
+  else
+    export MELANIA_NATIVE_QEMU_FRAME_TARGET=24 MELANIA_QEMU_CONTINUOUS_FRAMES=24
+  fi
   exec {console_fd}<&0
   /usr/bin/melania-native-diagnostic --experimental-wayland-seat <&"$console_fd" > "$work/render.log" 2>&1 &
   child=$!
@@ -57,23 +73,61 @@ if [[ "$mode" == native ]]; then
   [[ "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native ]] ||
     fail not_the_installed_session_binary
   grep -Fxq 'MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true' "$work/render.log" || fail missing_KMS_worker
-  MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES=24 \
-    WAYLAND_DISPLAY="$socket" timeout --signal=TERM --kill-after=3s 100s "$payload/client" \
+  MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES="$frames" \
+    WAYLAND_DISPLAY="$socket" env "${client_extra[@]}" \
+      timeout --signal=TERM --kill-after=3s "$client_timeout" "$payload/client" \
       > "$work/client.log" 2>&1 || fail actual_Wayland_client_failed
+  if [[ "$persistent" == yes ]]; then
+    # App stopped committing after frame 48. Capture process-only
+    # resources during a separate measured quiet window; this is QEMU,
+    # and a missing GPU counter is not reported as zero utilisation.
+    grep -Fxq 'MELANIA_NATIVE_GPU_WAYLAND_CLIENT_IDLE_AFTER_24=true' "$work/client.log" &&
+      grep -Fxq 'MELANIA_NATIVE_GPU_WAYLAND_CLIENT_RESUMED_AFTER_IDLE=true' "$work/client.log" &&
+      grep -Fxq 'MELANIA_NATIVE_CONTINUOUS_CLIENT_EXTENDED_FRAMES_PASS=48' "$work/client.log" ||
+      fail missing_real_idle_resume_or_frames
+    [[ "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native &&
+       -S "$XDG_RUNTIME_DIR/$socket" ]] || fail native_exited_before_idle_sample
+    /usr/bin/python3 "$payload/login-measure.py" "$child" --seconds 12 --workload idle --memory-interval 3 \
+      > "$work/idle-resources.json" || fail unavailable_authenticated_idle_sample
+    /usr/bin/python3 - "$work/idle-resources.json" "$child" <<'PY_RESOURCES'
+import json
+import math
+from pathlib import Path
+import sys
+doc=json.loads(Path(sys.argv[1]).read_text())
+cpu=doc.get("cpu_pct_of_one_core")
+if (doc.get("pid")!=int(sys.argv[2]) or doc.get("workload")!="idle" or
+    not 12<=doc.get("seconds",0)<=13 or not isinstance(cpu,(float,int)) or
+    isinstance(cpu,bool) or not math.isfinite(cpu) or cpu<0):
+    raise SystemExit(1)
+print("MELANIA_QEMU_DM_NATIVE_IDLE_SAMPLE="+json.dumps(doc,separators=(",",":")))
+PY_RESOURCES
+    [[ "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native &&
+       -S "$XDG_RUNTIME_DIR/$socket" ]] || fail native_exited_during_idle_sample
+    kill -TERM "$child" || fail persistent_native_did_not_accept_shutdown_signal
+  fi
   wait "$child" || fail native_shutdown_failed
   child=''
-  for ((i=1;i<=24;i++)); do
+  if [[ "$persistent" == yes ]]; then
+    grep -Fxq 'MELANIA_NATIVE_GPU_WAYLAND_PERSISTENT_ROLLBACK_PASS=true' "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' "$work/render.log" &&
+      grep -Fxq 'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' "$work/render.log" ||
+      fail persistent_native_shutdown_or_restore_missing
+  fi
+  for ((i=1;i<=frames;i++)); do
+
     [[ "$(grep -Fxc "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=$i" "$work/render.log")" == 1 &&
        "$(grep -Fxc "MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=$i" "$work/client.log")" == 1 ]] ||
       fail "unverified_Wayland_KMS_frame_$i"
   done
   [[ ! -e "$XDG_RUNTIME_DIR/$socket" ]] || fail stale_native_socket
-  awk '
-    /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=24$/ {frame=NR}
+  awk -v final_frame="$frames" '
+    $0=="MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=" final_frame {frame=NR}
     /^MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true$/ {restore=NR}
     /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {closed=NR}
     END {exit !(frame && frame<restore && restore<closed)}
   ' "$work/render.log" || fail no_ordered_native_DRM_release
+  if [[ "$persistent" == yes ]]; then printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true'; fi
   printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true'
 else
   [[ -f "$work/native.log" ]] &&

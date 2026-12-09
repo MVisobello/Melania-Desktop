@@ -4,6 +4,7 @@ on:
     branches:
       - 'probe/packaging/native-installed/**'
       - 'probe/packaging/native-greetd/**'
+      - 'probe/packaging/native-greetd-persistent/**'
   pull_request:
     paths:
       - '.github/workflows/qemu-native-installed-package.yml'
@@ -55,10 +56,14 @@ jobs:
           curl -fsSL --retry 3 --connect-timeout 25 --max-time 60 -o "$RUNNER_TEMP/SHA256SUMS" "$official/SHA256SUMS"
           hash="$(awk -v wanted="$image" '$2==wanted || $2=="*"wanted {print $1; seen++} END {if (seen!=1) exit 1}' "$RUNNER_TEMP/SHA256SUMS")"
           login=no
+          workload=finite
           if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
+          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-persistent/[0-9a-f]{7,40}$ ]]; then
+            login=YES_DISPOSABLE_QEMU
+            workload=persistent
           fi
-          MELANIA_QEMU_INSTALLED_NATIVE_LOGIN="$login" \
+          MELANIA_QEMU_INSTALLED_NATIVE_LOGIN="$login" MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD="$workload" \
             MELANIA_QEMU_NATIVE_VM=YES_DISPOSABLE_QEMU bash scripts/run-qemu-native-diagnostic-package.sh \
             reports/native-diagnostic-deb/melania-native-diagnostic_0.1~vm2_amd64.deb \
             target/debug/qemu-continuous-client "$RUNNER_TEMP/$image" "$hash" \

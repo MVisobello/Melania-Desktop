@@ -111,6 +111,28 @@ class AuthenticatedGuestContract(unittest.TestCase):
         self.assertIn('"$native_id" != "$labwc_id"', collector)
         self.assertIn('n<bad && bad<first && first<l && l<second && second<d', collector)
 
+    def test_persistent_load_without_an_authenticated_qemu_login_is_rejected(self):
+        launcher=ROOT / "scripts/run-qemu-native-diagnostic-package.sh"
+        outside=subprocess.run(["bash",launcher],
+            env={"PATH":"/usr/bin:/bin","MELANIA_QEMU_NATIVE_VM":"YES_DISPOSABLE_QEMU",
+                 "MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD":"persistent"},
+            text=True,capture_output=True,check=False)
+        self.assertEqual(outside.returncode,78)
+        self.assertIn("requires the disposable display-manager probe",outside.stderr)
+
+    def test_measured_idle_is_between_real_client_and_ordered_native_shutdown(self):
+        source=(ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        self.assertIn('frames=24 client_timeout=100s',source)
+        self.assertIn('frames=48 client_timeout=175s',source)
+        self.assertIn('MELANIA_QEMU_CONTINUOUS_CLIENT_IDLE_AFTER=24',source)
+        self.assertIn('MELANIA_NATIVE_GPU_WAYLAND_CLIENT_RESUMED_AFTER_IDLE=true',source)
+        measured=source.index('login-measure.py" "$child" --seconds 12 --workload idle --memory-interval 3')
+        self.assertLess(source.index('actual_Wayland_client_failed'),measured)
+        self.assertLess(measured,source.index('persistent_native_did_not_accept_shutdown_signal'))
+        self.assertGreater(source.index('persistent_native_shutdown_or_restore_missing'),measured)
+        self.assertIn('doc.get("pid")!=int(sys.argv[2])',source)
+        self.assertIn('MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=" final_frame',source)
+
     def test_payload_and_workflow_enable_real_login_only_on_explicit_probe_ref(self):
         host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
         workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()
