@@ -1,0 +1,211 @@
+name: Melania disposable renderer protected black with authenticated historical transport
+on:
+  push:
+    branches: [probe/graphics-fresh-renderer-transport/e2be7d0]
+    paths: [.github/workflows/qemu-drm-fresh-renderer-transport.yml]
+permissions:
+  contents: read
+jobs:
+  fresh-primary-black:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 47
+    env:
+      PINNED_IMAGE_URL: https://cloud-images.ubuntu.com/noble/20261017
+      PINNED_IMAGE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      MELANIA_QEMU_FRESH_BLACK: YES_DISPOSABLE_QEMU
+      MELANIA_QEMU_FRESH_BLACK_BOOT: PINNED_NOBLE_NO_FBDEV
+      MELANIA_QEMU_FRESH_RENDERER: YES_DISPOSABLE_QEMU
+      UBUNTU_ARCHIVE: https://archive.ubuntu.com/ubuntu
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate exact reviewed fixture bytes
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 reports/fresh-black-target
+          target=reports/fresh-black-target
+          git rev-parse HEAD > "$target/checkout-sha.txt"
+          git write-tree > "$target/source-tree.txt"
+          cat <<'HASHES' | tee "$target/source.sha256" | sha256sum -c
+          f66735b4ac846997f37a1d2f43a43c679600cf69f89f40a33a6c1125cd1630eb  scripts/qemu-drm-parent-witness.py
+          8e77a7914f5efe8298b64115dbdf17c95da4535942d1a7458d10aa2287d8e86c  scripts/qemu-drm-driver-rebind-guest.py
+          c9ed716d1b3f843bcfe6b233ebf87f1097564b67cda46f76d384d716b25a7002  scripts/check-qemu-drm-driver-rebind.py
+          fe5aa310067e8cac99b1f33e74805e22117a34e9e4dc6b689ba2d47557d08f3e  scripts/run-qemu-drm-fresh-black.sh
+          96d1a29c04845189a2a13d181063da8d3a9ad7f56f98eeaccb1fdccaa073267c  scripts/run-qemu-drm-fresh-black-host.py
+          47c607777198c31886e3303b89e7ce2fba0cfa7acc064fb816d7e18efa111646  scripts/qemu-drm-fresh-black-guest.py
+          52636bf1c618c3d6fd9e22117d5d1c99fe5cec0b18e3e26ed60ac04eb7b14584  scripts/qemu-drm-rebind-black.c
+          3b6d801896feb615e176108ddbc637c96dcb4279578c8a882c4e3ca447a11590  scripts/check-qemu-drm-rebind-black.py
+          eaf92543ccdaaef35606ee1a8a1e76b789ae3832a2b803144d2ff2f0508a39b6  scripts/test-qemu-drm-rebind-black.py
+          7f55c3b35161bf7b0bb86a934adcdd18f7f4226b404691459f4cba426fcc3d02  scripts/test-qemu-drm-fresh-black-runner.py
+          222541431298a515c46353eb10c5fcedefb98778d34b7ebec2a1e4a674be6e94  scripts/qemu-drm-fresh-gles.c
+          16069f824aa6a2a8b674267b0b19889a2c28b3aba14e08da2a565353148c1ef0  scripts/qemu-drm-fresh-gles.h
+          845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
+          eae6eee6a42fdf2c0044f744cf16fe2c85ddac365d15594255b7ad20f8aa3004  scripts/fetch-qemu-noble-mesa-inputs.py
+          54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7  docs/NATIVE-QEMU-NOBLE-MESA-PAYLOAD.json
+          baf34cd8be55898e0b702f497fd91440269a0e13f2a8a99e55a7df93a533d792  scripts/test-qemu-drm-fresh-renderer-receipt.py
+          09d2513969287a124eb63384d1aa5ee5ca48c36dc6669717f5ef92df70f15d1c  scripts/test-qemu-noble-mesa-payload.py
+          dc7fa26ded4d18d232738f11add680abae01765cb568413f977ae3582561cf24  docs/NATIVE-QEMU-NOBLE-MESA-TRANSPORT.json
+          93fcb59f44a65a83569556f94c8833d56f116305328128d8ebc6495f680e630a  scripts/test-qemu-noble-mesa-transport.py
+          HASHES
+          bash -n scripts/run-qemu-drm-fresh-black.sh
+          python3 scripts/test-qemu-drm-rebind-black.py
+          python3 scripts/test-qemu-drm-fresh-black-runner.py
+          python3 scripts/test-qemu-drm-fresh-renderer-receipt.py
+          python3 scripts/test-qemu-noble-mesa-payload.py
+          python3 scripts/test-qemu-noble-mesa-transport.py
+          for test in test_qemu_drm_driver_rebind_guest.py test_qemu_drm_driver_rebind_host.py test_qemu_drm_parent_witness.py; do
+            python3 -m unittest discover -s tests -p "$test"
+          done
+      - name: Fetch and authenticate immutable image and offline seat payload
+        run: |
+          set -euo pipefail
+          target=reports/fresh-black-target
+          mkdir -m 0700 "$RUNNER_TEMP/noble-seat"
+          curl -fsSL --retry 2 --max-time 60 "$PINNED_IMAGE_URL/SHA256SUMS" -o "$target/official-SHA256SUMS"
+          [[ "$(awk '$2=="*noble-server-cloudimg-amd64.img" {print $1}' "$target/official-SHA256SUMS")" == "$PINNED_IMAGE_SHA256" ]]
+          printf '%s/noble-server-cloudimg-amd64.img\n%s\n' "$PINNED_IMAGE_URL" "$PINNED_IMAGE_SHA256" > "$target/image.txt"
+          curl -fsSL --retry 2 --max-time 300 "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.img" -o "$RUNNER_TEMP/noble-pinned.qcow2"
+          printf '%s  %s\n' "$PINNED_IMAGE_SHA256" "$RUNNER_TEMP/noble-pinned.qcow2" | sha256sum -c
+          curl -fsSL --retry 2 --max-time 60 "$UBUNTU_ARCHIVE/dists/noble/InRelease" -o "$target/noble-InRelease"
+          gpgv --status-fd 1 --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg "$target/noble-InRelease" > "$target/noble-signature.txt"
+          grep -q '^\[GNUPG:\] VALIDSIG F6ECB3762474EDA9D21B7022871920D1991BC93C ' "$target/noble-signature.txt"
+          index=universe/binary-amd64/Packages.xz
+          sha=ba9057fa1b91438cc8a1d26808d00c85389fe101d0c1496254df97236405599a
+          grep -E "^ $sha +[0-9]+ $index$" "$target/noble-InRelease"
+          curl -fsSL --retry 2 --max-time 180 "$UBUNTU_ARCHIVE/dists/noble/$index" -o "$RUNNER_TEMP/noble-Packages.xz"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/noble-Packages.xz" | sha256sum -c
+          for pkg in seatd libseat1 libseat-dev; do
+            curl -fsSL --retry 2 --max-time 60 "$UBUNTU_ARCHIVE/pool/universe/s/seatd/${pkg}_0.8.0-1_amd64.deb" -o "$RUNNER_TEMP/noble-seat/$pkg.deb"
+          done
+          python3 - "$RUNNER_TEMP/noble-Packages.xz" "$RUNNER_TEMP/noble-seat" > "$target/seat-payload-verified.txt" <<'PY'
+          import hashlib, lzma, sys
+          from pathlib import Path
+          pins = {
+              "seatd": "63e1380bc564cb5e55e730e811d62b08bb6d1f9e5a4bb04ae22760dbc78adf6a",
+              "libseat1": "d6b1e6f19609044a6fc5f69a01305f3b869b588927ab3074e8a1dcea8d1c394f",
+              "libseat-dev": "f0be2c0a66145588838546011a4236e20a277b9a4a52acfca9f0cb7dcf80b812",
+          }
+          found = set()
+          for paragraph in lzma.open(sys.argv[1], "rt", encoding="utf-8").read().split("\n\n"):
+              row = dict(line.split(": ", 1) for line in paragraph.splitlines()
+                         if line and not line.startswith((" ", "\t")) and ": " in line)
+              p = row.get("Package")
+              if p not in pins:
+                  continue
+              expected = f"pool/universe/s/seatd/{p}_0.8.0-1_amd64.deb"
+              data = (Path(sys.argv[2]) / f"{p}.deb").read_bytes()
+              if (p in found or row["Version"] != "0.8.0-1" or row["Architecture"] != "amd64" or
+                      row["Filename"] != expected or row["SHA256"] != pins[p] or
+                      hashlib.sha256(data).hexdigest() != pins[p]):
+                  raise SystemExit("Signed Noble package mismatch")
+              found.add(p)
+              print(f"{pins[p]}  {p}.deb")
+          if found != set(pins):
+              raise SystemExit("Missing exact signed Noble package")
+          PY
+      - name: Build exact helper in Noble and record toolchain and ELF digest
+        run: |
+          set -euo pipefail
+          target=reports/fresh-black-target
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils libdrm-dev libgbm-dev libegl-dev libgles-dev libguestfs-tools linux-image-virtual
+          dpkg-query -W gcc libc6 libdrm-dev libdrm2 libgbm-dev libegl-dev libgles-dev qemu-system-x86 qemu-utils cloud-image-utils libguestfs-tools linux-image-virtual > "$target/tools.txt"
+          cc --version > "$target/compiler.txt"
+          dpkg-deb -x "$RUNNER_TEMP/noble-seat/libseat1.deb" "$RUNNER_TEMP/noble-seat-sysroot"
+          dpkg-deb -x "$RUNNER_TEMP/noble-seat/libseat-dev.deb" "$RUNNER_TEMP/noble-seat-sysroot"
+          sysroot="$RUNNER_TEMP/noble-seat-sysroot/usr"
+          cc -std=c17 -O2 -Wall -Wextra -Werror -DMELANIA_FIXTURE_FRESH_GLES -I"$sysroot/include" -I/usr/include/libdrm \
+            scripts/qemu-drm-rebind-black.c scripts/qemu-drm-fresh-gles.c -o "$RUNNER_TEMP/fresh-black" \
+            -ldrm -L"$sysroot/lib/x86_64-linux-gnu" -lseat -lgbm -lEGL -lGLESv2
+          readelf --wide -h -d --version-info "$RUNNER_TEMP/fresh-black" > "$target/helper-elf.txt"
+          sha256sum "$RUNNER_TEMP/fresh-black" > "$target/helper.sha256"
+      - name: Fetch signed fixed-size Mesa and base ABI inputs for validation before target launch
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/exact-noble-mesa"
+          timeout --signal=TERM --kill-after=5s 18m \
+            python3 scripts/fetch-qemu-noble-mesa-inputs.py --plan docs/NATIVE-QEMU-NOBLE-MESA-PAYLOAD.json \
+            --transport docs/NATIVE-QEMU-NOBLE-MESA-TRANSPORT.json --new-inputs "$out" \
+            | tee reports/fresh-black-target/mesa-source-fetch.txt
+          printf 'MELANIA_QEMU_MESA_SOURCE_ROOT=%s\n' "$out" >> "$GITHUB_ENV"
+      - name: Prove complete Mesa closure and confined ELF paths before any QEMU
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          mesa="$MELANIA_QEMU_MESA_SOURCE_ROOT"
+          mkdir -m 0700 "$tmp/gnupg"
+          timeout --signal=TERM --kill-after=5s 3m python3 scripts/check-qemu-noble-mesa-payload.py \
+            --plan docs/NATIVE-QEMU-NOBLE-MESA-PAYLOAD.json --metadata "$mesa" --packages "$mesa/debs" \
+            --keyring "$mesa/ubuntu-archive-2018.gpg" --cloud-keyring "$mesa/ubuntu-cloud-image.gpg" \
+            --gpg-home "$tmp/gnupg" --new-prefix "$tmp/mesa" --base-abi-packages "$mesa/base-debs" \
+            --new-base-abi-prefix "$tmp/base" --write-bundle "$tmp/mesa-additions.tar" \
+            | tee reports/fresh-black-target/mesa-acquisition-proof.txt
+          printf '93dfc20b421e207df641426444503fcd20e56019ae6cde5c600608fd45e276ca  %s\n' \
+            "$tmp/mesa-additions.tar" | sha256sum -c
+      - name: Independently pin clean boot files within the same read-only Canonical image
+        run: |
+          set -euo pipefail
+          target="$(realpath reports/fresh-black-target)"
+          appliance_boot="$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' -type f | LC_ALL=C sort -V | tail -1)"
+          [[ -n "$appliance_boot" && -d "/lib/modules/${appliance_boot##*/vmlinuz-}" ]]
+          sudo install -m 0644 "$appliance_boot" "$RUNNER_TEMP/guestfish-appliance-vmlinuz"
+          {
+            printf 'SUPERMIN_KERNEL=%s\n' "$RUNNER_TEMP/guestfish-appliance-vmlinuz"
+            printf 'SUPERMIN_MODULES=/lib/modules/%s\n' "${appliance_boot##*/vmlinuz-}"
+            echo 'LIBGUESTFS_BACKEND=direct'
+            echo 'LIBGUESTFS_BACKEND_SETTINGS=force_tcg'
+            echo 'LIBGUESTFS_HV=/usr/bin/qemu-system-x86_64'
+          } >> "$GITHUB_ENV"
+          SUPERMIN_KERNEL="$RUNNER_TEMP/guestfish-appliance-vmlinuz" SUPERMIN_MODULES="/lib/modules/${appliance_boot##*/vmlinuz-}" \
+            LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg LIBGUESTFS_HV=/usr/bin/qemu-system-x86_64 \
+            timeout --signal=TERM --kill-after=5s 240s guestfish --ro --format=qcow2 -a "$RUNNER_TEMP/noble-pinned.qcow2" -i > "$target/boot-expected.txt" <<'BOOT'
+          checksum sha256 /boot/vmlinuz-6.8.0-147-generic
+          checksum sha256 /boot/initrd.img-6.8.0-147-generic
+          BOOT
+          [[ "$(wc -l < "$target/boot-expected.txt")" == 2 && "$(grep -cE '^[0-9a-f]{64}$' "$target/boot-expected.txt")" == 2 ]]
+          [[ "$(sha256sum "$RUNNER_TEMP/noble-pinned.qcow2" | cut -d' ' -f1)" == "$PINNED_IMAGE_SHA256" ]]
+          mkdir -m 0700 "$RUNNER_TEMP/verify-test-guest"
+          cat > "$RUNNER_TEMP/verify-test-guest/qemu-system-x86_64" <<'WRAPPER'
+          #!/usr/bin/env python3
+          import hashlib
+          import os
+          from pathlib import Path
+          import sys
+
+          args = sys.argv[1:]
+          real_qemu = "/usr/bin/qemu-system-x86_64"
+          if args != ["--version"]:
+              def option(flag):
+                  if args.count(flag) != 1 or args.index(flag) + 1 == len(args):
+                      raise SystemExit(f"Unverified QEMU option {flag}: no test guest launched")
+                  return args[args.index(flag) + 1]
+
+              fixed = "root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0 drm_kms_helper.fbdev_emulation=0"
+              if option("-append") != fixed or option("-machine") != "q35,accel=tcg" or option("-nic") != "none":
+                  raise SystemExit("Incorrect disposable guest launch mode")
+              log_dir = Path(os.environ["MELANIA_TEST_BOOT_PROVENANCE"])
+              source = (log_dir / "boot-expected.txt").read_text().splitlines()
+              hashes = [hashlib.sha256(Path(option(o)).read_bytes()).hexdigest() for o in ("-kernel", "-initrd")]
+              if hashes != source:
+                  raise SystemExit("Actual direct boot bytes mismatch the same Canonical image; no VM launched")
+              with (log_dir / "boot-admitted.txt").open("x") as f:
+                  f.write("\n".join([*hashes, fixed, "tool=q35,accel=tcg network=none"]) + "\n")
+          os.execv(real_qemu, [real_qemu, *args])
+          WRAPPER
+          chmod 0700 "$RUNNER_TEMP/verify-test-guest/qemu-system-x86_64"
+          printf '%s\n' "$RUNNER_TEMP/verify-test-guest" >> "$GITHUB_PATH"
+          printf 'MELANIA_TEST_BOOT_PROVENANCE=%s\n' "$target" >> "$GITHUB_ENV"
+      - name: Run one offline same-lease renderer and twice-captured protected black probe
+        run: |
+          set -euo pipefail
+          bash scripts/run-qemu-drm-fresh-black.sh "$RUNNER_TEMP/noble-pinned.qcow2" "$RUNNER_TEMP/noble-seat" \
+            "$RUNNER_TEMP/fresh-black" "$(cut -d' ' -f1 reports/fresh-black-target/helper.sha256)" reports/fresh-black-exact
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-drm-fresh-renderer-transport-exact
+          path: |
+            reports/fresh-black-exact/
+            reports/fresh-black-target/
+          if-no-files-found: warn
