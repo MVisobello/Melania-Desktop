@@ -220,28 +220,69 @@ fn transfer(stream: &mut UnixStream, job: &ContinuousKmsJob) -> Result<(), Strin
 // Distinct wire marker: the legacy CPU receiver cannot misinterpret this
 // as a zero-sized image. The DMA-BUF itself travels only in-process, via a
 // separate bounded typed channel, never as serialized pixel data.
-fn transfer_direct(stream:&mut UnixStream, job:&ContinuousKmsJob)->Result<(),String> {
+fn send_direct_header(stream:&mut UnixStream, job:&ContinuousKmsJob)->Result<(),String> {
     if !job.pixels.is_empty() {return Err("direct GPU job must have no CPU pixels".into());}
     let mut header=frame_header(job.planned);
     header[..4].copy_from_slice(b"MLG1");
     header[28..32].copy_from_slice(&0u32.to_le_bytes());
     stream.write_all(&header).map_err(|e|e.to_string())?;
-    stream.flush().map_err(|e|e.to_string())?;
+    stream.flush().map_err(|e|e.to_string())
+}
+
+fn transfer_direct(stream:&mut UnixStream, job:&ContinuousKmsJob)->Result<(),String> {
+    send_direct_header(stream,job)?;
     let mut ack=[0u8;ACK_BYTES];
     stream.read_exact(&mut ack).map_err(|e|e.to_string())?;
     verified_ack(&ack,job.planned)
 }
 
+// Bound the whole private ACK, even if it is fragmented. Neither partial
+// socket progress nor a valid marker can reset the held-frame deadline.
+fn transfer_refresh_hold(
+    stream:&mut UnixStream, job:&ContinuousKmsJob, hold:std::time::Duration,
+)->Result<(),String> {
+    use std::{io::ErrorKind,time::Instant};
+    send_direct_header(stream,job)?;
+    let deadline=Instant::now().checked_add(hold).ok_or("invalid bounded refresh ACK deadline")?;
+    let mut ack=[0u8;ACK_BYTES];
+    let mut offset=0;
+    while offset<ack.len() {
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {return Err("refresh B2 ACK exceeded its receipt deadline".into());}
+        stream.set_read_timeout(Some(remaining)).map_err(|error|error.to_string())?;
+        match stream.read(&mut ack[offset..]) {
+            Ok(0)=>return Err("refresh B2 ACK ended before the complete receipt".into()),
+            Ok(count)=>offset+=count,
+            Err(error) if error.kind()==ErrorKind::Interrupted=>{},
+            Err(error)=>return Err(format!("refresh B2 ACK read: {error}")),
+        }
+    }
+    if Instant::now()>=deadline {return Err("refresh B2 ACK exceeded its receipt deadline".into());}
+    verified_ack(&ack,job.planned)
+}
+
 impl ContinuousKmsWorker {
     pub fn spawn(stream: UnixStream) -> std::io::Result<Self> {
-        Self::spawn_mode(stream,false)
+        Self::spawn_mode(stream,false,None)
     }
 
     pub fn spawn_direct(stream:UnixStream)->std::io::Result<Self> {
-        Self::spawn_mode(stream,true)
+        Self::spawn_mode(stream,true,None)
     }
 
-    fn spawn_mode(mut stream:UnixStream,direct:bool)->std::io::Result<Self> {
+    // Only the admitted disposable single-head refresh fixture has an
+    // ordinary B2 ACK deliberately parked across an actual 50-second
+    // confirmation window. This does not change any presentation policy.
+    pub fn spawn_refresh_expiry_direct(stream:UnixStream)->std::io::Result<Self> {
+        Self::spawn_mode(stream,true,Some(
+            crate::native_mode_preview::MODE_CONFIRMATION_WINDOW+std::time::Duration::from_secs(8)))
+    }
+
+    fn spawn_mode(mut stream:UnixStream,direct:bool,refresh_hold:Option<std::time::Duration>)->std::io::Result<Self> {
+        let normal_read_timeout=if refresh_hold.is_some() {
+            Some(stream.read_timeout()?.ok_or_else(||
+                std::io::Error::other("refresh transport requires a bounded ordinary ACK read"))?)
+        }else{None};
         // If duplicating the FD fails, do NOT start a worker that cannot be
         // interrupted safely during libseat/VT cleanup.
         let shutdown = stream.try_clone()?;
@@ -250,8 +291,21 @@ impl ContinuousKmsWorker {
         let poisoned = Arc::new(AtomicBool::new(false));
         let worker_poisoned = Arc::clone(&poisoned);
         let worker = thread::spawn(move || {
+            // Consume only once in this worker's original presentation
+            // epoch. A later sequence 2 in a reused epoch is not a hold.
+            let mut first_ticket=None;
+            let mut refresh_hold=refresh_hold;
             while let Ok(job) = jobs.recv() {
-                let status = if direct && job.pixels.is_empty() {
+                let first_ticket=*first_ticket.get_or_insert(job.planned.ticket);
+                let hold=if direct && job.pixels.is_empty() && first_ticket.sequence==1 &&
+                    job.planned.ticket.epoch==first_ticket.epoch && job.planned.ticket.sequence==2 {
+                    refresh_hold.take()
+                }else{None};
+                let status = if let Some(hold)=hold {
+                    let status=transfer_refresh_hold(&mut stream,&job,hold);
+                    let reset=stream.set_read_timeout(normal_read_timeout).map_err(|error|error.to_string());
+                    status.and(reset)
+                } else if direct && job.pixels.is_empty() {
                     transfer_direct(&mut stream,&job)
                 } else {
                     transfer(&mut stream,&job)
@@ -382,6 +436,72 @@ mod tests {
         peer.read_exact(&mut header).unwrap();
         peer.write_all(&ack(frame,0)).unwrap();
         assert!(result_for(&worker).status.is_err());
+    }
+
+    #[test]
+    fn refresh_worker_has_one_b2_hold_and_restores_ordinary_timeout() {
+        let (client,mut peer)=UnixStream::pair().unwrap();
+        let normal=Duration::from_millis(100);
+        client.set_read_timeout(Some(normal)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let inspect=client.try_clone().unwrap();
+        let worker=ContinuousKmsWorker::spawn_mode(client,true,Some(Duration::from_secs(1))).unwrap();
+        let mut header=[0u8;HEADER_BYTES];
+        for sequence in 1..=3 {
+            let frame=plan(7,sequence,100+sequence);
+            worker.submit(ContinuousKmsJob{planned:frame,pixels:Vec::new()}).unwrap();
+            peer.read_exact(&mut header).unwrap();
+            assert_eq!(&header[..4],b"MLG1");
+            if sequence==2 {
+                thread::sleep(normal*2);
+                assert!(worker.try_result().unwrap().is_none(),"parked B2 inherited ordinary transport timeout");
+            } else {
+                assert_eq!(inspect.read_timeout().unwrap(),Some(normal));
+            }
+            peer.write_all(&ack(frame,0)).unwrap();
+            let receipt=result_for(&worker);
+            assert_eq!(receipt.planned,frame);
+            assert!(receipt.status.is_ok());
+            assert_eq!(inspect.read_timeout().unwrap(),Some(normal));
+        }
+    }
+
+    #[test]
+    fn refresh_hold_never_accepts_a_wrong_or_partial_ack() {
+        for partial in [false,true] {
+            let (client,mut peer)=UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let worker=ContinuousKmsWorker::spawn_mode(client,true,Some(Duration::from_millis(350))).unwrap();
+            let mut header=[0u8;HEADER_BYTES];
+            let first=plan(7,1,1);
+            worker.submit(ContinuousKmsJob{planned:first,pixels:Vec::new()}).unwrap();
+            peer.read_exact(&mut header).unwrap();
+            peer.write_all(&ack(first,0)).unwrap();
+            assert!(result_for(&worker).status.is_ok());
+            let second=plan(7,2,2);
+            worker.submit(ContinuousKmsJob{planned:second,pixels:Vec::new()}).unwrap();
+            peer.read_exact(&mut header).unwrap();
+            if partial {
+                let proof=ack(second,0);
+                peer.write_all(&proof[..1]).unwrap();
+                // Another fragment near the total bound cannot renew it.
+                thread::sleep(Duration::from_millis(175));
+                peer.write_all(&proof[1..2]).unwrap();
+            }else{
+                peer.write_all(&ack(first,0)).unwrap();
+            }
+            let receipt=result_for(&worker);
+            assert_eq!(receipt.planned,second);
+            assert!(receipt.status.is_err());
+            assert!(worker.submit(ContinuousKmsJob{planned:plan(7,3,3),pixels:Vec::new()}).is_err());
+        }
+    }
+
+    #[test]
+    fn refresh_transport_rejects_an_unbounded_baseline_socket() {
+        let (client,_peer)=UnixStream::pair().unwrap();
+        assert!(ContinuousKmsWorker::spawn_refresh_expiry_direct(client).is_err());
     }
 
     #[test]

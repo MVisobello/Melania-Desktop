@@ -6827,7 +6827,12 @@ fn stage_embedded_kms(
     expect_shm_replay:bool,
     mode_receipts:Option<melania_native::native_mode_preview::QemuModeReceiptSender>,
     sleep_restore:Option<QemuSleepRestoreProof>,
+    refresh_expiry:bool,
 )->Result<StagedEmbeddedKms,Box<dyn Error>> {
+    if refresh_expiry && (!direct_gpu || hold_second_vt_ack || expect_shm_replay ||
+        mode_receipts.is_none() || sleep_restore.is_some()) {
+        return Err("refresh ACK transport only available to the isolated retained direct fixture".into());
+    }
     let presenter_fd=owner.duplicate_live_fd()?;
     let (sender,receiver)=UnixStream::pair()?;
     sender.set_read_timeout(Some(Duration::from_secs(if hold_second_vt_ack {16} else {8})))?;
@@ -6836,7 +6841,9 @@ fn stage_embedded_kms(
     let card=std::fs::File::from(presenter_fd);
     if direct_gpu {
         let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
-        let worker=ContinuousKmsWorker::spawn_direct(sender)?;
+        let worker=if refresh_expiry {
+            ContinuousKmsWorker::spawn_refresh_expiry_direct(sender)?
+        }else{ContinuousKmsWorker::spawn_direct(sender)?};
         let worker_recovery=recovery.clone();
         let presenter=thread.spawn(move || {
             qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay,mode_receipts,sleep_restore)
@@ -9068,7 +9075,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             multi_head_ready=Some(ready);
             staged
         } else {
-            stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore)?
+            stage_embedded_kms(owner,direct_gpu,&recovery,pending_vt_loss,false,mode_receipts,sleep_restore,refresh_expiry)?
         };
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
@@ -9814,7 +9821,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         return Err("pending VT client buffer cannot be safely resubmitted".into());
                     }
                 }
-                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None,None)?;
+                let staged=stage_embedded_kms(&owner,direct_shm_vt,&recovery,false,direct_shm_vt,None,None,false)?;
                 state.continuous_worker=Some(staged.worker);
                 state.direct_gpu_sender=staged.gpu_sender;
                 integrated_thread=Some(staged.presenter);
