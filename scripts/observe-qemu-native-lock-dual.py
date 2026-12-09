@@ -24,7 +24,7 @@ def read(serial):
     if len(b)>4*1024*1024:
         raise RuntimeError("unbounded dual serial")
     lines=b[:b.rfind(b"\n")+1].decode("ascii","replace").splitlines()
-    dual_pam=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")=="dual-pam"
+    dual_pam=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN") in ("dual-pam","dual-pam-replay")
     if any(x.startswith((D+"FAIL=","MELANIA_LOCK_ROLE_VM_FAIL=","MELANIA_NATIVE_ORDINARY_PAM_"))
            or (not dual_pam and x.startswith(D+"PAM_"))
            or "Kernel panic" in x for x in lines):
@@ -66,10 +66,10 @@ def exact_pair(lines,phase,challenge,previous=None):
             raise RuntimeError("wrong dimensions or unchanged dual front")
     marker(lines,found[0][0],found[1][0],challenge)
     if previous is not None:
-        if phase=="black":
+        if phase in ("black","restored"):
             if any(h[:4]!=old[:4] or h[4]!=old[5] or h[5] in {p[5] for p in previous}
                    for h,old in zip(pair,previous)):
-                raise RuntimeError("black cohort did not replace exact visible fronts")
+                raise RuntimeError("paired cohort did not replace exact predecessor fronts")
         elif pair!=previous:
             raise RuntimeError("held dual cohort changed after LOCKED")
     return pair
@@ -110,6 +110,9 @@ def capture(qmp,report,phase,pair,notes=False):
             elapsed_ms=int((time.monotonic()-started)*1000)
             print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_PRELOCK_QMP_READ head={head} elapsed_ms={elapsed_ms} bytes={len(data)}",flush=True)
             require_notes_window(data,head)
+        elif phase=="restored":
+            if data!=(report/f"dual-visible-{head}.ppm").read_bytes():
+                raise RuntimeError(f"restored original Notes pixels differ on head {head}")
         elif phase=="visible":
             w,h=SIZES[head]
             if data!=f"P6\n{w} {h}\n255\n".encode()+bytes(COLORS[head])*(w*h):
@@ -120,10 +123,11 @@ def capture(qmp,report,phase,pair,notes=False):
 
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
-    auth=plan=="dual-pam"
-    notes=plan in ("dual-owned","dual-pam")
+    replay=plan=="dual-pam-replay"
+    auth=plan in ("dual-pam","dual-pam-replay")
+    notes=plan in ("dual-owned","dual-pam","dual-pam-replay")
     if os.environ.get("MELANIA_QEMU_NATIVE_VM")!="YES_DISPOSABLE_QEMU" or \
-       plan not in ("dual-held","dual-owned","dual-pam"):
+       plan not in ("dual-held","dual-owned","dual-pam","dual-pam-replay"):
         raise RuntimeError("dual fixture not selected")
     owner=qmp.parent.stat()
     if qmp.parent!=barrier.parent or qmp==barrier or owner.st_uid!=os.getuid() or stat.S_IMODE(owner.st_mode)!=0o700:
@@ -143,6 +147,7 @@ def run(qmp,barrier,serial,report):
         "pam-staged":"PAM_ACCEPTED_NO_RELEASE=true",
     }
     if auth:phases.extend(auth_stages)
+    if replay:phases.extend(("restored","rollback"))
     for phase in phases:
         gate=re.compile(rf"{D}AWAITING phase={phase} nonce=([0-9a-f]{{32}})")
         ready,lines=wait(serial,gate,end)
@@ -180,14 +185,34 @@ def run(qmp,barrier,serial,report):
         if phase in auth_stages:
             predecessor={"pam-denied":"input","pam-poison":"pam-denied","pam-staged":"pam-poison"}[phase]
             marker(lines, reaped, dropped, D+f"RECEIVED={predecessor}", D+auth_stages[phase], ready[0])
+        if phase=="restored":
+            events=[x for x in lines if re.fullmatch(D+r"RESTORE_ATOMIC_CRTC_EVENTS=\d+,\d+",x)]
+            if len(events)!=1:raise RuntimeError("missing actual paired atomic DRM event receipt")
+            marker(lines,D+"PAM_ACCEPTED_NO_RELEASE=true",D+"RECEIVED=pam-staged",events[0],ready[0])
+        elif phase=="rollback":
+            marker(lines,D+"RECEIVED=restored",D+"RESTORE_ALLOW_EXACT_UNMAP=true",
+                   D+"RESTORE_EXACT_UNMAP=true",D+"RESTORE_BLACK_ROLLBACK_EXACT=true",ready[0])
         nonce=bytes.fromhex(ready[1])
         if nonce==bytes(16) or nonce in nonce_set:
             raise RuntimeError("zero or repeated dual challenge")
         nonce_set.add(nonce)
-        capture(qmp,report,phase,pair,notes=notes)
-        lines=read(serial)
-        if exact_pair(lines,phase,ready[0],previous)!=pair or D+f"RECEIVED={phase}" in lines:
-            raise RuntimeError("dual capture changed before the independent pair echo")
+        try:
+            capture(qmp,report,phase,pair,notes=notes)
+            lines=read(serial)
+            if exact_pair(lines,phase,ready[0],previous)!=pair or D+f"RECEIVED={phase}" in lines:
+                raise RuntimeError("dual capture changed before the independent pair echo")
+        except (OSError,ValueError,RuntimeError):
+            if phase=="restored":
+                # Never echo mismatched pixels. Before terminating QEMU,
+                # give the unchanged guest deadline a chance to expire and
+                # observe its real atomic black rollback independently.
+                fault_gate=re.compile(rf"{D}AWAITING phase=rollback nonce=([0-9a-f]{{32}})")
+                fault,latest=wait(serial,fault_gate,time.monotonic()+5)
+                fault_pair=exact_pair(latest,"rollback",fault[0],black)
+                marker(latest,D+"RESTORE_BLACK_ROLLBACK_EXACT=true",fault[0])
+                capture(qmp,report,"fault-rollback",fault_pair)
+                print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_FAULT_BLACK_ROLLBACK=true",flush=True)
+            raise
         if phase in ("visible","black") and any(k in lines for k in (published,exited)):
             raise RuntimeError("LOCKED reported before BOTH black captures")
         # Only this packet certifies both independent captures for this phase.
@@ -217,7 +242,13 @@ def run(qmp,barrier,serial,report):
     marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",D+"RECEIVED=dead",
            D+"INPUT_ARMED=true",dropped,D+"RECEIVED=input","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     marker(lines,published,exited,reaped)
-    if auth:
+    if replay:
+        unmap=re.compile("MELANIA_LOCK_ROLE_VM_DUAL_REPLAY_EXACT_APP_UNMAP=true")
+        _,lines=wait(serial,unmap,end)
+        marker(lines,D+"RECEIVED=pam-staged",D+"RECEIVED=restored",D+"RESTORE_EXACT_UNMAP=true",
+               D+"RECEIVED=rollback",D+"REPLAY_PASS=true","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
+        marker(lines,D+"RESTORE_ALLOW_EXACT_UNMAP=true",unmap.pattern)
+    elif auth:
         marker(lines,D+"RECEIVED=pam-staged",D+"PAM_HELD_NO_RESTORE=true",
                "MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     if any(k in lines for k in ("MELANIA_NATIVE_SESSION_READY=true",W+"CLIENT_REFUSED=true")):
@@ -226,7 +257,8 @@ def run(qmp,barrier,serial,report):
     QMP.qmp(qmp,"quit")
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
-    if auth:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PAM_HELD_PASS=true",flush=True)
+    if replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)
+    elif auth:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PAM_HELD_PASS=true",flush=True)
 
 
 if __name__=="__main__":

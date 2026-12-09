@@ -5,6 +5,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import signal
 import stat
 import subprocess as sp
 import sys
@@ -45,7 +46,7 @@ def wait_for_socket(log):
 
 def verify_guest(card_name):
     if (os.getuid()!=0 or os.environ.get("MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST")!=OPT
-            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam")
+            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay")
             or Path("/sys/class/tty/tty0/active").read_text().strip()!="tty1"
             or not any(marker in (Path("/sys/class/dmi/id/sys_vendor").read_text()+
                                   Path("/sys/class/dmi/id/product_name").read_text())
@@ -67,7 +68,8 @@ def run(card_name):
     plan=(PAYLOAD/"plan").read_text().strip()
     restore=plan in ("restore","restore-input")
     scoped=plan=="restore-input"
-    dual=plan=="dual-pam"
+    dual=plan in ("dual-pam","dual-pam-replay")
+    replay=plan=="dual-pam-replay"
 
     if os.path.lexists(HELPER) or os.path.lexists(PROFILE):
         raise RuntimeError("not overwriting an existing PAM configuration")
@@ -116,11 +118,13 @@ def run(card_name):
                 cache.mkdir(mode=0o700)
                 os.chown(cache,account.pw_uid,account.pw_gid)
                 stdout,stderr=(receipt_dir/f"dual-notes-{i}.stdout",receipt_dir/f"dual-notes-{i}.stderr")
+                app_env=dict(base,XDG_CACHE_HOME=str(cache),MELANIA_QEMU_ORDINARY_NOTES_APP=OPT)
+                if replay:app_env["MELANIA_QEMU_ORDINARY_NOTES_APP_REPLAY"]=OPT
                 with stdout.open("xb") as out, stderr.open("xb") as err:
                     app=sp.Popen([*launch,str(PAYLOAD/"notes"),str(notes_target),
                                   *(["secondary-qemu-optics"] if i==1 else [])],
                                  stdin=sp.DEVNULL,stdout=out,stderr=err,
-                                 env=dict(base,XDG_CACHE_HOME=str(cache),MELANIA_QEMU_ORDINARY_NOTES_APP=OPT))
+                                 env=app_env)
                 dual_notes.append((app,stdout,stderr))
                 children.append(app)
         if restore:
@@ -154,6 +158,7 @@ def run(card_name):
                 server_env.update(MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL=OPT,
                                   MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_PAM=OPT,
                                   MELANIA_NATIVE_QEMU_ORDINARY_DUAL_NOTES_PIDS=",".join(str(app.pid) for app,_,_ in dual_notes))
+                if replay:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY"]=OPT
             if notes is not None:
                 server_env["MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID"]=str(notes.pid)
             if scoped:
@@ -248,6 +253,30 @@ def run(card_name):
                 time.sleep(.025)
             else:
                 raise RuntimeError("dual PAM Notes callback deadline elapsed")
+        if replay:
+            allow="MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ALLOW_EXACT_UNMAP=true"
+            t=time.monotonic()+28
+            while allow not in log.read_text().splitlines():
+                if server.poll() is not None or time.monotonic()>=t:
+                    raise RuntimeError("never saw exact replay optical witness")
+                time.sleep(.025)
+            app,stdout,stderr=dual_notes[1]
+            if app.poll() is not None or dual_notes[0][0].poll() is not None:
+                raise RuntimeError("original dual replay client exited before unmap canary")
+            app.send_signal(signal.SIGUSR1)
+            t=time.monotonic()+2
+            wanted=exact+b"MELANIA_ORDINARY_NOTES_EXACT_UNMAP_ROUNDTRIP=true\n"
+            while time.monotonic()<t:
+                with stdout.open("rb") as out,stderr.open("rb") as err:
+                    got=out.read(len(wanted)+1)
+                    if err.read(1) or app.poll() is not None or not wanted.startswith(got):
+                        raise RuntimeError("second original Notes exact unmap failed")
+                if got==wanted:
+                    print("MELANIA_LOCK_ROLE_VM_DUAL_REPLAY_EXACT_APP_UNMAP=true",flush=True)
+                    break
+                time.sleep(.025)
+            else:
+                raise RuntimeError("second original Notes missed its unmap roundtrip")
         if scoped:
             wait_notes(b"MELANIA_ORDINARY_NOTES_EXACT_FOCUS_CLICK_F9=1,2,2",35)
         # The host QMP watchdog quits the disposable VM while black is

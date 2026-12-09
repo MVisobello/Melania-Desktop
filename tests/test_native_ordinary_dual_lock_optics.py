@@ -30,8 +30,9 @@ class OrdinaryDualHost(unittest.TestCase):
                 "MELANIA_NATIVE_ORDINARY_DUAL_PUBLISHED=true", "while !watched.load(",
                 "pump(state,display,events,Duration::from_millis(12),true,verify)?;",
                 "gate.locker_died(")
-        positions=[dual.index(stage) for stage in stages]
-        self.assertEqual(positions, sorted(set(positions)))
+        start=0
+        for stage in stages:
+            start=dual.index(stage,start)+len(stage)
         self.assertEqual(dual.count("locker.lock()"),1)
         locker=(ROOT/"melania-native/src/bin/qemu-lock-wire-client.rs").read_text()
         self.assertRegex(locker,r"if s\.locked\{break;\}[\s\S]*?"
@@ -130,6 +131,26 @@ if confirm_dual_notes_clients; then exit 92; fi
                     D.read(serial)
             with patch.dict(D.os.environ,{"MELANIA_LOCK_ROLE_VM_PLAN":"dual-pam"}):
                 self.assertEqual(D.read(serial),[D.D+"PAM_ACCEPTED_NO_RELEASE=true"])
+
+    def test_authenticated_replay_refuses_one_head_mismatch_and_actually_restores_black(self):
+        native=(ROOT/"melania-native/src/native_gbm_ordinary_dual.rs").read_text()
+        attempt=native.index("let result=(||->Result<(),Box<dyn Error>>")
+        submit=native.index("commit_pair(card,master,&front_set,&timings,black,restored,Some(deadline))",attempt)
+        rollback=native.index("commit_pair(card,master,&front_set,&timings,restored,black,None)",submit)
+        report=native.index("result?;",rollback)
+        self.assertLess(submit,rollback)
+        self.assertLess(rollback,report)
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            images=[b"original head zero",b"original head one"]
+            for head,data in enumerate(images):
+                (p/f"dual-visible-{head}.ppm").write_bytes(data)
+            def qmp(_,cmd,arg):
+                self.assertEqual(cmd,"screendump")
+                Path(arg["filename"]).write_bytes(images[arg["head"]] if arg["head"]==0 else images[0])
+            with patch.object(D.QMP,"qmp",side_effect=qmp):
+                with self.assertRaisesRegex(RuntimeError,"head 1"):
+                    D.capture(p/"qmp",p,"restored",[(0,),(1,)],notes=True)
 
     def test_needs_both_unique_complete_routes(self):
         visible=stage("visible")

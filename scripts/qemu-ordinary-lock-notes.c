@@ -5,6 +5,9 @@
 #include <cairo.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <signal.h>
+#include <poll.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -201,10 +204,20 @@ static void presented(void *p,struct wl_callback *cb,uint32_t now) {
 }
 static const struct wl_callback_listener frame_listener={.done=presented};
 
+static volatile sig_atomic_t unmap_requested;
+static void request_original_unmap(int sig) {(void)sig;unmap_requested=1;}
+
 int main(int argc,char **argv) {
     bool secondary=argc==3 && strcmp(argv[2],"secondary-qemu-optics")==0;
     if((argc!=2 && !secondary) || !getenv("MELANIA_QEMU_ORDINARY_NOTES_APP") ||
        strcmp(getenv("MELANIA_QEMU_ORDINARY_NOTES_APP"),"YES_DISPOSABLE_QEMU")!=0) return 78;
+    const char *mode=getenv("MELANIA_QEMU_ORDINARY_NOTES_APP_REPLAY");
+    bool replay=mode && strcmp(mode,"YES_DISPOSABLE_QEMU")==0;
+    if(mode && !replay) return 78;
+    if(replay && secondary) {
+        struct sigaction sa={.sa_handler=request_original_unmap};
+        if(sigemptyset(&sa.sa_mask)!=0 || sigaction(SIGUSR1,&sa,NULL)!=0) return 1;
+    }
     char name[64]={0};
     for(int i=0;i<200 && name[0]==0;i++) {
         FILE *source=fopen(argv[1],"r");
@@ -249,7 +262,29 @@ int main(int argc,char **argv) {
     close(fd);
     if(wl_display_flush(display)<0) return 1;
     // Keep the original application role alive for the restored frame.
-    while(!app.closed && !app.failed && wl_display_dispatch(display)>=0) {}
+    bool unmapped=false;
+    while(!app.closed && !app.failed) {
+        if(!replay || !secondary) {
+            if(wl_display_dispatch(display)<0) break;
+            continue;
+        }
+        if(unmap_requested) {
+            if(unmapped || !app.done) {input_fault(&app);break;}
+            unmap_requested=0;
+            wl_surface_attach(app.surface,NULL,0,0);
+            wl_surface_commit(app.surface);
+            if(wl_display_roundtrip(display)<0) break;
+            unmapped=true;
+            puts("MELANIA_ORDINARY_NOTES_EXACT_UNMAP_ROUNDTRIP=true");
+            fflush(stdout);
+        }
+        if(wl_display_dispatch_pending(display)<0) break;
+        struct pollfd ev={.fd=wl_display_get_fd(display),.events=POLLIN};
+        int result=poll(&ev,1,25);
+        if(result<0 && errno==EINTR) continue;
+        if(result<0 || (ev.revents&(POLLERR|POLLHUP|POLLNVAL))) break;
+        if(result>0 && wl_display_dispatch(display)<0) break;
+    }
     if(!app.closed) fprintf(stderr,"MELANIA_ORDINARY_NOTES_DISPATCH_ERROR=true\n");
     munmap(pixels,BYTES);
     return app.done && app.closed?0:1;

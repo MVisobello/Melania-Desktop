@@ -5,11 +5,12 @@ use super::*;
 use super::qemu_ordinary_lock_echo::EchoChannel;
 use super::qemu_ordinary_lock_gate::{Front,OrdinaryLock};
 use super::qemu_ordinary_dual_pam_plan::{Current,DualPamPlan};
+use super::qemu_ordinary_dual_restore_evidence::{Desktop,DualRestoreEvidence};
 use super::qemu_ordinary_lock_pam::{credentials,await_receipt};
 use melania_native::native_wake_auth::{Password,ScopedAuthSupervisor};
 use std::num::NonZeroU64;
 use super::qemu_ordinary_lock_role_optics::fresh_nonce;
-use melania_native::native_gbm_scanout::{OrdinaryDualHead,qemu_ordinary_dual_optics};
+use melania_native::native_gbm_scanout::{OrdinaryDualHead,OrdinaryDualPhase,qemu_ordinary_dual_optics};
 
 fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant,
     verify:&dyn Fn()->Result<(),Box<dyn Error>>)->Result<[u8;16],Box<dyn Error>> {
@@ -31,7 +32,7 @@ fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant
 }
 
 pub(super) fn observe(
-    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,dual_pam:bool,
+    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,dual_pam:bool,replay:bool,
     state:&mut BridgeState,display:&mut Display<BridgeState>,events:&mut calloop::EventLoop<'_,BridgeState>,
     mut desktop_admission:Option<(&ListeningSocket,&mut DisplayHandle)>,
 )->Result<(),Box<dyn Error>> {
@@ -91,6 +92,9 @@ pub(super) fn observe(
     let arranging=Instant::now();
     let published=std::cell::Cell::new(false);
     let (mut proof,mut pre_nonce)=(None,None);
+    let (mut visible_pair,mut black_pair,mut grant,mut replay_proof)=(None,None,None,None);
+    let mut replay_nonces=Vec::new();
+    let generation=NonZeroU64::new(3).unwrap();
     let pump=|state:&mut BridgeState,display:&mut Display<BridgeState>,
         events:&mut calloop::EventLoop<'_,BridgeState>,wait:Duration,require_blocked:bool,
         verify:&dyn Fn()->Result<(),Box<dyn Error>>|->Result<(),Box<dyn Error>> {
@@ -108,11 +112,68 @@ pub(super) fn observe(
         Ok(())
     };
     let notes_pixels=notes.as_ref().map(|pair|[pair[0].2.as_ref(),pair[1].2.as_ref()]);
-    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,&mut |black,heads,verify|{
-        if !notes_live() {return Err("dual Notes original role vanished".into());}
+    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,replay,&mut |phase,heads,verify|{
+        if !matches!(phase,OrdinaryDualPhase::RolledBack) && !notes_live() {
+            return Err("dual Notes original role vanished".into());
+        }
         let fronts=heads.map(|h|Front{connector:h.connector,encoder:h.encoder,crtc:h.crtc,
             fb:h.fb,timing:(h.mode,h.position)});
-        if !black {
+        if matches!(phase,OrdinaryDualPhase::RestorePrepared(_)|OrdinaryDualPhase::Restored(_)) {
+            let (prepared_at,deadline)=grant.ok_or("no actual accepted dual scoped PAM grant")?;
+            let pair=notes.as_ref().ok_or("no original retained dual Notes identities")?;
+            let desktop=std::array::from_fn(|i|Desktop{front:fronts[i],source_epoch:pair[i].3,generation});
+            let black=black_pair.ok_or("no original held dual black receipt")?;
+            verify()?;
+            match phase {
+                OrdinaryDualPhase::RestorePrepared(by) if by==deadline=>{
+                    let visible=visible_pair.ok_or("no initial original dual images")?;
+                    if replay_proof.is_some() {return Err("replayed dual restoration plan".into());}
+                    replay_proof=DualRestoreEvidence::plan(lease,visible,black,desktop,prepared_at,deadline);
+                    if replay_proof.is_none() {return Err("fresh paired dual restoration planning rejected".into());}
+                    return Ok(None);
+                }
+                OrdinaryDualPhase::Restored(by) if by==deadline=>{
+                    let plan=replay_proof.as_mut().ok_or("no fresh dual restoration plan")?;
+                    let now=Instant::now();
+                    if !(0..2).all(|i|plan.record_readback(lease,now,black[i],desktop[i])) {
+                        return Err("dual atomic replay received foreign or late readback".into());
+                    }
+                    let nonce=fresh_nonce(&replay_nonces)?;
+                    if !plan.arm_pair_capture(lease,Instant::now(),fronts,nonce,&replay_nonces) {
+                        return Err("dual replay optical challenge lacks both fresh front receipts".into());
+                    }
+                    let echo=challenge("restored",heads,nonce,deadline,verify)?;
+                    pump(state,display,events,Duration::ZERO,true,verify)?;
+                    if !plan.observe_pair(lease,Instant::now(),fronts,echo) {
+                        return Err("incorrect or expired original paired restored optics".into());
+                    }
+                    replay_nonces.push(echo);
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_OPTICAL_REMAINING_MS={}",
+                        deadline.saturating_duration_since(Instant::now()).as_millis());
+                    state.ordinary_dual_replay_unmap=Some((pair[1].0.wl_surface().clone(),false));
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ALLOW_EXACT_UNMAP=true");
+                    std::io::stdout().flush()?;
+                    let end=Instant::now()+Duration::from_secs(3);
+                    while !state.ordinary_dual_replay_unmap.as_ref().is_some_and(|(_,seen)|*seen) {
+                        if Instant::now()>=end {return Err("original second Notes did not unmap".into());}
+                        pump(state,display,events,Duration::from_millis(12),true,verify)?;
+                    }
+                    state.ordinary_dual_replay_unmap=None;
+                    if state.blocked_keys!=2||state.blocked_buttons!=2 {return Err("unplanned input during dual replay".into());}
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_EXACT_UNMAP=true");
+                    return Ok(None);
+                }
+                _=>return Err("foreign or unordered dual PAM restore phase".into()),
+            }
+        }
+        if phase==OrdinaryDualPhase::RolledBack {
+            state.ordinary_dual_replay_unmap=None;
+            let nonce=fresh_nonce(&replay_nonces)?;
+            challenge("rollback",heads,nonce,Instant::now()+Duration::from_secs(5),verify)?;
+            verify()?;
+            return Ok(None);
+        }
+        if phase==OrdinaryDualPhase::Visible {
             if proof.is_some() {return Err("duplicate dual visible phase".into());}
             let nonce=fresh_nonce(&[])?;
             let cold=wire.is_none();
@@ -168,7 +229,8 @@ pub(super) fn observe(
             let (_,peer,_,_,requested,_)=wire.as_ref().ok_or("missing trusted dual locker after preparation")?;
             proof=OrdinaryLock::begin(lease,peer.clone(),&fronts,*requested);
             pre_nonce=Some(nonce);
-            return Ok(());
+            visible_pair=Some(fronts);
+            return Ok(None);
         }
         let gate=proof.as_mut().ok_or("missing complete dual visible proof")?;
         let (lock,peer,watched,role,requested,deadline)=wire.as_ref().ok_or("missing exact black locker")?;
@@ -277,6 +339,10 @@ pub(super) fn observe(
                             return Err("correct dual PAM result was not scoped to both original black heads".into());
                         }
                         // No compositor restore or input capability is produced here.
+                        if replay {
+                            let now=Instant::now();
+                            grant=Some((now,now+Duration::from_secs(2)));
+                        }
                         println!("MELANIA_NATIVE_ORDINARY_DUAL_PAM_ACCEPTED_NO_RELEASE=true");
                     }
                     _=>return Err("wrong dual PAM credential was accepted".into()),
@@ -291,11 +357,16 @@ pub(super) fn observe(
                     return Err("dual PAM changed the current black fronts or protected input".into());
                 }
             }
+            if replay {
+                replay_nonces=history;
+                black_pair=Some(fronts);
+                return Ok(Some(grant.ok_or("missing current bounded dual PAM stage")?.1));
+            }
             println!("MELANIA_NATIVE_ORDINARY_DUAL_PAM_HELD_NO_RESTORE=true");
         }
         println!("MELANIA_NATIVE_SESSION_READY=false");
         println!("MELANIA_NATIVE_ORDINARY_DUAL_PASS=true");
         std::io::stdout().flush()?;
-        Ok(())
+        Ok(None)
     })
 }

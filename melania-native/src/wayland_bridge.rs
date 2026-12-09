@@ -95,6 +95,8 @@ mod qemu_ordinary_lock_gate;
 mod qemu_ordinary_dual_bridge;
 #[path="qemu_ordinary_dual_pam_plan.rs"]
 mod qemu_ordinary_dual_pam_plan;
+#[path="qemu_ordinary_dual_restore_evidence.rs"]
+mod qemu_ordinary_dual_restore_evidence;
 #[path="qemu_ordinary_lock_pam.rs"]
 mod qemu_ordinary_lock_pam;
 #[path="qemu_ordinary_notes_input.rs"]
@@ -589,6 +591,7 @@ struct BridgeState {
     lock_wire_manager:Option<SessionLockManagerState>,
     ordinary_notes:Option<OrdinaryNotes>,
     ordinary_dual_notes:Option<[OrdinaryNotes;2]>,
+    ordinary_dual_replay_unmap:Option<(WlSurface,bool)>,
     // Present only between verified optical restore and the one-target
     // input receipt. Normal locked routing never uses this private queue.
     ordinary_notes_input:Option<Vec<(String,qemu_ordinary_notes_input::Sample)>>,
@@ -4023,6 +4026,14 @@ impl CompositorHandler for BridgeState {
                 (attrs.buffer.take(),std::mem::take(&mut attrs.frame_callbacks))
             });
             if assignment.is_none() && callbacks.is_empty() {return;}
+            if matches!(&assignment,Some(BufferAssignment::Removed)) && callbacks.is_empty() &&
+                self.lock_input.input_blocked() && notes.dual_head==Some(1) {
+                if let Some((_,seen))=self.ordinary_dual_replay_unmap.as_mut().filter(|(role,done)|role==surface && !*done) {
+                    notes.pixels=None;
+                    *seen=true;
+                    return;
+                }
+            }
             if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
                 if !self.lock_input.input_blocked() && notes.pixels.is_none() && callbacks.len()==1 {
                     let source=with_buffer_contents(&buffer,|ptr,len,meta|{
@@ -8197,6 +8208,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     if lock_wire_dual_pam && ordinary_dual_notes.is_none() {
         return Err("dual ordinary PAM requires both exact original Notes processes".into());
     }
+    let lock_wire_dual_replay=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_dual_pam && ordinary_dual_notes.is_some()=>true,
+        _=>return Err("dual replay requires the same disposable authenticated original Notes pair".into()),
+    };
     let ordinary_notes_scoped_input=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_INPUT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if ordinary_notes.is_some() && lock_wire_pam=>true,
@@ -8414,7 +8430,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
         lock_input:Default::default(),blocked_keys:0,blocked_buttons:0,
-        lock_wire_manager,ordinary_notes,ordinary_dual_notes,ordinary_notes_input:None,lock_wire_pending:None,lock_wire_surface:None,
+        lock_wire_manager,ordinary_notes,ordinary_dual_notes,ordinary_dual_replay_unmap:None,ordinary_notes_input:None,lock_wire_pending:None,lock_wire_surface:None,
         lock_wire_optics,lock_wire_optical_commit:false,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
@@ -10085,7 +10101,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 let still_active=||session.is_active() && owner.verify_identity().is_ok();
                 if lock_wire_dual {
                     let verdict=qemu_ordinary_dual_bridge::observe(owner.duplicate_live_fd()?,
-                        &still_active,trusted_lock_pid.ok_or("missing dual trusted locker PID")?,lock_wire_dual_pam,
+                        &still_active,trusted_lock_pid.ok_or("missing dual trusted locker PID")?,lock_wire_dual_pam,lock_wire_dual_replay,
                         &mut state,&mut display,&mut events,dual_notes_ready.then_some((&listener,&mut handle)));
                     owner.release()?;
                     verdict?;

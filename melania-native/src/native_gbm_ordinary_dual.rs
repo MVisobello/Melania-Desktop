@@ -17,11 +17,18 @@ pub struct OrdinaryDualHead {
     pub position:(u32,u32),
 }
 
-pub type OrdinaryDualObserver<'a> = dyn FnMut(bool,[OrdinaryDualHead;2],
-    &dyn Fn()->Result<(),Box<dyn Error>>)->Result<(),Box<dyn Error>>+'a;
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum OrdinaryDualPhase {
+    Visible, Black,
+    RestorePrepared(Instant), Restored(Instant),
+    RolledBack,
+}
+
+pub type OrdinaryDualObserver<'a> = dyn FnMut(OrdinaryDualPhase,[OrdinaryDualHead;2],
+    &dyn Fn()->Result<(),Box<dyn Error>>)->Result<Option<Instant>,Box<dyn Error>>+'a;
 
 pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&Cell<bool>,
-    notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
+    notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
     let disposable=["/sys/class/dmi/id/sys_vendor","/sys/class/dmi/id/product_name"].iter()
         .filter_map(|path|std::fs::read_to_string(path).ok())
         .any(|s|["QEMU","Bochs"].iter().any(|tag|s.contains(tag)));
@@ -31,6 +38,10 @@ pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&
         std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return Err("ordinary dual optics requires its private disposable VT".into());
+    }
+    if replay && (notes.is_none() || unsafe{libc::getuid()}==0 ||
+        std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
+        return Err("dual atomic replay requires the isolated original nonroot Notes pair".into());
     }
     let card=DrmDeviceFd::new(DeviceFd::from(fd));
     let master=||->Result<(),Box<dyn Error>> {
@@ -45,7 +56,7 @@ pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&
         println!("MELANIA_NATIVE_ORDINARY_DUAL_TOPOLOGY_OBSERVATION_ERROR={error}");
     }
     crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
-        |_| render_dual(&card,&master,published,notes,observe))
+        |_| render_dual(&card,&master,published,notes,replay,observe))
 }
 
 fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
@@ -72,12 +83,12 @@ fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
 }
 
 fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
-    published:&Cell<bool>,notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,
+    published:&Cell<bool>,notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,
     observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
     master()?;
     let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
     if baseline.active.len()!=2 || timings.len()!=2 {return Err("need both active CRTCs".into());}
-    let footprint=baseline.active.iter().map(|r|u64::from(r.width)*u64::from(r.height)*8).sum::<u64>();
+    let footprint=baseline.active.iter().map(|r|u64::from(r.width)*u64::from(r.height)*if replay {12}else{8}).sum::<u64>();
     if footprint>64*1024*1024 {return Err("dual ordinary GBM footprint exceeds its budget".into());}
     let gbm=GbmDevice::new(card.clone())?;
     let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
@@ -110,7 +121,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
         rollback.push(Restore{card,original,connector:route.connector,original_encoder:route.original_encoder,
             submitted:false,restored:false,ownership_lost:false,persistent_master_fence:true,owned_fbs:ids});
     }
-    let egl=unsafe {EGLDisplay::new(gbm)}?;
+    let egl=unsafe {EGLDisplay::new(gbm.clone())}?;
     let mut renderer=unsafe {GlesRenderer::new(EGLContext::new(&egl)?)}?;
     let images=notes.map(|pair|->Result<_,Box<dyn Error>>{
         if pair.iter().any(|p|p.dimensions()!=(624,384)||!p.is_opaque()) ||
@@ -127,6 +138,8 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
         &baseline.active.iter().map(|route|route.crtc).collect::<Vec<_>>())
         .ok_or("invalid dual black inventory")?;
     let work=(||->Result<(),Box<dyn Error>> {
+        let mut restored_by=None;
+        let mut original_black=None;
         for generation in 1..=2 {
             let black=generation==2;
             let (mut wanted,mut tickets)=(Vec::new(),Vec::new());
@@ -209,8 +222,85 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 master()
             };
             verify()?;
-            observe(black,pair,&verify)?;
+            let response=observe(if black {OrdinaryDualPhase::Black} else {OrdinaryDualPhase::Visible},pair,&verify)?;
             verify()?;
+            if black && replay {
+                restored_by=response;
+                original_black=Some(pair);
+            } else if response.is_some() {
+                return Err("unexpected ordinary dual replay grant".into());
+            }
+        }
+        if replay {
+            let deadline=restored_by.ok_or("dual replay lacks bounded real PAM grant")?;
+            let black=original_black.ok_or("lost original paired black fronts")?;
+            let images=images.as_ref().ok_or("no retained original dual images")?;
+            println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_PREPARE_REMAINING_MS={}",
+                deadline.saturating_duration_since(Instant::now()).as_millis());
+            let mut targets=Vec::new();
+            for route in &front_set.active {
+                master()?;
+                if Instant::now()>=deadline {return Err("dual replay grant expired before offscreen paint".into());}
+                let head=named.iter().find(|(_,c)|*c==route.connector).ok_or("unknown replay QMP head")?.0 as usize;
+                let (w,h)=(i32::from(route.width),i32::from(route.height));
+                let mut b=allocator.create_buffer(w as u32,h as u32,Fourcc::Argb8888,&[Modifier::Linear])?;
+                let f=framebuffer_from_dmabuf(card,&gbm,&b,true,true)?;
+                if buffers.iter().any(|(id,_,_)|*id==*f.as_ref()) ||
+                    targets.iter().any(|(h,_)|*h==head) {return Err("dual replay target is not freshly owned".into());}
+                {
+                    let mut target=renderer.bind(&mut b)?;
+                    let mut draw=renderer.render(&mut target,(w,h).into(),Transform::Normal)?;
+                    draw.clear(Color32F::new(0.13,0.18,0.25,1.0),&[Rectangle::from_size((w,h).into())])?;
+                    let src=Rectangle::from_size((624.0,384.0).into());
+                    let dst=Rectangle::from_loc_and_size(((w-624)/2,(h-384)/2),(624,384));
+                    let local=Rectangle::from_size((624,384).into());
+                    draw.render_texture_from_to(&images[head],src,dst,&[local],&[],Transform::Normal,1.0,None,&[])?;
+                    draw.finish()?.wait()?;
+                    verify_blackout_pixels(&mut renderer,w,h,false)?;
+                }
+                targets.push((head,*f.as_ref()));
+                buffers.push((*f.as_ref(),b,f));
+            }
+            targets.sort_by_key(|(head,_)|*head);
+            let [(0,fb0),(1,fb1)]=targets.as_slice() else {return Err("missing distinct pair of replay targets".into());};
+            let ids=[*fb0,*fb1];
+            let restored=std::array::from_fn(|i|OrdinaryDualHead{previous_fb:black[i].fb,fb:u32::from(ids[i]),..black[i]});
+            let fence_black=||verify_pair(card,master,&front_set,&timings,black);
+            fence_black()?;
+            if observe(OrdinaryDualPhase::RestorePrepared(deadline),restored,&fence_black)?.is_some() {
+                return Err("unexpected authority while preparing dual replay".into());
+            }
+            if Instant::now()>=deadline {return Err("dual replay grant expired before atomic submit".into());}
+            let result=(||->Result<(),Box<dyn Error>> {
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ATOMIC_SUBMIT_REMAINING_MS={}",
+                    deadline.saturating_duration_since(Instant::now()).as_millis());
+                let receipt=commit_pair(card,master,&front_set,&timings,black,restored,Some(deadline))?;
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ATOMIC_CRTC_EVENTS={},{}",receipt[0],receipt[1]);
+                let fence=||verify_pair(card,master,&front_set,&timings,restored);
+                if observe(OrdinaryDualPhase::Restored(deadline),restored,&fence)?.is_some() {
+                    return Err("unexpected authority after dual replay".into());
+                }
+                fence()?;
+                Ok(())
+            })();
+            // No fallible operation after attempted presentation can bypass
+            // the paired black rollback on an exact still-owned route.
+            let rollback_result=commit_pair(card,master,&front_set,&timings,restored,black,None);
+            if let Err(error)=rollback_result {
+                eprintln!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_BLACK_ROLLBACK_FAILED={error}");
+                return Err("dual replay lost owned atomic black rollback".into());
+            }
+            println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_BLACK_ROLLBACK_EXACT=true");
+            let fence=||verify_pair(card,master,&front_set,&timings,black);
+            fence()?;
+            if observe(OrdinaryDualPhase::RolledBack,black,&fence)?.is_some() {
+                return Err("unexpected authority after dual black rollback".into());
+            }
+            result?;
+            println!("MELANIA_NATIVE_ORDINARY_DUAL_REPLAY_PASS=true");
+            println!("MELANIA_NATIVE_SESSION_READY=false");
+            println!("MELANIA_NATIVE_ORDINARY_DUAL_PASS=true");
+            std::io::stdout().flush()?;
         }
         Ok(())
     })();
@@ -228,4 +318,121 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
     }
     cleanup?;
     work
+}
+
+type Timing=crate::native_output_topology::ActiveOutputTiming<control::Mode>;
+type Topology=crate::native_output_topology::NativeOutputTopology;
+
+fn same_route(route:&crate::native_output_topology::ActiveOutputRoute,head:OrdinaryDualHead)->bool {
+    u32::from(route.connector)==head.connector && u32::from(route.original_encoder)==head.encoder &&
+    u32::from(route.crtc)==head.crtc && (route.width,route.height)==head.mode.size()
+}
+
+fn verify_pair(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
+    baseline:&Topology,timings:&[Timing],heads:[OrdinaryDualHead;2],
+)->Result<(),Box<dyn Error>> {
+    master()?;
+    let mut expected=baseline.clone();
+    if heads[0].head!=0 || heads[1].head!=1 ||
+       heads[0].crtc==heads[1].crtc || heads[0].connector==heads[1].connector ||
+       heads[0].encoder==heads[1].encoder || heads[0].fb==heads[1].fb {
+        return Err("duplicate or unordered paired KMS restore target".into());
+    }
+    for h in heads {
+        let route=expected.active.iter_mut().find(|r|same_route(r,h)).ok_or("unknown dual paired route")?;
+        if !timings.iter().any(|t|t.crtc==route.crtc && t.mode==h.mode && t.position==h.position) {
+            return Err("dual paired route lacks exact kernel timing".into());
+        }
+        route.original_fb=control::from_u32(h.fb).ok_or("invalid owned dual front")?;
+    }
+    let (observed,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    verify_unchanged_scanout_epoch(&expected,timings,&observed,&modes)?;
+    master()
+}
+
+/// The single submitting owner holds all old/new BOs and the original lease.
+/// At most one atomic request may change the fronts of these exact two CRTCs.
+/// Emergency rollback has no user-grant deadline, but cannot touch another
+/// lease/route or a foreign framebuffer even if one head already rolled back.
+fn commit_pair(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
+    baseline:&Topology,timings:&[Timing],from:[OrdinaryDualHead;2],to:[OrdinaryDualHead;2],
+    deadline:Option<Instant>,
+)->Result<[u32;2],Box<dyn Error>> {
+    use drm::control::{atomic::AtomicModeReq,AtomicCommitFlags,PlaneType,property};
+    use crate::native_atomic_output_test::get_property;
+    use crate::native_drm_flip::{DrmFlipEventRouter,wait_for_kms_page_flip_routed};
+    let guarded=||->Result<(),Box<dyn Error>>{
+        master()?;
+        if deadline.is_some_and(|time|Instant::now()>=time) {
+            return Err("expired bounded dual KMS replay".into());
+        }
+        Ok(())
+    };
+    guarded()?;
+    let (before,mode)=inspect_stable_active_outputs_with_timings(card)?;
+    let mut allowed=baseline.clone();
+    let mut request=AtomicModeReq::new();
+    let mut crtcs=Vec::new();
+    let planes=card.plane_handles()?;
+    if planes.is_empty()||planes.len()>128||to[0].fb==to[1].fb {
+        return Err("invalid distinct dual atomic target inventory".into());
+    }
+    for i in 0..2 {
+        let desired=to[i];
+        let old=from[i];
+        if old.head!=desired.head || old.fb==desired.fb {return Err("invalid simultaneous dual replacement".into());}
+        let live=before.active.iter().find(|r|same_route(r,desired)&&same_route(r,old))
+            .ok_or("atomic dual route changed before commit")?;
+        let target=allowed.active.iter_mut().find(|r|same_route(r,desired)).ok_or("foreign paired atomic route")?;
+        if (u32::from(live.original_fb)!=old.fb &&
+            !(deadline.is_none() && u32::from(live.original_fb)==desired.fb)) ||
+            !timings.iter().any(|m|m.crtc==live.crtc&&m.mode==desired.mode&&m.mode==old.mode&&
+                m.position==desired.position&&m.position==old.position) {
+            return Err("atomic dual receipt lost previous or original black framebuffer".into());
+        }
+        target.original_fb=live.original_fb;
+        let candidate=control::from_u32(desired.fb).ok_or("invalid new dual framebuffer")?;
+        if card.get_framebuffer(candidate)?.size()!=(u32::from(live.width),u32::from(live.height)) {
+            return Err("dual atomic framebuffer dimensions changed".into());
+        }
+        let mut match_plane=None;
+        for &p in &planes {
+            let info=card.get_plane(p)?;
+            if info.crtc()==Some(live.crtc) && info.framebuffer()==Some(live.original_fb) &&
+                get_property(card,p,b"type")?.1==PlaneType::Primary as u64 {
+                if match_plane.replace(p).is_some() {return Err("ambiguous active primary plane".into());}
+            }
+        }
+        let plane=match_plane.ok_or("dual atomic route lacks its current owned primary plane")?;
+        let (prop,raw)=get_property(card,plane,b"FB_ID")?;
+        if raw!=u64::from(u32::from(live.original_fb)) {return Err("primary plane FB changed".into());}
+        request.add_property(plane,prop,property::Value::Framebuffer(Some(candidate)));
+        crtcs.push(live.crtc);
+    }
+    verify_unchanged_scanout_epoch(&allowed,timings,&before,&mode)?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,request.clone())?;
+    guarded()?;
+    let (still,still_timing)=inspect_stable_active_outputs_with_timings(card)?;
+    verify_unchanged_scanout_epoch(&before,&mode,&still,&still_timing)?;
+    let mut receipt=[0;2];
+    if let Some(end)=deadline {
+        let mut router=DrmFlipEventRouter::default();
+        router.bind_active_crtcs(&crtcs)?;
+        guarded()?;
+        card.atomic_commit(AtomicCommitFlags::PAGE_FLIP_EVENT|AtomicCommitFlags::ALLOW_MODESET,request)?;
+        for &crtc in &crtcs {router.arm_flip(crtc)?;}
+        for (i,&crtc) in crtcs.iter().enumerate() {
+            guarded()?;
+            receipt[i]=wait_for_kms_page_flip_routed(card,crtc,end.saturating_duration_since(Instant::now()),&mut router)?;
+        }
+        if router.queued()!=0 || !router.armed_outputs().is_empty() {
+            return Err("unmatched atomic dual completion".into());
+        }
+    } else {
+        guarded()?;
+        card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,request)?;
+    }
+    guarded()?;
+    verify_pair(card,master,baseline,timings,to)?;
+    Ok(receipt)
 }
