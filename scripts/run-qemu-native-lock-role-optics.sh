@@ -40,7 +40,20 @@ code=1
 stage=runtime_dir
 client=''
 server=''
+forced_second=''
+clear_failed_dual_detection() {
+  # Do not withdraw a scanned-out or already protected head during failure.
+  # In that case the disposable QEMU shutdown discards the override instead.
+  if [[ -n "$forced_second" && "$(cat "${forced_second%/status}/enabled" 2>/dev/null)" == disabled ]]; then
+    if printf '%s\n' detect > "$forced_second" && [[ "$(cat "$forced_second")" == disconnected ]]; then
+      echo 'MELANIA_LOCK_ROLE_VM_DUAL_FAILED_DETECTION_RESET=true'
+    else
+      echo 'MELANIA_LOCK_ROLE_VM_DUAL_FAILED_DETECTION_RESET=false'
+    fi
+  fi
+}
 trap 'for pid in "$client" "$server"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then
+  clear_failed_dual_detection
   for f in /run/melania-native-qemu/{server,client}.log; do [[ ! -s "$f" ]] || tail -n 40 "$f"; done
   echo "MELANIA_LOCK_ROLE_VM_FAIL=$stage"
 fi; systemctl --no-block poweroff' EXIT
@@ -67,6 +80,27 @@ for node in /sys/class/drm/card*; do
 done
 printf 'MELANIA_LOCK_ROLE_VM_VIRTIO_CARDS=%s\n' "${cards[*]}"
 ((${#cards[@]}==1))
+if [[ "$plan" == dual-held ]]; then
+  stage=virtual_secondary
+  grep -Eq '(QEMU|Bochs)' /sys/class/dmi/id/{sys_vendor,product_name}
+  first="/sys/class/drm/${cards[0]}-Virtual-1"
+  second="/sys/class/drm/${cards[0]}-Virtual-2"
+  [[ -w "$second/status" &&
+     "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]]
+  forced_second="$second/status"
+  # QEMU creates the second connector but advertises only output zero with
+  # this headless frontend. Force detection, not a mode or a framebuffer.
+  printf '%s\n' on > "$forced_second"
+  for _ in $(seq 1 20); do
+    [[ "$(cat "$second/status")" == connected ]] && break
+    sleep .1
+  done
+  [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]]
+  grep -Fxq '1024x768' "$second/modes"
+  echo 'MELANIA_LOCK_ROLE_VM_DUAL_VIRTUAL_HEAD_ARMED=connected-disabled'
+fi
 stage=seatd
 systemctl start seatd
 stage=dedicated_tty
