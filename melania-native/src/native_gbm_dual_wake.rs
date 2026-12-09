@@ -327,7 +327,7 @@ fn render_black_cohort(
                     }
                     gate.permits_replayed_input(&local,true,generation)
                 };
-                let mut redraw=|slot,pixels:crate::owned_shm::RetainedShmPixels,
+                let mut redraw=|slot,image:QemuWakeImage,
                                 capture:&mut dyn FnMut()->Result<(),Box<dyn Error>>|
                     ->Result<(),Box<dyn Error>> {
                     use rustix::event::{poll,PollFd,PollFlags};
@@ -361,17 +361,32 @@ fn render_black_cohort(
                         .ok_or("right redraw lacks an owned inactive buffer")?;
                     let (_,buffer,_)=buffers.iter_mut().find(|(fb,_,_)|*fb==pending)
                         .ok_or("missing owned redraw DMA buffer")?;
-                    let update=pixels.into_owned_pixels();
-                    let old=previous.pixels();
-                    if (update.width,update.height,update.alpha)!=(old.width,old.height,old.alpha) ||
-                        update.data==old.data {
-                        return Err("dual redraw did not replace the exact retained shape with changed pixels".into());
-                    }
-                    let mut next=snapshot.clone();
-                    next.upsert(slot,rect,update)?;
-                    let changed=next.get(slot).ok_or("right redraw lost its staged SHM backing")?;
-                    let replacement=import_recovered_window_texture(&mut renderer,changed)?;
-                    let scene=next.windows().iter().map(|w|{
+                    let client_dma=matches!(&image,QemuWakeImage::Dmabuf(_));
+                    let replacement=match image {
+                        QemuWakeImage::Shm(pixels)=>{
+                            let update=pixels.into_owned_pixels();
+                            let old=previous.pixels();
+                            if (update.width,update.height,update.alpha)!=(old.width,old.height,old.alpha) ||
+                                update.data==old.data {
+                                return Err("dual redraw requires changed pixels in the retained shape".into());
+                            }
+                            let mut next=snapshot.clone();
+                            next.upsert(slot,rect,update)?;
+                            import_recovered_window_texture(&mut renderer,next.get(slot)
+                                .ok_or("right redraw lost its staged SHM backing")?)?
+                        }
+                        QemuWakeImage::Dmabuf(dmabuf)=>{
+                            use smithay::backend::allocator::Buffer as _;
+                            let size=dmabuf.size();
+                            if size.w!=rect.width || size.h!=rect.height {
+                                return Err("fresh wake DMA-BUF does not match the retained window shape".into());
+                            }
+                            // Sample the original client-exported planes directly in
+                            // the live KMS renderer, never through an owned SHM copy.
+                            crate::native_client_dmabuf::import_client_dmabuf(&mut renderer,&dmabuf)?
+                        }
+                    };
+                    let scene=snapshot.windows().iter().map(|w|{
                         let texture=if w.id==slot { &replacement } else {
                             textures.get(&w.id).ok_or("left retained texture missing during right redraw")?
                         };
@@ -399,6 +414,10 @@ fn render_black_cohort(
                     println!("MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector={} crtc={} old_fb={} fb={} vblank={vblank}",
                         u32::from(route.connector),u32::from(route.crtc),
                         u32::from(route.original_fb),u32::from(pending));
+                    if client_dma {
+                        println!("MELANIA_NATIVE_S3_DMA_KMS_FRONT_VERIFIED connector={} crtc={} old_fb={} fb={} vblank={vblank}",
+                            u32::from(route.connector),u32::from(route.crtc),u32::from(route.original_fb),u32::from(pending));
+                    }
                     capture()?;
                     verify_replay()?;
                     Ok(())
