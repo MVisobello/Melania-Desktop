@@ -6,6 +6,8 @@ use std::{error::Error,io::{Read,Write},os::fd::OwnedFd,time::Instant};
 /// Observe the same actual singleton route before/after a held black flip.
 /// The deadline is inherited from the real trusted Wayland lock request.
 pub(super) fn observe(fd:OwnedFd,live:&dyn Fn()->bool,deadline:Instant,
+    desktop:Option<&melania_native::owned_shm::RetainedShmPixels>,
+    auth_staged:&std::cell::Cell<bool>,
     mut observed:impl FnMut(QemuOrdinaryLockOpticalFront,&dyn Fn()->Result<(),Box<dyn Error>>, [u8;16], Option<[u8;16]>)
         ->Result<(),Box<dyn Error>>)
     ->Result<(),Box<dyn Error>>
@@ -13,8 +15,14 @@ pub(super) fn observe(fd:OwnedFd,live:&dyn Fn()->bool,deadline:Instant,
     let mut previous:Option<QemuOrdinaryLockOpticalFront>=None;
     let mut previous_nonce=None;
     let mut black_seen=false;
-    qemu_ordinary_lock_optics(fd,live,&mut |front,verify|{
+    qemu_ordinary_lock_optics(fd,desktop,auth_staged,live,&mut |front,verify|{
         verify()?;
+        if front.restored_desktop {
+            if !black_seen || desktop.is_none() || front.black || front.desktop_candidate!=Some(front.fb) {
+                return Err("unbound restored Notes front".into());
+            }
+            return observed(front,verify,[0;16],None);
+        }
         let left=deadline.checked_duration_since(Instant::now())
             .filter(|time|!time.is_zero())
             .ok_or_else(||format!("ordinary lock deadline reached before QMP (black={})",front.black))?;

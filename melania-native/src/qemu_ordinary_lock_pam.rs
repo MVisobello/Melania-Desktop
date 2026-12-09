@@ -60,7 +60,6 @@ impl<L:Copy+Eq,M:Copy+Eq> Gate<L,M> {
 
     // Only the future KMS presenter may call with its actual routed fresh
     // flip and verified FB/mode readback. The PAM-only probe never invokes it.
-    #[cfg(test)]
     fn confirm_desktop(&mut self,lease:L,front:Front<M>,flip:NonZeroU64,now:Instant)->bool {
         if self.scope.lease!=lease || self.phase!=Phase::Staged ||
             !self.desktop.is_some_and(|(wanted,event,until)|wanted==front && event==Some(flip) && now<until) {
@@ -101,11 +100,27 @@ fn credentials()->Result<(Password,Password),Box<dyn Error>> {
     Ok((a.ok_or("invalid first credential")?,b.ok_or("invalid second credential")?))
 }
 
+pub(super) struct DesktopStage<L,M>(Gate<L,M>);
+impl<L:Copy+Eq,M:Copy+Eq> DesktopStage<L,M> {
+    pub(super) fn arm_next_flip(&mut self,lease:L,black:Front<M>,previous_flip:NonZeroU64)->bool {
+        let Some((front,None,until))=self.0.desktop else {return false;};
+        let Some(next)=previous_flip.get().checked_add(1).and_then(NonZeroU64::new) else {return self.0.fail();};
+        if self.0.phase!=Phase::Staged || self.0.scope.lease!=lease || self.0.black!=black ||
+            Instant::now()>=until {return self.0.fail();}
+        self.0.desktop=Some((front,Some(next),until));
+        true
+    }
+
+    pub(super) fn verify_fresh_front(&mut self,lease:L,front:Front<M>,flip:NonZeroU64)->bool {
+        self.0.confirm_desktop(lease,front,flip,Instant::now())
+    }
+}
+
 pub(super) fn prove<L:Copy+Eq,M:Copy+Eq>(
     lease:L,black:Front<M>,desktop_candidate_fb:u32,
     verify:&mut dyn FnMut()->Result<(),Box<dyn Error>>,
     mut observe:impl FnMut(&str)->Result<(),Box<dyn Error>>,
-)->Result<(),Box<dyn Error>> {
+)->Result<DesktopStage<L,M>,Box<dyn Error>> {
     let uid=unsafe{libc::getuid()};
     if uid==0 || uid!=unsafe{libc::geteuid()} {return Err("ordinary PAM fixture must be non-root".into());}
     let mut gate=Gate::new(lease,black,uid).ok_or("invalid ordinary PAM gate")?;
@@ -141,7 +156,7 @@ pub(super) fn prove<L:Copy+Eq,M:Copy+Eq>(
     println!("MELANIA_NATIVE_ORDINARY_PAM_STAGED_NO_RELEASE=true");
     observe("pam-staged")?;
     verify()?;
-    Ok(())
+    Ok(DesktopStage(gate))
 }
 
 fn await_receipt<S:Copy+Eq>(auth:&mut ScopedAuthSupervisor<S>,scope:S,

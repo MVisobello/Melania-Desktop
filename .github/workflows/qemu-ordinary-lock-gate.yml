@@ -8,6 +8,7 @@ on:
       - 'probe/lock/ordinary-role-vm/**'
       - 'probe/lock/ordinary-held-vm/**'
       - 'probe/lock/ordinary-auth-vm/**'
+      - 'probe/lock/ordinary-restore-vm/**'
 permissions:
   contents: read
 jobs:
@@ -91,11 +92,11 @@ jobs:
           cargo check -p melania-native --lib --bin melania-native
           python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v
   role-optics:
-    if: startsWith(github.ref_name, 'probe/lock/ordinary-role-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-auth-vm/')
+    if: startsWith(github.ref_name, 'probe/lock/ordinary-role-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-auth-vm/') || startsWith(github.ref_name, 'probe/lock/ordinary-restore-vm/')
     strategy:
       fail-fast: false
       matrix:
-        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-auth-vm/') && fromJSON('["auth"]') || startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/') && fromJSON('["refusal", "held"]') || fromJSON('["refusal"]') }}
+        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-restore-vm/') && fromJSON('["restore"]') || startsWith(github.ref_name, 'probe/lock/ordinary-auth-vm/') && fromJSON('["auth"]') || startsWith(github.ref_name, 'probe/lock/ordinary-held-vm/') && fromJSON('["refusal", "held"]') || fromJSON('["refusal"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     permissions:
@@ -117,8 +118,12 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage ovmf
+          if [[ "$GITHUB_REF_NAME" == probe/lock/ordinary-restore-vm/* ]]; then
+            sudo apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
+              libcairo2-dev wayland-protocols
+          fi
           cargo build -p melania-native --bin melania-native --bin qemu-lock-wire-client
-          if [[ "$GITHUB_REF_NAME" == probe/lock/ordinary-auth-vm/* ]]; then
+          if [[ "$GITHUB_REF_NAME" == probe/lock/ordinary-auth-vm/* || "$GITHUB_REF_NAME" == probe/lock/ordinary-restore-vm/* ]]; then
             cargo test -p melania-native --bin melania-native qemu_ordinary_lock_pam::tests::
             rustc --edition 2021 -D warnings --test melania-native/auth/supervisor.rs -o "$RUNNER_TEMP/native-supervisor"
             "$RUNNER_TEMP/native-supervisor" --test-threads=1

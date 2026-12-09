@@ -44,7 +44,7 @@ def await_line(serial, pattern, deadline, held=False):
     raise RuntimeError("guest marker timeout: " + pattern.pattern)
 
 
-def snap(qmp, path, black):
+def snap(qmp, path, black, notes=False):
     # The guest is synchronously holding its verified actual KMS FB.
     if path.exists() or path.is_symlink():
         raise RuntimeError("refusing stale optical artifact")
@@ -57,6 +57,17 @@ def snap(qmp, path, black):
     pixels = memoryview(data)[len(h):]
     if black:
         QMP.require_all_black_ppm(data, (1280,800))
+    elif notes:
+        # Validate a substantial, nonuniform real displayed application
+        # window against its separate background. This does not substitute
+        # for the exact before/after PPM equality enforced by the caller.
+        body=b"".join(pixels[(y*1280+328)*3:(y*1280+952)*3] for y in range(208,592))
+        colors=set(zip(body[::3],body[1::3],body[2::3]))
+        if len(colors)<100 or len(body)!=624*384*3:
+            raise RuntimeError("standalone Notes document is not visible on the actual head")
+        background=bytes(pixels[:3])
+        if background==b"\0\0\0" or bytes(pixels[-3:])!=background:
+            raise RuntimeError("unexpected ordinary Notes desktop background")
     elif not all(48 <= r <= 54 and 162 <= g <= 170 and 55 <= b <= 63
                    for r,g,b in zip(pixels[::3],pixels[1::3],pixels[2::3])):
         raise RuntimeError("visible optical predecessor is not the expected solid scene")
@@ -72,10 +83,11 @@ def run(qmp, barrier, serial, report):
     role_marker = "MELANIA_NATIVE_LOCK_WIRE_CONFIGURED_BUFFER=true"
     same_peer = "MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED=true"
     plan = os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN", "refusal")
-    if plan not in ("refusal", "held", "auth"):
+    if plan not in ("refusal", "held", "auth", "restore"):
         raise RuntimeError("unknown lock fixture plan")
-    held = plan in ("held", "auth")
-    auth = plan == "auth"
+    held = plan in ("held", "auth", "restore")
+    auth = plan in ("auth","restore")
+    restore = plan == "restore"
     lock_published = "MELANIA_NATIVE_ORDINARY_LOCK_HELD_PUBLISHED=true"
     locker_disconnected = "MELANIA_NATIVE_ORDINARY_LOCK_HELD_EXACT_DISCONNECT=true"
     client_locked = "MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"
@@ -98,6 +110,8 @@ def run(qmp, barrier, serial, report):
                   "pam-staged":"MELANIA_NATIVE_ORDINARY_PAM_STAGED_NO_RELEASE=true"}
     if auth:
         phases+=tuple(auth_markers)
+    if restore:
+        phases+=("restored",)
     for phase in phases:
         gate = re.compile(rf"{PREFIX}AWAITING phase={phase} connector=([1-9][0-9]*) "
                           r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*) nonce=([0-9a-f]{32})")
@@ -108,6 +122,14 @@ def run(qmp, barrier, serial, report):
             if current[:2]!=proof[0][:2] or current[2]!=proof[0][3] or current[3]==current[2]:
                 raise RuntimeError("black KMS front does not replace the exact visible predecessor")
             ordered(lines, PREFIX+"RECEIVED=visible", ready[0])
+        elif phase == "restored":
+            if current[:2]!=proof[1][:2] or current[2]!=proof[1][3] or current[3] in {row[3] for row in proof}:
+                raise RuntimeError("restore front is not distinct from any earlier visible or black FB")
+            observed=[line for line in lines if re.fullmatch(
+                rf"MELANIA_NATIVE_ORDINARY_NOTES_KMS_FRONT_VERIFIED flip=[1-9][0-9]* fb={current[3]}",line)]
+            if len(observed)!=1:
+                raise RuntimeError("restored Notes front lacks real KMS routed flip")
+            ordered(lines, PREFIX+"RECEIVED=pam-staged",observed[0],ready[0])
         elif phase in ("dead", "input", *auth_markers):
             if current[:4]!=proof[1][:4]:
                 raise RuntimeError("held black FB changed after LOCKED")
@@ -120,7 +142,11 @@ def run(qmp, barrier, serial, report):
         nonce = bytes.fromhex(current[4])
         if nonce == bytes(16) or any(row[4]==current[4] for row in proof):
             raise RuntimeError("zero or repeated optical challenge")
-        snap(qmp,report/f"role-optics-{phase}.ppm",phase!="visible")
+        is_notes=restore and phase in ("visible","restored")
+        shot=report/f"role-optics-{phase}.ppm"
+        snap(qmp,shot,phase not in ("visible","restored"),notes=is_notes)
+        if phase=="restored" and shot.read_bytes()!=(report/"role-optics-visible.ppm").read_bytes():
+            raise RuntimeError("restored KMS front does not contain the identical real Notes desktop")
         lines=read_lines(serial, held)
         if lines.count(ready[0])!=1 or PREFIX+f"RECEIVED={phase}" in lines or \
                 PREFIX+"REFUSES_LOCKED=true" in lines:
@@ -138,6 +164,10 @@ def run(qmp, barrier, serial, report):
             await_line(serial, re.compile(re.escape(client_reaped)), deadline, held)
             _, lines=await_line(serial, re.compile(re.escape(input_armed)), deadline, held)
             ordered(lines, lock_published, client_locked, client_reaped)
+            if restore:
+                ordered(lines,"MELANIA_NATIVE_ORDINARY_NOTES_KERNEL_PEER_BOUND=true",
+                        "MELANIA_NATIVE_ORDINARY_NOTES_OWNED_SHM_READY=true",
+                        "MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true",client_reaped)
             inputs = [{"type":"btn","data":{"down":d,"button":"left"}} for d in (True,False)]
             inputs += [{"type":"key","data":{"down":d,"key":{"type":"qcode","data":"f9"}}} for d in (True,False)]
             for event in inputs:
@@ -155,9 +185,18 @@ def run(qmp, barrier, serial, report):
         if any(k in lines for k in (PREFIX+"REFUSES_LOCKED=true","MELANIA_NATIVE_SESSION_READY=true",
                                     "MELANIA_NATIVE_LOCK_WIRE_CLIENT_REFUSED=true")):
             raise RuntimeError("unexpected readiness or refusal after held-lock publication")
-        snap(qmp,report/"role-optics-final.ppm",True)
+        final=report/"role-optics-final.ppm"
+        if restore:
+            ordered(lines,PREFIX+"RECEIVED=restored",
+                    "MELANIA_NATIVE_ORDINARY_NOTES_RESTORED_INPUT_CLOSED=true",passed)
+            snap(qmp,final,False,notes=True)
+            if final.read_bytes()!=(report/"role-optics-visible.ppm").read_bytes():
+                raise RuntimeError("real restored desktop was not held to the VM poweroff")
+        else:
+            snap(qmp,final,True)
         QMP.qmp(qmp, "quit")
-        print("MELANIA_LOCK_ROLE_VM_HOST_AUTH_STAGED_PASS=true" if auth else
+        print("MELANIA_LOCK_ROLE_VM_HOST_NOTES_RESTORE_PASS=true" if restore else
+              "MELANIA_LOCK_ROLE_VM_HOST_AUTH_STAGED_PASS=true" if auth else
               "MELANIA_LOCK_ROLE_VM_HOST_HELD_PASS=true",flush=True)
         return
     _, lines=await_line(serial,re.compile("MELANIA_LOCK_ROLE_VM_GUEST_EXIT=0"),deadline)

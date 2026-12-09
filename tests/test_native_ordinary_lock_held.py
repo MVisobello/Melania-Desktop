@@ -24,12 +24,27 @@ class HeldLock(unittest.TestCase):
         self.assertEqual(BRIDGE.count("locker.lock()"),1)
         for before, after in (("verify()?;", "gate.confirm("),
                               ("gate.confirm(", "locker.lock()"),
-                              ("locker.lock()", "display.flush_clients()?;"),
+                              ("locker.lock()", "MELANIA_NATIVE_ORDINARY_LOCK_HELD_PUBLISHED=true"),
                               ("gate.locker_died(", 'exchange(front,"dead"'),
                               ("INPUT_DROPPED", 'exchange(front,"input"')):
             self.assertLess(held.index(before),held.index(after))
         for marker in ("unlock_and_destroy(","request_unlock(","owner.release()","restore()"):
             self.assertNotIn(marker,held)
+
+    def test_notes_restore_uses_owned_pixels_and_fresh_scanout_without_unlock(self):
+        backend=(ROOT/"melania-native/src/native_gbm_scanout.rs").read_text()
+        render=backend.split("fn qemu_gpu_frames_observed",1)[1].split(
+            "let seat_restore=require_optical_seat",1)[0]
+        self.assertIn("desktop_back.as_mut()",render)
+        self.assertIn("upload_retained_shm_texture",render)
+        self.assertIn("desktop_candidate.ok_or",render)
+        self.assertLess(render.index("auth_staged.is_some_and"),render.index("upload_retained_shm_texture"))
+        self.assertLess(render.index("wait_for_kms_page_flip_routed"),render.index("let result=observe("))
+        self.assertNotIn("confirm_unlocked(",BRIDGE)
+        self.assertNotIn("request_unlock(",BRIDGE)
+        host=SCRIPT.read_text()
+        self.assertIn("shot.read_bytes()!=(report/",host)
+        self.assertIn("current[3] in {row[3] for row in proof}",host)
 
     def test_refusal_default_rejects_any_client_locked_marker(self):
         with tempfile.TemporaryDirectory() as work:
