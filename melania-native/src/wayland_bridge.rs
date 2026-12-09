@@ -8942,6 +8942,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             !state.lock_input_probe=>true,
         _=>return Err("multihead SHM requires the isolated persistent native XDG mode".into()),
     };
+    if std::env::var_os("MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH").is_some() &&
+        (!multihead_shm || qemu_system_sleep || xwayland_multihead || state.dynamic_xdg_resize_mode ||
+         std::env::var("MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
+        return Err("shifted preview requires the isolated native two-head SHM worker".into());
+    }
     if std::env::var_os("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").is_some() &&
         (!qemu_preview_left_dense() || !multihead_shm || qemu_system_sleep || xwayland_multihead ||
          std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||

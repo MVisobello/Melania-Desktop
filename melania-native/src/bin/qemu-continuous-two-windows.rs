@@ -25,8 +25,251 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 const W:usize=360;
 const H:usize=224;
 
+/// Optional capture for the translated pre-detach fixture. No entry point
+/// enables it yet. wl_output.Done is the commit boundary for all four fields.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct TranslatedOutputFields {
+    mode:Option<(i32,i32,i32)>,
+    origin:Option<(i32,i32)>,
+    transform:Option<wl_output::Transform>,
+    scale:Option<i32>,
+}
+
+#[derive(Default)]
+struct TranslatedPreviewWire {
+    outputs:Vec<TranslatedOutput>,
+    failed:bool,
+    track_frames:bool,
+    pending:Option<TranslatedFrame>,
+    completed:[Option<wl_buffer::WlBuffer>;2],
+}
+
+struct TranslatedOutput {
+    name:u32,
+    proxy:wl_output::WlOutput,
+    batch:TranslatedOutputBatch,
+}
+
+#[derive(Default)]
+struct TranslatedOutputBatch {
+    pending:TranslatedOutputFields,
+    committed:TranslatedOutputFields,
+    done:u32,
+}
+
+impl TranslatedOutputBatch {
+    fn observe(&mut self,event:&wl_output::Event)->bool {
+        match event {
+            wl_output::Event::Mode{flags,width,height,refresh} if matches!(flags,
+                wayland_client::WEnum::Value(value) if value.contains(wl_output::Mode::Current))=>{
+                self.pending.mode=Some((*width,*height,*refresh));
+            },
+            wl_output::Event::Geometry{x,y,transform,..}=>{
+                self.pending.origin=Some((*x,*y));
+                self.pending.transform=match transform {wayland_client::WEnum::Value(value)=>Some(*value),_=>None};
+            },
+            wl_output::Event::Scale{factor}=>self.pending.scale=Some(*factor),
+            wl_output::Event::Done=>{
+                let Some(next)=self.done.checked_add(1) else {return false;};
+                self.done=next;
+                self.committed=self.pending;
+            },
+            _=>{},
+        }
+        true
+    }
+}
+
+#[test]
+fn translated_right_output_commits_geometry_scale_and_transform_only_at_done() {
+    use wayland_client::WEnum::Value;
+    let mut batch=TranslatedOutputBatch::default();
+    let geometry=|transform|wl_output::Event::Geometry{x:1344,y:0,
+        physical_width:250,physical_height:200,subpixel:Value(wl_output::Subpixel::Unknown),
+        make:"fixture".into(),model:"Virtual-2".into(),transform:Value(transform)};
+    assert!(batch.observe(&wl_output::Event::Mode{flags:Value(wl_output::Mode::Current),
+        width:1024,height:768,refresh:60004}));
+    assert!(batch.observe(&geometry(wl_output::Transform::Normal)));
+    assert!(batch.observe(&wl_output::Event::Scale{factor:1}));
+    assert_eq!(batch.done,0);
+    assert_eq!(batch.committed,TranslatedOutputFields::default());
+    assert!(batch.observe(&wl_output::Event::Done));
+    assert_eq!(batch.committed,TranslatedOutputFields{
+        mode:Some((1024,768,60004)),origin:Some((1344,0)),
+        transform:Some(wl_output::Transform::Normal),scale:Some(1),
+    });
+    assert!(batch.observe(&geometry(wl_output::Transform::_180)));
+    assert_eq!(batch.committed.transform,Some(wl_output::Transform::Normal));
+    assert!(batch.observe(&wl_output::Event::Done));
+    assert_eq!(batch.committed.transform,Some(wl_output::Transform::_180));
+    assert_eq!(batch.committed.scale,Some(1));
+    assert_eq!(batch.done,2);
+}
+
+struct TranslatedFrame {
+    role:usize,
+    buffer:wl_buffer::WlBuffer,
+    callback:wl_callback::WlCallback,
+    released:bool,
+    called:bool,
+}
+
+impl TranslatedPreviewWire {
+    fn add(&mut self,name:u32,proxy:&wl_output::WlOutput) {
+        if self.outputs.len()==2 || self.outputs.iter().any(|o|o.name==name || &o.proxy==proxy) {
+            self.failed=true;
+            return;
+        }
+        self.outputs.push(TranslatedOutput{name,proxy:proxy.clone(),batch:Default::default()});
+    }
+
+    fn remove(&mut self,name:u32) {
+        if self.outputs.iter().any(|o|o.name==name) {self.failed=true;}
+    }
+
+    fn output(&mut self,proxy:&wl_output::WlOutput,event:&wl_output::Event) {
+        let Some(o)=self.outputs.iter_mut().find(|o|&o.proxy==proxy) else {self.failed=true;return;};
+        if !o.batch.observe(event) {self.failed=true;}
+    }
+
+    fn callback(&mut self,proxy:&wl_callback::WlCallback) {
+        if !self.track_frames {return;}
+        if let Some(frame)=self.pending.as_mut().filter(|frame|!frame.called && &frame.callback==proxy) {
+            frame.called=true;
+            self.complete();
+        } else {self.failed=true;}
+    }
+
+    fn release(&mut self,proxy:&wl_buffer::WlBuffer) {
+        if !self.track_frames {return;}
+        if let Some(frame)=self.pending.as_mut().filter(|frame|!frame.released && &frame.buffer==proxy) {
+            frame.released=true;
+            self.complete();
+        } else {self.failed=true;}
+    }
+
+    fn complete(&mut self) {
+        if self.pending.as_ref().is_some_and(|frame|frame.released && frame.called) {
+            let frame=self.pending.take().expect("checked translated client's pending frame");
+            self.completed[frame.role]=Some(frame.buffer);
+        }
+    }
+
+    fn checked_outputs(&self,turned:bool)->Result<[&TranslatedOutput;2],Box<dyn Error>> {
+        use wl_output::Transform::{Normal,_180};
+        if self.failed || self.outputs.len()!=2 {return Err("translated original output inventory changed".into());}
+        let at=|x,mode,transform|{
+            let expected=TranslatedOutputFields{mode:Some(mode),origin:Some((x,0)),transform:Some(transform),scale:Some(1)};
+            self.outputs.iter().find(|o|o.batch.done>0 && o.proxy.is_alive() && o.batch.committed==expected)
+                .ok_or("translated output lacks complete exact wl_output.done fields")
+        };
+        // wl_output.scale=1 and this lane must exclude fractional/mixed
+        // buffers: the exact compositor scale numerator is 120/120 (100%).
+        Ok([at(64,(1280,800,74994),Normal)?,at(1344,(1024,768,60004),if turned {_180}else{Normal})?])
+    }
+}
+
+/// Keep real app surfaces and output proxies from boot through restoration.
+/// The setup/driver must enable wire capture before registry traffic.
+struct TranslatedPreviewAssertions {
+    outputs:[wl_output::WlOutput;2],
+    roles:[wl_surface::WlSurface;2],
+    previous:[Option<wl_buffer::WlBuffer>;2],
+    before_right_done:u32,
+    turned_right_done:Option<u32>,
+}
+
+impl TranslatedPreviewAssertions {
+    fn begin(state:&Client)->Result<Self,Box<dyn Error>> {
+        if !state.multihead_shm || state.multihead_mixed_scale || state.fractional_probe ||
+            state.preview_withdrawal {
+            return Err("translated preview must be the fixed independent 100% retained pair".into());
+        }
+        let wire=state.translated_preview.as_ref().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(false)?;
+        let a=state.first_surface.as_ref().filter(|s|s.is_alive()).ok_or("missing original role A")?;
+        let b=state.second_surface.as_ref().filter(|s|s.is_alive() && *s!=a).ok_or("missing original role B")?;
+        Ok(Self{outputs:[left.proxy.clone(),right.proxy.clone()],roles:[a.clone(),b.clone()],
+            previous:[None,None],before_right_done:right.batch.done,turned_right_done:None})
+    }
+
+    fn same_roles(&self,state:&Client)->bool {
+        state.first_surface.as_ref()==Some(&self.roles[0]) && state.second_surface.as_ref()==Some(&self.roles[1]) &&
+            self.roles.iter().all(Proxy::is_alive)
+    }
+
+    fn remember_baseline(&mut self,surface:&wl_surface::WlSurface,buffer:&wl_buffer::WlBuffer)
+        ->Result<(),Box<dyn Error>> {
+        let role=self.roles.iter().position(|original|original==surface).ok_or("replacement translated role")?;
+        if self.turned_right_done.is_some() || !buffer.is_alive() || self.previous[role].is_some() ||
+            self.previous.iter().flatten().any(|known|known==buffer) {
+            return Err("invalid translated baseline buffer".into());
+        }
+        self.previous[role]=Some(buffer.clone());
+        Ok(())
+    }
+
+    fn observe_turn(&mut self,state:&Client)->Result<(),Box<dyn Error>> {
+        let wire=state.translated_preview.as_ref().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(true)?;
+        if self.turned_right_done.is_some() || !self.same_roles(state) || self.previous.iter().any(Option::is_none) ||
+            (&left.proxy,&right.proxy)!=(&self.outputs[0],&self.outputs[1]) || right.batch.done<=self.before_right_done {
+            return Err("translated preview did not turn the original right output".into());
+        }
+        self.turned_right_done=Some(right.batch.done);
+        Ok(())
+    }
+
+    /// The caller sets this for each exact new buffer/callback pair
+    /// immediately before that original role's attach + damage + commit.
+    fn track_fresh(&self,state:&mut Client,surface:&wl_surface::WlSurface,buffer:&wl_buffer::WlBuffer,
+        callback:&wl_callback::WlCallback)->Result<(),Box<dyn Error>> {
+        let role=self.roles.iter().position(|original|original==surface).ok_or("replacement translated role")?;
+        if self.turned_right_done.is_none() || !self.same_roles(state) ||
+            !buffer.is_alive() || !callback.is_alive() || self.previous.iter().flatten().any(|old|old==buffer) {
+            return Err("not fresh translated client work".into());
+        }
+        let wire=state.translated_preview.as_mut().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(true)?;
+        if (&left.proxy,&right.proxy)!=(&self.outputs[0],&self.outputs[1]) ||
+            wire.pending.is_some() || wire.completed[role].is_some() ||
+            wire.completed.iter().flatten().any(|done|done==buffer) {
+            return Err("duplicate or unsettled translated client frame".into());
+        }
+        wire.track_frames=true;
+        wire.pending=Some(TranslatedFrame{role,buffer:buffer.clone(),callback:callback.clone(),released:false,called:false});
+        Ok(())
+    }
+
+    fn require_fresh_before_revert(&self,state:&Client)->Result<(),Box<dyn Error>> {
+        let wire=state.translated_preview.as_ref().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(true)?;
+        if self.turned_right_done.is_none() || !self.same_roles(state) || wire.pending.is_some() ||
+            wire.completed.iter().any(Option::is_none) || (&left.proxy,&right.proxy)!=(&self.outputs[0],&self.outputs[1]) {
+            return Err("translated preview must hold both original fresh frames before Revert".into());
+        }
+        Ok(())
+    }
+
+    /// Wire-only. The fixture controller must independently prove a
+    /// MODE STATUS of the original live revision and a real REVERT of
+    /// that same revision. Normal alone could indicate ordinary expiry.
+    fn observe_normal_after_revert(self,state:&Client)->Result<(),Box<dyn Error>> {
+        let wire=state.translated_preview.as_ref().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(false)?;
+        if wire.pending.is_some() || wire.completed.iter().any(Option::is_none) || !self.same_roles(state) ||
+            (&left.proxy,&right.proxy)!=(&self.outputs[0],&self.outputs[1]) ||
+            self.turned_right_done.is_none_or(|previous|right.batch.done<=previous) {
+            return Err("translated Revert did not restore Normal on the same live right output".into());
+        }
+        Ok(())
+    }
+}
+
+
 #[derive(Default)]
 struct Client {
+    translated_preview:Option<TranslatedPreviewWire>,
     compositor:Option<wl_compositor::WlCompositor>,
     wm:Option<xdg_wm_base::XdgWmBase>,
     shm:Option<wl_shm::WlShm>,
@@ -111,6 +354,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
     fn event(state:&mut Self,registry:&wl_registry::WlRegistry,
              event:wl_registry::Event,_:&(),_:&Connection,qh:&QueueHandle<Self>) {
         if let wl_registry::Event::GlobalRemove{name}=event {
+            if let Some(wire)=state.translated_preview.as_mut() {wire.remove(name);}
             if state.preview_withdrawal &&
                 state.original_output_names.iter().any(|(id,_)|*id==name) {
                 let retired=state.original_membership_outputs[1].as_ref().is_some_and(|right|
@@ -132,6 +376,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
                 "wl_output"=>{
                     let output:wl_output::WlOutput=registry.bind(name,version.min(3),qh,());
+                    if let Some(wire)=state.translated_preview.as_mut() {wire.add(name,&output);}
                     if state.preview_withdrawal {
                         if state.original_output_names.len()>=2 ||
                             state.original_output_names.iter().any(|(id,_)|*id==name) {
@@ -464,6 +709,7 @@ impl Dispatch<fraction::WpFractionalScaleV1,usize> for Client {
 impl Dispatch<wl_output::WlOutput,()> for Client {
     fn event(state:&mut Self,output:&wl_output::WlOutput,event:wl_output::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
+        if let Some(wire)=state.translated_preview.as_mut() {wire.output(output,&event);}
         match event {
             wl_output::Event::Mode{flags,width,height,refresh} if refresh>0=>{
                 let expected=if state.alternate_output {(1024,768)} else {(1280,800)};
@@ -535,6 +781,7 @@ impl Dispatch<wl_callback::WlCallback,()> for Client {
     fn event(state:&mut Self,proxy:&wl_callback::WlCallback,event:wl_callback::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
         if let wl_callback::Event::Done{callback_data}=event {
+            if let Some(wire)=state.translated_preview.as_mut() {wire.callback(proxy);}
             if let Some(expected)=state.s3_expected_callback.as_ref() {
                 if expected==proxy {state.s3_callbacks+=1;} else {state.s3_error=true;}
             }
@@ -576,6 +823,7 @@ impl Dispatch<wl_buffer::WlBuffer,()> for Client {
     fn event(state: &mut Self,proxy:&wl_buffer::WlBuffer,event:wl_buffer::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
         if let wl_buffer::Event::Release=event {
+            if let Some(wire)=state.translated_preview.as_mut() {wire.release(proxy);}
             if let Some(expected)=state.s3_expected_buffer.as_ref() {
                 if expected==proxy {state.s3_releases+=1;} else {state.s3_error=true;}
             }
@@ -626,11 +874,33 @@ fn main()->Result<(),Box<dyn Error>> {
     if std::env::var("MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS").as_deref()!=Ok("YES_QEMU_VM") {
         return Err("two-window continuous Wayland probe requires explicit disposable VM opt-in".into());
     }
+    let translated=std::env::var("MELANIA_QEMU_LATE_PREVIEW").as_deref()==Ok("HALF_TURN_TRANSLATED_REVERT");
+    if translated {
+        let guest_has_qemu_dmi=["sys_vendor","product_name"].iter().any(|field|
+            std::fs::read_to_string(format!("/sys/class/dmi/id/{field}")).is_ok_and(|value|
+                ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))));
+        let exact=|flag:&str,value:&str|std::env::var(flag).as_deref()==Ok(value);
+        let excluded=[
+            "MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT","MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_MIXED_SCALE",
+            "MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER","MELANIA_QEMU_EXPECT_BOUND_ABSOLUTE",
+            "MELANIA_QEMU_PREVIEW_SECONDARY","MELANIA_QEMU_LIVE_PORTRAIT_DEGREES",
+            "MELANIA_QEMU_PACED_LIVE_MODE_KEEP","MELANIA_QEMU_EXPECT_ALT_SHM_MODE",
+            "MELANIA_QEMU_LIVE_MODE_CLIENT_SHM","MELANIA_QEMU_IDLE_CATALOG",
+        ];
+        if !guest_has_qemu_dmi || !exact("MELANIA_QEMU_EXPECT_SHM_ONLY_GPU","YES_QEMU_VM") ||
+            !exact("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM","YES_DISPOSABLE_QEMU") ||
+            !exact("MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW","YES_DISPOSABLE_QEMU") ||
+            !exact("MELANIA_QEMU_PACED_LIVE_MODE_REVERT","YES_DISPOSABLE_QEMU") ||
+            !exact("MELANIA_QEMU_PREVIEW_HALF_TURN","YES_DISPOSABLE_QEMU") ||
+            excluded.iter().any(|flag|std::env::var_os(flag).is_some()) {
+            return Err("translated preview client requires isolated QEMU two-window SHM Revert with no loss".into());
+        }
+    }
     let connection=Connection::connect_to_env()?;
     let mut queue=connection.new_event_queue::<Client>();
     let qh=queue.handle();
     let _registry=connection.display().get_registry(&qh,());
-    let mut state=Client::default();
+    let mut state=Client{translated_preview:translated.then(TranslatedPreviewWire::default),..Client::default()};
     let direct_shm_only=std::env::var("MELANIA_QEMU_EXPECT_SHM_ONLY_GPU").as_deref()==Ok("YES_QEMU_VM");
     state.verify_output_membership=direct_shm_only;
     state.multihead_shm=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM").as_deref() {
@@ -653,7 +923,8 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if state.preview_withdrawal && state.multihead_mixed_scale=>true,
         _=>return Err("150% survivor requires the exact mixed-density loss client".into()),
     };
-    let original_seam=if dense_left {854}else{1280};
+    let left_origin=if translated {64}else{0};
+    let original_seam=if translated {1344}else if dense_left {854}else{1280};
     let candidate_seam=if dense_left {683}else{1024};
     let before_loss=if dense_left {[180,120]}else{[120,180]};
     let after_loss=if dense_left {[180,180]}else{[120,120]};
@@ -745,7 +1016,7 @@ fn main()->Result<(),Box<dyn Error>> {
             return Err("ordinary XDG client did not see two independent current modes".into());
         }
         for (index,expected) in [(1280,800,74994),(1024,768,60004)].into_iter().enumerate() {
-            let origin=if index==0 {0} else {original_seam};
+            let origin=if index==0 {left_origin} else {original_seam};
             // Mixed scaling can differ in physical layout but the original
             // first head still starts at zero and the second at its right edge.
             let (output,_,_,_)=state.paired_done.iter()
@@ -886,7 +1157,7 @@ fn main()->Result<(),Box<dyn Error>> {
     let half_turn_expiry=preview_half_turn && late_kind.as_deref()==Ok("HALF_TURN_EXPIRES");
     if preview_half_turn && (preview_secondary || !paced_mode_preview ||
         !matches!((late_kind.as_deref(),manual_mode_revert,manual_mode_keep),
-            (Ok("REARM_AFTER_REVERT"),true,false)|(Ok("HALF_TURN_KEEP"),false,true)|
+            (Ok("REARM_AFTER_REVERT"|"HALF_TURN_TRANSLATED_REVERT"),true,false)|(Ok("HALF_TURN_KEEP"),false,true)|
             (Ok("HALF_TURN_EXPIRES"),false,false)|(Ok("HALF_TURN_WITHDRAWAL"),false,false))) {
         return Err("live half-turn client requires the explicit isolated settlement fixture".into());
     }
@@ -908,6 +1179,11 @@ fn main()->Result<(),Box<dyn Error>> {
         state.multihead_pointer_probe || state.bound_absolute_probe || rotated_fixture.is_some()) {
         return Err("preview survivor client must not overlap another fixture".into());
     }
+    if translated && (!preview_half_turn || !manual_mode_revert || state.preview_withdrawal ||
+        state.fractional_probe || dynamic || managed_role_pixels || state.tab_probe ||
+        state.alt_tab_probe || state.hover_focus_probe || state.wake_input_probe || vt_hold || rotated_fixture.is_some()) {
+        return Err("translated preview cannot overlap another client fixture".into());
+    }
     let first_candidate=if late_preview {5} else {3};
     let idle_catalog=std::env::var("MELANIA_QEMU_IDLE_CATALOG").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     if idle_catalog && (!state.multihead_shm || paced_mode_preview) {
@@ -918,8 +1194,9 @@ fn main()->Result<(),Box<dyn Error>> {
         let find=|mode,origin|state.paired_done.iter()
             .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
             .map(|(head,_,_,count)|(head.clone(),*count)).ok_or("missing original wl_output.done cohort");
-        Some([find((1280,800,74994),(0,0))?,find((1024,768,60004),(original_seam,0))?])
+        Some([find((1280,800,74994),(left_origin,0))?,find((1024,768,60004),(original_seam,0))?])
     } else {None};
+    let mut translated_assertions=translated.then(||TranslatedPreviewAssertions::begin(&state)).transpose()?;
     let mut previous_done=saved_heads.as_ref().map(|[a,b]|[a.1,b.1]).unwrap_or_default();
     for index in 1..=12u32 {
         if idle_catalog && index>1 {
@@ -1048,7 +1325,7 @@ fn main()->Result<(),Box<dyn Error>> {
                         output==&heads[target].0 && *count>previous_done[target] &&
                         (if preview_half_turn {
                             let transform=if index==11 {wl_output::Transform::Normal}else{candidate_transform};
-                            (*mode,*origin)==((1024,768,60004),(1280,0)) &&
+                            (*mode,*origin)==((1024,768,60004),(original_seam,0)) &&
                                 state.paired_transforms.iter().any(|(proxy,angle)|
                                     proxy==output && *angle==transform)
                         } else if preview_secondary {
@@ -1077,7 +1354,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 (*w,*h,*hz)
             } else {(1024,768,60004)};
             let seam=if restore || preview_secondary || preview_half_turn {original_seam}else{candidate_seam};
-            let expected=[(left,(0,0)),(right,(seam,0))];
+            let expected=[(left,(left_origin,0)),(right,(seam,0))];
             if state.paired_done.len()!=2 {return Err("live wl_output replaced an original global".into());}
             for (i,(output,_)) in heads.iter().enumerate() {
                 let (_,mode,origin,done)=state.paired_done.iter().find(|(head,_,_,_)|head==output)
@@ -1262,7 +1539,18 @@ fn main()->Result<(),Box<dyn Error>> {
         }else{None};
         let mut candidate_sent=false;
         state.buffer_released=false;
-        let _callback=surface.frame(&qh,());
+        if index==first_candidate {
+            if let Some(assertions)=translated_assertions.as_mut() {assertions.observe_turn(&state)?;}
+        }
+        if translated && index==11 {
+            translated_assertions.take().ok_or("missing translated original roles before restore")?
+                .observe_normal_after_revert(&state)?;
+            state.translated_preview.as_mut().ok_or("translated observer lost")?.track_frames=false;
+        }
+        let callback=surface.frame(&qh,());
+        if let Some(assertions)=translated_assertions.as_ref().filter(|_|matches!(index,9|10)) {
+            assertions.track_fresh(&mut state,surface,&buffer,&callback)?;
+        }
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,client_w as i32,client_h as i32);
         surface.commit();
@@ -1321,6 +1609,17 @@ fn main()->Result<(),Box<dyn Error>> {
                 println!("MELANIA_QEMU_PREVIEW_SURVIVOR_FRESH_ORIGINAL_CALLBACK={index} role={}",
                     surface.id().protocol_id());
             }
+        }
+        if let Some(assertions)=translated_assertions.as_mut() {
+            if matches!(index,3|4) {assertions.remember_baseline(surface,&buffer)?;}
+            if index==10 {
+                assertions.require_fresh_before_revert(&state)?;
+                println!("MELANIA_QEMU_TRANSLATED_ORIGINAL_PAIR_FRESH=true");
+                std::io::stdout().flush()?;
+            }
+        }
+        if translated && state.translated_preview.as_ref().is_none_or(|wire|wire.failed) {
+            return Err("translated preview wire refused an unexpected event".into());
         }
         println!("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED={index} window={}",
                  if index%2==1 {"A"} else {"B"});

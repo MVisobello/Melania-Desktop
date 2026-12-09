@@ -170,6 +170,8 @@ apt_install_from_fresh_lists() (
 # are host ceilings, never deadlines passed into the compositor.
 focused_qemu_phase_budget() {
   case "${1:-}" in
+    --translated-preview-revert-only)
+      printf '%s\n' '960 240' ;;
     --direct-gpu-only|--direct-shm-alt-boot|--native-xwayland-multihead|--native-xwayland-mixed)
       printf '%s\n' '1400 180' ;;
     --gtk-display-only|--gtk-display-secondary-only|--gtk-display-late-only|--gtk-display-idle-only|\

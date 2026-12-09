@@ -172,7 +172,11 @@ class FocusedSignedApt(unittest.TestCase):
                 boot, runtime = map(int, result.stdout.split())
                 self.assertLessEqual(runtime, previous)
                 self.assertLessEqual(boot + runtime, 2100)
-                groups.add((boot, runtime))
+                if mode == "--translated-preview-revert-only":
+                    self.assertEqual((boot, runtime, previous), (960, 240, 1200))
+                else:
+                    groups.add((boot, runtime))
+        self.assertIn("--translated-preview-revert-only", ceilings)
         self.assertEqual(groups, LEGACY_PROVISION_CLASSES)
         self.assertIn("--boot \"$provision_seconds\" --workload \"$workload_seconds\"", source)
         self.assertNotIn('--timeout "$vm_timeout"', source)

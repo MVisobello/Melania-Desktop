@@ -1690,7 +1690,7 @@ from pathlib import Path
 
 log = Path(sys.argv[1])
 kind = sys.argv[2]
-if kind not in {"live", "live-unplug", "live-rotated-unplug", "live-revert", "live-keep", "console"}:
+if kind not in {"live", "live-unplug", "live-rotated-unplug", "live-translated-revert", "live-revert", "live-keep", "console"}:
     raise RuntimeError("invalid test probe scope")
 is_live = kind != "console"
 
@@ -1753,6 +1753,8 @@ def read_mode(connector, index):
 primary = None
 secondary = None
 rotate_removed = kind == "live-rotated-unplug"
+translated_revert = kind == "live-translated-revert"
+right_half_turn = rotate_removed or translated_revert
 for index in range(2):
     row = request(f"DISP HEAD {revision} {index}\n").split()
     if len(row) != 7 or row[:2] != ["DISP", "HEAD"] or int(row[2]) != revision:
@@ -1762,10 +1764,10 @@ for index in range(2):
         raise RuntimeError("invalid active display catalog")
     timing = read_mode(connector, current)
     if timing[:2] == (1280, 800):
-        if primary is not None or orientations != 1 or (rotate_removed and timing[2] != 74994):
+        if primary is not None or orientations != 1 or (right_half_turn and timing[2] != 74994):
             raise RuntimeError("primary output was ambiguous")
         primary = connector, current, count
-    elif rotate_removed:
+    elif right_half_turn:
         if secondary is not None or orientations != 5 or timing != (1024, 768, 60004):
             raise RuntimeError("right output did not advertise only its known 0 and 180 degree modes")
         secondary = connector, current
@@ -1773,7 +1775,7 @@ for index in range(2):
         raise RuntimeError("unexpected orientation-capable display in ordinary fixture")
 if primary is None:
     raise RuntimeError("catalog did not report the actual primary timing")
-if rotate_removed:
+if right_half_turn:
     if secondary is None:
         raise RuntimeError("display catalog did not offer the exact independent half-turn cohort")
     if request(f"DISP ORIENTATION {revision} {secondary[0]}\n") != f"DISP ORIENTATION {revision} {secondary[0]} 0":
@@ -1862,6 +1864,64 @@ if kind in {"live-unplug", "live-rotated-unplug"}:
     print("MELANIA_QEMU_PREVIEW_UNPLUG_DECISION=" +
           ("endpoint-closed" if decision is None else "rejected"), flush=True)
     sys.exit(0)
+if translated_revert:
+    client = Path(sys.argv[3])
+    first_output, second_output = (Path(f"/sys/class/drm/card0-Virtual-{i}") for i in (1, 2))
+
+    def held_connected_pair():
+        for output in (first_output, second_output):
+            if ((output / "status").read_text().strip() != "connected"
+                    or (output / "enabled").read_text().strip() != "enabled"):
+                raise RuntimeError("translated preview must retain both connected active virtual outputs")
+
+    def frame_route(trace, sequence, connector):
+        rows = re.findall(fr"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={sequence} "
+                          fr"generation=[1-9][0-9]* connector={connector} crtc=([1-9][0-9]*) "
+                          r"fb=([1-9][0-9]*)$", trace, re.MULTILINE)
+        if len(rows) != 1:
+            raise RuntimeError(f"missing unique actual translated frame route {sequence}/{connector}")
+        return rows[0][0]
+
+    if generation != revision:
+        raise RuntimeError("translated preview changed the original admitted catalog revision")
+    held_connected_pair()
+    wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
+    wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=10 window=B$", client)
+    client_trace = client.read_text(errors="replace")
+    a9 = client_trace.find("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=9 window=A\n")
+    fresh = client_trace.find("MELANIA_QEMU_TRANSLATED_ORIGINAL_PAIR_FRESH=true\n")
+    b10 = client_trace.find("MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=10 window=B\n")
+    if not 0 <= a9 < fresh < b10:
+        raise RuntimeError("translated pair was not proved by the real A9/B10 client receipts")
+    # Keep is tested after both candidate buffers: the ordinary lane could
+    # now accept it, but the translated private lane must still refuse it.
+    if request(f"MODE KEEP {generation}\n") != "MODE REJECTED":
+        raise RuntimeError("translated preview unexpectedly allowed Keep")
+    if request(f"MODE REVERT {generation+1}\n") != "MODE REJECTED":
+        raise RuntimeError("translated preview accepted a foreign Revert revision")
+    active_generation, remaining = status()
+    if active_generation != generation or not 0 < remaining <= second <= 50_000:
+        raise RuntimeError("translated preview lost the same live revision before Revert")
+    if request(f"MODE REVERT {generation}\n") != "MODE OK":
+        raise RuntimeError("translated same-revision Revert was not accepted")
+    wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_MANUAL_REVERT_MS=[1-9][0-9]*$")
+    wait_for(r"^MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES=0 before_frame=11$", client)
+    wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=12 window=B$", client)
+    held_connected_pair()
+    trace = log.read_text(errors="replace")
+    original = {str(primary[0]): frame_route(trace, 3, primary[0]),
+                str(secondary[0]): frame_route(trace, 4, secondary[0])}
+    final = {str(primary[0]): frame_route(trace, 11, primary[0]),
+             str(secondary[0]): frame_route(trace, 12, secondary[0])}
+    candidate_rows = re.findall(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_FRAME_FLIP "
+                                r"connector=([1-9][0-9]*) crtc=([1-9][0-9]*) fb=[1-9][0-9]*$",
+                                trace, re.MULTILINE)
+    if (original != final or len(set(original.values())) != 2 or len(candidate_rows) != 12
+            or any(candidate_rows.count((connector, crtc)) != 6 for connector, crtc in original.items())):
+        raise RuntimeError("translated candidate or restored originals changed physical CRTC routes")
+    print(f"MELANIA_QEMU_TRANSLATED_REVERT_SAME_REVISION={generation}", flush=True)
+    print("MELANIA_QEMU_TRANSLATED_PHYSICAL_PAIR_HELD=true", flush=True)
+    print("MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true", flush=True)
 if kind == "live-revert":
     if request(f"MODE REVERT {generation+1}\n") != "MODE REJECTED":
         raise RuntimeError("stale revert generation accepted")
@@ -1974,6 +2034,10 @@ run_native_xdg_multihead_shm_probe() (
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
   local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no rotate_removed=no dense_survivor=no
+  local translated="${12:-no}"
+  [[ "$translated" == no || ( "$translated" == YES_DISPOSABLE_QEMU &&
+    "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot:$unplug" == 0:1:ipc:primary:no:no:no:no:no:no:no ) ]] ||
+    fatal 'translated_preview_requires_exact_no_detach_fixture'
   if [[ "$unplug" == ROTATE_REMOVED_DISPOSABLE_QEMU ]]; then
     [[ "$mixed" == 0 ]] || fatal 'rotated_withdrawal_requires_unscaled_heads'
     rotate_removed=YES_DISPOSABLE_QEMU
@@ -2139,6 +2203,18 @@ run_native_xdg_multihead_shm_probe() (
     if [[ "$idle" != YES_DISPOSABLE_QEMU ]]; then
       client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW=YES_DISPOSABLE_QEMU)
     fi
+  fi
+  if [[ "$translated" == YES_DISPOSABLE_QEMU ]]; then
+    server_environment+=(MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH=YES_DISPOSABLE_QEMU
+      MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW=YES_DISPOSABLE_QEMU
+      MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN=YES_DISPOSABLE_QEMU)
+    client_environment+=(MELANIA_QEMU_PREVIEW_HALF_TURN=YES_DISPOSABLE_QEMU
+      MELANIA_QEMU_LATE_PREVIEW=HALF_TURN_TRANSLATED_REVERT)
+    mode_control=live-translated-revert
+    first_candidate=5
+    candidate_viewport=2368x768
+    restored_viewport=2368x768
+    candidate_seam=1344
   fi
   local server=/mnt/melania-native/melania-native
   local client=/mnt/melania-native/melania-two-continuous-client
@@ -2632,8 +2708,10 @@ run_native_xdg_multihead_shm_probe() (
         fatal 'secondary_selection_did_not_preserve_primary_and_same_wayland_proxies'
     fi
   else
+    local restored_seam=1280
+    if [[ "$translated" == YES_DISPOSABLE_QEMU ]]; then restored_seam=1344; fi
     grep -Fqx "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=restored viewport=$restored_viewport" "$dir/server.log" &&
-      grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=1280 before_frame=11' "$dir/client.log" ||
+      grep -Fqx "MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=restored right_x=$restored_seam before_frame=11" "$dir/client.log" ||
       fatal 'native_xdg_multihead_wayland_restored_mode_and_origin_missing'
   fi
   fi
@@ -2914,6 +2992,32 @@ run_preview_hot_unplug_probe() (
   run_native_xdg_multihead_shm_probe "${2:-0}" 0 ipc primary no no no no no no "${1:-YES_DISPOSABLE_QEMU}"
 )
 
+run_translated_preview_revert_probe() (
+  local first=/sys/class/drm/card0-Virtual-1 second=/sys/class/drm/card0-Virtual-2
+  local link virtio_bound=0
+  for link in /sys/class/drm/card0/device/driver /sys/class/drm/card0/device/virtio*/driver; do
+    if [[ -L "$link" && "$(basename "$(readlink -f "$link")")" == virtio_gpu ]]; then virtio_bound=1; fi
+  done
+  [[ "$EUID" == 0 && "$virtio_bound" == 1 && -w "$second/status" &&
+     "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'translated_preview_requires_isolated_one_active_virtio_console'
+  # Connect the spare only for bootstrap. Never force it off: post-Revert
+  # shutdown independently restores the console while it stays connected.
+  printf '%s\n' on > "$second/status" || fatal 'translated_preview_virtual_bootstrap_failed'
+  for _ in $(seq 1 50); do
+    [[ "$(cat "$second/status")" == connected ]] && break
+    sleep .1
+  done
+  [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'translated_preview_spare_not_connected_unused'
+  run_native_xdg_multihead_shm_probe 0 1 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+  [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'translated_preview_console_or_connected_spare_not_restored'
+  report 'MELANIA_QEMU_TRANSLATED_PREVIEW_REVERT_PASS=true'
+)
+
 run_dual_output_probe() (
   local first=/sys/class/drm/card0-Virtual-1
   local second=/sys/class/drm/card0-Virtual-2
@@ -3154,7 +3258,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --preview-rotate-removed-only || "${1:-}" == --preview-survivor-left-150-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --translated-preview-revert-only || "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --preview-rotate-removed-only || "${1:-}" == --preview-survivor-left-150-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -3178,6 +3282,8 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
   elif [[ "$1" == --idle-vt-only ]]; then
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
+  elif [[ "$1" == --translated-preview-revert-only ]]; then
+    run_translated_preview_revert_probe
   elif [[ "$1" == --preview-hot-unplug-only ]]; then
     MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=preview-hot-unplug run_preview_hot_unplug_probe
   elif [[ "$1" == --preview-survivor-only ]]; then
