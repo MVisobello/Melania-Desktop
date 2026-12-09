@@ -25,8 +25,240 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 const W:usize=360;
 const H:usize=224;
 
+/// Optional capture for the translated pre-detach fixture. No entry point
+/// enables it yet. wl_output.Done is the commit boundary for all four fields.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct TranslatedOutputFields {
+    mode:Option<(i32,i32,i32)>,
+    origin:Option<(i32,i32)>,
+    transform:Option<wl_output::Transform>,
+    scale:Option<i32>,
+}
+
+#[derive(Default)]
+struct TranslatedPreviewWire {
+    outputs:Vec<TranslatedOutput>,
+    failed:bool,
+    track_frames:bool,
+    pending:Option<TranslatedFrame>,
+    completed:[Option<wl_buffer::WlBuffer>;2],
+}
+
+struct TranslatedOutput {
+    name:u32,
+    proxy:wl_output::WlOutput,
+    batch:TranslatedOutputBatch,
+}
+
+#[derive(Default)]
+struct TranslatedOutputBatch {
+    pending:TranslatedOutputFields,
+    committed:TranslatedOutputFields,
+    done:u32,
+}
+
+impl TranslatedOutputBatch {
+    fn observe(&mut self,event:&wl_output::Event)->bool {
+        match event {
+            wl_output::Event::Mode{flags,width,height,refresh} if matches!(flags,
+                wayland_client::WEnum::Value(value) if value.contains(wl_output::Mode::Current))=>{
+                self.pending.mode=Some((*width,*height,*refresh));
+            },
+            wl_output::Event::Geometry{x,y,transform,..}=>{
+                self.pending.origin=Some((*x,*y));
+                self.pending.transform=match transform {wayland_client::WEnum::Value(value)=>Some(*value),_=>None};
+            },
+            wl_output::Event::Scale{factor}=>self.pending.scale=Some(*factor),
+            wl_output::Event::Done=>{
+                let Some(next)=self.done.checked_add(1) else {return false;};
+                self.done=next;
+                self.committed=self.pending;
+            },
+            _=>{},
+        }
+        true
+    }
+}
+
+#[test]
+fn translated_right_output_commits_geometry_scale_and_transform_only_at_done() {
+    use wayland_client::WEnum::Value;
+    let mut batch=TranslatedOutputBatch::default();
+    let geometry=|transform|wl_output::Event::Geometry{x:1344,y:0,
+        physical_width:250,physical_height:200,subpixel:Value(wl_output::Subpixel::Unknown),
+        make:"fixture".into(),model:"Virtual-2".into(),transform:Value(transform)};
+    assert!(batch.observe(&wl_output::Event::Mode{flags:Value(wl_output::Mode::Current),
+        width:1024,height:768,refresh:60004}));
+    assert!(batch.observe(&geometry(wl_output::Transform::Normal)));
+    assert!(batch.observe(&wl_output::Event::Scale{factor:1}));
+    assert_eq!(batch.done,0);
+    assert_eq!(batch.committed,TranslatedOutputFields::default());
+    assert!(batch.observe(&wl_output::Event::Done));
+    assert_eq!(batch.committed,TranslatedOutputFields{
+        mode:Some((1024,768,60004)),origin:Some((1344,0)),
+        transform:Some(wl_output::Transform::Normal),scale:Some(1),
+    });
+    assert!(batch.observe(&geometry(wl_output::Transform::_180)));
+    assert_eq!(batch.committed.transform,Some(wl_output::Transform::Normal));
+    assert!(batch.observe(&wl_output::Event::Done));
+    assert_eq!(batch.committed.transform,Some(wl_output::Transform::_180));
+    assert_eq!(batch.committed.scale,Some(1));
+    assert_eq!(batch.done,2);
+}
+
+struct TranslatedFrame {
+    role:usize,
+    buffer:wl_buffer::WlBuffer,
+    callback:wl_callback::WlCallback,
+    released:bool,
+    called:bool,
+}
+
+impl TranslatedPreviewWire {
+    fn add(&mut self,name:u32,proxy:&wl_output::WlOutput) {
+        if self.outputs.len()==2 || self.outputs.iter().any(|o|o.name==name || &o.proxy==proxy) {
+            self.failed=true;
+            return;
+        }
+        self.outputs.push(TranslatedOutput{name,proxy:proxy.clone(),batch:Default::default()});
+    }
+
+    fn remove(&mut self,name:u32) {
+        if self.outputs.iter().any(|o|o.name==name) {self.failed=true;}
+    }
+
+    fn output(&mut self,proxy:&wl_output::WlOutput,event:&wl_output::Event) {
+        let Some(o)=self.outputs.iter_mut().find(|o|&o.proxy==proxy) else {self.failed=true;return;};
+        if !o.batch.observe(event) {self.failed=true;}
+    }
+
+    fn callback(&mut self,proxy:&wl_callback::WlCallback) {
+        if !self.track_frames {return;}
+        if let Some(frame)=self.pending.as_mut().filter(|frame|!frame.called && &frame.callback==proxy) {
+            frame.called=true;
+            self.complete();
+        } else {self.failed=true;}
+    }
+
+    fn release(&mut self,proxy:&wl_buffer::WlBuffer) {
+        if !self.track_frames {return;}
+        if let Some(frame)=self.pending.as_mut().filter(|frame|!frame.released && &frame.buffer==proxy) {
+            frame.released=true;
+            self.complete();
+        } else {self.failed=true;}
+    }
+
+    fn complete(&mut self) {
+        if self.pending.as_ref().is_some_and(|frame|frame.released && frame.called) {
+            let frame=self.pending.take().expect("checked translated client's pending frame");
+            self.completed[frame.role]=Some(frame.buffer);
+        }
+    }
+
+    fn checked_outputs(&self,turned:bool)->Result<[&TranslatedOutput;2],Box<dyn Error>> {
+        use wl_output::Transform::{Normal,_180};
+        if self.failed || self.outputs.len()!=2 {return Err("translated original output inventory changed".into());}
+        let at=|x,mode,transform|{
+            let expected=TranslatedOutputFields{mode:Some(mode),origin:Some((x,0)),transform:Some(transform),scale:Some(1)};
+            self.outputs.iter().find(|o|o.batch.done>0 && o.proxy.is_alive() && o.batch.committed==expected)
+                .ok_or("translated output lacks complete exact wl_output.done fields")
+        };
+        // wl_output.scale=1 and this lane must exclude fractional/mixed
+        // buffers: the exact compositor scale numerator is 120/120 (100%).
+        Ok([at(64,(1280,800,74994),Normal)?,at(1344,(1024,768,60004),if turned {_180}else{Normal})?])
+    }
+}
+
+/// Keep real app surfaces and output proxies from boot through restoration.
+/// The setup/driver must enable wire capture before registry traffic.
+struct TranslatedPreviewAssertions {
+    outputs:[wl_output::WlOutput;2],
+    roles:[wl_surface::WlSurface;2],
+    previous:[wl_buffer::WlBuffer;2],
+    before_right_done:u32,
+    turned_right_done:Option<u32>,
+}
+
+impl TranslatedPreviewAssertions {
+    fn begin(state:&Client,previous:[wl_buffer::WlBuffer;2])->Result<Self,Box<dyn Error>> {
+        if !state.multihead_shm || state.multihead_mixed_scale || state.fractional_probe ||
+            state.preview_withdrawal || previous[0]==previous[1] {
+            return Err("translated preview must be the fixed independent 100% retained pair".into());
+        }
+        let wire=state.translated_preview.as_ref().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(false)?;
+        let a=state.first_surface.as_ref().filter(|s|s.is_alive()).ok_or("missing original role A")?;
+        let b=state.second_surface.as_ref().filter(|s|s.is_alive() && *s!=a).ok_or("missing original role B")?;
+        Ok(Self{outputs:[left.proxy.clone(),right.proxy.clone()],roles:[a.clone(),b.clone()],
+            previous,before_right_done:right.batch.done,turned_right_done:None})
+    }
+
+    fn same_roles(&self,state:&Client)->bool {
+        state.first_surface.as_ref()==Some(&self.roles[0]) && state.second_surface.as_ref()==Some(&self.roles[1]) &&
+            self.roles.iter().all(Proxy::is_alive)
+    }
+
+    fn observe_turn(&mut self,state:&mut Client)->Result<(),Box<dyn Error>> {
+        let wire=state.translated_preview.as_ref().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(true)?;
+        if self.turned_right_done.is_some() || !self.same_roles(state) ||
+            (&left.proxy,&right.proxy)!=(&self.outputs[0],&self.outputs[1]) || right.batch.done<=self.before_right_done {
+            return Err("translated preview did not turn the original right output".into());
+        }
+        self.turned_right_done=Some(right.batch.done);
+        state.translated_preview.as_mut().expect("checked translated observer").track_frames=true;
+        Ok(())
+    }
+
+    /// The caller sets this for each exact new buffer/callback pair
+    /// immediately before that original role's attach + damage + commit.
+    fn track_fresh(&self,state:&mut Client,surface:&wl_surface::WlSurface,buffer:&wl_buffer::WlBuffer,
+        callback:&wl_callback::WlCallback)->Result<(),Box<dyn Error>> {
+        let role=self.roles.iter().position(|original|original==surface).ok_or("replacement translated role")?;
+        if self.turned_right_done.is_none() || !self.same_roles(state) ||
+            !buffer.is_alive() || !callback.is_alive() || self.previous.contains(buffer) {
+            return Err("not fresh translated client work".into());
+        }
+        let wire=state.translated_preview.as_mut().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(true)?;
+        if (&left.proxy,&right.proxy)!=(&self.outputs[0],&self.outputs[1]) ||
+            wire.pending.is_some() || wire.completed[role].is_some() ||
+            wire.completed.iter().flatten().any(|done|done==buffer) {
+            return Err("duplicate or unsettled translated client frame".into());
+        }
+        wire.pending=Some(TranslatedFrame{role,buffer:buffer.clone(),callback:callback.clone(),released:false,called:false});
+        Ok(())
+    }
+
+    fn require_fresh_before_revert(&self,state:&Client)->Result<(),Box<dyn Error>> {
+        let wire=state.translated_preview.as_ref().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(true)?;
+        if self.turned_right_done.is_none() || !self.same_roles(state) || wire.pending.is_some() ||
+            wire.completed.iter().any(Option::is_none) || (&left.proxy,&right.proxy)!=(&self.outputs[0],&self.outputs[1]) {
+            return Err("translated preview must hold both original fresh frames before Revert".into());
+        }
+        Ok(())
+    }
+
+    /// Wire-only. The fixture controller must independently prove a
+    /// MODE STATUS of the original live revision and a real REVERT of
+    /// that same revision. Normal alone could indicate ordinary expiry.
+    fn observe_normal_after_revert(self,state:&Client)->Result<(),Box<dyn Error>> {
+        let wire=state.translated_preview.as_ref().ok_or("missing translated wire observer")?;
+        let [left,right]=wire.checked_outputs(false)?;
+        if wire.pending.is_some() || wire.completed.iter().any(Option::is_none) || !self.same_roles(state) ||
+            (&left.proxy,&right.proxy)!=(&self.outputs[0],&self.outputs[1]) ||
+            self.turned_right_done.is_none_or(|previous|right.batch.done<=previous) {
+            return Err("translated Revert did not restore Normal on the same live right output".into());
+        }
+        Ok(())
+    }
+}
+
+
 #[derive(Default)]
 struct Client {
+    translated_preview:Option<TranslatedPreviewWire>,
     compositor:Option<wl_compositor::WlCompositor>,
     wm:Option<xdg_wm_base::XdgWmBase>,
     shm:Option<wl_shm::WlShm>,
@@ -111,6 +343,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
     fn event(state:&mut Self,registry:&wl_registry::WlRegistry,
              event:wl_registry::Event,_:&(),_:&Connection,qh:&QueueHandle<Self>) {
         if let wl_registry::Event::GlobalRemove{name}=event {
+            if let Some(wire)=state.translated_preview.as_mut() {wire.remove(name);}
             if state.preview_withdrawal &&
                 state.original_output_names.iter().any(|(id,_)|*id==name) {
                 let retired=state.original_membership_outputs[1].as_ref().is_some_and(|right|
@@ -132,6 +365,7 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
                 "wl_output"=>{
                     let output:wl_output::WlOutput=registry.bind(name,version.min(3),qh,());
+                    if let Some(wire)=state.translated_preview.as_mut() {wire.add(name,&output);}
                     if state.preview_withdrawal {
                         if state.original_output_names.len()>=2 ||
                             state.original_output_names.iter().any(|(id,_)|*id==name) {
@@ -464,6 +698,7 @@ impl Dispatch<fraction::WpFractionalScaleV1,usize> for Client {
 impl Dispatch<wl_output::WlOutput,()> for Client {
     fn event(state:&mut Self,output:&wl_output::WlOutput,event:wl_output::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
+        if let Some(wire)=state.translated_preview.as_mut() {wire.output(output,&event);}
         match event {
             wl_output::Event::Mode{flags,width,height,refresh} if refresh>0=>{
                 let expected=if state.alternate_output {(1024,768)} else {(1280,800)};
@@ -535,6 +770,7 @@ impl Dispatch<wl_callback::WlCallback,()> for Client {
     fn event(state:&mut Self,proxy:&wl_callback::WlCallback,event:wl_callback::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
         if let wl_callback::Event::Done{callback_data}=event {
+            if let Some(wire)=state.translated_preview.as_mut() {wire.callback(proxy);}
             if let Some(expected)=state.s3_expected_callback.as_ref() {
                 if expected==proxy {state.s3_callbacks+=1;} else {state.s3_error=true;}
             }
@@ -576,6 +812,7 @@ impl Dispatch<wl_buffer::WlBuffer,()> for Client {
     fn event(state: &mut Self,proxy:&wl_buffer::WlBuffer,event:wl_buffer::Event,
              _:&(),_:&Connection,_:&QueueHandle<Self>) {
         if let wl_buffer::Event::Release=event {
+            if let Some(wire)=state.translated_preview.as_mut() {wire.release(proxy);}
             if let Some(expected)=state.s3_expected_buffer.as_ref() {
                 if expected==proxy {state.s3_releases+=1;} else {state.s3_error=true;}
             }
