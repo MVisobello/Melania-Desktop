@@ -139,6 +139,110 @@ impl<M: Eq> BlackReservation<M> {
     }
 }
 
+/// Conservative control-plane model for the disposable installed path. The
+/// renderer and central input/dispatch loop must establish an actual barrier
+/// before constructing this in runtime; this module does not close either.
+/// No ordinary scene, Wayland locker, auth or teardown authority is exposed.
+pub(crate) struct BlackOnlyHold<M> {
+    pending: Option<BlackReservation<M>>,
+    held: Option<BlackReceipt<M>>,
+    requested_at: Instant,
+    requester: Option<NonZeroU64>,
+    may_acknowledge: bool,
+}
+
+impl<M: Eq> BlackOnlyHold<M> {
+    /// 'requester' is a private lifecycle generation, not a UID, commodity
+    /// socket identity or caller-supplied PID. A fresh reservation must be
+    /// created *after* this attempt's local request and closed intake barrier.
+    pub(crate) fn begin(
+        requester: NonZeroU64,
+        requested_at: Instant,
+        intake_closed_at: Instant,
+        reservation: BlackReservation<M>,
+    ) -> Option<Self> {
+        let last = requested_at.checked_add(std::time::Duration::from_secs(8))?;
+        (requested_at <= intake_closed_at
+            && intake_closed_at <= reservation.started
+            && reservation.deadline <= last)
+            .then_some(Self {
+                pending: Some(reservation),
+                held: None,
+                requested_at,
+                requester: Some(requester),
+                may_acknowledge: false,
+            })
+    }
+
+    /// The original atomic submission and same-worker post-drain kernel
+    /// readback must arrive here. A pre-lock or foreign completed receipt
+    /// cannot be supplied instead of the reservation this model consumed.
+    pub(crate) fn verified(
+        &mut self,
+        observed: Option<CurrentPair<M>>,
+        events: [BlackCompletion; 2],
+        now: Instant,
+    ) -> bool {
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
+        let Some(receipt) = pending.complete(observed, events, now) else {
+            self.invalidate();
+            return false;
+        };
+        self.held = Some(receipt);
+        self.may_acknowledge = self.requester.is_some();
+        true
+    }
+
+    /// Peer abandonment never relaxes protection. A flight already submitted
+    /// can still retire to an internally verified black hold.
+    pub(crate) fn requester_departed(&mut self, requester: NonZeroU64) {
+        if self.requester == Some(requester) {
+            self.requester = None;
+            self.may_acknowledge = false;
+        }
+    }
+
+    /// Drain compositor-owned lifecycle events before checking; on a pause,
+    /// detach or worker/FD retirement, capture cannot be reused even if the
+    /// original outputs later look identical. Invalidate before any reuse.
+    pub(crate) fn invalidate(&mut self) {
+        self.pending = None;
+        self.held = None;
+        self.requester = None;
+        self.may_acknowledge = false;
+    }
+
+    /// Called only by the owner after an immediate current read and liveness
+    /// check. Returns a one-time ordering decision, NOT a protocol event or
+    /// permission to reopen input, replace protected buffers, or unlock.
+    pub(crate) fn take_acknowledgement(
+        &mut self,
+        current_requester: Option<NonZeroU64>,
+        current: Option<&CurrentPair<M>>,
+        now: Instant,
+    ) -> bool {
+        if !self.may_acknowledge {
+            return false;
+        }
+        self.may_acknowledge = false;
+        self.requester.is_some()
+            && self.requester == current_requester
+            && self.requested_at <= now
+            && self
+                .held
+                .as_ref()
+                .is_some_and(|receipt| receipt.matches_snapshot(current, now))
+    }
+
+    /// State exists solely while the entire ordinary route remains sealed.
+    /// Loss of a proof is not evidence that the framebuffer is safe to show.
+    pub(crate) fn ordinary_route_allowed(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +297,99 @@ mod tests {
             submission: generation(4),
             observed: at,
         })
+    }
+
+    #[test]
+    fn protected_ack_is_one_shot_after_exact_fresh_completion() {
+        let request = Instant::now();
+        let armed = request + Duration::from_millis(5);
+        let old = pair();
+        let new = targets(old.clone());
+        assert!(BlackOnlyHold::begin(
+            generation(8),
+            armed,
+            armed,
+            reserve(old.clone(), request).unwrap()
+        )
+        .is_none());
+        let mut state =
+            BlackOnlyHold::begin(generation(8), request, armed, reserve(old, armed).unwrap())
+                .unwrap();
+        assert!(!state.take_acknowledgement(Some(generation(8)), Some(&new), armed));
+        assert!(state.verified(Some(new.clone()), events(armed), armed));
+        assert!(state.take_acknowledgement(Some(generation(8)), Some(&new), armed));
+        assert!(!state.take_acknowledgement(Some(generation(8)), Some(&new), armed));
+        state.requester_departed(generation(8));
+        assert!(!state.ordinary_route_allowed());
+    }
+
+    #[test]
+    fn no_ack_after_death_foreign_peer_or_unreadable_or_expired_front() {
+        let t = Instant::now();
+        let old = pair();
+        let new = targets(old.clone());
+        for case in 0..5 {
+            let mut state =
+                BlackOnlyHold::begin(generation(8), t, t, reserve(old.clone(), t).unwrap())
+                    .unwrap();
+            if case == 0 {
+                state.requester_departed(generation(8));
+            }
+            assert!(state.verified(Some(new.clone()), events(t), t));
+            if case == 4 {
+                state.invalidate();
+            }
+            assert!(!state.take_acknowledgement(
+                Some(generation(if case == 1 { 9 } else { 8 })),
+                if case == 2 { None } else { Some(&new) },
+                if case == 3 {
+                    t + Duration::from_secs(2)
+                } else {
+                    t
+                }
+            ));
+            assert!(!state.take_acknowledgement(Some(generation(8)), Some(&new), t));
+            assert!(!state.ordinary_route_allowed());
+        }
+    }
+
+    #[test]
+    fn closing_intake_does_not_restart_the_eight_second_bound() {
+        let t = Instant::now();
+        let armed = t + Duration::from_secs(7);
+        let old = pair();
+        assert!(BlackOnlyHold::begin(
+            generation(8),
+            t,
+            armed,
+            reserve(old.clone(), armed).unwrap()
+        )
+        .is_none());
+        let exactly = BlackReservation::reserve(
+            old,
+            [id(20), id(21)],
+            generation(4),
+            armed,
+            t + Duration::from_secs(8),
+        )
+        .unwrap();
+        assert!(BlackOnlyHold::begin(generation(8), t, armed, exactly).is_some());
+    }
+
+    #[test]
+    fn failed_or_invalidated_submissions_cannot_be_revived() {
+        let t = Instant::now();
+        let old = pair();
+        let new = targets(old.clone());
+        let mut state =
+            BlackOnlyHold::begin(generation(8), t, t, reserve(old.clone(), t).unwrap()).unwrap();
+        assert!(!state.verified(Some(old.clone()), events(t), t));
+        assert!(!state.verified(Some(new.clone()), events(t), t));
+        let mut state =
+            BlackOnlyHold::begin(generation(8), t, t, reserve(old, t).unwrap()).unwrap();
+        state.invalidate();
+        assert!(!state.verified(Some(new), events(t), t));
+        assert!(!state.ordinary_route_allowed());
     }
 
     #[test]

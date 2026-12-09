@@ -45,6 +45,17 @@ if [[ -e "$payload/login-dual-profile" || -L "$payload/login-dual-profile" ]]; t
      "$(cat "$payload/login-dual-profile")" == greetd-dual-admission ]] || fail invalid_dual_admission_profile
   dual_admission=yes
 fi
+dual_prepare=no
+prepare_profile="$payload/login-dual-prepare-profile"
+if [[ -e "$prepare_profile" || -L "$prepare_profile" ]]; then
+  [[ "$dual_admission" == yes && -f "$prepare_profile" && ! -L "$prepare_profile" &&
+     "$(stat -c '%u:%a:%s' "$prepare_profile")" == 0:444:20 &&
+     "$(cat "$prepare_profile")" == greetd-dual-prepare &&
+     "$(findmnt -no FSTYPE,OPTIONS --target "$prepare_profile")" =~ ^iso9660[[:space:]]ro(,|$) ]] ||
+    fail invalid_dual_prepare_profile
+  dual_prepare=yes
+fi
+unset MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_PREPARE
 child=''
 cleanup() {
   if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi
@@ -105,6 +116,9 @@ elif [[ "$mode" == native ]]; then
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU \
       MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT=YES_DISPOSABLE_QEMU \
       MELANIA_NATIVE_QEMU_GREETD_DUAL_READBACK=YES_DISPOSABLE_QEMU
+    if [[ "$dual_prepare" == yes ]]; then
+      export MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_PREPARE=YES_DISPOSABLE_QEMU
+    fi
   elif [[ "$persistent" == yes ]]; then
     export MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU
     export MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU
@@ -168,6 +182,11 @@ elif [[ "$mode" == native ]]; then
        "$(grep -Fxc 'MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true' "$work/render.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$work/render.log")" == 1 ]] ||
       fail missing_real_dual_startup_receipts
+    offscreen_count="$(grep -Fxc 'MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_SPARES_PREPARED_OFFSCREEN=2' "$work/render.log" || true)"
+    case "$dual_prepare:$offscreen_count" in
+      yes:1|no:0) ;;
+      *) fail wrong_dual_offscreen_preparation_receipt ;;
+    esac
     printf '%s %s\n' "$child" "$socket" > "$work/runtime-ready.pending"
     mv -T -- "$work/runtime-ready.pending" "$work/runtime-ready"
     for ((i=0;i<200;i++)); do

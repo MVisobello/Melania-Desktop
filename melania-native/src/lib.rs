@@ -53,6 +53,12 @@ pub mod input_registry;
 pub mod native_presentation_guard;
 #[allow(dead_code)]
 mod paired_black_reservation;
+#[allow(dead_code)]
+mod tagged_drm_pair;
+#[allow(dead_code)]
+mod tagged_atomic_uapi;
+#[allow(dead_code)]
+mod tagged_drm_reader;
 #[path = "../auth/supervisor.rs"]
 pub mod native_wake_auth;
 pub mod native_system_sleep;
@@ -73,6 +79,8 @@ pub mod native_mode_preview;
 pub mod native_mode_preview_ipc;
 pub(crate) mod native_display_catalog;
 pub mod native_atomic_output_test;
+#[allow(dead_code)]
+mod atomic_property_rows;
 pub mod native_kms_scanout;
 pub mod native_drm_flip;
 pub mod native_output_topology;

@@ -179,7 +179,7 @@ fn test_targets(
     if planes.is_empty() || planes.len()>MAX_PLANES {
         return Err("invalid DRM plane inventory for atomic output test".into());
     }
-    let mut request=AtomicModeReq::new();
+    let mut rows=crate::atomic_property_rows::AtomicPropertyRows::default();
     let mut blobs=TrialModeBlobs{card,ids:Vec::new()};
     for target in targets {
         guard()?;
@@ -229,17 +229,18 @@ fn test_targets(
                 (b"CRTC_W".as_slice(),u64::from(w)), (b"CRTC_H".as_slice(),u64::from(h)),
             ] {
                 let (prop,_)=get_property(card,plane,name)?;
-                request.add_raw_property(plane.into(),prop,value);
+                rows.set(plane.into(),prop,value);
             }
             blobs.create(mode)?
         } else {mode_blob};
-        request.add_raw_property(route.connector.into(),connector_crtc,crtc_value);
-        request.add_raw_property(route.crtc.into(),mode_prop,candidate_blob);
-        request.add_raw_property(route.crtc.into(),active_prop,active);
-        request.add_property(plane,fb_prop,property::Value::Framebuffer(Some(target.owned_framebuffer)));
+        rows.set(route.connector.into(),connector_crtc,crtc_value);
+        rows.set(route.crtc.into(),mode_prop,candidate_blob);
+        rows.set(route.crtc.into(),active_prop,active);
+        rows.set(plane.into(),fb_prop,property::Value::Framebuffer(Some(target.owned_framebuffer)).into());
     }
     guard()?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let request=rows.stock_request();
     // One kernel request for all CRTCs, never per-output commits.
     card.atomic_commit(AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET,request.clone())?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;

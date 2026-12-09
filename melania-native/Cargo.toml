@@ -7,6 +7,10 @@ license.workspace = true
 
 # The VM-only Wayland seat/shell bridge is still NOT a native login session.
 # Smithay native feature flags compile alongside (not instead of) winit.
+[features]
+# Unwired borrowed-FD leaf for isolated diagnostic review, off by default.
+diagnostic-tagged-drm = ["rustix/fs"]
+
 [dependencies]
 smithay = { version = "0.7.0", default-features = false, features = [
     "backend_drm", "backend_gbm", "backend_libinput",

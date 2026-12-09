@@ -135,6 +135,16 @@ def publish_dual_shutdown(session, pid):
     print(f"MELANIA_QEMU_DM_GREETD_DUAL_ROOT_SHUTDOWN={session} pid={pid}",flush=True)
 
 
+def verify_prepare_profile(dual):
+    prep=PROFILE.with_name("login-dual-prepare-profile")
+    if os.path.lexists(prep):
+        info=prep.lstat()
+        if (not dual or not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or
+                stat.S_IMODE(info.st_mode)!=0o444 or info.st_size!=20 or
+                prep.read_bytes()!=b"greetd-dual-prepare\n"):
+            raise ValueError("unexpected disposable prepare-only Greetd payload")
+
+
 def main():
     if os.geteuid() != 0 or (BASE / "DISPOSABLE").lstat().st_uid != 0 or PROFILE.read_text().strip() != "runtime-incomplete":
         raise ValueError("runtime teardown observation is disposable-root only")
@@ -148,6 +158,7 @@ def main():
     if cgroup != f"/user.slice/user-{uid}.slice/session-{session}.scope":
         raise ValueError("unexpected systemd logind scope path")
     dual = dual_profile()
+    verify_prepare_profile(dual)
     deadline = time.monotonic() + 120
     candidate = None
     while time.monotonic() < deadline:

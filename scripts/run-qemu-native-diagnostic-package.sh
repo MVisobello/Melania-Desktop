@@ -12,6 +12,11 @@ esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 admission=no
 dual_admission=no
+dual_prepare=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-prepare ]]; then
+  dual_prepare=yes
+  login_load=greetd-dual-admission
+fi
 if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-admission ]]; then
   dual_admission=yes
   login_load=greetd-admission
@@ -105,6 +110,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
         printf '%s\n' greetd-dual-admission > payload/login-dual-profile
         chmod 0444 payload/login-dual-profile
         files+=(login-dual-profile)
+        if [[ "$dual_prepare" == yes ]]; then
+          printf '%s\n' greetd-dual-prepare > payload/login-dual-prepare-profile
+          chmod 0444 payload/login-dual-prepare-profile
+          files+=(login-dual-prepare-profile)
+        fi
       fi
     fi
   fi
@@ -203,6 +213,20 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
       END { exit !((dual=="no" ? h==0 : h==1 && observed<shutdown && shutdown<retired) && p==1 && s==1 && o==1 && r==1 && g==1 && l==1 &&
                   pinned<session && session<observed && observed<retired && retired<gone && gone<labwc) }
     ' "$normalized" || die 'No exact admission-only witness before verified retirement/fresh Labwc login'
+  fi
+  if [[ "$dual_prepare" == yes ]]; then
+    awk '
+      /^MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2$/ { boot=NR; b++ }
+      /^MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_SPARES_PREPARED_OFFSCREEN=2$/ { prepared=NR; p++ }
+      /^MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true$/ { idle=NR; i++ }
+      /^MELANIA_NATIVE_QEMU_DUAL_CONSOLE_RETIREMENT_CONSUMED=true$/ { restored=NR; r++ }
+      /^MELANIA_NATIVE_QEMU_DUAL_CONSOLE_RETIREMENT_RELEASED=true$/ { released=NR; l++ }
+      /^MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_(SUBMIT|COMMIT|FLIP|SCANOUT)/ { bad=1 }
+      END {exit !(b==1 && p==1 && i==1 && r==1 && l==1 && !bad &&
+                  boot<prepared && prepared<idle && idle<restored && restored<released)}
+    ' "$normalized" || die 'No exact offscreen pair before unchanged console retirement'
+  elif grep -Fq 'MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_SPARES_PREPARED_OFFSCREEN=' "$normalized"; then
+    die 'Offscreen tagged preparation unexpectedly ran in the stock profile'
   fi
   if [[ "$login_load" == persistent ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true' "$normalized")" == 1 ]] ||

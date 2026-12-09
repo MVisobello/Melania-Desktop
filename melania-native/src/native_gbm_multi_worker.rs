@@ -1544,6 +1544,26 @@ fn match_greetd_boot_fronts(
             receipt.framebuffer==route.original_fb).count()==1)
 }
 
+// Exact owned alternate slots, distinct from both active boot fronts.
+fn alternate_black_slots(
+    live:&crate::native_output_topology::NativeOutputTopology,
+    owned:&[(connector::Handle,[framebuffer::Handle;2])],
+)->Option<[(connector::Handle,framebuffer::Handle);2]>{
+    let [a,b]=live.active.as_slice() else {return None;};
+    if a.connector==b.connector || a.crtc==b.crtc || a.original_fb==b.original_fb || owned.len()!=2 {
+        return None;
+    }
+    let spare=|route:&crate::native_output_topology::ActiveOutputRoute| {
+        let mut found=owned.iter().filter(|(connector,_)|*connector==route.connector);
+        let &(_,slots)=found.next()?;
+        if found.next().is_some() || slots[0]==slots[1] ||
+            slots.iter().filter(|fb|**fb==route.original_fb).count()!=1 {return None;}
+        slots.into_iter().find(|fb| ![a.original_fb,b.original_fb].contains(fb))
+    };
+    let (left,right)=(spare(a)?,spare(b)?);
+    (left!=right).then_some([(a.connector,left),(b.connector,right)])
+}
+
 pub fn run_qemu_multi_shm_worker(
     stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
@@ -1649,6 +1669,12 @@ fn run_active_multi_shm(
         crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
     };
     guard()?;
+    let prepare_greetd_spares=match std::env::var("MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_PREPARE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if greetd_scope && cfg!(all(feature="diagnostic-tagged-drm",
+            target_os="linux",target_arch="x86_64",target_pointer_width="64"))=>true,
+        _=>return Err("Greetd alternate black fronts require the isolated tagged diagnostic build".into()),
+    };
     let pre_sleep_dma=std::env::var("MELANIA_NATIVE_QEMU_S3_PRE_DMA").as_deref()==Ok("YES_DISPOSABLE_QEMU")
         && retained_sleep.is_some();
     let proof_pixels=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").as_deref() {
@@ -2066,6 +2092,52 @@ fn run_active_multi_shm(
                     return Err("installed Greetd dual boot readback did not match both live fronts".into());
                 }
                 println!("MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2");
+                if prepare_greetd_spares {
+                    // Same renderer and both already-owned secondary swapchain
+                    // BOs. Draw/read every ARGB pixel offscreen without queuing
+                    // even one flip. The ordinary route does not exist yet.
+                    let deadline=Instant::now().checked_add(Duration::from_secs(3))
+                        .ok_or("Greetd spare deadline overflow")?;
+                    let check=|| {
+                        if Instant::now()>=deadline {Err("Greetd black spare readback expired")}
+                        else {Ok(())}
+                    };
+                    let entries=alternate_black_slots(&actual,&swapchains)
+                        .ok_or("Greetd black spares are not owned by exact live routes")?;
+                    let mut virtual_heads=[false;2];
+                    for &(connector,_) in &entries {
+                        let description=card.get_connector(connector,false)?;
+                        let route=actual.active.iter().find(|r|r.connector==connector)
+                            .ok_or("Greetd black spare missing active connector")?;
+                        let idx=usize::try_from(description.interface_id())?.checked_sub(1)
+                            .filter(|&i|i<2).ok_or("unexpected Greetd virtual output number")?;
+                        if description.interface()!=connector::Interface::Virtual ||
+                            description.state()!=connector::State::Connected ||
+                            description.current_encoder()!=Some(route.original_encoder) ||
+                            std::mem::replace(&mut virtual_heads[idx],true) {
+                            return Err("Greetd black spares require both exact live virtual heads".into());
+                        }
+                    }
+                    for (connector,spare) in entries {
+                        check()?;
+                        guard()?;
+                        let projection=*flips.scaled_layout().projections().iter().find(|p|
+                            p.native_head().id==u32::from(connector))
+                            .ok_or("Greetd black spare has no exact renderer projection")?;
+                        draw(&scene,projection,spare,None,true,false)?;
+                        check()?;
+                        guard()?;
+                    }
+                    let (still,still_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                    crate::native_output_topology::verify_unchanged_scanout_epoch(&actual,&timings,&still,&still_timings)?;
+                    if drm_readable(&card)? || !flips.verify_quiescent_topology()? {
+                        return Err("Greetd offscreen preparation altered the active DRM queue".into());
+                    }
+                    check()?;
+                    guard()?;
+                    println!("MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_SPARES_PREPARED_OFFSCREEN=2");
+                }
+
             }
             for receipt in completed {
                 println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={} crtc={} fb={} generation={}",
@@ -2718,6 +2790,22 @@ mod installed_greetd_dual_readback_tests {
     fn receipt(r:ActiveOutputRoute)->MultiOutputFlipReceipt {
         MultiOutputFlipReceipt {connector:r.connector,crtc:r.crtc,framebuffer:r.original_fb,generation:1,vblank:1}
     }
+    #[test]
+    fn exact_alternate_slots_never_alias_active_or_one_another() {
+        let [a,b]=[route(1),route(2)];
+        let actual=NativeOutputTopology {active:vec![a,b]};
+        let [first,second]=[from_u32::<framebuffer::Handle>(55).unwrap(),
+            from_u32(56).unwrap()];
+        let both=[(a.connector,[a.original_fb,first]),(b.connector,[second,b.original_fb])];
+        assert_eq!(alternate_black_slots(&actual,&both),Some([(a.connector,first),(b.connector,second)]));
+        for slots in [[both[0],(b.connector,[b.original_fb,first])],
+            [both[0],(b.connector,[a.original_fb,b.original_fb])],
+            [both[0],(a.connector,[first,second])],
+            [both[0],(b.connector,[second,first])]] {
+            assert!(alternate_black_slots(&actual,&slots).is_none());
+        }
+    }
+
     #[test]
     fn only_exact_pair_of_completed_original_boot_fronts() {
         let [a,b]=[route(1),route(2)];
