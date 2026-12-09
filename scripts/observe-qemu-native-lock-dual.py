@@ -278,12 +278,24 @@ def observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,prior,original
     return pair,seq
 
 
+def post_denial_order(lines,boundary,require_input=False):
+    stages=[D+"RECEIVED=original-black",D+"NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true",
+            D+"DENIAL_EXACT_PAM_AUTH_ERR=true"]
+    if require_input:
+        stages.extend((D+"DENIAL_INPUT_ARMED=true",D+"DENIAL_INPUT_DROPPED=2,2 forwarded=0,0"))
+    marker(lines,*stages,boundary)
+
+
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
     preprompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_PROOF"))
     offscreen=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN"))
     roundtrip=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP"))
     prompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_NEUTRAL_PROMPT_OPTICS"))
+    denial=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_NEUTRAL_DENIAL"))
+    if denial and not prompt:
+        raise RuntimeError("wrong-password proof requires exact held neutral and black return")
+
     if prompt and not roundtrip:
         raise RuntimeError("neutral prompt requires the held black roundtrip diagnostic")
     if ((offscreen or roundtrip) and not preprompt) or (offscreen and roundtrip):
@@ -313,6 +325,7 @@ def run(qmp,barrier,serial,report):
     if preprompt:phases.append("preprompt")
     forward="protected-prompt" if prompt else "replacement-black"
     if roundtrip:phases.extend((forward,"original-black"))
+    if denial:phases.append("denied-black")
     replacement=None
     auth_stages={
         "pam-denied":"PAM_DENIED_WITH_BOTH_BLACK=true",
@@ -345,6 +358,12 @@ def run(qmp,barrier,serial,report):
             continue
         if phase=="original-black":
             observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,replacement,black,nonce_set,forward)
+            if denial:
+                end=time.monotonic()+9  # Guest owns the strict 8s hold budget.
+                armed=D+"DENIAL_INPUT_ARMED=true"
+                _,lines=wait(serial,re.compile(re.escape(armed)),end)
+                post_denial_order(lines,armed)
+                inject_keys(qmp)
             continue
 
         previous=visible if phase=="black" else restored_pair if phase in ("post-present-canary","scoped-input") else black
@@ -404,6 +423,8 @@ def run(qmp,barrier,serial,report):
                 if scoped:marker(lines,D+"RECEIVED=scoped-input",D+"RESTORE_ALLOW_EXACT_UNMAP=true")
                 marker(lines,D+"RECEIVED=restored",D+"RESTORE_ALLOW_EXACT_UNMAP=true",
                        D+"RESTORE_EXACT_UNMAP=true",D+"RESTORE_BLACK_ROLLBACK_EXACT=true",ready[0])
+        if phase=="denied-black":
+            post_denial_order(lines,ready[0],require_input=True)
         nonce=bytes.fromhex(ready[1])
         if nonce==bytes(16) or nonce in nonce_set:
             raise RuntimeError("zero or repeated dual challenge")
@@ -414,6 +435,8 @@ def run(qmp,barrier,serial,report):
         try:
             capture(qmp,report,phase,pair,notes=notes)
             lines=read(serial)
+            if phase=="denied-black":
+                post_denial_order(lines,ready[0],require_input=True)
             if exact_pair(lines,phase,ready[0],previous)!=pair or D+f"RECEIVED={phase}" in lines:
                 raise RuntimeError("dual capture changed before the independent pair echo")
         except (OSError,ValueError,RuntimeError):
@@ -505,6 +528,13 @@ def run(qmp,barrier,serial,report):
         marker(lines,D+"RECEIVED=input",D+"RECEIVED=preprompt",
                D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     require_offscreen_result(lines,offscreen)
+    if denial:
+        marker(lines,D+"RECEIVED=original-black",D+"DENIAL_EXACT_PAM_AUTH_ERR=true",
+               D+"DENIAL_INPUT_ARMED=true",D+"DENIAL_INPUT_DROPPED=2,2 forwarded=0,0",
+               D+"RECEIVED=denied-black","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
+    elif any(line.startswith(D+"DENIAL_") or "phase=denied-black " in line for line in lines):
+        raise RuntimeError("wrong-password fixture contaminated another lane")
+
     black_done=D+"ROUNDTRIP_RETURNED_EXACT=true"
     prompt_done=D+"NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true"
     wrong_forward="replacement-black" if prompt else "protected-prompt"
@@ -542,6 +572,7 @@ def run(qmp,barrier,serial,report):
     if offscreen:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OFFSCREEN_STAYED_BLACK=true",flush=True)
     if prompt:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_NEUTRAL_PROMPT_EXACT_AND_BLACK_RESTORED=true",flush=True)
     elif roundtrip:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_BLACK_ROUNDTRIP_PASS=true",flush=True)
+    if denial:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_NEUTRAL_DENIAL_EXACT_BLACK_INPUT_BLOCKED=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
     if fault:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_POST_PRESENT_FAULT_ROLLBACK_PASS=true",flush=True)
     elif replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)

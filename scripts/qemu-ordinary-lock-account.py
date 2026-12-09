@@ -21,6 +21,7 @@ PORT=Path("/dev/virtio-ports/org.melania.qemu.ordinary-lock-proof")
 OPT="YES_DISPOSABLE_QEMU"
 HELPER=Path("/usr/libexec/melania/pam-verifier")
 PROFILE=Path("/etc/pam.d/melania-native-lock")
+DENIAL_HELPER=Path("/usr/libexec/melania/qemu-pam-rejection-witness")
 
 
 def reflect(stream, path):
@@ -46,7 +47,7 @@ def wait_for_socket(log):
 
 def verify_guest(card_name):
     if (os.getuid()!=0 or os.environ.get("MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST")!=OPT
-            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault")
+            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault","dual-held-neutral-denial")
             or Path("/sys/class/tty/tty0/active").read_text().strip()!="tty1"
             or not any(marker in (Path("/sys/class/dmi/id/sys_vendor").read_text()+
                                   Path("/sys/class/dmi/id/product_name").read_text())
@@ -72,8 +73,10 @@ def run(card_name):
     replay=plan in ("dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault")
     dual_scoped=plan=="dual-pam-replay-input"
     fault=plan=="dual-pam-replay-fault"
+    denial=plan=="dual-held-neutral-denial"
+    install_helper=DENIAL_HELPER if denial else HELPER
 
-    if os.path.lexists(HELPER) or os.path.lexists(PROFILE):
+    if os.path.lexists(install_helper) or os.path.lexists(PROFILE):
         raise RuntimeError("not overwriting an existing PAM configuration")
     sp.run(["/usr/sbin/useradd","--no-create-home","--shell","/usr/sbin/nologin",ACCOUNT],
            check=True,timeout=10)
@@ -95,11 +98,15 @@ def run(card_name):
                check=True,timeout=10,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
         with tempfile.TemporaryDirectory(prefix="melania-ordinary-pam-") as build:
             helper=Path(build)/"pam-verifier"
-            sp.run(["/usr/bin/cc","-std=c17","-Wall","-Wextra","-Werror",
-                    str(PAYLOAD/"pam-verifier.c"),"-lpam","-o",str(helper)],
-                   check=True,timeout=25)
-            sp.run(["/usr/bin/install","-D","-m","0755",str(helper),str(HELPER)],check=True,timeout=10)
-            created.append(HELPER)
+            compile_args=["/usr/bin/cc","-std=c17","-Wall","-Wextra","-Werror"]
+            if denial:
+                compile_args+=["-I",str(PAYLOAD),str(PAYLOAD/"qemu-ordinary-lock-pam-rejection.c"),
+                               "-Wl,--wrap=pam_authenticate,--wrap=pam_end"]
+            else:
+                compile_args+=[str(PAYLOAD/"pam-verifier.c")]
+            sp.run([*compile_args,"-lpam","-o",str(helper)],check=True,timeout=25)
+            sp.run(["/usr/bin/install","-D","-m","0755",str(helper),str(install_helper)],check=True,timeout=10)
+            created.append(install_helper)
         fd=os.open(PROFILE,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o644)
         created.append(PROFILE)
         with os.fdopen(fd,"wb") as file:
@@ -146,7 +153,7 @@ def run(card_name):
         fd,write=os.pipe()
         try:
             try:
-                if os.write(write,secret*2)!=128:
+                if not denial and os.write(write,secret*2)!=128:
                     raise RuntimeError("short credential frame")
             finally:
                 os.close(write)
@@ -158,6 +165,13 @@ def run(card_name):
                             MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD=str(fd),
                             MELANIA_NATIVE_LOCK_WIRE_PROBE="YES_QEMU_VM",MELANIA_NATIVE_WAYLAND_EXPERIMENT="YES_QEMU_VM",
                             MELANIA_NATIVE_TRUSTED_LOCK_PID=str(client.pid))
+            if denial:
+                for key in ("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PAM","MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPARE",
+                            "MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD"):
+                    server_env.pop(key)
+                for key in ("LOCK_DUAL","LOCK_PREPROMPT_PROOF","PROMPT_PREPARE","BLACK_ROUNDTRIP",
+                            "NEUTRAL_PROMPT_OPTICS","NEUTRAL_DENIAL"):
+                    server_env["MELANIA_NATIVE_QEMU_ORDINARY_"+key]=OPT
             if dual:
                 server_env.pop("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPARE")
                 server_env.update(MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL=OPT,
@@ -172,7 +186,7 @@ def run(card_name):
                 server_env["MELANIA_NATIVE_QEMU_ORDINARY_NOTES_INPUT"]=OPT
             with open("/dev/tty1","rb",buffering=0) as tty:
                 server=sp.Popen([*launch,str(PAYLOAD/"melania-native"),"--experimental-wayland-seat"],
-                                stdin=tty,stdout=sp.PIPE,stderr=sp.STDOUT,env=server_env,pass_fds=(fd,))
+                                stdin=tty,stdout=sp.PIPE,stderr=sp.STDOUT,env=server_env,pass_fds=() if denial else (fd,))
                 children.append(server)
         finally:
             os.close(fd)
@@ -196,20 +210,21 @@ def run(card_name):
                 if notes.poll() is not None or time.monotonic()>=by:
                     raise RuntimeError("standalone Notes window did not submit owned SHM")
                 time.sleep(.025)
-        if dual:
-            deliver_name(notes_target)
-            ready=re.compile(r"^MELANIA_NATIVE_ORDINARY_DUAL_NOTES_READY_FOR_LOCK_MS=\d+$",re.M)
-        else:
-            # Both fixture varieties admit the locker only after their
-            # original independent desktop preparation/validation.
-            fd=os.open(RUNTIME/"prewarm-request",os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o444)
-            os.close(fd)
-            ready=re.compile(r"^MELANIA_NATIVE_ORDINARY_LOCK_GPU_PREPARED_INACTIVE_MS=\d+$",re.M)
-        until=time.monotonic()+12
-        while not ready.search(log.read_text()):
-            if server.poll() is not None or time.monotonic()>=until:
-                raise RuntimeError("ordinary GPU prewarm did not become ready")
-            time.sleep(.025)
+        if not denial:
+            if dual:
+                deliver_name(notes_target)
+                ready=re.compile(r"^MELANIA_NATIVE_ORDINARY_DUAL_NOTES_READY_FOR_LOCK_MS=\d+$",re.M)
+            else:
+                # Both fixture varieties admit the locker only after their
+                # original independent desktop preparation/validation.
+                fd=os.open(RUNTIME/"prewarm-request",os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o444)
+                os.close(fd)
+                ready=re.compile(r"^MELANIA_NATIVE_ORDINARY_LOCK_GPU_PREPARED_INACTIVE_MS=\d+$",re.M)
+            until=time.monotonic()+12
+            while not ready.search(log.read_text()):
+                if server.poll() is not None or time.monotonic()>=until:
+                    raise RuntimeError("ordinary GPU prewarm did not become ready")
+                time.sleep(.025)
         deliver_name(target)
         data=client.communicate(timeout=14)[0]
         for marker in (b"MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true",b"MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"):

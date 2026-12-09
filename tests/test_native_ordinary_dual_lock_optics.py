@@ -21,6 +21,24 @@ def stage(phase,front=(43,67),old=(41,66),routes=((36,37,35),(39,40,38))):
 
 
 class OrdinaryDualHost(unittest.TestCase):
+    def test_denial_requires_exact_pam_error_then_unforwarded_input_and_same_black(self):
+        black=stage("black")
+        original=D.exact_pair(black,"black",black[-1])
+        new=stage("denied-black")
+        order=[D.D+"RECEIVED=original-black",D.D+"NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true",
+               D.D+"DENIAL_EXACT_PAM_AUTH_ERR=true",D.D+"DENIAL_INPUT_ARMED=true",
+               D.D+"DENIAL_INPUT_DROPPED=2,2 forwarded=0,0"]
+        D.post_denial_order(order+new,new[-1],require_input=True)
+        self.assertEqual(D.exact_pair(new,"denied-black",new[-1],original),original)
+        for indices in ((0,1,3,4),(0,1,3,2,4),(0,1,2,3),(0,1,2,2,3,4)):
+            with self.assertRaises(RuntimeError):
+                D.post_denial_order([order[i] for i in indices]+new,new[-1],require_input=True)
+        with self.assertRaises(RuntimeError):
+            D.post_denial_order(order[:-1]+[order[-1].replace("0,0","1,0")]+new,new[-1],require_input=True)
+        wrong=stage("denied-black",front=(93,67))
+        with self.assertRaises(RuntimeError):
+            D.exact_pair(wrong,"denied-black",wrong[-1],original)
+
     def test_neutral_prompt_full_pixels_and_no_cross_head_or_all_black_accept(self):
         images=[]
         for head,(w,h) in enumerate(D.SIZES):

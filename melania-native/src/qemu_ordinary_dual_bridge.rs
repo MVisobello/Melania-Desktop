@@ -31,6 +31,59 @@ fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant
     Ok(ack)
 }
 
+// Disposable denial only. No supervisor success or restore receipt exists.
+fn run_denial_witness(deadline:Instant, mut hold:impl FnMut()->Result<(),Box<dyn Error>>)
+    ->Result<(),Box<dyn Error>> {
+    use std::{io::{Read,Write},os::unix::fs::MetadataExt,path::Path,process::{Child,Command,Stdio}};
+    const MARKER:&[u8]=b"MELANIA_QEMU_WRONG_PAM_EXACT_AUTH_ERR=true\n";
+    let path=Path::new("/usr/libexec/melania/qemu-pam-rejection-witness");
+    for (i,p) in path.ancestors().enumerate() {
+        let m=std::fs::symlink_metadata(p)?;
+        if m.uid()!=0 || m.mode()&0o022!=0 ||
+            (i==0 && (!m.is_file() || m.mode()&0o6111!=0o111)) ||
+            (i>0 && !m.is_dir()) {
+            return Err("untrusted private PAM rejection witness".into());
+        }
+    }
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(),Ok(Some(_))) {
+                let _=self.0.kill();
+                let _=self.0.wait();
+            }
+        }
+    }
+    hold()?;
+    let mut child=Reap(Command::new(path).env_clear().current_dir("/")
+        .env("MELANIA_QEMU_ORDINARY_PAM_REJECTION","YES_DISPOSABLE_QEMU")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?);
+    {
+        let mut input=child.0.stdin.take().ok_or("missing private denial input")?;
+        // Never a real password: the ephemeral profile's credential is hex.
+        input.write_all(&[0,64])?;
+        input.write_all(&[b'z';64])?;
+    }
+    loop {
+        hold()?;
+        if Instant::now()>=deadline {return Err("private PAM rejection witness timed out".into());}
+        if let Some(status)=child.0.try_wait()? {
+            let out=child.0.stdout.take().ok_or("missing private denial output")?;
+            // No pipe blocking on inherited writers, including on failure.
+            let flags=unsafe{libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&out),libc::F_GETFL)};
+            if flags<0 || unsafe{libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&out),libc::F_SETFL,flags|libc::O_NONBLOCK)}<0 {
+                return Err("cannot fence private denial output".into());
+            }
+            let mut proof=Vec::new();
+            out.take((MARKER.len()+1) as u64).read_to_end(&mut proof)?;
+            if status.code()!=Some(1) || proof!=MARKER {
+                return Err("helper has no exact completed PAM wrong-password rejection".into());
+            }
+            return hold();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReplayMode { Baseline, Fault, ScopedInput }
 
@@ -105,7 +158,16 @@ pub(super) fn observe(
         Err(_)=>return Err("invalid protected prompt optics opt-in".into()),
     };
     let prompt_requested=preprompt_selected(prompt_flag.as_deref(),!roundtrip_requested)?;
+    let denial_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_DENIAL") {
+        Ok(v)=>Some(v),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(_)=>return Err("invalid neutral denial opt-in".into()),
+    };
+    let denial=preprompt_selected(denial_flag.as_deref(),!prompt_requested)?;
     let uid=unsafe{libc::getuid()};
+    if denial && (uid==0 || uid!=unsafe{libc::geteuid()}) {
+        return Err("neutral denial requires its own nonroot locked account".into());
+    }
     if dual_pam && (uid==0 || uid!=unsafe{libc::geteuid()} || desktop_admission.is_none()) {
         return Err("dual ordinary PAM requires its nonroot same-seat owner".into());
     }
@@ -115,7 +177,7 @@ pub(super) fn observe(
         let client=lock.client().ok_or("dual locker died before black")?;
         let data=client.get_data::<BridgeClientState>().ok_or("dual locker lacks kernel credentials")?;
         if data.kernel_peer_pid!=Some(trusted_pid) ||
-            (dual_pam && data.kernel_peer_uid!=Some(uid)) || !state.lock_wire_optical_commit ||
+            ((dual_pam||denial) && data.kernel_peer_uid!=Some(uid)) || !state.lock_wire_optical_commit ||
             !state.lock_input.input_blocked() {
             return Err("dual locker is not the exact trusted pending optical role".into());
         }
@@ -481,6 +543,34 @@ pub(super) fn observe(
                     println!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true");
                 } else {
                     println!("MELANIA_NATIVE_ORDINARY_DUAL_ROUNDTRIP_RETURNED_EXACT=true");
+                }
+                if denial {
+                    let until=Instant::now().checked_add(Duration::from_secs(8)).ok_or("denial clock overflow")?;
+                    let exact=|state:&BridgeState| !lock.is_alive() && watched.load(Ordering::Acquire) &&
+                        gate.post_death_coverage_for(lease,peer,&fronts) && state.lock_input.input_blocked();
+                    run_denial_witness(until,|| {
+                        pump(state,display,events,Duration::from_millis(12),true,verify)?;
+                        if !exact(state) || state.blocked_keys!=2 || state.blocked_buttons!=2 {
+                            return Err("PAM denial lost exact original black or got unarmed input".into());
+                        }
+                        Ok(())
+                    })?;
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_DENIAL_EXACT_PAM_AUTH_ERR=true");
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_DENIAL_INPUT_ARMED=true");
+                    std::io::stdout().flush()?;
+                    while state.blocked_keys!=4 || state.blocked_buttons!=4 {
+                        if Instant::now()>=until || !exact(state) || state.blocked_keys>4 || state.blocked_buttons>4 {
+                            return Err("post-denial input did not remain closed".into());
+                        }
+                        pump(state,display,events,Duration::from_millis(12),true,verify)?;
+                    }
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_DENIAL_INPUT_DROPPED=2,2 forwarded=0,0");
+                    let next=fresh_nonce(&history)?;
+                    challenge("denied-black",heads,next,until,verify)?;
+                    pump(state,display,events,Duration::ZERO,true,verify)?;
+                    if Instant::now()>=until || !exact(state) || state.blocked_keys!=4 || state.blocked_buttons!=4 {
+                        return Err("post-denial final exact black or input changed".into());
+                    }
                 }
             } else if offscreen_requested {
                 let started=Instant::now();

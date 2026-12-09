@@ -213,6 +213,14 @@ focused_signed_apt_main() {
       libgl1-mesa-dri libxkbcommon0 libwayland-client0 libwayland-server0
     return $?
   fi
+  if [[ "${1:-}" == --ordinary-lock-neutral-denial-only ]]; then
+    (( $# == 1 )) || return 78
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    export DEBIAN_FRONTEND=noninteractive
+    apt_install_from_fresh_lists -y seatd libinput10 libdrm2 libgbm1 libegl1 libgles2 \
+      libgl1-mesa-dri libxkbcommon0 libwayland-client0 libwayland-server0 acl gcc libc6-dev libpam0g-dev
+    return $?
+  fi
   focused_qemu_phase_budget "${1:-}" >/dev/null ||
     { echo 'Unapproved focused package mode' >&2; return 78; }
   shift
