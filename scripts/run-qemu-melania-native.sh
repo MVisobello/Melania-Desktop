@@ -311,9 +311,12 @@ python3 "$root/scripts/inject-qemu-hover-focus.py" \
   --output "$report/hover-focus-frame12.ppm" --timeout 1900 \
   > "$report/qmp-hover-focus.log" 2>&1 &
 hover_focus_input_pid=$!
+# Tab-stack is the first of these late input probes. Match the neighboring
+# 1900s host observer ceiling so signed provisioning and earlier stages can
+# finish before it sees readiness; the guest still owns its 90s proof window.
 python3 "$root/scripts/inject-qemu-native-tab-stacks.py" \
   --serial "$serial" --qmp "$work/melania-qmp.sock" \
-  --out-dir "$report" --timeout 1680 \
+  --out-dir "$report" --timeout 1900 \
   > "$report/qmp-native-tab-stacks.log" 2>&1 &
 native_tabs_input_pid=$!
 python3 "$root/scripts/inject-qemu-combined-tab-tiling.py"   --serial "$serial" --qmp "$work/melania-qmp.sock"   --out-dir "$report" --timeout 1900   > "$report/qmp-combined-tab-tiling.log" 2>&1 &
