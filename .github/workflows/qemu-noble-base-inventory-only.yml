@@ -26,13 +26,14 @@ jobs:
           out="$RUNNER_TEMP/noble-base-inventory-report"
           install -d -m 0700 "$out"
           [[ "$GITHUB_REF" == refs/heads/probe/noble-base-inventory-only/82287488 ]]
-          [[ "$(git rev-parse HEAD^)" == 8228748886d1df3e0a32cef087a02c56f726a767 ]]
+          [[ "$(git rev-parse HEAD^)" == 34b5c77ace1ffcf3f41636d93f087b4d676f19ab ]]
           git rev-parse HEAD > "$out/checkout-sha.txt"
           git write-tree > "$out/source-tree.txt"
           cat <<'HASHES' | tee "$out/source.sha256" | sha256sum -c
-          aad13ec1430340bad7d8da8ed0e91a6eec2399635f5a08a67b437eccd56142ba  scripts/inventory-qemu-noble-mesa-base.py
-          101845d3794c6b91683d9f004255edf3e2b595af71de1e76f95bb10cf387f46b  scripts/test-inventory-qemu-noble-mesa-base.py
+          19eb3125c865aa6bdc7de5dc790abf6aeaa3d91aa87d455ff4c1f5877ed1f29a  scripts/inventory-qemu-noble-mesa-base.py
+          6c0b9ad3f54f6637f948e7353098393002748aab4382df46290b85ba95f83621  scripts/test-inventory-qemu-noble-mesa-base.py
           845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
+          9f6353da5f60b37257788f0c527f009bbc99dc8acc81ff580e26f049e80213f8  tests/fixtures/qemu-noble-inventory/libguestfs-v1.52.0-lstatns.txt
           HASHES
           python3 scripts/test-inventory-qemu-noble-mesa-base.py
           python3 scripts/test-qemu-noble-mesa-20261209-alt.py

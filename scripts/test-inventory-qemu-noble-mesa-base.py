@@ -16,6 +16,9 @@ DB = (b"Package: libc6\nStatus: install ok installed\nVersion: 2.39-0ubuntu8.9\n
       b"Package: ca-certificates\nStatus: hold ok installed\nVersion: 20240203\nArchitecture: all\n\n"
       b"Package: removed\nStatus: deinstall ok config-files\n")
 MANIFEST = {"libc6":"2.39-0ubuntu8.9", "ca-certificates":"20240203"}
+# Tagged official v1.52.0 generator/structs.ml schema and generator/c.ml
+# signed-int printf shape, with synthetic numeric values; no target data.
+STOCK = SRC.parent/"tests/fixtures/qemu-noble-inventory/libguestfs-v1.52.0-lstatns.txt"
 
 
 class Inventory(unittest.TestCase):
@@ -65,7 +68,9 @@ class Inventory(unittest.TestCase):
             for i,tag in enumerate(V["ROLE_TAGS"]):
                 mode=self.status_mode if i==3 else self.parent_mode if i==2 else stat.S_IFDIR | 0o755
                 size=self.length if i==3 else 4096
-                lines.extend((tag,f"st_mode: {mode}",f"st_size: {size}",f"st_nlink: {1 if i==3 else 2}"))
+                change = {"st_mode":mode,"st_size":size,"st_nlink":1 if i==3 else 2}
+                lines.append(tag)
+                lines.extend(f"{field}: {change.get(field, 0)}" for field in V["STATNS_FIELDS"])
             return subprocess.CompletedProcess(argv,0,"\n".join(lines)+"\n","")
         self.assertEqual(argv[6:8],["download","/var/lib/dpkg/status"])
         self.assertEqual(Path(argv[8]).parent,work)
@@ -80,6 +85,21 @@ class Inventory(unittest.TestCase):
 
     def inspect(self, manifest=MANIFEST):
         return V["inventory"](self.image,manifest,run=self.fake_tools,expected=self.wanted)
+
+    def test_tagged_stock_format_and_strict_failure_records(self):
+        tagged_format = STOCK.read_text()
+        self.assertEqual(V["role_status"](tagged_format), ("/dev/sda1",1038847))
+        for bad in (
+                tagged_format.replace("st_spare1: 0", "st_fake1: 0", 1),
+                tagged_format.replace("st_spare2: 0", "st_spare1: 0", 1),
+                tagged_format.replace("st_spare6: 0", "st_spare6: 0\nst_spare7: 0", 1),
+                tagged_format.replace("st_spare6: 0\n", "", 1),
+                tagged_format.replace("st_spare3: 0", "st_spare3: 9223372036854775808", 1),
+                tagged_format.replace("st_spare4: 0", "st_spare4:  0", 1),
+                tagged_format.replace("st_spare5: 0", "st_spare5: 0 suffix", 1),
+                tagged_format.replace("st_spare1: 0\nst_spare2: 0", "st_spare2: 0\nst_spare1: 0", 1)):
+            with self.assertRaises(ValueError):
+                V["role_status"](bad)
 
     def test_exact_roles_and_inventory_use_pinned_image_fd_only(self):
         r=self.inspect()

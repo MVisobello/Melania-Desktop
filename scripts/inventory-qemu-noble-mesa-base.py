@@ -17,6 +17,13 @@ STATUS_CAP = 3 * 1024**2
 INSPECTION_SECONDS = 340
 ROLE_PATHS = ("/var", "/var/lib", "/var/lib/dpkg", "/var/lib/dpkg/status")
 ROLE_TAGS = ("MELANIA_STAT_VAR", "MELANIA_STAT_LIB", "MELANIA_STAT_DPKG", "MELANIA_STAT_STATUS")
+# Ordered libguestfs 1.52.0 statns ABI as printed by stock guestfish.
+STATNS_FIELDS = (
+    "st_dev", "st_ino", "st_mode", "st_nlink", "st_uid", "st_gid", "st_rdev", "st_size",
+    "st_blksize", "st_blocks", "st_atime_sec", "st_atime_nsec", "st_mtime_sec", "st_mtime_nsec",
+    "st_ctime_sec", "st_ctime_nsec", "st_spare1", "st_spare2", "st_spare3", "st_spare4",
+    "st_spare5", "st_spare6",
+)
 GUESTFISH = "/usr/bin/guestfish"
 QEMU_IMG = "/usr/bin/qemu-img"
 
@@ -69,12 +76,16 @@ def role_status(output):
         need(index < len(lines) and lines[index] == tag, "unexpected role marker/inspection roots")
         index += 1
         vals = {}
-        while index < len(lines) and not lines[index].startswith("MELANIA_"):
-            m = re.fullmatch(r"st_([a-z_]+):\s*(-?[0-9]+)", lines[index])
-            need(m and m[1] not in vals, "invalid or duplicate lstatns field")
-            vals[m[1]] = int(m[2])
+        for field in STATNS_FIELDS:
+            label = field + ": "
+            value = lines[index][len(label):] if index < len(lines) and lines[index].startswith(label) else ""
+            need(re.fullmatch(r"(?:0|-?[1-9][0-9]{0,18})", value),
+                 f"{tag}: missing, reordered or invalid stock lstatns field {field}")
+            number = int(value)
+            need(-(2**63) <= number < 2**63, f"{tag}: stock lstatns field {field} exceeds int64")
+            vals[field[3:]] = number
             index += 1
-        need({"mode", "size", "nlink"} <= vals.keys() and vals["nlink"] > 0, "missing guest stat fields")
+        need(vals["nlink"] > 0, "missing guest stat link")
         if pos < len(ROLE_TAGS)-1:
             need(stat.S_ISDIR(vals["mode"]), "guest role parent is not an actual directory")
         else:
