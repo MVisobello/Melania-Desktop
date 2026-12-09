@@ -41,7 +41,7 @@ class NativeFocusedGpu(unittest.TestCase):
             'native-xwayland-clipboard', 'native-xwayland-multihead', 'native-xwayland-mixed', 'prepared-vt',
             'idle-vt', 'pending-vt', 'dual-idle-vt', 'gbm-shm-idle-vt',
             'direct-shm-only', 'direct-shm-idle-vt', 'direct-shm-alt-boot', 'direct-shm-fractional',
-            'preview-hot-unplug', 'preview-survivor',
+            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed',
         ])
         self.assertIn("fail-fast: false",CI)
 

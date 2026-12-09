@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, native-xwayland-multihead, native-xwayland-mixed, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional, preview-hot-unplug, preview-survivor]
+        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, native-xwayland-multihead, native-xwayland-mixed, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional, preview-hot-unplug, preview-survivor, preview-survivor-mixed]
     runs-on: ubuntu-24.04
     # Includes image download, compilation, package provisioning and the
     # bounded 1200-second retained/persistent/mixed guest sequence.
@@ -44,13 +44,16 @@ jobs:
             qemu-utils cloud-image-utils genisoimage curl
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-authenticated-resize-client --bin qemu-continuous-two-windows
       - name: Verify the preview hotplug stream and presentation fences
-        if: matrix.mode == 'preview-hot-unplug' || matrix.mode == 'preview-survivor'
+        if: matrix.mode == 'preview-hot-unplug' || matrix.mode == 'preview-survivor' || matrix.mode == 'preview-survivor-mixed'
         run: |
           set -euo pipefail
           rustc --edition 2021 --test melania-native/src/native_persistent_frame_receive.rs -o "$RUNNER_TEMP/native-frame-phase"
           "$RUNNER_TEMP/native-frame-phase"
           rustc --edition 2021 --test melania-native/src/native_presentation_guard.rs -o "$RUNNER_TEMP/native-preview-authority"
           "$RUNNER_TEMP/native-preview-authority"
+      - name: Verify the exact mixed-density timing and reject changes outside its scope
+        if: matrix.mode == 'preview-survivor-mixed'
+        run: cargo test -p melania-native --bin melania-native exact_mixed_withdrawal_never_authorizes_new_density_rotation_or_connector
       - name: Compile real GTK clipboard fixture
         if: matrix.mode == 'native-xwayland-clipboard' || matrix.mode == 'native-xwayland-multihead' || matrix.mode == 'native-xwayland-mixed'
         run: |

@@ -1939,8 +1939,9 @@ run_native_xdg_multihead_shm_probe() (
     unplug=YES_DISPOSABLE_QEMU
   fi
   [[ "$unplug" == no || ( "$unplug" == YES_DISPOSABLE_QEMU &&
-    "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot" == 0:0:ipc:primary:no:no:no:no:no:no ) ]] ||
-    fatal 'preview_unplug_requires_plain_two_output_fixture'
+    ( "$mixed" == 0 || ( "$mixed" == 1 && "$survivor" == YES_DISPOSABLE_QEMU ) ) &&
+    "$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot" == 0:ipc:primary:no:no:no:no:no:no ) ]] ||
+    fatal 'preview_unplug_requires_isolated_two_output_fixture'
   [[ "$black_boot" == no || ( "$black_boot" == YES_DISPOSABLE_QEMU &&
     "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute" == 0:0:ipc:primary:no:no:no:no:no ) ]] ||
     fatal 'dual_black_boot_requires_plain_two_output_fixture'
@@ -2055,7 +2056,7 @@ run_native_xdg_multihead_shm_probe() (
     if ((rotation_degrees!=0)); then
       server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT="$rotated")
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_ROTATED_RIGHT="$rotated")
-    elif [[ "$half_settlement" == no ]]; then
+    elif [[ "$half_settlement" == no && "$survivor" == no ]]; then
       client_environment+=(MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER=YES_DISPOSABLE_QEMU)
     fi
   fi
@@ -2063,7 +2064,7 @@ run_native_xdg_multihead_shm_probe() (
     server_environment+=(MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
     client_environment+=(MELANIA_QEMU_EXPECT_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
   fi
-  if [[ "$mixed" == 0 || "$half_settlement" != no ]]; then
+  if [[ "$mixed" == 0 || "$half_settlement" != no || "$survivor" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
     if [[ "$idle" != YES_DISPOSABLE_QEMU ]]; then
@@ -2124,7 +2125,7 @@ run_native_xdg_multihead_shm_probe() (
   }
   if ((rotation_degrees!=0)) && [[ "$bound_absolute" == no ]]; then
     run_native_xdg_multihead_client || fatal 'native_xdg_rotated_right_client_failed'
-  elif [[ "$mixed" == 1 && "$half_settlement" == no ]]; then
+  elif [[ "$mixed" == 1 && "$half_settlement" == no && "$survivor" == no ]]; then
     local ready=0 last=0 done=0 steps=6 prefix=MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_
     if [[ "$bound_absolute" == YES_DISPOSABLE_QEMU ]]; then
       steps=5
@@ -2292,7 +2293,13 @@ run_native_xdg_multihead_shm_probe() (
                  staged!=1 || repainted!=1 || released!=1 || console!=1) exit 1}
       ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_survivor_restore_missing'
       if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
-        report 'MELANIA_QEMU_PREVIEW_SURVIVOR_CONTINUED_PASS=true'
+        if [[ "$mixed" == 1 ]]; then
+          grep -Fqx 'MELANIA_QEMU_PREVIEW_SURVIVOR_SCALE_CHANGED=120,180:120,120 before_frame=11' "$dir/client.log" ||
+            fatal 'preview_survivor_original_role_did_not_rescale'
+          report 'MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true'
+        else
+          report 'MELANIA_QEMU_PREVIEW_SURVIVOR_CONTINUED_PASS=true'
+        fi
       else
         report 'MELANIA_QEMU_PREVIEW_UNPLUG_FAIL_CLOSED_PASS=true'
       fi
@@ -2822,7 +2829,7 @@ run_preview_hot_unplug_probe() (
   [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'preview_unplug_second_virtual_output_not_ready'
   report 'MELANIA_QEMU_PREVIEW_UNPLUG_SECOND_CONNECTED_UNUSED=true'
-  run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no "${1:-YES_DISPOSABLE_QEMU}"
+  run_native_xdg_multihead_shm_probe "${2:-0}" 0 ipc primary no no no no no no "${1:-YES_DISPOSABLE_QEMU}"
 )
 
 run_dual_output_probe() (
@@ -3065,7 +3072,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -3093,6 +3100,8 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
     run_preview_hot_unplug_probe
   elif [[ "$1" == --preview-survivor-only ]]; then
     run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU
+  elif [[ "$1" == --preview-survivor-mixed-only ]]; then
+    run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU 1
   elif [[ "$1" == --gtk-display-only ]]; then
     run_gtk_display_probe primary YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-secondary-only ]]; then
