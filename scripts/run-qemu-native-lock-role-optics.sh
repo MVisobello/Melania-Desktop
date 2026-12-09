@@ -23,6 +23,11 @@ digest="$(awk -v name="$name" '$2==name || $2=="*"name {print $1}' SHA256SUMS)"
 printf '%s  base.qcow2\n' "$digest" | sha256sum --strict -c -
 printf '%s  %s/%s\n' "$digest" "$base" "$name" > "$report/image.digest"
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/base.qcow2" guest.qcow2
+# The ordinary PAM lane also installs GCC and development headers in its
+# throwaway guest. First-boot cloud-init grows root in this sparse overlay.
+if [[ "$plan" == auth ]]; then
+  qemu-img resize guest.qcow2 +3G
+fi
 install -m 0555 "$guest" melania-native
 install -m 0555 "$locker" lock-wire-client
 cat > guest.sh <<'GUEST'
@@ -71,6 +76,7 @@ export XDG_RUNTIME_DIR=/run/melania-native-qemu
 unset DISPLAY WAYLAND_DISPLAY
 if [[ "$plan" == auth ]]; then
   stage=ordinary_pam
+  df -PM /
   exec env MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST=YES_DISPOSABLE_QEMU \
     python3 /mnt/lock-proof/qemu-ordinary-lock-account.py "${cards[0]}"
 fi
