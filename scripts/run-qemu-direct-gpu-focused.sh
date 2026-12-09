@@ -485,8 +485,9 @@ if sys.argv[2]=="1":
             raise SystemExit("missing unique pre-worker right ownership fence")
         samples.append(matches[0])
     event="MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true"
-    if len({s[1] for s in samples})!=1 or lines.count(event)!=1 or not (
-            samples[0][0]<lines.index(event)<samples[1][0]<samples[2][0]<index):
+    raw_edid=[i for i,line in enumerate(lines) if line.startswith("MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256=")]
+    if len({s[1] for s in samples})!=1 or lines.count(event)!=1 or len(raw_edid)!=1 or not (
+            samples[0][0]<lines.index(event)<samples[1][0]<samples[2][0]<raw_edid[0]<index):
         raise SystemExit("left route and right pre-worker ownership fence not established")
 print("MELANIA_QEMU_DUAL_REFRESH_INVENTORY_RESULT="+result)
 PY_DUAL_INVENTORY

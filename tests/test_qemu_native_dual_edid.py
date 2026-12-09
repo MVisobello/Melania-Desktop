@@ -1,5 +1,6 @@
 """Safety and exact raw EDID contracts for the isolated QEMU path."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 from pathlib import Path
@@ -67,6 +68,12 @@ class DisposableEdid(unittest.TestCase):
                 for name,value in (("connector_id","43"),("status",status),("enabled",enabled)):
                     (right/name).write_text(value+"\n")
                 conn=guest.Connector(id=returned_id,encoder=0,kind=15,kind_id=2,connection=connection)
+                count=guest.Mode(clock=65000,hdisplay=1024,hsync_start=1048,hsync_end=1184,htotal=1344,
+                    vdisplay=768,vsync_start=771,vsync_end=777,vtotal=806)
+                modes=(guest.Mode*1)(count)
+                conn.count_modes=1
+                conn.modes=modes
+
                 lib=mock.Mock()
                 lib.drmModeGetConnectorCurrent.return_value=guest.C.pointer(conn)
                 left=dict(connector=36,encoder=37,crtc=35,framebuffer=39,refresh_millihz=74994)
@@ -90,6 +97,36 @@ class DisposableEdid(unittest.TestCase):
                 self.assertIn(f"stage={stage} status={status} enabled={enabled}",output.getvalue())
                 self.assertIn(f"stage={stage} connector={returned_id} connection={connection} encoder=0",
                               output.getvalue())
+
+    def test_posts_received_raw_edid_only_after_the_right_is_unowned(self):
+        raw=bytearray(128)
+        raw[:8]=bytes.fromhex("00ffffffffffff00")
+        raw[36]=8
+        raw[54:62]=bytes.fromhex("2520006641001a30")
+        raw[-1]=(-sum(raw))%256
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for head in (1,2):
+                directory=root/f"card0-Virtual-{head}"
+                directory.mkdir()
+                (directory/"edid").write_bytes(b"left-pinned" if head==1 else raw)
+            right=root/"card0-Virtual-2"
+            (right/"status").write_text("connected\n")
+            (right/"enabled").write_text("disabled\n")
+            def map_sysfs(path):
+                return root/Path(path).name
+            left_hash=hashlib.sha256(b"left-pinned").hexdigest()
+            old_right=hashlib.sha256(b"").hexdigest()
+            output=io.StringIO()
+            with mock.patch.dict(guest.os.environ,{guest.DUAL_OPT_IN:"YES_DISPOSABLE_QEMU"}), \
+                 mock.patch.object(guest,"Path",side_effect=map_sysfs), \
+                 mock.patch.object(guest,"guest_connector",return_value=(36,57856)), \
+                 contextlib.redirect_stdout(output):
+                guest.verify_secondary_edid(left_hash,old_right)
+                self.assertIn(hashlib.sha256(raw).hexdigest(),output.getvalue())
+                (right/"enabled").write_text("enabled\n")
+                with self.assertRaisesRegex(ValueError,"became owned"):
+                    guest.verify_secondary_edid(left_hash,old_right)
 
     def test_only_right_head_receives_a_request_or_reset(self):
         commands=[]

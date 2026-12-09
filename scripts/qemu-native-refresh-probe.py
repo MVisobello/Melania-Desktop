@@ -243,7 +243,7 @@ def is_card_hotplug(data, sender_port, devpath):
             {b"ACTION=change", b"SUBSYSTEM=drm", b"HOTPLUG=1",b"DEVPATH="+devpath}.issubset(parts))
 
 
-def wait_secondary_edid(left_hash, right_hash):
+def observe_secondary_notification(left_hash):
     import hashlib
     import socket
     import time
@@ -252,53 +252,68 @@ def wait_secondary_edid(left_hash, right_hash):
         raise ValueError("explicit stock dual-head EDID observation opt-in required")
     base = Path("/sys/class/drm")
     devpath = b"/" + os.fsencode((base / "card0").resolve(strict=True).relative_to("/sys"))
-    def blob(index):
-        return (base / f"card0-Virtual-{index}" / "edid").read_bytes()
     deadline = time.monotonic() + 10
-    reason = "right EDID did not change"
-    # Arm first: separate the genuine card hotplug from visibility of EDID
-    # bytes, which Linux can update in an earlier virtio response.
     with socket.socket(socket.AF_NETLINK,socket.SOCK_DGRAM,15) as events:
         events.bind((0,1))
-        events.settimeout(0.02)
+        events.settimeout(0.1)
         print("MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true",flush=True)
-        saw_hotplug=False
-        verified_digest=None
         while time.monotonic() < deadline:
-            if hashlib.sha256(blob(1)).hexdigest() != left_hash:
+            if hashlib.sha256((base/"card0-Virtual-1"/"edid").read_bytes()).hexdigest()!=left_hash:
                 raise ValueError("Virtual-1 EDID changed during Virtual-2 negotiation")
-            right = blob(2)
-            digest = hashlib.sha256(right).hexdigest()
-            if digest != right_hash:
-                try:
-                    validate_secondary_edid(right)
-                except ValueError as error:
-                    reason = str(error)
-                else:
-                    if verified_digest is not None and verified_digest!=digest:
-                        raise ValueError("Virtual-2 produced different alternate EDID bytes before admission")
-                    # A forced-off connector can have its sysfs EDID
-                    # property cleared by fbdev reprobe. Preserve only the
-                    # fully validated bytes' identity; later GETCONNECTOR
-                    # must independently prove the resulting mode pair.
-                    verified_digest=digest
-                    reason = "right raw EDID appeared without the pinned card hotplug"
-            if saw_hotplug and verified_digest is not None:
-                print("MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true",flush=True)
-                print("MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256="+verified_digest,flush=True)
-                return
             try:
                 payload, (port, _) = events.recvfrom(8192)
-                if is_card_hotplug(payload,port,devpath):
-                    saw_hotplug=True
             except TimeoutError:
-                pass
-    raise ValueError(f"bounded pre-worker raw EDID verification did not pass: {reason}")
+                continue
+            if is_card_hotplug(payload,port,devpath):
+                print("MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true",flush=True)
+                return
+    raise ValueError("no pinned kernel DRM card hotplug while Virtual-2 was forced closed")
+
+
+def verify_secondary_edid(left_hash, right_hash):
+    import hashlib
+    import time
+    if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
+        raise ValueError("explicit stock dual-head EDID observation opt-in required")
+    left, dev = guest_connector(1)
+    right_path = Path("/sys/class/drm/card0-Virtual-2")
+    left_path = Path("/sys/class/drm/card0-Virtual-1")
+    deadline=time.monotonic()+3
+    reason="right raw EDID absent or unchanged after unowned reprobe"
+    while time.monotonic()<deadline:
+        if hashlib.sha256((left_path/"edid").read_bytes()).hexdigest()!=left_hash:
+            raise ValueError("Virtual-1 EDID changed after Virtual-2 reprobe")
+        if ((right_path/"enabled").read_text().strip()!="disabled" or
+                (right_path/"status").read_text().strip()!="connected"):
+            raise ValueError("Virtual-2 became owned during the right EDID read")
+        raw=(right_path/"edid").read_bytes()
+        digest=hashlib.sha256(raw).hexdigest()
+        if digest!=right_hash and raw:
+            try:
+                validate_secondary_edid(raw)
+            except ValueError as error:
+                reason=str(error)
+            else:
+                if raw==(right_path/"edid").read_bytes() and guest_connector(1)==(left,dev):
+                    print("MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256="+digest,flush=True)
+                    return
+        time.sleep(0.05)
+    raise ValueError(reason)
 
 def validate_unowned_right(connection, encoder, connector, output_id, expected_connected):
     if (connection, encoder, connector, output_id) != (1 if expected_connected else 2,0,15,2):
         raise ValueError(f"Virtual-2 must be unowned; DRM connection={connection} encoder={encoder}")
 
+
+def right_exact_offers(connector):
+    if not 1<=connector.count_modes<=512 or not connector.modes:
+        raise ValueError("no bounded right GETCONNECTOR inventory after unowned reprobe")
+    offers={}
+    for i in range(connector.count_modes):
+        mode=connector.modes[i]
+        if (mode.hdisplay,mode.vdisplay)==(1024,768):
+            offers.setdefault(timing(mode),[]).append(fingerprint(mode))
+    return offers
 
 def edid_ownership_boundary(stage):
     if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
@@ -326,6 +341,7 @@ def edid_ownership_boundary(stage):
             rp=lib.drmModeGetConnectorCurrent(fd,right)
             if not rp:
                 raise OSError(C.get_errno(),"cannot independently read Virtual-2 ownership")
+            offers=None
             try:
                 connector=rp.contents
                 print(f"MELANIA_QEMU_VIRTUAL_EDID_RIGHT_DRM stage={stage} connector={connector.id} connection={connector.connection} encoder={connector.encoder}",
@@ -334,18 +350,23 @@ def edid_ownership_boundary(stage):
                     raise ValueError("Virtual-2 connector identity changed")
                 validate_unowned_right(connector.connection,connector.encoder,connector.kind,
                     connector.kind_id,expected_connected)
+                if expected_connected:
+                    offers = right_exact_offers(connector)
+                    print("MELANIA_QEMU_VIRTUAL_EDID_PREWORKER_RIGHT_OFFERS="+json.dumps(offers,sort_keys=True),
+                          file=sys.stderr,flush=True)
+
             finally:
                 lib.drmModeFreeConnector(rp)
             if (status,enabled)!=("connected" if expected_connected else "disconnected","disabled"):
                 raise ValueError("Virtual-2 sysfs disagrees with exact pre-worker ownership")
-            return before
+            return before,offers
         first, second = snap(), snap()
         if first!=second or guest_connector(1)!=(left,dev) or int((right_path/"connector_id").read_text())!=right:
             raise ValueError("pre-worker EDID ownership boundary changed during sample")
     finally:
         os.close(fd)
     # Stage labels are kept out of this object: compare raw bytes across fences.
-    return dict(device=dev,right=right,left=first)
+    return dict(device=dev,right=right,left=first[0])
 
 
 def main():
@@ -354,7 +375,8 @@ def main():
     action.add_argument("--phase", choices=("baseline", "candidate", "restored"))
     action.add_argument("--dual-secondary-capability", action="store_true")
     action.add_argument("--dual-secondary-edid-capability", action="store_true")
-    action.add_argument("--wait-secondary-edid", nargs=2, metavar=("LEFT_SHA256", "RIGHT_SHA256"))
+    action.add_argument("--wait-right-kernel-notification", metavar="LEFT_SHA256")
+    action.add_argument("--verify-secondary-edid", nargs=2, metavar=("LEFT_SHA256", "RIGHT_SHA256"))
     action.add_argument("--edid-ownership-boundary", choices=("closed","open"))
     args = parser.parse_args()
     if args.edid_ownership_boundary:
@@ -364,9 +386,15 @@ def main():
             parser.exit(1,f"QEMU EDID ownership boundary refused: {err}\n")
         print(json.dumps(proof,sort_keys=True))
         return
-    if args.wait_secondary_edid:
+    if args.wait_right_kernel_notification:
         try:
-            wait_secondary_edid(*args.wait_secondary_edid)
+            observe_secondary_notification(args.wait_right_kernel_notification)
+        except (OSError,ValueError) as err:
+            parser.exit(1,f"QEMU Virtual-2 notification preflight failed: {err}\n")
+        return
+    if args.verify_secondary_edid:
+        try:
+            verify_secondary_edid(*args.verify_secondary_edid)
         except (OSError,ValueError) as err:
             parser.exit(1,f"QEMU Virtual-2 EDID preflight failed: {err}\n")
         return

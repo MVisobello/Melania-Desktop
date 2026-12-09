@@ -2995,8 +2995,8 @@ run_dual_output_probe() (
       report "MELANIA_QEMU_VIRTUAL_EDID_BEFORE_OWNERSHIP=$before"
       MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
         MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 12s \
-        python3 /mnt/melania-native/qemu-native-refresh-probe.py --wait-secondary-edid "$left_hash" "$right_hash" ||
-          fatal 'dual_refresh_right_raw_edid_not_verified_before_worker'
+        python3 /mnt/melania-native/qemu-native-refresh-probe.py --wait-right-kernel-notification "$left_hash" ||
+          fatal 'dual_refresh_pinned_right_notification_missing'
       after="$(edid_ownership closed)" || fatal 'dual_refresh_right_not_unowned_after_hotplug'
       report "MELANIA_QEMU_VIRTUAL_EDID_AFTER_OWNERSHIP=$after"
       [[ "$after" == "$before" ]] || fatal 'dual_refresh_primary_scanout_changed_during_notification'
@@ -3006,6 +3006,13 @@ run_dual_output_probe() (
       [[ "$reopened" == "$before" &&
          "$(sha256sum < "$first/edid" | cut -d' ' -f1)" == "$left_hash" ]] ||
         fatal 'dual_refresh_primary_scanout_changed_at_worker_handoff'
+      MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+        MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
+        python3 /mnt/melania-native/qemu-native-refresh-probe.py --verify-secondary-edid "$left_hash" "$right_hash" ||
+          fatal 'dual_refresh_right_raw_edid_not_verified_after_unowned_reprobe'
+      [[ "$(edid_ownership open)" == "$before" ]] ||
+        fatal 'dual_refresh_right_ownership_changed_before_worker'
+
     fi
     run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
     printf '%s\n' detect > "$second/status" || fatal 'dual_refresh_inventory_disconnect_restore_failed'
