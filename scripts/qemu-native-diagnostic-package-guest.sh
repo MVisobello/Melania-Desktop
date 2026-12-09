@@ -30,9 +30,12 @@ cleanup() {
 trap cleanup EXIT
 snapshot() {
   local dir
-  for dir in /usr/share/wayland-sessions /usr/share/xsessions /etc/lightdm /etc/gdm3 /etc/sddm.conf.d; do
+  for dir in /usr/share/wayland-sessions /usr/share/xsessions /etc/lightdm /etc/gdm3 /etc/sddm.conf.d /etc/greetd; do
     if [[ -d "$dir" ]]; then find "$dir" -type f -print0; fi
   done | LC_ALL=C sort -z | xargs -0r sha256sum
+  if [[ -L /etc/systemd/system/display-manager.service ]]; then
+    printf 'display-manager=%s\n' "$(readlink /etc/systemd/system/display-manager.service)"
+  fi
 }
 snapshot > "$work/sessions.before"
 ! dpkg-query -W -f='${Status}' melania-native-diagnostic 2>/dev/null | grep -Fxq 'install ok installed' ||
@@ -43,25 +46,93 @@ snapshot > "$work/sessions.before"
 version="$(cat "$payload/expected-version")"
 commit="$(cat "$payload/expected-commit")"
 [[ "$(dpkg-deb -f "$archive" Version)" == "$version" ]] || fail wrong_archive_version
+package_binary_hash() {
+  dpkg-deb --fsys-tarfile "$1" |
+    tar -xO ./usr/lib/melania-native-diagnostic/melania-native | sha256sum | cut -d' ' -f1
+}
+verify_installed_identity() {
+  local expected_version=$1 expected_commit=$2 expected_hash=$3
+  [[ "$(dpkg-query -W -f='${Status}' melania-native-diagnostic)" == 'install ok installed' &&
+     "$(dpkg-query -W -f='${Version}' melania-native-diagnostic)" == "$expected_version" &&
+     "$(cat /usr/lib/melania-native-diagnostic/COMMIT)" == "$expected_commit" &&
+     -x "$launcher" && -x "$native" && ! -L "$launcher" && ! -L "$native" &&
+     "$(sha256sum "$native" | cut -d' ' -f1)" == "$expected_hash" ]] ||
+    fail wrong_installed_package_identity
+}
+require_not_ready() {
+  runuser -u nobody -- env -i PATH=/usr/bin:/bin "$launcher" --capabilities > "$work/cap"
+  grep -Fxq 'NATIVE_SESSION_READY=false' "$work/cap" || fail package_claimed_production_native_ready
+}
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail wrong_archive_commit
+new_hash="$(package_binary_hash "$archive")"
+[[ "$new_hash" =~ ^[0-9a-f]{64}$ ]] || fail wrong_archive_binary_hash
+previous="$payload/previous.deb"
+old_version='' old_commit='' old_hash=''
+if [[ -e "$previous" || -e "$payload/previous-version" || -e "$payload/previous-commit" ]]; then
+  [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
+     "$(cat "$payload/login-workload")" == persistent &&
+     -f "$previous" && -f "$payload/previous-version" && -f "$payload/previous-commit" ]] ||
+    fail package_transition_requires_persistent_disposable_login
+  for prior_entry in previous.deb previous-version previous-commit; do
+    [[ "$(grep -Ec "^[a-f0-9]{64}  ${prior_entry//./[.]}$" "$payload/SHA256SUMS")" == 1 ]] ||
+      fail unauthenticated_reference_package_manifest
+  done
+  old_version="$(cat "$payload/previous-version")"
+  old_commit="$(cat "$payload/previous-commit")"
+  old_hash="$(package_binary_hash "$previous")"
+  [[ "$old_commit" =~ ^[0-9a-f]{40}$ && "$old_hash" =~ ^[0-9a-f]{64}$ &&
+     "$old_commit" != "$commit" && "$old_hash" != "$new_hash" &&
+     "$(dpkg-deb -f "$previous" Package)" == melania-native-diagnostic &&
+     "$(dpkg-deb -f "$previous" Architecture)" == amd64 &&
+     "$(dpkg-deb -f "$previous" Version)" == "$old_version" ]] ||
+    fail invalid_reference_package
+  dpkg --compare-versions "$old_version" lt "$version" || fail previous_version_not_older
+  apt-get install -y --no-install-recommends "$previous"
+  installed=1
+  verify_installed_identity "$old_version" "$old_commit" "$old_hash"
+  require_not_ready
+  snapshot > "$work/sessions.older"
+  cmp "$work/sessions.before" "$work/sessions.older"
+  printf 'MELANIA_QEMU_DM_ARCHIVE_BEFORE_VERIFIED=%s %s\n' "$old_commit" "$old_version"
+fi
 apt-get install -y --no-install-recommends "$archive"
 installed=1
-[[ "$(dpkg-query -W -f='${Status}' melania-native-diagnostic)" == 'install ok installed' &&
-   "$(dpkg-query -W -f='${Version}' melania-native-diagnostic)" == "$version" &&
-   "$(cat /usr/lib/melania-native-diagnostic/COMMIT)" == "$commit" ]] || fail wrong_installed_package
-[[ -x "$launcher" && -x "$native" && ! -L "$launcher" && ! -L "$native" ]] || fail missing_installed_program
-dpkg-deb --fsys-tarfile "$archive" |
-  tar -xO ./usr/lib/melania-native-diagnostic/melania-native | sha256sum > "$work/archive.binary.sha"
-read -r installed_hash _ < "$work/archive.binary.sha"
-[[ "$(sha256sum "$native" | cut -d' ' -f1)" == "$installed_hash" ]] || fail installed_binary_mismatch
+verify_installed_identity "$version" "$commit" "$new_hash"
+if [[ -n "$old_version" ]]; then
+  snapshot > "$work/sessions.upgraded"
+  cmp "$work/sessions.before" "$work/sessions.upgraded"
+  printf 'MELANIA_QEMU_DM_ARCHIVE_UPGRADE_VERIFIED=%s %s\n' "$commit" "$version"
+fi
 printf 'MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=%s %s\n' "$commit" "$version"
-runuser -u nobody -- env -i PATH=/usr/bin:/bin "$launcher" --capabilities > "$work/cap"
-grep -Fxq 'NATIVE_SESSION_READY=false' "$work/cap"
+require_not_ready
 code=0
 runuser -u nobody -- env -i PATH=/usr/bin:/bin MELANIA_EXPERIMENTAL_SEAT=1 \
   MELANIA_KMS_TEST_ONLY=YES_QEMU_VM MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   "$launcher" --experimental-wayland-seat </dev/null > "$work/closed" 2>&1 || code=$?
 [[ $code == 78 ]] && grep -Fxq 'NATIVE_STAGE1_BLOCKED: Only a dedicated /dev/ttyN console is permitted' "$work/closed" || fail launcher_failed_to_refuse_non_vt
 printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_NON_VT_REFUSED=true'
+if [[ -f "$payload/login-opt-in" ]]; then
+  [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU ]] || fail invalid_display_manager_opt_in
+  MELANIA_QEMU_INSTALLED_NATIVE_LOGIN=YES_DISPOSABLE_QEMU bash "$payload/login-guest.sh" ||
+    fail actual_display_manager_lifecycle_failed
+  snapshot > "$work/sessions.after"
+  cmp "$work/sessions.before" "$work/sessions.after"
+  if [[ -n "$old_version" ]]; then
+    apt-get install -y --allow-downgrades --no-install-recommends "$previous"
+    verify_installed_identity "$old_version" "$old_commit" "$old_hash"
+    require_not_ready
+    snapshot > "$work/sessions.downgraded"
+    cmp "$work/sessions.before" "$work/sessions.downgraded"
+    printf 'MELANIA_QEMU_DM_ARCHIVE_DOWNGRADE_VERIFIED=%s %s\n' "$old_commit" "$old_version"
+  fi
+  apt-get remove -y melania-native-diagnostic
+  installed=0
+  [[ ! -e "$launcher" && ! -e "$native" ]] || fail uninstall_left_runtime
+  snapshot > "$work/sessions.after"
+  cmp "$work/sessions.before" "$work/sessions.after"
+  printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true'
+  exit 0
+fi
 # The first two buffers are DMA-BUF, but the client creates its frame 3-12
 # wl_shm backing files under this canonical runtime path from the existing
 # direct GPU fixture. Do not follow or reuse any pre-existing directory.
