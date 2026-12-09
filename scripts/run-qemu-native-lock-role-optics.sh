@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
 plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
-[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]] || exit 78
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held ]] || exit 78
 guest="$(realpath "$1")"
 locker="$(realpath "$2")"
 report="$(realpath "$3")"
@@ -34,7 +34,7 @@ cat > guest.sh <<'GUEST'
 #!/bin/bash
 set -euo pipefail
 plan="$(cat /mnt/lock-proof/plan)"
-[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]]
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held ]]
 exec > /dev/ttyS0 2>&1
 code=1
 stage=runtime_dir
@@ -88,10 +88,13 @@ mkfifo -m 0600 "$fifo"
 tee "$log" < "$fifo" &
 relay=$!
 locker_mode=locker
-if [[ "$plan" == held ]]; then
+if [[ "$plan" == held || "$plan" == dual-held ]]; then
   locker_mode=kms-locker-exit
   export MELANIA_QEMU_LOCK_WIRE_KMS=YES_QEMU_VM
   export MELANIA_NATIVE_QEMU_ORDINARY_LOCK_HELD=YES_DISPOSABLE_QEMU
+  if [[ "$plan" == dual-held ]]; then
+    export MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL=YES_DISPOSABLE_QEMU
+  fi
 fi
 MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM /mnt/lock-proof/lock-wire-client "$locker_mode" "$target" > "$client_log" 2>&1 &
 client=$!
@@ -127,7 +130,7 @@ if kill -0 "$client" 2>/dev/null || ! wait "$client"; then
   exit 1
 fi
 client=''
-if [[ "$plan" == held ]]; then
+if [[ "$plan" == held || "$plan" == dual-held ]]; then
   stage=wait_for_host_to_quit_with_black_fb
   cat "$client_log"
   grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true' "$client_log"
@@ -213,11 +216,17 @@ NET
 cloud-localds --network-config=network-config seed.iso user-data meta-data
 cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
 : > "$report/serial.log"
+gpu="virtio-vga,id=lockgpu"
+observer="$root/observe-qemu-native-lock-role-optics.py"
+if [[ "$plan" == dual-held ]]; then
+  gpu+=,max_outputs=2
+  observer="$root/observe-qemu-native-lock-dual.py"
+fi
 timeout --signal=TERM --kill-after=5s 900s qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 1536 -display none \
   -netdev user,id=bootdhcp -device virtio-net-pci,netdev=bootdhcp,mac=52:54:00:12:34:56 \
   -monitor none -no-reboot -serial "file:$report/serial.log" \
-  -device virtio-vga,id=lockgpu -qmp "unix:$work/optics.qmp,server=on,wait=off" \
+  -device "$gpu" -qmp "unix:$work/optics.qmp,server=on,wait=off" \
   -device qemu-xhci,id=lockusb -device usb-kbd,bus=lockusb.0 -device usb-tablet,bus=lockusb.0 \
   -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
   -drive "if=pflash,unit=1,format=raw,file=$work/vars.fd" \
@@ -229,7 +238,7 @@ timeout --signal=TERM --kill-after=5s 900s qemu-system-x86_64 \
   -chardev "socket,id=lockproof,path=$work/lock.sock,server=on,wait=off" \
   -device virtserialport,bus=lockbus.0,chardev=lockproof,name=org.melania.qemu.ordinary-lock-proof &
 vm=$!
-if ! MELANIA_LOCK_ROLE_VM_PLAN="$plan" python3 "$root/observe-qemu-native-lock-role-optics.py" "$work/optics.qmp" "$work/lock.sock" "$report/serial.log" "$report" > "$report/host.log" 2>&1; then
+if ! MELANIA_LOCK_ROLE_VM_PLAN="$plan" python3 "$observer" "$work/optics.qmp" "$work/lock.sock" "$report/serial.log" "$report" > "$report/host.log" 2>&1; then
   cat "$report/host.log"
   tail -n 150 "$report/serial.log"
   exit 1

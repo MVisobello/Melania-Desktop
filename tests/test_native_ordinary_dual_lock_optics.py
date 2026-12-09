@@ -1,0 +1,66 @@
+"""The host must withhold the shared dual nonce on incomplete/changed evidence."""
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT=Path(__file__).resolve().parents[1]
+SPEC=importlib.util.spec_from_file_location("dual_lock",ROOT/"scripts/observe-qemu-native-lock-dual.py")
+D=importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(D)
+
+
+def stage(phase,front=(43,67),old=(41,66),routes=((36,37,35),(39,40,38))):
+    lines=[f"{D.D}HEAD phase={phase} index={i} connector={r[0]} encoder={r[1]} crtc={r[2]} "
+           f"old_fb={old[i]} fb={front[i]} size={w}x{h}"
+           for i,((w,h),r) in enumerate(zip(D.SIZES,routes))]
+    lines.append(f"{D.D}AWAITING phase={phase} nonce={'a'*32}")
+    return lines
+
+
+class OrdinaryDualHost(unittest.TestCase):
+    def test_needs_both_unique_complete_routes(self):
+        visible=stage("visible")
+        self.assertEqual(len(D.exact_pair(visible,"visible",visible[-1])),2)
+        for damaged in ([visible[0],visible[-1]], [visible[0],visible[0],visible[-1]],
+                        [visible[1],visible[0],visible[-1]],
+                        stage("visible",routes=((36,37,35),(39,37,38)))):
+            with self.assertRaises(RuntimeError):
+                D.exact_pair(damaged,"visible",damaged[-1])
+
+    def test_black_and_death_cannot_exchange_another_head_or_frame(self):
+        visible=stage("visible")
+        old=D.exact_pair(visible,"visible",visible[-1])
+        good=stage("black",front=(41,66),old=(43,67))
+        black=D.exact_pair(good,"black",good[-1],old)
+        dead=stage("dead",front=(41,66),old=(43,67))
+        self.assertEqual(D.exact_pair(dead,"dead",dead[-1],black),black)
+        for invalid in (stage("black",front=(67,41),old=(43,67)),
+                        stage("black",front=(41,66),old=(43,67),routes=((36,37,35),(39,45,38))),
+                        stage("black",front=(41,66),old=(43,42))):
+            with self.assertRaises(RuntimeError):
+                D.exact_pair(invalid,"black",invalid[-1],old)
+        changed=stage("dead",front=(41,99),old=(43,67))
+        with self.assertRaises(RuntimeError):
+            D.exact_pair(changed,"dead",changed[-1],black)
+
+    def test_a_failed_second_capture_cannot_write_a_nonce(self):
+        # The underlying fake QMP returns accurate visible PPM 0 and a
+        # corrupted PPM 1; the real host runner must never touch serial echo.
+        with tempfile.TemporaryDirectory() as root:
+            p=Path(root)
+            lines=[D.W+"PEER_TRUSTED=true",D.W+"CONFIGURED_BUFFER=true",*stage("visible")]
+            (p/"serial").write_text("\n".join(lines)+"\n")
+            def qmp(_socket,command,options):
+                self.assertEqual(command,"screendump")
+                i=options["head"]
+                w,h=D.SIZES[i]
+                pixels=bytes(D.COLORS[i])*(w*h) if i==0 else bytes(w*h*3)
+                Path(options["filename"]).write_bytes(f"P6\n{w} {h}\n255\n".encode()+pixels)
+            with patch.dict(D.os.environ,{"MELANIA_QEMU_NATIVE_VM":"YES_DISPOSABLE_QEMU",
+                                         "MELANIA_LOCK_ROLE_VM_PLAN":"dual-held"}), \
+                 patch.object(D.QMP,"qmp",side_effect=qmp),patch.object(D.socket,"socket") as connect:
+                with self.assertRaisesRegex(RuntimeError,"mapped head"):
+                    D.run(p/"qmp",p/"barrier",p/"serial",p)
+                connect.assert_not_called()

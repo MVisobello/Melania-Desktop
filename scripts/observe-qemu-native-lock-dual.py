@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Independent two-CRTC capture before a one-shot ordinary lock nonce echo."""
+import importlib.util
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import sys
+import time
+
+SPEC=importlib.util.spec_from_file_location("dual_lock_qmp",Path(__file__).with_name("wake-qemu-native-sleep.py"))
+QMP=importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(QMP)
+D="MELANIA_NATIVE_ORDINARY_DUAL_"
+W="MELANIA_NATIVE_LOCK_WIRE_"
+SIZES=((1280,800),(1024,768))
+COLORS=((51,166,59),(18,71,171))
+
+
+def read(serial):
+    with serial.open("rb") as f:
+        b=f.read(4*1024*1024+1)
+    if len(b)>4*1024*1024:
+        raise RuntimeError("unbounded dual serial")
+    lines=b[:b.rfind(b"\n")+1].decode("ascii","replace").splitlines()
+    if any(x.startswith((D+"FAIL=","MELANIA_LOCK_ROLE_VM_FAIL=","MELANIA_NATIVE_ORDINARY_PAM_"))
+           or "Kernel panic" in x for x in lines):
+        raise RuntimeError("dual fixture failed or used a credential path")
+    return lines
+
+
+def marker(lines,*keys):
+    if any(lines.count(k)!=1 for k in keys):
+        raise RuntimeError("missing or duplicate dual evidence")
+    at=[lines.index(k) for k in keys]
+    if sorted(set(at))!=at:
+        raise RuntimeError("unordered dual evidence")
+
+
+def wait(serial,pattern,end):
+    while time.monotonic()<end:
+        lines=read(serial)
+        hits=[m for x in lines if (m:=pattern.fullmatch(x))]
+        if len(hits)>1:
+            raise RuntimeError("repeated dual gate marker")
+        if hits:
+            return hits[0],lines
+        time.sleep(.025)
+    raise RuntimeError("dual lock timeout: "+pattern.pattern)
+
+
+def exact_pair(lines,phase,challenge,previous=None):
+    regex=re.compile(rf"{D}HEAD phase={phase} index=([01]) connector=([1-9]\d*) encoder=([1-9]\d*) "
+                     r"crtc=([1-9]\d*) old_fb=([1-9]\d*) fb=([1-9]\d*) size=([1-9]\d*)x([1-9]\d*)")
+    found=[m for line in lines if (m:=regex.fullmatch(line))]
+    if len(found)!=2:
+        raise RuntimeError("dual nonce lacks both heads")
+    pair=[tuple(map(int,m.groups())) for m in found]
+    if [h[0] for h in pair]!=[0,1] or any(len({h[i] for h in pair})!=2 for i in (1,2,3,4,5)):
+        raise RuntimeError("duplicated or unordered dual route/ownership")
+    for h,size in zip(pair,SIZES):
+        if h[6:]!=size or h[4]==h[5]:
+            raise RuntimeError("wrong dimensions or unchanged dual front")
+    marker(lines,found[0][0],found[1][0],challenge)
+    if previous is not None:
+        if phase=="black":
+            if any(h[:4]!=old[:4] or h[4]!=old[5] or h[5] in {p[5] for p in previous}
+                   for h,old in zip(pair,previous)):
+                raise RuntimeError("black cohort did not replace exact visible fronts")
+        elif pair!=previous:
+            raise RuntimeError("held dual cohort changed after LOCKED")
+    return pair
+
+
+def capture(qmp,report,phase,pair):
+    for head,*_ in pair:
+        dst=report/f"dual-{phase}-{head}.ppm"
+        if dst.exists() or dst.is_symlink():
+            raise RuntimeError("refusing stale dual PPM")
+        QMP.qmp(qmp,"screendump",{"filename":str(dst),"format":"ppm","device":"lockgpu","head":head})
+        data=dst.read_bytes()
+        if phase=="visible":
+            w,h=SIZES[head]
+            if data!=f"P6\n{w} {h}\n255\n".encode()+bytes(COLORS[head])*(w*h):
+                raise RuntimeError("dual visible predecessor mismatches mapped head")
+        else:
+            QMP.require_all_black_ppm(data,SIZES[head])
+
+
+def run(qmp,barrier,serial,report):
+    if os.environ.get("MELANIA_QEMU_NATIVE_VM")!="YES_DISPOSABLE_QEMU" or \
+       os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")!="dual-held":
+        raise RuntimeError("dual fixture not selected")
+    owner=qmp.parent.stat()
+    if qmp.parent!=barrier.parent or qmp==barrier or owner.st_uid!=os.getuid() or stat.S_IMODE(owner.st_mode)!=0o700:
+        raise RuntimeError("nonprivate dual test channels")
+    nonce_set=set()
+    visible=None
+    black=None
+    end=time.monotonic()+800
+    reaped="MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true"
+    dropped=D+"INPUT_DROPPED=2,2 forwarded=0,0"
+    published=D+"PUBLISHED=true"
+    exited=W+"CLIENT_LOCKED_EXIT=true"
+    for phase in ("visible","black","dead","input"):
+        gate=re.compile(rf"{D}AWAITING phase={phase} nonce=([0-9a-f]{{32}})")
+        ready,lines=wait(serial,gate,end)
+        previous=visible if phase=="black" else black
+        pair=exact_pair(lines,phase,ready[0],previous)
+        marker(lines,W+"PEER_TRUSTED=true",W+"CONFIGURED_BUFFER=true",ready[0])
+        if phase=="black":
+            marker(lines,D+"RECEIVED=visible",ready[0])
+        elif phase in ("dead","input"):
+            marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",ready[0])
+        if phase=="input":
+            marker(lines,D+"RECEIVED=dead",D+"INPUT_ARMED=true",dropped,ready[0])
+        nonce=bytes.fromhex(ready[1])
+        if nonce==bytes(16) or nonce in nonce_set:
+            raise RuntimeError("zero or repeated dual challenge")
+        nonce_set.add(nonce)
+        capture(qmp,report,phase,pair)
+        lines=read(serial)
+        if exact_pair(lines,phase,ready[0],previous)!=pair or D+f"RECEIVED={phase}" in lines:
+            raise RuntimeError("dual capture changed before the independent pair echo")
+        if phase in ("visible","black") and any(k in lines for k in (published,exited)):
+            raise RuntimeError("LOCKED reported before BOTH black captures")
+        # Only this packet certifies both independent captures for this phase.
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
+            connection.settimeout(2)
+            connection.connect(str(barrier))
+            connection.sendall(b"P"+nonce)
+        print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_CAPTURED={phase} count=2",flush=True)
+        end=time.monotonic()+12
+        if phase=="visible":
+            visible=pair
+        elif phase=="black":
+            black=pair
+        elif phase=="dead":
+            wait(serial,re.compile(re.escape(reaped)),end)
+            _,lines=wait(serial,re.compile(re.escape(D+"INPUT_ARMED=true")),end)
+            marker(lines,published,exited,reaped)
+            inputs=[{"type":"btn","data":{"down":v,"button":"left"}} for v in (True,False)]
+            inputs.extend({"type":"key","data":{"down":v,"key":{"type":"qcode","data":"f9"}}} for v in (True,False))
+            for event in inputs:
+                QMP.qmp(qmp,"input-send-event",{"events":[event]})
+    _,lines=wait(serial,re.compile(re.escape(D+"PASS=true")),end)
+    marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",D+"RECEIVED=dead",
+           D+"INPUT_ARMED=true",dropped,D+"RECEIVED=input","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
+    marker(lines,published,exited,reaped)
+    if any(k in lines for k in ("MELANIA_NATIVE_SESSION_READY=true",W+"CLIENT_REFUSED=true")):
+        raise RuntimeError("unexpected readiness or refusal in dual fixture")
+    capture(qmp,report,"final",black)
+    QMP.qmp(qmp,"quit")
+    print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
+
+
+if __name__=="__main__":
+    if len(sys.argv)!=5:
+        raise SystemExit(78)
+    try:
+        run(*(Path(x).resolve() for x in sys.argv[1:]))
+    except (OSError,ValueError,RuntimeError) as error:
+        print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_FAIL={error}",file=sys.stderr,flush=True)
+        raise SystemExit(1)
