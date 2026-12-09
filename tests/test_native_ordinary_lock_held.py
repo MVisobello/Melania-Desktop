@@ -62,7 +62,7 @@ class HeldLock(unittest.TestCase):
         self.assertIn("surface!=app->surface",client)
         self.assertIn("key!=67",client)
         host=SCRIPT.read_text()
-        self.assertLess(host.index("inject_notes(512)"),host.index("inject_notes(16384)"))
+        self.assertLess(host.index("move_notes(512)"),host.index("move_notes(16384)"))
         self.assertIn("out-of-window events reached the original Notes client",host)
 
     def test_refusal_default_rejects_any_client_locked_marker(self):

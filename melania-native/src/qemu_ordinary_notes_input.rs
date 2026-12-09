@@ -10,6 +10,7 @@ pub(super) enum Sample {
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub(super) enum Action {
     NoDelivery,
+    OutsidePoint{x:f64,y:f64},
     NegativeComplete,
     Point{x:f64,y:f64,time:u32},
     Left{down:bool,time:u32},
@@ -23,11 +24,15 @@ pub(super) struct Scope { phase:Phase }
 impl Scope {
     pub(super) fn new() -> Self {Self{phase:Phase::OutsidePoint}}
     pub(super) fn done(&self)->bool {self.phase==Phase::Finished}
+    pub(super) fn phase(&self)->impl std::fmt::Debug{self.phase}
     pub(super) fn step(&mut self,sample:Sample)->Option<Action> {
         use Phase::*;
         let (next,action)=match (self.phase,sample) {
             (OutsidePoint,Sample::Absolute{x,y,..})
-                if x.is_finite() && y.is_finite() && (0.0..64.0).contains(&x) && (0.0..64.0).contains(&y)=>
+                if (0.0..128.0).contains(&x) && (0.0..128.0).contains(&y)=>
+                (OutsideDown,Action::OutsidePoint{x,y}),
+            (OutsideDown,Sample::Absolute{x,y,..})
+                if (0.0..128.0).contains(&x) && (0.0..128.0).contains(&y)=>
                 (OutsideDown,Action::NoDelivery),
             (OutsideDown,Sample::Left{down:true,..})=>(OutsideUp,Action::NoDelivery),
             (OutsideUp,Sample::Left{down:false,..})=>(OutsideKeyDown,Action::NoDelivery),
@@ -36,6 +41,15 @@ impl Scope {
             (CenterPoint,Sample::Absolute{x,y,time})
                 if (624.0..657.0).contains(&x) && (384.0..417.0).contains(&y)=>
                 (InsideDown,Action::Point{x,y,time}),
+            (InsideDown,Sample::Absolute{x,y,..})
+                if (624.0..657.0).contains(&x) && (384.0..417.0).contains(&y)=>
+                (InsideDown,Action::NoDelivery),
+            // Separate host motion and click. Some HID backends expose
+            // the two axes in distinct reports. Never focus on a partial
+            // coordinate and never accept buttons before the exact target.
+            (phase@(OutsidePoint|CenterPoint),Sample::Absolute{x,y,..})
+                if (0.0..1280.0).contains(&x) && (0.0..800.0).contains(&y)=>
+                (phase,Action::NoDelivery),
             (InsideDown,Sample::Left{down:true,time})=>(InsideUp,Action::Left{down:true,time}),
             (InsideUp,Sample::Left{down:false,time})=>(InsideKeyDown,Action::Left{down:false,time}),
             (InsideKeyDown,Sample::F9{down:true,time})=>(InsideKeyUp,Action::F9{down:true,time}),
@@ -59,7 +73,8 @@ mod tests {
     #[test]
     fn only_center_target_and_ordered_input_once() {
         let mut scope=Scope::new();
-        for e in [OUT,LEFT,UP,KEY] {assert_eq!(scope.step(e),Some(Action::NoDelivery));}
+        assert_eq!(scope.step(OUT),Some(Action::OutsidePoint{x:8.,y:8.}));
+        for e in [LEFT,UP,KEY] {assert_eq!(scope.step(e),Some(Action::NoDelivery));}
         assert_eq!(scope.step(KEY_UP),Some(Action::NegativeComplete));
         assert_eq!(scope.step(IN),Some(Action::Point{x:640.,y:400.,time:5}));
         assert_eq!(scope.step(LEFT),Some(Action::Left{down:true,time:1}));
@@ -71,13 +86,15 @@ mod tests {
     }
     #[test]
     fn rejects_before_target_out_of_window_and_out_of_order() {
-        for first in [LEFT,KEY,IN,Sample::Unexpected,Sample::Absolute{x:f64::NAN,y:0.,time:0}] {
+        for first in [LEFT,KEY,Sample::Unexpected,Sample::Absolute{x:f64::NAN,y:0.,time:0}] {
             let mut scope=Scope::new();
             assert_eq!(scope.step(first),None);
             assert_eq!(scope.step(OUT),None);
         }
         let mut scope=Scope::new();
+        assert_eq!(scope.step(IN),Some(Action::NoDelivery));
         for e in [OUT,LEFT,UP,KEY,KEY_UP] {assert!(scope.step(e).is_some());}
-        assert_eq!(scope.step(OUT),None);
+        assert_eq!(scope.step(OUT),Some(Action::NoDelivery));
+        assert_eq!(scope.step(LEFT),None);
     }
 }

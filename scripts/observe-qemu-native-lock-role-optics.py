@@ -121,11 +121,13 @@ def run(qmp, barrier, serial, report):
     notes_input_revoked="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_REVOKED=true"
     notes_input_ack="MELANIA_ORDINARY_NOTES_EXACT_FOCUS_CLICK_F9=1,2,2"
 
-    def inject_notes(fixed):
+    def move_notes(fixed):
         QMP.qmp(qmp,"input-send-event",{"events":[
             {"type":"abs","data":{"axis":"x","value":fixed}},
             {"type":"abs","data":{"axis":"y","value":fixed}},
         ]})
+
+    def inject_notes_buttons():
         for d in (True,False):
             QMP.qmp(qmp,"input-send-event",{"events":[{"type":"btn","data":{"down":d,"button":"left"}}]})
         for d in (True,False):
@@ -194,11 +196,24 @@ def run(qmp, barrier, serial, report):
             ordered(lines,PREFIX+"RECEIVED=restored",notes_input_ready)
             if any(k in lines for k in (notes_input_outside,notes_input_delivered,notes_input_ack)):
                 raise RuntimeError("premature scoped Notes receipt before host negative input")
-            inject_notes(512)
+            move_notes(512)
+            outside,_=await_line(serial,re.compile(r"MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_POINT=x:(\d+(?:\.\d+)?) y:(\d+(?:\.\d+)?)"),deadline,held)
+            if not all(0<=float(n)<128 for n in outside.groups()):
+                raise RuntimeError("guest tablet did not confirm a point outside Notes")
+            inject_notes_buttons()
             _, lines=await_line(serial,re.compile(re.escape(notes_input_outside)),deadline,held)
+            ordered(lines,notes_input_ready,outside[0],notes_input_outside)
             if any(k in lines for k in (notes_input_delivered,notes_input_ack)):
                 raise RuntimeError("out-of-window events reached the original Notes client")
-            inject_notes(16384)
+            move_notes(16384)
+            center,lines=await_line(serial,re.compile(r"MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_CENTER_POINT=x:(\d+(?:\.\d+)?) y:(\d+(?:\.\d+)?)"),deadline,held)
+            x,y=map(float,center.groups())
+            if not (624<=x<657 and 384<=y<417):
+                raise RuntimeError("guest tablet did not confirm the original Notes center")
+            ordered(lines,notes_input_outside,center[0])
+            if any(k in lines for k in (notes_input_delivered,notes_input_ack)):
+                raise RuntimeError("Notes reported click/key receipt before entering the test commands")
+            inject_notes_buttons()
         if phase == "dead":
             await_line(serial, re.compile(re.escape(client_reaped)), deadline, held)
             _, lines=await_line(serial, re.compile(re.escape(input_armed)), deadline, held)

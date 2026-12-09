@@ -7344,8 +7344,14 @@ fn probe_qemu_ordinary_restored_notes_input(
                 if expected.get_or_insert(device.clone())!=&device {
                     return Err("scoped Notes input changed registered hardware source".into());
                 }
-                match scope.step(sample).ok_or("Notes scoped input rejected out-of-order or out-of-region event")? {
+                let at=format!("{:?}",scope.phase());
+                match scope.step(sample).ok_or_else(||format!("Notes scoped input rejected {sample:?} at {at}"))? {
                     Action::NoDelivery=>{},
+                    Action::OutsidePoint{x,y}=>{
+                        if state.focused.is_some() {return Err("out-of-window motion established Notes focus".into());}
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_POINT=x:{x:.1} y:{y:.1}");
+                        std::io::stdout().flush()?;
+                    },
                     Action::NegativeComplete=>{
                         if state.focused.is_some() {return Err("out-of-window Notes input established focus".into());}
                         println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_DROPPED=2,2");
@@ -7358,6 +7364,8 @@ fn probe_qemu_ordinary_restored_notes_input(
                             location:point,serial:SERIAL_COUNTER.next_serial(),time,
                         });
                         pointer.frame(state);
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_CENTER_POINT=x:{x:.1} y:{y:.1}");
+                        std::io::stdout().flush()?;
                     },
                     Action::Left{down,time}=>{
                         if down {
