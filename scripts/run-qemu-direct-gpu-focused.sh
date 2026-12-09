@@ -193,6 +193,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 observer_timeout="$vm_timeout"
 phase_budget="${MELANIA_QEMU_FOCUSED_PHASE_BUDGET:-}"
 phase_marker=''
+strict_provision=''
 case "$phase_budget:$guest_arg" in
   :*) ;;
   YES_DISPOSABLE_QEMU:--direct-gpu-only|YES_DISPOSABLE_QEMU:--native-xwayland-multihead)
@@ -211,6 +212,18 @@ case "$phase_budget:$guest_arg" in
     phase_marker='echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; '
     ;;
   *) echo 'Unapproved focused QEMU provisioning budget' >&2; exit 78 ;;
+esac
+case "$guest_arg" in
+  --direct-shm-alt-boot|--native-xwayland-mixed|--gtk-display-idle-only)
+    # Separately pace only these disposable mirror-sensitive boot paths.
+    # This does not extend any in-guest rendering, input or preview deadline.
+    strict_provision=yes
+    provision_seconds=1400
+    workload_seconds=180
+    if [[ "$guest_arg" == --gtk-display-idle-only ]]; then workload_seconds=240; fi
+    observer_timeout=$((provision_seconds+workload_seconds))
+    phase_marker='echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; '
+    ;;
 esac
 
 native="$root/target/debug/melania-native"
@@ -273,15 +286,7 @@ genisoimage -quiet -R -J -V MELANIA_BIN -o payload.iso -graft-points \
   "${payload[@]}"
 printf '%s\n' 'instance-id: melania-direct-gpu-focused' 'local-hostname: melania-native-qemu' > meta-data
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
-cat > user-data <<EOF
-#cloud-config
-growpart:
-  mode: auto
-  devices: ["/"]
-resize_rootfs: true
-ssh_pwauth: false
-disable_root: false
-packages:
+package_block="packages:
   - seatd
   - libseat1
   - libinput10
@@ -295,14 +300,40 @@ packages:
   - libwayland-server0
   - libdisplay-info1
 $gdb_package
-$extra_packages
+$extra_packages"
+strict_write_files=''
+strict_command=''
+if [[ -n "$strict_provision" ]]; then
+  # One package inventory supplies both cloud-init and the opted-in signed
+  # provisioning command. Only package-name tokens may be embedded in YAML.
+  mapfile -t bootstrap_packages < <(sed -n 's/^  - //p' <<< "$package_block")
+  for pkg in "${bootstrap_packages[@]}"; do
+    [[ "$pkg" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || { echo 'Invalid disposable package token' >&2; exit 78; }
+  done
+  package_block=$'package_update: false\npackage_upgrade: false'
+  apt_encoded="$(base64 -w0 "$root/scripts/qemu-focused-signed-apt.sh")"
+  strict_write_files=$'\n'"  - path: /usr/local/sbin/melania-qemu-focused-apt.sh
+    permissions: '0700'
+    encoding: b64
+    content: $apt_encoded"
+  strict_command="MELANIA_QEMU_FOCUSED_SIGNED_APT=YES_DISPOSABLE_QEMU bash /usr/local/sbin/melania-qemu-focused-apt.sh $guest_arg ${bootstrap_packages[*]} > /dev/ttyS0 2>&1 || { code=\$?; echo MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f; exit \$code; }; "
+fi
+cat > user-data <<EOF
+#cloud-config
+growpart:
+  mode: auto
+  devices: ["/"]
+resize_rootfs: true
+ssh_pwauth: false
+disable_root: false
+$package_block
 write_files:
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
     permissions: '0700'
     encoding: b64
-    content: $encoded
+    content: $encoded$strict_write_files
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${phase_marker}${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${strict_command}${phase_marker}${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
