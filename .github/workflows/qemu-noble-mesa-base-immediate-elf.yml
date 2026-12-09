@@ -1,0 +1,193 @@
+name: Melania disposable Noble QCOW2 immediate ELF provenance only
+on:
+  push:
+    branches: [probe/noble-mesa-base-immediate-elf/26f394d9]
+    paths: [.github/workflows/qemu-noble-mesa-base-immediate-elf.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  immediate-elf-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PINNED_IMAGE_URL: https://cloud-images.ubuntu.com/noble/20261017
+      PINNED_IMAGE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      PINNED_MANIFEST_SHA256: 78d7da6ab1556daa6c0f685bf4e0e3da36395f170e8fad411d7ba032f14d08c2
+      PINNED_CLOUD_SIGNER: D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Record exact source and run read-only immediate ELF contracts
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/noble-base-immediate-elf-report"
+          install -d -m 0700 "$out"
+          [[ "$GITHUB_REF" == refs/heads/probe/noble-mesa-base-immediate-elf/26f394d9 ]]
+          [[ "$(git rev-parse HEAD^)" == 26f394d92b2508b77208b0afe0b0e746a80c8790 ]]
+          git rev-parse HEAD > "$out/checkout-sha.txt"
+          git write-tree > "$out/source-tree.txt"
+          cat <<'HASHES' | tee "$out/source.sha256" | sha256sum -c
+          8da3afd0e5fcb0c1ce2050d41d99c05d3dcb2051b75d91c2da91f51a266fc79b  scripts/inventory-qemu-noble-mesa-base.py
+          6c0b9ad3f54f6637f948e7353098393002748aab4382df46290b85ba95f83621  scripts/test-inventory-qemu-noble-mesa-base.py
+          845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
+          9f6353da5f60b37257788f0c527f009bbc99dc8acc81ff580e26f049e80213f8  tests/fixtures/qemu-noble-inventory/libguestfs-v1.52.0-lstatns.txt
+          7fca7814b7ec94e7c241f471f1a064df40e9d6f5d54dce00437d3a60dd7fd184  scripts/inventory-qemu-noble-mesa-immediate-elf.py
+          2934d3ce2dff9ed91a9f2124eab47b3fc63b85bbb298a6abd8d001fd2887d7d0  scripts/test-inventory-qemu-noble-mesa-immediate-elf.py
+          840a991b3805674405fc03f5d720ddb19809962b1f49c5d31b80194169f0cec2  docs/NATIVE-QEMU-NOBLE-MESA-BASE-IMMEDIATE-ELF.json
+          HASHES
+          python3 scripts/test-inventory-qemu-noble-mesa-base.py
+          python3 scripts/test-inventory-qemu-noble-mesa-immediate-elf.py
+          python3 scripts/test-qemu-noble-mesa-20261209-alt.py
+      - name: Authenticate the exact prior signed artifact byte records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-base-immediate-elf-prerequisites"
+          out="$RUNNER_TEMP/noble-base-immediate-elf-report"
+          install -d -m 0700 "$work"
+          for id in 16297556881 16299649226; do
+            timeout --signal=TERM --kill-after=3s 30s gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$work/$id.zip"
+          done
+          python3 - "$work" "$out/prerequisite-pins.json" <<'PY'
+          from hashlib import sha256
+          import json, sys, zipfile
+          from pathlib import Path
+
+          folder, out = map(Path, sys.argv[1:])
+          spec=json.loads(Path("docs/NATIVE-QEMU-NOBLE-MESA-BASE-IMMEDIATE-ELF.json").read_text())
+          upstream=[
+              (16297556881,48328119581,148388728924,
+               "68405eadb2a858642eb024d6feb27e13a14d0d4248c920d82b1746b36ebe079b",
+               "21b04cd292b58c4aa52146c598a29db68f82e73e","inventory-only.json","base_inventory_receipt_sha256"),
+              (16299649226,48336266101,148418068586,
+               "37ecac8bb06acdc620926d67be05b8bbd69f3e2e6b2105fc0a61e6e97152b68d",
+               "7d2b4b56eb11a65cb6bfa6a6a585d8fcd4d34184","static-elf-graph.json","static_additive_graph_sha256"),
+          ]
+          saved=[]
+          for aid,run,job,expected,commit,member,digest_key in upstream:
+              archive=folder/f"{aid}.zip"
+              assert 0<archive.stat().st_size<=65536
+              assert sha256(archive.read_bytes()).hexdigest()==expected
+              with zipfile.ZipFile(archive) as z:
+                  assert z.namelist().count(member)==1 and z.namelist().count("checkout-sha.txt")==1
+                  assert z.getinfo(member).file_size<=256*1024
+                  assert z.read("checkout-sha.txt").decode().strip()==commit
+                  raw=z.read(member)
+              assert sha256(raw).hexdigest()==spec[digest_key]
+              payload=json.loads(raw)
+              assert payload["target_guest_ran"] is False and payload["actual_image_abi_verified"] is False
+              if member=="inventory-only.json":
+                  assert payload["installed_manifest_exact"] is True and payload["installed_count"]==664
+                  assert payload["dpkg_status_sha256"]==spec["expected_dpkg_status_sha256"]
+              else:
+                  assert payload["verified_package_count"]==20 and payload["package_content_executed"] is False
+                  assert payload["external_sonames_and_version_needs"]=={
+                      name:prov["required_versions"] for name,prov in spec["providers"].items()}
+              saved.append({"artifact_id":aid,"run_id":run,"job_id":job,"zip_sha256":expected,
+                            "checkout_sha":commit,"member":member,"member_sha256":spec[digest_key]})
+          out.write_text(json.dumps(saved,sort_keys=True,indent=2)+"\n")
+          PY
+      - name: Authenticate immutable Canonical image and manifest
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-base-immediate-elf-private"
+          out="$RUNNER_TEMP/noble-base-immediate-elf-report"
+          install -d -m 0700 "$work" "$work/meta" "$work/gpg-home"
+          fetch () {
+            curl -fsS --proto '=https' --connect-timeout 20 --max-time "$1" --max-filesize "$2" "$3" -o "$4"
+          }
+          fetch 60 65536 "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$PINNED_CLOUD_SIGNER" "$work/cloud.asc"
+          gpg --no-options --batch --homedir "$work/gpg-home" --dearmor --output "$work/cloud.gpg" "$work/cloud.asc"
+          fetch 60 65536 "$PINNED_IMAGE_URL/SHA256SUMS" "$work/meta/noble-image-SHA256SUMS"
+          fetch 60 65536 "$PINNED_IMAGE_URL/SHA256SUMS.gpg" "$work/meta/noble-image-SHA256SUMS.gpg"
+          fetch 60 21275 "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.manifest" "$work/meta/noble.manifest"
+          status="$(gpg --no-options --batch --homedir "$work/gpg-home" --no-default-keyring --keyring "$work/cloud.gpg" \
+            --status-fd 1 --verify "$work/meta/noble-image-SHA256SUMS.gpg" "$work/meta/noble-image-SHA256SUMS")"
+          [[ "$(awk '$2=="VALIDSIG" {print $3}' <<< "$status")" == "$PINNED_CLOUD_SIGNER" ]]
+          [[ "$(awk '$2=="*noble-server-cloudimg-amd64.img" {print $1}' "$work/meta/noble-image-SHA256SUMS")" == "$PINNED_IMAGE_SHA256" ]]
+          [[ "$(awk '$2=="*noble-server-cloudimg-amd64.manifest" {print $1}' "$work/meta/noble-image-SHA256SUMS")" == "$PINNED_MANIFEST_SHA256" ]]
+          [[ "$(wc -c < "$work/meta/noble.manifest")" -eq 21275 ]]
+          printf '%s  %s\n' "$PINNED_MANIFEST_SHA256" "$work/meta/noble.manifest" | sha256sum -c
+          fetch 300 1073741824 "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.img" "$work/source.qcow2"
+          printf '%s  %s\n' "$PINNED_IMAGE_SHA256" "$work/source.qcow2" | sha256sum -c
+          printf 'image=%s/noble-server-cloudimg-amd64.img\nimage_sha256=%s\nmanifest_sha256=%s\nsigner=%s\n' \
+            "$PINNED_IMAGE_URL" "$PINNED_IMAGE_SHA256" "$PINNED_MANIFEST_SHA256" "$PINNED_CLOUD_SIGNER" > "$out/canonical-image.txt"
+      - name: Prepare copied appliance kernel on disposable Noble runner
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-base-immediate-elf-private"
+          out="$RUNNER_TEMP/noble-base-immediate-elf-report"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils qemu-system-x86 linux-image-virtual binutils
+          install -d -m 0700 "$work/appliance"
+          boot="$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' -type f | LC_ALL=C sort -V | tail -1)"
+          release="${boot##*/vmlinuz-}"
+          [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic$ && -d "/lib/modules/$release" && ! -L "/lib/modules/$release" ]]
+          [[ "$(dpkg-query -S "$boot")" == "linux-image-$release: $boot" ]]
+          dpkg-query -W libguestfs-tools qemu-utils qemu-system-x86 linux-image-virtual binutils "linux-image-$release" "linux-modules-$release" > "$out/tools.txt"
+          umask 077
+          sudo cat -- "$boot" > "$work/appliance/vmlinuz-$release"
+          source_sha="$(sudo sha256sum -- "$boot" | cut -d' ' -f1)"
+          copied_sha="$(sha256sum -- "$work/appliance/vmlinuz-$release" | cut -d' ' -f1)"
+          [[ "$source_sha" == "$copied_sha" ]]
+          printf '%s\n%s\n' "$release" "$source_sha" > "$work/appliance-identity"
+          printf 'release=%s\nappliance_kernel_sha256=%s\nbackend=direct,force_tcg\npurpose=appliance_only\n' \
+            "$release" "$source_sha" > "$out/appliance.txt"
+      - name: Inspect exact sixteen immediate ELF providers without booting the target
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-base-immediate-elf-private"
+          out="$RUNNER_TEMP/noble-base-immediate-elf-report"
+          mapfile -t pin < "$work/appliance-identity"
+          [[ "${#pin[@]}" -eq 2 ]]
+          timeout --signal=TERM --kill-after=5s 9m python3 scripts/inventory-qemu-noble-mesa-immediate-elf.py \
+            --image "$work/source.qcow2" --metadata "$work/meta" \
+            --cloud-keyring "$work/cloud.gpg" --gpg-home "$work/gpg-home" \
+            --appliance-kernel "$work/appliance/vmlinuz-${pin[0]}" \
+            --appliance-release "${pin[0]}" --appliance-sha256 "${pin[1]}" > "$work/receipt.json"
+          python3 - "$work/receipt.json" "${pin[0]}" "${pin[1]}" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          r = json.loads(Path(sys.argv[1]).read_text())
+          assert r["installed_manifest_exact"] is True and r["installed_count"] == 664
+          spec=json.loads(Path("docs/NATIVE-QEMU-NOBLE-MESA-BASE-IMMEDIATE-ELF.json").read_text())
+          obs=r["read_only_observation"]
+          providers=obs["immediate_base_providers"]
+          assert len(providers)==16 and {p["soname"] for p in providers}==spec["providers"].keys()
+          for p in providers:
+              expected=spec["providers"][p["soname"]]
+              assert p["owner"]==expected["owner"] and p["owner_version"]==expected["version"]
+              assert p["required_definitions"]==expected["required_versions"]
+              assert set(p["required_definitions"])<=set(p["present_definitions"])
+          assert obs["pinned_additive_static_graph_sha256"]==spec["static_additive_graph_sha256"]
+          assert obs["pinned_inventory_receipt_sha256"]==spec["base_inventory_receipt_sha256"]
+          assert r["dpkg_status_sha256"]==spec["expected_dpkg_status_sha256"]
+          assert obs["immediate_version_definitions_only"] is True and obs["no_elf_execution"] is True
+          assert obs["transitive_provider_closure_verified"] is False and obs["helper_or_seat_closure_verified"] is False
+          assert r["image_before_sha256"] == r["image_after_sha256"] == os.environ["PINNED_IMAGE_SHA256"]
+          assert r["signed_manifest_sha256"] == os.environ["PINNED_MANIFEST_SHA256"]
+          assert r["appliance_kernel_release"] == sys.argv[2] and r["appliance_kernel_sha256"] == sys.argv[3]
+          assert r["target_guest_ran"] is False and r["actual_image_abi_verified"] is False
+          PY
+          install -m 0600 "$work/receipt.json" "$out/immediate-elf-only.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: noble-base-immediate-elf-only
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/noble-base-immediate-elf-report/checkout-sha.txt
+            ${{ runner.temp }}/noble-base-immediate-elf-report/source-tree.txt
+            ${{ runner.temp }}/noble-base-immediate-elf-report/source.sha256
+            ${{ runner.temp }}/noble-base-immediate-elf-report/canonical-image.txt
+            ${{ runner.temp }}/noble-base-immediate-elf-report/tools.txt
+            ${{ runner.temp }}/noble-base-immediate-elf-report/appliance.txt
+            ${{ runner.temp }}/noble-base-immediate-elf-report/prerequisite-pins.json
+            ${{ runner.temp }}/noble-base-immediate-elf-report/immediate-elf-only.json
+          if-no-files-found: warn
