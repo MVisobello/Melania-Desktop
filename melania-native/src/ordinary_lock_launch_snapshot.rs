@@ -55,6 +55,7 @@ pub(super) struct Admission<'a> {
     claim: &'a Claim,
     sampled: Instant,
     by: Instant,
+    bus: Option<&'a Connection>,
 }
 
 impl Admission<'_> {
@@ -63,6 +64,21 @@ impl Admission<'_> {
     }
     pub(super) fn fresh_at(&self, now: Instant) -> bool {
         self.sampled <= now && now < self.by
+    }
+    pub(super) async fn peer_session(
+        &self,
+        pid: std::num::NonZeroU32,
+        uid: std::num::NonZeroU32,
+    ) -> Result<SessionPin> {
+        let now = Instant::now();
+        if !self.fresh_at(now) || self.pin.uid != uid {
+            return Err("invalid launch scope for peer observation".into());
+        }
+        let bus = self
+            .bus
+            .ok_or("no authoritative pinned logind connection")?;
+        let owner = snapshot(bus, pid.get(), uid, &self.pin.seat);
+        bounded(owner, self.by.saturating_duration_since(now)).await
     }
     pub(super) fn generation(&self) -> NonZeroU64 {
         self.claim.generation
@@ -117,6 +133,7 @@ impl PinState {
             claim: &self.claim,
             sampled: now,
             by: deadline,
+            bus: None,
         })
     }
 
@@ -177,7 +194,11 @@ impl<'a> LaunchObserver<'a> {
             }
         };
         let active = self.seat.is_active().then(|| self.seat.seat());
-        self.state.seal(pin, active.as_deref(), Instant::now(), end)
+        let mut admission = self
+            .state
+            .seal(pin, active.as_deref(), Instant::now(), end)?;
+        admission.bus = Some(&self.bus);
+        Ok(admission)
     }
 
     pub(super) fn invalidate(&mut self) {

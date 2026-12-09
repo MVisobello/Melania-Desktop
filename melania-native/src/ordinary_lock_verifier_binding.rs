@@ -1,5 +1,8 @@
 //! Unwired result binding for an ordinary, already active user session.
 //! No passwords, helper spawn, IPC endpoint, Wayland messages or input routing.
+#[path = "ordinary_lock_wayland_peer.rs"]
+mod locker_peer;
+
 use super::{launch_snapshot::Admission, SessionPin};
 use crate::ordinary_lock_lifecycle::{AuthAttempt, Cohort, Gate, Generation, Live, Owner};
 use melania_native::native_wake_auth::{ScopedAuthSupervisor, ScopedReceipt};
