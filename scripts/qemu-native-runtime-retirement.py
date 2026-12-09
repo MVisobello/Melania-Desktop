@@ -108,6 +108,33 @@ def observe_optional_admission(uid, session, pid, still_alive, pinned, pins_now,
     module.observe_pinned(uid,session,pid,still_alive,pinned,pins_now,deadline)
 
 
+def dual_profile():
+    path=PROFILE.with_name("login-dual-profile")
+    if not os.path.lexists(path):
+        return False
+    info=path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or
+            not (os.statvfs(PROFILE.parent).f_flag & os.ST_RDONLY) or
+            path.read_bytes()!=b"greetd-dual-admission\n"):
+        raise ValueError("unexpected disposable dual Greetd payload")
+    for name in ("login-admission-profile","login-admission.py"):
+        if not os.path.lexists(PROFILE.with_name(name)):
+            raise ValueError("dual Greetd requires the exact admission observer")
+    return True
+
+
+def publish_dual_shutdown(session, pid):
+    # Not an authorization or signal. The authenticated launcher may request
+    # its existing graceful compositor shutdown once root has pinned it.
+    flags=os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW
+    path=BASE/"greetd-dual-shutdown.pending"
+    with os.fdopen(os.open(path,flags,0o444),"w",encoding="ascii") as f:
+        os.fchmod(f.fileno(),0o444)
+        f.write(f"{session} {pid}\n")
+    os.rename(path,BASE/"greetd-dual-shutdown")
+    print(f"MELANIA_QEMU_DM_GREETD_DUAL_ROOT_SHUTDOWN={session} pid={pid}",flush=True)
+
+
 def main():
     if os.geteuid() != 0 or (BASE / "DISPOSABLE").lstat().st_uid != 0 or PROFILE.read_text().strip() != "runtime-incomplete":
         raise ValueError("runtime teardown observation is disposable-root only")
@@ -120,6 +147,7 @@ def main():
         raise ValueError("unexpected fixture session identity")
     if cgroup != f"/user.slice/user-{uid}.slice/session-{session}.scope":
         raise ValueError("unexpected systemd logind scope path")
+    dual = dual_profile()
     deadline = time.monotonic() + 120
     candidate = None
     while time.monotonic() < deadline:
@@ -141,6 +169,10 @@ def main():
         print(f"MELANIA_QEMU_DM_ROOT_RUNTIME_PINNED={session} pid={pid} wayland_inode={inode} DRM={device}", flush=True)
         observe_optional_admission(int(uid),session,pid,lambda:not watch.poll(0),(inode,device),
                                    lambda:kernel_pins(pid,int(uid),cgroup,path),deadline)
+        if dual:
+            if watch.poll(0) or kernel_pins(pid,int(uid),cgroup,path)!=(inode,device):
+                raise ValueError("dual worker scope changed before normal retirement")
+            publish_dual_shutdown(session,pid)
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not any(events & select.POLLIN for _, events in watch.poll(int(remaining * 1000))):
             raise ValueError("pinned native PID did not exit within the original bound")

@@ -11,6 +11,11 @@ case "$login_mode" in
 esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 admission=no
+dual_admission=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-admission ]]; then
+  dual_admission=yes
+  login_load=greetd-admission
+fi
 if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-admission ]]; then
   admission=yes
   # The existing PAM, 12-frame failure, teardown and fallback are unchanged.
@@ -96,6 +101,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
       printf '%s\n' greetd-admission > payload/login-admission-profile
       install -m 0444 "$root/scripts/qemu-native-greetd-admission.py" payload/login-admission.py
       files+=(login-admission-profile login-admission.py)
+      if [[ "$dual_admission" == yes ]]; then
+        printf '%s\n' greetd-dual-admission > payload/login-dual-profile
+        chmod 0444 payload/login-dual-profile
+        files+=(login-dual-profile)
+      fi
     fi
   fi
 fi
@@ -142,9 +152,13 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU &&
   watchdog=(python3 "$root/scripts/watch-qemu-package-refusal.py" --serial "$report/serial.log"
     --receipt "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" --)
 fi
+display_device=(-vga virtio)
+if [[ "$dual_admission" == yes ]]; then
+  display_device=(-vga none -device virtio-gpu-pci,id=melania-dual-greetd,max_outputs=2)
+fi
 "${watchdog[@]}" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none -vga virtio -serial "file:$report/serial.log" -monitor none -no-reboot \
+  -display none "${display_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
@@ -162,6 +176,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 0 ]] ||
       die 'No exact packaged startup refusal and fresh Labwc login observed'
+  elif [[ "$dual_admission" == yes ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_GREETD_DUAL_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
+       "$(grep -Fxc 'MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2' "$normalized")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true' "$normalized")" == 0 ]] ||
+      die 'No dual startup/readback, native retirement and fresh Labwc login observed'
   elif [[ "$login_load" == runtime-incomplete ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 0 &&
@@ -172,14 +191,16 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
       die 'No authenticated native and Labwc sequence observed'
   fi
   if [[ "$admission" == yes ]]; then
-    awk '
+    awk -v dual="$dual_admission" '
+      /^MELANIA_QEMU_DM_GREETD_DUAL_ROOT_SHUTDOWN=/ { shutdown=NR; h++ }
       /^MELANIA_QEMU_DM_ROOT_RUNTIME_PINNED=/ { pinned=NR; p++ }
       /^MELANIA_QEMU_DM_ADMISSION_GET_SESSION_BY_PID=/ { session=NR; s++ }
       /^MELANIA_QEMU_DM_ADMISSION_ONLY_LOCK_NOT_STARTED=true$/ { observed=NR; o++ }
       /^MELANIA_QEMU_DM_ROOT_RUNTIME_RETIRED=/ { retired=NR; r++ }
       /^MELANIA_QEMU_DM_ROOT_NATIVE_SESSION_GONE=/ { gone=NR; g++ }
-      /^MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true$/ { labwc=NR; l++ }
-      END { exit !(p==1 && s==1 && o==1 && r==1 && g==1 && l==1 &&
+      /^MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true$/ && dual=="no" { labwc=NR; l++ }
+      /^MELANIA_QEMU_DM_GREETD_DUAL_THEN_LABWC_PASS=true$/ && dual=="yes" { labwc=NR; l++ }
+      END { exit !((dual=="no" ? h==0 : h==1 && observed<shutdown && shutdown<retired) && p==1 && s==1 && o==1 && r==1 && g==1 && l==1 &&
                   pinned<session && session<observed && observed<retired && retired<gone && gone<labwc) }
     ' "$normalized" || die 'No exact admission-only witness before verified retirement/fresh Labwc login'
   fi

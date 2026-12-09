@@ -30,10 +30,13 @@ session_unit=melania-qemu-greetd.service
 made_user=0
 made_greeter=0
 registry=$(mktemp)
+forced_second=
+dual_admission=no
 cleanup() {
   local code=$?
   set +e
   systemctl stop "$session_unit" >/dev/null 2>&1
+  [[ -z "$forced_second" ]] || printf "%s\n" detect > "$forced_second"
   if [[ "$code" != 0 ]]; then
     journalctl --no-pager -u "$session_unit" -n 100 | grep -v -E 'GREETER_SOCK|credential' || true
     loginctl list-sessions --no-legend || true
@@ -96,6 +99,29 @@ if [[ -f "$payload/login-workload" ]]; then
     *) die invalid_authenticated_workload ;;
   esac
 fi
+if [[ -e "$payload/login-dual-profile" || -L "$payload/login-dual-profile" ]]; then
+  [[ "$workload" == runtime-incomplete && -f "$payload/login-dual-profile" &&
+     ! -L "$payload/login-dual-profile" &&
+     "$(stat -c '%u:%a' "$payload/login-dual-profile")" == 0:444 &&
+     "$(cat "$payload/login-dual-profile")" == greetd-dual-admission &&
+     "$(cat "$payload/login-admission-profile")" == greetd-admission ]] ||
+    die invalid_separate_dual_admission_profile
+  first=/sys/class/drm/card0-Virtual-1
+  second=/sys/class/drm/card0-Virtual-2
+  virtio_bound=0
+  for link in /sys/class/drm/card0/device/driver /sys/class/drm/card0/device/virtio*/driver; do
+    if [[ -L "$link" && "$(basename "$(readlink -f "$link")")" == virtio_gpu ]]; then virtio_bound=1; fi
+  done
+  [[ "$virtio_bound" == 1 && -w "$second/status" &&
+     "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+     "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+    die dual_admission_requires_dormant_virtio_secondary
+  forced_second="$second/status"
+  printf '%s\n' on > "$forced_second"
+  [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
+    die dual_admission_secondary_not_dormant
+  dual_admission=yes
+fi
 systemd-run --quiet --unit="$session_unit" --property=Type=simple   --property=KillMode=control-group --property=TimeoutStopSec=10   /usr/sbin/greetd --config "$base/greetd.toml"
 
 publish_root_observation() {
@@ -150,7 +176,16 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
     sleep .2
   done
   printf 'MELANIA_QEMU_DM_ROOT_NATIVE_SESSION_GONE=%s\n' "$old_id"
-  if [[ "$workload" == runtime-incomplete ]]; then
+  if [[ "$dual_admission" == yes ]]; then
+    [[ -f "$base/user/native.log" && ! -L "$base/user/native.log" &&
+       "$(grep -Fxc "MELANIA_QEMU_DM_GREETD_DUAL_NATIVE_CLEAN=true id=$old_id" "$base/user/native.log")" == 1 &&
+       "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+       "$(cat "$second/enabled")" == disabled ]] || die installed_dual_console_not_restored
+    printf '%s\n' detect > "$forced_second"
+    [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+      die installed_dual_secondary_not_retired
+    forced_second=
+  elif [[ "$workload" == runtime-incomplete ]]; then
     [[ -f "$base/user/native.log" && ! -L "$base/user/native.log" &&
        "$(grep -Fxc "MELANIA_QEMU_DM_NATIVE_RUNTIME_INCOMPLETE=1 id=$old_id frames=12/24" "$base/user/native.log")" == 1 ]] ||
       die missing_expected_runtime_failure
@@ -215,6 +250,8 @@ done
 printf 'MELANIA_QEMU_DM_DISTINCT_LOGIND_SESSIONS=%s %s\n' "$native_id" "$labwc_id"
 if [[ "$workload" == startup-refusal ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true'
+elif [[ "$dual_admission" == yes ]]; then
+  printf '%s\n' 'MELANIA_QEMU_DM_GREETD_DUAL_THEN_LABWC_PASS=true'
 elif [[ "$workload" == runtime-incomplete ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true'
 else

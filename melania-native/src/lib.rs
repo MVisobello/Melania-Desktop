@@ -51,6 +51,8 @@ pub mod rollback_audit;
 pub mod framebuffer_lease;
 pub mod input_registry;
 pub mod native_presentation_guard;
+#[allow(dead_code)]
+mod paired_black_reservation;
 #[path = "../auth/supervisor.rs"]
 pub mod native_wake_auth;
 pub mod native_system_sleep;

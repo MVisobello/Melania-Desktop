@@ -38,6 +38,13 @@ if [[ -f "$payload/login-workload" ]]; then
     runtime-incomplete) runtime_incomplete=yes ;;
   esac
 fi
+dual_admission=no
+if [[ -e "$payload/login-dual-profile" || -L "$payload/login-dual-profile" ]]; then
+  [[ "$runtime_incomplete" == yes && -f "$payload/login-dual-profile" &&
+     ! -L "$payload/login-dual-profile" && "$(stat -c '%u:%a' "$payload/login-dual-profile")" == 0:444 &&
+     "$(cat "$payload/login-dual-profile")" == greetd-dual-admission ]] || fail invalid_dual_admission_profile
+  dual_admission=yes
+fi
 child=''
 cleanup() {
   if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi
@@ -89,7 +96,16 @@ elif [[ "$mode" == native ]]; then
     MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
     MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
     MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU
-  if [[ "$persistent" == yes ]]; then
+  if [[ "$dual_admission" == yes ]]; then
+    export MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+      MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
+      MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+      MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU \
+      MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU \
+      MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU \
+      MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT=YES_DISPOSABLE_QEMU \
+      MELANIA_NATIVE_QEMU_GREETD_DUAL_READBACK=YES_DISPOSABLE_QEMU
+  elif [[ "$persistent" == yes ]]; then
     export MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU
     export MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU
   else
@@ -110,11 +126,13 @@ elif [[ "$mode" == native ]]; then
   [[ "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native ]] ||
     fail not_the_installed_session_binary
   grep -Fxq 'MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true' "$work/render.log" || fail missing_KMS_worker
-  MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES="$frames" \
-    WAYLAND_DISPLAY="$socket" env "${client_extra[@]}" \
-      timeout --signal=TERM --kill-after=3s "$client_timeout" "$payload/client" \
-      > "$work/client.log" 2>&1 || fail actual_Wayland_client_failed
-  if [[ "$runtime_incomplete" == yes ]]; then
+  if [[ "$dual_admission" == no ]]; then
+    MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM MELANIA_QEMU_CONTINUOUS_CLIENT_FRAMES="$frames" \
+      WAYLAND_DISPLAY="$socket" env "${client_extra[@]}" \
+        timeout --signal=TERM --kill-after=3s "$client_timeout" "$payload/client" \
+        > "$work/client.log" 2>&1 || fail actual_Wayland_client_failed
+  fi
+  if [[ "$runtime_incomplete" == yes && "$dual_admission" == no ]]; then
     for ((i=1;i<=12;i++)); do
       [[ "$(grep -Fxc "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=$i" "$work/render.log")" == 1 &&
          "$(grep -Ec "^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=$i generation=[1-9][0-9]*$" "$work/render.log")" == 1 &&
@@ -144,6 +162,37 @@ elif [[ "$mode" == native ]]; then
       fail stale_native_socket_after_runtime_failure
     printf 'MELANIA_QEMU_DM_NATIVE_RUNTIME_INCOMPLETE=1 id=%s frames=12/24\n' "$XDG_SESSION_ID"
     exit 1
+  fi
+  if [[ "$dual_admission" == yes ]]; then
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2' "$work/render.log")" == 1 &&
+       "$(grep -Fxc 'MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true' "$work/render.log")" == 1 &&
+       "$(grep -Fxc 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$work/render.log")" == 1 ]] ||
+      fail missing_real_dual_startup_receipts
+    printf '%s %s\n' "$child" "$socket" > "$work/runtime-ready.pending"
+    mv -T -- "$work/runtime-ready.pending" "$work/runtime-ready"
+    for ((i=0;i<200;i++)); do
+      [[ -e "$base/greetd-dual-shutdown" ]] && break
+      kill -0 "$child" 2>/dev/null || fail compositor_exited_before_root_readback
+      sleep .1
+    done
+    [[ -f "$base/greetd-dual-shutdown" && ! -L "$base/greetd-dual-shutdown" &&
+       "$(stat -c %u "$base/greetd-dual-shutdown")" == 0 &&
+       "$(cat "$base/greetd-dual-shutdown")" == "$XDG_SESSION_ID $child" ]] ||
+      fail original_session_not_pinned_for_dual_cleanup
+    kill -TERM "$child" || fail dual_compositor_did_not_accept_graceful_stop
+    wait "$child" || fail dual_compositor_shutdown_failed
+    child=''
+    awk '
+      /^MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2$/ {live=NR; a++}
+      /^MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true$/ {quiet=NR; q++}
+      /^MELANIA_NATIVE_QEMU_DUAL_CONSOLE_RETIREMENT_CONSUMED=true$/ {restore=NR; r++}
+      /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {released=NR; f++}
+      /^MELANIA_NATIVE_QEMU_DUAL_CONSOLE_RETIREMENT_RELEASED=true$/ {done=NR; d++}
+      END {exit !(a==1 && q==1 && r==1 && f==1 && d==1 && live<quiet &&
+                  quiet<restore && restore<released && released<done)}
+    ' "$work/render.log" || fail missing_exact_dual_console_retirement
+    printf 'MELANIA_QEMU_DM_GREETD_DUAL_NATIVE_CLEAN=true id=%s\n' "$XDG_SESSION_ID"
+    exit 0
   fi
   if [[ "$persistent" == yes ]]; then
     # App stopped committing after frame 48. Capture process-only

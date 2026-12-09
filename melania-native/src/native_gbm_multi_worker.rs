@@ -1516,6 +1516,34 @@ fn preflight_qemu_live_scene<'card>(
 /// this backend. The two heads must already be active; this function never
 /// enables a connector or falls back to one. The existing native XDG shell
 /// can use its normal direct transport, without QEMU frame-count ordinals.
+// Disposable installed Greetd dual profile only. The wrapper's verified
+// logind witness is still required; an environment string conveys no authority.
+fn greetd_dual_readback_selected(
+    flag: Option<&str>, backend: Option<&str>, bootstrap: bool,
+    black_boot: bool, retirement: bool, unrelated_probe: bool,
+) -> Result<bool, &'static str> {
+    match flag {
+        None => Ok(false),
+        Some("YES_DISPOSABLE_QEMU") if backend==Some("logind") && bootstrap &&
+            black_boot && retirement && !unrelated_probe => Ok(true),
+        _ => Err("installed Greetd dual readback conflicts with the selected worker"),
+    }
+}
+
+// Readback is tied to both exact boot completions, not to the pre-flip
+// topology or the advertised Wayland modes. Nothing here authorizes a lock.
+fn match_greetd_boot_fronts(
+    topology: &crate::native_output_topology::NativeOutputTopology,
+    completions: &[crate::native_output_dispatch::MultiOutputFlipReceipt;2],
+) -> bool {
+    topology.active.len()==2 && completions.iter().all(|r|r.generation==1) &&
+        completions[0].crtc!=completions[1].crtc &&
+        completions[0].framebuffer!=completions[1].framebuffer &&
+        topology.active.iter().all(|route| completions.iter().filter(|receipt|
+            receipt.connector==route.connector && receipt.crtc==route.crtc &&
+            receipt.framebuffer==route.original_fb).count()==1)
+}
+
 pub fn run_qemu_multi_shm_worker(
     stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
@@ -1536,6 +1564,22 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
     let bootstrap=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP");
+    let backend=std::env::var("LIBSEAT_BACKEND");
+    let greetd_flag=std::env::var("MELANIA_NATIVE_QEMU_GREETD_DUAL_READBACK");
+    if matches!(greetd_flag,Err(std::env::VarError::NotUnicode(_))) {
+        return Err("invalid installed Greetd dual readback opt-in".into());
+    }
+    let greetd_scope=greetd_dual_readback_selected(greetd_flag.as_deref().ok(),backend.as_deref().ok(),
+        bootstrap.as_deref()==Ok("YES_DISPOSABLE_QEMU"),
+        std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU"),
+        retirement.is_some(),retained_sleep.is_some() || [
+            "MELANIA_NATIVE_QEMU_SLEEP_QUIESCE","MELANIA_NATIVE_TRUSTED_LOCK_PID",
+            "MELANIA_NATIVE_QEMU_ORDINARY_LOCK","MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+        ].into_iter().any(|key|std::env::var_os(key).is_some()))?;
+
     if retained_sleep.is_some() && retirement.is_none() {
         return Err("retained dual wake requires the verified retirement lane".into());
     }
@@ -1544,10 +1588,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,greetd_scope,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,greetd_scope,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1597,6 +1641,7 @@ fn run_active_multi_shm(
     mode_lane:QemuLiveModeLane,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
+    greetd_scope:bool,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -2009,7 +2054,20 @@ fn run_active_multi_shm(
         }
         guard()?;
         if black_boot_probe {
-            for receipt in black_fronts.finish()? {
+            let completed=black_fronts.finish()?;
+            if greetd_scope {
+                guard()?;
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                let (actual,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                guard()?;
+                if !match_greetd_boot_fronts(&actual,&completed) || timings.len()!=2 ||
+                    drm_readable(&card)? || !flips.verify_quiescent_topology()? {
+                    return Err("installed Greetd dual boot readback did not match both live fronts".into());
+                }
+                println!("MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2");
+            }
+            for receipt in completed {
                 println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={} crtc={} fb={} generation={}",
                     u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
             }
@@ -2627,5 +2685,49 @@ mod tests {
         cpu[0..4].copy_from_slice(b"MLG1");
         cpu[28]=1;
         assert!(frame_identity(&cpu,Some(one)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod installed_greetd_dual_readback_tests {
+    use super::*;
+    use crate::{native_output_dispatch::MultiOutputFlipReceipt,
+        native_output_topology::{ActiveOutputRoute,NativeOutputTopology}};
+    use drm::control::from_u32;
+
+    #[test]
+    fn exact_opt_in_requires_logind_and_original_console_rollback() {
+        let yes=Some("YES_DISPOSABLE_QEMU");
+        let logind=Some("logind");
+        assert_eq!(greetd_dual_readback_selected(None,None,false,false,false,true),Ok(false));
+        assert_eq!(greetd_dual_readback_selected(yes,logind,true,true,true,false),Ok(true));
+        for (flag,backend,bootstrap,black,retirement,other) in [
+            (Some("yes"),logind,true,true,true,false),
+            (yes,Some("seatd"),true,true,true,false),
+            (yes,logind,false,true,true,false),
+            (yes,logind,true,false,true,false),
+            (yes,logind,true,true,false,false),
+            (yes,logind,true,true,true,true),
+        ] {assert!(greetd_dual_readback_selected(flag,backend,bootstrap,black,retirement,other).is_err());}
+    }
+    fn route(id:u32)->ActiveOutputRoute {
+        ActiveOutputRoute {connector:from_u32(id).unwrap(),crtc:from_u32(id+4).unwrap(),
+            original_encoder:from_u32(id+8).unwrap(),original_fb:from_u32(id+12).unwrap(),
+            width:1280,height:800}
+    }
+    fn receipt(r:ActiveOutputRoute)->MultiOutputFlipReceipt {
+        MultiOutputFlipReceipt {connector:r.connector,crtc:r.crtc,framebuffer:r.original_fb,generation:1,vblank:1}
+    }
+    #[test]
+    fn only_exact_pair_of_completed_original_boot_fronts() {
+        let [a,b]=[route(1),route(2)];
+        let actual=NativeOutputTopology {active:vec![a,b]};
+        let [ra,rb]=[receipt(a),receipt(b)];
+        assert!(match_greetd_boot_fronts(&actual,&[rb,ra]));
+        assert!(!match_greetd_boot_fronts(&actual,&[ra,ra]));
+        assert!(!match_greetd_boot_fronts(&actual,&[ra,MultiOutputFlipReceipt {generation:2,..rb}]));
+        assert!(!match_greetd_boot_fronts(&actual,&[ra,MultiOutputFlipReceipt {framebuffer:ra.framebuffer,..rb}]));
+        assert!(!match_greetd_boot_fronts(&NativeOutputTopology {active:vec![a,route(3)]},&[ra,rb]));
+        assert!(!match_greetd_boot_fronts(&NativeOutputTopology {active:vec![a]},&[ra,rb]));
     }
 }
