@@ -22,7 +22,7 @@ jobs:
           printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify the preview hotplug stream fence on real Unix sockets
-        if: steps.picker.outputs.mode == 'preview-hot-unplug' || steps.picker.outputs.mode == 'preview-survivor' || steps.picker.outputs.mode == 'preview-survivor-mixed'
+        if: steps.picker.outputs.mode == 'preview-hot-unplug' || steps.picker.outputs.mode == 'preview-survivor' || steps.picker.outputs.mode == 'preview-survivor-mixed' || steps.picker.outputs.mode == 'preview-rotate-removed' || steps.picker.outputs.mode == 'preview-survivor-left-150'
         run: |
           set -euo pipefail
           rustc --edition 2021 --test melania-native/src/native_persistent_frame_receive.rs -o "$RUNNER_TEMP/native-frame-phase"
@@ -42,8 +42,13 @@ jobs:
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
       - name: Check that the isolated mixed-density mode preserves exact scope
-        if: steps.picker.outputs.mode == 'preview-survivor-mixed'
-        run: cargo test -p melania-native --bin melania-native exact_mixed_withdrawal_never_authorizes_new_density_rotation_or_connector
+        if: steps.picker.outputs.mode == 'preview-survivor-mixed' || steps.picker.outputs.mode == 'preview-survivor-left-150'
+        run: |
+          cargo test -p melania-native --bin melania-native exact_mixed_withdrawal_never_authorizes_new_density_rotation_or_connector
+          cargo test -p melania-native --lib surviving_projection_keeps_physical_mode_separate_from_logical_window_and_pointer_bounds
+      - name: Check that the isolated half-turn applies only to the departing output
+        if: steps.picker.outputs.mode == 'preview-rotate-removed'
+        run: cargo test -p melania-native --bin melania-native software_withdrawal_requires_only_the_departed_head_to_turn
       - name: Build the real GTK display fixture when needed
         if: startsWith(steps.picker.outputs.mode, 'gtk-display-')
         run: |

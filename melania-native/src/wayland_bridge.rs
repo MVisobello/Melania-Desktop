@@ -6910,27 +6910,35 @@ fn validate_live_display_delta(
 /// Exact disposable mixed-density withdrawal fixture. Do not extend
 /// general mixed-DPI timing authorization: the second head keeps its
 /// physical timing and scale, only its logical origin follows the seam.
+fn qemu_preview_left_dense() -> bool {
+    std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").as_deref()==Ok("YES_DISPOSABLE_QEMU")
+}
+
 fn validate_mixed_withdrawal_timing(
     settled:&[LiveWaylandOutput],requested:&[LiveWaylandOutput],viewport:GpuViewport,restored:bool,
+    dense_left:bool,
 )->bool {
     use DisplayOrientation::Normal;
     use melania_native::outputs::ExactModeKey;
     let left_key=ExactModeKey{width:1280,height:800,refresh_millihz:74994};
     let right_key=ExactModeKey{width:1024,height:768,refresh_millihz:60004};
+    let (left_scale,right_scale,restored_seam,preview_seam,restored_viewport)=if dense_left {
+        (180,120,854,683,(1878,534))
+    } else {(120,180,1280,1024,(1963,512))};
     let Some(&(left,_,_))=settled.iter().find(|(head,key,orientation)|
         (head.logical_x,head.logical_y,head.physical_width,head.physical_height,head.scale.numerator())==
-            (0,0,1280,800,120) && *key==left_key && *orientation==Normal) else {return false;};
+            (0,0,1280,800,left_scale) && *key==left_key && *orientation==Normal) else {return false;};
     let Some(&(right,_,_))=settled.iter().find(|(head,key,orientation)|
         head.id!=left.id && (head.logical_x,head.logical_y,head.physical_width,head.physical_height,head.scale.numerator())==
-            (1280,0,1024,768,180) && *key==right_key && *orientation==Normal) else {return false;};
+            (restored_seam,0,1024,768,right_scale) && *key==right_key && *orientation==Normal) else {return false;};
     if settled.len()!=2 {return false;}
     let expected=if restored {
         [(left,left_key,Normal),(right,right_key,Normal)]
     } else {
         [(ScaledOutput{physical_width:1024,physical_height:768,..left},right_key,Normal),
-         (ScaledOutput{logical_x:1024,..right},right_key,Normal)]
+         (ScaledOutput{logical_x:preview_seam,..right},right_key,Normal)]
     };
-    viewport.size()==(if restored {1963}else{1707},512) &&
+    viewport.size()==(if restored {restored_viewport}else{(1707,512)}) &&
         equal_live_wayland_outputs(&expected,requested)
 }
 
@@ -6949,11 +6957,11 @@ fn exact_mixed_withdrawal_never_authorizes_new_density_rotation_or_connector() {
                (ScaledOutput{logical_x:1024,..right},b,Normal)];
     let resized=GpuViewport::new(1707,512).unwrap();
     let original=GpuViewport::new(1963,512).unwrap();
-    assert!(validate_mixed_withdrawal_timing(&base,&trial,resized,false));
-    assert!(validate_mixed_withdrawal_timing(&base,&base,original,true));
-    assert!(!validate_mixed_withdrawal_timing(&base,&trial,original,false));
-    assert!(!validate_mixed_withdrawal_timing(&base,&trial,resized,true));
-    assert!(!validate_mixed_withdrawal_timing(&base,&[trial[0],trial[0]],resized,false));
+    assert!(validate_mixed_withdrawal_timing(&base,&trial,resized,false,false));
+    assert!(validate_mixed_withdrawal_timing(&base,&base,original,true,false));
+    assert!(!validate_mixed_withdrawal_timing(&base,&trial,original,false,false));
+    assert!(!validate_mixed_withdrawal_timing(&base,&trial,resized,true,false));
+    assert!(!validate_mixed_withdrawal_timing(&base,&[trial[0],trial[0]],resized,false,false));
     for bad in [
         (ScaledOutput{id:51,..trial[1].0},b,Normal),
         (ScaledOutput{scale:left.scale,..trial[1].0},b,Normal),
@@ -6961,8 +6969,20 @@ fn exact_mixed_withdrawal_never_authorizes_new_density_rotation_or_connector() {
         (trial[1].0,ExactModeKey{refresh_millihz:60000,..b},Normal),
         (trial[1].0,b,Degrees180),
     ] {
-        assert!(!validate_mixed_withdrawal_timing(&base,&[trial[0],bad],resized,false));
+        assert!(!validate_mixed_withdrawal_timing(&base,&[trial[0],bad],resized,false,false));
     }
+    let dense=ScaledOutput{scale:OutputScale120::new(180).unwrap(),..left};
+    let plain=ScaledOutput{logical_x:854,scale:left.scale,..right};
+    let dense_base=[(dense,a,Normal),(plain,b,Normal)];
+    let dense_trial=[(ScaledOutput{physical_width:1024,physical_height:768,..dense},b,Normal),
+                   (ScaledOutput{logical_x:683,..plain},b,Normal)];
+    let dense_original=GpuViewport::new(1878,534).unwrap();
+    assert!(validate_mixed_withdrawal_timing(&dense_base,&dense_trial,resized,false,true));
+    assert!(validate_mixed_withdrawal_timing(&dense_base,&dense_base,dense_original,true,true));
+    assert!(!validate_mixed_withdrawal_timing(&dense_base,&dense_trial,resized,false,false));
+    assert!(!validate_mixed_withdrawal_timing(&dense_base,&dense_trial,original,false,true));
+    assert!(!validate_mixed_withdrawal_timing(&dense_base,
+        &[dense_trial[0],(ScaledOutput{logical_x:684,..dense_trial[1].0},b,Normal)],resized,false,true));
 }
 
 #[test]
@@ -7030,6 +7050,36 @@ struct LiveMultiModeBridge {
     revision:LivePreviewRevision,
 }
 
+fn exact_removed_half_turn(
+    settled:&[LiveWaylandOutput],candidate:&[LiveWaylandOutput],survivor:u32,removed:u32,
+)->bool {
+    use DisplayOrientation::{Normal,Degrees180};
+    if settled.len()!=2 || candidate.len()!=2 || survivor==removed {return false;}
+    let Some(left)=settled.iter().find(|(head,_,_)|head.id==survivor) else {return false;};
+    let Some(right)=settled.iter().find(|(head,_,_)|head.id==removed) else {return false;};
+    left.2==Normal && right.2==Normal && left.0.scale.numerator()==120 && right.0.scale.numerator()==120 &&
+        equal_live_wayland_outputs(candidate,&[*left,(right.0,right.1,Degrees180)])
+}
+
+#[test]
+fn software_withdrawal_requires_only_the_departed_head_to_turn() {
+    use melania_native::outputs::ExactModeKey;
+    use DisplayOrientation::{Normal,Degrees180};
+    let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+        scale:OutputScale120::new(120).unwrap()};
+    let right=ScaledOutput{id:43,logical_x:1280,physical_width:1024,physical_height:768,..left};
+    let a=ExactModeKey{width:1280,height:800,refresh_millihz:74994};
+    let b=ExactModeKey{width:1024,height:768,refresh_millihz:60004};
+    let base=[(left,a,Normal),(right,b,Normal)];
+    let trial=[base[0],(right,b,Degrees180)];
+    assert!(exact_removed_half_turn(&base,&trial,36,43));
+    assert!(!exact_removed_half_turn(&base,&trial,43,36));
+    assert!(!exact_removed_half_turn(&base,&base,36,43));
+    assert!(!exact_removed_half_turn(&base,&[base[0],(right,ExactModeKey{refresh_millihz:60000,..b},Degrees180)],36,43));
+    let shifted=ScaledOutput{logical_x:1281,..right};
+    assert!(!exact_removed_half_turn(&base,&[base[0],(shifted,b,Degrees180)],36,43));
+}
+
 impl LiveMultiModeBridge {
     fn apply_withdrawal(&mut self,state:&mut BridgeState,
         notice:&melania_native::native_gbm_scanout::QemuLiveWithdrawalNotice,
@@ -7040,9 +7090,12 @@ impl LiveMultiModeBridge {
         use std::os::fd::AsFd;
         let key=notice.key;
         let seat_active=state.lifecycle.seat_active();
+        let rotate_removed=std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+        let permitted_orientation=self.portrait_connector.is_none() &&
+            if rotate_removed {self.half_turn_connector==Some(key.removed)} else {self.half_turn_connector.is_none()};
         if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
             !self.revision.accepts(key.catalog_revision,true,false) || self.base.len()!=2 ||
-            self.globals.len()!=2 || self.half_turn_connector.is_some() || self.portrait_connector.is_some() ||
+            self.globals.len()!=2 || !permitted_orientation ||
             state.native_presentation_guard.ticket(seat_active)!=Some(notice.before) ||
             state.continuous_inflight.is_some() || state.continuous_presentation_token.is_some() ||
             state.direct_gpu_pending.is_some() || state.window_interaction.active_key().is_some() ||
@@ -7052,6 +7105,9 @@ impl LiveMultiModeBridge {
             return Err("one-head receipt is stale or the original desktop is not quiescent".into());
         }
         let saved=self.saved.as_ref().ok_or("missing pre-preview state for withdrawal")?;
+        if rotate_removed && !exact_removed_half_turn(&self.base,&saved.candidate,key.survivor,key.removed) {
+            return Err("only a proved software half turn of the departing head can be displaced".into());
+        }
         let current=state.verified_shm_outputs.as_ref().ok_or("missing original active preview")?;
         let (head,timing,orientation)=notice.output;
         if current.legacy_physical_scale.is_some() || current.layout.outputs().len()!=2 ||
@@ -7060,16 +7116,18 @@ impl LiveMultiModeBridge {
             !self.base.iter().any(|(old,_,_)|old.id==key.removed) ||
             !equal_live_wayland_outputs(&[notice.output],&self.base.iter().copied()
                 .filter(|(old,_,_)|old.id==key.survivor).collect::<Vec<_>>()) ||
-            orientation!=OutputOrientation::Normal || head.scale.numerator()!=120 ||
-            (head.logical_x,head.logical_y)!=(0,0) ||
-            notice.viewport.size()!=(i32::from(timing.width),i32::from(timing.height)) {
+            orientation!=OutputOrientation::Normal || head.scale.numerator()!=if qemu_preview_left_dense() {180}else{120} ||
+            (head.physical_width,head.physical_height)!=(u32::from(timing.width),u32::from(timing.height)) {
             return Err("survivor receipt disagrees with the settled original output".into());
         }
         let survivor=state.presented_output_membership.registered_output(key.survivor)
             .ok_or("missing original survivor global")?;
         let mut layout=ScaledDesktopLayout::default();
-        layout.reconfigure_projected(vec![ScanoutProjection::new(head,orientation)
-            .ok_or("invalid sole surviving scanout projection")?])
+        let projection=ScanoutProjection::new(head,orientation)
+            .ok_or("invalid sole surviving scanout projection")?;
+        let viewport=GpuViewport::for_single_origin_projection(projection,key.survivor)?;
+        if notice.viewport!=viewport {return Err("survivor receipt disagrees with logical desktop bounds".into());}
+        layout.reconfigure_projected(vec![projection])
             .map_err(|e|format!("invalid sole surviving Wayland layout: {e:?}"))?;
         let staged=saved.scene.stage_qemu_single_output(notice.viewport,&notice.rects)?;
         let next=DirectOutputLayout{layout,legacy_physical_scale:None};
@@ -7114,6 +7172,7 @@ impl LiveMultiModeBridge {
         self.saved.take();
         self.revision.record_verified(key.catalog_revision,true,false);
         self.base=vec![notice.output];
+        if rotate_removed {self.half_turn_connector=None;}
         println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_SURVIVOR_WAYLAND survivor={} removed={} original_roles=2",
             key.survivor,key.removed);
         Ok(())
@@ -7137,7 +7196,8 @@ impl LiveMultiModeBridge {
             std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU");
         let valid_delta=if mixed_withdrawal {
-            !notice.kept && validate_mixed_withdrawal_timing(&self.base,&notice.outputs,notice.viewport,notice.restored)
+            !notice.kept && validate_mixed_withdrawal_timing(
+                &self.base,&notice.outputs,notice.viewport,notice.restored,qemu_preview_left_dense())
         } else {
             validate_live_display_delta(&self.base,&notice.outputs,notice.restored,
                 self.half_turn_connector,self.portrait_connector)
@@ -8502,6 +8562,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             !state.lock_input_probe=>true,
         _=>return Err("multihead SHM requires the isolated persistent native XDG mode".into()),
     };
+    if std::env::var_os("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").is_some() &&
+        (!qemu_preview_left_dense() || !multihead_shm || qemu_system_sleep || xwayland_multihead ||
+         std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+         std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT").is_some() ||
+         std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN").is_some()) {
+        return Err("150% survivor requires the isolated unrotated two-head withdrawal fixture".into());
+    }
     if !multihead_shm && (std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").is_some() ||
         std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_some()) {
         return Err("secondary output bootstrap is reserved to the isolated XDG multihead worker".into());
