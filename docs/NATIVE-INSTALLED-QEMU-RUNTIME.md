@@ -1,7 +1,8 @@
 # Installed native diagnostic: disposable QEMU runtime check
 
-This lane checks the *installed* optional diagnostic package, not the native
-login session. It does not change Labwc, native readiness, any workstation or
+The default lane checks the *installed* optional diagnostic package. The
+explicit profiles below also use a real display-manager login inside QEMU,
+not a registered production/native desktop session. It does not change Labwc, native readiness, any workstation or
 its display manager. Use a fresh, compatible Ubuntu 24.04 (Mint 22 ABI
 comparability only, not Mint certification) or Debian amd64 cloud image.
 Build native and the Wayland fixture from the same exact clean revision
@@ -37,8 +38,33 @@ order, socket and compositor exit, and package removal. The fixture compares
 existing login files before and after the runtime and removal.
 
 Archive SHA, image SHA and original normalized serial log are sufficient to
-investigate a failed attempt. This does not substitute for the existing apt
-upgrade/downgrade lane, a full login or secure lock, nor for a real graphics
-device. The GitHub Actions check runs on dedicated probe branches and on pull
+investigate a failed attempt. The default lane does not substitute for the separate upgrade/downgrade,
+login or secure-lock checks, nor for a real graphics device. The GitHub Actions check runs on dedicated probe branches and on pull
 requests that change the package builder or this check. Do not make
 unsupported Mint or hardware claims.
+
+
+## Authenticated and package-transition profiles
+
+The optional Greetd profile authenticates a normal VM-only user on the
+active local VT, using the distro's PAM and logind. It launches the native
+executable from the installed package, verifies genuine client/KMS
+receipts and releases that session before a separate authenticated login
+to Labwc. Engaging this profile does not install a desktop entry, modify
+the default display manager, or change any workstation file.
+
+The persistent profile presents 48 client frames, pauses its commits for
+15 seconds, resumes the same client and separately samples the still-live
+native process. The transition profile uses two distinct package bytes
+and source commits in the same disposable guest: install the first,
+upgrade, run the authenticated persistent session, return to Labwc, then
+downgrade and prove the exact old package and unchanged default. There
+must be one complete ordered proof, not another runtime executable or
+a replayed package/version marker.
+
+The matching focused test is selected only on a device-independent GitHub
+probe branch of the form
+`probe/packaging/native-greetd-upgrade/<commit-prefix>`. Default workflow
+runs retain their existing non-login diagnostic. These results remain VM
+evidence; physical rendering, suspension, safe desktop locking and
+release-native session support have separate gates.

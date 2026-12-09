@@ -648,6 +648,15 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>true,
         _=>return Err("preview survivor client requires the explicit isolated two-head fixture".into()),
     };
+    let dense_left=match std::env::var("MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.preview_withdrawal && state.multihead_mixed_scale=>true,
+        _=>return Err("150% survivor requires the exact mixed-density loss client".into()),
+    };
+    let original_seam=if dense_left {854}else{1280};
+    let candidate_seam=if dense_left {683}else{1024};
+    let before_loss=if dense_left {[180,120]}else{[120,180]};
+    let after_loss=if dense_left {[180,180]}else{[120,120]};
     state.multihead_pointer_probe=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_mixed_scale=>true,
@@ -736,7 +745,7 @@ fn main()->Result<(),Box<dyn Error>> {
             return Err("ordinary XDG client did not see two independent current modes".into());
         }
         for (index,expected) in [(1280,800,74994),(1024,768,60004)].into_iter().enumerate() {
-            let origin=if index==0 {0} else {1280};
+            let origin=if index==0 {0} else {original_seam};
             // Mixed scaling can differ in physical layout but the original
             // first head still starts at zero and the second at its right edge.
             let (output,_,_,_)=state.paired_done.iter()
@@ -869,11 +878,16 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     let (software_angle,candidate_transform)=preview_portrait.unwrap_or((180,wl_output::Transform::_180));
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
+    let rotate_removed=late_kind.as_deref()==Ok("HALF_TURN_WITHDRAWAL") && preview_half_turn &&
+        state.preview_withdrawal && !state.multihead_mixed_scale && preview_portrait.is_none();
+    if late_kind.as_deref()==Ok("HALF_TURN_WITHDRAWAL") && !rotate_removed {
+        return Err("software turn on the removed head requires the exact unscaled fixture".into());
+    }
     let half_turn_expiry=preview_half_turn && late_kind.as_deref()==Ok("HALF_TURN_EXPIRES");
     if preview_half_turn && (preview_secondary || !paced_mode_preview ||
         !matches!((late_kind.as_deref(),manual_mode_revert,manual_mode_keep),
             (Ok("REARM_AFTER_REVERT"),true,false)|(Ok("HALF_TURN_KEEP"),false,true)|
-            (Ok("HALF_TURN_EXPIRES"),false,false))) {
+            (Ok("HALF_TURN_EXPIRES"),false,false)|(Ok("HALF_TURN_WITHDRAWAL"),false,false))) {
         return Err("live half-turn client requires the explicit isolated settlement fixture".into());
     }
     if preview_secondary && !manual_mode_keep {
@@ -889,7 +903,7 @@ fn main()->Result<(),Box<dyn Error>> {
         return Err("late Settings fixture requires the declared monitor and mode decision".into());
     }
     if state.preview_withdrawal && (!paced_mode_preview || manual_mode_keep || manual_mode_revert ||
-        preview_secondary || preview_half_turn || late_preview || state.wake_input_probe ||
+        preview_secondary || (!rotate_removed && (preview_half_turn || late_preview)) || state.wake_input_probe ||
         dynamic || managed_role_pixels || state.tab_probe || state.alt_tab_probe ||
         state.multihead_pointer_probe || state.bound_absolute_probe || rotated_fixture.is_some()) {
         return Err("preview survivor client must not overlap another fixture".into());
@@ -904,7 +918,7 @@ fn main()->Result<(),Box<dyn Error>> {
         let find=|mode,origin|state.paired_done.iter()
             .find(|(_,m,o,_)|(*m,*o)==(mode,origin))
             .map(|(head,_,_,count)|(head.clone(),*count)).ok_or("missing original wl_output.done cohort");
-        Some([find((1280,800,74994),(0,0))?,find((1024,768,60004),(1280,0))?])
+        Some([find((1280,800,74994),(0,0))?,find((1024,768,60004),(original_seam,0))?])
     } else {None};
     let mut previous_done=saved_heads.as_ref().map(|[a,b]|[a.1,b.1]).unwrap_or_default();
     for index in 1..=12u32 {
@@ -998,14 +1012,18 @@ fn main()->Result<(),Box<dyn Error>> {
                     return Err("preview withdrawal changed the original roles or completed a false frame".into());
                 }
                 if state.withdrawn_global.is_some() && state.relocated_membership==2 &&
-                    (!state.multihead_mixed_scale || state.fractions==[120,120]) &&
+                    (!state.multihead_mixed_scale || state.fractions==after_loss) &&
                     state.paired_done.iter().any(|(proxy,mode,origin,done)|
                         proxy==&heads[0].0 && *mode==(1280,800,74994) &&
-                        *origin==(0,0) && *done>previous_done[0]) {
+                        *origin==(0,0) && if rotate_removed {
+                            *done>=previous_done[0] && state.paired_transforms.iter().any(|(head,angle)|
+                                head==proxy && *angle==wl_output::Transform::Normal)
+                        } else {*done>previous_done[0]}) {
                     println!("MELANIA_QEMU_PREVIEW_SURVIVOR_SAME_ROLES role_a={} role_b={} removed_global={}",
                         a.id().protocol_id(),b.id().protocol_id(),state.withdrawn_global.unwrap());
                     if state.multihead_mixed_scale {
-                        println!("MELANIA_QEMU_PREVIEW_SURVIVOR_SCALE_CHANGED=120,180:120,120 before_frame=11");
+                        println!("MELANIA_QEMU_PREVIEW_SURVIVOR_SCALE_CHANGED={},{}:{},{} before_frame=11",
+                            before_loss[0],before_loss[1],after_loss[0],after_loss[1]);
                     }
                     std::io::stdout().flush()?;
                     break;
@@ -1058,7 +1076,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 (*w,*h,*hz)
             } else {(1024,768,60004)};
-            let seam=if restore || preview_secondary || preview_half_turn {1280}else{1024};
+            let seam=if restore || preview_secondary || preview_half_turn {original_seam}else{candidate_seam};
             let expected=[(left,(0,0)),(right,(seam,0))];
             if state.paired_done.len()!=2 {return Err("live wl_output replaced an original global".into());}
             for (i,(output,_)) in heads.iter().enumerate() {
@@ -1152,9 +1170,12 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         // Both clients replace their old wl_shm content with the requested
         // geometry and the CPU compositor clears the old pixels in QMP.
-        let (client_w,client_h)=if state.multihead_mixed_scale && index>=4 && index%2==0 &&
-            (!state.preview_withdrawal || index<=10) {
-            if state.fractions[1]!=180 {return Err("right XDG window did not receive the verified 150% preference".into());}
+        let dense_frame=if dense_left {(index>=3 && index%2==1) || index>=11}
+            else {state.multihead_mixed_scale && index>=4 && index%2==0 &&
+                (!state.preview_withdrawal || index<=10)};
+        let (client_w,client_h)=if dense_frame {
+            let slot=if index%2==1 {0}else{1};
+            if state.fractions[slot]!=180 {return Err("XDG role did not receive the verified 150% preference".into());}
             (W*3/2,H*3/2)
         } else if managed_role_pixels {
             if index%2==1 {state.resize_requested_a.unwrap_or((W,H))}
@@ -1291,7 +1312,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("preview survivor did not retain only the original role binding".into());
             }
             if index==10 {
-                if state.multihead_mixed_scale && state.fractions!=[120,180] {
+                if state.multihead_mixed_scale && state.fractions!=before_loss {
                     return Err("preview withdrawal did not start with the actual mixed preferences".into());
                 }
                 state.withdrawal_armed=true;
