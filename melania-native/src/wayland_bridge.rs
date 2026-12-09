@@ -88,6 +88,8 @@ mod qemu_ordinary_lock_echo;
 mod qemu_ordinary_lock_role_optics;
 #[path="qemu_ordinary_lock_gate.rs"]
 mod qemu_ordinary_lock_gate;
+#[path="qemu_ordinary_dual_bridge.rs"]
+mod qemu_ordinary_dual_bridge;
 #[path="qemu_ordinary_lock_pam.rs"]
 mod qemu_ordinary_lock_pam;
 #[path="qemu_ordinary_notes_input.rs"]
@@ -7851,6 +7853,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             unsafe{libc::getuid()}!=0=>true,
         _=>return Err("ordinary PAM requires the isolated nonroot held-black fixture".into()),
     };
+    let lock_wire_dual=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_held && !lock_wire_pam &&
+            std::env::var_os("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID").is_none()=>true,
+        _=>return Err("dual ordinary lock requires no-credential held optics".into()),
+    };
     let ordinary_notes=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID").as_deref() {
         Err(std::env::VarError::NotPresent)=>None,
         Ok(raw) if lock_wire_pam => {
@@ -9644,6 +9652,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     .map_err(|error|format!("ordinary lock DRM card: {error:?}"))?;
                 let mut owner=OwnedSeatCard::acquire(&mut session,path,None)?;
                 let still_active=||session.is_active() && owner.verify_identity().is_ok();
+                if lock_wire_dual {
+                    let requested=state.lock_wire_requested_at.ok_or("missing dual request time")?;
+                    let verdict=qemu_ordinary_dual_bridge::observe(owner.duplicate_live_fd()?,
+                        &still_active,requested,&mut state,&mut display,&mut events);
+                    owner.release()?;
+                    verdict?;
+                    return Err("dual optics returned instead of holding its BOs".into());
+                }
                 let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                     .ok_or("lock optics lacks its original presentation token")?;
                 let requested=state.lock_wire_requested_at.ok_or("missing lock request")?;

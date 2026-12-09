@@ -4583,3 +4583,7 @@ pub use multi_worker::{QemuLiveModeEvent,QemuLiveModeLane,QemuLiveModeNotice,Qem
 #[path="native_gbm_dual_wake.rs"]
 mod dual_wake;
 pub use dual_wake::{qemu_protect_dual_after_system_sleep,QemuDualWakeReplay};
+
+#[path="native_gbm_ordinary_dual.rs"]
+mod ordinary_dual;
+pub use ordinary_dual::{qemu_ordinary_dual_optics,OrdinaryDualHead};
