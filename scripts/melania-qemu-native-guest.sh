@@ -2050,6 +2050,8 @@ run_native_xdg_multihead_shm_probe() (
       elif [[ "$dense_survivor" == YES_DISPOSABLE_QEMU ]]; then
         server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE=YES_DISPOSABLE_QEMU)
         client_environment+=(MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE=YES_DISPOSABLE_QEMU)
+      elif [[ "$mixed" == 1 ]]; then
+        server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_MIXED_STARTUP=YES_DISPOSABLE_QEMU)
       fi
     fi
   fi
@@ -2071,6 +2073,9 @@ run_native_xdg_multihead_shm_probe() (
     client_environment+=(MELANIA_QEMU_LATE_PREVIEW="$late")
     if [[ ( "$late" == REPEAT_RESTORE_KEEP || "$late" == REPEAT_KEEP_RESTORE ) ]]; then
       server_environment+=(MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP=YES_DISPOSABLE_QEMU)
+      if [[ "$late" == REPEAT_KEEP_RESTORE ]]; then
+        server_environment+=(MELANIA_NATIVE_QEMU_GTK_KEEP_FOLLOWUP_STARTUP=YES_DISPOSABLE_QEMU)
+      fi
     fi
   elif [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$driver" == gtk && "$side" == primary && "$manual" == 0 && "$mixed" == 0 ]] ||
