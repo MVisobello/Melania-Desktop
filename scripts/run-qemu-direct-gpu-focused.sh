@@ -155,7 +155,9 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     focused=$proof ;;
   preview-worker-first)
     guest_arg=--preview-worker-first-only
-    ;;
+    vm_timeout=1200
+    proof=MELANIA_QEMU_PREVIEW_WORKER_FIRST_SURVIVOR_PASS=true
+    focused=$proof ;;
   preview-udev-survivor)
     guest_arg=--preview-udev-survivor-only
     vm_timeout=1200
