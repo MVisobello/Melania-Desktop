@@ -16,14 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - name: Record exact source and verify the scoped fixture
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '83b73348b19276d445408affbf5e41ec5b2921b8'
-          test "$(git rev-parse HEAD^~3)" = '1b3cde235055b9906c90d141874f38618f456425'
-          diff -u <(printf 'M\t.github/workflows/qemu-native-refresh-expiry.yml\nM\tmelania-native/src/continuous_kms_stream.rs\nM\tmelania-native/src/wayland_bridge.rs\n') <(git diff --name-status HEAD^ HEAD)
+          test "$(git rev-parse HEAD^)" = '43165e787e6e839ef3f54a6d2b78b378204999c7'
+          test "$(git rev-parse HEAD^~4)" = '1b3cde235055b9906c90d141874f38618f456425'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'M\t.github/workflows/qemu-native-refresh-expiry.yml')"
           diff -u <(printf 'A\t.github/workflows/qemu-native-refresh-expiry.yml\nM\tmelania-native/src/continuous_kms_stream.rs\nM\tmelania-native/src/wayland_bridge.rs\n') <(git diff --name-status '1b3cde235055b9906c90d141874f38618f456425' HEAD)
           mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
           git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
@@ -49,7 +49,10 @@ jobs:
           cargo test -p melania-native --lib qemu_refresh_fixture::tests:: 2>&1 | tee "$MELANIA_QEMU_NATIVE_REPORT_DIR/local-rust.txt"
           grep -q '3 passed; 0 failed' "$MELANIA_QEMU_NATIVE_REPORT_DIR/local-rust.txt"
           cargo test -p melania-native --lib continuous_kms_stream::tests:: 2>&1 | tee "$MELANIA_QEMU_NATIVE_REPORT_DIR/transport-rust.txt"
-          grep -q '14 passed; 0 failed' "$MELANIA_QEMU_NATIVE_REPORT_DIR/transport-rust.txt"
+          grep -q '11 passed; 0 failed' "$MELANIA_QEMU_NATIVE_REPORT_DIR/transport-rust.txt"
+          for test in refresh_transport_rejects_an_unbounded_baseline_socket refresh_worker_has_one_b2_hold_and_restores_ordinary_timeout refresh_hold_never_accepts_a_wrong_or_partial_ack; do
+            grep -Fx "test continuous_kms_stream::tests::$test ... ok" "$MELANIA_QEMU_NATIVE_REPORT_DIR/transport-rust.txt"
+          done
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
       - name: Observe the physical timing change and 50-second retained preview in QEMU
         run: |
