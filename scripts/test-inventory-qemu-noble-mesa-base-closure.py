@@ -41,35 +41,66 @@ class ClosureContracts(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     S["dynamic"](bad)
 
-    def test_recursive_reachable_waves_cycle_compat_only_when_observed(self):
+    def test_optional_probe_uses_one_fixed_boolean_batch(self):
+        def batch(_command,_guestfish,ops):
+            expected=[V for n in sorted(S["EXTRA"]) for V in
+                      ([op,f'{S["V"]["TRIPLE"]}/{n}'] for op in ("is-symlink","exists"))]
+            self.assertEqual(ops,expected)
+            response=["false"]*len(ops)
+            response[0]="true"   # dangling symlink must be validated, not ignored
+            response[-1]="true"  # ordinary existing optional provider
+            return "\n".join(response)+"\n"
+        with patch.dict(S["V"],batch=batch):
+            self.assertEqual(S["optional_present"](None,None),
+                             {sorted(S["EXTRA"])[0],sorted(S["EXTRA"])[-1]})
+        for malformed in ("true", "false\n"*23+"maybe\n", "true\n"*25):
+            with patch.dict(S["V"],batch=lambda *_: malformed):
+                with self.assertRaisesRegex(ValueError,"boolean transcript"):
+                    S["optional_present"](None,None)
+
+    def test_one_extraction_reachable_only_cycle_and_missing_or_wrong_versions(self):
         roles=S["V"]["locked_roles"]()
-        wanted = list(roles["providers"])
-        actual = {name:record(name) for name in wanted}
+        actual = {name:record(name) for name in roles["providers"]}
         actual["libedit.so.2"]=record("libedit.so.2",["libbsd.so.0"],{"libbsd.so.0":["LIBBSD_A"]})
-        actual["libbsd.so.0"]=record("libbsd.so.0",["libmd.so.0","libpthread.so.0"],definitions=["LIBBSD_A"])
+        actual["libbsd.so.0"]=record("libbsd.so.0",["libmd.so.0"],definitions=["LIBBSD_A"])
         actual["libmd.so.0"]=record("libmd.so.0",[L])
         actual["libpthread.so.0"]=record("libpthread.so.0")
-        calls=[]
-        def extract(scope,*args,**kwargs):
-            self.assertTrue(args[2].is_dir())
-            calls.append(scope["providers"])
-            return dict(interpreter_chain=["same"],immediate_base_providers=[actual[n] for n in scope["providers"]])
-        def go():
-            with tempfile.TemporaryDirectory() as w, patch.dict(S["V"], observe=extract):
-                return S["observe"](roles,None,None,Path(w),None,None,None)
-        got=go()
-        self.assertEqual(set(calls[0]),set(wanted))
-        self.assertEqual(calls[1]["libbsd.so.0"]["version"],"0.12.1-1build1.1")
-        self.assertEqual(set(calls[2]),{L,"libmd.so.0","libpthread.so.0"})
+        def go(present, *, omit=None):
+            calls=[]
+            def extract(scope,*args,**kwargs):
+                self.assertTrue(args[2].is_dir())
+                self.assertEqual(kwargs["cap"], S["V"]["TOTAL_CAP"])
+                calls.append(scope["providers"])
+                return dict(interpreter_chain=["same"],immediate_base_providers=
+                            [actual[n] for n in scope["providers"] if n!=omit])
+            with tempfile.TemporaryDirectory() as w, patch.dict(S["V"], observe=extract), \
+                    patch.dict(S["observe"].__globals__, optional_present=lambda *_:present):
+                try:
+                    got=S["observe"](roles,None,None,Path(w),None,None,None)
+                finally:
+                    self.assertEqual(len(calls),1)
+            return got,calls[0]
+        present=set(actual)&S["EXTRA"].keys()
+        got,scope=go(present)
+        self.assertEqual(set(scope),roles["providers"].keys()|present)
+        self.assertEqual(scope["libbsd.so.0"]["version"],"0.12.1-1build1.1")
+        self.assertEqual(scope["libpthread.so.0"]["version"],"2.39-0ubuntu8.9")
+        self.assertEqual({p["soname"] for p in got["static_base_providers"]},set(actual)-{"libpthread.so.0"})
         self.assertTrue(got["static_transitive_base_version_closure_verified"])
         self.assertFalse(got["runtime_loader_resolution_verified"])
         self.assertFalse(got["additive_rpath_route_verified"])
+        self.assertEqual(got,go(present-{"libpthread.so.0"})[0])
+        with self.assertRaisesRegex(ValueError,"missing reachable Noble"):
+            go(present-{"libbsd.so.0"})
+        with self.assertRaisesRegex(ValueError,"missing, extraneous or duplicate"):
+            go(present,omit=L)
         actual["libbsd.so.0"]["present_definitions"]=[]
         with self.assertRaisesRegex(ValueError,"missing required"):
-            go()
+            go(present)
+        actual["libbsd.so.0"]["present_definitions"]=["LIBBSD_A"]
         actual["libmd.so.0"]["needed"].append("libsystemd.so.0")
         with self.assertRaisesRegex(ValueError,"outside exact Noble"):
-            go()
+            go(present)
 
 
 if __name__=="__main__":

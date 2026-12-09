@@ -68,46 +68,50 @@ def dynamic(info):
     return {"needed": needed, "version_needs": versions}
 
 
+def optional_present(command, guestfish):
+    """Fixed-path presence discovery only; admission uses the guarded extractor."""
+    paths = {name: f'{V["TRIPLE"]}/{name}' for name in sorted(EXTRA)}
+    ops = [[op,path] for path in paths.values() for op in ("is-symlink","exists")]
+    values = V["batch"](command, guestfish, ops).splitlines()
+    NEED(len(values)==2*len(paths) and all(v in ("true","false") for v in values),
+         "unexpected optional guestfish boolean transcript")
+    # Keep dangling symlinks in scope so they fail the existing lineage checks,
+    # rather than silently treating a substituted link as an absent candidate.
+    return {name for i,name in enumerate(paths) if "true" in values[2*i:2*i+2]}
+
+
 def observe(roles, *args):
     initial = roles["providers"]
-    observed, total, edges = {}, 0, []
-    interp = None
-    work = args[2]
-    pending = dict(initial)
-    for wave in range(len(EXTRA)+1):
-        fresh = work / f"base-closure-{wave:02}"
-        fresh.mkdir(mode=0o700)
-        # Revalidate and compare the loader alias whenever the common read-only
-        # extractor runs. Count even repeated bodies against the same hard budget.
-        result = V["observe"]({**roles, "providers": {LOADER: initial[LOADER], **pending}},
-                              *args[:2], fresh, *args[3:],
-                              fact=lambda p,n,w: V["elf_fact"](p,n,w,include_dynamic=dynamic),
-                              cap=V["TOTAL_CAP"]-total)
-        NEED(interp is None or interp==result["interpreter_chain"], "loader alias changed within held image")
-        interp = result["interpreter_chain"]
-        for item in result["immediate_base_providers"]:
-            n = item["soname"]
-            total += item["size"]
-            NEED(n not in observed or observed[n]==item, "base ELF witness changed within held image")
-            observed[n] = item
-        NEED(total<=V["TOTAL_CAP"], "cumulative read-only base ELF export exceeded")
-        pending = {}
-        for record in observed.values():
-            for n in record["needed"]:
-                if n not in observed:
-                    NEED(n in EXTRA, f"outside exact Noble base SONAME ceiling: {n}")
-                    owner,ver = EXTRA[n]
-                    pending[n] = dict(owner=owner, version=ver, required_versions=[])
-        if not pending:
-            break
-    NEED(not pending, "base ELF closure did not converge")
-    for n,item in sorted(observed.items()):
+    extras = optional_present(*args[:2])
+    scope = {**initial, **{n: dict(owner=EXTRA[n][0], version=EXTRA[n][1], required_versions=[])
+                           for n in sorted(extras)}}
+    # Exactly one guarded extraction for the fixed, present ceiling. This
+    # deduplicates all dpkg lists, lineage stats/links and exports in one pass
+    # instead of paying a full TCG appliance startup for each wave of each.
+    result = V["observe"]({**roles, "providers":scope}, *args,
+                          fact=lambda p,n,w: V["elf_fact"](p,n,w,include_dynamic=dynamic),
+                          cap=V["TOTAL_CAP"])
+    facts = result["immediate_base_providers"]
+    all_providers = {p["soname"]:p for p in facts}
+    NEED(len(facts)==len(scope) and all_providers.keys()==scope.keys(),
+         "missing, extraneous or duplicate ELF provider witness")
+    observed, edges, queue = {}, [], sorted(initial)
+    while queue:
+        n = queue.pop()
+        if n in observed:
+            continue
+        item = observed[n] = all_providers[n]
         for dep in item["needed"]:
+            NEED(dep in initial or dep in EXTRA, f"outside exact Noble base SONAME ceiling: {dep}")
+            NEED(dep in all_providers, f"missing reachable Noble base provider: {dep}")
             needs = item["version_needs"].get(dep, [])
-            NEED(set(needs)<=set(observed[dep]["present_definitions"]), f"{n}: missing required {dep} version")
+            NEED(set(needs)<=set(all_providers[dep]["present_definitions"]), f"{n}: missing required {dep} version")
             edges.append({"from":n,"to":dep,"required_definitions":needs})
+            if dep not in observed:
+                queue.append(dep)
     return {"static_base_providers":[observed[n] for n in sorted(observed)],
-            "edges":edges,"immediate_roots":sorted(initial),"interpreter_chain":interp,
+            "edges":sorted(edges,key=lambda e:(e["from"],e["to"])),"immediate_roots":sorted(initial),
+            "interpreter_chain":result["interpreter_chain"],
             "pinned_additive_static_graph_sha256":roles["static_additive_graph_sha256"],
             "pinned_inventory_receipt_sha256":roles["base_inventory_receipt_sha256"],
             "static_transitive_base_version_closure_verified":True,
