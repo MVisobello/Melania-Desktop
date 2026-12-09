@@ -138,6 +138,13 @@ trap 'if [[ "$code" != 0 ]]; then dump_dual_notes_failure; fi; for pid in "$clie
   for f in /run/melania-native-qemu/{server,client}.log; do [[ ! -s "$f" ]] || tail -n 40 "$f"; done
   echo "MELANIA_LOCK_ROLE_VM_FAIL=$stage"
 fi; systemctl --no-block poweroff' EXIT
+if [[ "${MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS:-}" == YES_DISPOSABLE_QEMU ]]; then
+  stage=neutral_signed_provision
+  MELANIA_QEMU_FOCUSED_SIGNED_APT=YES_DISPOSABLE_QEMU bash \
+    /mnt/lock-proof/qemu-focused-signed-apt.sh --ordinary-lock-neutral-prompt-only
+  command -v seatd >/dev/null
+  echo 'MELANIA_LOCK_ROLE_VM_NEUTRAL_SIGNED_PROVISION=true'
+fi
 install -d -m 0700 /run/melania-native-qemu
 stage=drivers
 modprobe virtio_console
@@ -326,8 +333,21 @@ if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$pla
   cp "$root/qemu-ordinary-lock-account.py" "$root/../melania-native/auth/pam-verifier.c" .
   payload+=(qemu-ordinary-lock-account.py pam-verifier.c)
 fi
+if [[ "$requested_plan" == dual-held-neutral-prompt ]]; then
+  install -m 0444 "$root/qemu-focused-signed-apt.sh" qemu-focused-signed-apt.sh
+  payload+=(qemu-focused-signed-apt.sh)
+fi
 genisoimage -quiet -r -V MELANIALOCK -o probe.iso "${payload[@]}"
-cat > user-data <<'SEED'
+if [[ "$requested_plan" == dual-held-neutral-prompt ]]; then
+  # The guest uses the reviewed verified-archive bootstrap before touching
+  # DRM/Wayland, instead of cloud-init's mutable-index package transaction.
+  cat > user-data <<'SEED'
+#cloud-config
+package_update: false
+package_upgrade: false
+SEED
+else
+  cat > user-data <<'SEED'
 #cloud-config
 package_update: true
 package_upgrade: false
@@ -343,6 +363,7 @@ packages:
   - libwayland-client0
   - libwayland-server0
 SEED
+fi
 if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   cat >> user-data <<'SEED'
   - acl
