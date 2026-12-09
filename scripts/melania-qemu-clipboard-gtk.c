@@ -28,6 +28,8 @@ typedef struct {
     int status;
 #ifdef MELANIA_QEMU_X11_SLEEP_TEST
     gboolean sleep_probe, sleep_redraw;
+    gboolean wake_clipboard, wake_clipboard_armed, wake_clipboard_copied;
+    char *wake_own, *wake_peer;
     guint sleep_source, sleep_attempts;
     GtkWidget *sleep_canvas, *sleep_window;
     SleepIdentity sleep_before;
@@ -144,6 +146,35 @@ static void draw(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer data)
     cairo_paint(cr);
 }
 
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+static void report_wake_clipboard(Probe *p, const char *phase, const char *text) {
+    g_autofree char *digest = text ? g_compute_checksum_for_string(G_CHECKSUM_SHA256, text, -1) : NULL;
+    printf("MELANIA_QEMU_X11_WAKE_CLIP_CLIENT role=%s pid=%ld start=%" G_GUINT64_FORMAT
+           " phase=%s digest=%s mono_us=%" G_GINT64_FORMAT "\n",
+           p->role, (long)getpid(), process_start(), phase, digest ? digest : "-", g_get_monotonic_time());
+}
+
+static gboolean fail_wake_clipboard(Probe *p, const char *reason) {
+    g_printerr("MELANIA_QEMU_X11_WAKE_CLIP_FIXTURE_FAIL=%s\n", reason);
+    p->status = 1;
+    g_main_loop_quit(p->loop);
+    return TRUE;
+}
+
+static gboolean wake_clipboard_key(Probe *p, guint keyval) {
+    if (keyval == GDK_KEY_F10) {
+        if (p->wake_clipboard_armed || (p->x11 && !p->sleep_redraw))
+            return fail_wake_clipboard(p, "invalid_arm");
+        p->wake_clipboard_armed = TRUE;
+        report_wake_clipboard(p, "armed", NULL);
+        return TRUE;
+    }
+    if (keyval == GDK_KEY_F6 || keyval == GDK_KEY_F7 || keyval == GDK_KEY_F8)
+        return !p->wake_clipboard_armed || keyval == GDK_KEY_F8;
+    return FALSE;
+}
+#endif
+
 static void pasted(GObject *source, GAsyncResult *result, gpointer data) {
     Probe *p = data;
     GError *error = NULL;
@@ -156,6 +187,10 @@ static void pasted(GObject *source, GAsyncResult *result, gpointer data) {
         g_main_loop_quit(p->loop);
     } else {
         p->verified = TRUE;
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+        if (p->wake_clipboard)
+            report_wake_clipboard(p, "pasted", text);
+#endif
         printf("MELANIA_QEMU_CLIP_%s_PEER_BYTES_VERIFIED=true\n", p->role);
     }
     g_clear_error(&error);
@@ -199,6 +234,19 @@ static gboolean key(GtkEventControllerKey *controller, guint keyval, guint keyco
 #ifdef MELANIA_QEMU_X11_SLEEP_TEST
     if (p->sleep_probe && keyval == GDK_KEY_F9)
         return request_sleep_redraw(p);
+    if (p->wake_clipboard && wake_clipboard_key(p, keyval))
+        return TRUE;
+    if (p->wake_clipboard && keyval == GDK_KEY_F6) {
+        if (p->wake_clipboard_copied)
+            return fail_wake_clipboard(p, "second_copy");
+        p->wake_clipboard_copied = TRUE;
+        report_wake_clipboard(p, "copy", p->own);
+    }
+    if (p->wake_clipboard && keyval == GDK_KEY_F7) {
+        if (p->pending || p->verified || gdk_clipboard_is_local(p->clipboard))
+            return fail_wake_clipboard(p, "paste_is_local_or_repeated");
+        report_wake_clipboard(p, "read_requested", NULL);
+    }
 #endif
     if (keyval == GDK_KEY_F6) {
         gdk_clipboard_set_text(p->clipboard, p->own);
@@ -242,6 +290,22 @@ int main(int argc, char **argv) {
     const char *wayland_text = "native-xwayland clipboard test: Wayland -> X11 #602";
     p.own = p.x11 ? x11_text : wayland_text;
     p.peer = p.x11 ? wayland_text : x11_text;
+    const char *clipboard_token = g_getenv("MELANIA_QEMU_X11_WAKE_CLIPBOARD_TOKEN");
+    if (clipboard_token) {
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+        if (strlen(clipboard_token) != 32 || strspn(clipboard_token, "0123456789abcdef") != 32 ||
+            p.allow_geometry || (p.x11 && !p.sleep_probe))
+            return 2;
+        p.wake_clipboard = TRUE;
+        p.wake_own = g_strdup_printf("melania-wake:%s:%s", clipboard_token, p.role);
+        p.wake_peer = g_strdup_printf("melania-wake:%s:%s", clipboard_token, p.x11 ? "WAYLAND" : "X11");
+        p.own = p.wake_own;
+        p.peer = p.wake_peer;
+#else
+        fputs("Wake clipboard fixture requires an explicitly built test binary\n", stderr);
+        return 2;
+#endif
+    }
     gtk_init();
     GdkDisplay *display = gdk_display_get_default();
     if (!display || strcmp(G_OBJECT_TYPE_NAME(display), p.x11 ? "GdkX11Display" : "GdkWaylandDisplay"))
@@ -285,5 +349,9 @@ int main(int argc, char **argv) {
     gtk_window_destroy(GTK_WINDOW(window));
     gdk_display_flush(display);
     g_main_loop_unref(p.loop);
+#ifdef MELANIA_QEMU_X11_SLEEP_TEST
+    g_free(p.wake_own);
+    g_free(p.wake_peer);
+#endif
     return p.status;
 }
