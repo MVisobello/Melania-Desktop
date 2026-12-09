@@ -245,3 +245,89 @@ if confirm_dual_notes_clients; then exit 92; fi
                 with self.assertRaisesRegex(RuntimeError,"mapped head"):
                     D.run(p/"qmp",p/"barrier",p/"serial",p)
                 connect.assert_not_called()
+
+    def preprompt_lines(self):
+        ordered=[
+            D.D+"RECEIVED=black",D.D+"PUBLISHED=true",D.W+"CLIENT_LOCKED_EXIT=true",
+            "MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true",D.D+"EXACT_DISCONNECT=true",
+            D.D+"RECEIVED=dead",D.D+"INPUT_DROPPED=2,2 forwarded=0,0",D.D+"RECEIVED=input",
+        ]
+        lines=stage("preprompt")
+        ready=(lines[-1],"a"*32)
+        black=D.exact_pair(lines,"preprompt",ready[0])
+        return ready,ordered+lines,black
+
+    def test_preprompt_is_absent_by_default_and_requires_exact_dual_held_opt_in(self):
+        self.assertFalse(D.preprompt_mode("dual-held",None))
+        self.assertTrue(D.preprompt_mode("dual-held","YES_DISPOSABLE_QEMU"))
+        for plan,flag in [("dual-owned","YES_DISPOSABLE_QEMU"),("dual-pam","YES_DISPOSABLE_QEMU"),("dual-held","true")]:
+            with self.assertRaises(RuntimeError):
+                D.preprompt_mode(plan,flag)
+        guest=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
+        branch=guest.split("if preprompt {",1)[1].split("if dual_pam",1)[0]
+        self.assertLess(branch.index("post_death_coverage_for"),branch.index('challenge("preprompt"'))
+        self.assertGreater(branch.rindex("post_death_coverage_for"),branch.index('challenge("preprompt"'))
+        self.assertNotIn("commit_pair",branch)
+        self.assertNotIn("prepare(",branch)
+        self.assertNotIn("locker.lock",branch)
+
+    def test_preprompt_echo_occurs_only_after_two_exact_independent_qmp_requests(self):
+        ready,lines,black=self.preprompt_lines()
+        req=[]
+        def sample(qmp,command,args):
+            self.assertEqual(command,"screendump")
+            self.assertEqual(args["device"],"lockgpu")
+            index=args["head"]
+            req.append(index)
+            w,h=D.SIZES[index]
+            Path(args["filename"]).write_bytes(f"P6\n{w} {h}\n255\n".encode()+bytes(w*h*3))
+        with tempfile.TemporaryDirectory() as t, patch.object(D.QMP,"qmp",side_effect=sample), \
+                   patch.object(D,"read",return_value=lines),patch.object(D.socket,"socket") as sock:
+            dst=Path(t)
+            sock.return_value.__enter__.return_value.sendall.side_effect=lambda _:self.assertEqual(req,[0,1])
+            seen=set()
+            D.observe_preprompt(dst/"qmp",dst/"host",dst/"serial",dst,ready,lines,black,seen)
+            self.assertEqual(req,[0,1])
+            sock.return_value.__enter__.return_value.sendall.assert_called_once_with(b"P"+bytes.fromhex(ready[1]))
+            self.assertEqual(seen,{bytes.fromhex(ready[1])})
+            with self.assertRaisesRegex(RuntimeError,"replayed"):
+                D.observe_preprompt(dst/"qmp",dst/"host",dst/"serial",dst,ready,lines,black,seen)
+
+    def test_preprompt_withholds_socket_on_second_head_pixels_or_route_change(self):
+        ready,lines,black=self.preprompt_lines()
+        for bad in ("pix","route","reap","stale","challenge"):
+            req=[]
+            def sample(qmp,command,args):
+                index=args["head"]
+                req.append(index)
+                w,h=D.SIZES[index]
+                first=1 if bad=="pix" and index==1 else 0
+                Path(args["filename"]).write_bytes(f"P6\n{w} {h}\n255\n".encode()+bytes([first])+bytes(w*h*3-1))
+            latest=lines.copy()
+            if bad=="route":
+                latest[-2]=latest[-2].replace("crtc=38","crtc=91")
+            elif bad=="reap":
+                latest.remove("MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true")
+            elif bad=="challenge":
+                latest.append(ready[0].replace("a"*32,"b"*32))
+            with tempfile.TemporaryDirectory() as t,patch.object(D.QMP,"qmp",side_effect=sample),\
+                       patch.object(D,"read",return_value=latest),patch.object(D.socket,"socket") as sock:
+                dst=Path(t)
+                seen=set()
+                if bad=="stale":
+                    (dst/"dual-preprompt-1.ppm").write_bytes(b"old")
+                with self.assertRaises((RuntimeError, ValueError)):
+                    D.observe_preprompt(dst/"qmp",dst/"host",dst/"serial",dst,ready,lines,black,seen)
+                sock.assert_not_called()
+                self.assertEqual(req, [0] if bad=="stale" else [0,1])
+                self.assertIn(bytes.fromhex(ready[1]),seen)
+
+    def test_preprompt_expired_host_sends_nothing_even_after_two_successful_captures(self):
+        ready,lines,black=self.preprompt_lines()
+        paths=(Path("qmp"),Path("sock"),Path("serial"),Path("report"))
+        with patch.object(D,"capture") as images, patch.object(D,"read",return_value=lines), \
+             patch.object(D.time,"monotonic",side_effect=[1.0,3.0]),patch.object(D.socket,"socket") as sock:
+            with self.assertRaisesRegex(RuntimeError,"deadline"):
+                D.observe_preprompt(*paths,ready,lines,black,set())
+            images.assert_called_once_with(paths[0],paths[3],"preprompt",black)
+            sock.assert_not_called()

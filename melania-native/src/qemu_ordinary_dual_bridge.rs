@@ -45,9 +45,28 @@ impl ReplayMode {
     }
 }
 
+// Dormant in the standard runner: only a future explicitly paired disposable
+// host and guest may select this extra held-black turn. No preparation or
+// presentation is invoked, even with a valid host reply.
+fn preprompt_selected(flag:Option<&str>,incompatible:bool)->Result<bool,&'static str>{
+    match (flag,incompatible) {
+        (None,_)=>Ok(false),
+        (Some("YES_DISPOSABLE_QEMU"),false)=>Ok(true),
+        _=>Err("preprompt proof requires exclusive dual-held diagnostic"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ReplayMode;
+    use super::{preprompt_selected,ReplayMode};
+    #[test]
+    fn preprompt_is_absent_by_default_and_excludes_other_plans(){
+        assert_eq!(preprompt_selected(None,false),Ok(false));
+        assert_eq!(preprompt_selected(None,true),Ok(false));
+        assert_eq!(preprompt_selected(Some("YES_DISPOSABLE_QEMU"),false),Ok(true));
+        assert!(preprompt_selected(Some("YES_DISPOSABLE_QEMU"),true).is_err());
+        assert!(preprompt_selected(Some("true"),false).is_err());
+    }
     #[test]
     fn replay_mode_is_exclusive_and_defaults_to_baseline() {
         assert_eq!(ReplayMode::select(false, false), Ok(ReplayMode::Baseline));
@@ -62,6 +81,13 @@ pub(super) fn observe(
     state:&mut BridgeState,display:&mut Display<BridgeState>,events:&mut calloop::EventLoop<'_,BridgeState>,
     mut desktop_admission:Option<(&ListeningSocket,&mut DisplayHandle)>,
 )->Result<(),Box<dyn Error>> {
+    let flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPROMPT_PROOF") {
+        Ok(v)=>Some(v),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(_)=>return Err("invalid preprompt proof opt-in".into()),
+    };
+    let preprompt=preprompt_selected(flag.as_deref(),dual_pam||replay||
+        replay_mode!=ReplayMode::Baseline||desktop_admission.is_some()||state.ordinary_dual_notes.is_some())?;
     let uid=unsafe{libc::getuid()};
     if dual_pam && (uid==0 || uid!=unsafe{libc::geteuid()} || desktop_admission.is_none()) {
         return Err("dual ordinary PAM requires its nonroot same-seat owner".into());
@@ -367,6 +393,25 @@ pub(super) fn observe(
         challenge("input",heads,after,Instant::now()+Duration::from_secs(5),verify)?;
         pump(state,display,events,Duration::ZERO,true,verify)?;
         if !gate.post_death_coverage(lease,&fronts) {return Err("dual black lost after input".into());}
+        if preprompt {
+            let begin=Instant::now();
+            let by=begin.checked_add(Duration::from_secs(3)).ok_or("preprompt deadline overflow")?;
+            let nonce=fresh_nonce(&[prev,nonce,post,after])?;
+            if !gate.post_death_coverage_for(lease,peer,&fronts) || !watched.load(Ordering::Acquire) ||
+                lock.is_alive() || !state.lock_input.input_blocked() ||
+                state.blocked_keys!=2 || state.blocked_buttons!=2 {
+                return Err("preprompt lost held-black scope before challenge".into());
+            }
+            challenge("preprompt",heads,nonce,by,verify)?;
+            pump(state,display,events,Duration::ZERO,true,verify)?;
+            if Instant::now()>=by || !gate.post_death_coverage_for(lease,peer,&fronts) ||
+                !watched.load(Ordering::Acquire) || lock.is_alive() ||
+                !state.lock_input.input_blocked() || state.blocked_keys!=2 || state.blocked_buttons!=2 {
+                return Err("preprompt lost held-black scope after challenge".into());
+            }
+            // Not a KMS or allocator grant. Both old black BOs remain owned.
+            println!("MELANIA_NATIVE_ORDINARY_DUAL_PREPROMPT_HELD_BLACK_PREPARE_ONLY=true");
+        }
         if dual_pam {
             let sources=notes.as_ref().ok_or("dual PAM requires both original Notes surfaces")?;
             let current=Current{lease,peer,owner:uid,black:fronts,scenes:[sources[0].3,sources[1].3]};

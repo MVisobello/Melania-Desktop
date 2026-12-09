@@ -135,8 +135,58 @@ def inject_keys(qmp):
         QMP.qmp(qmp,"input-send-event",{"events":[event]})
 
 
+def preprompt_mode(plan, flag):
+    if flag is None:
+        return False
+    if flag != "YES_DISPOSABLE_QEMU" or plan != "dual-held":
+        raise RuntimeError("preprompt proof requires exclusive dual-held diagnostic")
+    return True
+
+
+def observe_preprompt(qmp,barrier,serial,report,ready,lines,black,nonce_set):
+    # This host budget begins on first sight of the challenge. The guest has
+    # its own more authoritative three-second absolute deadline.
+    end=time.monotonic()+2
+    if black is None:
+        raise RuntimeError("preprompt has no known original held black pair")
+    nonce=bytes.fromhex(ready[1])
+    if nonce==bytes(16) or nonce in nonce_set:
+        raise RuntimeError("preprompt nonce is zero or replayed")
+    pair=exact_pair(lines,"preprompt",ready[0],black)
+    def verify_order(current):
+        challenges=[line for line in current if line.startswith(D+"AWAITING phase=preprompt ")]
+        if challenges!=[ready[0]]:
+            raise RuntimeError("preprompt challenge changed or repeated")
+        marker(current,D+"RECEIVED=black",D+"PUBLISHED=true",D+"EXACT_DISCONNECT=true",
+               D+"RECEIVED=dead",D+"INPUT_DROPPED=2,2 forwarded=0,0",D+"RECEIVED=input",ready[0])
+        marker(current,D+"PUBLISHED=true",W+"CLIENT_LOCKED_EXIT=true",
+               "MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true",D+"RECEIVED=input",ready[0])
+        if D+"RECEIVED=preprompt" in current or D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true" in current:
+            raise RuntimeError("preprompt reported completion before independent capture")
+    verify_order(lines)
+    nonce_set.add(nonce) # Never retry this nonce after a failed or ignored capture.
+    capture(qmp,report,"preprompt",pair)
+    latest=read(serial)
+    verify_order(latest)
+    if exact_pair(latest,"preprompt",ready[0],black)!=pair:
+        raise RuntimeError("preprompt held black changed during capture")
+    remaining=end-time.monotonic()
+    if remaining<=0:
+        raise RuntimeError("preprompt independent capture deadline expired")
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
+        connection.settimeout(remaining)
+        connection.connect(str(barrier))
+        remaining=end-time.monotonic()
+        if remaining<=0:
+            raise RuntimeError("preprompt independent echo deadline expired")
+        connection.settimeout(remaining)
+        connection.sendall(b"P"+nonce)
+    print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_CAPTURED=preprompt count=2",flush=True)
+
+
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
+    preprompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_PROOF"))
     scoped=plan=="dual-pam-replay-input"
     fault=plan=="dual-pam-replay-fault"
     replay=plan in ("dual-pam-replay","dual-pam-replay-fault","dual-pam-replay-input")
@@ -159,6 +209,7 @@ def run(qmp,barrier,serial,report):
     published=D+"PUBLISHED=true"
     exited=W+"CLIENT_LOCKED_EXIT=true"
     phases=["visible","black","dead","input"]
+    if preprompt:phases.append("preprompt")
     auth_stages={
         "pam-denied":"PAM_DENIED_WITH_BOTH_BLACK=true",
         "pam-poison":"PAM_FOREIGN_AND_REVOKED_REJECTED=true",
@@ -180,6 +231,11 @@ def run(qmp,barrier,serial,report):
     for phase in phases:
         gate=re.compile(rf"{D}AWAITING phase={phase} nonce=([0-9a-f]{{32}})")
         ready,lines=wait(serial,gate,end)
+        if phase=="preprompt":
+            observe_preprompt(qmp,barrier,serial,report,ready,lines,black,nonce_set)
+            end=time.monotonic()+12
+            continue
+
         previous=visible if phase=="black" else restored_pair if phase in ("post-present-canary","scoped-input") else black
         pair=exact_pair(lines,phase,ready[0],previous)
         if notes and phase=="visible":
@@ -332,6 +388,9 @@ def run(qmp,barrier,serial,report):
     marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",D+"RECEIVED=dead",
            D+"INPUT_ARMED=true",dropped,D+"RECEIVED=input","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     marker(lines,published,exited,reaped)
+    if preprompt:
+        marker(lines,D+"RECEIVED=input",D+"RECEIVED=preprompt",
+               D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     if fault:
         marker(lines,D+"RECEIVED=restored",D+"FAULT_STALE_ECHO_REJECTED=true",
                D+"RECEIVED=rollback",D+"FAULT_REPLAY_ROLLBACK_PASS=true",
