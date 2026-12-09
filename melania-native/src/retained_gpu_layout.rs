@@ -789,8 +789,87 @@ struct RebaseRasterProbe {
     rgb:[u8;3],
 }
 
+/// Independent CPU reference image: full physical framebuffer coordinates,
+/// not a lookup table populated from the plan's expected sample points.
+struct ShiftedSoftwareImage {
+    size:(u32,u32),
+    pixels:Vec<[u8;3]>,
+}
+
+impl ShiftedSoftwareImage {
+    const CLEAR:[u8;3]=[20,31,46];
+
+    fn compose(
+        scene:&RecoverableLogicalScene,projection:crate::output_scale::ScanoutProjection,
+    )->Result<Self,&'static str> {
+        use crate::native_mode_preview::OutputOrientation::{Degrees180,Normal};
+        let head=projection.native_head();
+        let size=(head.physical_width,head.physical_height);
+        if head.scale.numerator()!=120 || !matches!(size,(1280,800)|(1024,768)) ||
+            !matches!(projection.orientation(),Normal|Degrees180) || scene.windows().len()!=2 {
+            return Err("unsupported bounded software reference geometry");
+        }
+        let count=(size.0 as usize).checked_mul(size.1 as usize)
+            .ok_or("software reference bounds overflow")?;
+        let mut pixels=vec![Self::CLEAR;count];
+        for window in scene.windows() {
+            let buffer=window.pixels();
+            if !window.visible || buffer.alpha!=crate::owned_shm::AlphaType::Opaque ||
+                usize::try_from(window.rect.width)!=Ok(buffer.width) ||
+                usize::try_from(window.rect.height)!=Ok(buffer.height) ||
+                buffer.width.checked_mul(buffer.height).and_then(|n|n.checked_mul(4))!=Some(buffer.data.len()) {
+                return Err("invalid original software reference backing");
+            }
+        }
+        // Inverse mapping determines the visible role and byte offset for
+        // every raw output pixel. The distinct forward mapping used by the
+        // expected sample plan neither supplies these coordinates nor writes
+        // any pixel in this renderer.
+        for (index,dest) in pixels.iter_mut().enumerate() {
+            let x=(index%(size.0 as usize)) as f64+0.5;
+            let y=(index/(size.0 as usize)) as f64+0.5;
+            let (dx,dy)=projection.scanout_to_desktop(x,y).ok_or("software reference projection escaped")?;
+            for window in scene.windows().iter().rev() {
+                let px=(dx-f64::from(window.rect.x)).floor();
+                let py=(dy-f64::from(window.rect.y)).floor();
+                if px<0.0 || py<0.0 || px>=f64::from(window.rect.width) || py>=f64::from(window.rect.height) {
+                    continue;
+                }
+                let buffer=window.pixels();
+                let start=(py as usize*buffer.width+px as usize)*4;
+                let [b,g,r,_]=buffer.data.get(start..start+4).ok_or("software reference sample outside backing")?
+                    else {return Err("invalid packed reference texel");};
+                *dest=[*r,*g,*b];
+                break;
+            }
+        }
+        Ok(Self{size,pixels})
+    }
+
+    fn sample(&self,point:(u32,u32))->Option<[u8;3]> {
+        (point.0<self.size.0 && point.1<self.size.1)
+            .then(||self.pixels[point.1 as usize*self.size.0 as usize+point.0 as usize])
+    }
+}
+
+/// Results of a completed CPU-only offscreen reference check. This type
+/// carries no DRM FD, compositor lease, scanout receipt or publication right.
+pub(crate) struct CheckedShiftedSoftwareRaster {
+    views:[ShiftedSoftwareImage;3],
+}
+
+impl CheckedShiftedSoftwareRaster {
+    pub(crate) fn sample(&self,view:RebaseRasterView,point:(u32,u32))->Option<[u8;3]> {
+        self.views[match view {
+            RebaseRasterView::OldLeft=>0,RebaseRasterView::OldRight=>1,RebaseRasterView::Candidate=>2,
+        }].sample(point)
+    }
+}
+
 pub(crate) struct ShiftedSurvivorRasterPlan {
+    source:RecoverableLogicalScene,
     candidate:RecoverableLogicalScene,
+    views:[crate::output_scale::ScanoutProjection;3],
     probes:[RebaseRasterProbe;4],
 }
 
@@ -888,7 +967,22 @@ impl ShiftedSurvivorRasterPlan {
                 probes.push(RebaseRasterProbe{source:old_view,old,new,rgb});
             }
         }
-        Ok(Self{candidate,probes:probes.try_into().map_err(|_|"incomplete two-role sample cohort")?})
+        Ok(Self{source:source.clone(),candidate,views:[left,right,*next],
+            probes:probes.try_into().map_err(|_|"incomplete two-role sample cohort")?})
+    }
+
+    /// Consume the approved software plan and read back three fully drawn
+    /// CPU reference images. Deliberately separate from any hardware path.
+    pub(crate) fn check_software_reference(self)->Result<CheckedShiftedSoftwareRaster,&'static str> {
+        let views=[ShiftedSoftwareImage::compose(&self.source,self.views[0])?,
+            ShiftedSoftwareImage::compose(&self.source,self.views[1])?,
+            ShiftedSoftwareImage::compose(&self.candidate,self.views[2])?];
+        let bounds=[views[0].size,views[1].size,views[2].size];
+        let raster=CheckedShiftedSoftwareRaster{views};
+        if !self.matches_samples(bounds,|view,at|raster.sample(view,at)) {
+            return Err("software reference lost an original sample or failed to prove physical novelty");
+        }
+        Ok(raster)
     }
 
     pub(crate) fn candidate(&self)->&RecoverableLogicalScene {&self.candidate}
@@ -980,6 +1074,61 @@ mod shifted_survivor_raster_tests {
             at==plan.probes[2].new {Some(plan.probes[2].rgb)} else {read(view,at)}));
         assert!(!plan.matches_samples(bounds,|view,at|if view==RebaseRasterView::Candidate &&
             at==plan.probes[3].new {None} else {read(view,at)}));
+    }
+
+    #[test]
+    fn full_software_images_show_both_asymmetric_roles_at_physical_positions() {
+        use RebaseRasterView::{Candidate,OldLeft,OldRight};
+        let (pre,source,windows)=fixture();
+        let ack=FrameIdentity::new(8,63,23);
+        let pointer=(228.0,124.25);
+        let rebase=pre.stage_single_survivor_rebase(pre.logical().revision(),ack.generation,
+            RestoredConnectorGeometry{connector:36,physical_width:1280,physical_height:800},&windows,pointer).unwrap();
+        let roles=[&53u32,&91u32];
+        assert!(ShiftedSurvivorRasterPlan::stage(ack,Some(ack),roles,[Some(roles[1]),Some(roles[0])],
+            &source,&source,&pre,&rebase,pointer,36,43).is_err());
+        let plan=ShiftedSurvivorRasterPlan::stage(ack,Some(ack),roles,roles.map(Some),
+            &source,&source,&pre,&rebase,pointer,36,43).unwrap();
+        let images=plan.check_software_reference().unwrap();
+        // These are NOT the sampled interior coordinates from the approval
+        // plan. Check real full raster, B's old 180° transform, both ends
+        // of each source, and background where B moves onto old left.
+        assert_eq!(images.sample(OldLeft,(160,120)),Some([80,60,0]));
+        assert_eq!(images.sample(Candidate,(167,127)),Some([143,60,63]));
+        assert_eq!(images.sample(OldRight,(942,577)),Some([80,61,0]));
+        assert_eq!(images.sample(OldRight,(935,570)),Some([143,61,63]));
+        assert_eq!(images.sample(OldLeft,(1279,197)),Some(ShiftedSoftwareImage::CLEAR));
+        assert_eq!(images.sample(Candidate,(1272,190)),Some([80,61,0]));
+        assert_eq!(images.sample(Candidate,(1279,197)),Some([143,61,63]));
+        assert_eq!(images.sample(Candidate,(1280,197)),None);
+        assert_eq!(images.sample(OldRight,(0,768)),None);
+        let occupied=images.views.iter().map(|view|view.pixels.iter()
+            .filter(|&&rgb|rgb!=ShiftedSoftwareImage::CLEAR).count()).collect::<Vec<_>>();
+        assert_eq!(occupied,[64,64,128]);
+    }
+
+    #[test]
+    fn real_software_readback_rejects_candidate_without_physical_novelty() {
+        let (pre,mut source,windows)=fixture();
+        let ack=FrameIdentity::new(8,63,23);
+        let pointer=(228.0,124.25);
+        let rebase=pre.stage_single_survivor_rebase(pre.logical().revision(),ack.generation,
+            RestoredConnectorGeometry{connector:36,physical_width:1280,physical_height:800},&windows,pointer).unwrap();
+        let role=source.get(12).unwrap();
+        let rect=role.rect;
+        let mut pixels=role.pixels().clone();
+        let [r,g,b]=ShiftedSoftwareImage::CLEAR;
+        // Put the actual old-left background in one asymmetric B probe.
+        // RGB still differs from the other three source probes, so the pure
+        // plan remains valid, but the independent full readback must reject.
+        let at=(2*8+2)*4;
+        pixels.data[at..at+4].copy_from_slice(&[b,g,r,255]);
+        source.upsert(12,rect,pixels).unwrap();
+        let roles=[&53u32,&91u32];
+        let plan=ShiftedSurvivorRasterPlan::stage(ack,Some(ack),roles,roles.map(Some),
+            &source,&source,&pre,&rebase,pointer,36,43).unwrap();
+        assert_eq!(plan.check_software_reference().err(),
+            Some("software reference lost an original sample or failed to prove physical novelty"));
     }
 }
 
