@@ -6,6 +6,7 @@ import socket
 import struct
 import subprocess
 import threading
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +67,20 @@ class GreetdHandshake(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 greeter.authenticate(connection, "wrong", False)
         self.exchange([{"type": "auth_message", "auth_message_type": "secret"}, {"type": "success"}], wrong)
+
+    def test_stage_persists_atomically_with_private_mode_between_greeter_invocations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage"
+            stage.write_text("native\n")
+            stage.chmod(0o600)
+            greeter.advance(stage, "native")
+            self.assertEqual(greeter.private_fixture_file(stage), "labwc")
+            self.assertEqual(stage.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(stage.with_name("next").exists())
+            with self.assertRaises(RuntimeError):
+                greeter.advance(stage, "native")
+            greeter.advance(stage, "labwc")
+            self.assertEqual(greeter.private_fixture_file(stage), "done")
 
     def test_declared_frame_length_is_bounded_before_requester_reads_body(self):
         client, peer = socket.socketpair()

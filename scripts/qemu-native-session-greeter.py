@@ -103,6 +103,21 @@ def guest_scope() -> bool:
     return any(vm in system for vm in ("QEMU", "Bochs", "KVM"))
 
 
+def advance(stage_file: Path, stage: str) -> None:
+    if stage not in {"native", "labwc"} or private_fixture_file(stage_file)!=stage:
+        raise RuntimeError("greeter selection did not match the previous stage")
+    temp = stage_file.with_name("next")
+    fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            print({"native": "labwc", "labwc": "done"}[stage], file=stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, stage_file)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def run() -> None:
     if not guest_scope():
         raise RuntimeError("greetd automation is available only in the isolated QEMU fixture")
@@ -139,16 +154,19 @@ def run() -> None:
             if result["type"] != "success":
                 raise RuntimeError("display manager refused the authenticated launch")
         mark(f"PAM_CORRECT_PASSWORD_ACCEPTED stage={stage}")
-        target = state / "next"
-        with target.open("x", encoding="ascii", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
-            print({"native": "labwc", "labwc": "done"}[stage], file=stream)
-        os.replace(target, state / "stage")
+        advance(state / "stage", stage)
 
 
 if __name__ == "__main__":
     try:
         run()
     except Exception:
-        # Never log protocol replies or the disposable credential.
+        # Never log protocol replies or the disposable credential. Only the
+        # isolated parent collector may consume the explicit abort marker.
+        try:
+            if guest_scope():
+                (BASE / "greeter" / "abort").touch(mode=0o600, exist_ok=False)
+        except OSError:
+            pass
         print("MELANIA_QEMU_GREETER_ABORT=true", file=sys.stderr, flush=True)
         sys.exit(1)

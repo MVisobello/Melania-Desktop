@@ -84,6 +84,7 @@ deadline=$((SECONDS+210))
 until grep -Eq '^GREETER_ACTIVE stage=done pid=[0-9]+$' "$base/greeter/trace" 2>/dev/null; do
   (( SECONDS < deadline )) || die two_login_sessions_did_not_return_to_greeter
   systemctl is-active --quiet "$session_unit" || die actual_greetd_not_running
+  [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
   if grep -Fqs MELANIA_QEMU_DM_SESSION_FAIL= "$base/user/native.log" "$base/user/labwc.log"; then
     die session_failed
   fi
