@@ -58,14 +58,52 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
                     r"qemu_dual_retained_sleep\.then\(\|\|recovery\.clone\(\)\)\)\?;",
                     BRIDGE)
         self.assertIsNotNone(m, "multi-head startup must propagate staging errors")
-        # The added startup budget is limited to the separately validated
-        # X11 fixture and cannot skip a failed or missing worker receipt.
+        # The X11 startup allowance still requires the separate validated
+        # fixture, and no budget overrides a failed or missing worker receipt.
         setup=BRIDGE.split("let qemu_x11_sleep_redraw=match",1)[1].split("let qemu_dual_input=",1)[0]
         self.assertRegex(setup, r'Ok\("YES_DISPOSABLE_QEMU"\) if qemu_dual_replay && qemu_x11_sleep_replay &&\s*qemu_x11_sleep_identity=>true')
         self.assertIn("=>return Err(",setup)
         multi_stage=BRIDGE.split("fn stage_embedded_multi_shm(",1)[1].split(
             "/// Monotonic preview",1)[0]
-        self.assertIn("else if disposable_input_startup {16} else {8}",multi_stage)
+        schedule=re.search(
+            r"Duration::from_secs\(if slower_qemu_fresh_import \{32\}\s+else if (.*?) \{16\}\s+else \{8\}\)",
+            multi_stage, re.S)
+        self.assertIsNotNone(schedule, "normal 8s, scoped 16s, protected fresh-import 32s")
+        self.assertEqual(set(map(str.strip,schedule.group(1).split("||"))), {
+            "disposable_input_startup","rotated_withdrawal_startup",
+            "gtk_keep_followup_startup","mixed_survivor_startup",
+        })
+        selectors={
+            "rotated_withdrawal_startup": {
+                "MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH",
+                "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR",
+                "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED",
+                "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+                "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+            },
+            "gtk_keep_followup_startup": {
+                "MELANIA_NATIVE_QEMU_GTK_KEEP_FOLLOWUP_STARTUP",
+                "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+                "MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP",
+            },
+            "mixed_survivor_startup": {
+                "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_MIXED_STARTUP",
+                "MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH",
+                "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR",
+                "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+                "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+            },
+        }
+        for lane,flags in selectors.items():
+            with self.subTest(lane=lane):
+                condition=multi_stage.split(f"let {lane}=",1)[1].split(";",1)[0]
+                self.assertIn("retirement.is_none() && retained_sleep.is_none()",condition)
+                required,check=condition.split("].into_iter()",1)
+                self.assertEqual(set(re.findall(r'"(MELANIA_[A-Z0-9_]+)"',required)),flags)
+                self.assertIn('.all(|flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"))',check)
+                if lane=="mixed_survivor_startup":
+                    for excluded in ("ROTATE_REMOVED","LEFT_DENSE"):
+                        self.assertIn(f'var_os("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_{excluded}").is_none()',check)
         self.assertIn("match ready_rx.recv_timeout(startup_budget)",multi_stage)
         self.assertIn("Err(error)=>",multi_stage)
         multi_call=m.group(0)
