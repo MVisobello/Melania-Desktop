@@ -102,7 +102,13 @@ fi
 (cd payload && sha256sum "${files[@]}" > SHA256SUMS)
 cp payload/SHA256SUMS "$report/payload.sha256"
 printf '%s\n' "$image_hash" > "$report/cloud-image.sha256"
-genisoimage -quiet -R -J -V MELANIA_PKG -o payload.iso payload
+iso_ownership=()
+if [[ "$admission" == yes ]]; then
+  # The host runner is unprivileged. Record root ownership in the new
+  # read-only ISO instead of inheriting the host UID via Rock Ridge.
+  iso_ownership=(-uid 0 -gid 0)
+fi
+genisoimage -quiet -R -J "${iso_ownership[@]}" -V MELANIA_PKG -o payload.iso payload
 cat > meta-data <<'YAML'
 instance-id: melania-diagnostic-package-vm
 local-hostname: melania-package-qemu

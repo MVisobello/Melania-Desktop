@@ -24,8 +24,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = '24c9ae37d8ed11de3d0eb0610c608045c4753de2'
-          diff -u <(printf 'A\t.github/workflows/qemu-native-greetd-admission-only.yml\nA\tscripts/qemu-native-greetd-admission.py\nM\tscripts/qemu-native-runtime-retirement.py\nM\tscripts/run-qemu-native-diagnostic-package.sh\nA\ttests/test_qemu_native_greetd_admission.py\n') <(git diff --name-status HEAD^ HEAD)
+          test "$(git rev-parse HEAD^)" = 'dfa3c583ca1667f7cfeca1472b8cfec0b1ae19e9'
+          diff -u <(printf 'M\t.github/workflows/qemu-native-greetd-admission-only.yml\nM\tscripts/run-qemu-native-diagnostic-package.sh\n') <(git diff --name-status HEAD^ HEAD)
           python3 -m unittest discover -s tests -p test_qemu_native_greetd_admission.py -v
           python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
           python3 -m unittest discover -s tests -p test_native_display_manager.py -v
