@@ -8,6 +8,8 @@
 //! roundtrips without claiming these clients are displayed.
 #[path="qemu_x11_sleep_identity.rs"]
 mod qemu_x11_sleep_identity;
+#[path="qemu_x11_wake_clipboard.rs"]
+mod qemu_x11_wake_clipboard;
 
 use std::{
     borrow::Cow,
@@ -331,6 +333,8 @@ struct BridgeState {
     qemu_x11_sleep_painted:bool,
     native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     native_xwm:Option<smithay::xwayland::X11Wm>,
+    qemu_x11_clipboard:Option<qemu_x11_wake_clipboard::Scope>,
+    native_x11_display:Option<u32>,
     native_x11_clipboard_loop:Option<calloop::LoopHandle<'static,BridgeState>>,
     native_x11_clipboard_revision:u64,
     native_x11_clipboard_offer:Option<(X11ClipboardOffer,Vec<String>)>,
@@ -3906,6 +3910,17 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
+        if self.qemu_x11_clipboard.is_some() {
+            // Do not sample/ACK any frame while dispatching the two-peer
+            // selection scope. Ordinary presentation stays revoked.
+            with_states(surface,|states|{
+                let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                let attrs=attrs.current();
+                attrs.buffer.take();
+                attrs.frame_callbacks.clear();
+            });
+            return;
+        }
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.pre_epoch.is_some() && s.fresh.is_none()) {
             let assignment=with_states(surface,|states|{
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
@@ -5694,6 +5709,12 @@ impl WlrLayerShellHandler for BridgeState {
 impl SelectionHandler for BridgeState {
     type SelectionUserData=X11ClipboardOffer;
     fn new_selection(&mut self,ty:SelectionTarget,source:Option<SelectionSource>,_:Seat<Self>) {
+        if let Some(admitted)=self.qemu_x11_clipboard.as_ref().map(|scope|scope.remains_pinned(self)) {
+            let scope=self.qemu_x11_clipboard.as_mut().expect("checked scoped clipboard");
+            if admitted {scope.note_source(ty,source,self.seat.get_keyboard().and_then(|k|k.current_focus()));}
+            else {scope.reject();}
+            return;
+        }
         if ty!=SelectionTarget::Clipboard || self.native_xwayland_shell.is_none() {return;}
         self.native_x11_clipboard_offer=None;
         self.native_wayland_clipboard=self.native_clipboard_epoch().and_then(|epoch|{
@@ -5704,7 +5725,18 @@ impl SelectionHandler for BridgeState {
     }
     fn send_selection(&mut self,ty:SelectionTarget,mime:String,fd:OwnedFd,
         _:Seat<Self>,offer:&X11ClipboardOffer) {
-        if ty!=SelectionTarget::Clipboard || self.native_clipboard_epoch()!=Some(offer.epoch) ||
+        let epoch=match *offer {
+            X11ClipboardOffer::QemuWake(id)=>{
+                if let Some(admitted)=self.qemu_x11_clipboard.as_ref().map(|scope|scope.remains_pinned(self)) {
+                    let scope=self.qemu_x11_clipboard.as_mut().expect("checked scoped clipboard");
+                    if admitted {scope.send(ty,mime,fd,id,self.seat.get_keyboard().and_then(|k|k.current_focus()));}
+                    else {scope.reject();}
+                }
+                return;
+            },
+            X11ClipboardOffer::Ordinary{epoch,..}=>epoch,
+        };
+        if ty!=SelectionTarget::Clipboard || self.native_clipboard_epoch()!=Some(epoch) ||
             !self.native_x11_clipboard_offer.as_ref().is_some_and(|(active,mimes)|
                 active==offer && mimes.contains(&mime)) {return;}
         // Smithay checks the requesting device against the real Wayland
@@ -7874,7 +7906,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         qemu_wake_frame:None,
         qemu_s3_dma_protocol:None,
         compositor:CompositorState::new::<BridgeState>(&handle),
-        qemu_x11_sleep_identity:false,qemu_x11_sleep_replay:false,qemu_x11_sleep_painted:false,native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
+        qemu_x11_sleep_identity:false,qemu_x11_sleep_replay:false,qemu_x11_sleep_painted:false,native_xwayland_shell:None,native_xwm:None,qemu_x11_clipboard:None,native_x11_display:None,native_x11_clipboard_loop:None,
         native_x11_clipboard_revision:0,native_x11_clipboard_offer:None,
         native_wayland_clipboard:None,native_x11_roles:Vec::new(),
         native_x11_initial_buffers:Vec::new(),native_x11_resize:None,
@@ -8460,6 +8492,17 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_replay && qemu_x11_sleep_replay &&
             qemu_x11_sleep_identity=>true,
         _=>return Err("scoped X11 F9 requires original-client, protected dual PAM and retained replay".into()),
+    };
+    let clip_token=match std::env::var("MELANIA_NATIVE_QEMU_X11_WAKE_CLIPBOARD_TOKEN") {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok(token) if qemu_x11_sleep_redraw && token.len()==32 && token.bytes()
+            .all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))=>Some(token),
+        _=>return Err("clipboard proof needs isolated authenticated original XWayland wake".into()),
+    };
+    let clip_usb=match std::env::var("MELANIA_NATIVE_QEMU_X11_WAKE_CLIPBOARD_USB").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if clip_token.is_some() && qemu_x11_sleep_redraw=>true,
+        _=>return Err("real USB clipboard proves only the authenticated original fixture".into()),
     };
     let qemu_dual_input=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -9285,6 +9328,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                                 &roles,eligible,Some(2),Some(pinned))?;
                                             probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
                                                 &roles,eligible,redraw,1,b'F',"X11_REDRAW",Some(pinned))?;
+                                            if let Some(token)=clip_token.as_deref() {
+                                                qemu_x11_wake_clipboard::run(&mut state,&mut display,
+                                                    &roles,pinned,eligible,token,clip_usb.then(||resume_input_context.clone()))?;
+                                            }
                                         }
                                         if qemu_dual_input {
                                             let target=probe_qemu_authenticated_wake_input(
@@ -9674,7 +9721,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         while let Some(stream)=listener.accept()? {
             let mut kernel_peer_pid=None;
             let mut trusted_ime_socket=false;
-            if trusted_ime_pid.is_some()||trusted_lock_pid.is_some() {
+            if trusted_ime_pid.is_some()||trusted_lock_pid.is_some()||clip_token.is_some() {
                 use std::os::fd::AsRawFd;
                 let mut credentials=libc::ucred{pid:0,uid:0,gid:0};
                 let mut length=std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -10424,6 +10471,7 @@ fn start_native_xwayland(display:&DisplayHandle,loop_handle:calloop::LoopHandle<
                 match X11Wm::start_wm(wm_handle.clone(),x11_socket,client.clone()) {
                     Ok(wm)=>{
                         state.native_xwm=Some(wm);
+                        state.native_x11_display=Some(u32::from(display_number));
                         state.native_x11_clipboard_loop=Some(wm_handle.clone());
                         state.sync_native_wayland_clipboard();
                         println!("MELANIA_NATIVE_XWAYLAND_READY DISPLAY=:{display_number}");
@@ -10438,9 +10486,9 @@ fn start_native_xwayland(display:&DisplayHandle,loop_handle:calloop::LoopHandle<
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct X11ClipboardOffer {
-    epoch:PresentationToken,
-    revision:u64,
+enum X11ClipboardOffer {
+    Ordinary{epoch:PresentationToken,revision:u64},
+    QemuWake(u64),
 }
 
 fn x11_clipboard_mimes(mimes:Vec<String>)->Vec<String> {
@@ -10766,7 +10814,7 @@ impl XwmHandler for BridgeState {
         let Some(revision)=self.native_x11_clipboard_revision.checked_add(1) else {return;};
         self.native_x11_clipboard_revision=revision;
         self.native_wayland_clipboard=None;
-        let offer=X11ClipboardOffer{epoch,revision};
+        let offer=X11ClipboardOffer::Ordinary{epoch,revision};
         self.native_x11_clipboard_offer=Some((offer,mimes.clone()));
         set_data_device_selection(&self.display_handle,&self.seat,mimes,offer);
         println!("MELANIA_NATIVE_X11_PLAIN_CLIPBOARD_OFFER_READY=true");
@@ -10783,6 +10831,7 @@ impl XwmHandler for BridgeState {
         self.drain_native_x11_initial_buffers();
         // Keep WM state present until Smithay's event callback unwinds.
         self.native_x11_clipboard_loop=None;
+        self.native_x11_display=None;
         let roles=std::mem::take(&mut self.native_x11_roles);
         for (surface,_) in roles {self.retire_native_window(surface);}
         eprintln!("MELANIA_NATIVE_XWAYLAND_DISCONNECTED");

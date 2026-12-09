@@ -410,6 +410,71 @@ def probe_authenticated_usb(qmp_path: Path, serial: Path, *, dual: bool = False)
           "MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
 
 
+# Only the separately selected post-F9 clipboard diagnostic uses this.
+# Slot is the real USB tablet hit-test target; Ctrl is sent only around C/V.
+X11_CLIP_USB_STAGES = ((1,68,"f10"), (1,46,"c"), (2,68,"f10"), (2,47,"v"),
+                       (2,46,"c"), (1,47,"v"), (2,87,"f11"))
+
+
+def probe_x11_clipboard_usb(qmp_path: Path, serial: Path) -> None:
+    prior = -1
+    def wait(marker: str, *, forbidden: tuple[str, ...] = ()) -> None:
+        nonlocal prior
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            text = serial.read_text(errors="replace")
+            lines = text[:text.rfind("\n") + 1].splitlines()
+            if any(line in forbidden for line in lines):
+                raise RuntimeError("premature scoped clipboard USB receipt before " + marker)
+            matches = [i for i,line in enumerate(lines) if line == marker]
+            if len(matches) > 1 or (matches and matches[0] <= prior):
+                raise RuntimeError("replayed or out-of-order scoped clipboard USB receipt: " + marker)
+            if matches:
+                prior = matches[0]
+                return
+            if any(line.startswith(
+                    ("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=", "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT="))
+                    for line in lines):
+                raise RuntimeError("guest ended before scoped clipboard USB receipt: " + marker)
+            time.sleep(.025)
+        raise TimeoutError("missing scoped clipboard USB receipt: " + marker)
+
+    def send(kind: str, data: dict) -> None:
+        qmp(qmp_path, "input-send-event", {"events":[{"type":kind,"data":data}]})
+
+    def key(qcode: str, down: bool) -> None:
+        send("key", {"down":down,"key":{"type":"qcode","data":qcode}})
+
+    for index,(slot,evdev,qcode) in enumerate(X11_CLIP_USB_STAGES,1):
+        receipt = f"sequence={index} slot={slot} evdev={evdev}"
+        click = "MELANIA_NATIVE_X11_WAKE_CLIP_USB_CLICK_FOCUS " + receipt
+        delivered = "MELANIA_NATIVE_X11_WAKE_CLIP_USB_DELIVERED " + receipt
+        wait("MELANIA_NATIVE_X11_WAKE_CLIP_USB_WAIT " + receipt, forbidden=(click,delivered))
+        # Exact pre-existing 2304x768 dual-cohort geometry. Position must
+        # hit the intended role in the guest; no hotkey fallback to focus.
+        x_raw,y_raw = ((4266,8959) if slot==1 else (29439,11946))
+        # Repeated stages on one window must still move the tablet.
+        x_raw += 17*index
+        y_raw += 13*index
+        qmp(qmp_path,"input-send-event",{"events":[
+            {"type":"abs","data":{"axis":"x","value":x_raw}},
+            {"type":"abs","data":{"axis":"y","value":y_raw}},
+        ]})
+        for down in (True,False):
+            send("btn", {"down":down,"button":"left"})
+        wait(click, forbidden=(delivered,))
+        print("MELANIA_QEMU_X11_WAKE_CLIP_REAL_USB_CLICK_FOCUS " + receipt,flush=True)
+        if qcode in ("c","v"):
+            key("ctrl",True)
+        key(qcode,True)
+        key(qcode,False)
+        if qcode in ("c","v"):
+            key("ctrl",False)
+        wait(delivered)
+        print("MELANIA_QEMU_X11_WAKE_CLIP_REAL_USB " + receipt,flush=True)
+    print("MELANIA_QEMU_X11_WAKE_CLIP_REAL_USB_COMPLETE=true",flush=True)
+
+
 def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False, pre_dma: bool = False) -> None:
     if index not in (0, 1):
         raise ValueError("unrecognized retained replay output")
@@ -605,6 +670,7 @@ def main() -> None:
     parser.add_argument("--require-dual-x11-replay", action="store_true")
     parser.add_argument("--require-dual-x11-redraw", action="store_true")
     parser.add_argument("--require-pre-dma", action="store_true")
+    parser.add_argument("--require-x11-clipboard-usb", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
@@ -621,6 +687,10 @@ def main() -> None:
         parser.error("dual USB input requires both independently captured retained windows")
     if args.require_dual_redraw and not args.require_dual_input:
         parser.error("dual Wayland redraw requires the exact retained USB-input target")
+    if args.require_x11_clipboard_usb and args.require_pre_dma:
+        parser.error("USB clipboard and pre-S3 DMA-BUF require separate guests")
+    if args.require_x11_clipboard_usb and not args.require_dual_x11_redraw:
+        parser.error("USB clipboard requires the exact original right-scene F9 capture")
     if args.require_dual_x11_redraw and not args.require_dual_x11_replay:
         parser.error("scoped X11 F9 requires original X11 pixel replay")
     if args.require_dual_x11_replay and not args.require_dual_x11_identity:
@@ -724,6 +794,8 @@ def main() -> None:
                                report / "x11-redraw-wake-0.ppm", second=report / "x11-redraw-wake-1.ppm",
                                replay=True, unchanged_left=report / "dual-scene-wake-0.ppm",
                                x11_unchanged_right=report / "dual-scene-wake-1.ppm")
+    if args.require_x11_clipboard_usb:
+        probe_x11_clipboard_usb(args.qmp,args.serial)
     if args.require_dual_redraw:
         report = args.screen_report.resolve()
         capture_protected_crtc(args.qmp, args.serial, args.screen_socket,

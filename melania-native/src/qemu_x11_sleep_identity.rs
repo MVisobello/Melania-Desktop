@@ -74,7 +74,13 @@ pub(super) fn capture(state:&BridgeState)->Result<Identity,Box<dyn Error>> {
         xid:window.window_id()})
 }
 
+pub(super) fn fixture_process_start(pid:u32)->Result<u64,Box<dyn Error>> {Ok(pin_process(pid,true)?.start)}
 impl Identity {
+    pub(super) fn gtk_owner(&self)->(u32,u64,u32) {(self.gtk.pid,self.gtk.start,self.xid)}
+    pub(super) fn gtk_executable(&self)->Result<std::path::PathBuf,Box<dyn Error>> {
+        if pin_process(self.gtk.pid,true)?!=self.gtk {return Err("original GTK executable changed".into());}
+        Ok(fs::read_link(format!("/proc/{}/exe",self.gtk.pid))?)
+    }
     pub(super) fn report(&self,phase:&str) {
         println!("MELANIA_NATIVE_X11_SLEEP_{phase} gtk={} gtk_start={} xid=0x{:x} xwayland={} xwayland_start={}",
             self.gtk.pid,self.gtk.start,self.xid,self.server.pid,self.server.start);
