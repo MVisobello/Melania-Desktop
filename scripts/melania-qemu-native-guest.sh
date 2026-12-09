@@ -570,6 +570,13 @@ run_direct_shm_only_probe() (
   [[ -x "$server" && -x "$client" ]] || fatal 'direct_SHM_binaries_missing'
   local dir server_pid='' client_pid='' socket='' slot i window
   local expected_size="${1:-1280x800}" fractional="${2:-0}"
+  local refresh_expiry="${3:-0}"
+  [[ "$refresh_expiry" == 0 || ( "$refresh_expiry" == 1 && "$expected_size" == 1024x768 && "$fractional" == 0 ) ]] ||
+    fatal 'unexpected_retained_refresh_guest_combination'
+  observe_refresh_crtc() {
+    MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+      timeout 5s python3 /mnt/melania-native/qemu-native-refresh-probe.py --phase "$1" > "$dir/refresh-$1.log" 2>&1
+  }
   local -a server_environment=() client_environment=()
   case "$expected_size" in
     1280x800)
@@ -581,7 +588,11 @@ run_direct_shm_only_probe() (
       fi ;;
     1024x768)
       server_environment+=(MELANIA_NATIVE_DIRECT_SHM_ALT_MODE=1024x768_DISPOSABLE_QEMU)
-      client_environment+=(MELANIA_QEMU_EXPECT_ALT_SHM_MODE=1024x768) ;;
+      client_environment+=(MELANIA_QEMU_EXPECT_ALT_SHM_MODE=1024x768)
+      if [[ "$refresh_expiry" == 1 ]]; then
+        server_environment+=(MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP=REFRESH_EXPIRY_DISPOSABLE_QEMU)
+        client_environment+=(MELANIA_QEMU_LIVE_MODE_CLIENT_SHM=REFRESH_EXPIRY_DISPOSABLE_QEMU)
+      fi ;;
     *) fatal 'unexpected_direct_SHM_boot_fixture' ;;
   esac
   dir="$(mktemp -d -t melania-direct-shm-XXXXXX)"
@@ -591,10 +602,13 @@ run_direct_shm_only_probe() (
   cleanup_direct_shm() {
     [[ -z "$client_pid" ]] || kill -TERM "$client_pid" 2>/dev/null || true
     [[ -z "$server_pid" ]] || kill -TERM "$server_pid" 2>/dev/null || true
-    cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true
+    cat "$dir/server.log" "$dir/client.log" "$dir"/refresh-*.log 2>/dev/null || true
     rm -rf "$dir"
   }
   trap cleanup_direct_shm EXIT
+  if [[ "$refresh_expiry" == 1 ]]; then
+    observe_refresh_crtc baseline || fatal 'stock_same_connector_refresh_inventory_missing'
+  fi
   MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
   MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
   MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
@@ -653,6 +667,18 @@ run_direct_shm_only_probe() (
     client_pid=''
     relay_fractional_pointer
     ((pointer_ready==1 && pointer_step==6)) || fatal 'fractional_SHM_pointer_receipts_missing'
+  elif [[ "$refresh_expiry" == 1 ]]; then
+    run_direct_shm_client 70s &
+    client_pid=$!
+    for _ in $(seq 1 240); do
+      grep -Fqx 'MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true' "$dir/server.log" && break
+      kill -0 "$client_pid" 2>/dev/null && kill -0 "$server_pid" 2>/dev/null || break
+      sleep .05
+    done
+    grep -Fqx 'MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true' "$dir/server.log" &&
+      observe_refresh_crtc candidate || fatal 'retained_refresh_independent_candidate_readback_missing'
+    wait "$client_pid" || fatal 'retained_refresh_original_Wayland_client_failed'
+    client_pid=''
   else
     run_direct_shm_client 70s || fatal 'direct_SHM_Wayland_client_failed'
   fi
@@ -661,6 +687,9 @@ run_direct_shm_only_probe() (
     kill -0 "$server_pid" 2>/dev/null || break
     sleep .05
   done
+  if [[ "$refresh_expiry" == 1 ]]; then
+    observe_refresh_crtc restored || fatal 'retained_refresh_independent_restored_readback_missing'
+  fi
   kill -TERM "$server_pid"
   wait "$server_pid" || fatal 'direct_SHM_rollback_failed'
   server_pid=''
@@ -778,6 +807,11 @@ run_direct_shm_only_probe() (
     grep -Fqx 'MELANIA_QEMU_FRACTIONAL_SHM_POINTER_LOGICAL_COORDS=true' "$dir/client.log" ||
       fatal 'fractional_SHM_missing_real_pointer_local_coordinates'
     report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_FRACTIONAL_PASS=true'
+  fi
+  if [[ "$refresh_expiry" == 1 ]]; then
+    python3 /mnt/melania-native/qemu-native-refresh-expiry-check.py "$dir" ||
+      fatal 'retained_refresh_exact_kernel_and_Wayland_expiry_evidence_missing'
+    report 'MELANIA_QEMU_FOCUSED_REFRESH_EXPIRY_PASS=true'
   fi
   report 'MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true'
 )
@@ -3222,7 +3256,11 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
   elif [[ "$1" == --direct-shm-fractional ]]; then
     run_direct_shm_only_probe 1280x800 1
   elif [[ "$1" == --direct-shm-alt-boot ]]; then
-    run_direct_shm_only_probe 1024x768
+    case "${MELANIA_QEMU_REFRESH_EXPIRY:-}" in
+      YES_DISPOSABLE_QEMU) run_direct_shm_only_probe 1024x768 0 1 ;;
+      '') run_direct_shm_only_probe 1024x768 ;;
+      *) fatal 'invalid_explicit_refresh_fixture' ;;
+    esac
   elif [[ "$1" == --direct-shm-only ]]; then
     run_direct_shm_only_probe
     mode_preview_log="$(mktemp)"

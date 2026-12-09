@@ -68,6 +68,7 @@ pub mod native_shm_output_scene;
 pub mod native_shm_multi_presenter;
 pub mod native_surface_output_wire;
 pub mod native_mode_preview;
+mod qemu_refresh_fixture;
 pub mod native_mode_preview_ipc;
 pub(crate) mod native_display_catalog;
 pub mod native_atomic_output_test;

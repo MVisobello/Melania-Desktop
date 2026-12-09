@@ -8917,8 +8917,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut candidate_layouts:Option<(RetainedGpuLayout,RetainedGpuLayout)>=None;
     let mut parked_callback:Option<(WlSurface,WlCallback)>=None;
     let mut restored_mode_seen=false;
-    let mode_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
-        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let retained_flag=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP");
+    let refresh_expiry=retained_flag.as_deref()==Ok("REFRESH_EXPIRY_DISPOSABLE_QEMU");
+    let mode_roundtrip=refresh_expiry || retained_flag.as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if refresh_expiry && (boot_output_size!=(1024,768) ||
+        trusted_lock_pid.is_some() || state.lock_input_probe ||
+        std::env::var_os("MELANIA_NATIVE_DIRECT_SHM_FRACTIONAL_QEMU").is_some()) {
+        return Err("retained refresh expiry requires the original exact single output lease".into());
+    }
     if mode_roundtrip && qemu_system_sleep {
         return Err("system sleep cannot overlap a mode preview".into());
     }
@@ -8995,6 +9001,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     return Err("direct SHM experimental output size or viewport is unsupported".into());
                 }
                 if mode_roundtrip {
+                    if refresh_expiry && key.refresh_millihz!=74993 {
+                        return Err("retained refresh expiry requires the exact original DRM refresh".into());
+                    }
                     let token=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                         .ok_or("missing live presentation token for retained mode receipt")?;
                     let (tx,rx)=std::sync::mpsc::sync_channel(1);
@@ -10019,7 +10028,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         before.orientation!=OutputOrientation::Normal ||
                         before.framebuffer==0 || visible.framebuffer==0 || before.framebuffer==visible.framebuffer ||
                         restore_fb==0 || restore_fb==before.framebuffer || restore_fb==visible.framebuffer ||
-                        (key.width,key.height)!=(1024,768) {
+                        (key.width,key.height)!=(1024,768) ||
+                        (refresh_expiry && (key.refresh_millihz!=60004 ||
+                            melania_native::outputs::exact_mode_key(&before.timing)
+                                .map(|boot|boot.refresh_millihz)!=Some(74993))) {
                         return Err("stale or inexact live candidate receipt".into());
                     }
                     // Experiment shows wl_output while the DRM mode really
@@ -10082,6 +10094,19 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     callback.done(24);
                     println!("MELANIA_NATIVE_WAYLAND_CANDIDATE_FRAME_CALLBACK=true");
                 }
+                Ok(ModeTransitionNotice::HoldingRefresh{epoch,visible,observed})=>{
+                    let (role,callback)=parked_callback.as_ref()
+                        .ok_or("refresh heartbeat without its original parked role")?;
+                    if !refresh_expiry || ticket!=Some(epoch) ||
+                        state.continuous_presentation_token!=Some(epoch) ||
+                        state.known_window_surfaces.get(2)!=Some(role) ||
+                        !role.is_alive() || !callback.is_alive() ||
+                        candidate_presented!=Some(visible) || restored_mode_seen ||
+                        state.candidate_copy.is_some() || state.candidate_observed.is_some() {
+                        return Err("refresh heartbeat does not belong to original candidate client/lease".into());
+                    }
+                    observed.try_send(epoch).map_err(|_|"lost current refresh liveness reply")?;
+                }
                 Ok(ModeTransitionNotice::Restored(receipt))=>{
                     let (before,announced,restore_fb)=published_mode_candidate
                         .ok_or("restoration without an announced candidate")?;
@@ -10113,10 +10138,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     let old_viewport=state.direct_gpu_layout.viewport();
                     state.pointer_position=old_viewport.clamp_pointer(
                         state.pointer_position.x,state.pointer_position.y).into();
-                    println!("MELANIA_NATIVE_RESTORED_INPUT_VIEWPORT=1280x800 windows=2");
+                    println!("MELANIA_NATIVE_RESTORED_INPUT_VIEWPORT={}x{} windows=2",boot_output_size.0,boot_output_size.1);
                     state.output.change_current_state(Some(advertised_mode),None,None,None);
                     restored_mode_seen=true;
-                    println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE_RESTORED=1280x800 refresh_millihz={}",advertised_mode.refresh);
+                    println!("MELANIA_NATIVE_WAYLAND_LIVE_MODE_RESTORED={}x{} refresh_millihz={}",boot_output_size.0,boot_output_size.1,advertised_mode.refresh);
                     println!("MELANIA_NATIVE_WAYLAND_RETAINED_MODE_RECEIPT=true");
                 }
                 Err(TryRecvError::Empty)=>{},

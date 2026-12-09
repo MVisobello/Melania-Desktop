@@ -4,6 +4,7 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU ]] ||
   { echo 'Explicit disposable QEMU opt-in required' >&2; exit 78; }
+refresh_expiry=0
 case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   direct)
     guest_arg=--direct-gpu-only
@@ -74,6 +75,13 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=850
     proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
     focused=MELANIA_QEMU_FOCUSED_DIRECT_SHM_FRACTIONAL_PASS=true ;;
+  direct-shm-refresh-expiry)
+    # Same stock display, signed package inventory and budgets as alternate boot.
+    guest_arg=--direct-shm-alt-boot
+    vm_timeout=850
+    refresh_expiry=1
+    proof=MELANIA_QEMU_FOCUSED_DIRECT_SHM_ONLY_PASS=true
+    focused=MELANIA_QEMU_FOCUSED_REFRESH_EXPIRY_PASS=true ;;
   direct-shm-alt-boot)
     guest_arg=--direct-shm-alt-boot
     vm_timeout=850
@@ -211,6 +219,12 @@ native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
 payload=("melania-native=$native" "melania-continuous-client=$client")
+refresh_gate=''
+if [[ "$refresh_expiry" == 1 ]]; then
+  payload+=("qemu-native-refresh-probe.py=$root/scripts/qemu-native-refresh-probe.py"
+            "qemu-native-refresh-expiry-check.py=$root/scripts/qemu-native-refresh-expiry-check.py")
+  refresh_gate='MELANIA_QEMU_REFRESH_EXPIRY=YES_DISPOSABLE_QEMU '
+fi
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
@@ -293,7 +307,7 @@ write_files:
     encoding: b64
     content: $apt_encoded
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${strict_command}${phase_marker}${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${strict_command}${phase_marker}${gdb_gate}${refresh_gate:-}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"

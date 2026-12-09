@@ -264,6 +264,9 @@ pub enum ModeTransitionNotice<M> {
         restore_fb:u32,layout:crate::retained_gpu_layout::RetainedGpuLayout},
     ClientPresented{epoch:PresentationToken,visible:ModeReadback<M>,
         observed:std::sync::mpsc::SyncSender<PresentationToken>},
+    /// One-use identity/readback heartbeat only on the opt-in refresh expiry lane.
+    HoldingRefresh{epoch:PresentationToken,visible:ModeReadback<M>,
+        observed:std::sync::mpsc::SyncSender<PresentationToken>},
     Restored(ModeRoundtripReceipt<M>),
 }
 pub type QemuModeClientFrame=(PresentationToken,crate::owned_shm::RetainedShmPixels);

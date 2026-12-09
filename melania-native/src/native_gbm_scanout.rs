@@ -1839,14 +1839,25 @@ fn qemu_gpu_scene_stream(
     }
     let direct_shm_only=crate::native_frame_budget::direct_shm_only_qemu_mode()?;
     let (boot_w,boot_h)=crate::native_frame_budget::qemu_gpu_boot_size(direct_shm_only)?;
-    let retained_roundtrip=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP")
-        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let retained_flag=std::env::var("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP");
+    let refresh_expiry=retained_flag.as_deref()==Ok("REFRESH_EXPIRY_DISPOSABLE_QEMU");
+    let retained_roundtrip=refresh_expiry || retained_flag.as_deref()==Ok("YES_DISPOSABLE_QEMU");
     if std::env::var_os("MELANIA_NATIVE_VM_RETAINED_MODE_ROUNDTRIP").is_some() &&
-        (!retained_roundtrip || !persistent || !direct_shm_only || (boot_w,boot_h)!=(1280,800) ||
-         expect_shm_replay ||
+        (!retained_roundtrip || !persistent || !direct_shm_only ||
+         (boot_w,boot_h)!=if refresh_expiry {(1024,768)}else{(1280,800)} ||
+         expect_shm_replay || (refresh_expiry && (sleep_restore.is_some() ||
+             std::env::var_os("MELANIA_NATIVE_DIRECT_SHM_FRACTIONAL_QEMU").is_some())) ||
          std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
-        return Err("retained roundtrip requires the standard isolated direct SHM guest".into());
+        return Err("retained roundtrip requires the selected isolated direct SHM guest".into());
     }
+    let refresh_test_only=match std::env::var("MELANIA_NATIVE_QEMU_REFRESH_TEST_ONLY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if persistent && direct_shm_only && (boot_w,boot_h)==(1024,768) &&
+            !expect_shm_replay && !retained_roundtrip && sleep_restore.is_none() &&
+            std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var_os("MELANIA_NATIVE_DIRECT_SHM_FRACTIONAL_QEMU").is_none()=>true,
+        _=>return Err("refresh TEST_ONLY requires the isolated alternate direct SHM guest".into()),
+    };
     if retained_roundtrip!=mode_receipts.is_some() {
         return Err("retained roundtrip requires a dedicated current-session receipt channel".into());
     }
@@ -1977,13 +1988,21 @@ fn qemu_gpu_scene_stream(
         // Run a distinct advertised mode on a temporary mode-sized BO.
         // After TEST_ONLY the actual session still starts on its old mode.
         let info=card.get_connector(connector,false)?;
-        let proposed=info.modes().iter().filter_map(|mode|{
-            let key=crate::outputs::exact_mode_key(mode)?;
-            (crate::kms_test::acceptable_test_mode(key.width,key.height) &&
-                (key.width,key.height)!=(output_w as u16,output_h as u16)).then_some((*mode,key))
-        }).min_by_key(|(_,key)|(key.width.abs_diff(1024),key.height.abs_diff(768),key.refresh_millihz))
-            .ok_or("focused atomic mode test needs a different advertised resolution")?;
-        let (mode,key)=proposed;
+        let mode=if refresh_test_only {
+            if info.interface()!=connector::Interface::Virtual || info.interface_id()!=1 {
+                return Err("refresh TEST_ONLY requires the stock primary virtual connector".into());
+            }
+            crate::qemu_refresh_fixture::select(&mode,info.modes())?
+        } else {
+            let proposed=info.modes().iter().filter_map(|mode|{
+                let key=crate::outputs::exact_mode_key(mode)?;
+                (crate::kms_test::acceptable_test_mode(key.width,key.height) &&
+                    (key.width,key.height)!=(output_w as u16,output_h as u16)).then_some((*mode,key))
+            }).min_by_key(|(_,key)|(key.width.abs_diff(1024),key.height.abs_diff(768),key.refresh_millihz))
+                .ok_or("focused atomic mode test needs a different advertised resolution")?;
+            proposed.0
+        };
+        let key=crate::outputs::exact_mode_key(&mode).ok_or("invalid advertised candidate mode")?;
         let trial=allocator.create_buffer(u32::from(key.width),u32::from(key.height),
             Fourcc::Argb8888,&[Modifier::Linear])?;
         let trial_fb=framebuffer_from_dmabuf(&card,&gbm,&trial,true,true)?;
@@ -1992,6 +2011,11 @@ fn qemu_gpu_scene_stream(
             &[(connector,mode)],||Ok(()))?;
         println!("MELANIA_NATIVE_ATOMIC_CANDIDATE_TEST_ONLY_PASS outputs={tested} before={}x{} trial={}x{} refresh_millihz={}",
             output_w,output_h,key.width,key.height,key.refresh_millihz);
+        if refresh_test_only {
+            println!("MELANIA_NATIVE_REFRESH_TEST_ONLY connector={} crtc={} encoder={} size=1024x768 boot_millihz=74993 trial_millihz={} original_front={}",
+                u32::from(route.connector),u32::from(route.crtc),u32::from(route.original_encoder),
+                key.refresh_millihz,u32::from(route.original_fb));
+        }
     }
     let mut recovery_allocator=retain_dma_recovery.then(||
         DmabufAllocator(GbmAllocator::new(gbm.clone(),GbmBufferFlags::RENDERING)));
@@ -2751,7 +2775,7 @@ fn qemu_gpu_scene_stream(
                 println!("MELANIA_NATIVE_CONFIRMED_SHM_BACKING frame={} windows={} unbacked={} bytes={}",
                     index+1,cache.scene().windows().len(),cache.unbacked().len(),cache.scene().used_bytes());
             }
-            if verify_shm_pair && !replayed && (boot_w,boot_h)==(1280,800) &&
+            if verify_shm_pair && !replayed && ((boot_w,boot_h)==(1280,800) || refresh_expiry) &&
                 std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
                 let back_slot=crate::native_mode_preview::candidate_back_slot(&handles,&framebuffer)
                     .ok_or("missing owned original back buffer for rollback")?;
@@ -2759,7 +2783,7 @@ fn qemu_gpu_scene_stream(
                 if let Some(restored)=qemu_test_retained_mode_frame(&card,&mut renderer,
                     confirmed_shm.as_ref().ok_or("missing confirmed SHM staging cache")?,
                     &retained_layout,&mut retained,framebuffer,(handles[back_slot],spare),
-                    mode_receipts.as_ref(),
+                    mode_receipts.as_ref(),refresh_expiry,
                     ||rollback.require_persistent_master().map_err(|error|error.to_string()))? {
                     framebuffer=restored;
                     mode_restore_needs_followup=true;
@@ -3079,6 +3103,7 @@ fn qemu_test_retained_mode_frame(
     front:framebuffer::Handle,
     original_spare:(framebuffer::Handle,&mut smithay::backend::allocator::dmabuf::Dmabuf),
     mode_receipts:Option<&crate::native_mode_preview::QemuModeReceiptSender>,
+    refresh_expiry:bool,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<Option<framebuffer::Handle>,Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
@@ -3088,16 +3113,24 @@ fn qemu_test_retained_mode_frame(
     guard()?;
     let (outputs,modes)=inspect_stable_active_outputs_with_timings(card)?;
     let route=outputs.single_active()?;
-    if route.original_fb!=front || (route.width,route.height)!=(1280,800) ||
+    if route.original_fb!=front || (route.width,route.height)!=if refresh_expiry {(1024,768)}else{(1280,800)} ||
         modes[0].position!=(0,0) {
         return Err("retained mode TEST_ONLY requires the verified live front".into());
     }
     let connector=card.get_connector(route.connector,false)?;
-    let (mode,key)=connector.modes().iter().filter_map(|mode|{
-        let key=crate::outputs::exact_mode_key(mode)?;
-        ((key.width,key.height)==(1024,768)).then_some((*mode,key))
-    }).min_by_key(|(_,key)|key.refresh_millihz)
-        .ok_or("retained mode TEST_ONLY requires real 1024x768 timing")?;
+    let (mode,key)=if refresh_expiry {
+        if connector.interface()!=connector::Interface::Virtual || connector.interface_id()!=1 {
+            return Err("retained refresh expiry requires the stock primary virtual connector".into());
+        }
+        let mode=crate::qemu_refresh_fixture::select(&modes[0].mode,connector.modes())?;
+        (mode,crate::outputs::exact_mode_key(&mode).ok_or("invalid exact refresh timing")?)
+    } else {
+        connector.modes().iter().filter_map(|mode|{
+            let key=crate::outputs::exact_mode_key(mode)?;
+            ((key.width,key.height)==(1024,768)).then_some((*mode,key))
+        }).min_by_key(|(_,key)|key.refresh_millihz)
+            .ok_or("retained mode TEST_ONLY requires real 1024x768 timing")?
+    };
     let (w,h)=(i32::from(key.width),i32::from(key.height));
     let lease=cache.lock().map_err(|_|"SHM recovery backing poisoned")?;
     let plan=lease.prepare_mode_scenes(live,GpuViewport::new(w,h)?)?;
@@ -3187,7 +3220,7 @@ fn qemu_test_retained_mode_frame(
         let (next_bo,next_fb)=continued.as_mut().ok_or("missing second candidate BO")?;
         let (restore_fb,restore_bo)=original_spare;
         let (receipt,fresh,image)=qemu_roundtrip_retained_mode_frame(card,route,modes[0].mode,
-            [framebuffer,*next_fb.as_ref()],mode,restore_fb,&layout,*epoch,receipts,client_updates,
+            [framebuffer,*next_fb.as_ref()],mode,restore_fb,&layout,*epoch,receipts,client_updates,refresh_expiry,
             |slot,fresh|match slot {
                 Some(0)=>draw(&mut candidate_bo,&layout,(w,h),fresh),
                 Some(1)=>draw(next_bo,&layout,(w,h),fresh),
@@ -3214,13 +3247,16 @@ fn qemu_roundtrip_retained_mode_frame(
     epoch:crate::native_presentation_guard::PresentationToken,
     notices:&std::sync::mpsc::SyncSender<crate::native_mode_preview::ModeTransitionNotice<drm::control::Mode>>,
     client_updates:&std::sync::mpsc::Receiver<crate::native_mode_preview::QemuModeClientFrame>,
+    refresh_expiry:bool,
     mut render_non_front:impl FnMut(Option<usize>,Option<&crate::owned_shm::RetainedShmPixels>)
         ->Result<Option<smithay::backend::renderer::gles::GlesTexture>,Box<dyn Error>>,
     mut guard:impl FnMut()->Result<(),String>,
 )->Result<(crate::native_mode_preview::ModeRoundtripReceipt<drm::control::Mode>,
     crate::owned_shm::RetainedShmPixels,smithay::backend::renderer::gles::GlesTexture),Box<dyn Error>> {
     use crate::{native_atomic_output_test::{self as atomic,ActiveTarget},
-        native_mode_preview::{candidate_back_slot,ModeReadback,ModeRoundtripReceipt,ModeTransitionNotice,OutputOrientation},
+        native_mode_preview::{candidate_back_slot,ModeReadback,ModeRoundtripReceipt,ModeTransitionNotice,OutputOrientation,
+            ModePreviewEpoch,NativeModePreview,OutputMode,PreviewState},
+        native_output_dispatch::MultiOutputFlipReceipt,
         native_output_topology::inspect_stable_active_outputs_with_timings};
     let read_live=|expected_fb,expected_mode| {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -3242,7 +3278,7 @@ fn qemu_roundtrip_retained_mode_frame(
     if !card.get_connector(before.connector,false)?.modes().contains(&before_mode) ||
         candidates.contains(&before.original_fb) || candidate==next ||
         restore_fb==before.original_fb || candidates.contains(&restore_fb) ||
-        before_mode.size()==candidate_mode.size() {
+        (before_mode.size()==candidate_mode.size())!=refresh_expiry {
         return Err("retained modeset lacks real distinct candidate and original timings".into());
     }
     let expected_key=crate::outputs::exact_mode_key(&candidate_mode)
@@ -3251,11 +3287,36 @@ fn qemu_roundtrip_retained_mode_frame(
         route:[u32::from(route.connector),u32::from(route.crtc),u32::from(route.original_encoder)],
         framebuffer:u32::from(route.original_fb),timing,orientation:OutputOrientation::Normal,
     };
+    let preview_epoch=Some(ModePreviewEpoch{presentation:epoch,routing_revision:1});
+    let display_mode=|timing|OutputMode{
+        connector:u32::from(before.connector),crtc:u32::from(before.crtc),timing,
+        orientation:OutputOrientation::Normal,
+    };
+    let mut preview=if refresh_expiry {
+        Some(NativeModePreview::new(preview_epoch.unwrap(),1,
+            vec![display_mode(before_mode)],vec![display_mode(candidate_mode)],Instant::now())
+            .map_err(|error|format!("refresh preview admission: {error:?}"))?)
+    }else{None};
     let work=(||->Result<_,Box<dyn Error>> {
         let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:before,owned_framebuffer:candidate},
             candidate_mode,&mut guard)?;
         guard()?;
         let active=read_live(candidate,candidate_mode)?;
+        let visible_at=Instant::now();
+        let expiry=if let Some(preview)=preview.as_mut() {
+            if !preview.observe(&MultiOutputFlipReceipt{connector:active.connector,crtc:active.crtc,
+                framebuffer:candidate,generation:1,vblank},preview_epoch,visible_at) {
+                return Err("refresh candidate KMS receipt did not establish the active timing".into());
+            }
+            let PreviewState::AwaitingConfirmation(deadline)=preview.verify_scanout(
+                vec![display_mode(candidate_mode)],preview_epoch,visible_at)
+                .map_err(|error|format!("refresh candidate readback: {error:?}"))? else {
+                return Err("refresh candidate did not start its exact confirmation window".into());
+            };
+            println!("MELANIA_NATIVE_REFRESH_WINDOW_STARTED connector={} crtc={} encoder={} fb={} candidate_millihz=60004 timeout_ms=50000",
+                u32::from(active.connector),u32::from(active.crtc),u32::from(active.original_encoder),u32::from(candidate));
+            Some(deadline)
+        }else{None};
         println!("MELANIA_NATIVE_RETAINED_MODE_APPLIED=1024x768 fb={} vblank={vblank}",u32::from(candidate));
         // The second slot is still off screen. This is a new GPU render
         // (including finish and both window pixel checks) after modesetting,
@@ -3332,6 +3393,35 @@ fn qemu_roundtrip_retained_mode_frame(
             })?;
         if acknowledged!=epoch {return Err("candidate callback observed in another epoch".into());}
         println!("MELANIA_NATIVE_CANDIDATE_CALLBACK_LIVE_CONFIRMED=true");
+        if let (Some(preview),Some(deadline))=(preview.as_mut(),expiry) {
+            if Instant::now()>=deadline {
+                return Err("refresh client callback did not complete during the candidate window".into());
+            }
+            loop {
+                guard()?;
+                read_live(repaint,candidate_mode)?;
+                let now=Instant::now();
+                match preview.tick(preview_epoch,now) {
+                    PreviewState::RestoreRequired if now>=deadline=>break,
+                    PreviewState::AwaitingConfirmation(_) => {},
+                    _=>return Err("refresh lost its original preview epoch before expiry".into()),
+                }
+                let (obs,proof)=std::sync::mpsc::sync_channel(1);
+                notices.try_send(ModeTransitionNotice::HoldingRefresh{
+                    epoch,visible:snapshot(repainted,candidate_mode),observed:obs,
+                }).map_err(|_|"missing exact retained refresh liveness lane")?;
+                if receive_gpu_update_guarded(&proof,
+                    Instant::now()+Duration::from_secs(2),||guard().map_err(std::io::Error::other))?!=epoch {
+                    return Err("refresh liveness returned a different presentation epoch".into());
+                }
+                let remaining=deadline.saturating_duration_since(Instant::now());
+                // Drive the real monotonic policy while existing Wayland
+                // dispatch continues on its own thread; no synthetic expiry.
+                std::thread::park_timeout(remaining.min(
+                    crate::native_persistent_frame_receive::IDLE_OWNERSHIP_POLL));
+            }
+            println!("MELANIA_NATIVE_REFRESH_TYPED_EXPIRY_MS={}",visible_at.elapsed().as_millis());
+        }
         // Restore the original geometry without briefly redisplaying the
         // older B pixels. Prove the original non-front BO before using it.
         guard()?;
@@ -3342,11 +3432,27 @@ fn qemu_roundtrip_retained_mode_frame(
             u32::from(restore_fb),u32::from(before.original_fb));
         guard()?;
         read_live(repaint,candidate_mode)?;
+        if let Some(preview)=preview.as_mut() {
+            preview.begin_restore(2,preview_epoch,Instant::now())
+                .map_err(|error|format!("refresh preview rollback admission: {error:?}"))?;
+        }
         let vblank=atomic::apply_qemu_mode(card,ActiveTarget{route:repainted,owned_framebuffer:restore_fb},
             before_mode,&mut guard)?;
         guard()?;
         let restored=read_live(restore_fb,before_mode)?;
-        println!("MELANIA_NATIVE_RETAINED_MODE_RESTORED=1280x800 fb={} vblank={vblank}",u32::from(restore_fb));
+        if let Some(preview)=preview.as_mut() {
+            let at=Instant::now();
+            if !preview.observe(&MultiOutputFlipReceipt{connector:restored.connector,crtc:restored.crtc,
+                framebuffer:restore_fb,generation:2,vblank},preview_epoch,at) ||
+                preview.verify_scanout(vec![display_mode(before_mode)],preview_epoch,at)!=Ok(PreviewState::Restored) {
+                return Err("retained refresh did not verify its exact original kernel timing".into());
+            }
+            println!("MELANIA_NATIVE_REFRESH_RESTORED connector={} crtc={} encoder={} fb={} refresh_millihz=74993 vblank={} elapsed_ms={}",
+                u32::from(restored.connector),u32::from(restored.crtc),u32::from(restored.original_encoder),
+                u32::from(restore_fb),vblank,at.duration_since(visible_at).as_millis());
+        }
+        println!("MELANIA_NATIVE_RETAINED_MODE_RESTORED={}x{} fb={} vblank={vblank}",
+            before_mode.size().0,before_mode.size().1,u32::from(restore_fb));
         Ok((ModeRoundtripReceipt{epoch,before:snapshot(before,before_mode),
             applied:snapshot(active,candidate_mode),continued:snapshot(continued,candidate_mode),
             repainted:snapshot(repainted,candidate_mode),restored:snapshot(restored,before_mode)},fresh,image))

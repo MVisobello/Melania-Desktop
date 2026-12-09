@@ -58,6 +58,9 @@ struct Client {
     output_mode_received:bool,
     current_refresh_millihz:Option<i32>,
     live_mode_client_shm:bool,
+    refresh_expiry:bool,
+    refresh_boot_seen:bool,
+    refresh_global:Option<u32>,
     live_mode_buffer_released:bool,
     live_mode_frame_done:bool,
     live_mode_current:Option<(i32,i32,i32)>,
@@ -111,6 +114,9 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
     fn event(state:&mut Self,registry:&wl_registry::WlRegistry,
              event:wl_registry::Event,_:&(),_:&Connection,qh:&QueueHandle<Self>) {
         if let wl_registry::Event::GlobalRemove{name}=event {
+            if state.refresh_expiry && state.refresh_global==Some(name) {
+                state.live_mode_error=true;
+            }
             if state.preview_withdrawal &&
                 state.original_output_names.iter().any(|(id,_)|*id==name) {
                 let retired=state.original_membership_outputs[1].as_ref().is_some_and(|right|
@@ -131,6 +137,10 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "xdg_wm_base"=>state.wm=Some(registry.bind(name,version.min(3),qh,())),
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
                 "wl_output"=>{
+                    if state.refresh_expiry && (version<2 || state.refresh_global.replace(name).is_some()) {
+                        state.live_mode_error=true;
+                        return;
+                    }
                     let output:wl_output::WlOutput=registry.bind(name,version.min(3),qh,());
                     if state.preview_withdrawal {
                         if state.original_output_names.len()>=2 ||
@@ -505,6 +515,29 @@ impl Dispatch<wl_output::WlOutput,()> for Client {
                     }
                 }
                 if !state.live_mode_client_shm {return;}
+                if state.refresh_expiry {
+                    if state.output.as_ref()!=Some(output) {
+                        state.live_mode_error=true;
+                        return;
+                    }
+                    match state.live_mode_current.take() {
+                        Some((1024,768,74993)) if state.live_mode_phase==0 && !state.refresh_boot_seen=>{
+                            state.refresh_boot_seen=true;
+                            println!("MELANIA_QEMU_WL_OUTPUT_REFRESH_BASELINE=74993 proxy={}",output.id().protocol_id());
+                        }
+                        Some((1024,768,60004)) if state.live_mode_phase==0 && state.refresh_boot_seen=>{
+                            state.live_mode_phase=1;
+                            println!("MELANIA_QEMU_WL_OUTPUT_REFRESH_CANDIDATE=60004 proxy={}",output.id().protocol_id());
+                        }
+                        Some((1024,768,74993)) if state.live_mode_phase==1 && state.live_mode_frame_done=>{
+                            state.live_mode_phase=2;
+                            println!("MELANIA_QEMU_WL_OUTPUT_REFRESH_RESTORED=74993 proxy={}",output.id().protocol_id());
+                        }
+                        None=>{},
+                        _=>state.live_mode_error=true,
+                    }
+                    return;
+                }
                 match state.live_mode_current.take() {
                     Some((1024,768,refresh)) if state.live_mode_phase==0=>{
                         state.live_mode_phase=1;
@@ -673,9 +706,12 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("1024x768") if direct_shm_only=>true,
         _=>return Err("unexpected alternate SHM fixture".into()),
     };
-    state.live_mode_client_shm=match std::env::var("MELANIA_QEMU_LIVE_MODE_CLIENT_SHM").as_deref() {
+    let retained_flag=std::env::var("MELANIA_QEMU_LIVE_MODE_CLIENT_SHM");
+    state.refresh_expiry=retained_flag.as_deref()==Ok("REFRESH_EXPIRY_DISPOSABLE_QEMU");
+    state.live_mode_client_shm=match retained_flag.as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if direct_shm_only && !state.alternate_output=>true,
+        Ok("REFRESH_EXPIRY_DISPOSABLE_QEMU") if direct_shm_only && state.alternate_output && !state.multihead_shm=>true,
         _=>return Err("invalid live candidate SHM client fixture".into()),
     };
     state.fractional_probe=match std::env::var("MELANIA_QEMU_EXPECT_SHM_FRACTIONAL").as_deref() {
@@ -1266,7 +1302,9 @@ fn main()->Result<(),Box<dyn Error>> {
         surface.attach(Some(&buffer),0,0);
         surface.damage_buffer(0,0,client_w as i32,client_h as i32);
         surface.commit();
-        let deadline=Instant::now()+Duration::from_secs(10);
+        // Observe the explicit expiry on parked B2 only. The worker's
+        // typed physical deadline is unchanged at 50 seconds.
+        let deadline=Instant::now()+Duration::from_secs(if state.refresh_expiry && index==2 {58}else{10});
         while !state.buffer_released || state.frame_done_count<index ||
             (live_candidate.is_some() && !state.live_mode_buffer_released) {
             queue.roundtrip(&mut state)?;
