@@ -163,6 +163,11 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true
     focused=$proof ;;
+  pci-disappearance)
+    guest_arg=--pci-disappearance-only
+    vm_timeout=1400
+    proof=MELANIA_QEMU_PCI_DISAPPEARANCE_TERMINAL_PASS=true
+    focused=$proof ;;
   dual-output)
     guest_arg=--dual-output-only
     # Host budget includes cloud provisioning, three separate preview
@@ -198,6 +203,12 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   payload+=("melania-auth-resize-client=$resize_client")
 fi
 extra_packages=''
+guest_runner="$root/scripts/melania-qemu-native-guest.sh"
+guest_gdb="  - gdb"
+if [[ "$guest_arg" == --pci-disappearance-only ]]; then
+  guest_runner="$root/scripts/melania-qemu-pci-disappearance-guest.sh"
+  guest_gdb="  - strace"
+fi
 if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
   [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
@@ -228,7 +239,7 @@ qemu-img resize -q overlay.qcow2 +4G
 genisoimage -quiet -R -J -V MELANIA_BIN -o payload.iso -graft-points \
   "${payload[@]}"
 printf '%s\n' 'instance-id: melania-direct-gpu-focused' 'local-hostname: melania-native-qemu' > meta-data
-encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
+encoded="$(base64 -w0 "$guest_runner")"
 cat > user-data <<EOF
 #cloud-config
 growpart:
@@ -250,7 +261,7 @@ packages:
   - libwayland-client0
   - libwayland-server0
   - libdisplay-info1
-  - gdb
+$guest_gdb
 $extra_packages
 write_files:
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
@@ -265,7 +276,13 @@ serial="$report/serial.log"
 : > "$serial"
 drag_pid=''
 observer_log="$report/qmp-retained-drag.log"
-if [[ "$guest_arg" == --retained-gpu-only ]]; then
+if [[ "$guest_arg" == --pci-disappearance-only ]]; then
+  observer_log="$report/qmp-pci-disappearance.log"
+  python3 "$root/scripts/check-qemu-pci-disappearance.py" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --barrier "$work/pci-proof.sock" \
+    --report "$report" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+  drag_pid=$!
+elif [[ "$guest_arg" == --retained-gpu-only ]]; then
   python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persistent-dma-resize-only ]]; then
@@ -316,12 +333,20 @@ if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
 elif [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
+pci_proof=()
+if [[ "$guest_arg" == --pci-disappearance-only ]]; then
+  display_device=(-vga none -device virtio-vga,id=melania-pci-gpu,bus=pcie.0,addr=0x5,max_outputs=1)
+  pci_proof=(-device virtio-serial-pci,id=pci-proof-bus
+    -chardev "socket,id=pci-proof,path=$work/pci-proof.sock,server=on,wait=off"
+    -device virtserialport,bus=pci-proof-bus.0,chardev=pci-proof,name=org.melania.qemu.pci-disappearance)
+fi
 set +e
 timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -display none "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/melania-qmp.sock,server=on,wait=off" \
+  "${pci_proof[@]}" \
   -device qemu-xhci,id=melania-usb \
   -device usb-kbd,bus=melania-usb.0 -device usb-tablet,bus=melania-usb.0 \
   -device virtio-scsi-pci,id=scsi \
@@ -334,6 +359,9 @@ drag_status=0
 if [[ -n "$drag_pid" ]]; then wait "$drag_pid"; drag_status=$?; fi
 set -e
 if [[ "$drag_status" != 0 ]]; then cat "$observer_log" "$serial"; exit 1; fi
+if [[ "$guest_arg" == --pci-disappearance-only ]]; then
+  grep -Fqx 'MELANIA_QEMU_PCI_DISAPPEARANCE_QMP_RASTER_VERIFIED=true' "$observer_log"
+fi
 if [[ "$guest_arg" == --dual-output-only ]]; then
   grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_QMP_NO_CLICK_PASS=true' "$observer_log"
 fi

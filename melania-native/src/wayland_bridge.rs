@@ -8283,6 +8283,16 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             // shared libinput context actually closes the revoked seat's
             // input stream. No resume until a fresh DRM/GBM acquisition.
             udev_input_context.suspend();
+            if std::env::var("MELANIA_QEMU_PCI_DISAPPEARANCE_PROBE").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+                std::env::var("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+                state.native_presentation_guard.permanently_revoked() &&
+                !state.lifecycle.seat_active() && state.continuous_inflight.is_none() &&
+                state.continuous_presentation_token.is_none() && state.continuous_worker.is_none() &&
+                state.client_dmabuf_global.is_none() && state.client_dmabuf_imports.is_empty() &&
+                state.explicit_acquires.is_empty() && state.explicit_syncobj.is_none() &&
+                state.native_x11_clipboard_offer.is_none() && state.native_wayland_clipboard.is_none() {
+                eprintln!("MELANIA_NATIVE_PCI_LOSS_SCOPES_REVOKED=true");
+            }
             eprintln!("MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED={reason:?}");
             if canceled_drain {
                 println!("MELANIA_NATIVE_DRM_CHANGE_CANCELED_DRAIN=true");

@@ -1,0 +1,44 @@
+name: Melania disposable virtual PCI GPU disappearance
+on:
+  push:
+    branches: [probe/graphics-pci-disappearance/ec4172bf]
+    paths:
+      - melania-native/src/wayland_bridge.rs
+      - scripts/melania-qemu-pci-disappearance-guest.sh
+      - scripts/run-qemu-direct-gpu-focused.sh
+      - scripts/check-qemu-pci-disappearance.py
+      - .github/workflows/qemu-native-pci-disappearance.yml
+permissions:
+  contents: read
+jobs:
+  focused-disappearance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check gates and build the actual native worker and original client
+        run: |
+          set -euo pipefail
+          bash -n scripts/melania-qemu-pci-disappearance-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+          cargo generate-lockfile
+          cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client
+      - name: Disposable QEMU diagnostic through the supported focused runner
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_FOCUSED_MODE: pci-disappearance
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-native-pci-disappearance
+        run: bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-pci-disappearance-exact
+          path: reports/qemu-native-pci-disappearance/
+          if-no-files-found: warn
