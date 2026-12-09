@@ -137,7 +137,23 @@ assert not any("CONTINUOUS_FRAME_ACKED=" in l or "CONTINUOUS_KMS_ACK=" in l or
                for l in server)
 assert not any("CLIENT_ACKED=" in line for line in client)
 [held]=[i for i,line in enumerate(trace) if 'write(1' in line and "MELANIA_RUST_KMS_REVOCATION_ACK_HELD=true" in line]
-assert any("ioctl(" in line and "DRM_IOCTL_MODE_PAGE_FLIP" in line and "/dev/dri/card0" in line for line in trace[:held])
+# Frame 1 is the initial modeset in this CPU presenter, not a page flip.
+# Demand the same exact live primary FD and worker thread for the successful
+# SETCRTC and following GETCRTC before the held callback. The bridge's
+# independent route/FB receipt above proves what the driver read back.
+def initial_modeset_and_readback(lines):
+    live_primary_ok=re.compile(
+        r"^(\d+)\s+\d+\.\d+ ioctl\((\d+)</dev/dri/card0<char 226:0>>, "
+        r"DRM_IOCTL_MODE_(SETCRTC|GETCRTC), .+\) = 0$")
+    calls=[(i, m[1], m[2], m[3]) for i,line in enumerate(lines)
+           if (m:=live_primary_ok.fullmatch(line))]
+    sets=[(i,tid,fd) for i,tid,fd,call in calls if call=="SETCRTC"]
+    if len(sets)!=1:
+        return False
+    start,owner,descriptor=sets[0]
+    return any(i>start and (tid,fd,call)==(owner,descriptor,"GETCRTC")
+               for i,tid,fd,call in calls)
+assert initial_modeset_and_readback(trace[:held])
 assert any("ioctl(" in line and ("DRM_IOCTL_AUTH_MAGIC" in line or "DRM_IOCTL_MODE_GET" in line)
            and "/dev/dri/card0" in line for line in trace[held:])
 # Kernel detects the disappearing node via query, but no stale write is
