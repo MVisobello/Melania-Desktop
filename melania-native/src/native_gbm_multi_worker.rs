@@ -54,6 +54,8 @@ pub struct QemuLiveModeNotice {
     pub restored:bool,
     pub kept:bool,
     pub rearm_after_keep:bool,
+    /// Kernel roundtrip's original monotonic deadline; candidate only.
+    pub preview_deadline:Option<Instant>,
     pub outputs:Vec<QemuVerifiedOutput>,
     pub viewport:GpuViewport,
     pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
@@ -64,7 +66,8 @@ pub enum QemuLiveModeEvent {
     Withdrawal(QemuLiveWithdrawalNotice),
 }
 pub type QemuLiveModeLane=(crate::native_presentation_guard::PresentationToken,
-    std::sync::mpsc::SyncSender<QemuLiveModeEvent>);
+    std::sync::mpsc::SyncSender<QemuLiveModeEvent>,
+    Option<std::sync::Arc<crate::qemu_preview_decision::SharedPreviewDecision>>);
 
 /// The event-loop verifies this exact picture against its *borrowed* DRM
 /// primary FD. It is not a request from a Wayland client or Settings, does
@@ -148,6 +151,7 @@ fn publish_live_mode(
     layout:&crate::output_scale::ScaledDesktopLayout,
     labels:&[(u32,crate::outputs::ExactModeKey)],viewport:GpuViewport,
     scene:&RecoverableLogicalScene,half:Option<SoftwareRotationHead>,restored:bool,kept:bool,rearm_after_keep:bool,
+    preview_deadline:Option<Instant>,
 )->Result<(),Box<dyn Error>> {
     receipt.verify_layout(layout,labels)?;
     let outputs=layout.projections().iter().map(|mapping|{
@@ -161,7 +165,7 @@ fn publish_live_mode(
     let rects=scene.windows().iter().map(|window|(window.id,window.rect)).collect();
     let (observed,ack)=std::sync::mpsc::sync_channel(1);
     lane.1.try_send(QemuLiveModeEvent::Preview(QemuLiveModeNotice{
-        epoch:lane.0,catalog_revision,restored,kept,rearm_after_keep,outputs,viewport,rects,observed}))
+        epoch:lane.0,catalog_revision,restored,kept,rearm_after_keep,preview_deadline,outputs,viewport,rects,observed}))
         .map_err(|_|"live Wayland mode notice lane is full or closed")?;
     ack.recv_timeout(Duration::from_secs(2))?;
     Ok(())
@@ -1249,7 +1253,7 @@ fn preflight_qemu_live_scene<'card>(
             scanout_change,
             &mut guard,|lease,verify_fronts,deadline,receipt|{
                 lease()?;
-                publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&candidate,candidate_half,false,false,false)?;
+                publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&candidate,candidate_half,false,false,false,Some(deadline))?;
                 lease()?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_COHORT=true");
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_SWAPCHAIN_SLOTS={slots_per_head}");
@@ -1268,7 +1272,7 @@ fn preflight_qemu_live_scene<'card>(
                         let boundary=phase==FrameReadPhase::Boundary;
                         verify_fronts(&fronts,boundary).map_err(|error|io::Error::other(error.to_string()))?;
                         if boundary {
-                            preview_socket.pump_live_status(generation,deadline,candidate_frames>=2,&requested)?;
+                            preview_socket.pump_live_status(generation,deadline,candidate_frames>=2,&requested,lane.2.as_deref())?;
                         }
                         Ok(())
                     })? else {break;};
@@ -1379,7 +1383,7 @@ fn preflight_qemu_live_scene<'card>(
                     if !adopted.verify_quiescent_topology()? || !adopted.dirty_outputs().is_empty() {
                         return Err("kept dispatcher did not finish its initialization repaint".into());
                     }
-                    publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&updated,candidate_half,false,true,rearm_after_keep)?;
+                    publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&updated,candidate_half,false,true,rearm_after_keep,None)?;
                     lease()?;
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEXTURES_REUSED=2");
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_ADOPTED_CRTCS=2");
@@ -1398,7 +1402,7 @@ fn preflight_qemu_live_scene<'card>(
                 };
                 Ok((fronts,reason))
             },|receipt|{
-                publish_live_mode(lane,generation,receipt,current,&original_labels,original_viewport,live,half,true,false,false)?;
+                publish_live_mode(lane,generation,receipt,current,&original_labels,original_viewport,live,half,true,false,false,None)?;
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORE_COHORT=true");
                 Ok(())
             }) {
@@ -2230,7 +2234,7 @@ fn run_active_multi_shm(
                 &card,&mut stream,&gpu,kept.viewport,&kept.slots,kept.deadline,&mut guard,||{
                     if let Some(admission)=admission.as_mut() {return admission.poll(eligible);}
                     kept.endpoint.as_mut().ok_or_else(||io::Error::other("missing kept endpoint"))?
-                        .pump_live_status(kept.revision,kept.deadline,false,&choice)?;
+                        .pump_live_status(kept.revision,kept.deadline,false,&choice,None)?;
                     Ok(None)
                 },&mut kept.draw)?;
             let KeptFrameBoundary::Control(command)=stopped else {break;};

@@ -51,6 +51,7 @@ pub mod rollback_audit;
 pub mod framebuffer_lease;
 pub mod input_registry;
 pub mod native_presentation_guard;
+pub mod qemu_preview_decision;
 #[path = "../auth/supervisor.rs"]
 pub mod native_wake_auth;
 pub mod native_system_sleep;

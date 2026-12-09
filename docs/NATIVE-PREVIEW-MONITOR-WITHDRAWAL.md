@@ -29,3 +29,19 @@ and preserves the departing head’s scale and timing until withdrawal. It
 does not enable general mixed-density mode switching. Arbitrary physical
 hotplug, seat changes, a rotated or high-density survivor, reconnect,
 and real-driver recovery are not certified by these tests.
+
+The separate `preview-udev-survivor` probe checks the order of a driver
+change event and the independently proved connector loss. It first delivers
+one udev `Changed` to the exact enrolled virtual GPU while both heads are
+still active. The old preview's Keep must be rejected before the guest
+disconnects Virtual-2. During that gap ordinary input and scene commits
+do not advance. A new presentation scope opens only after the compositor
+independently reads the exact surviving scanout on its original DRM file,
+before the earlier of the original preview deadline or eight seconds.
+Both original roles must present again, and the original console must
+return at shutdown.
+
+This is a deliberately bounded event-first QEMU test at 100%. A notification
+by itself never proves a disconnect. The default case, an ambiguous event
+that never gains independent proof, a repeated change, a different
+device, and a lost seat retain the fail-closed behavior.

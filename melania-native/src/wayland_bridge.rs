@@ -6707,10 +6707,50 @@ type LiveMultiModeNotice=melania_native::native_gbm_scanout::QemuLiveModeNotice;
 type LiveMultiModeEvent=melania_native::native_gbm_scanout::QemuLiveModeEvent;
 type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeEvent>;
 
+use melania_native::native_presentation_guard::{QemuPreviewTopologyFence,QemuPreviewTopologyKey};
+use melania_native::qemu_preview_decision::{HotplugAdmission,PreviewFingerprint,SharedPreviewDecision};
+type LocalUdevPreview=std::rc::Rc<std::cell::RefCell<UdevPreviewScope>>;
+
+#[derive(Default)]
+struct UdevPreviewScope {
+    armed:Option<(PreviewFingerprint,PresentationToken)>,
+    pending:Option<(QemuPreviewTopologyKey,Instant,QemuPreviewTopologyFence)>,
+}
+impl UdevPreviewScope {
+    fn admit_change(&mut self,gate:&SharedPreviewDecision,device:u64,state:&mut BridgeState)->bool {
+        let Some((key,before))=self.armed.take() else {gate.close();return false;};
+        let now=Instant::now();
+        let seat=state.lifecycle.seat_active();
+        let quiet=state.native_presentation_guard.ticket(seat)==Some(before) &&
+            !state.persistent_stop_pending() && !state.gpu_watch.revoked() &&
+            state.continuous_frame_count==10 && state.frame_callback_count==10 &&
+            state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
+            state.continuous_presentation_token.is_none() &&
+            state.continuous_client_ledger.waiting_len()==0 &&
+            state.direct_gpu_clients.is_idle() && state.direct_gpu_pending.is_none() &&
+            state.direct_gpu_shm_waiting.is_empty() && state.direct_gpu_shm_inflight.is_none() &&
+            state.direct_gpu_removal_queue.is_empty() && state.direct_gpu_removal_inflight.is_none() &&
+            state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
+            state.direct_gpu_visibility_inflight.is_none() && state.explicit_acquires.is_empty() &&
+            state.window_interaction.active_key().is_none() && state.pointer_buttons_held.is_empty() &&
+            vt_live_shm_roles(state,2,true).is_ok();
+        let HotplugAdmission::Check(expected,deadline)=gate.device_changed(device,quiet,now) else {return false;};
+        if expected!=key {gate.close();return false;}
+        let key=QemuPreviewTopologyKey{catalog_revision:key.catalog,survivor:key.survivor,removed:key.departing};
+        let Ok(fence)=state.native_presentation_guard.begin_qemu_preview_withdrawal_before(
+            before,seat,key,now,Some(deadline),
+        ) else {gate.close();return false;};
+        self.pending=Some((key,deadline,fence));
+        println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_UDEV_QUARANTINED device={device} revision={}",key.catalog_revision);
+        true
+    }
+}
+
 fn stage_embedded_multi_shm(
     owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_bound_input:bool,
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<melania_native::retained_gpu_layout::SharedShmRecovery>,
+    preview_decision:Option<Arc<SharedPreviewDecision>>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
     // Only the disposable protected fresh-import lane gets more TCG
     // startup time. The presenter still owes both real DRM receipts.
@@ -6729,7 +6769,7 @@ fn stage_embedded_multi_shm(
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,||
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx,preview_decision),retirement,retained_sleep,||
             melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|()))
             .map_err(EmbeddedKmsFailure::from_error)
@@ -7018,6 +7058,7 @@ struct SavedLiveWaylandMode {
     scene:RetainedGpuLayout,
     roles:Vec<WlSurface>,
     candidate:Vec<LiveWaylandOutput>,
+    deadline:Instant,
 }
 
 #[derive(Default)]
@@ -7033,7 +7074,7 @@ struct LiveMultiModeBridge {
 impl LiveMultiModeBridge {
     fn apply_withdrawal(&mut self,state:&mut BridgeState,
         notice:&melania_native::native_gbm_scanout::QemuLiveWithdrawalNotice,
-        owner:&OwnedSeatCard,
+        owner:&OwnedSeatCard,early:Option<(QemuPreviewTopologyFence,&SharedPreviewDecision)>,
     )->Result<(),Box<dyn Error>> {
         use melania_native::native_mode_preview::OutputOrientation;
         use melania_native::output_scale::ScanoutProjection;
@@ -7043,7 +7084,7 @@ impl LiveMultiModeBridge {
         if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
             !self.revision.accepts(key.catalog_revision,true,false) || self.base.len()!=2 ||
             self.globals.len()!=2 || self.half_turn_connector.is_some() || self.portrait_connector.is_some() ||
-            state.native_presentation_guard.ticket(seat_active)!=Some(notice.before) ||
+            (early.is_none() && state.native_presentation_guard.ticket(seat_active)!=Some(notice.before)) ||
             state.continuous_inflight.is_some() || state.continuous_presentation_token.is_some() ||
             state.direct_gpu_pending.is_some() || state.window_interaction.active_key().is_some() ||
             !state.pointer_buttons_held.is_empty() || state.known_window_surfaces.live_count()!=2 ||
@@ -7091,12 +7132,24 @@ impl LiveMultiModeBridge {
         // conditional on exact borrowed-FD readback, not a purported VT
         // reacquisition or blindly trusting an asynchronous udev event.
         let now=Instant::now();
-        let fence=state.native_presentation_guard.begin_qemu_preview_withdrawal(notice.before,seat_active,key,now)
-            .map_err(|e|format!("preview topology fence: {e:?}"))?;
-        let verified=owner.live_fd().and_then(|fd|notice.verify_live_scanout(fd.as_fd()).map_err(|e|e.to_string()));
-        state.native_presentation_guard.finish_qemu_preview_withdrawal(
-            fence,notice.proof,state.lifecycle.seat_active(),Instant::now(),|_|verified.is_ok())
-            .map_err(|e|format!("preview topology verification: {e:?}; {verified:?}"))?;
+        let (fence,decision)=if let Some((fence,decision))=early {(fence,Some(decision))}
+        else {(state.native_presentation_guard.begin_qemu_preview_withdrawal_before(
+            notice.before,seat_active,key,now,Some(saved.deadline))
+            .map_err(|e|format!("preview topology fence: {e:?}"))?,None)};
+        let mut verified=None;
+        let result=state.native_presentation_guard.finish_qemu_preview_withdrawal(
+            fence,notice.proof,state.lifecycle.seat_active(),Instant::now(),|_|{
+                let readback=owner.live_fd()
+                    .and_then(|fd|notice.verify_live_scanout(fd.as_fd()).map_err(|e|e.to_string()));
+                let completed=Instant::now();
+                let ok=readback.is_ok() && decision.is_none_or(|gate|gate.finish_readback(
+                    PreviewFingerprint{device:owner.identity().rdev(),catalog:key.catalog_revision,
+                        survivor:key.survivor,departing:key.removed},completed,true));
+                if !ok {if let Some(gate)=decision {gate.close();}}
+                verified=Some(readback);
+                (ok,completed)
+            });
+        result.map_err(|e|format!("preview topology verification: {e:?}; {verified:?}"))?;
         let (width,height)=notice.viewport.size();
         if !state.window_interaction.resize_output(width,height) {
             return Err("cannot update input viewport for sole survivor".into());
@@ -7120,6 +7173,11 @@ impl LiveMultiModeBridge {
     }
 
     fn apply(&mut self,state:&mut BridgeState,notice:&LiveMultiModeNotice)->Result<(),Box<dyn Error>> {
+        let candidate_deadline=match (notice.restored || notice.kept,notice.preview_deadline) {
+            (false,Some(deadline)) if Instant::now()<deadline=>Some(deadline),
+            (true,None)=>None,
+            _=>return Err("live Wayland mode notice has a missing, expired or unexpected deadline".into()),
+        };
         if !self.revision.accepts(notice.catalog_revision,notice.restored,notice.kept) ||
             (notice.rearm_after_keep && !notice.kept) ||
             (notice.restored || notice.kept)!=self.saved.is_some() ||
@@ -7246,7 +7304,7 @@ impl LiveMultiModeBridge {
         state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
         if notice.restored {self.saved.take();}
         else {self.saved=Some(SavedLiveWaylandMode{outputs:before,scene:before_scene,roles,
-            candidate:notice.outputs.clone()});}
+            candidate:notice.outputs.clone(),deadline:candidate_deadline.expect("validated candidate deadline")});}
         self.revision.record_verified(notice.catalog_revision,notice.restored,false);
         for (output,mode,location,transform) in updates {
             let changed_transform=(output.current_transform()!=transform).then_some(transform);
@@ -8053,6 +8111,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             state.tile_swap_keys.reset();
         }
     })?;
+    let preview_decision=match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_UDEV_RECOVER").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()
+            ==Ok("YES_DISPOSABLE_QEMU")=>Some(Arc::new(SharedPreviewDecision::new())),
+        _=>return Err("udev survivor re-probe requires the isolated disposable preview fixture".into()),
+    };
+    let preview_udev:LocalUdevPreview=Default::default();
+    let udev_scope=preview_udev.clone();
+    let udev_decision=preview_decision.clone();
     events.handle().insert_source(udev,move |event,_,state|{
         // Do not trust an old framebuffer, CRTC route or GBM handle after
         // any real udev GPU topology change. This bridge cannot re-acquire
@@ -8065,9 +8132,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             UdevEvent::Removed{device_id}=>DeviceChange::Removed{
                 id:*device_id as u64},
         };
+        if let Some(gate)=udev_decision.as_deref() {
+            if let DeviceChange::Changed{id}=change {
+                if udev_scope.borrow_mut().admit_change(gate,id,state) {
+                    state.lifecycle.on_udev(event);
+                    return;
+                }
+            }
+        }
         let reason=state.gpu_watch.observe(&change);
         state.lifecycle.on_udev(event);
         if let Some(reason)=reason {
+            if let Some(gate)=udev_decision.as_deref() {gate.close();}
             if state.prepared_vt!=PreparedVt::Off {
                 state.prepared_vt=PreparedVt::Failed;
             }
@@ -8514,6 +8590,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if multihead_shm && !xwayland_multihead=>true,
         _=>return Err("bound absolute input requires the isolated direct two-head SHM backend".into()),
     };
+    if preview_decision.is_some() &&
+        (!multihead_shm || xwayland_multihead || qemu_system_sleep || bound_absolute) {
+        return Err("udev survivor re-probe cannot share a session or another QEMU fixture".into());
+    }
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
@@ -8605,7 +8685,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 Some(QemuSleepRestoreProof{original,receipt})
             } else {None};
             let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute,retirement,
-                qemu_dual_retained_sleep.then(||recovery.clone()))?;
+                qemu_dual_retained_sleep.then(||recovery.clone()),preview_decision.clone())?;
             multi_mode_rx=Some(modes);
             state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
             multi_head_ready=Some(ready);
@@ -8912,6 +8992,41 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             Duration::from_millis(250)
         } else {Duration::from_millis(12)};
         events.dispatch(Some(wait),&mut state)?;
+        if let Some(gate)=preview_decision.as_deref() {
+            let mut scope=preview_udev.borrow_mut();
+            if let Some((expected,until,_))=scope.pending.as_ref() {
+                if !session.is_active() || !state.lifecycle.seat_active() || state.gpu_watch.revoked() ||
+                    Instant::now()>=*until {
+                    gate.close();
+                    state.native_presentation_guard.revoke();
+                    return Err("unconfirmed preview topology changed or expired".into());
+                }
+                let rx=multi_mode_rx.as_ref().ok_or("quarantined preview lost its worker lane")?;
+                match rx.try_recv() {
+                    Ok(LiveMultiModeEvent::Withdrawal(notice)) if &notice.key==expected=>{
+                        let (_,_,fence)=scope.pending.take().expect("checked pending quarantine");
+                        let owner=integrated_drm.as_ref().ok_or("quarantined preview lost its live card")?;
+                        multi_mode_bridge.apply_withdrawal(&mut state,&notice,owner,Some((fence,gate)))?;
+                        display.flush_clients()?;
+                        notice.observed.try_send(()).map_err(|_|"expired quarantined survivor acknowledgement")?;
+                        println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_UDEV_VERIFIED=true");
+                        continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>{
+                        // The normal socket remains readable while deliberately
+                        // closed to new commits. Avoid an idle spin during this
+                        // short, bounded quarantine.
+                        std::thread::park_timeout(Duration::from_millis(8));
+                        continue;
+                    }
+                    _=>{
+                        gate.close();
+                        state.native_presentation_guard.revoke();
+                        return Err("unexpected worker response while preview topology was unconfirmed".into());
+                    }
+                }
+            }
+        }
         if qemu_system_sleep {
             use calloop::channel::Event::{Closed,Msg};
             let mut queue=sleep_inbox.borrow_mut();
@@ -9479,6 +9594,37 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             match rx.try_recv() {
                 Ok(LiveMultiModeEvent::Preview(notice))=>{
                     multi_mode_bridge.apply(&mut state,&notice)?;
+                    if let Some(gate)=preview_decision.as_deref() {
+                        let mut scope=preview_udev.borrow_mut();
+                        let owner=integrated_drm.as_ref().ok_or("udev preview has no borrowed card")?;
+                        let now=Instant::now();
+                        if let Some(deadline)=notice.preview_deadline {
+                            let [first,second]=multi_mode_bridge.base.as_slice() else {
+                                return Err("udev preview requires exactly two original outputs".into());
+                            };
+                            // Scope only this QEMU cohort: preview a new
+                            // timing on the 100% left head, then recover its
+                            // original timing if the right is forcibly lost.
+                            if first.0.logical_x!=0 || second.0.logical_x<=0 || first.0.scale.numerator()!=120 ||
+                               !notice.outputs.iter().any(|(out,timing,orientation)|
+                                   out.id==first.0.id && *timing!=first.1 && *orientation==first.2) ||
+                               !notice.outputs.iter().any(|(out,timing,orientation)|
+                                   out.id==second.0.id && *timing==second.1 && *orientation==second.2) {
+                                return Err("udev preview requires the known two-head timing candidate".into());
+                            }
+                            let key=PreviewFingerprint{device:owner.identity().rdev(),catalog:notice.catalog_revision,
+                                survivor:first.0.id,departing:second.0.id};
+                            if scope.armed.is_some() || !gate.open(key,now,deadline) {
+                                return Err("failed to arm the exact udev preview catalog".into());
+                            }
+                            scope.armed=Some((key,notice.epoch));
+                        } else {
+                            let (key,_)=scope.armed.take().ok_or("udev preview settlement is not armed")?;
+                            if key.catalog!=notice.catalog_revision || !gate.finish_ordinary(key,now) {
+                                return Err("stale ordinary settlement during udev preview".into());
+                            }
+                        }
+                    }
                     display.flush_clients()?;
                     notice.observed.try_send(()).map_err(|_|"expired Wayland mode notice acknowledgement")?;
                 }
@@ -9487,7 +9633,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     // readback first. The retained repaint is NOT a frame
                     // callback for either original client surface.
                     let owner=integrated_drm.as_ref().ok_or("preview survivor has no original live card")?;
-                    multi_mode_bridge.apply_withdrawal(&mut state,&notice,owner)?;
+                    if let Some(gate)=preview_decision.as_deref() {
+                        gate.close();
+                        state.native_presentation_guard.revoke();
+                        return Err("udev diagnostic survivor arrived without the required event fence".into());
+                    }
+                    multi_mode_bridge.apply_withdrawal(&mut state,&notice,owner,None)?;
                     display.flush_clients()?;
                     notice.observed.try_send(()).map_err(|_|"expired Wayland survivor acknowledgement")?;
                 }
