@@ -14,6 +14,13 @@ case "$login_mode:$login_load" in
   *:finite|YES_DISPOSABLE_QEMU:persistent) ;;
   *) die 'Persistent login workload requires the disposable display-manager probe' ;;
 esac
+previous="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS:-}"
+previous_commit="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT:-}"
+if [[ -n "$previous" || -n "$previous_commit" ]]; then
+  [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:persistent &&
+     -n "$previous" && "$previous_commit" =~ ^[0-9a-f]{40}$ ]] ||
+    die 'Native package transition requires the persistent disposable display-manager probe'
+fi
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 deb="$(realpath -e "$1")"
@@ -28,6 +35,16 @@ dpkg --validate-version "$deb_version"
 [[ "$(dpkg-deb -f "$deb" Package)" == melania-native-diagnostic &&
    "$(dpkg-deb -f "$deb" Architecture)" == amd64 &&
    "$(dpkg-deb -f "$deb" Version)" == "$deb_version" ]] || die 'Wrong package'
+previous_version=
+if [[ -n "$previous" ]]; then
+  previous="$(realpath -e "$previous")"
+  [[ -f "$previous" && "$previous" != "$deb" && "$previous_commit" != "$source_sha" &&
+     "$(dpkg-deb -f "$previous" Package)" == melania-native-diagnostic &&
+     "$(dpkg-deb -f "$previous" Architecture)" == amd64 ]] || die 'Wrong previous diagnostic package'
+  previous_version="$(dpkg-deb -f "$previous" Version)"
+  dpkg --validate-version "$previous_version"
+  dpkg --compare-versions "$previous_version" lt "$deb_version" || die 'Previous version must be older'
+fi
 [[ "$(sha256sum < "$image" | cut -d' ' -f1)" == "$image_hash" ]] || die 'Cloud image checksum mismatch'
 mkdir -p "$7"
 report="$(realpath -e "$7")"
@@ -44,6 +61,12 @@ install -m 0444 "$root/scripts/qemu-native-diagnostic-package-guest.sh" payload/
 printf '%s\n' "$source_sha" > payload/expected-commit
 printf '%s\n' "$deb_version" > payload/expected-version
 files=(candidate.deb client guest.sh expected-commit expected-version)
+if [[ -n "$previous" ]]; then
+  cp "$previous" payload/previous.deb
+  printf '%s\n' "$previous_commit" > payload/previous-commit
+  printf '%s\n' "$previous_version" > payload/previous-version
+  files+=(previous.deb previous-commit previous-version)
+fi
 if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   install -m 0444 "$root/scripts/qemu-native-session-greeter.py" payload/login-greeter.py
   install -m 0444 "$root/scripts/qemu-native-login-guest.sh" payload/login-guest.sh
@@ -115,6 +138,17 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   if [[ "$login_load" == persistent ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true' "$normalized")" == 1 ]] ||
       die 'No authenticated persistent workload and quiet interval observed'
+  fi
+  if [[ -n "$previous" ]]; then
+    awk -v old="$previous_commit $previous_version" -v new="$source_sha $deb_version" '
+      $0=="MELANIA_QEMU_DM_ARCHIVE_BEFORE_VERIFIED=" old {before=NR; b++}
+      $0=="MELANIA_QEMU_DM_ARCHIVE_UPGRADE_VERIFIED=" new {upgrade=NR; u++}
+      /^MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true$/ {login=NR; l++}
+      $0=="MELANIA_QEMU_DM_ARCHIVE_DOWNGRADE_VERIFIED=" old {down=NR; d++}
+      /^MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true$/ {returned=NR; r++}
+      END {exit !(b==1 && u==1 && l==1 && d==1 && r==1 &&
+                  before<upgrade && upgrade<login && login<down && down<returned)}
+    ' "$normalized" || die 'No ordered authenticated native package upgrade and downgrade observed'
   fi
 fi
 for marker in "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" \

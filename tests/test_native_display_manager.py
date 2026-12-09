@@ -144,6 +144,42 @@ class AuthenticatedGuestContract(unittest.TestCase):
         self.assertIn('doc.get("pid")!=int(sys.argv[2])',source)
         self.assertIn('MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=" final_frame',source)
 
+    def test_previous_package_requires_complete_persistent_disposable_opt_in(self):
+        launcher=ROOT / "scripts/run-qemu-native-diagnostic-package.sh"
+        old={"MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS":"/nonexistent/previous.deb",
+             "MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT":"1"*40}
+        for options in ({}, {"MELANIA_QEMU_INSTALLED_NATIVE_LOGIN":"YES_DISPOSABLE_QEMU"},
+                        {"MELANIA_QEMU_INSTALLED_NATIVE_LOGIN":"YES_DISPOSABLE_QEMU",
+                         "MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD":"persistent",
+                         "MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT":""}):
+            with self.subTest(options=options):
+                result=subprocess.run(["bash",launcher],
+                    env={"PATH":"/usr/bin:/bin","MELANIA_QEMU_NATIVE_VM":"YES_DISPOSABLE_QEMU",**old,**options},
+                    capture_output=True,text=True,check=False)
+                self.assertEqual(result.returncode,78)
+                self.assertIn("requires the persistent disposable display-manager probe",result.stderr)
+
+    def test_transition_verifier_requires_exact_ordered_lifecycle_observations(self):
+        host=(ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        start=host.index("      $0==\"MELANIA_QEMU_DM_ARCHIVE_BEFORE_VERIFIED=")
+        end=host.index("    ' \"$normalized\"",start)
+        validator=host[start:end]
+        old=f"{'1'*40} 0.1~vm1"
+        new=f"{'2'*40} 0.1~vm2"
+        rows=[f"MELANIA_QEMU_DM_ARCHIVE_BEFORE_VERIFIED={old}",
+              f"MELANIA_QEMU_DM_ARCHIVE_UPGRADE_VERIFIED={new}",
+              "MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true",
+              f"MELANIA_QEMU_DM_ARCHIVE_DOWNGRADE_VERIFIED={old}",
+              "MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true"]
+        def verify(input_rows):
+            return subprocess.run(["awk","-v",f"old={old}","-v",f"new={new}",validator],
+                                  input="\n".join(input_rows)+"\n",text=True,check=False).returncode
+        self.assertEqual(verify(rows),0)
+        self.assertNotEqual(verify(rows[:2]+rows[3:]),0)
+        self.assertNotEqual(verify(rows[:2]+[rows[3],rows[2],rows[4]]),0)
+        self.assertNotEqual(verify(rows[:3]+[rows[3].replace(old,new),rows[4]]),0)
+        self.assertNotEqual(verify(rows+[rows[0]]),0)
+
     def test_payload_and_workflow_enable_real_login_only_on_explicit_probe_ref(self):
         host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
         workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()

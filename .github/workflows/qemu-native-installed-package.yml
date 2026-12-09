@@ -5,6 +5,7 @@ on:
       - 'probe/packaging/native-installed/**'
       - 'probe/packaging/native-greetd/**'
       - 'probe/packaging/native-greetd-persistent/**'
+      - 'probe/packaging/native-greetd-upgrade/**'
   pull_request:
     paths:
       - '.github/workflows/qemu-native-installed-package.yml'
@@ -46,6 +47,25 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > reports/installed-native-runtime/checkout-sha.txt
           strip --strip-debug target/debug/melania-native
           python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb
+      - name: Build the earlier native package from its independent exact source
+        if: github.event_name == 'push' && startsWith(github.ref_name, 'probe/packaging/native-greetd-upgrade/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          prior=900db5efa1cbaf9668bf8a6927ed9cbe23385027
+          git fetch origin "$prior"
+          git worktree add --detach "$RUNNER_TEMP/previous-native" "$prior"
+          (
+            cd "$RUNNER_TEMP/previous-native"
+            test "$(git rev-parse HEAD)" = "$prior"
+            test -f Cargo.lock || cargo generate-lockfile
+            sha256sum Cargo.lock > "$GITHUB_WORKSPACE/reports/installed-native-runtime/prior-cargo-lock.sha256"
+            cargo build --locked -p melania-native --bin melania-native
+            strip --strip-debug target/debug/melania-native
+          )
+          python3 scripts/package-native-diagnostic-deb.py \
+            --binary "$RUNNER_TEMP/previous-native/target/debug/melania-native" \
+            --commit "$prior" --version 0.1~vm1 --output reports/native-diagnostic-deb
       - name: Exercise actual packaged runtime in a fresh QEMU guest
         shell: bash
         run: |
@@ -57,12 +77,20 @@ jobs:
           hash="$(awk -v wanted="$image" '$2==wanted || $2=="*"wanted {print $1; seen++} END {if (seen!=1) exit 1}' "$RUNNER_TEMP/SHA256SUMS")"
           login=no
           workload=finite
+          previous=
+          previous_commit=
           if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
           elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-persistent/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
             workload=persistent
+          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-upgrade/[0-9a-f]{7,40}$ ]]; then
+            login=YES_DISPOSABLE_QEMU
+            workload=persistent
+            previous=reports/native-diagnostic-deb/melania-native-diagnostic_0.1~vm1_amd64.deb
+            previous_commit=900db5efa1cbaf9668bf8a6927ed9cbe23385027
           fi
+          MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS="$previous" MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT="$previous_commit" \
           MELANIA_QEMU_INSTALLED_NATIVE_LOGIN="$login" MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD="$workload" \
             MELANIA_QEMU_NATIVE_VM=YES_DISPOSABLE_QEMU bash scripts/run-qemu-native-diagnostic-package.sh \
             reports/native-diagnostic-deb/melania-native-diagnostic_0.1~vm2_amd64.deb \
