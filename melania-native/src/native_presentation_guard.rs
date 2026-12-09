@@ -88,6 +88,9 @@ impl QemuPreviewSurvivorProof {
             .then_some(Self{before,key,crtc,old_fb,actual_fb})
     }
     pub fn scanout(self)->(u32,u32,u32) {(self.crtc,self.old_fb,self.actual_fb)}
+    pub(crate) fn matches_notice(self,before:PresentationToken,key:QemuPreviewTopologyKey)->bool {
+        self.before==before && self.key==key
+    }
 }
 
 #[derive(Default,Debug)]

@@ -82,9 +82,82 @@ pub struct QemuLiveWithdrawalNotice {
     pub viewport:GpuViewport,
     pub rects:Vec<(u64,crate::retained_gpu_layout::GpuRect)>,
     pub observed:std::sync::mpsc::SyncSender<()>,
+    source_frame:FrameIdentity,
     survivor:crate::native_output_topology::ActiveOutputRoute,
     removed:crate::native_output_topology::ActiveOutputRoute,
     mode:control::Mode,
+}
+
+/// Readback on the still-borrowed DRM primary, not permission to publish
+/// frame callbacks, focus, layout or input. It can only stage geometry for
+/// a DIFFERENT future render, which will need its own exact scanout receipt.
+pub(crate) struct VerifiedWithdrawalReadback<'a> {
+    notice:&'a QemuLiveWithdrawalNotice,
+    _fd:std::os::fd::BorrowedFd<'a>,
+}
+
+fn matches_rebase_source(expected:FrameIdentity,actual:FrameIdentity,
+    painted:&[(u64,crate::retained_gpu_layout::GpuRect)],
+    windows:&[crate::output_scale::ViewportWindow])->bool {
+    expected==actual && expected.epoch!=0 && expected.generation!=0 && expected.sequence==10 &&
+        painted.len()==2 && windows.len()==2 && painted[0].0!=painted[1].0 &&
+        painted.iter().zip(windows).all(|((id,old),window)|{
+            *id!=0 && *id==window.id && old.width>0 && old.height>0 &&
+                u32::try_from(old.width)==Ok(window.width) &&
+                u32::try_from(old.height)==Ok(window.height)
+        })
+}
+
+impl VerifiedWithdrawalReadback<'_> {
+    pub(crate) fn stage_rebase(
+        &self,
+        before:crate::native_presentation_guard::PresentationToken,
+        key:crate::native_presentation_guard::QemuPreviewTopologyKey,
+        source:FrameIdentity,
+        layout:&crate::output_scale::ScaledDesktopLayout,
+        windows:&[crate::output_scale::ViewportWindow],
+        pointer:(f64,f64),
+    )->Result<crate::output_scale::ViewportRebasePlan,Box<dyn Error>> {
+        let n=self.notice;
+        if before!=n.before || key!=n.key ||
+            !matches_rebase_source(n.source_frame,source,&n.rects,windows) {
+            return Err("survivor rebase source was replaced or advanced".into());
+        }
+        let current=layout.projections().iter().find(|p|p.native_head().id==key.survivor)
+            .ok_or("rebase has no matching settled output")?;
+        if current.native_head()!=n.output.0 || current.orientation()!=n.output.2 {
+            return Err("rebase settled survivor projection disagrees with readback notice".into());
+        }
+        layout.stage_single_survivor_rebase(layout.logical().revision(),source.generation,
+            crate::output_scale::RestoredConnectorGeometry{
+                connector:key.survivor,physical_width:u32::from(n.survivor.width),
+                physical_height:u32::from(n.survivor.height),
+            },windows,pointer).map_err(|e|format!("invalid prospective receipt-bound rebase: {e:?}").into())
+    }
+}
+
+#[cfg(test)]
+mod withdrawal_readback_rebase_tests {
+    use super::*;
+    use crate::{output_scale::ViewportWindow,retained_gpu_layout::GpuRect};
+
+    #[test]
+    fn only_exact_old_ack_and_ordered_original_roles_can_stage_rebase() {
+        let expected=FrameIdentity::new(1,10,7);
+        let rect=GpuRect{x:0,y:0,width:20,height:30};
+        let painted=[(3,rect),(9,rect)];
+        let windows=[
+            ViewportWindow{id:3,x:-100,y:2,width:20,height:30},
+            ViewportWindow{id:9,x:1000,y:-4,width:20,height:30},
+        ];
+        assert!(matches_rebase_source(expected,expected,&painted,&windows));
+        for other in [FrameIdentity::new(2,10,7),FrameIdentity::new(1,11,7),FrameIdentity::new(1,10,8)] {
+            assert!(!matches_rebase_source(expected,other,&painted,&windows));
+        }
+        assert!(!matches_rebase_source(expected,expected,&painted,&[windows[1],windows[0]]));
+        assert!(!matches_rebase_source(expected,expected,&painted,&[windows[0],ViewportWindow{width:21,..windows[1]}]));
+        assert!(!matches_rebase_source(expected,expected,&[(3,rect),(3,rect)],&[windows[0];2]));
+    }
 }
 
 struct BorrowedPreviewCard<'fd>(std::os::fd::BorrowedFd<'fd>);
@@ -121,6 +194,16 @@ fn verify_departed_route(card:&impl ControlDevice,
 }
 
 impl QemuLiveWithdrawalNotice {
+    pub(crate) fn verify_withdrawal_readback<'a>(
+        &'a self,fd:std::os::fd::BorrowedFd<'a>,
+    )->Result<VerifiedWithdrawalReadback<'a>,Box<dyn Error>> {
+        if !self.proof.matches_notice(self.before,self.key) {
+            return Err("readback notice no longer matches the original authority".into());
+        }
+        self.verify_live_scanout(fd)?;
+        Ok(VerifiedWithdrawalReadback{notice:self,_fd:fd})
+    }
+
     pub fn verify_live_scanout(&self,fd:std::os::fd::BorrowedFd<'_>)->Result<(),Box<dyn Error>> {
         use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
             verify_unchanged_scanout_epoch,NativeOutputTopology,ActiveOutputTiming};
@@ -1056,7 +1139,8 @@ impl PresentedPreviewSurvivor<'_> {
         let (observed,ack)=std::sync::mpsc::sync_channel(1);
         lane.1.try_send(QemuLiveModeEvent::Withdrawal(QemuLiveWithdrawalNotice{
             before:lane.0,key,proof,output:(output,timing,projection.orientation()),
-            viewport,rects,observed,survivor:self.survivor,removed:self.removed,mode:self.restored_mode,
+            viewport,rects,observed,source_frame:self.last,
+            survivor:self.survivor,removed:self.removed,mode:self.restored_mode,
         })).map_err(|_|"survivor notice could not reach the original Wayland event loop")?;
         ack.recv_timeout(Duration::from_secs(8))?;
         check(&mut guard)?;
