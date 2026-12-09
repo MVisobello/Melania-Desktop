@@ -16,13 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 2
+          fetch-depth: 4
           persist-credentials: false
       - name: Record exact source and verify the scoped fixture
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '76afa5d05b5084513ce28d4faad6f6cd43b5d0b2'
-          test "$(git rev-parse HEAD^^)" = '1b3cde235055b9906c90d141874f38618f456425'
+          test "$(git rev-parse HEAD^)" = '2599e85b4ad6f74536541597b799a8adde1a94b7'
+          test "$(git rev-parse HEAD~3)" = '1b3cde235055b9906c90d141874f38618f456425'
+          test "$(git diff --name-status '1b3cde235055b9906c90d141874f38618f456425' HEAD)" = "$(printf 'A\t.github/workflows/qemu-native-refresh-expiry.yml')"
           test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'M\t.github/workflows/qemu-native-refresh-expiry.yml')"
           mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
           git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
