@@ -35,7 +35,7 @@ jobs:
       - name: Disposable QEMU diagnostic through the supported focused runner
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
-          MELANIA_QEMU_FOCUSED_MODE: standalone-egl-recovery
+          MELANIA_QEMU_FOCUSED_MODE: standalone-egl-duplicate
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-native-egl-recovery
         run: bash scripts/run-qemu-direct-gpu-focused.sh
       - uses: actions/upload-artifact@v4

@@ -1792,6 +1792,11 @@ fn run_active_multi_shm(
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("EGL recovery requires the plain isolated two-output SHM fixture".into()),
     };
+    let duplicate_egl_loss=match std::env::var("MELANIA_NATIVE_QEMU_EGL_DUPLICATE_LOSS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if standalone_egl_recovery=>true,
+        _=>return Err("duplicate EGL loss requires the isolated EGL recovery fixture".into()),
+    };
     let egl_retry_probe=standalone_egl_recovery || match std::env::var("MELANIA_NATIVE_XDG_SHM_EGL_RETRY_PROOF").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if paint_failure_probe=>true,
@@ -1813,6 +1818,7 @@ fn run_active_multi_shm(
     let mut renderer=Some(renderer);
     let mut injected_egl=false;
     let mut rebuilt_egl=false;
+    let mut injected_duplicate_egl=false;
     let egl_retry_head=std::cell::Cell::new(None::<u32>);
     let mut adopted_session=None;
     let mut withdrawn_session=None;
@@ -1826,10 +1832,12 @@ fn run_active_multi_shm(
             let output=projection.native_head();
             loop {
             let result=(||->Result<(),Box<dyn Error>>{
-                if egl_retry_probe && !injected_egl && oracle.is_some_and(|(sequence,_)|sequence==3) {
+                if egl_retry_probe && (!injected_egl || (duplicate_egl_loss && rebuilt_egl && !injected_duplicate_egl)) &&
+                    oracle.is_some_and(|(sequence,_)|sequence==3) {
                     if egl_retry_head.get()!=Some(output.id) {
                         return Err("diagnostic lacks a confirmed single-output draw boundary".into());
                     }
+                    injected_duplicate_egl=injected_egl;
                     injected_egl=true;
                     use smithay::backend::{egl::{EGLError,MakeCurrentError},renderer::gles::GlesError};
                     return Err(GlesError::ContextActivationError(
@@ -1976,7 +1984,28 @@ fn run_active_multi_shm(
                     println!("MELANIA_NATIVE_XDG_SHM_TYPED_EGL_RETRY sequence=3 pinned_fronts=2 injected={injected_egl}");
                     // Retry the same pending frame once; normal scanout still requires a KMS ACK.
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => {
+                    if duplicate_egl_loss && injected_duplicate_egl && rebuilt_egl &&
+                        egl_retry_head.get()==Some(output.id) && is_typed_egl_context_loss(error.as_ref()) {
+                        crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|e|e.to_string())?;
+                        let (before,before_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)
+                            .map_err(|e|e.to_string())?;
+                        if before.active.len()!=2 || drm_readable(&card).map_err(|e|e.to_string())? {
+                            return Err("duplicate EGL diagnostic did not hold two quiescent fronts".into());
+                        }
+                        qemu_egl_recovery_capture("duplicate-terminal",b'D').map_err(|e|e.to_string())?;
+                        crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|e|e.to_string())?;
+                        let (after,after_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)
+                            .map_err(|e|e.to_string())?;
+                        crate::native_output_topology::verify_unchanged_scanout_epoch(&before,&before_timings,&after,&after_timings)
+                            .map_err(|e|e.to_string())?;
+                        if drm_readable(&card).map_err(|e|e.to_string())? {
+                            return Err("duplicate EGL diagnostic observed unexpected DRM completion".into());
+                        }
+                        println!("MELANIA_NATIVE_QEMU_EGL_DUPLICATE_TERMINAL sequence=3 rebuilds=1");
+                    }
+                    return Err(error.to_string());
+                }
             }
             }
         };

@@ -4,6 +4,7 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU ]] ||
   { echo 'Explicit disposable QEMU opt-in required' >&2; exit 78; }
+egl_duplicate=no
 case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   direct)
     guest_arg=--direct-gpu-only
@@ -163,12 +164,16 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true
     focused=$proof ;;
-  standalone-egl-recovery)
+  standalone-egl-recovery|standalone-egl-duplicate)
     guest_arg=--standalone-egl-recovery-only
     # Noble package configuration alone exceeded the original boot budget.
     # This outer QEMU timeout does not change any in-guest KMS/capture deadline.
     vm_timeout=1400
     proof=MELANIA_QEMU_STANDALONE_EGL_RECOVERY_KMS_AND_CALLBACKS_PASS=true
+    if [[ "${MELANIA_QEMU_FOCUSED_MODE}" == standalone-egl-duplicate ]]; then
+      egl_duplicate=YES_DISPOSABLE_QEMU
+      proof=MELANIA_QEMU_STANDALONE_EGL_DUPLICATE_FAIL_CLOSED_PASS=true
+    fi
     focused=$proof ;;
   dual-output)
     guest_arg=--dual-output-only
@@ -270,7 +275,8 @@ done
    "$(cat "$second/enabled")" == disabled ]] || fail second_head_not_connected_unused
 echo MELANIA_QEMU_EGL_FIXTURE_SECOND_HEAD_CONNECTED_UNUSED=true
 code=0
-bash /usr/local/sbin/melania-qemu-native-guest.sh --standalone-egl-recovery-only || code=$?
+[[ "${1:-}" == no || "${1:-}" == YES_DISPOSABLE_QEMU ]] || fail unexpected_egl_mode
+MELANIA_QEMU_EGL_DUPLICATE="$1" bash /usr/local/sbin/melania-qemu-native-guest.sh --standalone-egl-recovery-only || code=$?
 # The KMS worker, not this setup script, must release its CRTC.
 [[ "$(cat "$second/enabled")" == disabled ]] || fail second_head_crtc_not_released
 printf '%s\n' detect > "$second/status" || fail unforce
@@ -290,7 +296,7 @@ GUEST_TOPOLOGY
     permissions: '0700'
     encoding: b64
     content: $(base64 -w0 egl-topology.sh)"
-  guest_launch='bash /usr/local/sbin/melania-qemu-egl-topology.sh'
+  guest_launch="bash /usr/local/sbin/melania-qemu-egl-topology.sh $egl_duplicate"
 fi
 cat > user-data <<EOF
 #cloud-config
@@ -356,9 +362,11 @@ elif [[ "$guest_arg" == --direct-shm-fractional ]]; then
   drag_pid=$!
 elif [[ "$guest_arg" == --standalone-egl-recovery-only ]]; then
   observer_log="$report/qmp-standalone-egl-recovery.log"
+  egl_observer_args=()
+  if [[ "$egl_duplicate" == YES_DISPOSABLE_QEMU ]]; then egl_observer_args+=(--duplicate); fi
   python3 "$root/scripts/check-qemu-standalone-egl-recovery.py" \
     --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
-    --barrier "$work/egl-recovery.sock" --report "$report" > "$observer_log" 2>&1 &
+    --barrier "$work/egl-recovery.sock" --report "$report" "${egl_observer_args[@]}" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --dual-output-only ]]; then
   observer_log="$report/qmp-native-multihead-pointer.log"
@@ -412,7 +420,11 @@ if [[ -n "$drag_pid" ]]; then wait "$drag_pid"; drag_status=$?; fi
 set -e
 if [[ "$drag_status" != 0 ]]; then cat "$observer_log" "$serial"; exit 1; fi
 if [[ "$guest_arg" == --standalone-egl-recovery-only ]]; then
+  if [[ "$egl_duplicate" == YES_DISPOSABLE_QEMU ]]; then
+    grep -Fqx 'MELANIA_QEMU_STANDALONE_EGL_DUPLICATE_QMP_PASS=true' "$observer_log"
+  else
   grep -Fqx 'MELANIA_QEMU_STANDALONE_EGL_RECOVERY_QMP_PASS=true' "$observer_log"
+  fi
 fi
 if [[ "$guest_arg" == --dual-output-only ]]; then
   grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_QMP_NO_CLICK_PASS=true' "$observer_log"

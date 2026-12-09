@@ -1935,6 +1935,9 @@ run_native_xdg_multihead_shm_probe() (
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
   local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no
   local egl_recovery="${12:-no}" capture_pid=""
+  local egl_duplicate="${13:-no}"
+  [[ "$egl_duplicate" == no || ( "$egl_duplicate" == YES_DISPOSABLE_QEMU &&
+    "$egl_recovery" == YES_DISPOSABLE_QEMU ) ]] || fatal 'invalid_duplicate_egl_loss_scope'
   [[ "$egl_recovery" == no || ( "$egl_recovery" == YES_DISPOSABLE_QEMU &&
     "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot:$unplug" == 0:0:ipc:primary:no:no:no:no:no:no:no ) ]] ||
     fatal 'invalid_standalone_egl_recovery_scope'
@@ -2072,6 +2075,9 @@ run_native_xdg_multihead_shm_probe() (
     [[ -c /dev/virtio-ports/org.melania.qemu.egl-recovery ]] ||
       fatal 'standalone_egl_recovery_missing_private_capture_port'
     server_environment+=(MELANIA_NATIVE_QEMU_EGL_RECOVERY=YES_DISPOSABLE_QEMU)
+    if [[ "$egl_duplicate" == YES_DISPOSABLE_QEMU ]]; then
+      server_environment+=(MELANIA_NATIVE_QEMU_EGL_DUPLICATE_LOSS=YES_DISPOSABLE_QEMU)
+    fi
   elif [[ "$mixed" == 0 || "$half_settlement" != no || "$survivor" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
@@ -2148,7 +2154,48 @@ run_native_xdg_multihead_shm_probe() (
       done
     ) < "$dir/server.log" &
     capture_pid=$!
-    run_native_xdg_multihead_client || fatal 'standalone_egl_recovery_original_client_failed'
+    local egl_client_code=0
+    run_native_xdg_multihead_client || egl_client_code=$?
+    if [[ "$egl_duplicate" == YES_DISPOSABLE_QEMU ]]; then
+      local egl_server_code=0
+      for _ in $(seq 1 50); do
+        kill -0 "$server_pid" 2>/dev/null || break
+        sleep .1
+      done
+      ! kill -0 "$server_pid" 2>/dev/null || fatal 'duplicate_egl_loss_server_did_not_exit'
+      wait "$server_pid" || egl_server_code=$?
+      server_pid=''
+      wait "$capture_pid" || true
+      capture_pid=''
+      [[ "$egl_client_code:$egl_server_code" == 1:1 ]] ||
+        fatal "duplicate_egl_loss_unexpected_exit_${egl_client_code}_${egl_server_code}"
+      awk '
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=[0-9]+ / {
+          split($2,s,"="); if (s[2]<1 || s[2]>2 || scan[s[2]]) bad=1; scan[s[2]]=NR
+        }
+        /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=/ {
+          split($1,s,"="); if (s[2]<1 || s[2]>2 || ack[s[2]]) bad=1; ack[s[2]]=NR
+        }
+        /^MELANIA_NATIVE_QEMU_EGL_CAPTURE=before-fault$/ {if (++b!=1) bad=1; before=NR}
+        /^MELANIA_NATIVE_QEMU_EGL_CAPTURE=failed-before-reinit$/ {if (++f!=1) bad=1; first=NR}
+        /^MELANIA_NATIVE_XDG_SHM_TYPED_EGL_RETRY sequence=3 pinned_fronts=2 injected=true$/ {if (++r!=1) bad=1; rebuild=NR}
+        /^MELANIA_NATIVE_QEMU_EGL_CAPTURE=duplicate-terminal$/ {if (++d!=1) bad=1; duplicate=NR}
+        /^MELANIA_NATIVE_QEMU_EGL_DUPLICATE_TERMINAL sequence=3 rebuilds=1$/ {if (++t!=1) bad=1; terminal=NR}
+        /^MELANIA_NATIVE_QEMU_EGL_RECOVERY_CONSOLE_ROLLBACK_CRTCS=2$/ {if (++q!=1) bad=1; rollback=NR}
+        /^MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true$/ {if (++v!=1) bad=1; disabled=NR}
+        /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true$/ {if (++l!=1) bad=1; release=NR}
+        /^MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true$/ {bad=1}
+        END {exit !(scan[1] && scan[1]<ack[1] && ack[1]<scan[2] && scan[2]<ack[2] &&
+          ack[2]<before && before<first && first<rebuild && rebuild<duplicate && duplicate<terminal &&
+          terminal<rollback && rollback<disabled && disabled<release && !bad)}
+      ' "$dir/server.log" || fatal 'duplicate_egl_loss_failed_closed_or_rollback_order_invalid'
+      [[ "$(grep '^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=' "$dir/client.log")" == \
+         $'MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=1 window=A\nMELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=2 window=B' ]] ||
+        fatal 'duplicate_egl_loss_original_clients_got_an_invalid_callback'
+      report 'MELANIA_QEMU_STANDALONE_EGL_DUPLICATE_FAIL_CLOSED_PASS=true'
+      return 0
+    fi
+    ((egl_client_code==0)) || fatal 'standalone_egl_recovery_original_client_failed'
     kill -TERM "$capture_pid"
     wait "$capture_pid" || true
     capture_pid=''
@@ -3186,7 +3233,7 @@ if [[ "${1:-}" == --standalone-egl-recovery-only || "${1:-}" == --preview-hot-un
   elif [[ "$1" == --gtk-display-half-turn-portrait-expiry-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES no 1 270
   elif [[ "$1" == --standalone-egl-recovery-only ]]; then
-    run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+    run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU "${MELANIA_QEMU_EGL_DUPLICATE:-no}"
   elif [[ "$1" == --dual-output-only ]]; then
     run_dual_output_probe
   elif [[ "$1" == --bound-absolute-only ]]; then

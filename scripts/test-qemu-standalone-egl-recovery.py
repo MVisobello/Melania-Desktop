@@ -31,6 +31,14 @@ class GraphicsRecoveryEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "only 9999 pixels"):
             validate(self.before, (rgb(3) * 9999 + rgb(1), self.before[1]), 2)
 
+    def test_duplicate_terminal_keeps_the_same_two_whole_rasters(self):
+        validate(self.before, self.before, 1)
+        validate(self.before, self.before, 1)
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            validate(self.before, self.recovered, 1)
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            validate(self.before, (self.before[0], self.following[1]), 1)
+
     def test_raster_rejects_wrong_role_mode_and_partial_ppm(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "head.ppm"

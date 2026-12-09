@@ -62,6 +62,7 @@ def main() -> None:
     for argument in ("serial", "qmp", "barrier", "report"):
         parser.add_argument("--" + argument, type=Path, required=True)
     parser.add_argument("--timeout", type=float, required=True)
+    parser.add_argument("--duplicate", action="store_true")
     args = parser.parse_args()
     helper = runpy.run_path(str(Path(__file__).with_name("inject-qemu-native-xwayland.py")))
     qmp, wait_marker = helper["qmp"], helper["wait_marker"]
@@ -77,7 +78,8 @@ def main() -> None:
                 time.sleep(.05)
         barrier.settimeout(1)
         previous = None
-        for index, (phase, token, frames) in enumerate(PHASES):
+        phases = (*PHASES[:2], ("duplicate-terminal", b"D", (1, 2))) if args.duplicate else PHASES
+        for index, (phase, token, frames) in enumerate(phases):
             wait_marker(args.serial, "MELANIA_QEMU_EGL_CAPTURE_READY=" + phase, end)
             paths = [args.report / f"egl-{phase}-head{head}.ppm" for head in range(2)]
             # A KMS flip receipt can precede the QEMU display refresh. Hold
@@ -96,13 +98,14 @@ def main() -> None:
                         raise
                     time.sleep(.04)
             if previous is not None:
-                validate_transition(previous, current, index)
+                validate_transition(previous, current, 1 if args.duplicate else index)
             previous = current
             for head, path in enumerate(paths):
                 sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
                 print(f"MELANIA_QEMU_EGL_QMP_RASTER phase={phase} head={head} sha256={sha256}", flush=True)
             barrier.sendall(token)
-    print("MELANIA_QEMU_STANDALONE_EGL_RECOVERY_QMP_PASS=true", flush=True)
+    result = "DUPLICATE" if args.duplicate else "RECOVERY"
+    print(f"MELANIA_QEMU_STANDALONE_EGL_{result}_QMP_PASS=true", flush=True)
 
 
 if __name__ == "__main__":
