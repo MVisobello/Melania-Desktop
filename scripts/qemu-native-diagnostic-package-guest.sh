@@ -37,10 +37,12 @@ snapshot() {
     printf 'display-manager=%s\n' "$(readlink /etc/systemd/system/display-manager.service)"
   fi
 }
-snapshot > "$work/sessions.before"
 ! dpkg-query -W -f='${Status}' melania-native-diagnostic 2>/dev/null | grep -Fxq 'install ok installed' ||
   fail diagnostic_already_installed
 (cd "$payload" && sha256sum -c --strict SHA256SUMS)
+[[ "$(grep -Ec '^[a-f0-9]{64}  guest-apt[.]sh$' "$payload/SHA256SUMS")" == 1 ]] ||
+  fail missing_verified_apt_provisioner
+source "$payload/guest-apt.sh"
 [[ "$(dpkg-deb -f "$archive" Package)" == melania-native-diagnostic && -x "$client" ]] ||
   fail wrong_package_or_client
 version="$(cat "$payload/expected-version")"
@@ -68,6 +70,16 @@ new_hash="$(package_binary_hash "$archive")"
 [[ "$new_hash" =~ ^[0-9a-f]{64}$ ]] || fail wrong_archive_binary_hash
 previous="$payload/previous.deb"
 old_version='' old_commit='' old_hash=''
+# These are the same bootstrap packages formerly installed by cloud-init.
+# Install before capturing the pre-Melania session files (Greetd adds its
+# own distro configuration); do not reroute or change the mask/login gate.
+bootstrap=(seatd libwayland-client0 libegl-mesa0 libgl1-mesa-dri)
+if [[ -f "$payload/login-opt-in" ]]; then
+  [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU ]] || fail invalid_display_manager_opt_in
+  bootstrap+=(greetd labwc wayland-utils libpam-systemd)
+fi
+apt_install_from_fresh_lists -y "${bootstrap[@]}" || fail signed_apt_bootstrap_failed
+snapshot > "$work/sessions.before"
 if [[ -e "$previous" || -e "$payload/previous-version" || -e "$payload/previous-commit" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
      "$(cat "$payload/login-workload")" == persistent &&
@@ -87,7 +99,7 @@ if [[ -e "$previous" || -e "$payload/previous-version" || -e "$payload/previous-
      "$(dpkg-deb -f "$previous" Version)" == "$old_version" ]] ||
     fail invalid_reference_package
   dpkg --compare-versions "$old_version" lt "$version" || fail previous_version_not_older
-  apt-get install -y --no-install-recommends "$previous"
+  apt_install_from_fresh_lists -y --no-install-recommends "$previous" || fail signed_apt_reference_install_failed
   installed=1
   verify_installed_identity "$old_version" "$old_commit" "$old_hash"
   require_not_ready
@@ -95,7 +107,7 @@ if [[ -e "$previous" || -e "$payload/previous-version" || -e "$payload/previous-
   cmp "$work/sessions.before" "$work/sessions.older"
   printf 'MELANIA_QEMU_DM_ARCHIVE_BEFORE_VERIFIED=%s %s\n' "$old_commit" "$old_version"
 fi
-apt-get install -y --no-install-recommends "$archive"
+apt_install_from_fresh_lists -y --no-install-recommends "$archive" || fail signed_apt_candidate_install_failed
 installed=1
 verify_installed_identity "$version" "$commit" "$new_hash"
 if [[ -n "$old_version" ]]; then
@@ -118,7 +130,7 @@ if [[ -f "$payload/login-opt-in" ]]; then
   snapshot > "$work/sessions.after"
   cmp "$work/sessions.before" "$work/sessions.after"
   if [[ -n "$old_version" ]]; then
-    apt-get install -y --allow-downgrades --no-install-recommends "$previous"
+    apt_install_from_fresh_lists -y --allow-downgrades --no-install-recommends "$previous" || fail signed_apt_reference_downgrade_failed
     verify_installed_identity "$old_version" "$old_commit" "$old_hash"
     require_not_ready
     snapshot > "$work/sessions.downgraded"

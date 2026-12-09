@@ -68,3 +68,40 @@ probe branch of the form
 runs retain their existing non-login diagnostic. These results remain VM
 evidence; physical rendering, suspension, safe desktop locking and
 release-native session support have separate gates.
+
+## Failure handoff to a new Labwc login
+
+These two single-package profiles are separate from a clean native logout:
+
+| Probe branch prefix | Runner workload | Required native outcome |
+| --- | --- | --- |
+| `probe/packaging/native-greetd-refusal/` | `startup-refusal` | The installed executable rejects the intentionally missing Wayland opt-in with exit 78, before opening DRM or publishing a Wayland socket. |
+| `probe/packaging/native-greetd-runtime/` | `runtime-incomplete` | A real client completes 12 frames with matching kernel and client receipts. The stock finite 24-frame test then times out, restores the CRTC, releases libseat/DRM on the error path and exits 1. An extra compositor-only repaint on client removal is not counted as a client frame. |
+
+To use either workload locally, add
+`MELANIA_QEMU_INSTALLED_NATIVE_LOGIN=YES_DISPOSABLE_QEMU` and
+`MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD=<workload>` to the QEMU host
+runner invocation above. Use a fresh report directory and no previous
+package. No login is registered by the package or selected by default.
+
+The immutable guest fixture uses real Greetd/PAM on seat0/VT1. Root must
+observe the old logind session and scope retire before the greeter can
+start a new PAM conversation. In the runtime profile, root also pins
+the installed process, listening Wayland socket and DRM descriptor,
+then observes the process reaped and the original socket, lock and
+kernel listener gone. The fixture deletes no stale socket to make the
+proof pass. The new Labwc session must have a different logind ID, keep
+the same active VT and seat, and accept a real Wayland client.
+
+Only these two failure profiles use the host two-phase watchdog:
+1,500 seconds to observe the exact APT-verified archive receipt, then a
+non-renewing host completion deadline no earlier than the original
+1,200-second host deadline or 300 seconds after the receipt. The guest's
+210-second login window and the existing frame deadlines are unchanged.
+Other profiles retain the original host watchdog.
+
+Signed QEMU evidence: [startup refusal](https://github.com/MVisobello/Melania-Desktop/actions/runs/48269404157)
+(artifact 16266737433) and [bounded runtime failure](https://github.com/MVisobello/Melania-Desktop/actions/runs/48272216293)
+(artifact 16269710396). The latter proves a diagnostic timeout and
+cooperative error cleanup, not a process crash, GPU reset, general
+hardware recovery or readiness to change the default desktop session.
