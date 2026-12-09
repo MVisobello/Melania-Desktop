@@ -20,10 +20,10 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/probe/noble-mesa-pair-discovery/4f376769 ]]
-          [[ "$(git rev-parse HEAD^)" == 4f3767697e8bc0c6c108f1297b3359b3bfb4cd31 ]]
+          [[ "$(git rev-parse HEAD^)" == da41bd8107bff4f5f5b598d0ef01e2bb92687f8d ]]
           cat <<'HASHES' | sha256sum -c
-          a0212231f897904c831b22d3d007f346512e78129e267c1c4ba24b3d8b58c314  scripts/qemu-noble-mesa-pair-discovery.py
-          3ebf36cc4a27b857832f8a7296dbba67a102496ea87f7aad003129ea73d1b7a7  scripts/test-qemu-noble-mesa-pair-discovery.py
+          5aa4da762c01b243387a706d1dc44804e4a6ed85d256fb7f0e661bd119f6d930  scripts/qemu-noble-mesa-pair-discovery.py
+          156cd9a6671cad43574df9ce005e6337b90b68e1de97f2adbeb5e4f33929c4c9  scripts/test-qemu-noble-mesa-pair-discovery.py
           eac33ed781e691b1735edb2a8ab730e198d1a54dd676430386ef5af46e27dfdb  scripts/qemu-noble-mesa-security-sidecar.py
           9e3cb21df3f0ef2e5dd3b073969084b3164ad18404c34bb4e20f6c8fcd8ca112  scripts/check-qemu-noble-mesa-20261209-alt.py
           fcda097ed4d4bc32736120b9955fb18b272d2a81b0b8be6db0fd1ad3c19bdd78  docs/NATIVE-QEMU-NOBLE-MESA-20261209-ALT.json

@@ -1,5 +1,8 @@
+import contextlib
 from datetime import datetime, timezone, timedelta
 import hashlib
+import io
+import json
 from pathlib import Path
 import runpy
 import tempfile
@@ -80,20 +83,50 @@ class Discovery(unittest.TestCase):
                     V["discover_release"]("noble-security",p,folder/"key",folder,now=NOW)
                 self.assertEqual(source,["--verify"])
 
-    def test_only_exact_byhash_then_exact_natural_with_same_signed_values(self):
+    def test_only_exact_byhash_mirror_then_exact_natural_with_same_signed_values(self):
         seen=[]
+        private="dummy-secret/raw-response can never appear"
         def fetch(path,size,sha,url,**kw):
             seen.append((path.name,size,sha,url,kw))
-            raise ValueError("fixed bytes unavailable")
+            if len(seen)==1:
+                raise ValueError(f"{path.name}.part: official transport unavailable (HTTP 503)")
+            if len(seen)==2:
+                raise ValueError(f"{path.name}.part: public metadata SHA256 differs from frozen sidecar")
+            raise ValueError(private)
         pins={"index_size":9000,"index_sha256":SHA}
-        with patch.dict(V["FIXED"],download=fetch):
-            with self.assertRaisesRegex(ValueError,"two fixed paths"):
+        buf=io.StringIO()
+        with contextlib.redirect_stdout(buf), patch.dict(V["FIXED"],download=fetch):
+            with self.assertRaisesRegex(ValueError,"fixed paths exhausted"):
                 V["fetch_index"]("noble-security",Path("."),pins,30)
         self.assertEqual([(n,s,h,d) for n,s,h,u,d in seen],
-                         [("noble-security.main.xz",9000,SHA,{"deadline":30})]*2)
+                         [("noble-security.main.xz",9000,SHA,{"deadline":30})]*3)
         self.assertEqual([u for n,s,h,u,d in seen], [
             V["DISCOVERY_ROOTS"]["noble-security"]+"/main/binary-amd64/by-hash/SHA256/"+SHA,
+            "https://archive.ubuntu.com/ubuntu/dists/noble-security/main/binary-amd64/by-hash/SHA256/"+SHA,
             V["DISCOVERY_ROOTS"]["noble-security"]+"/main/binary-amd64/Packages.xz"])
+        lines=[json.loads(line) for line in buf.getvalue().splitlines()]
+        self.assertEqual([(r["route"],r["result"]) for r in lines],[
+            ("primary-by-hash","http-503"),("archive-by-hash","sha256-mismatch"),
+            ("primary-fixed-path","transfer-rejected")])
+        self.assertNotIn(private,buf.getvalue())
+        with self.assertRaisesRegex(ValueError,"not an exact signed index"):
+            V["index_routes"]("noble-security",dict(pins,index_sha256="../something"))
+
+    def test_trust_failure_precludes_any_index_or_mirror_even_if_updates_is_valid(self):
+        seen=[]
+        def fetch(path,*a,**kw):
+            seen.append(path.name)
+        def auth(pocket,*a):
+            if pocket=="noble-security":
+                raise ValueError("wrong or ambiguous exact Canonical Archive signature")
+            return {"index_sha256":SHA,"index_size":1},"date","signature",None
+        fn=V["collect"]
+        with tempfile.TemporaryDirectory() as work, patch.dict(V["FIXED"],download=fetch,install_keys=lambda *a,**kw:None), \
+                patch.dict(fn.__globals__,discover_release=auth,fetch_index=lambda *a: self.fail("unsigned request")):
+            with self.assertRaisesRegex(ValueError,"wrong or ambiguous"):
+                fn(Path(work))
+        self.assertNotIn("noble-security.main.xz",seen)
+        self.assertNotIn("noble-updates.main.xz",seen)
 
     def test_separate_pocket_scope_and_official_transport_cannot_cross(self):
         updates=CLEAR.replace("noble-security","noble-updates")

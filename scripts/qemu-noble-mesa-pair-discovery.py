@@ -102,16 +102,51 @@ def discover_release(pocket, path, archive_key, home, *, now=None):
     return dict(index,release_sha256=C["sha"](path),release_size=info.st_size),date,signature.isoformat(),expires
 
 
-def fetch_index(pocket, work, pins, deadline):
+def index_routes(pocket, pins):
     NEED(pocket in DISCOVERY_ROOTS, "not an approved index transport pocket")
+    digest,size=pins["index_sha256"],pins["index_size"]
+    NEED(isinstance(digest,str) and re.fullmatch(r"[a-f0-9]{64}",digest) and
+         type(size) is int and 0<size<=INDEX_CAP, "not an exact signed index digest/size")
     base=f"{DISCOVERY_ROOTS[pocket]}/main/binary-amd64"
-    for url in (f"{base}/by-hash/SHA256/{pins['index_sha256']}",f"{base}/Packages.xz"):
+    routes=[("primary-by-hash",f"{base}/by-hash/SHA256/{digest}")]
+    if pocket=="noble-security":
+        mirror="https://archive.ubuntu.com/ubuntu/dists/noble-security/main/binary-amd64"
+        routes.append(("archive-by-hash",f"{mirror}/by-hash/SHA256/{digest}"))
+    routes.append(("primary-fixed-path",f"{base}/Packages.xz"))
+    return routes
+
+
+def transfer_category(exc):
+    if isinstance(exc,subprocess.TimeoutExpired):
+        return "transfer-timeout"
+    m=re.fullmatch(r"[A-Za-z0-9.-]+: official transport unavailable \(HTTP ([0-9]{3})\)",str(exc))
+    if m:
+        return "http-"+m[1]
+    if str(exc).endswith("public metadata SHA256 differs from frozen sidecar"):
+        return "sha256-mismatch"
+    if str(exc).endswith("not regular bytes of exact signed size"):
+        return "size-or-file-type"
+    if str(exc)=="shared metadata transport deadline":
+        return "shared-deadline"
+    return "transfer-rejected"
+
+
+def diagnostic(event, pocket, **fields):
+    # Only caller-authenticated public pins/dates and fixed route/category
+    # enums are emitted, never response bodies, headers or curl exceptions.
+    print(json.dumps({"event":event,"pocket":pocket,**fields},sort_keys=True),flush=True)
+
+
+def fetch_index(pocket, work, pins, deadline):
+    for role,url in index_routes(pocket,pins):
         try:
             FIXED["download"](work/(pocket+".main.xz"),pins["index_size"],pins["index_sha256"],url,deadline=deadline)
+        except (ValueError,subprocess.TimeoutExpired) as exc:
+            diagnostic("index-transport",pocket,route=role,result=transfer_category(exc))
+        else:
+            diagnostic("index-transport",pocket,route=role,result="exact-sha-and-length")
             return url
-        except (ValueError,subprocess.TimeoutExpired):
-            pass
-    raise ValueError(f"{pocket}: unavailable exact authentically signed index (two fixed paths exhausted)")
+    raise ValueError(f"{pocket}: unavailable exact authentically signed index (fixed paths exhausted)")
 
 
 def collect(work):
@@ -139,6 +174,8 @@ def collect(work):
         for pocket in DISCOVERY_ROOTS:
             pins,date,signature,expires=discover_release(pocket,work/(pocket+".InRelease"),work/"archive.gpg",home)
             admitted[pocket]={"pins":pins,"signed_date":date,"signature_time":signature,"valid_until":expires}
+        for pocket,v in admitted.items():
+            diagnostic("signed-envelope-admitted",pocket,date=v["signed_date"],**v["pins"])
         pending={pocket:pool.submit(fetch_index,pocket,work,v["pins"],deadline)
                  for pocket,v in admitted.items()}
         for pocket,f in pending.items():
@@ -155,8 +192,7 @@ def verify_public(work, table, original, admitted, home):
         root=DISCOVERY_ROOTS[pocket]
         full[pocket+".InRelease"]=(pins["release_size"],pins["release_sha256"],root+"/InRelease")
         url=v["index_url"]
-        base=f"{root}/main/binary-amd64"
-        NEED(url in {f"{base}/by-hash/SHA256/{pins['index_sha256']}",f"{base}/Packages.xz"},
+        NEED(url in {candidate for _,candidate in index_routes(pocket,pins)},
              "unapproved package index output source")
         full[pocket+".main.xz"]=(pins["index_size"],pins["index_sha256"],url)
         meta[pocket]=pins
