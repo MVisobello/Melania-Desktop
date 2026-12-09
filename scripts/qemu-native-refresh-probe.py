@@ -15,7 +15,16 @@ import sys
 U, H, I = C.c_uint32, C.c_uint16, C.c_int
 BASELINE, TRIAL = 74993, 60004
 EXPECTED_CLOCK_TOTALS = {BASELINE: (82290, 1382, 794), TRIAL: (65000, 1344, 806)}
+EXPECTED_FULL_RIGHT = {
+    rate: dict(clock=clock, flags=10, hdisplay=1024, hskew=0, hsync_end=he,
+               hsync_start=hs, htotal=ht, vdisplay=768, vscan=0, vsync_end=ve,
+               vsync_start=771, vtotal=vt)
+    for rate, (clock, ht, vt), hs, he, ve in (
+        (60004, EXPECTED_CLOCK_TOTALS[60004], 1048, 1184, 777),
+        (74993, EXPECTED_CLOCK_TOTALS[74993], 1280, 1310, 774))
+}
 OPT_IN = "MELANIA_QEMU_NATIVE_REFRESH_PROBE"
+OFFERS_OPT_IN = "MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS"
 DUAL_OPT_IN = "MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY"
 
 
@@ -243,20 +252,22 @@ def is_card_hotplug(data, sender_port, devpath):
             {b"ACTION=change", b"SUBSYSTEM=drm", b"HOTPLUG=1",b"DEVPATH="+devpath}.issubset(parts))
 
 
-def observe_secondary_notification(left_hash):
+def observe_secondary_notification(left_hash, *, reset=False):
     import hashlib
     import socket
     import time
     guest_connector(1)
     if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
         raise ValueError("explicit stock dual-head EDID observation opt-in required")
+    if reset and os.environ.get(OFFERS_OPT_IN) != "YES_DISPOSABLE_QEMU":
+        raise ValueError("explicit kernel-offers reset scope required")
     base = Path("/sys/class/drm")
     devpath = b"/" + os.fsencode((base / "card0").resolve(strict=True).relative_to("/sys"))
     deadline = time.monotonic() + 10
     with socket.socket(socket.AF_NETLINK,socket.SOCK_DGRAM,15) as events:
         events.bind((0,1))
         events.settimeout(0.1)
-        print("MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true",flush=True)
+        print("MELANIA_QEMU_VIRTUAL_EDID_REQUEST_" + ("RESET" if reset else "RIGHT") + "=true",flush=True)
         while time.monotonic() < deadline:
             if hashlib.sha256((base/"card0-Virtual-1"/"edid").read_bytes()).hexdigest()!=left_hash:
                 raise ValueError("Virtual-1 EDID changed during Virtual-2 negotiation")
@@ -265,7 +276,7 @@ def observe_secondary_notification(left_hash):
             except TimeoutError:
                 continue
             if is_card_hotplug(payload,port,devpath):
-                print("MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true",flush=True)
+                print("MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_" + ("RESET_" if reset else "") + "HOTPLUG=true",flush=True)
                 return
     raise ValueError("no pinned kernel DRM card hotplug while Virtual-2 was forced closed")
 
@@ -315,7 +326,17 @@ def right_exact_offers(connector):
             offers.setdefault(timing(mode),[]).append(fingerprint(mode))
     return offers
 
-def edid_ownership_boundary(stage):
+def validate_kernel_offers(offers, paired):
+    expected = {60004,74993} if paired else {60004}
+    if set(offers) != expected:
+        raise ValueError("unexpected exact 1024x768 kernel rate catalogue")
+    for rate in expected:
+        rows=offers[rate]
+        if len(rows)!=1 or rows[0]!=EXPECTED_FULL_RIGHT[rate]:
+            raise ValueError(f"nonunique or different full kernel timing for {rate} mHz")
+
+
+def edid_ownership_boundary(stage, *, kernel_offers=False):
     if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
         raise ValueError("explicit stock dual-head EDID observation opt-in required")
     left, dev = guest_connector(1)
@@ -366,7 +387,70 @@ def edid_ownership_boundary(stage):
     finally:
         os.close(fd)
     # Stage labels are kept out of this object: compare raw bytes across fences.
-    return dict(device=dev,right=right,left=first[0])
+    result=dict(device=dev,right=right,left=first[0])
+    if kernel_offers:
+        if os.environ.get(OFFERS_OPT_IN)!="YES_DISPOSABLE_QEMU":
+            raise ValueError("explicit kernel-offers observation scope required")
+        result["offers"]=first[1]
+    return result
+
+
+def validate_kernel_offers_serial(lines):
+    order=[]
+    boundary=None
+    prefix="MELANIA_QEMU_KERNEL_OFFERS_"
+    closed=("ORIGINAL","ARMED","NOTIFIED","RESET_ARMED","FINAL")
+
+    def only(predicate):
+        found=[(i,line) for i,line in enumerate(lines) if predicate(line)]
+        if len(found)!=1:
+            raise ValueError("missing or duplicate kernel-offers evidence")
+        order.append(found[0][0])
+        return found[0][1]
+
+    def phase(stage):
+        nonlocal boundary
+        key=prefix+stage+"="
+        sample=json.loads(only(lambda line: line.startswith(key))[len(key):])
+        offers=sample.pop("offers")
+        if stage in closed:
+            if offers is not None:
+                raise ValueError(f"{stage} was not the unowned disconnected fence")
+        else:
+            validate_kernel_offers({int(rate):rows for rate,rows in offers.items()},stage=="CHANGED")
+        if boundary is None:
+            boundary=sample
+        if sample!=boundary:
+            raise ValueError("primary scanout or right connector identity changed")
+        right=sample["right"]
+        left=sample["left"]
+        if not (sample["device"]>0 and right>0 and left["connector"]>0 and right!=left["connector"]
+                and min(left["encoder"],left["crtc"],left["framebuffer"])>0
+                and left["refresh_millihz"]==74994 and "74994" in left["rows"]):
+            raise ValueError("missing pinned original primary scanout")
+
+    def marker(label):
+        only(lambda line: line==label)
+
+    phase("ORIGINAL")
+    phase("STOCK")
+    phase("ARMED")
+    marker("MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true")
+    marker("MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true")
+    phase("NOTIFIED")
+    phase("CHANGED")
+    phase("RESET_ARMED")
+    marker("MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RESET=true")
+    marker("MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_RESET_HOTPLUG=true")
+    phase("RESTORED")
+    phase("FINAL")
+    marker(prefix+"INVENTORY_COMPLETE=true")
+    marker("MELANIA_QEMU_NATIVE_GUEST_EXIT=0")
+    if order!=sorted(set(order)) or any(
+            line.startswith(("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_", "MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=",
+                             "MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256="))
+            for line in lines):
+        raise ValueError("kernel-offers inventory is not an ordered read-only pre-worker proof")
 
 
 def main():
@@ -378,7 +462,27 @@ def main():
     action.add_argument("--wait-right-kernel-notification", metavar="LEFT_SHA256")
     action.add_argument("--verify-secondary-edid", nargs=2, metavar=("LEFT_SHA256", "RIGHT_SHA256"))
     action.add_argument("--edid-ownership-boundary", choices=("closed","open"))
+    action.add_argument("--wait-right-kernel-reset", metavar="LEFT_SHA256")
+    action.add_argument("--kernel-offers-boundary", choices=("closed","stock","changed"))
+    action.add_argument("--kernel-offers-serial", type=Path)
     args = parser.parse_args()
+    if args.kernel_offers_serial:
+        try:
+            validate_kernel_offers_serial(args.kernel_offers_serial.read_text().splitlines())
+        except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
+            parser.exit(1,f"QEMU kernel-offers serial proof refused: {err}\n")
+        print("MELANIA_QEMU_KERNEL_OFFERS_STOCK_CHANGED_RESTORED=true")
+        return
+    if args.kernel_offers_boundary:
+        stage=args.kernel_offers_boundary
+        try:
+            proof=edid_ownership_boundary("closed" if stage=="closed" else "open",kernel_offers=True)
+            if stage!="closed":
+                validate_kernel_offers(proof["offers"],stage=="changed")
+        except (OSError,ValueError) as err:
+            parser.exit(1,f"QEMU kernel-offers boundary refused: {err}\n")
+        print(json.dumps(proof,sort_keys=True))
+        return
     if args.edid_ownership_boundary:
         try:
             proof=edid_ownership_boundary(args.edid_ownership_boundary)
@@ -386,9 +490,10 @@ def main():
             parser.exit(1,f"QEMU EDID ownership boundary refused: {err}\n")
         print(json.dumps(proof,sort_keys=True))
         return
-    if args.wait_right_kernel_notification:
+    if args.wait_right_kernel_notification or args.wait_right_kernel_reset:
         try:
-            observe_secondary_notification(args.wait_right_kernel_notification)
+            observe_secondary_notification(args.wait_right_kernel_notification or args.wait_right_kernel_reset,
+                                           reset=bool(args.wait_right_kernel_reset))
         except (OSError,ValueError) as err:
             parser.exit(1,f"QEMU Virtual-2 notification preflight failed: {err}\n")
         return

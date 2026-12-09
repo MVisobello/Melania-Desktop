@@ -6,6 +6,7 @@ set -euo pipefail
   { echo 'Explicit disposable QEMU opt-in required' >&2; exit 78; }
 dual_refresh_inventory=0
 dual_refresh_edid=0
+dual_refresh_kernel_offers=0
 case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   direct)
     guest_arg=--direct-gpu-only
@@ -175,6 +176,13 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true
     focused=$proof ;;
+  dual-refresh-kernel-offers)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
   dual-refresh-edid-inventory)
     guest_arg=--dual-output-only
     vm_timeout=1200
@@ -232,6 +240,8 @@ if [[ "$dual_refresh_inventory" == 1 ]]; then
   dual_refresh_gate='MELANIA_QEMU_DUAL_REFRESH_INVENTORY=YES_DISPOSABLE_QEMU '
   if [[ "$dual_refresh_edid" == 1 ]]; then
     dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_EDID=YES_DISPOSABLE_QEMU '
+  elif [[ "$dual_refresh_kernel_offers" == 1 ]]; then
+    dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS=YES_DISPOSABLE_QEMU '
   fi
 fi
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
@@ -328,7 +338,7 @@ serial="$report/serial.log"
 drag_pid=''
 observer_log="$report/qmp-retained-drag.log"
 display_backend=none
-if [[ "$dual_refresh_edid" == 1 ]]; then
+if [[ "$dual_refresh_edid" == 1 || "$dual_refresh_kernel_offers" == 1 ]]; then
   command -v dbus-daemon >/dev/null && command -v gdbus >/dev/null || exit 78
   qemu-system-x86_64 -display help | grep -Eq '^[[:space:]]*dbus[[:space:]]*$' ||
     { echo 'Stock host QEMU has no D-Bus display module' >&2; exit 78; }
@@ -445,7 +455,11 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
     exit 1
   fi
 done
-if [[ "$dual_refresh_inventory" == 1 ]]; then
+if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
+  python3 "$root/scripts/qemu-native-refresh-probe.py" --kernel-offers-serial "$normalized"
+  grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_REQUEST_ACK=true' "$observer_log"
+  grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true' "$observer_log"
+elif [[ "$dual_refresh_inventory" == 1 ]]; then
   python3 - "$normalized" "$dual_refresh_edid" <<'PY_DUAL_INVENTORY'
 import json
 from pathlib import Path

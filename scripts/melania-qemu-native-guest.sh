@@ -2967,6 +2967,50 @@ run_dual_output_probe() (
   log="$(mktemp -t melania-dual-output-XXXXXX)"
   trap 'if ((restored==0)); then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
   local edid="${MELANIA_QEMU_DUAL_REFRESH_EDID:-}"
+  local offers="${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}"
+  if [[ -n "$offers" ]]; then
+    [[ "$offers" == YES_DISPOSABLE_QEMU && -z "$edid" &&
+       "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]] ||
+      fatal 'invalid_explicit_dual_refresh_kernel_offers_scope'
+    local left_hash
+    left_hash="$(sha256sum < "$first/edid" | cut -d' ' -f1)"
+    # Use the same non-modesetting sysfs connector force/reprobe and the same
+    # right-only private host request; do not identify a right EDID payload.
+    kernel_offers_probe() {
+      MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+        MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU \
+        timeout "$1" python3 /mnt/melania-native/qemu-native-refresh-probe.py "${@:2}"
+    }
+    kernel_offers_sample() {
+      local label="$1" data
+      data="$(kernel_offers_probe 5s --kernel-offers-boundary "$2")" ||
+        fatal "dual_refresh_kernel_offers_${label}_not_proven"
+      [[ "$(sha256sum < "$first/edid" | cut -d' ' -f1)" == "$left_hash" ]] ||
+        fatal 'dual_refresh_kernel_offers_primary_edid_changed'
+      report "MELANIA_QEMU_KERNEL_OFFERS_${label}=$data"
+    }
+    kernel_offers_sample ORIGINAL closed
+    printf '%s\n' on > "$second/status" || fatal 'kernel_offers_stock_reprobe_failed'
+    kernel_offers_sample STOCK stock
+    printf '%s\n' off > "$second/status" || fatal 'kernel_offers_right_force_off_failed'
+    kernel_offers_sample ARMED closed
+    kernel_offers_probe 12s --wait-right-kernel-notification "$left_hash" ||
+      fatal 'kernel_offers_right_notification_missing'
+    kernel_offers_sample NOTIFIED closed
+    printf '%s\n' on > "$second/status" || fatal 'kernel_offers_changed_reprobe_failed'
+    kernel_offers_sample CHANGED changed
+    printf '%s\n' off > "$second/status" || fatal 'kernel_offers_reset_force_off_failed'
+    kernel_offers_sample RESET_ARMED closed
+    kernel_offers_probe 12s --wait-right-kernel-reset "$left_hash" ||
+      fatal 'kernel_offers_reset_notification_missing'
+    printf '%s\n' on > "$second/status" || fatal 'kernel_offers_restored_reprobe_failed'
+    kernel_offers_sample RESTORED stock
+    printf '%s\n' detect > "$second/status" || fatal 'kernel_offers_console_restore_failed'
+    kernel_offers_sample FINAL closed
+    restored=1
+    report 'MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true'
+    return 0
+  fi
   if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then
     [[ "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]] ||
       fatal 'dual_refresh_EDID_fence_requires_exact_inventory'

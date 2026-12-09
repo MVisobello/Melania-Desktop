@@ -157,3 +157,64 @@ class DisposableEdid(unittest.TestCase):
             host.console_identities("fixture",wrong)
         with self.assertRaisesRegex(ValueError,"unapproved"):
             host.set_right("fixture","unrelated",1280,800,wrong)
+
+
+class KernelOffers(unittest.TestCase):
+    @staticmethod
+    def serial():
+        import json
+        right=guest.EXPECTED_FULL_RIGHT
+        base=dict(device=57856, right=43,
+                  left=dict(connector=36, encoder=37, crtc=35, framebuffer=46,
+                            refresh_millihz=74994,rows={"74994":{"clock":125000}}))
+        def phase(name, rates=()):
+            offers={rate:[right[rate]] for rate in rates} if rates else None
+            return "MELANIA_QEMU_KERNEL_OFFERS_"+name+"="+json.dumps(dict(base,offers=offers))
+        return [
+            phase("ORIGINAL"), phase("STOCK",[60004]), phase("ARMED"),
+            "MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true",
+            "MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true",
+            phase("NOTIFIED"), phase("CHANGED",[60004,74993]), phase("RESET_ARMED"),
+            "MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RESET=true",
+            "MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_RESET_HOTPLUG=true",
+            phase("RESTORED",[60004]), phase("FINAL"),
+            "MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true",
+            "MELANIA_QEMU_NATIVE_GUEST_EXIT=0",
+        ]
+
+    def test_exact_oracle_uses_actual_host_cli(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"serial"
+            path.write_text("\n".join(self.serial())+"\n")
+            result=subprocess.run([sys.executable, str(ROOT/"scripts/qemu-native-refresh-probe.py"),
+                                   "--kernel-offers-serial",str(path)],capture_output=True,text=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(result.stdout.strip(),"MELANIA_QEMU_KERNEL_OFFERS_STOCK_CHANGED_RESTORED=true")
+
+    def test_fails_wrong_full_timing_stale_reset_changed_front_and_out_of_order(self):
+        pristine=self.serial()
+        for changed in (
+            pristine[:6]+[pristine[6].replace('"hsync_end": 1310','"hsync_end": 1311')]+pristine[7:],
+            pristine[:10]+[pristine[6].replace("_CHANGED=","_RESTORED=")]+pristine[11:],
+            pristine[:11]+[pristine[11].replace('"framebuffer": 46','"framebuffer": 47')]+pristine[12:],
+            pristine[:9]+[pristine[10],pristine[9]]+pristine[11:],
+            pristine+["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2"],
+            pristine+["MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256=not-a-claim"],
+        ):
+            with self.assertRaises(ValueError):
+                guest.validate_kernel_offers_serial(changed)
+
+    def test_host_mode_is_explicit_and_never_uses_worker_or_raw_edid_profile(self):
+        runner=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
+        mode=runner.split("  dual-refresh-kernel-offers)",1)[1].split("  dual-refresh-edid-inventory)",1)[0]
+        self.assertIn("dual_refresh_kernel_offers=1",mode)
+        self.assertNotIn("dual_refresh_edid=1",mode)
+        script=(ROOT/"scripts/melania-qemu-native-guest.sh").read_text()
+        branch=script.split('  if [[ -n "$offers" ]]; then',1)[1].split('  if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then',1)[0]
+        self.assertIn('-z "$edid"',branch)
+        self.assertIn("kernel_offers_sample FINAL closed",branch)
+        self.assertIn("return 0",branch)
+        self.assertNotIn("run_native_xdg_multihead_shm_probe",branch)
+        self.assertNotIn("--verify-secondary-edid",branch)
