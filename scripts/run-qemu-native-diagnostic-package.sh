@@ -120,7 +120,12 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
 fi
 cloud-localds seed.iso user-data meta-data
 status=0
-timeout --signal=TERM --kill-after=10s 1200s qemu-system-x86_64 \
+watchdog=(timeout --signal=TERM --kill-after=10s 1200s)
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:startup-refusal ]]; then
+  watchdog=(python3 "$root/scripts/watch-qemu-package-refusal.py" --serial "$report/serial.log"
+    --receipt "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" --)
+fi
+"${watchdog[@]}" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -display none -vga virtio -serial "file:$report/serial.log" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \

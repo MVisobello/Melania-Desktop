@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import socket
 import struct
+import sys
 import subprocess
 import threading
 import tempfile
@@ -16,6 +17,69 @@ spec = importlib.util.spec_from_file_location("qemu_native_session_greeter", SCR
 greeter = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
 spec.loader.exec_module(greeter)
+
+WATCHDOG = ROOT / "scripts/watch-qemu-package-refusal.py"
+watchdog_spec = importlib.util.spec_from_file_location("refusal_vm_watchdog", WATCHDOG)
+watchdog = importlib.util.module_from_spec(watchdog_spec)
+assert watchdog_spec.loader is not None
+watchdog_spec.loader.exec_module(watchdog)
+ARCHIVE_RECEIPT = "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=" + "a" * 40 + " 0.1~vm2"
+
+
+class StartupRefusalVmWatchdog(unittest.TestCase):
+    def test_only_exact_complete_archive_identity_switches_stage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            serial = Path(temp) / "serial.log"
+            reader = watchdog.ReceiptReader(serial, ARCHIVE_RECEIPT)
+            self.assertFalse(reader.seen())
+            serial.write_bytes(b"prefix " + ARCHIVE_RECEIPT.encode() + b"\r\n")
+            self.assertFalse(reader.seen())
+            with serial.open("ab") as stream:
+                stream.write(ARCHIVE_RECEIPT[:-4].encode())
+                self.assertFalse(reader.seen())
+                stream.write(ARCHIVE_RECEIPT[-4:].encode() + b"\r\n")
+            self.assertTrue(reader.seen())
+            self.assertFalse(reader.seen())
+
+    def test_host_watchdog_entrypoint_fails_if_guest_exits_without_receipt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            serial = Path(temp) / "serial.log"
+            checked = subprocess.run([sys.executable, WATCHDOG, "--serial", serial,
+                                      "--receipt", ARCHIVE_RECEIPT, "--", sys.executable, "-c", "pass"],
+                                     capture_output=True, text=True, timeout=5)
+            self.assertEqual(checked.returncode, 78)
+            self.assertIn("exited without exact archive receipt", checked.stderr)
+
+    def test_host_watchdog_times_out_and_terminates_a_stalled_provisioner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            serial = Path(temp) / "serial.log"
+            checked = watchdog.run(serial, ARCHIVE_RECEIPT,
+                                   [sys.executable, "-c", "import time; time.sleep(10)"],
+                                   legacy=.1, provisioning=.3, completion=.15, interval=.01)
+            self.assertEqual(checked, 124)
+
+    def test_late_receipt_never_rearms_and_early_receipt_keeps_legacy_bound(self):
+        for times, receipt_sequence, expected_checks in [
+            ([0, 1, 1210, 1509, 1510], [False, True], 2),
+            ([0, 10, 1199, 1200], [True], 1),
+        ]:
+            with self.subTest(times=times), \
+                 patch.object(watchdog.time, "monotonic", side_effect=times), \
+                 patch.object(watchdog.time, "sleep"), \
+                 patch.object(watchdog.ReceiptReader, "seen", side_effect=receipt_sequence) as receipts, \
+                 patch.object(watchdog.subprocess, "Popen") as vm, \
+                 patch.object(watchdog, "terminate"):
+                vm.return_value.poll.return_value = None
+                self.assertEqual(watchdog.run(Path("serial.log"), ARCHIVE_RECEIPT, ["vm"]), 124)
+                self.assertEqual(receipts.call_count, expected_checks)
+
+    def test_runner_keeps_default_one_phase_and_lookup_is_scoped(self):
+        source = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        self.assertIn('watchdog=(timeout --signal=TERM --kill-after=10s 1200s)', source)
+        self.assertIn('if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:startup-refusal ]]; then\n  watchdog=(python3', source)
+        self.assertIn('MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version', source)
+        self.assertEqual((watchdog.LEGACY_SECONDS, watchdog.PROVISION_SECONDS,
+                          watchdog.MIN_COMPLETION_SECONDS), (1200, 1500, 300))
 
 
 class GreetdHandshake(unittest.TestCase):

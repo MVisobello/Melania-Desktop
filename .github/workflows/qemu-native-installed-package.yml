@@ -13,6 +13,7 @@ on:
       - 'scripts/package-native-diagnostic-deb.py'
       - 'scripts/qemu-native-diagnostic-package-guest.sh'
       - 'scripts/run-qemu-native-diagnostic-package.sh'
+      - 'scripts/watch-qemu-package-refusal.py'
       - 'tests/test_native_installed_qemu_runtime.py'
       - 'scripts/qemu-native-login-guest.sh'
       - 'scripts/qemu-native-login-session.sh'
