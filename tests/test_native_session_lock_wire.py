@@ -25,13 +25,27 @@ class LockWire(unittest.TestCase):
         self.assertIn('self.output.owns(&output)',handler)
         self.assertIn('surface.with_pending_state',handler)
         self.assertNotIn('confirmation.lock()',handler)
-        self.assertNotIn('confirm_outputs_covered(',BRIDGE)
+        self.assertNotIn('confirm_outputs_covered(',handler)
+        headless=BRIDGE.split("if !lock_wire_held {return Ok(());}",1)[0]
+        refusal=BRIDGE.split("owner.release()?;\n                result?;",1)[1].split(
+            "if state.lock_wire_pending.is_some()&&",1)[0]
+        self.assertNotIn('confirm_outputs_covered(',headless)
+        self.assertNotIn('locker.lock()',refusal)
+        self.assertIn('state.lock_wire_pending.take();',refusal)
         self.assertIn('self.lock_wire_pending.take()',BRIDGE)
         self.assertIn('metadata.width==1280&&metadata.height==800',BRIDGE)
         self.assertIn('r.ack_configure(serial)',CLIENT)
         self.assertIn('surface.attach(Some(&buffer)',CLIENT)
         self.assertIn('if s.locked{return Err',CLIENT)
         self.assertIn('!s.finished||!s.released',CLIENT)
+    def test_kms_client_does_not_conflate_protocol_ack_with_scanout(self):
+        self.assertIn('if kms_locker && std::env::var("MELANIA_QEMU_LOCK_WIRE_KMS")',CLIENT)
+        self.assertLess(CLIENT.index('||s.locked||s.finished'),CLIENT.index('surface.commit()'))
+        branch=CLIENT.split('if kms_locker {',1)[1].split('for _ in 0..4{',1)[0]
+        self.assertLess(branch.index('if s.finished'),branch.index('if s.locked'))
+        self.assertLess(branch.index('MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true'),
+                        branch.index('std::process::exit(0)'))
+        self.assertNotIn('.unlock_and_destroy(',branch)
     def test_guest_and_host_require_separate_wire_evidence(self):
         for marker in ('LOCK_WIRE_PEER_TRUSTED=false','LOCK_WIRE_PEER_TRUSTED=true',
                        'LOCK_WIRE_SURFACE_CONFIGURED=true','LOCK_WIRE_CONFIGURED_BUFFER=true',

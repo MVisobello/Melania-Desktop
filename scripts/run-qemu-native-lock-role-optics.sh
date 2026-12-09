@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Disposable Ubuntu guest for ordinary lock trusted role + actual KMS optics.
+# Refusal is the default; held is a distinct disposable VM with no unlock.
+set -euo pipefail
+[[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
+plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]] || exit 78
+guest="$(realpath "$1")"
+locker="$(realpath "$2")"
+report="$(realpath "$3")"
+root="$(cd "$(dirname "$0")" && pwd)"
+[[ -x "$guest" && -x "$locker" && -d "$report" && ! -e "$report/serial.log" && ! -e "$report/host.log" ]] || exit 78
+work="$(mktemp -d)"
+vm=''
+trap '[[ -z "$vm" ]] || { kill -TERM "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true; }; rm -rf "$work"' EXIT
+cd "$work"
+base=https://cloud-images.ubuntu.com/noble/current
+name=noble-server-cloudimg-amd64.img
+curl -fsSL --retry 2 --connect-timeout 20 --max-time 240 "$base/$name" -o base.qcow2
+curl -fsSL --retry 2 --connect-timeout 20 --max-time 60 "$base/SHA256SUMS" -o SHA256SUMS
+digest="$(awk -v name="$name" '$2==name || $2=="*"name {print $1}' SHA256SUMS)"
+[[ "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+printf '%s  base.qcow2\n' "$digest" | sha256sum --strict -c -
+printf '%s  %s/%s\n' "$digest" "$base" "$name" > "$report/image.digest"
+qemu-img create -q -f qcow2 -F qcow2 -b "$work/base.qcow2" guest.qcow2
+# The ordinary PAM lane also installs GCC and development headers in its
+# throwaway guest. First-boot cloud-init grows root in this sparse overlay.
+if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]]; then
+  qemu-img resize guest.qcow2 +3G
+fi
+install -m 0555 "$guest" melania-native
+install -m 0555 "$locker" lock-wire-client
+cat > guest.sh <<'GUEST'
+#!/bin/bash
+set -euo pipefail
+plan="$(cat /mnt/lock-proof/plan)"
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]]
+exec > /dev/ttyS0 2>&1
+code=1
+stage=runtime_dir
+client=''
+server=''
+trap 'for pid in "$client" "$server"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then
+  for f in /run/melania-native-qemu/{server,client}.log; do [[ ! -s "$f" ]] || tail -n 40 "$f"; done
+  echo "MELANIA_LOCK_ROLE_VM_FAIL=$stage"
+fi; systemctl --no-block poweroff' EXIT
+install -d -m 0700 /run/melania-native-qemu
+stage=drivers
+modprobe virtio_console
+modprobe virtio_gpu
+stage=virtio_channel
+for _ in $(seq 1 50); do
+  [[ ! -c /dev/virtio-ports/org.melania.qemu.ordinary-lock-proof ]] || break
+  sleep .1
+done
+[[ -c /dev/virtio-ports/org.melania.qemu.ordinary-lock-proof ]]
+stage=virtio_drm_card
+cards=()
+for node in /sys/class/drm/card*; do
+  name="${node##*/}"
+  [[ "$name" =~ ^card[0-9]+$ && -c "/dev/dri/$name" ]] || continue
+  for driver in "$node/device/driver" "$node/device"/virtio*/driver; do
+    [[ -L "$driver" && "$(basename "$(readlink -f "$driver")")" == virtio_gpu ]] || continue
+    cards+=("$name")
+    break
+  done
+done
+printf 'MELANIA_LOCK_ROLE_VM_VIRTIO_CARDS=%s\n' "${cards[*]}"
+((${#cards[@]}==1))
+stage=seatd
+systemctl start seatd
+stage=dedicated_tty
+chvt 1
+[[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]]
+export XDG_RUNTIME_DIR=/run/melania-native-qemu
+unset DISPLAY WAYLAND_DISPLAY
+if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]]; then
+  stage=ordinary_pam
+  exec env MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST=YES_DISPOSABLE_QEMU \
+    python3 /mnt/lock-proof/qemu-ordinary-lock-account.py "${cards[0]}"
+fi
+fifo="$XDG_RUNTIME_DIR/server.pipe"
+target="$XDG_RUNTIME_DIR/socket-name"
+log="$XDG_RUNTIME_DIR/server.log"
+client_log="$XDG_RUNTIME_DIR/client.log"
+stage=private_wayland_logs
+mkfifo -m 0600 "$fifo"
+tee "$log" < "$fifo" &
+relay=$!
+locker_mode=locker
+if [[ "$plan" == held ]]; then
+  locker_mode=kms-locker-exit
+  export MELANIA_QEMU_LOCK_WIRE_KMS=YES_QEMU_VM
+  export MELANIA_NATIVE_QEMU_ORDINARY_LOCK_HELD=YES_DISPOSABLE_QEMU
+fi
+MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM /mnt/lock-proof/lock-wire-client "$locker_mode" "$target" > "$client_log" 2>&1 &
+client=$!
+MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
+MELANIA_NATIVE_QEMU_ORDINARY_LOCK=YES_DISPOSABLE_QEMU \
+MELANIA_NATIVE_QEMU_ORDINARY_LOCK_OPTICS=YES_DISPOSABLE_QEMU \
+MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+MELANIA_NATIVE_LOCK_WIRE_PROBE=YES_QEMU_VM \
+MELANIA_NATIVE_TRUSTED_LOCK_PID="$client" \
+timeout --signal=TERM --kill-after=3s 32s /mnt/lock-proof/melania-native \
+  --experimental-wayland-seat < /dev/tty1 > "$fifo" 2>&1 &
+server=$!
+stage=wayland_socket
+name=''
+for _ in $(seq 1 180); do
+  name="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$log" | head -n 1)"
+  [[ -z "$name" ]] || break
+  kill -0 "$server" 2>/dev/null || break
+  sleep .05
+done
+[[ -n "$name" && -S "$XDG_RUNTIME_DIR/$name" ]]
+stage=untrusted_registry
+MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM WAYLAND_DISPLAY="$name" \
+  timeout --signal=TERM --kill-after=2s 5s /mnt/lock-proof/lock-wire-client intruder
+stage=trusted_role
+(umask 077; printf '%s\n' "$name" > "$target.tmp"; mv "$target.tmp" "$target")
+for _ in $(seq 1 220); do
+  kill -0 "$client" 2>/dev/null || break
+  sleep .05
+done
+if kill -0 "$client" 2>/dev/null || ! wait "$client"; then
+  cat "$client_log"
+  exit 1
+fi
+client=''
+if [[ "$plan" == held ]]; then
+  stage=wait_for_host_to_quit_with_black_fb
+  cat "$client_log"
+  grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true' "$client_log"
+  grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true' "$client_log"
+  echo 'MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true'
+  # The host owns the VM exit. Do not let a successful fixture restore
+  # the console, kill the compositor or run a VT handoff before QMP quit.
+  wait "$server"
+  exit 1
+fi
+wait "$server"
+server=''
+wait "$relay"
+cat "$client_log"
+grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true' "$client_log"
+grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_REFUSED=true' "$client_log"
+grep -Fxq 'MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_REFUSES_LOCKED=true' "$log"
+echo 'MELANIA_LOCK_ROLE_VM_GUEST_EXIT=0'
+code=0
+GUEST
+printf '%s\n' "$plan" > plan
+payload=(melania-native lock-wire-client guest.sh plan)
+if [[ "$plan" == restore || "$plan" == restore-input ]]; then
+  protocol="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
+  wayland-scanner client-header "$protocol" xdg-shell-client-protocol.h
+  wayland-scanner private-code "$protocol" xdg-shell-protocol.c
+  cc -std=c17 -Wall -Wextra -Werror -I. $(pkg-config --cflags cairo wayland-client) \
+    "$root/qemu-ordinary-lock-notes.c" xdg-shell-protocol.c \
+    $(pkg-config --libs cairo wayland-client) -o notes
+  payload+=(notes)
+fi
+if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]]; then
+  cp "$root/qemu-ordinary-lock-account.py" "$root/../melania-native/auth/pam-verifier.c" .
+  payload+=(qemu-ordinary-lock-account.py pam-verifier.c)
+fi
+genisoimage -quiet -r -V MELANIALOCK -o probe.iso "${payload[@]}"
+cat > user-data <<'SEED'
+#cloud-config
+package_update: true
+package_upgrade: false
+packages:
+  - seatd
+  - libinput10
+  - libdrm2
+  - libgbm1
+  - libegl1
+  - libgles2
+  - libgl1-mesa-dri
+  - libxkbcommon0
+  - libwayland-client0
+  - libwayland-server0
+SEED
+if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]]; then
+  cat >> user-data <<'SEED'
+  - acl
+  - gcc
+  - libc6-dev
+  - libpam0g-dev
+SEED
+fi
+if [[ "$plan" == restore || "$plan" == restore-input ]]; then
+  cat >> user-data <<'SEED'
+  - libcairo2
+  - fonts-dejavu-core
+SEED
+fi
+cat >> user-data <<'SEED'
+runcmd:
+  - [mkdir, -p, /mnt/lock-proof]
+  - [mount, -o, ro, /dev/disk/by-label/MELANIALOCK, /mnt/lock-proof]
+  - [bash, /mnt/lock-proof/guest.sh]
+SEED
+printf '%s\n' 'instance-id: melania-lock-virtio-qemu' 'local-hostname: lock-virtio-qemu' > meta-data
+cat > network-config <<'NET'
+version: 2
+ethernets:
+  proofnic:
+    match:
+      macaddress: "52:54:00:12:34:56"
+    dhcp4: true
+    optional: true
+NET
+cloud-localds --network-config=network-config seed.iso user-data meta-data
+cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+: > "$report/serial.log"
+timeout --signal=TERM --kill-after=5s 900s qemu-system-x86_64 \
+  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 1536 -display none \
+  -netdev user,id=bootdhcp -device virtio-net-pci,netdev=bootdhcp,mac=52:54:00:12:34:56 \
+  -monitor none -no-reboot -serial "file:$report/serial.log" \
+  -device virtio-vga,id=lockgpu -qmp "unix:$work/optics.qmp,server=on,wait=off" \
+  -device qemu-xhci,id=lockusb -device usb-kbd,bus=lockusb.0 -device usb-tablet,bus=lockusb.0 \
+  -drive if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive "if=pflash,unit=1,format=raw,file=$work/vars.fd" \
+  -device virtio-scsi-pci,id=scsi \
+  -drive "if=none,file=$work/guest.qcow2,id=disk,format=qcow2" -device scsi-hd,drive=disk \
+  -drive "if=none,file=$work/seed.iso,id=seed,format=raw,media=cdrom,readonly=on" -device scsi-cd,drive=seed \
+  -drive "if=none,file=$work/probe.iso,id=probe,format=raw,media=cdrom,readonly=on" -device scsi-cd,drive=probe \
+  -device virtio-serial-pci,id=lockbus \
+  -chardev "socket,id=lockproof,path=$work/lock.sock,server=on,wait=off" \
+  -device virtserialport,bus=lockbus.0,chardev=lockproof,name=org.melania.qemu.ordinary-lock-proof &
+vm=$!
+if ! MELANIA_LOCK_ROLE_VM_PLAN="$plan" python3 "$root/observe-qemu-native-lock-role-optics.py" "$work/optics.qmp" "$work/lock.sock" "$report/serial.log" "$report" > "$report/host.log" 2>&1; then
+  cat "$report/host.log"
+  tail -n 150 "$report/serial.log"
+  exit 1
+fi
+wait "$vm"
+vm=''
+cat "$report/host.log"

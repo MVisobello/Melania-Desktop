@@ -41,6 +41,9 @@ class LockInputIsolation(unittest.TestCase):
             self.assertIn(marker,HOST)
         self.assertIn("lock input probe requires isolated headless seat mode",BRIDGE)
         self.assertIn("MELANIA_NATIVE_SESSION_READY=false",BRIDGE)
-        self.assertNotIn("confirm_outputs_covered(",BRIDGE)
+        headless=BRIDGE.split("if state.lock_input_probe{",1)[1].split(
+            "if !state.lock_input_probe &&",1)[0]
+        self.assertNotIn("confirm_outputs_covered(",headless)
+        self.assertNotIn("locker.lock()",headless)
 if __name__=="__main__":
     unittest.main()
