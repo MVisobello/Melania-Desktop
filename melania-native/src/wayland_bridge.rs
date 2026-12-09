@@ -7352,6 +7352,11 @@ fn probe_qemu_ordinary_restored_notes_input(
                         println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_POINT=x:{x:.1} y:{y:.1}");
                         std::io::stdout().flush()?;
                     },
+                    Action::OutsideClickComplete=>{
+                        if state.focused.is_some() {return Err("outside left release established Notes focus".into());}
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_CLICK_DROPPED=2");
+                        std::io::stdout().flush()?;
+                    },
                     Action::NegativeComplete=>{
                         if state.focused.is_some() {return Err("out-of-window Notes input established focus".into());}
                         println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_DROPPED=2,2");
@@ -7379,6 +7384,11 @@ fn probe_qemu_ordinary_restored_notes_input(
                             serial:SERIAL_COUNTER.next_serial(),time,
                         });
                         pointer.frame(state);
+                        if !down {
+                            display.flush_clients()?;
+                            println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_CLICK_DELIVERED=2");
+                            std::io::stdout().flush()?;
+                        }
                     },
                     Action::F9{down,time}=>{
                         if state.focused.as_ref()!=Some(role) {return Err("Notes F9 lost exact focus".into());}

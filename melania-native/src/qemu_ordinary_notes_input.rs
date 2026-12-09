@@ -11,6 +11,7 @@ pub(super) enum Sample {
 pub(super) enum Action {
     NoDelivery,
     OutsidePoint{x:f64,y:f64},
+    OutsideClickComplete,
     NegativeComplete,
     Point{x:f64,y:f64,time:u32},
     Left{down:bool,time:u32},
@@ -35,7 +36,7 @@ impl Scope {
                 if (0.0..128.0).contains(&x) && (0.0..128.0).contains(&y)=>
                 (OutsideDown,Action::NoDelivery),
             (OutsideDown,Sample::Left{down:true,..})=>(OutsideUp,Action::NoDelivery),
-            (OutsideUp,Sample::Left{down:false,..})=>(OutsideKeyDown,Action::NoDelivery),
+            (OutsideUp,Sample::Left{down:false,..})=>(OutsideKeyDown,Action::OutsideClickComplete),
             (OutsideKeyDown,Sample::F9{down:true,..})=>(OutsideKeyUp,Action::NoDelivery),
             (OutsideKeyUp,Sample::F9{down:false,..})=>(CenterPoint,Action::NegativeComplete),
             (CenterPoint,Sample::Absolute{x,y,time})
@@ -74,7 +75,9 @@ mod tests {
     fn only_center_target_and_ordered_input_once() {
         let mut scope=Scope::new();
         assert_eq!(scope.step(OUT),Some(Action::OutsidePoint{x:8.,y:8.}));
-        for e in [LEFT,UP,KEY] {assert_eq!(scope.step(e),Some(Action::NoDelivery));}
+        assert_eq!(scope.step(LEFT),Some(Action::NoDelivery));
+        assert_eq!(scope.step(UP),Some(Action::OutsideClickComplete));
+        assert_eq!(scope.step(KEY),Some(Action::NoDelivery));
         assert_eq!(scope.step(KEY_UP),Some(Action::NegativeComplete));
         assert_eq!(scope.step(IN),Some(Action::Point{x:640.,y:400.,time:5}));
         assert_eq!(scope.step(LEFT),Some(Action::Left{down:true,time:1}));
@@ -96,5 +99,16 @@ mod tests {
         for e in [OUT,LEFT,UP,KEY,KEY_UP] {assert!(scope.step(e).is_some());}
         assert_eq!(scope.step(OUT),Some(Action::NoDelivery));
         assert_eq!(scope.step(LEFT),None);
+    }
+    #[test]
+    fn rejects_keyboard_before_physical_pointer_release_on_either_lane() {
+        let mut scope=Scope::new();
+        assert!(scope.step(OUT).is_some());
+        assert!(scope.step(LEFT).is_some());
+        assert_eq!(scope.step(KEY),None);
+        let mut scope=Scope::new();
+        for e in [OUT,LEFT,UP,KEY,KEY_UP,IN,LEFT] {assert!(scope.step(e).is_some());}
+        assert_eq!(scope.step(KEY),None);
+        assert_eq!(scope.step(UP),None);
     }
 }

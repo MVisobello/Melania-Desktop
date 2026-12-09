@@ -117,6 +117,8 @@ def run(qmp, barrier, serial, report):
         phases+=("notes-input",)
     notes_input_ready="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_READY=true"
     notes_input_outside="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_DROPPED=2,2"
+    outside_click="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_CLICK_DROPPED=2"
+    inside_click="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_CLICK_DELIVERED=2"
     notes_input_delivered="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_KMS_INPUT=2,2 original=true"
     notes_input_revoked="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_REVOKED=true"
     notes_input_ack="MELANIA_ORDINARY_NOTES_EXACT_FOCUS_CLICK_F9=1,2,2"
@@ -127,9 +129,11 @@ def run(qmp, barrier, serial, report):
             {"type":"abs","data":{"axis":"y","value":fixed}},
         ]})
 
-    def inject_notes_buttons():
+    def inject_notes_click():
         for d in (True,False):
             QMP.qmp(qmp,"input-send-event",{"events":[{"type":"btn","data":{"down":d,"button":"left"}}]})
+
+    def inject_notes_key():
         for d in (True,False):
             QMP.qmp(qmp,"input-send-event",{"events":[{"type":"key","data":{"down":d,"key":{"type":"qcode","data":"f9"}}}]})
 
@@ -154,8 +158,8 @@ def run(qmp, barrier, serial, report):
         elif phase == "notes-input":
             if current[:4]!=proof[-1][:4]:
                 raise RuntimeError("Notes scoped recipient lost its exact restored KMS front")
-            ordered(lines,PREFIX+"RECEIVED=restored",notes_input_ready,notes_input_outside,
-                    notes_input_delivered,notes_input_revoked,ready[0])
+            ordered(lines,PREFIX+"RECEIVED=restored",notes_input_ready,outside_click,notes_input_outside,
+                    inside_click,notes_input_delivered,notes_input_revoked,ready[0])
             _, lines=await_line(serial,re.compile(re.escape(notes_input_ack)),deadline,held)
             ordered(lines,notes_input_ready,notes_input_outside,notes_input_ack)
         elif phase in ("dead", "input", *auth_markers):
@@ -200,9 +204,14 @@ def run(qmp, barrier, serial, report):
             outside,_=await_line(serial,re.compile(r"MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_POINT=x:(\d+(?:\.\d+)?) y:(\d+(?:\.\d+)?)"),deadline,held)
             if not all(0<=float(n)<128 for n in outside.groups()):
                 raise RuntimeError("guest tablet did not confirm a point outside Notes")
-            inject_notes_buttons()
+            inject_notes_click()
+            _, lines=await_line(serial,re.compile(re.escape(outside_click)),deadline,held)
+            ordered(lines,notes_input_ready,outside[0],outside_click)
+            if any(k in lines for k in (notes_input_outside,notes_input_delivered,notes_input_ack)):
+                raise RuntimeError("premature scoped receipt before outside F9 injection")
+            inject_notes_key()
             _, lines=await_line(serial,re.compile(re.escape(notes_input_outside)),deadline,held)
-            ordered(lines,notes_input_ready,outside[0],notes_input_outside)
+            ordered(lines,outside_click,notes_input_outside)
             if any(k in lines for k in (notes_input_delivered,notes_input_ack)):
                 raise RuntimeError("out-of-window events reached the original Notes client")
             move_notes(16384)
@@ -213,7 +222,12 @@ def run(qmp, barrier, serial, report):
             ordered(lines,notes_input_outside,center[0])
             if any(k in lines for k in (notes_input_delivered,notes_input_ack)):
                 raise RuntimeError("Notes reported click/key receipt before entering the test commands")
-            inject_notes_buttons()
+            inject_notes_click()
+            _, lines=await_line(serial,re.compile(re.escape(inside_click)),deadline,held)
+            ordered(lines,center[0],inside_click)
+            if any(k in lines for k in (notes_input_delivered,notes_input_ack)):
+                raise RuntimeError("Notes reported full click/key before the positive F9 injection")
+            inject_notes_key()
         if phase == "dead":
             await_line(serial, re.compile(re.escape(client_reaped)), deadline, held)
             _, lines=await_line(serial, re.compile(re.escape(input_armed)), deadline, held)
