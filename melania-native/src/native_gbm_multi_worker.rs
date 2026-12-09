@@ -1065,7 +1065,20 @@ struct AdmittedMode {
     target:SelectedDisplay,
 }
 
+struct ShiftedPreDetachScope {
+    layouts:crate::retained_gpu_layout::QemuShiftedPreDetachLayouts,
+    right:FixtureMode,
+}
+
+fn allowed_shifted_selection(right:FixtureMode,target:SelectedDisplay)->bool {
+    (target.connector,target.timing)==right &&
+        matches!(target.delta,DisplayDelta::SoftwareOrientation{
+            from:Orientation::Normal,to:Orientation::Degrees180
+        })
+}
+
 struct LiveModeAdmission {
+    shifted_right:Option<FixtureMode>,
     endpoint:PreviewSocket,
     catalog:crate::native_display_catalog::NativeDisplayCatalog,
     epoch:crate::native_mode_preview::ModePreviewEpoch,
@@ -1099,7 +1112,7 @@ impl LiveModeAdmission {
         // The isolated mixed-density case only supports rotating the
         // selected head; never accept an unverified combined scale/mode change.
         let supported=if half.is_some_and(|head|head.fractional) {Vec::new()}else{supported};
-        Ok(Self{endpoint,catalog,epoch,supported,revision})
+        Ok(Self{endpoint,catalog,epoch,supported,revision,shifted_right:None})
     }
 
     fn poll(&mut self,ready:bool)->io::Result<Option<ModeChoice>> {
@@ -1107,15 +1120,20 @@ impl LiveModeAdmission {
         let epoch=Some(self.epoch);
         let catalog=&self.catalog;
         let supported=&self.supported;
+        let shifted=self.shifted_right;
         self.endpoint.pump_catalog(catalog,epoch,&mut chosen,|choice|
-            ready && catalog.select_rendered(epoch,choice).is_some_and(|target|allowed_selection(supported,target)))?;
+            ready && catalog.select_rendered(epoch,choice).is_some_and(|target|
+                shifted.map_or_else(||allowed_selection(supported,target),|right|allowed_shifted_selection(right,target))))?;
         Ok(chosen)
     }
 
     fn admit(self,card:&DrmDeviceFd,choice:ModeChoice,mut guard:impl FnMut()->Result<(),String>)
         ->Result<AdmittedMode,Box<dyn Error>> {
         let target=self.catalog.revalidate_rendered_choice(card,Some(self.epoch),choice,&mut guard)?;
-        if !allowed_selection(&self.supported,target) {return Err("live selection lost its exact approved timing".into());}
+        if !self.shifted_right.map_or_else(||allowed_selection(&self.supported,target),
+            |right|allowed_shifted_selection(right,target)) {
+            return Err("live selection lost its exact approved timing".into());
+        }
         let mode=crate::outputs::exact_mode_key(&target.timing).ok_or("missing selected display metadata")?;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_SELECTION connector={} size={}x{} refresh_millihz={}",
             u32::from(target.connector),mode.width,mode.height,mode.refresh_millihz);
@@ -1553,7 +1571,7 @@ fn preflight_qemu_live_scene<'card>(
     card:&'card DrmDeviceFd,current:&crate::output_scale::ScaledDesktopLayout,
     live:&RecoverableLogicalScene,mut input:Option<PreviewInput<'_>>,lane:&QemuLiveModeLane,half:Option<SoftwareRotationHead>,
     mut repaint_survivor:Option<&mut RepaintPreviewSurvivor<'_,'card>>,
-    continue_survivor:bool,mut guard:impl FnMut()->Result<(),String>,
+    continue_survivor:bool,shifted:Option<&ShiftedPreDetachScope>,mut guard:impl FnMut()->Result<(),String>,
 )->Result<(LivePreviewEnd<'card>,(u16,u16)),Box<dyn Error>> {
     let roundtrip=input.is_some();
     use crate::native_mode_preview_ipc::LiveModeChoice;
@@ -1582,6 +1600,10 @@ fn preflight_qemu_live_scene<'card>(
         let (connector,timing)=primary.ok_or("no exact 1024x768 preflight timing on Virtual-1")?;
         SelectedDisplay{connector,timing,delta:DisplayDelta::Timing}
     };
+    if shifted.is_some_and(|scope|!roundtrip || continue_survivor || ack_pending ||
+        !allowed_shifted_selection(scope.right,target)) {
+        return Err("shifted preview requires the admitted no-detach right half-turn".into());
+    }
     // Only the opted-in, exact 0→180 software preview of the known
     // departing right head can use the async continuation path.
     if continue_survivor && std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
@@ -1616,13 +1638,21 @@ fn preflight_qemu_live_scene<'card>(
     *label=exact_mode_key(&target.timing).ok_or("invalid exact live scene timing")?;
     let oriented=|keys:&[(u32,crate::outputs::ExactModeKey)],rotation|
         keys.iter().map(|&(id,key)|(id,key,render_orientation(rotation,id))).collect::<Vec<_>>();
-    let (_,baseline,original_viewport)=crate::retained_gpu_layout::stage_horizontal_oriented_mode_layout(
-        current,&oriented(&original_labels,half))?;
+    use crate::retained_gpu_layout::{stage_horizontal_oriented_mode_layout,
+        stage_horizontal_oriented_mode_layout_anchored,HorizontalPreviewAnchor};
+    let plan=|request:&[_]|if shifted.is_some() {
+        stage_horizontal_oriented_mode_layout_anchored(current,request,HorizontalPreviewAnchor::Translated64)
+    } else {stage_horizontal_oriented_mode_layout(current,request)};
+    let (_,baseline,original_viewport)=plan(&oriented(&original_labels,half))?;
     if baseline.projections()!=current.projections() {
         return Err("original layout does not match the acquired rendering projection".into());
     }
-    let (_,layout,viewport)=crate::retained_gpu_layout::stage_horizontal_oriented_mode_layout(
-        current,&oriented(&labels,candidate_half))?;
+    let (_,layout,viewport)=plan(&oriented(&labels,candidate_half))?;
+    if shifted.is_some_and(|scope| scope.layouts.boot.projections()!=baseline.projections() ||
+        scope.layouts.trial.projections()!=layout.projections() ||
+        scope.layouts.viewport!=viewport || viewport!=original_viewport) {
+        return Err("shifted preview changed the fixed tested logical cohort".into());
+    }
     let candidate=live.stage_mode_layout(current,&layout,viewport)?;
     let check_opposite=move |id|candidate_half.is_some_and(|head|u32::from(head.connector)==id);
     let slots_per_head=if roundtrip {2} else {1};
@@ -1713,7 +1743,7 @@ fn preflight_qemu_live_scene<'card>(
                         let boundary=phase==FrameReadPhase::Boundary;
                         verify_fronts(&fronts,boundary).map_err(|error|io::Error::other(error.to_string()))?;
                         if boundary {
-                            preview_socket.pump_live_status(generation,deadline,candidate_frames>=2,&requested)?;
+                            preview_socket.pump_live_status(generation,deadline,candidate_frames>=2 && shifted.is_none(),&requested)?;
                         }
                         Ok(())
                     })? else {break;};
@@ -1961,6 +1991,7 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
     let bootstrap=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP");
+    validate_shifted_worker_opt_in(retirement.is_some() || retained_sleep.is_some())?;
     if retained_sleep.is_some() && retirement.is_none() {
         return Err("retained dual wake requires the verified retirement lane".into());
     }
@@ -2013,6 +2044,26 @@ fn same_lease_retry_rejects_non_context_errors_and_string_lookalikes() {
     assert!(!is_typed_egl_context_loss(&GlesError::ContextActivationError(
         MakeCurrentError::from(EGLError::BadAlloc))));
     assert!(!is_typed_egl_context_loss(&io::Error::other("EGL_CONTEXT_LOST")));
+}
+
+const SHIFTED_PREDETACH_ENV:&str="MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH";
+
+fn validate_shifted_worker_opt_in(protected_sleep:bool)->Result<(),&'static str> {
+    match std::env::var(SHIFTED_PREDETACH_ENV).as_deref() {
+        Err(std::env::VarError::NotPresent)=>Ok(()),
+        Ok("YES_DISPOSABLE_QEMU") if !protected_sleep && [
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+            "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+        ].into_iter().all(|flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU")) && [
+            "MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH","MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR",
+            "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED","MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT",
+            "MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP","MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT",
+            "MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE","MELANIA_NATIVE_XWAYLAND",
+        ].into_iter().all(|flag|std::env::var_os(flag).is_none())=>Ok(()),
+        _=>Err("shifted preview requires the private QEMU no-detach half-turn worker"),
+    }
 }
 
 fn run_active_multi_shm(
@@ -2203,6 +2254,41 @@ fn run_active_multi_shm(
         },
         _=>return Err("live half-turn requires explicit isolated asynchronous preview".into()),
     };
+    let shifted=if std::env::var(SHIFTED_PREDETACH_ENV).as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+        guard()?;
+        let mut virtual_pair=[None,None];
+        for route in &topology.active {
+            let info=card.get_connector(route.connector,false)?;
+            if info.interface()!=connector::Interface::Virtual || !matches!(info.interface_id(),1|2) ||
+                info.state()!=connector::State::Connected || info.current_encoder()!=Some(route.original_encoder) {
+                return Err("shifted preview requires the original Virtual-1/2 kernel routes".into());
+            }
+            if virtual_pair[(info.interface_id()-1) as usize].replace(*route).is_some() {
+                return Err("shifted preview encountered duplicate virtual connectors".into());
+            }
+        }
+        let [Some(left),Some(right)]=virtual_pair else {return Err("shifted preview lost its two virtual connectors".into());};
+        if !half.is_some_and(|head|head.connector==right.connector && !head.fractional &&
+            matches!(head.rendered,RenderedOrientation::HalfTurnCapable{inverted:false})) {
+            return Err("shifted preview requires the original unrotated right target".into());
+        }
+        let routes=[left,right];
+        let ids=routes.map(|route|u32::from(route.connector));
+        let modes=flips.active_output_modes()?;
+        let keys=[(ids[0],modes.get(ids[0]).ok_or("missing shifted left exact mode")?),
+            (ids[1],modes.get(ids[1]).ok_or("missing shifted right exact mode")?)];
+        let layouts=crate::retained_gpu_layout::stage_qemu_shifted_pre_detach_layouts(flips.scaled_layout(),ids,keys)?;
+        let right_mode=timings.iter().find(|mode|mode.crtc==right.crtc)
+            .ok_or("missing full shifted right CRTC timing")?.mode;
+        // Only logical projections change. The same acquired dispatcher's
+        // physical modes, CRTC positions and owned framebuffer IDs remain.
+        flips.reconfigure_projected_layout(layouts.boot.projections().to_vec())?;
+        if !flips.verify_quiescent_topology()? {
+            return Err("shifted boot changed the original physical routes".into());
+        }
+        guard()?;
+        Some(ShiftedPreDetachScope{layouts,right:(right.connector,right_mode)})
+    } else {None};
     if let Some((rotated,orientation))=rotated_right {
         let mappings=flips.scaled_layout().outputs().iter().map(|&head|
             crate::output_scale::ScanoutProjection::new(head,if head.id==rotated {orientation}else{Normal})
@@ -2442,7 +2528,9 @@ fn run_active_multi_shm(
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         let mut admission=if asynchronous_preview {
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
-            Some(LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,half,&mut guard)?)
+            let mut session=LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,half,&mut guard)?;
+            session.shifted_right=shifted.as_ref().map(|scope|scope.right);
+            Some(session)
         } else {None};
         if let Some((id,orientation @ (Degrees90|Degrees270)))=rotated_right {
             let head=flips.scaled_layout().logical().get(id).ok_or("confirmed portrait head missing")?;
@@ -2683,7 +2771,7 @@ fn run_active_multi_shm(
                     preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity,admitted,rearm_after_keep}),
                     &mode_lane,half,Some(&mut |stage,loss,check|repaint_preview_survivor(
                         &card,stage,loss,&swapchains,check,|scene,mapping,fb|
-                            draw(scene,mapping,fb,None,false,true))),continue_survivor,&mut guard)?;
+                            draw(scene,mapping,fb,None,false,true))),continue_survivor,shifted.as_ref(),&mut guard)?;
                 if let LivePreviewEnd::Withdrawn(mut survivor)=expired {
                     flips.revoke();
                     let work=survivor.continue_original_pair(&card,&mut stream,&gpu,&mode_lane,&mut guard,
@@ -2789,7 +2877,7 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEPT_PREVIEW_AFTER={}",kept.state.last.sequence);
             let (outcome,_)=preflight_qemu_live_scene(&card,kept.state.flips.scaled_layout(),&kept.state.scene,
                 Some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:kept.state.last,
-                    admitted:Some(request),rearm_after_keep}),&mode_lane,kept.half,None,false,&mut guard)?;
+                    admitted:Some(request),rearm_after_keep}),&mode_lane,kept.half,None,false,None,&mut guard)?;
             match outcome {
                 LivePreviewEnd::Restored(restored)=>{
                     kept.repaint_restored(&card,restored.scene,restored.last,&mut guard)?;
