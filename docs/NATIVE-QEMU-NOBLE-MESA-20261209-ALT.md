@@ -100,3 +100,22 @@ The actual exact archive bytes were not downloaded in this preparation.
    teardown. Log actual renderer; software fallback is not hardware
    acceleration. Neither the old blocked historical test nor physical,
    compositor/client, or production recovery is inferred.
+
+### Implemented inventory-only seam (host, not a graphics run)
+
+Run scripts/inventory-qemu-noble-mesa-base.py with --image pointing to the
+exact official QCOW2, plus --metadata, --cloud-keyring and a private
+--gpg-home as above. It independently reauthenticates the Cloud Image
+manifest, hashes the full exact image around both read-only guestfish
+queries, rejects a QCOW2 backing/data-file relationship, and uses the
+same held original read-only file descriptor for both probes. It
+expects local direct/TCG libguestfs and no guest-network setting.
+Only the fixed guest role /var/lib/dpkg/status is copied to a fresh
+private host staging location. Every path ancestor must really be a
+directory, the status file must be a regular, single-link file with
+bounded size, and the complete installed version set must match the
+signed manifest. No data enters the base image, no arbitrary path is
+accepted, and the status staging copy is not retained. The receipt is
+inventory-only. Tests use a fake tool protocol and must not be reported
+as evidence on the actual signed disk, its guest package inventory, or
+its ELF ABI. No existing workflow invokes this code.
