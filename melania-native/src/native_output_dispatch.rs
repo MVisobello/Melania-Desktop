@@ -523,6 +523,37 @@ impl MultiOutputScanoutEpoch {
     }
 }
 
+/// Current owned front and complete timing from one preview dispatcher.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct VerifiedPreviewFront {
+    pub route:crate::native_output_topology::ActiveOutputRoute,
+    pub timing:crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>,
+    pub projection:crate::output_scale::ScanoutProjection,
+    pub receipt:MultiOutputFlipReceipt,
+}
+
+fn matches_preview_front(receipt:&MultiOutputFlipReceipt,generation:u64,
+    route:crate::native_output_topology::ActiveOutputRoute)->bool {
+    generation!=0 && receipt.generation==generation && receipt.connector==route.connector &&
+        receipt.crtc==route.crtc && receipt.framebuffer==route.original_fb
+}
+
+#[test]
+fn preview_front_requires_current_owned_route_and_generation() {
+    use drm::control::from_u32;
+    let route=crate::native_output_topology::ActiveOutputRoute {
+        connector:from_u32(43).unwrap(),crtc:from_u32(48).unwrap(),
+        original_encoder:from_u32(52).unwrap(),original_fb:from_u32(59).unwrap(),width:1024,height:768,
+    };
+    let receipt=MultiOutputFlipReceipt{connector:route.connector,crtc:route.crtc,
+        framebuffer:route.original_fb,generation:41,vblank:79};
+    assert!(matches_preview_front(&receipt,41,route));
+    assert!(!matches_preview_front(&receipt,42,route));
+    assert!(!matches_preview_front(&MultiOutputFlipReceipt{framebuffer:from_u32(58).unwrap(),..receipt},41,route));
+    assert!(!matches_preview_front(&MultiOutputFlipReceipt{crtc:from_u32(49).unwrap(),..receipt},41,route));
+    assert!(!matches_preview_front(&MultiOutputFlipReceipt{connector:from_u32(36).unwrap(),..receipt},41,route));
+}
+
 /// Independent real DRM page flips, one per output, on one borrowed card.
 /// No modesets, allocation or Wayland releases occur here. Construct ONLY
 /// after the outer libseat owner has acquired the device and allocated
@@ -700,6 +731,34 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
                 Err(format!("multi-output topology changed: {error}"))
             },
         }
+    }
+
+    /// Called only with real page-flip receipts collected by the same
+    /// dispatcher, which is kept alive in the optional worker capsule.
+    pub(crate) fn snapshot_verified_preview_fronts(
+        &mut self,receipt:&[MultiOutputFlipReceipt],generation:u64,
+    )->Result<[VerifiedPreviewFront;2],String> {
+        if self.outputs.len()!=2 || receipt.len()!=2 || !self.verify_quiescent_topology()? ||
+            self.scaled_layout.projections().len()!=2 || !self.pending_damage.is_empty() {
+            return Err("unsettled verified preview front cohort".into());
+        }
+        let mut fronts=Vec::with_capacity(2);
+        // Keep projection order; DRM page flips may complete in either order.
+        for projection in self.scaled_layout.projections() {
+            let id=projection.native_head().id;
+            let output=self.outputs.iter().find(|o|u32::from(o.route.connector)==id)
+                .ok_or("verified preview lacks original physical route")?;
+            let mut route=output.route;
+            route.original_fb=output.front;
+            let mut exact=receipt.iter().filter(|r|matches_preview_front(r,generation,route));
+            let exact_receipt=*exact.next().ok_or("owned preview receipt mismatch")?;
+            if exact.next().is_some() || !output.buffers.contains(&route.original_fb) ||
+                output.timing.crtc!=route.crtc {
+                return Err("duplicate or unowned preview front".into());
+            }
+            fronts.push(VerifiedPreviewFront{route,timing:output.timing,projection:*projection,receipt:exact_receipt});
+        }
+        fronts.try_into().map_err(|_|"missing verified preview pair".into())
     }
 
     /// The output IDs requiring a new render, including newer damage on

@@ -1323,8 +1323,90 @@ pub(crate) fn present_updated_preview_heads(
     desktop:&crate::output_scale::ScaledDesktopLayout,
     guard:&mut dyn FnMut()->Result<(),String>,
     generation:u64,receipt_marker:&'static str,
-    mut render:impl FnMut(connector::Handle,framebuffer::Handle)->Result<(),Box<dyn Error>>,
+    render:impl FnMut(connector::Handle,framebuffer::Handle)->Result<(),Box<dyn Error>>,
 )->Result<Vec<framebuffer::Handle>,Box<dyn Error>> {
+    let (fronts,_)=present_updated_preview_heads_inner(
+        card,swapchains,owned_fronts,desktop,guard,generation,receipt_marker,None,render)?;
+    Ok(fronts)
+}
+
+use crate::native_frame_order::FrameIdentity as PreviewFrameIdentity;
+
+pub(crate) struct UpdatedPreviewHeadCohort<'card> {
+    frame:PreviewFrameIdentity,
+    dispatcher:crate::native_output_dispatch::NativeMultiOutputFlips<'card,DrmDeviceFd>,
+    fronts:[crate::native_output_dispatch::VerifiedPreviewFront;2],
+}
+
+/// Read-only facts pinned by retaining the exact dispatcher; no frame, seat
+/// or presentation permission is created by binding this historical ACK.
+pub(crate) struct AcceptedUpdatedPreviewHeads<'card> {
+    pub frame:PreviewFrameIdentity,
+    pub epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
+    pub fronts:[crate::native_output_dispatch::VerifiedPreviewFront;2],
+    _dispatcher:crate::native_output_dispatch::NativeMultiOutputFlips<'card,DrmDeviceFd>,
+}
+
+fn exact_preview_source(issued:PreviewFrameIdentity,accepted:PreviewFrameIdentity)->bool {
+    issued==accepted && issued.epoch!=0 && issued.sequence!=0 && issued.generation!=0
+}
+
+#[test]
+fn exact_updated_preview_source_rejects_stale_or_reused_frame_components() {
+    let source=PreviewFrameIdentity::new(4,51,13);
+    assert!(exact_preview_source(source,source));
+    for wrong in [(5,51,13),(4,50,13),(4,52,13),(4,51,12),(4,51,14)] {
+        assert!(!exact_preview_source(source,PreviewFrameIdentity::new(wrong.0,wrong.1,wrong.2)));
+    }
+    let empty=PreviewFrameIdentity::new(0,51,13);
+    assert!(!exact_preview_source(empty,empty));
+}
+
+impl<'card> UpdatedPreviewHeadCohort<'card> {
+    /// Consume the one available bind against the exact currently accepted
+    /// bridge identity and the same dispatcher's full quiescent readback.
+    pub(crate) fn bind_exact_ack(
+        mut self,accepted:PreviewFrameIdentity,guard:&mut dyn FnMut()->Result<(),String>,
+    )->Result<AcceptedUpdatedPreviewHeads<'card>,Box<dyn Error>> {
+        if !exact_preview_source(self.frame,accepted) {
+            return Err("accepted bridge frame is not this preview cohort".into());
+        }
+        guard()?;
+        let current=self.dispatcher.snapshot_verified_preview_fronts(
+            &self.fronts.map(|front|front.receipt),self.frame.generation)?;
+        let epoch=self.dispatcher.presentation_epoch().ok_or("preview dispatcher was revoked")?;
+        if current!=self.fronts {
+            return Err("preview front cohort changed before source binding".into());
+        }
+        guard()?;
+        Ok(AcceptedUpdatedPreviewHeads{frame:self.frame,epoch,fronts:current,_dispatcher:self.dispatcher})
+    }
+}
+
+pub(crate) fn present_updated_preview_heads_with_receipt<'card>(
+    card:&'card DrmDeviceFd,swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    owned_fronts:Option<&[(connector::Handle,framebuffer::Handle)]>,
+    desktop:&crate::output_scale::ScaledDesktopLayout,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    frame:PreviewFrameIdentity,receipt_marker:&'static str,
+    render:impl FnMut(connector::Handle,framebuffer::Handle)->Result<(),Box<dyn Error>>,
+)->Result<UpdatedPreviewHeadCohort<'card>,Box<dyn Error>> {
+    if !exact_preview_source(frame,frame) || swapchains.len()!=2 || owned_fronts.is_none() {
+        return Err("preview source capture requires a valid successor on two owned fronts".into());
+    }
+    let (_,retained)=present_updated_preview_heads_inner(
+        card,swapchains,owned_fronts,desktop,guard,frame.generation,receipt_marker,Some(frame),render)?;
+    retained.ok_or_else(||"preview capture lost actual dispatcher receipt".into())
+}
+
+fn present_updated_preview_heads_inner<'card>(
+    card:&'card DrmDeviceFd,swapchains:&[(connector::Handle,[framebuffer::Handle;2])],
+    owned_fronts:Option<&[(connector::Handle,framebuffer::Handle)]>,
+    desktop:&crate::output_scale::ScaledDesktopLayout,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    generation:u64,receipt_marker:&'static str,retain:Option<PreviewFrameIdentity>,
+    mut render:impl FnMut(connector::Handle,framebuffer::Handle)->Result<(),Box<dyn Error>>,
+)->Result<(Vec<framebuffer::Handle>,Option<UpdatedPreviewHeadCohort<'card>>),Box<dyn Error>> {
     use crate::native_output_dispatch::NativeMultiOutputFlips;
     use rustix::event::{poll,PollFd,PollFlags};
     use std::time::{Duration,Instant};
@@ -1354,6 +1436,7 @@ pub(crate) fn present_updated_preview_heads(
         flips.queue(*connector,writable,generation,Duration::from_secs(3))?;
         writes.push((*connector,writable));
     }
+    let mut retained_receipts=retain.map(|_|Vec::with_capacity(2));
     let mut confirmed=BTreeSet::new();
     while confirmed.len()<swapchains.len() {
         guard()?;
@@ -1375,6 +1458,7 @@ pub(crate) fn present_updated_preview_heads(
                     receipt.framebuffer==*fb) {
                 return Err("unrelated preview successor flip receipt".into());
             }
+            if let Some(retained)=retained_receipts.as_mut() {retained.push(receipt);}
             println!("{receipt_marker} connector={} crtc={} fb={}",
                 u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer));
         }
@@ -1383,7 +1467,12 @@ pub(crate) fn present_updated_preview_heads(
     if !flips.verify_quiescent_topology()? {
         return Err("preview successor frame did not leave two verified fronts".into());
     }
-    Ok(writes.into_iter().map(|(_,fb)|fb).collect())
+    let retained=if let Some((frame,receipts))=retain.zip(retained_receipts) {
+        let fronts=flips.snapshot_verified_preview_fronts(&receipts,generation)?;
+        guard()?;
+        Some(UpdatedPreviewHeadCohort{frame,dispatcher:flips,fronts})
+    } else {None};
+    Ok((writes.into_iter().map(|(_,fb)|fb).collect(),retained))
 }
 
 /// Give the disposable two-scanout virtio guest an active second CRTC.
