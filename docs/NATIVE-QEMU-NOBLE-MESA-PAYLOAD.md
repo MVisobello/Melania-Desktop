@@ -106,3 +106,13 @@ control all acceptance.
   exhaust that margin, in which case the job cap must fail, not relax
   any guest protections. The common path is much shorter. No QEMU or
   hosted retry was run for this code change.
+
+## Transport-only cache for the small signed envelopes
+
+The only repo cache is the two ~126 KiB original public historical Canonical
+`InRelease` messages in `tests/fixtures/qemu-noble-mesa-snapshot-20261017/`.
+This removes the historically unreliable Release HTTP transfer while leaving
+the exact pin, canonical signer and historical metadata verification policy
+unchanged. Package indices, all DEBs and the renderer payload are still
+independently obtained and checked against the exact signed archive, and
+nothing boots if the entire acquisition and ABI validation is incomplete.

@@ -1,5 +1,6 @@
 """Disposable CI host-only downloader; never called by the offline guest."""
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -26,6 +27,11 @@ MAX_TRANSFER_SECONDS = 180
 PINNED_GUEST_MANIFEST_SIZE = 21275
 BYTES_PER_SECOND_RESERVE = 32 * 1024
 WORKERS = 8
+RELEASE_CACHE = Path(__file__).resolve().parents[1] / "tests/fixtures/qemu-noble-mesa-snapshot-20261017"
+HISTORICAL_RELEASES = {
+    "noble-updates": "https://snapshot.ubuntu.com/ubuntu/20261017T001000Z/dists/noble-updates/InRelease",
+    "noble-security": "https://snapshot.ubuntu.com/ubuntu/20261017T060000Z/dists/noble-security/InRelease",
+}
 
 
 class AcquisitionExpired(SystemExit):
@@ -159,6 +165,45 @@ def fetch(out, origins, cap, digest=None, size=None, quick=False, *, budget):
     raise SystemExit(f"exact bounded artifact unavailable: {out.name}")
 
 
+def acquire_release(out, pocket, routes, size, digest, *, budget, cache=RELEASE_CACHE):
+    if pocket not in HISTORICAL_RELEASES:
+        return fetch(out, routes, size, digest, size, quick=True, budget=budget)
+    # This is public signed metadata carried byte-for-byte, not a bypass of
+    # the authoritative Ubuntu signature, archive hash or expiry policy.
+    budget.check()
+    source = cache / f"{pocket}.InRelease"
+    C["need"](source.is_file() and not source.is_symlink() and source.stat().st_size == size,
+              f"{pocket}: cached signed Release missing or wrong size")
+    with source.open("rb") as f:
+        raw = f.read(size+1)
+    C["need"](len(raw) == size and raw.startswith(b"-----BEGIN PGP SIGNED MESSAGE-----\n") and
+              b"\n-----BEGIN PGP SIGNATURE-----\n" in raw and raw.endswith(b"-----END PGP SIGNATURE-----\n"),
+              f"{pocket}: cached OpenPGP envelope missing or malformed")
+    C["need"](hashlib.sha256(raw).hexdigest() == digest, f"{pocket}: cached bytes differ from pinned Release")
+    with out.open("xb") as file:
+        file.write(raw)
+    print(json.dumps({"file":out.name, "source":"public Canonical signed Release fixture",
+                      "upstream":HISTORICAL_RELEASES[pocket], "bytes":size, "status":"exact-cache-pending-signature"}),
+          flush=True)
+
+
+def acquire_signed_index(out, pocket, route, pins, *, budget, cache=RELEASE_CACHE):
+    budget.check()
+    acquire_release(out/(pocket + ".InRelease"), pocket, route["release"],
+                    route["sizes"]["release"], pins["release_sha256"], budget=budget, cache=cache)
+    fetch(out/(pocket + ".main.xz"), route["index"],
+          route["sizes"]["index"], pins["index_sha256"], route["sizes"]["index"],
+          quick=True, budget=budget)
+    budget.check()
+    rows = {(r["Package"], r["Version"], r["Architecture"], r.get("Filename")): r
+            for r in C["signed_index"](out, pocket, out/"ubuntu-archive-2018.gpg",
+                                       out/"gpg-home", pins)}
+    C["need"](rows, f"{pocket}: empty verified index")
+    print(json.dumps({"pocket":pocket, "packages":len(rows),
+                      "status":"canonical-signature-and-signed-index-verified"}), flush=True)
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
@@ -194,18 +239,7 @@ def main():
     base = C["verify_cloud_manifest"](out, out/"ubuntu-cloud-image.gpg", out/"gpg-home")
     rows = {}
     for pocket, p in plan["metadata"].items():
-        route = approved["metadata"][pocket]
-        budget.check()
-        fetch(out/(pocket + ".InRelease"), route["release"],
-              route["sizes"]["release"], p["release_sha256"], route["sizes"]["release"],
-              quick=True, budget=budget)
-        fetch(out/(pocket + ".main.xz"), route["index"],
-              route["sizes"]["index"], p["index_sha256"], route["sizes"]["index"],
-              quick=True, budget=budget)
-        budget.check()
-        rows[pocket] = {(r["Package"], r["Version"], r["Architecture"], r.get("Filename")): r
-                        for r in C["signed_index"](out, pocket, out/"ubuntu-archive-2018.gpg",
-                                                   out/"gpg-home", p)}
+        rows[pocket] = acquire_signed_index(out, pocket, approved["metadata"][pocket], p, budget=budget)
     def deb(task):
         pin, folder = task
         name, version, arch, path = (pin["name"], pin["version"], pin["arch"], pin["path"])
