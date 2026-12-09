@@ -40,11 +40,12 @@ static void box(cairo_t *cr, double r,double g,double b,int x,int y,int w,int h)
     cairo_rectangle(cr,x,y,w,h);
     cairo_fill(cr);
 }
-static bool paint(unsigned char *pixels) {
+static bool paint(unsigned char *pixels,bool secondary) {
     cairo_surface_t *image=cairo_image_surface_create_for_data(pixels,CAIRO_FORMAT_RGB24,W,H,STRIDE);
     cairo_t *cr=cairo_create(image);
     box(cr,.96,.96,.91,0,0,W,H);
-    box(cr,.08,.19,.29,0,0,W,58);
+    if(secondary) box(cr,.29,.12,.22,0,0,W,58);
+    else box(cr,.08,.19,.29,0,0,W,58);
     cairo_set_source_rgb(cr,.97,.99,1);
     text(cr,28,37,24,true,"Melania Notes");
     box(cr,.88,.90,.86,0,58,136,H-58);
@@ -53,7 +54,7 @@ static bool paint(unsigned char *pixels) {
     text(cr,19,147,14,false,"Desktop");
     text(cr,19,178,14,false,"Ideas");
     cairo_set_source_rgb(cr,.12,.19,.23);
-    text(cr,167,119,24,true,"Desktop checklist");
+    text(cr,167,119,24,true,secondary?"Second notebook":"Desktop checklist");
     text(cr,168,173,16,false,"Keep the original document open.");
     text(cr,168,213,16,false,"Review the layout and the text.");
     text(cr,168,253,16,false,"Save notes for the next session.");
@@ -201,7 +202,8 @@ static void presented(void *p,struct wl_callback *cb,uint32_t now) {
 static const struct wl_callback_listener frame_listener={.done=presented};
 
 int main(int argc,char **argv) {
-    if(argc!=2 || !getenv("MELANIA_QEMU_ORDINARY_NOTES_APP") ||
+    bool secondary=argc==3 && strcmp(argv[2],"secondary-qemu-optics")==0;
+    if((argc!=2 && !secondary) || !getenv("MELANIA_QEMU_ORDINARY_NOTES_APP") ||
        strcmp(getenv("MELANIA_QEMU_ORDINARY_NOTES_APP"),"YES_DISPOSABLE_QEMU")!=0) return 78;
     char name[64]={0};
     for(int i=0;i<200 && name[0]==0;i++) {
@@ -220,6 +222,7 @@ int main(int argc,char **argv) {
     struct wl_registry *reg=wl_display_get_registry(display);
     wl_registry_add_listener(reg,&reg_listener,&app);
     if(wl_display_roundtrip(display)<0 || !app.compositor || !app.shm || !app.wm) return 1;
+    if(secondary && app.input) return 78;
     if(app.input && (wl_display_roundtrip(display)<0 || !app.pointer || !app.keyboard)) return 1;
     app.surface=wl_compositor_create_surface(app.compositor);
     struct xdg_surface *xdg=xdg_wm_base_get_xdg_surface(app.wm,app.surface);
@@ -233,7 +236,7 @@ int main(int argc,char **argv) {
     int fd=memfd_create("melania-notes-document",MFD_CLOEXEC);
     if(fd<0 || ftruncate(fd,BYTES)!=0) return 1;
     unsigned char *pixels=mmap(NULL,BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
-    if(pixels==MAP_FAILED || !paint(pixels)) return 1;
+    if(pixels==MAP_FAILED || !paint(pixels,secondary)) return 1;
     struct wl_shm_pool *pool=wl_shm_create_pool(app.shm,fd,BYTES);
     struct wl_buffer *buffer=wl_shm_pool_create_buffer(pool,0,W,H,STRIDE,WL_SHM_FORMAT_XRGB8888);
     wl_buffer_add_listener(buffer,&buffer_listener,&app);

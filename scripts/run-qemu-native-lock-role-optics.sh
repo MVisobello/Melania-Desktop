@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
 plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
-[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held ]] || exit 78
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned ]] || exit 78
 guest="$(realpath "$1")"
 locker="$(realpath "$2")"
 report="$(realpath "$3")"
@@ -34,13 +34,14 @@ cat > guest.sh <<'GUEST'
 #!/bin/bash
 set -euo pipefail
 plan="$(cat /mnt/lock-proof/plan)"
-[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held ]]
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned ]]
 exec > /dev/ttyS0 2>&1
 code=1
 stage=runtime_dir
 client=''
 server=''
 forced_second=''
+notes_pids=()
 clear_failed_dual_detection() {
   # Do not withdraw a scanned-out or already protected head during failure.
   # In that case the disposable QEMU shutdown discards the override instead.
@@ -52,7 +53,7 @@ clear_failed_dual_detection() {
     fi
   fi
 }
-trap 'for pid in "$client" "$server"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then
+trap 'for pid in "$client" "$server" "${notes_pids[@]}"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then
   clear_failed_dual_detection
   for f in /run/melania-native-qemu/{server,client}.log; do [[ ! -s "$f" ]] || tail -n 40 "$f"; done
   echo "MELANIA_LOCK_ROLE_VM_FAIL=$stage"
@@ -80,7 +81,7 @@ for node in /sys/class/drm/card*; do
 done
 printf 'MELANIA_LOCK_ROLE_VM_VIRTIO_CARDS=%s\n' "${cards[*]}"
 ((${#cards[@]}==1))
-if [[ "$plan" == dual-held ]]; then
+if [[ "$plan" == dual-held || "$plan" == dual-owned ]]; then
   stage=virtual_secondary
   grep -Eq '(QEMU|Bochs)' /sys/class/dmi/id/{sys_vendor,product_name}
   first="/sys/class/drm/${cards[0]}-Virtual-1"
@@ -122,13 +123,23 @@ mkfifo -m 0600 "$fifo"
 tee "$log" < "$fifo" &
 relay=$!
 locker_mode=locker
-if [[ "$plan" == held || "$plan" == dual-held ]]; then
+if [[ "$plan" == held || "$plan" == dual-held || "$plan" == dual-owned ]]; then
   locker_mode=kms-locker-exit
   export MELANIA_QEMU_LOCK_WIRE_KMS=YES_QEMU_VM
   export MELANIA_NATIVE_QEMU_ORDINARY_LOCK_HELD=YES_DISPOSABLE_QEMU
-  if [[ "$plan" == dual-held ]]; then
+  if [[ "$plan" == dual-held || "$plan" == dual-owned ]]; then
     export MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL=YES_DISPOSABLE_QEMU
   fi
+fi
+if [[ "$plan" == dual-owned ]]; then
+  notes_target="$XDG_RUNTIME_DIR/notes-socket-name"
+  for i in 0 1; do
+    args=()
+    [[ "$i" == 0 ]] || args+=(secondary-qemu-optics)
+    MELANIA_QEMU_ORDINARY_NOTES_APP=YES_DISPOSABLE_QEMU /mnt/lock-proof/notes       "$notes_target" "${args[@]}" > "$XDG_RUNTIME_DIR/notes-$i.log" 2>&1 &
+    notes_pids+=("$!")
+  done
+  export MELANIA_NATIVE_QEMU_ORDINARY_DUAL_NOTES_PIDS="${notes_pids[0]},${notes_pids[1]}"
 fi
 MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM /mnt/lock-proof/lock-wire-client "$locker_mode" "$target" > "$client_log" 2>&1 &
 client=$!
@@ -153,6 +164,18 @@ done
 stage=untrusted_registry
 MELANIA_QEMU_LOCK_WIRE=YES_QEMU_VM WAYLAND_DISPLAY="$name" \
   timeout --signal=TERM --kill-after=2s 5s /mnt/lock-proof/lock-wire-client intruder
+if [[ "$plan" == dual-owned ]]; then
+  stage=dual_notes_before_lock
+  (umask 077; printf '%s\n' "$name" > "$notes_target.tmp"; mv "$notes_target.tmp" "$notes_target")
+  for i in 0 1; do
+    for _ in $(seq 1 100); do
+      grep -Fxq "MELANIA_NATIVE_ORDINARY_DUAL_NOTES_OWNED_SHM_READY=$i" "$log" && break
+      kill -0 "${notes_pids[i]}"
+      sleep .04
+    done
+    grep -Fxq "MELANIA_NATIVE_ORDINARY_DUAL_NOTES_OWNED_SHM_READY=$i" "$log"
+  done
+fi
 stage=trusted_role
 (umask 077; printf '%s\n' "$name" > "$target.tmp"; mv "$target.tmp" "$target")
 for _ in $(seq 1 220); do
@@ -164,12 +187,20 @@ if kill -0 "$client" 2>/dev/null || ! wait "$client"; then
   exit 1
 fi
 client=''
-if [[ "$plan" == held || "$plan" == dual-held ]]; then
+if [[ "$plan" == held || "$plan" == dual-held || "$plan" == dual-owned ]]; then
   stage=wait_for_host_to_quit_with_black_fb
   cat "$client_log"
   grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true' "$client_log"
   grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true' "$client_log"
   echo 'MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true'
+  if [[ "$plan" == dual-owned ]]; then
+    for i in 0 1; do
+      kill -0 "${notes_pids[i]}"
+      [[ "$(grep -Fxc 'MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true' "$XDG_RUNTIME_DIR/notes-$i.log")" == 1 ]]
+      [[ "$(wc -l < "$XDG_RUNTIME_DIR/notes-$i.log")" == 1 ]]
+    done
+    echo 'MELANIA_LOCK_ROLE_VM_DUAL_NOTES_LIVE_EXACT_CALLBACKS=2'
+  fi
   # The host owns the VM exit. Do not let a successful fixture restore
   # the console, kill the compositor or run a VT handoff before QMP quit.
   wait "$server"
@@ -187,7 +218,7 @@ code=0
 GUEST
 printf '%s\n' "$plan" > plan
 payload=(melania-native lock-wire-client guest.sh plan)
-if [[ "$plan" == restore || "$plan" == restore-input ]]; then
+if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned ]]; then
   protocol="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
   wayland-scanner client-header "$protocol" xdg-shell-client-protocol.h
   wayland-scanner private-code "$protocol" xdg-shell-protocol.c
@@ -225,7 +256,7 @@ if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input ]]; then
   - libpam0g-dev
 SEED
 fi
-if [[ "$plan" == restore || "$plan" == restore-input ]]; then
+if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned ]]; then
   cat >> user-data <<'SEED'
   - libcairo2
   - fonts-dejavu-core
@@ -252,7 +283,7 @@ cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
 : > "$report/serial.log"
 gpu=(-device "virtio-vga,id=lockgpu")
 observer="$root/observe-qemu-native-lock-role-optics.py"
-if [[ "$plan" == dual-held ]]; then
+if [[ "$plan" == dual-held || "$plan" == dual-owned ]]; then
   # Match the verified two-scanout S3 machine; do not add a legacy VGA wrapper.
   gpu=(-vga none -device "virtio-gpu-pci,id=lockgpu,max_outputs=2")
   printf '%s\n' 'MELANIA_LOCK_ROLE_VM_HOST_DUAL_GPU=virtio-gpu-pci,max_outputs=2,-vga-none'

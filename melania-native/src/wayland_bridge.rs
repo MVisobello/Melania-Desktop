@@ -236,6 +236,7 @@ impl PreparedVt {
 
 struct OrdinaryNotes {
     pid:u32,
+    dual_head:Option<usize>,
     role:Option<ToplevelSurface>,
     pixels:Option<Arc<melania_native::owned_shm::RetainedShmPixels>>,
     frame:Option<(wl_buffer::WlBuffer,WlCallback)>,
@@ -583,6 +584,7 @@ struct BridgeState {
     lock_input_probe:bool,
     lock_wire_manager:Option<SessionLockManagerState>,
     ordinary_notes:Option<OrdinaryNotes>,
+    ordinary_dual_notes:Option<[OrdinaryNotes;2]>,
     // Present only between verified optical restore and the one-target
     // input receipt. Normal locked routing never uses this private queue.
     ordinary_notes_input:Option<Vec<(String,qemu_ordinary_notes_input::Sample)>>,
@@ -4009,7 +4011,7 @@ impl CompositorHandler for BridgeState {
             scope.failed=true;
             return;
         }
-        if let Some(notes)=self.ordinary_notes.as_mut().filter(|n|
+        if let Some(notes)=self.ordinary_notes.iter_mut().chain(self.ordinary_dual_notes.iter_mut().flatten()).find(|n|
             n.role.as_ref().is_some_and(|role|role.wl_surface()==surface)) {
             let (assignment,mut callbacks)=with_states(surface,|states|{
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
@@ -4027,7 +4029,9 @@ impl CompositorHandler for BridgeState {
                     if let Some(source)=source {
                         notes.pixels=Some(Arc::new(source));
                         notes.frame=Some((buffer,callbacks.pop().unwrap()));
-                        println!("MELANIA_NATIVE_ORDINARY_NOTES_OWNED_SHM_READY=true");
+                        if let Some(head)=notes.dual_head {
+                            println!("MELANIA_NATIVE_ORDINARY_DUAL_NOTES_OWNED_SHM_READY={head}");
+                        } else {println!("MELANIA_NATIVE_ORDINARY_NOTES_OWNED_SHM_READY=true");}
                         let _=std::io::stdout().flush();
                         return;
                     }
@@ -5184,8 +5188,8 @@ impl SessionLockHandler for BridgeState{
     }
     fn lock(&mut self,confirmation:SessionLocker){
         if self.lock_wire_manager.is_none()||self.lock_wire_requested_at.is_some()||
-            self.ordinary_notes.as_ref().is_some_and(|notes|notes.pixels.is_none() ||
-                !notes.role.as_ref().is_some_and(|role|role.wl_surface().is_alive())) ||
+            self.ordinary_notes.iter().chain(self.ordinary_dual_notes.iter().flatten()).any(|notes|
+                notes.pixels.is_none() || !notes.role.as_ref().is_some_and(|role|role.wl_surface().is_alive())) ||
             !self.lock_input.request_lock(){
             drop(confirmation);return;
         }
@@ -5330,13 +5334,15 @@ impl XdgShellHandler for BridgeState {
     fn xdg_shell_state(&mut self)->&mut XdgShellState {&mut self.xdg_shell}
     fn new_toplevel(&mut self,top:ToplevelSurface) {
         self.xdg_toplevel_count=self.xdg_toplevel_count.saturating_add(1);
-        if let Some(notes)=self.ordinary_notes.as_mut().filter(|notes|
+        if let Some(notes)=self.ordinary_notes.iter_mut().chain(self.ordinary_dual_notes.iter_mut().flatten()).find(|notes|
             top.wl_surface().client().and_then(|client|
                 client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid)
             )==Some(notes.pid)) {
             if notes.role.is_some() {self.lock_wire_error=true;return;}
             notes.role=Some(top.clone());
-            println!("MELANIA_NATIVE_ORDINARY_NOTES_KERNEL_PEER_BOUND=true");
+            if let Some(head)=notes.dual_head {
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_NOTES_KERNEL_PEER_BOUND={head}");
+            } else {println!("MELANIA_NATIVE_ORDINARY_NOTES_KERNEL_PEER_BOUND=true");}
         }
         // A window created after GTK4's taskbar has already mapped must
         // inherit the active work area before any Super+arrow operation.
@@ -8155,9 +8161,21 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok(raw) if lock_wire_pam => {
             let pid=raw.parse::<u32>().ok().filter(|pid|*pid>1 && Some(*pid)!=trusted_lock_pid)
                 .ok_or("invalid ordinary Notes peer")?;
-            Some(OrdinaryNotes{pid,role:None,pixels:None,frame:None})
+            Some(OrdinaryNotes{pid,dual_head:None,role:None,pixels:None,frame:None})
         }
         _=>return Err("Notes restore requires the disposable ordinary PAM lane".into()),
+    };
+    let ordinary_dual_notes=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_DUAL_NOTES_PIDS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok(raw) if lock_wire_dual && !lock_wire_pam && ordinary_notes.is_none() => {
+            let (left,right)=raw.split_once(',').ok_or("missing two ordinary dual Notes PIDs")?;
+            let pid=|value:&str|value.parse::<u32>().ok().filter(|pid|*pid>1 && Some(*pid)!=trusted_lock_pid)
+                .ok_or("invalid ordinary dual Notes PID");
+            let pair=[pid(left)?,pid(right)?];
+            if pair[0]==pair[1] {return Err("ordinary dual Notes peers must be distinct".into());}
+            Some(std::array::from_fn(|i|OrdinaryNotes{pid:pair[i],dual_head:Some(i),role:None,pixels:None,frame:None}))
+        }
+        _=>return Err("ordinary dual Notes requires guarded non-PAM dual optics".into()),
     };
     let ordinary_notes_scoped_input=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_INPUT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -8376,7 +8394,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
         lock_input:Default::default(),blocked_keys:0,blocked_buttons:0,
-        lock_wire_manager,ordinary_notes,ordinary_notes_input:None,lock_wire_pending:None,lock_wire_surface:None,
+        lock_wire_manager,ordinary_notes,ordinary_dual_notes,ordinary_notes_input:None,lock_wire_pending:None,lock_wire_surface:None,
         lock_wire_optics,lock_wire_optical_commit:false,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,

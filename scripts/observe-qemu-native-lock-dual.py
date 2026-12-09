@@ -73,14 +73,37 @@ def exact_pair(lines,phase,challenge,previous=None):
     return pair
 
 
-def capture(qmp,report,phase,pair):
+def require_notes_window(data,head):
+    w,h=SIZES[head]
+    header=f"P6\n{w} {h}\n255\n".encode()
+    if not data.startswith(header) or len(data)!=len(header)+w*h*3:
+        raise RuntimeError("wrong paired Notes dimensions")
+    pixels=memoryview(data)[len(header):]
+    x,y=(w-624)//2,(h-384)//2
+    def pix(px,py):
+        start=(py*w+px)*3
+        return bytes(pixels[start:start+3])
+    def near(actual,expected):
+        return all(abs(a-b)<=2 for a,b in zip(actual,expected))
+    top=((20,48,74),(74,30,56))[head]
+    bg=pix(0,0)
+    if not near(bg,(33,46,64)) or pix(w-1,h-1)!=bg or not near(pix(x+8,y+8),top) or        not near(pix(x+600,y+60),(245,245,232)):
+        raise RuntimeError("missing or swapped dual Notes application")
+    body=b"".join(pixels[(py*w+x)*3:(py*w+x+624)*3] for py in range(y,y+384))
+    if len(set(zip(body[::3],body[1::3],body[2::3])))<100:
+        raise RuntimeError("dual Notes framebuffer does not contain the original nonuniform application")
+
+
+def capture(qmp,report,phase,pair,notes=False):
     for head,*_ in pair:
         dst=report/f"dual-{phase}-{head}.ppm"
         if dst.exists() or dst.is_symlink():
             raise RuntimeError("refusing stale dual PPM")
         QMP.qmp(qmp,"screendump",{"filename":str(dst),"format":"ppm","device":"lockgpu","head":head})
         data=dst.read_bytes()
-        if phase=="visible":
+        if phase=="visible" and notes:
+            require_notes_window(data,head)
+        elif phase=="visible":
             w,h=SIZES[head]
             if data!=f"P6\n{w} {h}\n255\n".encode()+bytes(COLORS[head])*(w*h):
                 raise RuntimeError("dual visible predecessor mismatches mapped head")
@@ -89,8 +112,10 @@ def capture(qmp,report,phase,pair):
 
 
 def run(qmp,barrier,serial,report):
+    plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
+    notes=plan=="dual-owned"
     if os.environ.get("MELANIA_QEMU_NATIVE_VM")!="YES_DISPOSABLE_QEMU" or \
-       os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")!="dual-held":
+       plan not in ("dual-held","dual-owned"):
         raise RuntimeError("dual fixture not selected")
     owner=qmp.parent.stat()
     if qmp.parent!=barrier.parent or qmp==barrier or owner.st_uid!=os.getuid() or stat.S_IMODE(owner.st_mode)!=0o700:
@@ -109,8 +134,14 @@ def run(qmp,barrier,serial,report):
         previous=visible if phase=="black" else black
         pair=exact_pair(lines,phase,ready[0],previous)
         marker(lines,W+"PEER_TRUSTED=true",W+"CONFIGURED_BUFFER=true",ready[0])
+        if notes and phase=="visible":
+            for head in (0,1):
+                marker(lines,D+f"NOTES_KERNEL_PEER_BOUND={head}",
+                       D+f"NOTES_OWNED_SHM_READY={head}",W+"REQUEST_PENDING=true",ready[0])
         if phase=="black":
             marker(lines,D+"RECEIVED=visible",ready[0])
+            if notes:
+                marker(lines,D+"RECEIVED=visible",D+"NOTES_FRONT_PRESENTED=0",D+"NOTES_FRONT_PRESENTED=1",ready[0])
         elif phase in ("dead","input"):
             marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",ready[0])
         if phase=="input":
@@ -119,7 +150,7 @@ def run(qmp,barrier,serial,report):
         if nonce==bytes(16) or nonce in nonce_set:
             raise RuntimeError("zero or repeated dual challenge")
         nonce_set.add(nonce)
-        capture(qmp,report,phase,pair)
+        capture(qmp,report,phase,pair,notes=notes)
         lines=read(serial)
         if exact_pair(lines,phase,ready[0],previous)!=pair or D+f"RECEIVED={phase}" in lines:
             raise RuntimeError("dual capture changed before the independent pair echo")
@@ -140,6 +171,10 @@ def run(qmp,barrier,serial,report):
             wait(serial,re.compile(re.escape(reaped)),end)
             _,lines=wait(serial,re.compile(re.escape(D+"INPUT_ARMED=true")),end)
             marker(lines,published,exited,reaped)
+            if notes:
+                guest_notes=re.compile("MELANIA_LOCK_ROLE_VM_DUAL_NOTES_LIVE_EXACT_CALLBACKS=2")
+                _,lines=wait(serial,guest_notes,end)
+                marker(lines,reaped,guest_notes.pattern)
             inputs=[{"type":"btn","data":{"down":v,"button":"left"}} for v in (True,False)]
             inputs.extend({"type":"key","data":{"down":v,"key":{"type":"qcode","data":"f9"}}} for v in (True,False))
             for event in inputs:
@@ -153,6 +188,7 @@ def run(qmp,barrier,serial,report):
     capture(qmp,report,"final",black)
     QMP.qmp(qmp,"quit")
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
+    if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
 
 
 if __name__=="__main__":

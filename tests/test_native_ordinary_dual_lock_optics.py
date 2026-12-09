@@ -38,6 +38,28 @@ class OrdinaryDualHost(unittest.TestCase):
                                r"if s\.finished[^\n]+\n\s*"
                                r'println!\("MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"\)')
 
+    def test_owned_optics_rejects_solid_flat_or_swapped_pair(self):
+        def sample(head,accent,flat=False):
+            w,h=D.SIZES[head]
+            x,y=(w-624)//2,(h-384)//2
+            pixels=bytearray(bytes((33,46,64))*(w*h))
+            def fill(px,py,rgb):
+                start=(py*w+px)*3
+                pixels[start:start+3]=bytes(rgb)
+            fill(x+8,y+8,accent)
+            fill(x+600,y+60,(245,245,232))
+            if not flat:
+                for i in range(128):
+                    fill(x+i,y+120,(i,255-i,50))
+            return f"P6\n{w} {h}\n255\n".encode()+bytes(pixels)
+        accent=((20,48,74),(74,30,56))
+        # These mocks only exercise the host validator. No KMS proof is claimed.
+        for i in (0,1):
+            D.require_notes_window(sample(i,accent[i]),i)
+            for bad in (sample(i,accent[1-i]),sample(i,accent[i],flat=True)):
+                with self.assertRaises(RuntimeError):
+                    D.require_notes_window(bad,i)
+
     def test_needs_both_unique_complete_routes(self):
         visible=stage("visible")
         self.assertEqual(len(D.exact_pair(visible,"visible",visible[-1])),2)

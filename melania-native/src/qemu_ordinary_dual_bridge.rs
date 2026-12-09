@@ -37,6 +37,25 @@ pub(super) fn observe(
         .ok_or("missing exact dual locker watcher")?;
     let role=state.lock_wire_surface.as_ref().ok_or("missing real Wayland lock role")?.wl_surface().clone();
     if !role.client().is_some_and(|owner|owner.id()==peer) {return Err("dual locker role is foreign".into());}
+    let notes=state.ordinary_dual_notes.as_ref().map(|slots|->Result<_,Box<dyn Error>>{
+        let snapshot=|i:usize|->Result<_,Box<dyn Error>>{
+            let slot=&slots[i];
+            let top=slot.role.clone().filter(|top|top.alive()).ok_or("unknown original dual Notes role")?;
+            let client=top.wl_surface().client().filter(|c|c.id()!=peer &&
+                c.get_data::<BridgeClientState>().and_then(|d|d.kernel_peer_pid)==Some(slot.pid))
+                .ok_or("dual Notes role lacks exact nonlocker peer")?;
+            Ok((top,client.id(),slot.pixels.clone().ok_or("missing dual Notes SHM")?))
+        };
+        let pair=[snapshot(0)?,snapshot(1)?];
+        if pair[0].1==pair[1].1 || pair[0].2.bytes()==pair[1].2.bytes() ||
+           slots.iter().any(|slot|slot.frame.is_none()) {
+            return Err("duplicate or already retired ordinary dual Notes evidence".into());
+        }
+        Ok(pair)
+    }).transpose()?;
+    let notes_live=|| notes.as_ref().is_none_or(|pair|pair.iter().all(|(top,client,_)|
+        top.alive() && top.wl_surface().is_alive() &&
+        top.wl_surface().client().is_some_and(|owner|owner.id()==*client)));
     let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
         .ok_or("missing live dual seat token")?;
     let deadline=requested.checked_add(Duration::from_secs(8)).ok_or("invalid ordinary dual deadline")?;
@@ -52,20 +71,32 @@ pub(super) fn observe(
         // Send its callback as part of each protected dispatch, not only once.
         display.flush_clients()?;
         verify()?;
-        if state.lock_wire_error || !state.lock_input.input_blocked() || state.focused.is_some() ||
+        if !notes_live() || state.lock_wire_error || !state.lock_input.input_blocked() || state.focused.is_some() ||
             state.delivered_keys!=0 || state.delivered_buttons!=0 ||
             state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
             return Err("dual optics lost exact seat or isolated input".into());
         }
         Ok(())
     };
-    qemu_ordinary_dual_optics(fd,eligible,&published,&mut |black,heads,verify|{
+    let notes_pixels=notes.as_ref().map(|pair|[pair[0].2.as_ref(),pair[1].2.as_ref()]);
+    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,&mut |black,heads,verify|{
+        if !notes_live() {return Err("dual Notes original role vanished".into());}
         let fronts=heads.map(|h|Front{connector:h.connector,encoder:h.encoder,crtc:h.crtc,
             fb:h.fb,timing:(h.mode,h.position)});
         if !black {
             if proof.is_some() {return Err("duplicate dual visible phase".into());}
             let nonce=fresh_nonce(&[])?;
             challenge("visible",heads,nonce,deadline,verify)?;
+            pump(state,display,events,Duration::ZERO,verify)?;
+            if let Some(slots)=state.ordinary_dual_notes.as_mut() {
+                for (index,slot) in slots.iter_mut().enumerate() {
+                    let (buffer,callback)=slot.frame.take().ok_or("missing original dual Notes callback")?;
+                    buffer.release();
+                    callback.done(0);
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_NOTES_FRONT_PRESENTED={index}");
+                }
+                display.flush_clients()?;
+            }
             proof=OrdinaryLock::begin(lease,peer.clone(),&fronts,requested);
             pre_nonce=Some(nonce);
             return Ok(());

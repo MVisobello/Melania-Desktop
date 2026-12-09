@@ -21,7 +21,7 @@ pub type OrdinaryDualObserver<'a> = dyn FnMut(bool,[OrdinaryDualHead;2],
     &dyn Fn()->Result<(),Box<dyn Error>>)->Result<(),Box<dyn Error>>+'a;
 
 pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&Cell<bool>,
-    observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
+    notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
     let disposable=["/sys/class/dmi/id/sys_vendor","/sys/class/dmi/id/product_name"].iter()
         .filter_map(|path|std::fs::read_to_string(path).ok())
         .any(|s|["QEMU","Bochs"].iter().any(|tag|s.contains(tag)));
@@ -45,7 +45,7 @@ pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&
         println!("MELANIA_NATIVE_ORDINARY_DUAL_TOPOLOGY_OBSERVATION_ERROR={error}");
     }
     crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
-        |_| render_dual(&card,&master,published,observe))
+        |_| render_dual(&card,&master,published,notes,observe))
 }
 
 fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
@@ -72,7 +72,8 @@ fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
 }
 
 fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
-    published:&Cell<bool>,observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
+    published:&Cell<bool>,notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,
+    observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
     master()?;
     let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
     if baseline.active.len()!=2 || timings.len()!=2 {return Err("need both active CRTCs".into());}
@@ -111,6 +112,12 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
     }
     let egl=unsafe {EGLDisplay::new(gbm)}?;
     let mut renderer=unsafe {GlesRenderer::new(EGLContext::new(&egl)?)}?;
+    let images=notes.map(|pair|->Result<_,Box<dyn Error>>{
+        if pair.iter().any(|p|p.dimensions()!=(624,384)||!p.is_opaque()) ||
+            pair[0].bytes()==pair[1].bytes() {return Err("invalid distinct dual Notes sources".into());}
+        Ok([upload_retained_shm_texture(&mut renderer,pair[0])?,
+            upload_retained_shm_texture(&mut renderer,pair[1])?])
+    }).transpose()?;
     let live=inspect_stable_active_outputs_with_timings(card)?;
     verify_unchanged_scanout_epoch(&baseline,&timings,&live.0,&live.1)?;
     master()?;
@@ -140,9 +147,17 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                     let mut target=renderer.bind(buffer).map_err(|e|e.to_string())?;
                     let mut draw=renderer.render(&mut target,(w,h).into(),Transform::Normal).map_err(|e|e.to_string())?;
                     let color=if black {Color32F::new(0.0,0.0,0.0,1.0)}
+                        else if images.is_some() {Color32F::new(0.13,0.18,0.25,1.0)}
                         else if head==0 {Color32F::new(0.20,0.65,0.23,1.0)}
                         else {Color32F::new(0.07,0.28,0.67,1.0)};
                     draw.clear(color,&[Rectangle::from_size((w,h).into())]).map_err(|e|e.to_string())?;
+                    if let Some(image)=images.as_ref().filter(|_|!black).map(|pair|&pair[head as usize]) {
+                        let src=Rectangle::from_size((624.0,384.0).into());
+                        let dst=Rectangle::from_loc_and_size(((w-624)/2,(h-384)/2),(624,384));
+                        let local=Rectangle::from_size((624,384).into());
+                        draw.render_texture_from_to(image,src,dst,&[local],&[],Transform::Normal,1.0,None,&[])
+                            .map_err(|e|e.to_string())?;
+                    }
                     draw.finish().map_err(|e|e.to_string())?.wait().map_err(|e|e.to_string())?;
                     verify_blackout_pixels(&mut renderer,w,h,black).map_err(|e|e.to_string())?;
                 }
