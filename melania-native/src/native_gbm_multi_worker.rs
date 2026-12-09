@@ -858,18 +858,19 @@ fn sample_preview_survivor_roles(
     renderer:&mut GlesRenderer,scene:&RecoverableLogicalScene,projection:ScanoutProjection,
 )->Result<(),Box<dyn Error>> {
     let head=projection.native_head();
-    if projection.orientation()!=OutputOrientation::Normal || head.scale.numerator()!=120 ||
+    let dense_left=std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if projection.orientation()!=OutputOrientation::Normal || head.scale.numerator()!=if dense_left {180}else{120} ||
         (head.logical_x,head.logical_y)!=(0,0) || scene.windows().len()!=2 {
-        return Err("retained survivor samples require two roles on the unrotated 1x fixture".into());
+        return Err("retained survivor samples require two roles on the pinned unrotated fixture".into());
     }
     let mixed=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let mut samples=std::collections::BTreeSet::new();
     for window in scene.windows() {
         let r=window.rect;
         let source=window.pixels();
-        let source_scale=match (window.id,mixed) {
-            (1,_)|(2,false)=>120,
-            (2,true)=>180,
+        let source_scale=match (window.id,mixed,dense_left) {
+            (1,true,true)|(2,true,false)=>180,
+            (1,_,false)|(2,_,true)|(2,false,false)=>120,
             _=>return Err("retained survivor sample references a foreign role".into()),
         };
         let expected=crate::output_scale::OutputScale120::new(source_scale)
@@ -880,9 +881,7 @@ fn sample_preview_survivor_roles(
             return Err("retained survivor role did not have original opaque pixels at the verified density".into());
         }
         let (x,y)=(r.x+r.width/2,r.y+r.height/2);
-        if x<0 || y<0 || u32::try_from(x)?>=head.physical_width ||
-            u32::try_from(y)?>=head.physical_height ||
-            scene.windows().iter().filter(|other|other.visible).filter(|other|{
+        if scene.windows().iter().filter(|other|other.visible).filter(|other|{
                 let r=other.rect;
                 r.x<=x && x<r.x+r.width && r.y<=y && y<r.y+r.height
             }).count()!=1 {
@@ -890,7 +889,9 @@ fn sample_preview_survivor_roles(
         }
         let at=((source.height/2)*source.width+source.width/2)*4;
         let rgb=[source.data[at+2],source.data[at+1],source.data[at]];
-        let actual=sample_direct_gpu_pixel(renderer,x,y)?;
+        let (raw_x,raw_y)=projection.desktop_to_scanout(f64::from(x),f64::from(y))
+            .ok_or("retained survivor sample falls outside the exact CRTC projection")?;
+        let actual=sample_direct_gpu_pixel(renderer,raw_x.floor() as i32,raw_y.floor() as i32)?;
         if !samples.insert(rgb) || !actual.into_iter().zip(rgb).all(|(a,b)|a.abs_diff(b)<=4) {
             return Err(format!("retained survivor role {} sample mismatch: {actual:?} != {rgb:?}",window.id).into());
         }
@@ -1050,7 +1051,7 @@ impl PresentedPreviewSurvivor<'_> {
         };
         let output=projection.native_head();
         let timing=crate::outputs::exact_mode_key(&self.restored_mode).ok_or("survivor has no exact mode")?;
-        let viewport=GpuViewport::new(i32::from(timing.width),i32::from(timing.height))?;
+        let viewport=GpuViewport::for_single_origin_projection(*projection,key.survivor)?;
         let rects=self.scene.windows().iter().map(|w|(w.id,w.rect)).collect();
         let (observed,ack)=std::sync::mpsc::sync_channel(1);
         lane.1.try_send(QemuLiveModeEvent::Withdrawal(QemuLiveWithdrawalNotice{
@@ -1072,7 +1073,11 @@ impl PresentedPreviewSurvivor<'_> {
             if identity.sequence!=index || job.1!=slot || !before.visible {
                 return Err("survivor got a replacement role or reordered frame".into());
             }
-            inspect_fresh_preview_shm(&job.2,before,self.flips.scaled_layout())?;
+            let pixels=inspect_fresh_preview_shm(&job.2,before,self.flips.scaled_layout())?;
+            if output.scale.numerator()==180 {
+                let (width,height)=pixels.dimensions();
+                println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_DENSE_SURVIVOR_BUFFER sequence={index} role={slot} source={width}x{height}");
+            }
             let geometry=before.rect;
             let ticket=job.0;
             let old=self.survivor.original_fb;
@@ -1151,6 +1156,15 @@ fn preflight_qemu_live_scene<'card>(
         let (connector,timing)=primary.ok_or("no exact 1024x768 preflight timing on Virtual-1")?;
         SelectedDisplay{connector,timing,delta:DisplayDelta::Timing}
     };
+    // Only the opted-in, exact 0→180 software preview of the known
+    // departing right head can use the async continuation path.
+    if continue_survivor && std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+        (!matches!(target.delta,DisplayDelta::SoftwareOrientation{from:Orientation::Normal,to:Orientation::Degrees180}) ||
+         !half.is_some_and(|head|head.connector==target.connector &&
+             matches!(head.rendered,RenderedOrientation::HalfTurnCapable{inverted:false})) ||
+         current.outputs().iter().any(|head|head.scale.numerator()!=120)) {
+        return Err("isolated rotated withdrawal requires the exact unscaled secondary half-turn candidate".into());
+    }
     let candidate_half=match target.delta {
         DisplayDelta::Timing=>half,
         DisplayDelta::SoftwareOrientation{from,to}=>{
@@ -1412,7 +1426,11 @@ fn preflight_qemu_live_scene<'card>(
                 println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY survivor={} removed={} vblank={}",
                     u32::from(withdrawal.survivor.connector),u32::from(withdrawal.withdrawn.connector),
                     withdrawal.restored_vblank);
-                match stage_preview_withdrawal(current,live,&last_scene,last,withdrawal) {
+                let exact=if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").as_deref()
+                    ==Ok("YES_DISPOSABLE_QEMU") && withdrawal.withdrawn.connector!=target.connector {
+                    Err("the departed connector was not the selected half-turn head".into())
+                } else {stage_preview_withdrawal(current,live,&last_scene,last,withdrawal)};
+                match exact {
                     Ok(stage)=>{
                         println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_STAGED survivor={} sequence={} generation={} roles={}",
                             u32::from(withdrawal.survivor.connector),last.sequence,last.generation,
@@ -1621,9 +1639,17 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if asynchronous_preview=>true,
         _=>return Err("rearm after Keep requires isolated asynchronous QEMU preview".into()),
     };
+    let rotate_removed=match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if asynchronous_preview && !rearm_after_keep &&
+            std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_none()=>true,
+        _=>return Err("rotated withdrawal requires the explicit asynchronous unscaled half-turn fixture".into()),
+    };
     let continue_survivor=match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip && !asynchronous_preview && !rearm_after_keep &&
+        Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip && (!asynchronous_preview || rotate_removed) && !rearm_after_keep &&
             std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("preview survivor requires the isolated synchronous detached-head fixture".into()),
@@ -1691,10 +1717,13 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU")=>{
             let mut heads=flips.scaled_layout().outputs().to_vec();
             heads.sort_unstable_by_key(|head|(head.logical_x,head.id));
-            let (left,right)=heads.split_at_mut(1);
-            right[0].logical_x=i32::try_from(left[0].logical_rect().ok_or("invalid left output extent")?.width)?;
-            right[0].scale=crate::output_scale::OutputScale120::new(180)
+            let [left,right]=heads.as_mut_slice() else {return Err("mixed fixture lost a head".into());};
+            let dense=crate::output_scale::OutputScale120::new(180)
                 .map_err(|_|"invalid disposable mixed-head scale")?;
+            if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+                left.scale=dense;
+            } else {right.scale=dense;}
+            right.logical_x=i32::try_from(left.logical_rect().ok_or("invalid left output extent")?.width)?;
             flips.reconfigure_scaled_layout(heads)?;
         }
         _=>return Err("invalid isolated native XDG mixed-scale opt-in".into()),
