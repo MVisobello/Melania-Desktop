@@ -37,15 +37,33 @@ if [[ -n "$renderer_mode" ]]; then
   [[ "$renderer_mode" == YES_DISPOSABLE_QEMU && "$boot_mode" == PINNED_NOBLE_NO_FBDEV ]] || exit 78
   printf '%s\n' "$renderer_mode" > "$report/renderer-profile.txt"
 fi
+# Neither a malformed string pin nor a partial/changed input reaches the
+# already-authenticated Mesa preflight or disposable guest.
+require_mesa_digest() {
+  local asset="$1" expected="$2" label="$3" actual
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    printf 'MELANIA_HOST_MESA_PREFLIGHT_REFUSED %s pin is not 64 lowercase SHA256 hex characters\n' "$label" >&2
+    return 78
+  fi
+  if ! actual="$(sha256sum -- "$asset" | cut -d' ' -f1)"; then
+    printf 'MELANIA_HOST_MESA_PREFLIGHT_REFUSED cannot hash %s\n' "$label" >&2
+    return 78
+  fi
+  if [[ "$actual" != "$expected" ]]; then
+    printf 'MELANIA_HOST_MESA_PREFLIGHT_REFUSED %s SHA256 mismatch expected=%s actual=%s\n' \
+      "$label" "$expected" "$actual" >&2
+    return 78
+  fi
+}
 mesa_files=''
 guest_timeout=35s
 if [[ -n "$renderer_mode" ]]; then
   guest_timeout=105s  # Offline extraction only; helper and QMP bounds unchanged.
   mesa="$(realpath -e -- "${MELANIA_QEMU_MESA_SOURCE_ROOT:?signed mesa metadata and packages required}")"
   plan="$root/docs/NATIVE-QEMU-NOBLE-MESA-PAYLOAD.json"
-  plan_sha=54576f4bd25579bcd70e336bde3a11f35e76b8bdd4de816f235307b92ceb7
+  plan_sha=54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7
   bundle_sha=93dfc20b421e207df641426444503fcd20e56019ae6cde5c600608fd45e276ca
-  [[ "$(sha256sum "$plan" | cut -d' ' -f1)" == "$plan_sha" ]]
+  require_mesa_digest "$plan" "$plan_sha" "pinned Noble Mesa plan"
   mkdir -m 0700 "$work/gpg-home"
   # Required signed metadata, exact ABI/symbol and dependency paths before
   # creating overlay, attaching the payload, or executing the actual guest.
@@ -55,7 +73,7 @@ if [[ -n "$renderer_mode" ]]; then
     --new-prefix "$work/mesa-reference" --base-abi-packages "$mesa/base-debs" \
     --new-base-abi-prefix "$work/base-reference" --write-bundle "$work/mesa-additions.tar" \
     > "$report/mesa-host-preflight.txt"
-  [[ "$(sha256sum "$work/mesa-additions.tar" | cut -d' ' -f1)" == "$bundle_sha" ]]
+  require_mesa_digest "$work/mesa-additions.tar" "$bundle_sha" "verified additive Mesa bundle"
   printf '%s  %s\n' "$bundle_sha" mesa-additions.tar "$plan_sha" mesa-plan.json > "$report/mesa-payload.sha256"
   payload_b64="$(base64 -w0 "$work/mesa-additions.tar")"
   plan_b64="$(base64 -w0 "$plan")"
