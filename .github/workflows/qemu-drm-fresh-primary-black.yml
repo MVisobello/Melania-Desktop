@@ -1,0 +1,119 @@
+name: Melania disposable fresh DRM primary black scanout
+on:
+  push:
+    branches: [probe/graphics-fresh-primary-black/d1bd132]
+    paths: [.github/workflows/qemu-drm-fresh-primary-black.yml]
+permissions:
+  contents: read
+jobs:
+  fresh-primary-black:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PINNED_IMAGE_URL: https://cloud-images.ubuntu.com/noble/20261017
+      PINNED_IMAGE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      MELANIA_QEMU_FRESH_BLACK: YES_DISPOSABLE_QEMU
+      UBUNTU_ARCHIVE: https://archive.ubuntu.com/ubuntu
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate exact reviewed fixture bytes
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 reports/fresh-black-target
+          target=reports/fresh-black-target
+          git rev-parse HEAD > "$target/checkout-sha.txt"
+          git write-tree > "$target/source-tree.txt"
+          cat <<'HASHES' | tee "$target/source.sha256" | sha256sum -c
+          f66735b4ac846997f37a1d2f43a43c679600cf69f89f40a33a6c1125cd1630eb  scripts/qemu-drm-parent-witness.py
+          c37038414652511987d256ba9b952d8d3aeecf16c0bad8d938f52c99672fd769  scripts/qemu-drm-driver-rebind-guest.py
+          c9ed716d1b3f843bcfe6b233ebf87f1097564b67cda46f76d384d716b25a7002  scripts/check-qemu-drm-driver-rebind.py
+          31eab6f57735d807220cfe2cd458f424479aee4e9fbd5f0ea208fa9b8fc0b006  scripts/run-qemu-drm-fresh-black.sh
+          2a14900f847cddc36febabbc3caa4cee67cbc512b05383440209e7a6136bd6c6  scripts/run-qemu-drm-fresh-black-host.py
+          9c1dbd26c4705e1f82d4cf56c3a94ffcbf5e38f7c2a8a06de15e4964d927be91  scripts/qemu-drm-fresh-black-guest.py
+          3adcc2c6b06135358e781fa4d1e6068fd736eb7dfa441c50bf3078750528506a  scripts/qemu-drm-rebind-black.c
+          3b6d801896feb615e176108ddbc637c96dcb4279578c8a882c4e3ca447a11590  scripts/check-qemu-drm-rebind-black.py
+          eaf92543ccdaaef35606ee1a8a1e76b789ae3832a2b803144d2ff2f0508a39b6  scripts/test-qemu-drm-rebind-black.py
+          d189dbc90f9b6e320ef12854244a8f33df98dd8ed8b3d20f5a8af9748a43326b  scripts/test-qemu-drm-fresh-black-runner.py
+          HASHES
+          bash -n scripts/run-qemu-drm-fresh-black.sh
+          python3 scripts/test-qemu-drm-rebind-black.py
+          python3 scripts/test-qemu-drm-fresh-black-runner.py
+          for test in test_qemu_drm_driver_rebind_guest.py test_qemu_drm_driver_rebind_host.py test_qemu_drm_parent_witness.py; do
+            python3 -m unittest discover -s tests -p "$test"
+          done
+      - name: Fetch and authenticate immutable image and offline seat payload
+        run: |
+          set -euo pipefail
+          target=reports/fresh-black-target
+          mkdir -m 0700 "$RUNNER_TEMP/noble-seat"
+          curl -fsSL --retry 2 --max-time 60 "$PINNED_IMAGE_URL/SHA256SUMS" -o "$target/official-SHA256SUMS"
+          [[ "$(awk '$2=="*noble-server-cloudimg-amd64.img" {print $1}' "$target/official-SHA256SUMS")" == "$PINNED_IMAGE_SHA256" ]]
+          printf '%s/noble-server-cloudimg-amd64.img\n%s\n' "$PINNED_IMAGE_URL" "$PINNED_IMAGE_SHA256" > "$target/image.txt"
+          curl -fsSL --retry 2 --max-time 300 "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.img" -o "$RUNNER_TEMP/noble-pinned.qcow2"
+          printf '%s  %s\n' "$PINNED_IMAGE_SHA256" "$RUNNER_TEMP/noble-pinned.qcow2" | sha256sum -c
+          curl -fsSL --retry 2 --max-time 60 "$UBUNTU_ARCHIVE/dists/noble/InRelease" -o "$target/noble-InRelease"
+          gpgv --status-fd 1 --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg "$target/noble-InRelease" > "$target/noble-signature.txt"
+          grep -q '^\[GNUPG:\] VALIDSIG F6ECB3762474EDA9D21B7022871920D1991BC93C ' "$target/noble-signature.txt"
+          index=universe/binary-amd64/Packages.xz
+          sha=ba9057fa1b91438cc8a1d26808d00c85389fe101d0c1496254df97236405599a
+          grep -E "^ $sha +[0-9]+ $index$" "$target/noble-InRelease"
+          curl -fsSL --retry 2 --max-time 180 "$UBUNTU_ARCHIVE/dists/noble/$index" -o "$RUNNER_TEMP/noble-Packages.xz"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/noble-Packages.xz" | sha256sum -c
+          for pkg in seatd libseat1 libseat-dev; do
+            curl -fsSL --retry 2 --max-time 60 "$UBUNTU_ARCHIVE/pool/universe/s/seatd/${pkg}_0.8.0-1_amd64.deb" -o "$RUNNER_TEMP/noble-seat/$pkg.deb"
+          done
+          python3 - "$RUNNER_TEMP/noble-Packages.xz" "$RUNNER_TEMP/noble-seat" > "$target/seat-payload-verified.txt" <<'PY'
+          import hashlib, lzma, sys
+          from pathlib import Path
+          pins = {
+              "seatd": "63e1380bc564cb5e55e730e811d62b08bb6d1f9e5a4bb04ae22760dbc78adf6a",
+              "libseat1": "d6b1e6f19609044a6fc5f69a01305f3b869b588927ab3074e8a1dcea8d1c394f",
+              "libseat-dev": "f0be2c0a66145588838546011a4236e20a277b9a4a52acfca9f0cb7dcf80b812",
+          }
+          found = set()
+          for paragraph in lzma.open(sys.argv[1], "rt", encoding="utf-8").read().split("\n\n"):
+              row = dict(line.split(": ", 1) for line in paragraph.splitlines()
+                         if line and not line.startswith((" ", "\t")) and ": " in line)
+              p = row.get("Package")
+              if p not in pins:
+                  continue
+              expected = f"pool/universe/s/seatd/{p}_0.8.0-1_amd64.deb"
+              data = (Path(sys.argv[2]) / f"{p}.deb").read_bytes()
+              if (p in found or row["Version"] != "0.8.0-1" or row["Architecture"] != "amd64" or
+                      row["Filename"] != expected or row["SHA256"] != pins[p] or
+                      hashlib.sha256(data).hexdigest() != pins[p]):
+                  raise SystemExit("Signed Noble package mismatch")
+              found.add(p)
+              print(f"{pins[p]}  {p}.deb")
+          if found != set(pins):
+              raise SystemExit("Missing exact signed Noble package")
+          PY
+      - name: Build exact helper in Noble and record toolchain and ELF digest
+        run: |
+          set -euo pipefail
+          target=reports/fresh-black-target
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils libdrm-dev
+          dpkg-query -W gcc libc6 libdrm-dev libdrm2 qemu-system-x86 qemu-utils cloud-image-utils > "$target/tools.txt"
+          cc --version > "$target/compiler.txt"
+          dpkg-deb -x "$RUNNER_TEMP/noble-seat/libseat1.deb" "$RUNNER_TEMP/noble-seat-sysroot"
+          dpkg-deb -x "$RUNNER_TEMP/noble-seat/libseat-dev.deb" "$RUNNER_TEMP/noble-seat-sysroot"
+          sysroot="$RUNNER_TEMP/noble-seat-sysroot/usr"
+          cc -std=c17 -O2 -Wall -Wextra -Werror -I"$sysroot/include" -I/usr/include/libdrm \
+            scripts/qemu-drm-rebind-black.c -o "$RUNNER_TEMP/fresh-black" -ldrm -L"$sysroot/lib/x86_64-linux-gnu" -lseat
+          readelf --wide -h -d --version-info "$RUNNER_TEMP/fresh-black" > "$target/helper-elf.txt"
+          sha256sum "$RUNNER_TEMP/fresh-black" > "$target/helper.sha256"
+      - name: Run one disposable no-NIC seat and black-capture probe
+        run: |
+          set -euo pipefail
+          bash scripts/run-qemu-drm-fresh-black.sh "$RUNNER_TEMP/noble-pinned.qcow2" "$RUNNER_TEMP/noble-seat" \
+            "$RUNNER_TEMP/fresh-black" "$(cut -d' ' -f1 reports/fresh-black-target/helper.sha256)" reports/fresh-black-exact
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-drm-fresh-primary-black-exact
+          path: |
+            reports/fresh-black-exact/
+            reports/fresh-black-target/
+          if-no-files-found: warn

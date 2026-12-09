@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Off-machine, offline exact fresh-seat diagnostic. Never use a host seat.
+set -euo pipefail
+[[ "${MELANIA_QEMU_FRESH_BLACK:-}" == YES_DISPOSABLE_QEMU && "$#" == 5 ]] ||
+  { echo 'Requires explicit opt-in and IMAGE SEAT_PACKAGE_DIR HELPER HELPER_SHA256 NEW_REPORT_DIRECTORY' >&2; exit 78; }
+[[ "$(uname -m)" == x86_64 && "$4" =~ ^[0-9a-f]{64}$ ]] ||
+  { echo 'Requires x86_64 and reviewed helper SHA256' >&2; exit 78; }
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+image="$(realpath -e -- "$1")"
+pkgs="$(realpath -e -- "$2")"
+helper="$(realpath -e -- "$3")"
+helper_sha="$4"
+image_sha=04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+seat_sha=63e1380bc564cb5e55e730e811d62b08bb6d1f9e5a4bb04ae22760dbc78adf6a
+lib_sha=d6b1e6f19609044a6fc5f69a01305f3b869b588927ab3074e8a1dcea8d1c394f
+[[ -f "$image" && "$(sha256sum -- "$image" | cut -d' ' -f1)" == "$image_sha" &&
+   -f "$helper" && "$(sha256sum -- "$helper" | cut -d' ' -f1)" == "$helper_sha" &&
+   -f "$pkgs/seatd.deb" && "$(sha256sum -- "$pkgs/seatd.deb" | cut -d' ' -f1)" == "$seat_sha" &&
+   -f "$pkgs/libseat1.deb" && "$(sha256sum -- "$pkgs/libseat1.deb" | cut -d' ' -f1)" == "$lib_sha" ]] ||
+  { echo 'Pinned Noble image, package or helper hash mismatch' >&2; exit 78; }
+for package in seatd libseat1; do
+  [[ "$(dpkg-deb -f "$pkgs/$package.deb" Architecture)" == amd64 &&
+     "$(dpkg-deb -f "$pkgs/$package.deb" Package)" == "$package" &&
+     "$(dpkg-deb -f "$pkgs/$package.deb" Version)" == 0.8.0-1 ]] || exit 78
+done
+readelf -h "$helper" | grep -q 'Advanced Micro Devices X86-64' || exit 78
+for tool in qemu-img qemu-system-x86_64 cloud-localds python3 timeout; do command -v "$tool" >/dev/null; done
+mkdir -m 0700 -- "$5"
+report="$(realpath -- "$5")"
+work="$(mktemp -d)"
+observer=''
+trap 'if [[ -n "$observer" ]]; then kill -TERM "$observer" 2>/dev/null || true; fi; rm -rf -- "$work"' EXIT
+cd "$work"
+qemu-img create -f qcow2 -F qcow2 -b "$image" overlay.qcow2
+qemu-img resize -q overlay.qcow2 +4G
+printf 'instance-id: melania-drm-fresh-black\nlocal-hostname: melania-rebind-qemu\n' > meta-data
+parent="$(base64 -w0 "$root/scripts/qemu-drm-parent-witness.py")"
+guest="$(base64 -w0 "$root/scripts/qemu-drm-driver-rebind-guest.py")"
+fresh="$(base64 -w0 "$root/scripts/qemu-drm-fresh-black-guest.py")"
+exe="$(base64 -w0 "$helper")"
+seatd="$(base64 -w0 "$pkgs/seatd.deb")"
+library="$(base64 -w0 "$pkgs/libseat1.deb")"
+cat > user-data <<CLOUD
+#cloud-config
+package_update: false
+package_upgrade: false
+ssh_pwauth: false
+write_files:
+  - path: /opt/melania-rebind/qemu-drm-parent-witness.py
+    permissions: '0600'
+    encoding: b64
+    content: $parent
+  - path: /opt/melania-rebind/qemu-drm-driver-rebind-guest.py
+    permissions: '0600'
+    encoding: b64
+    content: $guest
+  - path: /opt/melania-rebind/qemu-drm-fresh-black-guest.py
+    permissions: '0600'
+    encoding: b64
+    content: $fresh
+  - path: /opt/melania-rebind/fresh-black
+    permissions: '0700'
+    encoding: b64
+    content: $exe
+  - path: /opt/melania-rebind/seatd.deb
+    permissions: '0600'
+    encoding: b64
+    content: $seatd
+  - path: /opt/melania-rebind/libseat1.deb
+    permissions: '0600'
+    encoding: b64
+    content: $library
+runcmd:
+  - [ bash, -c, 'code=0; MELANIA_QEMU_FRESH_BLACK=YES_DISPOSABLE_QEMU MELANIA_QEMU_DRM_PARENT_REBIND=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s 35s python3 /opt/melania-rebind/qemu-drm-fresh-black-guest.py --isolated-fresh-seat > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]
+CLOUD
+cloud-localds seed.iso user-data meta-data
+printf '%s\n' "$image_sha" > "$report/image.sha256"
+printf '%s  %s\n' "$helper_sha" fresh-black "$seat_sha" seatd.deb "$lib_sha" libseat1.deb > "$report/payload.sha256"
+git -C "$root" rev-parse HEAD > "$report/checkout-sha.txt"
+qemu-system-x86_64 --version > "$report/qemu-version.txt"
+(cd "$root"; sha256sum scripts/{qemu-drm-parent-witness.py,qemu-drm-driver-rebind-guest.py,check-qemu-drm-driver-rebind.py,run-qemu-drm-fresh-black.sh,run-qemu-drm-fresh-black-host.py,qemu-drm-fresh-black-guest.py,qemu-drm-rebind-black.c,check-qemu-drm-rebind-black.py}) > "$report/source.sha256"
+: > "$report/serial.log"
+python3 "$root/scripts/run-qemu-drm-fresh-black-host.py" --report "$report" \
+  --qmp "$work/rebind-qmp.sock" --barrier "$work/rebind-arm.sock" > "$report/host.log" 2>&1 &
+observer=$!
+code=0
+timeout --signal=TERM --kill-after=5s 1260s qemu-system-x86_64 \
+  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
+  -smbios type=1,manufacturer=QEMU,product=Melania-Rebind-QEMU-Disposable \
+  -display none -vga none -device virtio-vga,id=melania-rebind-gpu,bus=pcie.0,addr=0x5,max_outputs=1 \
+  -qmp "unix:$work/rebind-qmp.sock,server=on,wait=off" -monitor none -serial "file:$report/serial.log" -no-reboot \
+  -device virtio-serial-pci,id=rebind-bus \
+  -chardev "socket,id=rebind-arm,path=$work/rebind-arm.sock,server=on,wait=off" \
+  -device virtserialport,bus=rebind-bus.0,chardev=rebind-arm,name=org.melania.qemu.drm-parent-rebind \
+  -device virtio-scsi-pci,id=scsi \
+  -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
+  -drive if=none,file=seed.iso,id=seed,format=raw,media=cdrom -device scsi-cd,drive=seed \
+  -nic none > "$report/qemu.log" 2>&1 || code=$?
+if ((code!=0)); then echo "Disposable QEMU exited $code" >&2; exit 1; fi
+wait "$observer"
+observer=''
+python3 "$root/scripts/run-qemu-drm-fresh-black-host.py" --report "$report" | tee "$report/verified.txt"

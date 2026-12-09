@@ -204,7 +204,7 @@ def write_phase(phase):
         os.close(fd)
 
 
-def main():
+def main(after_custody=None):
     guard()
     print(f"MELANIA_QEMU_DRM_REBIND_KERNEL_RELEASE={os.uname().release}", flush=True)
     tag = Path("/proc/sys/kernel/random/boot_id").read_text()
@@ -253,6 +253,8 @@ def main():
             print("MELANIA_QEMU_DRM_REBIND_NEW_RENDER_VERSION_QUERY=ok", flush=True)
             require(Path("/proc/sys/kernel/random/boot_id").read_text() == tag, "guest rebooted across custody witness")
             print("MELANIA_QEMU_DRM_REBIND_SAME_PARENT_NEW_DRM_RENDER_QUERY_ONLY=true", flush=True)
+            if after_custody is not None:
+                after_custody(parent, after)
     finally:
         for fd in [*sysfd_old, old, new]:
             if fd is not None:
