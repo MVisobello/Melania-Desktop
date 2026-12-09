@@ -775,6 +775,214 @@ impl RecoverableLogicalWindow {
     }
 }
 
+/// Read-only pixel evidence for the exact translated 100%-scale QEMU cohort.
+/// No code here imports pixels, touches KMS, publishes protocol state, or
+/// substitutes for the bridge's live DRM/presentation-token readback.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum RebaseRasterView { OldLeft, OldRight, Candidate }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct RebaseRasterProbe {
+    source:RebaseRasterView,
+    old:(u32,u32),
+    new:(u32,u32),
+    rgb:[u8;3],
+}
+
+pub(crate) struct ShiftedSurvivorRasterPlan {
+    candidate:RecoverableLogicalScene,
+    probes:[RebaseRasterProbe;4],
+}
+
+fn exact_original_pair<R:Eq>(
+    source_ack:crate::native_frame_order::FrameIdentity,
+    bridge_ack:Option<crate::native_frame_order::FrameIdentity>,
+    original_roles:[&R;2],live_roles:[Option<&R>;2],
+    source:&RecoverableLogicalScene,current:&RecoverableLogicalScene,
+)->bool {
+    bridge_ack==Some(source_ack) && source_ack.epoch!=0 && source_ack.sequence!=0 &&
+        source_ack.generation!=0 && original_roles[0]!=original_roles[1] &&
+        live_roles==original_roles.map(Some) && source.windows.len()==2 && current.windows.len()==2 &&
+        source.windows[0].id!=source.windows[1].id &&
+        source.windows.iter().zip(&current.windows).all(|(old,now)|
+            old.id!=0 && old.id==now.id && old.rect==now.rect && old.visible && now.visible &&
+            std::sync::Arc::ptr_eq(&old.pixels,&now.pixels))
+}
+
+impl ShiftedSurvivorRasterPlan {
+    pub(crate) fn stage<R:Eq>(
+        source_ack:crate::native_frame_order::FrameIdentity,
+        bridge_ack:Option<crate::native_frame_order::FrameIdentity>,
+        original_roles:[&R;2],live_roles:[Option<&R>;2],
+        source:&RecoverableLogicalScene,current:&RecoverableLogicalScene,
+        pre:&crate::output_scale::ScaledDesktopLayout,
+        rebase:&crate::output_scale::ViewportRebasePlan,pointer:(f64,f64),survivor:u32,removed:u32,
+    )->Result<Self,&'static str> {
+        use crate::native_mode_preview::OutputOrientation::{Degrees180,Normal};
+        use crate::output_scale::{ScanoutProjection,ViewportWindow};
+        if !exact_original_pair(source_ack,bridge_ack,original_roles,live_roles,source,current) {
+            return Err("unconfirmed source receipt, original role, placement or backing");
+        }
+        let window_bounds=|scene:&RecoverableLogicalScene| scene.windows.iter().map(|w|{
+            Some(ViewportWindow{id:w.id,x:w.rect.x,y:w.rect.y,
+                width:u32::try_from(w.rect.width).ok()?,height:u32::try_from(w.rect.height).ok()?})
+        }).collect::<Option<Vec<_>>>();
+        let windows=window_bounds(source).ok_or("invalid original bounds")?;
+        if !rebase.matches_source(pre,source_ack.generation,&windows,pointer) {
+            return Err("rebase is not for the accepted scene and pointer");
+        }
+        let prior=|id|pre.projections().iter().copied().find(|p|p.native_head().id==id)
+            .ok_or("missing original connector");
+        let (left,right)=(prior(survivor)?,prior(removed)?);
+        let (candidate_layout,placements,_)=rebase.prospective();
+        let [next]=candidate_layout.projections() else {return Err("invalid candidate connector cohort");};
+        let shape=|p:ScanoutProjection|{
+            let h=p.native_head();
+            (h.logical_x,h.logical_y,h.physical_width,h.physical_height,h.scale.numerator())
+        };
+        if pre.projections().len()!=2 || survivor==removed || next.native_head().id!=survivor ||
+            shape(left)!=(64,0,1280,800,120) || shape(right)!=(1344,0,1024,768,120) ||
+            shape(*next)!=(0,0,1280,800,120) || left.orientation()!=Normal ||
+            right.orientation()!=Degrees180 || next.orientation()!=Normal || placements.len()!=2 {
+            return Err("unexpected translated diagnostic geometry");
+        }
+        let mut candidate=source.clone();
+        let mut probes=Vec::with_capacity(4);
+        let mut colors=BTreeSet::new();
+        let mut targets=BTreeSet::new();
+        let raw=|p:ScanoutProjection,r:GpuRect,x:usize,y:usize| {
+            let dx=f64::from(r.x)+x as f64+0.5;
+            let dy=f64::from(r.y)+y as f64+0.5;
+            p.desktop_to_scanout(dx,dy).map(|(x,y)|(x.floor() as u32,y.floor() as u32))
+        };
+        for (index,(w,new)) in source.windows.iter().zip(placements).enumerate() {
+            let pixels=w.pixels();
+            let width=usize::try_from(w.rect.width).map_err(|_|"invalid sample width")?;
+            let height=usize::try_from(w.rect.height).map_err(|_|"invalid sample height")?;
+            if w.id!=new.id || (new.width,new.height)!=(windows[index].width,windows[index].height) ||
+                pixels.alpha!=crate::owned_shm::AlphaType::Opaque || (pixels.width,pixels.height)!=(width,height) ||
+                width<4 || height<4 || width.checked_mul(height).and_then(|v|v.checked_mul(4))!=Some(pixels.data.len()) {
+                return Err("unequal sample bounds or non-opaque source");
+            }
+            candidate.move_to(w.id,new.x,new.y)?;
+            let rect=candidate.get(w.id).ok_or("missing candidate role")?.rect;
+            let other=&placements[1-index];
+            let within=|p:ScanoutProjection,r:GpuRect|raw(p,r,0,0).is_some() &&
+                raw(p,r,width-1,height-1).is_some();
+            let old_view=if index==0 {RebaseRasterView::OldLeft}else{RebaseRasterView::OldRight};
+            let before=if index==0 {left}else{right};
+            if !within(before,w.rect) || !within(*next,rect) {
+                return Err("original or candidate role is not fully within its expected monitor");
+            }
+            for (x,y) in [(width/4,height/3),(width-1-width/4,height-1-height/3)] {
+                let rgb_at=(y*width+x)*4;
+                let rgb=[pixels.data[rgb_at+2],pixels.data[rgb_at+1],pixels.data[rgb_at]];
+                let old=raw(before,w.rect,x,y).ok_or("old sample outside projection")?;
+                let new=raw(*next,rect,x,y).ok_or("new sample outside projection")?;
+                let (dx,dy)=(i64::from(rect.x)+x as i64,i64::from(rect.y)+y as i64);
+                if (i64::from(other.x)..i64::from(other.x)+i64::from(other.width)).contains(&dx) &&
+                    (i64::from(other.y)..i64::from(other.y)+i64::from(other.height)).contains(&dy) ||
+                    !colors.insert(rgb) || !targets.insert(new) {
+                    return Err("candidate probes overlap, are occluded or are not asymmetric");
+                }
+                probes.push(RebaseRasterProbe{source:old_view,old,new,rgb});
+            }
+        }
+        Ok(Self{candidate,probes:probes.try_into().map_err(|_|"incomplete two-role sample cohort")?})
+    }
+
+    pub(crate) fn candidate(&self)->&RecoverableLogicalScene {&self.candidate}
+
+    /// Geometry/byte evidence only: the caller supplies bounded, independent
+    /// observations of the old heads and the candidate. A mock may exercise
+    /// this interface but cannot create a KMS or publication receipt.
+    pub(crate) fn matches_samples(
+        &self,bounds:[(u32,u32);3],
+        mut read:impl FnMut(RebaseRasterView,(u32,u32))->Option<[u8;3]>,
+    )->bool {
+        bounds==[(1280,800),(1024,768),(1280,800)] && self.probes.iter().all(|p|
+            read(p.source,p.old)==Some(p.rgb) && read(RebaseRasterView::Candidate,p.new)==Some(p.rgb) &&
+            (p.source!=RebaseRasterView::OldRight ||
+                read(RebaseRasterView::OldLeft,p.new).is_some_and(|old|old!=p.rgb)))
+    }
+}
+
+#[cfg(test)]
+mod shifted_survivor_raster_tests {
+    use super::*;
+    use crate::{native_frame_order::FrameIdentity,native_mode_preview::OutputOrientation::{Degrees180,Normal},
+        output_scale::{OutputScale120,RestoredConnectorGeometry,ScaledDesktopLayout,ScaledOutput,ScanoutProjection,ViewportWindow},
+        owned_shm::{AlphaType,OwnedClientPixels}};
+
+    fn fixture()->(ScaledDesktopLayout,RecoverableLogicalScene,[ViewportWindow;2]) {
+        let scale=OutputScale120::new(120).unwrap();
+        let mut layout=ScaledDesktopLayout::default();
+        let left=ScaledOutput{id:36,logical_x:64,logical_y:0,physical_width:1280,physical_height:800,scale};
+        let right=ScaledOutput{id:43,logical_x:1344,logical_y:0,physical_width:1024,physical_height:768,scale};
+        layout.reconfigure_projected(vec![ScanoutProjection::new(left,Normal).unwrap(),
+            ScanoutProjection::new(right,Degrees180).unwrap()]).unwrap();
+        let positions=[ViewportWindow{id:8,x:224,y:120,width:8,height:8},
+            ViewportWindow{id:12,x:1425,y:190,width:8,height:8}];
+        let mut scene=RecoverableLogicalScene::default();
+        for (i,w) in positions.iter().enumerate() {
+            let pixels=(0..64).flat_map(|p|[p,60+i as u8,p+80,255]).collect();
+            scene.upsert(w.id,GpuRect{x:w.x,y:w.y,width:8,height:8},
+                OwnedClientPixels{width:8,height:8,alpha:AlphaType::Opaque,data:pixels}).unwrap();
+        }
+        (layout,scene,positions)
+    }
+
+    #[test]
+    fn exact_ack_and_original_backing_precede_novel_survivor_samples() {
+        let (pre,source,windows)=fixture();
+        let ack=FrameIdentity::new(5,41,12); // not a fixture frame ordinal
+        let pointer=(284.0,157.25);
+        let rebase=pre.stage_single_survivor_rebase(pre.logical().revision(),ack.generation,
+            RestoredConnectorGeometry{connector:36,physical_width:1280,physical_height:800},&windows,pointer).unwrap();
+        let roles=[&53u32,&91u32];
+        let stage=|actual,live,current:&RecoverableLogicalScene,pointer|ShiftedSurvivorRasterPlan::stage(
+            ack,actual,roles,live,&source,current,&pre,&rebase,pointer,36,43);
+        assert!(stage(None,roles.map(Some),&source,pointer).is_err());
+        assert!(stage(Some(FrameIdentity::new(5,41,13)),roles.map(Some),&source,pointer).is_err());
+        assert!(stage(Some(ack),[Some(roles[1]),Some(roles[0])],&source,pointer).is_err());
+        assert!(stage(Some(ack),[Some(roles[0]),None],&source,pointer).is_err());
+        assert!(stage(Some(ack),roles.map(Some),&source,(284.0,157.0)).is_err());
+
+        let mut mutated=source.clone();
+        let old=source.get(8).unwrap();
+        mutated.upsert(8,old.rect,old.pixels().clone()).unwrap();
+        assert!(stage(Some(ack),roles.map(Some),&mutated,pointer).is_err());
+        let mut moved=source.clone();
+        moved.move_to(8,225,120).unwrap();
+        assert!(stage(Some(ack),roles.map(Some),&moved,pointer).is_err());
+        let mut hidden=source.clone();
+        hidden.set_visible(12,false).unwrap();
+        assert!(stage(Some(ack),roles.map(Some),&hidden,pointer).is_err());
+
+        let plan=stage(Some(ack),roles.map(Some),&source,pointer).unwrap();
+        assert_eq!(plan.candidate().get(8).unwrap().rect.x,160);
+        assert_eq!(plan.candidate().get(12).unwrap().rect.x,1272);
+        // Translation alone does not physically move retained role A.
+        assert_eq!(plan.probes[0].old,plan.probes[0].new);
+        assert_eq!(plan.probes[2].source,RebaseRasterView::OldRight);
+        assert_eq!(plan.probes[2].new,(1274,192));
+        let bounds=[(1280,800),(1024,768),(1280,800)];
+        let read=|view,at| {
+            if view==RebaseRasterView::Candidate {
+                plan.probes.iter().find(|p|p.new==at).map(|p|p.rgb)
+            } else {
+                plan.probes.iter().find(|p|p.source==view && p.old==at).map(|p|p.rgb).or(Some([0,0,0]))
+            }
+        };
+        assert!(plan.matches_samples(bounds,read));
+        assert!(!plan.matches_samples([(1280,800),(1024,768),(1280,799)],read));
+        assert!(!plan.matches_samples(bounds,|view,at|if view==RebaseRasterView::OldLeft &&
+            at==plan.probes[2].new {Some(plan.probes[2].rgb)} else {read(view,at)}));
+        assert!(!plan.matches_samples(bounds,|view,at|if view==RebaseRasterView::Candidate &&
+            at==plan.probes[3].new {None} else {read(view,at)}));
+    }
+}
+
 /// Bounded in-memory scene, ordered back to front. Replacing a pixel
 /// source preserves geometry, visibility and stacking. It never grants
 /// permission to release a live Wayland buffer or restore an input grab.
