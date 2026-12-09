@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "profile": "local-authenticated-public-metadata-exact-20261209",
+  "purpose": "diagnostic-only; each original signature, signed index link and exact package tuple must be reverified before use",
+  "package_image_or_key_payload": false,
+  "archive_signer": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+  "cloud_signer": "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81",
+  "signed_utc": {
+    "noble-updates": "2026-12-09T09:13:05Z",
+    "noble-security": "2026-12-09T07:33:03Z"
+  },
+  "files": {
+    "noble.InRelease": {
+      "size": 255850,
+      "sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+      "git_blob": "d909ea311d420ef907d9a46f8146aabae26d51af"
+    },
+    "noble.main.xz": {
+      "size": 1401160,
+      "sha256": "2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451",
+      "git_blob": "f080967d26522b615f37135b1441df9bbdfa19e2"
+    },
+    "noble-updates.InRelease": {
+      "size": 126125,
+      "sha256": "6aa6c15ef3015555a0db635d1ed232df885bbf2c96f84c1f3c7e8f4834d619bf",
+      "git_blob": "caa033c17279aa7d2e660a80ffe392ce032f53e8"
+    },
+    "noble-updates.main.xz": {
+      "size": 1549268,
+      "sha256": "63d507b5b755a0452da59693ca263caae978bb74c6b5933c7923b806008fee9e",
+      "git_blob": "9e252b4e3ec8d9409c727e6e332a929370453100"
+    },
+    "noble-security.InRelease": {
+      "size": 126127,
+      "sha256": "ce768286838a65ef294721e33c4e07173de80082074bc97e7cd9c03555735e2b",
+      "git_blob": "69c1695752ee18b1be484caee6a9cab5f615780c"
+    },
+    "noble-security.main.xz": {
+      "size": 1309512,
+      "sha256": "eab0e7802a18f6c0edd29e933f39479023f9295b4673f89d274c8078852c4b38",
+      "git_blob": "0144e5d56e508a4d55e20a1d9ab24440f39aebf7"
+    },
+    "noble.manifest": {
+      "size": 21275,
+      "sha256": "78d7da6ab1556daa6c0f685bf4e0e3da36395f170e8fad411d7ba032f14d08c2",
+      "git_blob": "b29650e83af074d7a828f547851e1488546b1558"
+    },
+    "noble-image-SHA256SUMS": {
+      "size": 7381,
+      "sha256": "9b23b24fb44b7b6549ec732211614e6066faefd59cc28143e6692f51a1bb4187",
+      "git_blob": "eb6fd0f54182f8227b60d8fb661afd6060ffc738"
+    },
+    "noble-image-SHA256SUMS.gpg": {
+      "size": 833,
+      "sha256": "d02eea6175e0db61c9aaa76201ef24ff92dba94250ae68d4409bb3c0fb1a3266",
+      "git_blob": "ffee19fe908337f6cd1c231aaa744e199e6051db"
+    }
+  }
+}
