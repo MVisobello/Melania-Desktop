@@ -21,6 +21,7 @@ RENDER_PREFIX = "MELANIA_FRESH_RENDERER_"
 RENDER_HOST_PREFIX = "MELANIA_HOST_FRESH_RENDERER_"
 RENDER_CAPTURE = r"MELANIA_HOST_FRESH_RENDERER_QMP_HEAD=melania-rebind-gpu:0 SHA256=([0-9a-f]{64})"
 RENDER_ACK = "MELANIA_HOST_FRESH_RENDERER_PRIVATE_G_SENT=true"
+ALT_G_DRAINED = "MELANIA_HOST_NOBLE_ALT_RENDERER_BARRIER_RELEASED_AFTER_GUEST_CLOSE=true"
 RENDER_MODE = b"YES_DISPOSABLE_QEMU\n"
 MESA_SHA = "93dfc20b421e207df641426444503fcd20e56019ae6cde5c600608fd45e276ca"
 MESA_PLAN_SHA = "54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7"
@@ -204,11 +205,29 @@ def screendump(qmp, path):
                     raise ValueError("missing QMP response")
 
 
+def await_alt_renderer_release(report, serial, end):
+    # A successful sendall does not mean the virtio guest consumed G.
+    # Closing the chardev early adds POLLHUP even when a byte is readable.
+    # Keep the existing private socket alive, with no second write or new
+    # authority, until the helper proves successful post-G rollback/close.
+    closed=BLACK["CLOSED"].decode()
+    while time.monotonic()<end:
+        rows=list(CUSTODY["lines"](serial,live=True))
+        if closed in rows:
+            renderer_receipt(report,rows,end=True)
+            return
+        if any(row.startswith("MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=") for row in rows):
+            raise ValueError("guest ended before confirmed G consumption and lease close")
+        time.sleep(.015)
+    raise TimeoutError("no scoped renderer release after G")
+
+
 def live(report, qmp, barrier, max_seconds):
     end = time.monotonic() + max_seconds
     serial, capture = report / "serial.log", report / "fresh-black.ppm"
     second = report / "fresh-renderer.ppm"
     renderer = renderer_enabled(report)
+    alt = renderer and (report / "renderer-profile.txt").read_bytes()==ALT["REPORT"]
     with socket.socket(socket.AF_UNIX) as sock:
         while True:
             try:
@@ -255,6 +274,9 @@ def live(report, qmp, barrier, max_seconds):
                 print(f"MELANIA_HOST_FRESH_RENDERER_QMP_HEAD=melania-rebind-gpu:0 SHA256={digest}", flush=True)
                 sock.sendall(b"G")
                 print(RENDER_ACK, flush=True)
+                if alt:
+                    await_alt_renderer_release(report,serial,end)
+                    print(ALT_G_DRAINED,flush=True)
                 return
             if any(row.startswith("MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=") for row in rows):
                 raise ValueError("guest ended before positive held-proof capture")
@@ -282,7 +304,8 @@ def verify(report):
     renderer_path = report / "fresh-renderer.ppm"
     if renderer_enabled(report):
         verify_renderer_payload_guest(guest,report)
-        if (report/"renderer-profile.txt").read_bytes()==ALT["REPORT"]:
+        alt=(report/"renderer-profile.txt").read_bytes()==ALT["REPORT"]
+        if alt:
             verify_alt_console(guest)
         wh = renderer_receipt(report, guest, end=True)
         raster = renderer_path.read_bytes()
@@ -291,6 +314,10 @@ def verify(report):
         renderer_ack, _ = CUSTODY["one"](host, re.escape(RENDER_ACK))
         if not barrier < renderer_capture < renderer_ack or hashlib.sha256(raster).hexdigest() != r_digest:
             raise ValueError("wrong second capture barrier order or hash")
+        if alt:
+            drained,_=CUSTODY["one"](host,re.escape(ALT_G_DRAINED))
+            if drained<=renderer_ack:
+                raise ValueError("alternate private barrier released before G")
         if any(row.startswith(RENDER_HOST_PREFIX) and i not in {renderer_capture,renderer_ack}
                for i,row in enumerate(host)):
             raise ValueError("unexpected additional second host receipt")

@@ -1,7 +1,7 @@
 name: Melania disposable Noble .5 real renderer
 on:
   push:
-    branches: ['probe/graphics-noble-alt-renderer/live-proof-1944']
+    branches: ['probe/graphics-noble-alt-renderer/keep-g-barrier']
     paths: ['.github/workflows/qemu-noble-alt-renderer-real.yml']
 permissions:
   contents: read
@@ -27,21 +27,21 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 6
+          fetch-depth: 7
           persist-credentials: false
       - name: Pin reviewed probes and prerequisite code
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/probe/graphics-noble-alt-renderer/live-proof-1944
+          test "$GITHUB_REF" = refs/heads/probe/graphics-noble-alt-renderer/keep-g-barrier
           [[ "$RECIPE_HEAD" =~ ^[0-9a-f]{40}$ && "$RECIPE_TREE" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RECIPE_ARTIFACT" =~ ^[1-9][0-9]{6,14}$ ]]
           for pin in "$RECIPE_ARCHIVE_SHA" "$RECIPE_MEMBER_SHA" "$MEASURED_POLICY_SHA"; do
             [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
           done
-          test "$(git rev-parse HEAD^)" = a0970da5dc6be7904119534250132f4f66a67b42
+          test "$(git rev-parse HEAD^)" = 4f4dbbf4b562cdc57b036619eeb1410e0a885a60
           test "$(git rev-parse HEAD^{tree})" != "$RECIPE_TREE"
           test "$(git rev-parse "$RECIPE_HEAD^{tree}")" = "$RECIPE_TREE"
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/qemu-noble-alt-renderer-real.yml scripts/check-qemu-noble-alt-renderer-loader.py scripts/qemu-drm-fresh-black-guest.py scripts/qemu-noble-alt-renderer-console.py scripts/run-qemu-drm-fresh-black-host.py scripts/run-qemu-noble-alt-renderer.sh scripts/test-qemu-noble-alt-renderer-acceptance.py)"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/qemu-noble-alt-renderer-real.yml scripts/run-qemu-drm-fresh-black-host.py scripts/test-qemu-noble-alt-renderer-acceptance.py)"
           python3 scripts/test-qemu-noble-alt-renderer-acceptance.py
           python3 scripts/test-qemu-drm-fresh-black-runner.py
           python3 scripts/test-qemu-drm-fresh-renderer-receipt.py

@@ -3,6 +3,7 @@ import runpy
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SRC=Path(__file__).parent
 H=runpy.run_path(str(SRC/"run-qemu-drm-fresh-black-host.py"))
@@ -48,6 +49,60 @@ class AltRendererContracts(unittest.TestCase):
             for bad in ([armed,bundle,loader,prior],[armed,bundle,prior],rows+[loader]):
                 with self.assertRaises(ValueError):
                     H["verify_renderer_payload_guest"](bad,r)
+
+    def test_private_rg_socket_stays_open_until_full_post_g_close_receipt(self):
+        live=H["live"]
+        held="MELANIA_FRESH_BLACK_HELD fixture"
+        render="MELANIA_FRESH_RENDERER_HELD fixture"
+        closed=H["BLACK"]["CLOSED"].decode()
+        arm=H["CUSTODY"]["ARM"]
+        class Socket:
+            open=False
+            sent=[]
+            def __enter__(self):
+                self.open=True
+                return self
+            def __exit__(self,*_):
+                self.open=False
+            def connect(self,_path):
+                pass
+            def sendall(self,b):
+                self.assert_open()
+                self.sent.append(b)
+            def assert_open(self):
+                assert self.open
+        sock=Socket()
+        def screen(_qmp,path):
+            path.write_bytes(b"fixture")
+        def release(_report,rows,end=False):
+            sock.assert_open()
+            if end:
+                self.assertEqual(sock.sent,[b"R",b"B",b"G"])
+                self.assertIn(closed,rows)
+            return (1,1)
+        seq=iter(([arm,held],[arm,held,render],[arm,held,render],[arm,held,render,closed]))
+        def lines(*args,**kwargs):
+            sock.assert_open()
+            return next(seq)
+        with tempfile.TemporaryDirectory() as work:
+            r=Path(work)
+            (r/"renderer-profile.txt").write_bytes(A["REPORT"])
+            with patch.dict(live.__globals__,renderer_enabled=lambda _:True,
+                            raster_receipt=lambda *args:(1,1),renderer_receipt=release,
+                            verify_renderer_payload_guest=lambda *args:None,screendump=screen), \
+                    patch.dict(H["CUSTODY"],qmp_inventory=lambda _:None,require_pci=lambda _:None,lines=lines), \
+                    patch.dict(H["BLACK"],verify_ppm=lambda *_:None), \
+                    patch.object(live.__globals__["socket"],"socket",lambda *_:sock):
+                live(r,r/"qmp",r/"barrier",2)
+        self.assertFalse(sock.open)
+        self.assertEqual(sock.sent,[b"R",b"B",b"G"])
+
+    def test_wait_does_not_accept_guest_exit_without_release(self):
+        wait=H["await_alt_renderer_release"]
+        from time import monotonic
+        with patch.dict(H["CUSTODY"],lines=lambda *a,**k:["MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=0"]):
+            with self.assertRaisesRegex(ValueError,"before confirmed G consumption"):
+                wait(None,None,monotonic()+1)
 
     def test_new_launcher_requires_explicit_opt_in(self):
         result=subprocess.run(["bash",str(SRC/"run-qemu-noble-alt-renderer.sh")],env={},capture_output=True)
