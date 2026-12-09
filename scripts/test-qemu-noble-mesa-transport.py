@@ -111,5 +111,81 @@ class Transport(unittest.TestCase):
         self.assertEqual(calls, [10,4])
 
 
+class FourPackageSnapshot(unittest.TestCase):
+    def setUp(self):
+        self.pins = {x["name"]:x for x in LOCK["packages"] + LOCK["base_abi_packages"]}
+        self.names = {"libegl-mesa0", "libgl1-mesa-dri", "libelf1t64", "libexpat1"}
+
+    def arguments(self, name):
+        row = self.pins[name]
+        orig = PLACEMENT["packages"][name]
+        return row, Path(row["path"]).name, orig["size"], orig["exact_url"]
+
+    def test_exact_origins_only_for_four_matching_plan_rows_keep_prior_order(self):
+        with_new = set()
+        for name in self.pins:
+            args = self.arguments(name)
+            old = LOAD["package_origins"](*args)
+            new = LOAD["package_origins"](*args, four_package_snapshot=True)
+            self.assertEqual(len(old), 4)
+            if new != old:
+                with_new.add(name)
+                self.assertEqual(new[1:], old)
+                self.assertEqual(new[0], "https://snapshot.ubuntu.com/ubuntu/20261017T060000Z/" + args[0]["path"])
+        self.assertEqual(with_new, self.names)
+        self.assertNotIn("libc6", with_new)
+        self.assertNotIn("libgbm1", with_new)
+
+    def test_changed_tuple_filename_or_origin_is_not_eligible_for_route(self):
+        for name in self.names:
+            pin, basename, length, audited = self.arguments(name)
+            for k, v in {"pocket":"noble", "arch":"arm64", "version":"9", "sha256":"0"*64,
+                         "path":"pool/../" + basename}.items():
+                with self.subTest(name=name,key=k), self.assertRaisesRegex(ValueError, "different verified tuple"):
+                    LOAD["package_origins"](dict(pin, **{k:v}), basename, length, audited, four_package_snapshot=True)
+            for changed in ((pin, basename, length+1, audited), (pin, "../"+basename, length, audited)):
+                with self.assertRaisesRegex(ValueError, "different verified tuple"):
+                    LOAD["package_origins"](*changed, four_package_snapshot=True)
+        fn = LOAD["package_origins"]
+        for invalid in ("https://snapshot.ubuntu.com.example/ubuntu/20261017T060000Z",
+                        "http://snapshot.ubuntu.com/ubuntu/20261017T060000Z",
+                        "https://snapshot.ubuntu.com/ubuntu/20261017T060000Z?route=",
+                        "https://snapshot.ubuntu.com/ubuntu/20261017T060001Z"):
+            with patch.dict(fn.__globals__, FOUR_PACKAGE_SNAPSHOT=invalid):
+                with self.assertRaisesRegex(ValueError, "unreviewed 06:00 official package route"):
+                    fn(*self.arguments("libegl-mesa0"), four_package_snapshot=True)
+
+    def test_route_http_200_same_length_cannot_replace_signed_bytes_or_enter_cache(self):
+        pin, basename, length, audited = self.arguments("libegl-mesa0")
+        wanted = LOAD["package_origins"](pin, basename, length, audited, four_package_snapshot=True)
+        seen = []
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(output):
+            root = Path(work)
+            (root/"debs").mkdir()
+            def simulated_curl(args, **kw):
+                seen.append(args[-3])
+                self.assertEqual(args[args.index("--max-filesize")+1], str(length))
+                # Same requested name and exact byte length, wrong signed SHA.
+                Path(args[-1]).write_bytes(b"x"*length)
+                return subprocess.CompletedProcess(args, 0, "200", "")
+            records = {basename:(pin,"debs",length,audited)}
+            budget = LOAD["StageBudget"]()
+            cache = LOAD["PackageCache"](root/"empty-input-cache", root, records, budget)
+            try:
+                with patch.object(LOAD["subprocess"], "run", simulated_curl):
+                    with self.assertRaisesRegex(SystemExit, "incomplete exact acquisition"):
+                        LOAD["acquire_packages"](root, records, budget=budget, cache=cache,
+                                                 four_package_snapshot=True)
+                self.assertFalse(cache.ready.exists())
+                self.assertEqual(list(cache.writer.iterdir()), [])
+                self.assertEqual(list((root/"debs").iterdir()), [])
+            finally:
+                cache.close()
+        self.assertEqual(seen, wanted)
+        self.assertEqual([json.loads(l)["status"] for l in output.getvalue().splitlines()
+                          if '"status"' in l], ["wrong-digest-or-length"] * len(wanted))
+
+
 if __name__ == "__main__":
     unittest.main()

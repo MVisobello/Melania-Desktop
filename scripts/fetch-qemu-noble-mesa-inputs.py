@@ -17,6 +17,26 @@ C = runpy.run_path(str(Path(__file__).with_name("check-qemu-noble-mesa-payload.p
 IMAGE = "https://cloud-images.ubuntu.com/noble/20261017"
 BASE = "https://archive.ubuntu.com/ubuntu"
 SNAPSHOT = "https://snapshot.ubuntu.com/ubuntu/20261017T000000Z"
+FOUR_PACKAGE_SNAPSHOT = "https://snapshot.ubuntu.com/ubuntu/20261017T060000Z"
+FOUR_PACKAGE_RECORDS = {
+    # These are transport-only eligibility tuples, not replacement pins.
+    "libegl-mesa0": (
+        "noble-updates", "25.2.8-0ubuntu0.24.04.4", "amd64",
+        "pool/main/m/mesa/libegl-mesa0_25.2.8-0ubuntu0.24.04.4_amd64.deb",
+        117224, "2b8363cb29868603c827cb569a19373a45bebb29bdca5cd34de42dce2f3c9419"),
+    "libgl1-mesa-dri": (
+        "noble-updates", "25.2.8-0ubuntu0.24.04.4", "amd64",
+        "pool/main/m/mesa/libgl1-mesa-dri_25.2.8-0ubuntu0.24.04.4_amd64.deb",
+        37950, "2dabbe4292b201ca07b38c0672352f68dbfc55b5850f96f89ef54d3b4b6c8a59"),
+    "libelf1t64": (
+        "noble-security", "0.190-1.1ubuntu0.1", "amd64",
+        "pool/main/e/elfutils/libelf1t64_0.190-1.1ubuntu0.1_amd64.deb",
+        57810, "b4aee123a37472d213647594b4f7d4a0d13615b0ca2a6fd33926b768d6b232c2"),
+    "libexpat1": (
+        "noble-security", "2.6.1-2ubuntu0.6", "amd64",
+        "pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.6_amd64.deb",
+        98940, "494b8e672f722130c6bca6a7bc4cc31a43ca891a31d60d868bfdd699a3c20b13"),
+}
 MAX_PACKAGE = 32 * 1024 * 1024
 LOCK_HASH = "54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7"
 TRANSPORT_HASH = "eba9520a6934c5fc3f687e81175f6c26a5fc85885e190ff8993d5444504effca"
@@ -372,7 +392,25 @@ class PackageCache:
         cache_log("member-authenticated-in-staging", file=dest.name)
 
 
-def acquire_packages(out, records, *, budget, cache=None):
+def package_origins(pin, basename, length, audited_url, *, four_package_snapshot=False):
+    encoded = quote(pin["path"], safe="/~")
+    existing = [audited_url, f"{BASE}/{encoded}",
+                "https://launchpad.net/ubuntu/+archive/primary/+files/" + quote(basename, safe="~"),
+                f"{SNAPSHOT}/{encoded}"]
+    extra = FOUR_PACKAGE_RECORDS.get(pin["name"]) if four_package_snapshot else None
+    if extra is None:
+        return existing
+    eligible = (pin["pocket"], pin["version"], pin["arch"], pin["path"], length, pin["sha256"])
+    C["need"](eligible == extra and basename == Path(extra[3]).name,
+              "06:00 package route refused for a different verified tuple or filename")
+    origin = f"{FOUR_PACKAGE_SNAPSHOT}/{extra[3]}"
+    C["need"](official_url(origin, {"snapshot.ubuntu.com"}) and
+              urlsplit(origin).path == f"/ubuntu/20261017T060000Z/{extra[3]}",
+              "unreviewed 06:00 official package route")
+    return [origin, *existing]
+
+
+def acquire_packages(out, records, *, budget, cache=None, four_package_snapshot=False):
     missing = []
     reused = 0
     for item in records.items():
@@ -392,12 +430,11 @@ def acquire_packages(out, records, *, budget, cache=None):
 
     def deb(item):
         basename, (pin, folder, length, audited_url) = item
-        name, version, path = pin["name"], pin["version"], pin["path"]
+        name, version = pin["name"], pin["version"]
         dest = out/folder/basename
-        encoded = quote(path, safe="/~")
-        launchpad = "https://launchpad.net/ubuntu/+archive/primary/+files/"
-        fetch(dest, [audited_url, f"{BASE}/{encoded}", launchpad + quote(basename, safe="~"),
-                     f"{SNAPSHOT}/{encoded}"], length, pin["sha256"], length, budget=budget)
+        fetch(dest, package_origins(pin, basename, length, audited_url,
+                                    four_package_snapshot=four_package_snapshot),
+              length, pin["sha256"], length, budget=budget)
         if cache is not None:
             cache.preserve(dest)
         print(f"Verified package bytes: {name} {version}", flush=True)
@@ -420,6 +457,7 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--new-inputs", type=Path, required=True)
     parser.add_argument("--transport", type=Path, required=True)
+    parser.add_argument("--four-package-snapshot", action="store_true")
     parser.add_argument("--security-index-fixture", action="store_true")
     parser.add_argument("--package-cache", type=Path)
     parser.add_argument("--cold-package-cache", action="store_true")
@@ -459,7 +497,8 @@ def main():
     cache = (PackageCache(a.package_cache, out, records, budget, restored_ok=not a.cold_package_cache)
              if a.package_cache is not None else None)
     try:
-        acquire_packages(out, records, budget=budget, cache=cache)
+        acquire_packages(out, records, budget=budget, cache=cache,
+                         four_package_snapshot=a.four_package_snapshot)
     finally:
         if cache is not None:
             cache.close()
