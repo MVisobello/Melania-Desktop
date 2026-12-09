@@ -45,6 +45,8 @@ def guest_receipt_complete(
     require_authenticated: bool = False, require_dual_retained: bool = False,
     require_dual_pam: bool = False, require_dual_replay: bool = False,
     require_dual_input: bool = False, require_dual_redraw: bool = False,
+    require_dual_x11_identity: bool = False, require_dual_x11_replay: bool = False,
+    require_dual_x11_redraw: bool = False,
 ) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
@@ -58,6 +60,16 @@ def guest_receipt_complete(
     if require_dual_redraw and not (require_dual_retained and require_dual_pam and
                                     require_dual_replay and require_dual_input):
         raise ValueError("dual redraw requires the full protected, authenticated input chain")
+    if require_dual_x11_redraw and not require_dual_x11_replay:
+        raise ValueError("scoped X11 F9 requires protected X11 replay")
+    if require_dual_x11_replay and not require_dual_x11_identity:
+        raise ValueError("X11 replay requires the exact original-client identity")
+    if require_dual_x11_identity and not (require_dual_retained and require_dual_pam and
+                                         require_dual_replay == require_dual_x11_replay and
+                                         not require_dual_input and not require_dual_redraw):
+        raise ValueError("X11 identity/replay requires the protected dual PAM lane without input")
+    identity = (r"gtk=[1-9][0-9]* gtk_start=[1-9][0-9]* xid=0x[1-9a-f][0-9a-f]* "
+                r"xwayland=[1-9][0-9]* xwayland_start=[1-9][0-9]*")
     wake_proof = (
         r"MELANIA_NATIVE_SLEEP_AUTH_PROTECTED_READY=true",
         r"MELANIA_NATIVE_SLEEP_BLACKOUT_AWAITING_QMP=true",
@@ -82,6 +94,9 @@ def guest_receipt_complete(
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_HEAD_ARMED=true",
             *((r"MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true",) if require_dual_pam else ()),
             r"MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true",
+            *((r"MELANIA_NATIVE_X11_SLEEP_BEFORE " + identity,) if require_dual_x11_identity else ()),
+            *((r"MELANIA_NATIVE_SLEEP_X11_PRESLEEP_AWAITING_QMP=true",
+               r"MELANIA_NATIVE_SLEEP_X11_PRESLEEP_QMP_CAPTURE_CONFIRMED=true",) if require_dual_x11_replay else ()),
             r"MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true",
             r"MELANIA_NATIVE_SLEEP_RETAINED_SHM_STAGED=2",
             r"MELANIA_NATIVE_DUAL_SLEEP_PRIOR_DRM_RELEASE_VERIFIED=true",
@@ -104,8 +119,15 @@ def guest_receipt_complete(
                   r"MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_AWAITING_QMP=true",
                   r"MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_QMP_CAPTURE_CONFIRMED=true",
                   r"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1",) if require_dual_redraw else ()),
+               *((r"MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true",
+                  r"MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true",
+                  r"MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector=[1-9][0-9]* crtc=[1-9][0-9]* old_fb=[1-9][0-9]* fb=[1-9][0-9]* vblank=[0-9]+",
+                  r"MELANIA_NATIVE_SLEEP_X11_REDRAW_1_AWAITING_QMP=true",
+                  r"MELANIA_NATIVE_SLEEP_X11_REDRAW_1_QMP_CAPTURE_CONFIRMED=true",
+                  r"MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true protocol_callback=(?:true|false)",) if require_dual_x11_redraw else ()),
                r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true",) if require_dual_replay else ()),
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true",
+            *((r"MELANIA_NATIVE_X11_SLEEP_AFTER " + identity,) if require_dual_x11_identity else ()),
             r"MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true",
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_BASELINE_RESTORED=true",
         ) if require_dual_retained else (
@@ -132,7 +154,9 @@ def guest_receipt_complete(
         r"MELANIA_QEMU_KERNEL_PM_RECEIPT=.*PM: suspend exit",
         *((r"MELANIA_QEMU_DUAL_REPLAY_RIGHT_WAYLAND_INPUT=true",) if require_dual_input else ()),
         *((r"MELANIA_QEMU_DUAL_REDRAW_RIGHT_WAYLAND_CALLBACK=1",) if require_dual_redraw else ()),
-        *((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge or require_dual_retained else ()),
+        *((r"MELANIA_QEMU_X11_RIGHT_ORIGINAL_GTK_F9_ROUNDTRIP=true",) if require_dual_x11_redraw else ()),
+        *((r"MELANIA_QEMU_X11_SLEEP_ORIGINAL_GTK_IDENTITY_VERIFIED=true",) if require_dual_x11_identity else
+          ((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge or require_dual_retained else ()) ),
         r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
         r"MELANIA_NATIVE_SESSION_READY=false",
         r"MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
@@ -157,7 +181,29 @@ def guest_receipt_complete(
             raise RuntimeError("protected wake frames used different connectors")
         if old_fb == front or any(number > 0xFFFFFFFF for number in (connector, crtc, old_fb, front, vblank)):
             raise RuntimeError("protected wake did not attest a distinct DRM front and valid kernel IDs")
-    if require_dual_redraw:
+    if require_dual_x11_identity:
+        evidence = [[line[len(prefix):] for line in lines if line.startswith(prefix)]
+                    for prefix in ("MELANIA_NATIVE_X11_SLEEP_BEFORE ", "MELANIA_NATIVE_X11_SLEEP_AFTER ")]
+        if len(evidence[0]) != 1 or evidence[0] != evidence[1]:
+            raise RuntimeError("original X11 kernel process or role identity changed")
+        blocked = ("MELANIA_NATIVE_CONTROL_SOCKET_READY=",
+                   "MELANIA_NATIVE_X11_PLAIN_CLIPBOARD_OFFER_READY=")
+        if not require_dual_x11_redraw:
+            blocked += ("MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=", "MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=")
+        if not require_dual_x11_replay:
+            blocked += ("MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=",)
+        if any(line.startswith(blocked) for line in lines):
+            raise RuntimeError("X11 S3 lane reopened ordinary presentation/input/clipboard/IPC")
+        if require_dual_x11_replay:
+            # Require exact replay receipts on both distinct fresh fronts.
+            fronts = [m.groups() for line in lines if (m := re.fullmatch(
+                r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=([12]) connector=([1-9][0-9]*) "
+                r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*)", line))]
+            if ([r[0] for r in fronts] != ["1","2"] or
+                    len({r[1] for r in fronts}) != 2 or len({r[2] for r in fronts}) != 2 or
+                    len({fb for r in fronts for fb in r[3:]}) != 4):
+                raise RuntimeError("X11 retained replay lacks two exact independent fresh KMS fronts")
+    if require_dual_redraw or require_dual_x11_redraw:
         first_replay = next(m for line in lines if (m := re.fullmatch(
             r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=1 connector=([1-9][0-9]*) "
             r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*)", line)))
@@ -182,6 +228,8 @@ def wait_for_guest_receipt(
     require_authenticated: bool = False, require_dual_retained: bool = False,
     require_dual_pam: bool = False, require_dual_replay: bool = False,
     require_dual_input: bool = False, require_dual_redraw: bool = False,
+    require_dual_x11_identity: bool = False, require_dual_x11_replay: bool = False,
+    require_dual_x11_redraw: bool = False,
 ) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
@@ -189,7 +237,8 @@ def wait_for_guest_receipt(
         lines = serial[:serial.rfind("\n") + 1].splitlines()
         if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated,
                                   require_dual_retained, require_dual_pam, require_dual_replay,
-                                  require_dual_input, require_dual_redraw):
+                                  require_dual_input, require_dual_redraw, require_dual_x11_identity,
+                                  require_dual_x11_replay, require_dual_x11_redraw):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -361,7 +410,7 @@ def probe_authenticated_usb(qmp_path: Path, serial: Path, *, dual: bool = False)
           "MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true", flush=True)
 
 
-def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False) -> None:
+def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False, pre_dma: bool = False) -> None:
     if index not in (0, 1):
         raise ValueError("unrecognized retained replay output")
     width, height = ((1280, 800), (1024, 768))[index]
@@ -376,8 +425,11 @@ def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False) ->
     center, rgb = (((340, 232), (47, 71, 68)), ((838, 302), (64, 102, 111)))[index]
     if redraw and index == 1:
         rgb = (211, 93, 167)
+    if pre_dma and index == 1:
+        rgb = (222, 143, 45)
     x, y = center
-    samples = ((20, 20, (27, 33, 58)), (x, y, rgb),
+    background = (20, 31, 46) if pre_dma else (27, 33, 58)
+    samples = ((20, 20, background), (x, y, rgb),
                (x - 100, y - 70, rgb), (x + 100, y + 70, rgb))
     for x, y, expected in samples:
         offset = 3 * (width * y + x)
@@ -386,23 +438,80 @@ def require_dual_replay_ppm(data: bytes, index: int, *, redraw: bool = False) ->
             raise ValueError(f"dual retained head {index} pixel ({x},{y}) is {actual}, expected {expected}")
 
 
+def require_x11_original_ppm(data: bytes, index: int) -> None:
+    if index not in (0, 1):
+        raise ValueError("X11 fixture requires the exact two-head cohort")
+    width, height = ((1280, 800), (1024, 768))[index]
+    header = re.match(rb"P6\s+([0-9]{1,5})\s+([0-9]{1,5})\s+255\s", data)
+    if not header or tuple(map(int, header.groups())) != (width, height):
+        raise ValueError("X11 original QMP head has wrong PPM geometry")
+    pixels = memoryview(data)[header.end():]
+    if len(pixels) != width * height * 3:
+        raise ValueError("X11 original QMP head has truncated pixel evidence")
+    # Independent fixed fixture coordinates: 280x180 Wayland slot 1 at
+    # (160,120) on head 0 and GTK/X11 slot 2 at (650,190) on head 1.
+    x, y, color = ((300,210,(31,135,204)), (790,280,(214,59,36)))[index]
+    for sx, sy, want in [(20,20,(20,31,46)), (x,y,color),
+                         (x-70,y-45,color), (x+70,y+45,color)]:
+        offset=3*(sy*width+sx)
+        actual=tuple(pixels[offset:offset+3])
+        if any(abs(a-b)>4 for a,b in zip(actual,want)):
+            raise ValueError(f"X11 fixture head {index} pixel ({sx},{sy}) is {actual}, expected {want}")
+
+
+def require_x11_fresh_right(previous: bytes, current: bytes) -> None:
+    require_x11_original_ppm(previous, 1)
+    header = b"P6\n1024 768\n255\n"
+    if not previous.startswith(header) or not current.startswith(header) or len(current) != len(previous):
+        raise ValueError("X11 right redraw lost its exact scanout dimensions")
+    start = len(header)
+    for y in range(768):
+        row = start + 3 * 1024 * y
+        end = row + 3 * 1024
+        if 190 <= y < 370:
+            a, b = row + 3 * 650, row + 3 * 930
+            expected = previous[row:a] + bytes((94,201,88)) * 280 + previous[b:end]
+            if previous[a:b] != bytes((214,59,36)) * 280:
+                raise ValueError("original X11 window pixels differ from the exact red fixture")
+        else:
+            expected = previous[row:end]
+        if current[row:end] != expected:
+            raise ValueError(f"fresh X11 right pixels or surrounding background differ at row {y}")
+
+
 def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path,
                            *, second: Path | None = None, replay: bool = False,
-                           unchanged_left: Path | None = None) -> None:
+                           unchanged_left: Path | None = None,
+                           x11_presleep: bool = False,
+                           x11_reference: tuple[Path, Path] | None = None,
+                           x11_unchanged_right: Path | None = None,
+                           pre_dma: bool = False, wait_seconds: float = 16) -> None:
     redraw = unchanged_left is not None
+    x11_fresh = x11_unchanged_right is not None
+    if pre_dma and (not replay or redraw or second is None or
+            x11_presleep or x11_reference is not None or x11_fresh):
+        raise ValueError("pre-S3 DMA-BUF capture must use only the independent two-head replay fixture")
+    if x11_fresh and (not redraw or x11_unchanged_right in (unchanged_left,output,second)):
+        raise ValueError("X11 redraw requires both independent retained references")
+    if x11_presleep and (replay or x11_reference is not None or second is None):
+        raise ValueError("X11 pre-sleep capture requires two original live fronts")
+    if x11_reference is not None and (not replay or redraw or second is None or
+            len({*x11_reference,output,second}) != 4):
+        raise ValueError("X11 replay requires distinct prior two-head snapshots and no redraw")
     if redraw and (not replay or unchanged_left in (output, second)):
         raise ValueError("dual redraw requires independent earlier left-front evidence")
     if replay and second is None:
         raise ValueError("dual retained replay requires two captured heads")
     if second is not None and second == output:
         raise ValueError("dual protected heads must use separate evidence files")
-    stage = ("DUAL_REDRAW_1" if redraw else "DUAL_SCENE") if replay else (
-        "DUAL_BLACKOUT" if second is not None else "BLACKOUT")
+    stage = "PRE_DMA" if pre_dma else "X11_PRESLEEP" if x11_presleep else (
+        (("X11_REDRAW_1" if x11_fresh else "DUAL_REDRAW_1") if redraw else "DUAL_SCENE") if replay else (
+            "DUAL_BLACKOUT" if second is not None else "BLACKOUT"))
     awaiting = f"MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true"
     confirmed = f"MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true"
     restored = ("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true"
                 if second is not None else "MELANIA_NATIVE_SLEEP_BLACKOUT_CONSOLE_RESTORED=true")
-    deadline = time.monotonic() + 16
+    deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
         lines = serial.read_text(errors="replace").splitlines()
         if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=",
@@ -429,8 +538,18 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
                     "filename": str(filename), "format": "ppm", "device": "sleep-gpu", "head": index,
                 })
                 data = filename.read_bytes()
-                if replay:
-                    require_dual_replay_ppm(data, index, redraw=redraw)
+                if x11_presleep or x11_reference is not None:
+                    require_x11_original_ppm(data, index)
+                    if x11_reference is not None and data != x11_reference[index].read_bytes():
+                        raise ValueError(f"X11 head {index} does not match the independent pre-sleep capture")
+                elif x11_fresh:
+                    if index == 0:
+                        if data != unchanged_left.read_bytes():
+                            raise ValueError("X11 redraw disturbed the unaffected left scanout")
+                    else:
+                        require_x11_fresh_right(x11_unchanged_right.read_bytes(), data)
+                elif replay:
+                    require_dual_replay_ppm(data, index, redraw=redraw, pre_dma=pre_dma)
                     if redraw and index == 0 and data != unchanged_left.read_bytes():
                         raise ValueError("unaffected left front differs from the independent restored image")
                 else:
@@ -443,7 +562,8 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(2)
         conn.connect(str(barrier))
-        conn.sendall((b"T" if redraw else b"S") if replay else (b"D" if second is not None else b"B"))
+        conn.sendall(b"P" if pre_dma else b"X" if x11_presleep else (
+            ((b"F" if x11_fresh else b"T") if redraw else b"S") if replay else (b"D" if second is not None else b"B")))
         ack_deadline = time.monotonic() + 4
         while time.monotonic() < ack_deadline:
             if confirmed in serial.read_text(errors="replace").splitlines():
@@ -451,7 +571,15 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
             time.sleep(0.08)
         else:
             raise TimeoutError("guest did not acknowledge the protected screenshot")
-    if replay:
+    if pre_dma:
+        print("MELANIA_QEMU_PRE_DMA_CRTC_WINDOWS_VERIFIED=true", flush=True)
+    elif x11_presleep:
+        print("MELANIA_QEMU_X11_PRESLEEP_QMP_CAPTURE_CONFIRMED=true", flush=True)
+    elif x11_fresh:
+        print("MELANIA_QEMU_X11_FRESH_RIGHT_AND_UNCHANGED_LEFT=true", flush=True)
+    elif replay:
+        if x11_reference is not None:
+            print("MELANIA_QEMU_X11_RETAINED_PIXELS_BOTH_HEADS_UNCHANGED=true", flush=True)
         print("MELANIA_QEMU_DUAL_REDRAW_CRTC_WINDOWS_VERIFIED=true" if redraw else
               "MELANIA_QEMU_DUAL_REPLAY_CRTC_WINDOWS_VERIFIED=true", flush=True)
     else:
@@ -473,6 +601,10 @@ def main() -> None:
     parser.add_argument("--require-dual-replay", action="store_true")
     parser.add_argument("--require-dual-input", action="store_true")
     parser.add_argument("--require-dual-redraw", action="store_true")
+    parser.add_argument("--require-dual-x11-identity", action="store_true")
+    parser.add_argument("--require-dual-x11-replay", action="store_true")
+    parser.add_argument("--require-dual-x11-redraw", action="store_true")
+    parser.add_argument("--require-pre-dma", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
@@ -489,6 +621,16 @@ def main() -> None:
         parser.error("dual USB input requires both independently captured retained windows")
     if args.require_dual_redraw and not args.require_dual_input:
         parser.error("dual Wayland redraw requires the exact retained USB-input target")
+    if args.require_dual_x11_redraw and not args.require_dual_x11_replay:
+        parser.error("scoped X11 F9 requires original X11 pixel replay")
+    if args.require_dual_x11_replay and not args.require_dual_x11_identity:
+        parser.error("X11 pixel replay requires the exact original-client identity")
+    if args.require_dual_x11_identity and not (args.require_dual_retained and args.require_dual_pam and
+                                              args.require_dual_replay == args.require_dual_x11_replay and
+                                              not args.require_dual_input and not args.require_dual_redraw):
+        parser.error("X11 identity/replay requires a protected dual-PAM guest without input")
+    if args.require_pre_dma and not args.require_dual_redraw:
+        parser.error("pre-S3 DMA-BUF belongs only to the scoped dual redraw")
     needs_screens = args.require_bridge or args.require_dual_retained
     if ((args.screen_socket is not None) != needs_screens or
             (args.screen_report is not None) != needs_screens):
@@ -512,14 +654,31 @@ def main() -> None:
             raise RuntimeError("invalid QMP status")
         return value["status"]
 
+    x11_reference = None
+    if args.require_dual_x11_replay:
+        report = args.screen_report.resolve()
+        x11_reference = (report / "x11-presleep-0.ppm", report / "x11-presleep-1.ppm")
+        capture_protected_crtc(args.qmp,args.serial,args.screen_socket,
+                               x11_reference[0],second=x11_reference[1],x11_presleep=True,
+                               wait_seconds=max(0.1, deadline-time.monotonic()))
     # Wait for the guest's opt-in and for the hypervisor to observe
     # actual hardware suspend. Never substitute QMP stop/cont for that.
+    saw_pre_dma = False
     while time.monotonic() < deadline:
         lines = args.serial.read_text(errors="replace").splitlines()
         if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=", "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT="))
                for line in lines):
             raise RuntimeError("guest ended before confirmed ACPI S3")
+        if args.require_pre_dma and not saw_pre_dma and "MELANIA_NATIVE_SLEEP_PRE_DMA_AWAITING_QMP=true" in lines:
+            if state() != "running":
+                raise RuntimeError("pre-S3 DMA-BUF observer missed the live run")
+            capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
+                args.screen_report / "pre-dma-0.ppm", second=args.screen_report / "pre-dma-1.ppm",
+                replay=True, pre_dma=True)
+            saw_pre_dma = True
         if "MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true" in lines and state() == "suspended":
+            if args.require_pre_dma and not saw_pre_dma:
+                raise RuntimeError("S3 began before independently verified initial DMA-BUF scanout")
             break
         time.sleep(0.15)
     else:
@@ -555,9 +714,16 @@ def main() -> None:
     if args.require_dual_replay:
         capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
                                args.screen_report.resolve() / "dual-scene-wake-0.ppm",
-                               second=args.screen_report.resolve() / "dual-scene-wake-1.ppm", replay=True)
-    if args.require_dual_input:
+                               second=args.screen_report.resolve() / "dual-scene-wake-1.ppm", replay=True,
+                               x11_reference=x11_reference)
+    if args.require_dual_input or args.require_dual_x11_redraw:
         probe_authenticated_usb(args.qmp, args.serial, dual=True)
+    if args.require_dual_x11_redraw:
+        report = args.screen_report.resolve()
+        capture_protected_crtc(args.qmp,args.serial,args.screen_socket,
+                               report / "x11-redraw-wake-0.ppm", second=report / "x11-redraw-wake-1.ppm",
+                               replay=True, unchanged_left=report / "dual-scene-wake-0.ppm",
+                               x11_unchanged_right=report / "dual-scene-wake-1.ppm")
     if args.require_dual_redraw:
         report = args.screen_report.resolve()
         capture_protected_crtc(args.qmp, args.serial, args.screen_socket,
@@ -575,7 +741,8 @@ def main() -> None:
     wait_for_guest_receipt(args.serial, time.monotonic() + 30, args.require_logind,
                            args.require_bridge, args.require_authenticated, args.require_dual_retained,
                            args.require_dual_pam, args.require_dual_replay, args.require_dual_input,
-                           args.require_dual_redraw)
+                           args.require_dual_redraw, args.require_dual_x11_identity,
+                           args.require_dual_x11_replay, args.require_dual_x11_redraw)
     if args.require_input:
         require_authenticated_stream(args.serial.read_text(errors="replace"))
     if state() != "running":

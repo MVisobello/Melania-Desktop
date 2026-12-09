@@ -6,6 +6,9 @@
  //! KMS scanout of client buffers and native login remain OFF. A separate
 //! QEMU-only shell mode checks real xdg_toplevel and layer-surface configure
 //! roundtrips without claiming these clients are displayed.
+#[path="qemu_x11_sleep_identity.rs"]
+mod qemu_x11_sleep_identity;
+
 use std::{
     borrow::Cow,
     error::Error,
@@ -192,7 +195,7 @@ impl PreparedVt {
 
 struct QemuWakeFrame {
     buffer:wl_buffer::WlBuffer,
-    callback:WlCallback,
+    callback:Option<WlCallback>,
     pixels:melania_native::owned_shm::RetainedShmPixels,
 }
 
@@ -209,6 +212,9 @@ struct QemuS3DmaProtocol {
     renderer:Option<GlesRenderer>,
     imported:Option<(wl_buffer::WlBuffer,GlesTexture,Dmabuf)>,
     pending:Option<WlCallback>,
+    pre_epoch:Option<PresentationToken>,
+    pre_buffer:Option<wl_buffer::WlBuffer>,
+    pre_presented:bool,
     presented:bool,
     old_failed:bool,
     returned:bool,
@@ -220,6 +226,9 @@ struct QemuS3DmaProtocol {
 struct QemuWakeFrameSlot {
     role:WlSurface,
     size:(i32,i32),
+    x11:bool,
+    x11_callback:Option<WlCallback>,
+    x11_red_buffer_discarded:bool,
     frame:Option<QemuWakeFrame>,
     failed:bool,
 }
@@ -317,6 +326,9 @@ struct BridgeState {
     // ticket. This is replayed after check of the entirely fresh route.
     vt_pending_shm:Option<(WlSurface,wl_buffer::WlBuffer)>,
     compositor: CompositorState,
+    qemu_x11_sleep_identity:bool,
+    qemu_x11_sleep_replay:bool,
+    qemu_x11_sleep_painted:bool,
     native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
     native_xwm:Option<smithay::xwayland::X11Wm>,
     native_x11_clipboard_loop:Option<calloop::LoopHandle<'static,BridgeState>>,
@@ -1188,6 +1200,16 @@ impl BridgeState {
             if is_shm_client && output_update.as_ref().is_some_and(|update|update.role==completed.key) {
                 self.publish_direct_output_membership(output_update.take().expect("checked SHM update"))?;
             }
+            let scoped_pre=self.qemu_s3_dma_protocol.as_ref().filter(|scope|
+                scope.pre_buffer.as_ref()==Some(&completed.resource));
+            if let Some(scope)=scoped_pre {
+                if !is_gpu_client || scope.role!=completed.key || self.continuous_frame_count!=3 ||
+                    self.frame_callback_count!=2 || !is_live || newer_gpu_update ||
+                    !completed.notify_frame || !completed.resource.is_alive() ||
+                    self.native_presentation_guard.ticket(self.lifecycle.seat_active())!=scope.pre_epoch {
+                    return Err("pre-S3 DMA-BUF ACK mismatch".into());
+                }
+            }
             if completed.notify_frame && is_live && !newer_gpu_update {
                 let delivered=complete_presented_frame(
                     &completed.key,(self.continuous_frame_count as u32).saturating_mul(16)
@@ -1195,6 +1217,13 @@ impl BridgeState {
                 self.frame_callback_count=self.frame_callback_count.saturating_add(delivered);
             }
             if !explicit_buffer {completed.resource.release();}
+            if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|scope|
+                scope.pre_buffer.as_ref()==Some(&completed.resource)) {
+                if self.frame_callback_count!=3 {return Err("pre-S3 DMA-BUF lost its callback".into());}
+                scope.pre_presented=true;
+                println!("MELANIA_NATIVE_S3_PRE_DMA_ACK surface={} buffer={}",
+                    scope.role.id().protocol_id(),completed.resource.id().protocol_id());
+            }
             if is_gpu_client {
                 println!("MELANIA_NATIVE_CLIENT_DMABUF_KMS_ACKED={}",
                          self.continuous_frame_count);
@@ -3471,6 +3500,12 @@ fn revoke_client_dmabuf_gpu(state:&mut BridgeState) {
 impl BufferHandler for BridgeState {
     fn buffer_destroyed(&mut self,buffer:&wl_buffer::WlBuffer) {
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut() {
+            if scope.pre_buffer.as_ref()==Some(buffer) {
+                if !scope.pre_presented {scope.failed=true;}
+                println!("MELANIA_NATIVE_S3_PRE_DMA_DESTROYED surface={} buffer={}",
+                    scope.role.id().protocol_id(),buffer.id().protocol_id());
+                scope.pre_buffer=None;
+            }
             if scope.imported.as_ref().is_some_and(|(known,_,_)|known==buffer) {
                 if !scope.presented {scope.failed=true;}
                 println!("MELANIA_NATIVE_S3_PROTOCOL_FRESH_DESTROYED surface={} buffer={}",
@@ -3488,6 +3523,32 @@ impl BufferHandler for BridgeState {
 impl BridgeState {
     fn qemu_s3_receive_protocol_import(&mut self,global:&DmabufGlobal,dmabuf:Dmabuf,notifier:ImportNotifier) {
         let scope=self.qemu_s3_dma_protocol.as_mut().expect("scope checked before dispatch");
+        if let Some(epoch)=scope.pre_epoch.filter(|epoch|
+            self.native_presentation_guard.ticket(self.lifecycle.seat_active())==Some(*epoch))
+        {
+            if *global!=scope.old || scope.pre_buffer.is_some() || scope.pre_presented ||
+                scope.failed || self.gpu_watch.revoked() ||
+                !notifier.client().is_some_and(|peer|scope.peer.accepts_import(&peer)) ||
+                !qemu_s3_scoped_peer::fixture_layout(&dmabuf) || !self.client_dmabuf_epochs.has_capacity() {
+                notifier.failed();
+                return;
+            }
+            let texture=scope.renderer.as_mut().and_then(|renderer|
+                melania_native::native_client_dmabuf::import_client_dmabuf(renderer,&dmabuf).ok());
+            if let Some(texture)=texture {
+                if let Ok(buffer)=notifier.successful::<BridgeState>() {
+                    if self.client_dmabuf_epochs.remember(buffer.id(),epoch) {
+                        println!("MELANIA_NATIVE_S3_PRE_DMA_CREATED surface={} buffer={}",
+                            scope.role.id().protocol_id(),buffer.id().protocol_id());
+                        scope.pre_buffer=Some(buffer.clone());
+                        self.client_dmabuf_imports.push((buffer,texture));
+                        return;
+                    }
+                }
+            } else {notifier.failed();}
+            scope.failed=true;
+            return;
+        }
         if !self.native_presentation_guard.permanently_revoked() ||
             self.lifecycle.seat_active() || self.gpu_watch.revoked() ||
             scope.fresh.is_none() || scope.failed ||
@@ -3845,6 +3906,32 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
+        if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.pre_epoch.is_some() && s.fresh.is_none()) {
+            let assignment=with_states(surface,|states|{
+                let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                let attrs=attrs.current();
+                (attrs.buffer.take(),attrs.frame_callbacks.len())
+            });
+            if assignment.0.is_none() && assignment.1==0 {return;}
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment.0 {
+                if assignment.1==1 && !scope.failed && !scope.pre_presented &&
+                    scope.pre_buffer.as_ref()==Some(&buffer) &&
+                    surface.client().is_some_and(|peer|scope.peer.accepts_commit(&peer,surface)) &&
+                    self.native_presentation_guard.ticket(self.lifecycle.seat_active())==scope.pre_epoch &&
+                    self.direct_gpu_clients.is_idle() {
+                    println!("MELANIA_NATIVE_S3_PRE_DMA_COMMIT surface={} buffer={}",
+                        surface.id().protocol_id(),buffer.id().protocol_id());
+                    if matches!(self.direct_gpu_clients.stage(surface.clone(),buffer),GpuQueueAdmission::Queued(None)) {
+                        if let Err(error)=self.submit_continuous_frame() {
+                            self.continuous_submission_failure.record(error.to_string());
+                        }
+                        return;
+                    }
+                }
+            }
+            scope.failed=true;
+            return;
+        }
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.fresh.is_some()) {
             let (assignment,mut callbacks)=with_states(surface,|states|{
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
@@ -3875,6 +3962,73 @@ impl CompositorHandler for BridgeState {
                 (attrs.buffer.take(),std::mem::take(&mut attrs.frame_callbacks))
             });
             if assignment.is_none() && callbacks.is_empty() {return;}
+            if slot.x11 {
+                let rejection=if slot.failed || slot.frame.is_some() {
+                    "already_submitted"
+                } else if &slot.role!=surface {
+                    let same_proxy=surface.client().is_some_and(|candidate|
+                        slot.role.client().is_some_and(|known|known.id()==candidate.id()));
+                    let role=smithay::wayland::compositor::get_role(surface).unwrap_or("none");
+                    let request=match assignment.as_ref() {
+                        Some(BufferAssignment::NewBuffer(_))=>"attach",
+                        Some(BufferAssignment::Removed)=>"detach",
+                        None=>"callback_only",
+                    };
+                    println!("MELANIA_NATIVE_X11_WAKE_SHM_FOREIGN same_proxy={same_proxy} role={role} request={request} callbacks={}",callbacks.len());
+                    "foreign_surface"
+                } else if callbacks.len()+(slot.x11_callback.is_some() as usize)>1 {
+                    "multiple_callbacks"
+                } else {
+                    if let Some(callback)=callbacks.pop() {
+                        slot.x11_callback=Some(callback);
+                    }
+                    match assignment {
+                        None=>{
+                            // Xwayland may submit a frame request separately.
+                            // Keep the real object, but do not complete it
+                            // until a fresh matching KMS receipt and QMP.
+                            println!("MELANIA_NATIVE_X11_WAKE_SHM_CALLBACK_PARKED=true");
+                            return;
+                        },
+                        Some(BufferAssignment::Removed)=>"buffer_detached",
+                        Some(BufferAssignment::NewBuffer(ref buffer))=>{
+                            let image=with_buffer_contents(buffer,|ptr,len,meta|{
+                                if (meta.width,meta.height)!=slot.size {return None;}
+                                melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,meta).ok()
+                            }).ok().flatten();
+                            match image {
+                                Some(pixels) if qemu_x11_sleep_identity::original_gtk_wake_paint(&pixels)=>{
+                                    slot.frame=Some(QemuWakeFrame{buffer:buffer.clone(),
+                                        callback:slot.x11_callback.take(),pixels});
+                                    return;
+                                },
+                                Some(ref pixels) if slot.x11_callback.is_none() &&
+                                    !slot.x11_red_buffer_discarded &&
+                                    qemu_x11_sleep_identity::original_gtk_paint(pixels)=>{
+                                    // One unrequested repeat of the known red
+                                    // fixture may precede the green draw. Drop
+                                    // it without an ACK, callback, or flip.
+                                    slot.x11_red_buffer_discarded=true;
+                                    buffer.release();
+                                    println!("MELANIA_NATIVE_X11_WAKE_SHM_RED_DISCARDED=true");
+                                    return;
+                                },
+                                Some(pixels)=>{
+                                    let center=(90*280+140)*4;
+                                    let sample=pixels.bytes().get(center..center+4);
+                                    println!("MELANIA_NATIVE_X11_WAKE_SHM_REJECTED_SAMPLE={sample:?}");
+                                    "unexpected_pixels"
+                                },
+                                None=>"non_shm_or_wrong_geometry",
+                            }
+                        },
+                    }
+                };
+                if let Some(BufferAssignment::NewBuffer(buffer))=assignment {buffer.release();}
+                slot.failed=true;
+                println!("MELANIA_NATIVE_X11_WAKE_SHM_REJECTED={rejection}");
+                return;
+            }
             if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
                 if !slot.failed && slot.frame.is_none() && &slot.role==surface && callbacks.len()==1 {
                     let image=with_buffer_contents(&buffer,|ptr,len,meta|{
@@ -3882,7 +4036,7 @@ impl CompositorHandler for BridgeState {
                         melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,meta).ok()
                     }).ok().flatten();
                     if let Some(pixels)=image {
-                        slot.frame=Some(QemuWakeFrame{buffer,callback:callbacks.pop().unwrap(),pixels});
+                        slot.frame=Some(QemuWakeFrame{buffer,callback:callbacks.pop(),pixels});
                         return;
                     }
                 }
@@ -6708,7 +6862,7 @@ type LiveMultiModeEvent=melania_native::native_gbm_scanout::QemuLiveModeEvent;
 type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeEvent>;
 
 fn stage_embedded_multi_shm(
-    owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_bound_input:bool,
+    owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_input_startup:bool,
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<melania_native::retained_gpu_layout::SharedShmRecovery>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
@@ -6735,10 +6889,10 @@ fn stage_embedded_multi_shm(
             .map_err(EmbeddedKmsFailure::from_error)
     })?;
     // TCG can spend more than eight seconds rendering the live portrait
-    // startup spares. Only the opted-in input diagnostic gets extra time;
+    // startup spares. Only dedicated input diagnostics get extra time;
     // no outputs or input are exposed until both real DRM receipts arrive.
     let startup_budget=Duration::from_secs(if slower_qemu_fresh_import {32}
-        else if disposable_bound_input {16} else {8});
+        else if disposable_input_startup {16} else {8});
     if slower_qemu_fresh_import {
         println!("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT_STARTUP_BUDGET_SECONDS={}",startup_budget.as_secs());
     }
@@ -7261,6 +7415,11 @@ impl LiveMultiModeBridge {
 // Retain resource identity and order, not a count that could silently
 // admit a substitute role. Only this bounded copied-SHM scene is eligible.
 fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,WlSurface)>,Box<dyn Error>> {
+    retained_sleep_or_vt_roles(state,count,direct,false)
+}
+
+fn retained_sleep_or_vt_roles(state:&BridgeState,count:u64,direct:bool,identity_only_x11:bool)
+    ->Result<Vec<(u64,WlSurface)>,Box<dyn Error>> {
     if direct {
         if state.direct_gpu_layout.bottom_to_top().count()!=count as usize ||
            state.known_window_surfaces.live_count()!=count as usize ||
@@ -7272,8 +7431,10 @@ fn vt_live_shm_roles(state:&BridgeState,count:u64,direct:bool)->Result<Vec<(u64,
         // reusable slot numbers. Before and after fresh KMS these must match.
         return state.direct_gpu_layout.bottom_to_top().map(|(slot,_)|{
             let surface=state.known_window_surfaces.get(slot)
-                .filter(|surface| surface.is_alive() && state.native_gpu_root(surface) &&
-                    state.direct_gpu_slots.contains(&slot))
+                .filter(|surface| surface.is_alive() && state.direct_gpu_slots.contains(&slot) &&
+                    (if identity_only_x11 && slot==2 {
+                        qemu_x11_sleep_identity::mapped_role(state,slot,surface).is_some()
+                    } else {state.native_gpu_root(surface)}))
                 .ok_or("direct SHM VT lost a live mapped XDG role")?;
             Ok((slot,surface.clone()))
         }).collect();
@@ -7298,27 +7459,7 @@ fn wait_for_qemu_sleep_capture()->Result<(),Box<dyn Error>> {
 }
 
 fn wait_for_qemu_wake_capture(expected:u8,stage:&str)->Result<(),Box<dyn Error>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut proof=fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
-        .open("/dev/virtio-ports/org.melania.qemu.sleep-proof")?;
-    println!("MELANIA_NATIVE_SLEEP_{stage}_AWAITING_QMP=true");
-    std::io::stdout().flush()?;
-    let end=Instant::now()+Duration::from_secs(8);
-    let mut bytes=[0u8;2];
-    loop {
-        match proof.read(&mut bytes) {
-            Ok(1) if bytes[0]==expected=>break,
-            Ok(0)=>{},
-            Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock |
-                                     std::io::ErrorKind::Interrupted)=>{},
-            Ok(_)=>return Err("unexpected QEMU sleep capture barrier payload".into()),
-            Err(e)=>return Err(e.into()),
-        }
-        if Instant::now()>=end {return Err("QEMU wake capture barrier timed out".into());}
-        std::thread::park_timeout(Duration::from_millis(15));
-    }
-    println!("MELANIA_NATIVE_SLEEP_{stage}_QMP_CAPTURE_CONFIRMED=true");
-    Ok(())
+    melania_native::native_gbm_scanout::qemu_sleep_capture_barrier(expected,stage)
 }
 
 fn read_qemu_wake_credential(mut channel:fs::File)
@@ -7341,6 +7482,7 @@ fn read_qemu_wake_credential(mut channel:fs::File)
 fn probe_qemu_authenticated_wake_input(
     mut probe:libinput::Libinput,state:&mut BridgeState,display:&mut Display<BridgeState>,
     retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,required_slot:Option<u64>,
+    x11:Option<&qemu_x11_sleep_identity::Identity>,
 )->Result<WlSurface,Box<dyn Error>> {
     use libinput::event::{
         keyboard::{KeyState as DeviceKeyState,KeyboardEvent as LibinputKeyboard,KeyboardEventTrait},
@@ -7348,7 +7490,9 @@ fn probe_qemu_authenticated_wake_input(
     };
     if !eligible() || state.lifecycle.seat_active() ||
        !state.native_presentation_guard.permanently_revoked() ||
-       vt_live_shm_roles(state,2,true)?!=retained {
+       retained_sleep_or_vt_roles(state,2,true,x11.is_some())?!=retained ||
+       !qemu_x11_sleep_identity::matches_optional(state,x11) ||
+       (x11.is_some() && required_slot!=Some(2)) {
         return Err("wake libinput lost the new DRM lease or retained roles".into());
     }
     let keyboard=state.seat.get_keyboard().ok_or("missing QEMU wake keyboard")?;
@@ -7366,7 +7510,8 @@ fn probe_qemu_authenticated_wake_input(
         let (mut keys,mut click)=(0u8,0u8);
         let mut pointed=None;
         while started.elapsed()<Duration::from_secs(8) {
-            if !eligible() || state.gpu_watch.revoked() {
+            if !eligible() || state.gpu_watch.revoked() || state.native_clipboard_epoch().is_some() ||
+                !qemu_x11_sleep_identity::matches_optional(state,x11) {
                 return Err("authenticated wake input lost the seat".into());
             }
             probe.dispatch()?;
@@ -7385,18 +7530,26 @@ fn probe_qemu_authenticated_wake_input(
                         let hit=hit.filter(|(slot,_)|required_slot.is_none_or(|target|*slot==target));
                         let Some((id,surface))=hit else {
                             pointed=None;
-                            pointer.motion(state,None,&MotionEvent{location:point,
-                                serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32});
-                            pointer.frame(state);
+                            if x11.is_none() {
+                                pointer.motion(state,None,&MotionEvent{location:point,
+                                    serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32});
+                                pointer.frame(state);
+                            }
                             continue;
                         };
-                        let rect=state.direct_gpu_layout.geometry(*id).ok_or("missing wake pointer geometry")?;
-                        let origin:Point<f64,Logical>=(f64::from(rect.x),f64::from(rect.y)).into();
-                        state.pointer_position=point;
-                        pointer.motion(state,Some((surface.clone(),origin)),&MotionEvent{
-                            location:point,serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32,
-                        });
-                        pointer.frame(state);
+                        // X11 only needs trusted real USB hit-testing to
+                        // choose the pinned target for F9. Do not send
+                        // pointer.enter/motion to the Wayland proxy (which
+                        // would open an unrelated cursor-surface stream).
+                        if x11.is_none() {
+                            let rect=state.direct_gpu_layout.geometry(*id).ok_or("missing wake pointer geometry")?;
+                            let origin:Point<f64,Logical>=(f64::from(rect.x),f64::from(rect.y)).into();
+                            state.pointer_position=point;
+                            pointer.motion(state,Some((surface.clone(),origin)),&MotionEvent{
+                                location:point,serial:SERIAL_COUNTER.next_serial(),time:(motion.time_usec()/1000) as u32,
+                            });
+                            pointer.frame(state);
+                        }
                         pointed=Some(surface.clone());
                     },
                     libinput::Event::Pointer(LibinputPointer::Button(button))
@@ -7405,7 +7558,12 @@ fn probe_qemu_authenticated_wake_input(
                             (0,DeviceButtonState::Pressed)=>{
                                 click=1;
                                 let role=pointed.clone().ok_or("missing wake pointer role")?;
-                                let target=state.native_keyboard_target(Some(role.clone()));
+                                let target=if x11.is_some() {
+                                    let window=qemu_x11_sleep_identity::mapped_role(state,2,&role)
+                                        .filter(|_|qemu_x11_sleep_identity::matches_optional(state,x11))
+                                        .ok_or("scoped wake input lost the original X11 target")?.clone();
+                                    Some(NativeKeyboardTarget::X11{role:role.clone(),window})
+                                } else {state.native_keyboard_target(Some(role.clone()))};
                                 keyboard.set_focus(state,target,
                                     SERIAL_COUNTER.next_serial());
                                 state.focused=Some(role);
@@ -7414,11 +7572,13 @@ fn probe_qemu_authenticated_wake_input(
                             (1,DeviceButtonState::Released)=>{click=2;ButtonState::Released},
                             _=>continue,
                         };
-                        pointer.button(state,&ButtonEvent{
-                            button:button.button(),state:button_state,
-                            serial:SERIAL_COUNTER.next_serial(),time:(button.time_usec()/1000) as u32,
-                        });
-                        pointer.frame(state);
+                        if x11.is_none() {
+                            pointer.button(state,&ButtonEvent{
+                                button:button.button(),state:button_state,
+                                serial:SERIAL_COUNTER.next_serial(),time:(button.time_usec()/1000) as u32,
+                            });
+                            pointer.frame(state);
+                        }
                     },
                     libinput::Event::Keyboard(LibinputKeyboard::Key(key)) if click==2 && key.key()==67=>{
                         let pressed=match (keys,key.key_state()) {
@@ -7454,6 +7614,7 @@ fn probe_qemu_authenticated_wake_redraw(
     retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,
     redraw:&mut melania_native::native_gbm_scanout::QemuWakeRedraw<'_>,
     count:u32, capture_byte:u8, capture_stage:&str,
+    x11:Option<&qemu_x11_sleep_identity::Identity>,
 )->Result<(),Box<dyn Error>> {
     let (id,_) = retained.iter().find(|(_,candidate)|candidate==&role)
         .ok_or("post-wake input target is no longer retained")?;
@@ -7461,13 +7622,15 @@ fn probe_qemu_authenticated_wake_redraw(
     let ready=|state:&BridgeState|->bool {
         eligible() && !state.gpu_watch.revoked() && !state.lifecycle.seat_active() &&
         state.native_presentation_guard.permanently_revoked() &&
-        vt_live_shm_roles(state,2,true).is_ok_and(|roles| roles==retained)
+        state.native_clipboard_epoch().is_none() &&
+        retained_sleep_or_vt_roles(state,2,true,x11.is_some()).is_ok_and(|roles| roles==retained) &&
+        qemu_x11_sleep_identity::matches_optional(state,x11)
     };
-    if !ready(state) || state.qemu_wake_frame.is_some() {
+    if !ready(state) || state.qemu_wake_frame.is_some() || (x11.is_some() && (*id!=2 || count!=1)) {
         return Err("scoped wake redraw requires a fresh lease and exact retained roles".into());
     }
     state.qemu_wake_frame=Some(QemuWakeFrameSlot{role,size:(rect.width,rect.height),
-        frame:None,failed:false});
+        x11:x11.is_some(),x11_callback:None,x11_red_buffer_discarded:false,frame:None,failed:false});
     let started=Instant::now();
     let result=(||->Result<(),Box<dyn Error>>{
         let mut completed=0u32;
@@ -7485,10 +7648,17 @@ fn probe_qemu_authenticated_wake_redraw(
                     &mut ||wait_for_qemu_wake_capture(capture_byte,&stage))?;
                 if !ready(state) {return Err("seat lost before wake callback".into());}
                 frame.buffer.release();
-                frame.callback.done(started.elapsed().as_millis() as u32);
+                let had_callback=frame.callback.is_some();
+                if let Some(callback)=frame.callback {
+                    callback.done(started.elapsed().as_millis() as u32);
+                }
                 display.flush_clients()?;
                 completed+=1;
-                println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE={completed}");
+                if x11.is_some() {
+                    println!("MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true protocol_callback={had_callback}");
+                } else {
+                    println!("MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE={completed}");
+                }
                 std::io::stdout().flush()?;
                 if completed==count {return Ok(());}
             }
@@ -7500,7 +7670,9 @@ fn probe_qemu_authenticated_wake_redraw(
     result
 }
 
-fn qemu_s3_start_old_protocol_global(state:&mut BridgeState)->Result<(),Box<dyn Error>> {
+fn qemu_s3_start_old_protocol_global(
+    state:&mut BridgeState,pre_import:Option<GlesRenderer>,
+)->Result<(),Box<dyn Error>> {
     if state.qemu_s3_dma_protocol.is_some() || state.client_dmabuf_global.is_some() ||
         state.client_dmabuf_renderer.is_some() {
         return Err("scoped sleep protocol must be separate from ordinary DMA-BUF".into());
@@ -7511,8 +7683,13 @@ fn qemu_s3_start_old_protocol_global(state:&mut BridgeState)->Result<(),Box<dyn 
     let old=state.dmabuf.create_global_with_filter::<BridgeState,_>(
         &state.display_handle,qemu_s3_scoped_peer::fixture_formats(),peer.filter());
     println!("MELANIA_NATIVE_S3_PROTOCOL_OLD_EXPORTED surface={}",role.id().protocol_id());
+    let pre_epoch=if pre_import.is_some() {
+        Some(state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+            .ok_or("pre-S3 GPU scope requires the live original seat")?)
+    } else {None};
     state.qemu_s3_dma_protocol=Some(QemuS3DmaProtocol{
-        peer,role,old,fresh:None,renderer:None,imported:None,pending:None,presented:false,old_failed:false,returned:false,failed:false,
+        peer,role,old,fresh:None,renderer:pre_import,imported:None,pending:None,
+        pre_epoch,pre_buffer:None,pre_presented:false,presented:false,old_failed:false,returned:false,failed:false,
     });
     Ok(())
 }
@@ -7607,14 +7784,30 @@ fn qemu_s3_probe_fresh_protocol(
 /// ordinary input and frames remain suspended after wake; only a separate
 /// fresh, protected scanout may run.
 fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
-    state.continuous_frame_count==2 && state.frame_callback_count==2 &&
+    let stable_frames=if state.qemu_x11_sleep_identity {
+        state.qemu_s3_dma_protocol.is_none() && state.continuous_frame_count>=2
+    } else {
+        let frames=match state.qemu_s3_dma_protocol.as_ref() {
+            Some(scope) if scope.pre_epoch.is_some() => {
+                if scope.failed || !scope.pre_presented || scope.pre_buffer.is_some() ||
+                    !state.client_dmabuf_imports.is_empty() {return false;}
+                3
+            }
+            _=>2,
+        };
+        state.continuous_frame_count==frames && u64::from(state.frame_callback_count)==frames
+    };
+    stable_frames &&
     state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
     state.continuous_client_ledger.waiting_len()==0 &&
     state.direct_gpu_clients.is_idle() && state.direct_gpu_pending.is_none() &&
     state.direct_gpu_shm_waiting.is_empty() && state.direct_gpu_shm_inflight.is_none() &&
     state.direct_gpu_removal_queue.is_empty() && state.direct_gpu_removal_inflight.is_none() &&
     state.direct_gpu_move_inflight.is_none() && state.direct_gpu_raise_inflight.is_none() &&
-    state.direct_gpu_visibility_inflight.is_none() && vt_live_shm_roles(state,2,true).is_ok()
+    state.direct_gpu_visibility_inflight.is_none() &&
+    retained_sleep_or_vt_roles(state,2,true,state.qemu_x11_sleep_identity).is_ok() &&
+    (!state.qemu_x11_sleep_identity || qemu_x11_sleep_identity::capture(state).is_ok()) &&
+    (!state.qemu_x11_sleep_replay || state.qemu_x11_sleep_painted)
 }
 
 pub fn run() -> Result<(),Box<dyn Error>> {
@@ -7681,7 +7874,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         qemu_wake_frame:None,
         qemu_s3_dma_protocol:None,
         compositor:CompositorState::new::<BridgeState>(&handle),
-        native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
+        qemu_x11_sleep_identity:false,qemu_x11_sleep_replay:false,qemu_x11_sleep_painted:false,native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
         native_x11_clipboard_revision:0,native_x11_clipboard_offer:None,
         native_wayland_clipboard:None,native_x11_roles:Vec::new(),
         native_x11_initial_buffers:Vec::new(),native_x11_resize:None,
@@ -8210,14 +8403,35 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         _=>return Err("system sleep requires the isolated direct SHM guest".into()),
     };
 
+    let qemu_x11_sleep_replay=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_REPLAY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_system_sleep &&
+            std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("X11 pixel replay requires the isolated original-client S3 fixture".into()),
+    };
+    let qemu_x11_sleep_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_system_sleep &&
+            std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
+            std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM") &&
+            (qemu_x11_sleep_replay || std::env::var_os("MELANIA_NATIVE_QEMU_DUAL_REPLAY").is_none()) &&
+            ["MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT","MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW","MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT","MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL",
+             "MELANIA_NATIVE_XWAYLAND_MIXED_QEMU","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT"].iter().all(|key|std::env::var_os(*key).is_none())=>true,
+        _=>return Err("X11 sleep identity requires a protected, plain dual-output guest without input or clipboard".into()),
+    };
+    state.qemu_x11_sleep_identity=qemu_x11_sleep_identity;
+    state.qemu_x11_sleep_replay=qemu_x11_sleep_replay;
+
     let qemu_dual_retained_sleep=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_RETAINED_SLEEP").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if qemu_system_sleep &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
-            ["MELANIA_NATIVE_XWAYLAND",
-             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+            (qemu_x11_sleep_identity || std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_none()) &&
+            ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
              "MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE"].iter().all(|key|std::env::var_os(*key).is_none())=>true,
         _=>return Err("retained dual wake requires the isolated black-frame fixture".into()),
     };
@@ -8228,6 +8442,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             std::env::var_os("MELANIA_QEMU_SLEEP_POST_AUTH_INPUT").is_none() => true,
         _=>return Err("dual wake PAM requires the isolated ordinary-account black-only fixture".into()),
     };
+    if qemu_x11_sleep_identity && !qemu_dual_pam {
+        return Err("X11 sleep identity requires the isolated ordinary-account dual PAM proof".into());
+    }
     if qemu_dual_retained_sleep && !qemu_dual_pam &&
         std::env::var_os("MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD").is_some() {
         return Err("ordinary retained-dual wake cannot consume a credential".into());
@@ -8237,6 +8454,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_pam=>true,
         _=>return Err("dual replay requires the isolated dual PAM guest".into()),
+    };
+    let qemu_x11_sleep_redraw=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_REDRAW").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_replay && qemu_x11_sleep_replay &&
+            qemu_x11_sleep_identity=>true,
+        _=>return Err("scoped X11 F9 requires original-client, protected dual PAM and retained replay".into()),
     };
     let qemu_dual_input=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -8257,6 +8480,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_fresh_import=>true,
         _=>return Err("scoped S3 protocol import requires the isolated fresh GPU lane".into()),
+    };
+    let qemu_dual_pre_dma=match std::env::var("MELANIA_NATIVE_QEMU_S3_PRE_DMA").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_client_protocol=>true,
+        _=>return Err("pre-S3 DMA-BUF requires the isolated same-client GPU lane".into()),
     };
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
@@ -8463,6 +8691,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut sleep_retired_route=None;
     // No KMS authorization lives in this snapshot. Pin the exact host
     // Wayland resources and immutable confirmed SHM, never old EGL handles.
+    let mut original_sleep_x11=None;
     let mut sleep_retained_pair:Option<(SleepEpoch,Vec<(u64,WlSurface)>,
         melania_native::retained_gpu_layout::ConfirmedShmReplay)>=None;
     let sleep_inbox=std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
@@ -8604,7 +8833,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 multi_retire_rx=Some((original.clone(),rx));
                 Some(QemuSleepRestoreProof{original,receipt})
             } else {None};
-            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute,retirement,
+            let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute || qemu_x11_sleep_redraw,retirement,
                 qemu_dual_retained_sleep.then(||recovery.clone()))?;
             multi_mode_rx=Some(modes);
             state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
@@ -8743,7 +8972,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     } else {None};
     // VM-only user-private control socket. Never advertise a production
     // display-manager session from this experimental seat bridge.
-    let control_listener=if state.managed_xdg_mode || state.native_xwayland_shell.is_some() {
+    let control_listener=if state.managed_xdg_mode || (state.native_xwayland_shell.is_some() && !qemu_x11_sleep_identity) {
         let runtime=PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")
             .ok_or("QEMU native control requires XDG_RUNTIME_DIR")?);
         let meta=fs::symlink_metadata(&runtime)?;
@@ -8948,7 +9177,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         integrated_thread.take().ok_or("sleep lost GPU presenter")?.join()
                             .map_err(|_|"GPU presenter panicked before sleep")?
                             .map_err(|e|format!("pre-sleep KMS rollback failed: {e}"))?;
-                        let roles=vt_live_shm_roles(&state,2,true)?;
+                        let roles=retained_sleep_or_vt_roles(&state,2,true,qemu_x11_sleep_identity)?;
+                        if qemu_x11_sleep_identity &&
+                            original_sleep_x11.as_ref()!=Some(&qemu_x11_sleep_identity::capture(&state)?) {
+                            return Err("original X11 identity changed before KMS retirement".into());
+                        }
                         let plan={
                             let cache=recovery.lock().map_err(|_|"sleep SHM backing poisoned")?;
                             cache.prepare_renderer_replay(&state.direct_gpu_layout)?
@@ -9010,7 +9243,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             // neither client pixels before PAM nor ordinary input.
                             let (staged_epoch,roles,plan)=sleep_retained_pair.take()
                                 .ok_or("dual wake lacks the pre-sleep SHM scene")?;
-                            if staged_epoch!=epoch || vt_live_shm_roles(&state,2,true)?!=roles {
+                            if staged_epoch!=epoch ||
+                                retained_sleep_or_vt_roles(&state,2,true,qemu_x11_sleep_identity)?!=roles {
                                 return Err("dual wake lost its original live Wayland roles".into());
                             }
                             {
@@ -9032,13 +9266,30 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                         .ok_or("missing disposable dual PAM credential")?).map(Some)
                                 } else {Ok(None)},
                                 qemu_dual_replay.then(||melania_native::native_gbm_scanout::QemuDualWakeReplay{
+                                    retain_live_background:qemu_x11_sleep_replay,
                                     scene:plan,cache:&recovery,live:&live,
                                     observe:Box::new(|eligible,redraw|{
+                                        if qemu_x11_sleep_replay &&
+                                            (!eligible() || original_sleep_x11.as_ref()!=Some(&qemu_x11_sleep_identity::capture(&state)?)) {
+                                            return Err("scoped X11 replay lost its original mapped client".into());
+                                        }
                                         wait_for_qemu_wake_capture(b'S',"DUAL_SCENE")?;
+                                        if qemu_x11_sleep_replay &&
+                                            (!eligible() || original_sleep_x11.as_ref()!=Some(&qemu_x11_sleep_identity::capture(&state)?)) {
+                                            return Err("original mapped X11 client changed during verified replay capture".into());
+                                        }
+                                        if qemu_x11_sleep_redraw {
+                                            let pinned=original_sleep_x11.as_ref().ok_or("missing original X11 pin")?;
+                                            let target=probe_qemu_authenticated_wake_input(
+                                                resume_input_context.clone(),&mut state,&mut display,
+                                                &roles,eligible,Some(2),Some(pinned))?;
+                                            probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
+                                                &roles,eligible,redraw,1,b'F',"X11_REDRAW",Some(pinned))?;
+                                        }
                                         if qemu_dual_input {
                                             let target=probe_qemu_authenticated_wake_input(
                                                 resume_input_context.clone(),&mut state,&mut display,
-                                                &roles,eligible,Some(2))?;
+                                                &roles,eligible,Some(2),None)?;
                                             if !roles.iter().any(|(slot,surface)|*slot==2 && *surface==target)
                                                 || !eligible() {
                                                 return Err("scoped dual wake input lost the right retained role".into());
@@ -9049,7 +9300,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                                     &roles,eligible,&owner,path,redraw)?;
                                             } else if qemu_dual_redraw {
                                                 probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target.clone(),
-                                                    &roles,eligible,redraw,1,b'T',"DUAL_REDRAW")?;
+                                                    &roles,eligible,redraw,1,b'T',"DUAL_REDRAW",None)?;
                                             }
                                             if qemu_dual_fresh_import {
                                                 // Exercise a new local texture after the authenticated
@@ -9074,6 +9325,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                             );
                             state.native_presentation_guard=revoked;
                             wake?;
+                            if qemu_x11_sleep_identity {
+                                let post=qemu_x11_sleep_identity::capture(&state)?;
+                                if original_sleep_x11.take().as_ref()!=Some(&post) ||
+                                    !state.native_presentation_guard.permanently_revoked() ||
+                                    state.lifecycle.seat_active() || sleep_gate.allows_ordinary_input() {
+                                    return Err("original X11 identity changed across S3 and protected PAM".into());
+                                }
+                                post.report("AFTER");
+                            }
                         } else if let Some(channel)=qemu_wake_credential.take() {
                             use melania_native::native_gbm_scanout::{
                                 qemu_replay_after_authenticated_sleep,QemuAuthenticatedWake,
@@ -9109,10 +9369,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                         ==Ok("YES_DISPOSABLE_QEMU") {
                                         let eligible=||session.is_active() && owner.verify_identity().is_ok();
                                         let target=probe_qemu_authenticated_wake_input(resume_input_context.clone(),
-                                            &mut state,&mut display,&roles,&eligible,None)?;
+                                            &mut state,&mut display,&roles,&eligible,None,None)?;
                                         probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
                                             &roles,eligible,redraw,
-                                            melania_native::native_gbm_scanout::QEMU_AUTH_WAKE_STREAM_FRAMES,b'R',"AUTH_REDRAW")?;
+                                            melania_native::native_gbm_scanout::QEMU_AUTH_WAKE_STREAM_FRAMES,b'R',"AUTH_REDRAW",None)?;
                                     }
                                     Ok(())
                                 },
@@ -9176,9 +9436,38 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 continue;
             }
             if sleep_armed && !sleep_ready && qemu_sleep_idle_pair(&state) {
-                if qemu_dual_client_protocol {
-                    qemu_s3_start_old_protocol_global(&mut state)?;
+                if qemu_dual_client_protocol && state.qemu_s3_dma_protocol.is_none() {
+                    let pre_import=if qemu_dual_pre_dma {
+                        let owner=integrated_drm.as_ref().ok_or("pre-S3 DMA-BUF lost DRM owner")?;
+                        let path=selected_kms_card.as_deref().ok_or("pre-S3 DMA-BUF lost DRM path")?;
+                        let (renderer,formats)=stage_wayland_dmabuf_importer(owner,path,true,false)?;
+                        if !formats.contains(&qemu_s3_scoped_peer::fixture_formats()[0]) {
+                            return Err("pre-S3 EGL did not admit scoped client format".into());
+                        }
+                        Some(renderer)
+                    } else {None};
+                    qemu_s3_start_old_protocol_global(&mut state,pre_import)?;
                     display.flush_clients()?;
+                    if qemu_dual_pre_dma {continue;}
+                }
+                if qemu_dual_pre_dma {
+                    state.qemu_s3_dma_protocol.as_mut().ok_or("lost pre-S3 DMA-BUF scope")?
+                        .renderer.take();
+                    println!("MELANIA_NATIVE_S3_PRE_DMA_RENDERER_RETIRED=true");
+                }
+                if qemu_x11_sleep_identity {
+                    let before=qemu_x11_sleep_identity::capture(&state)?;
+                    before.report("BEFORE");
+                    if qemu_x11_sleep_replay {
+                        verify_live_presentation(&mut state,integrated_drm.as_ref())?;
+                        wait_for_qemu_wake_capture(b'X',"X11_PRESLEEP")?;
+                        verify_live_presentation(&mut state,integrated_drm.as_ref())?;
+                        if !qemu_sleep_idle_pair(&state) ||
+                            qemu_x11_sleep_identity::capture(&state)?!=before {
+                            return Err("original X11 scene changed across pre-sleep capture".into());
+                        }
+                    }
+                    original_sleep_x11=Some(before);
                 }
                 sleep_ready=true;
                 println!("MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true");
@@ -10328,6 +10617,14 @@ impl BridgeState {
         };
         match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {
             GpuQueueAdmission::Queued(replaced)=>{
+                if self.qemu_x11_sleep_replay {
+                    // Xwayland can attach a black map-time SHM buffer before
+                    // GTK paints. Keep dispatching until a matching paint is
+                    // accepted and all queues/real KMS receipts have drained.
+                    self.qemu_x11_sleep_painted=source.as_ref()
+                        .is_some_and(qemu_x11_sleep_identity::original_gtk_paint);
+                    println!("MELANIA_NATIVE_X11_PRESLEEP_SHM_HAS_GTK_PAINT={}",self.qemu_x11_sleep_painted);
+                }
                 if let Some(old)=replaced {
                     self.direct_gpu_shm_waiting.retain(|(known,_,_)|known!=&old);
                     self.release_unsampled_x11_buffer(old);

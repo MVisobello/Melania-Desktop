@@ -54,9 +54,20 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertLess(call,BRIDGE.index("state.continuous_worker=Some(staged.worker)",call))
         self.assertLess(call,BRIDGE.index("state.direct_gpu_sender=staged.gpu_sender",call))
         m=re.search(r"let \(staged,ready,modes\)=stage_embedded_multi_shm\("
-                    r"owner,card_path,epoch,bound_absolute(?:,[^;]*?)?\)\?;",
+                    r"owner,card_path,epoch,bound_absolute \|\| qemu_x11_sleep_redraw,retirement,\s*"
+                    r"qemu_dual_retained_sleep\.then\(\|\|recovery\.clone\(\)\)\)\?;",
                     BRIDGE)
         self.assertIsNotNone(m, "multi-head startup must propagate staging errors")
+        # The added startup budget is limited to the separately validated
+        # X11 fixture and cannot skip a failed or missing worker receipt.
+        setup=BRIDGE.split("let qemu_x11_sleep_redraw=match",1)[1].split("let qemu_dual_input=",1)[0]
+        self.assertRegex(setup, r'Ok\("YES_DISPOSABLE_QEMU"\) if qemu_dual_replay && qemu_x11_sleep_replay &&\s*qemu_x11_sleep_identity=>true')
+        self.assertIn("=>return Err(",setup)
+        multi_stage=BRIDGE.split("fn stage_embedded_multi_shm(",1)[1].split(
+            "/// Monotonic preview",1)[0]
+        self.assertIn("else if disposable_input_startup {16} else {8}",multi_stage)
+        self.assertIn("match ready_rx.recv_timeout(startup_budget)",multi_stage)
+        self.assertIn("Err(error)=>",multi_stage)
         multi_call=m.group(0)
         multi=BRIDGE.index(multi_call)
         for installation in ("state.continuous_worker=Some(staged.worker)",
