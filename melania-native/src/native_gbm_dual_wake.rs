@@ -10,6 +10,7 @@ use crate::{
 use std::num::NonZeroU64;
 
 pub struct QemuDualWakeReplay<'a> {
+    pub retain_live_background:bool,
     pub scene:crate::retained_gpu_layout::ConfirmedShmReplay,
     pub cache:&'a crate::retained_gpu_layout::SharedShmRecovery,
     pub live:&'a crate::retained_gpu_layout::RetainedGpuLayout,
@@ -221,6 +222,9 @@ fn render_black_cohort(
             println!("MELANIA_NATIVE_DUAL_SLEEP_PAM_INPUT_STILL_BLOCKED=true");
             let auth=auth.ok_or("dual wake PAM lost its successful receipt")?;
             if let Some(replay)=replay {
+                let background=if replay.retain_live_background {
+                    super::multi_worker::live_multihead_background()
+                } else {Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0)};
                 if std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
                     return Err("missing isolated dual replay opt-in".into());
                 }
@@ -271,7 +275,7 @@ fn render_black_cohort(
                     let size=(i32::from(route.width),i32::from(route.height));
                     let mut target=renderer.bind(buffer)?;
                     let mut draw=renderer.render(&mut target,size.into(),Transform::Normal)?;
-                    draw.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),
+                    draw.clear(background,
                         &[Rectangle::from_size(size.into())])?;
                     draw_logical_output_scene(&mut draw,output,&windows)?;
                     draw.finish()?.wait()?;
@@ -397,7 +401,7 @@ fn render_black_cohort(
                         let size=(i32::from(route.width),i32::from(route.height));
                         let mut target=renderer.bind(buffer)?;
                         let mut draw=renderer.render(&mut target,size.into(),Transform::Normal)?;
-                        draw.clear(Color32F::new(27.0/255.0,33.0/255.0,58.0/255.0,1.0),
+                        draw.clear(background,
                             &[Rectangle::from_size(size.into())])?;
                         draw_logical_output_scene(&mut draw,right,&scene)?;
                         draw.finish()?.wait()?;

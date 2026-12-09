@@ -20,6 +20,11 @@ use crate::{
 };
 use melania_control::display_catalog::Orientation;
 
+/// Preserve the existing live two-head scene clear on opt-in X11 replay.
+pub(super) fn live_multihead_background()->Color32F {
+    Color32F::new(0.08,0.12,0.18,1.0)
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct SoftwareRotationHead {connector:connector::Handle,rendered:RenderedOrientation,fractional:bool}
 
@@ -1580,6 +1585,11 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
         _=>return Err("black boot requires the isolated two-output pixel oracle".into()),
     };
+    let x11_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && black_boot_probe=>true,
+        _=>return Err("X11 identity requires the isolated black GPU boot oracle".into()),
+    };
     let preview_preflight=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
@@ -1802,7 +1812,7 @@ fn run_active_multi_shm(
                     return Err("isolated black boot must not access client pixels".into());
                 }
                 let color=if black_boot {Color32F::new(0.0,0.0,0.0,1.0)}
-                    else {Color32F::new(0.08,0.12,0.18,1.0)};
+                    else {live_multihead_background()};
                 frame.clear(color,&[Rectangle::from_size(size.into())])?;
                 if !black_boot {
                     draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
@@ -2095,7 +2105,7 @@ fn run_active_multi_shm(
                     }
                     egl_retry_head.set(Some(*head));
                 }
-                let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
+                let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false,false))?;
