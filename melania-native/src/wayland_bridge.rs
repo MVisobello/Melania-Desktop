@@ -6886,6 +6886,13 @@ fn stage_embedded_multi_shm(
         "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
         "MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP",
     ].into_iter().all(|flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"));
+    // Existing Settings secondary-only VM uses the same boot mailbox.
+    // Grant no additional time to either the active preview or the seat.
+    let gtk_secondary_startup=retirement.is_none() && retained_sleep.is_none() && [
+        "MELANIA_NATIVE_QEMU_GTK_SECONDARY_STARTUP",
+        "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+    ].into_iter().all(|flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"));
     // Right 150% disappears; neither the rotated nor the left-150%
     // diagnostic can select this separately opted-in startup allowance.
     let mixed_survivor_startup=retirement.is_none() && retained_sleep.is_none() && [
@@ -6919,7 +6926,7 @@ fn stage_embedded_multi_shm(
     // startup spares. Only dedicated input/rotation diagnostics get extra time;
     // no outputs or input are exposed until both real DRM receipts arrive.
     let startup_budget=Duration::from_secs(if slower_qemu_fresh_import {32}
-        else if disposable_input_startup || rotated_withdrawal_startup || gtk_keep_followup_startup || mixed_survivor_startup {16}
+        else if disposable_input_startup || rotated_withdrawal_startup || gtk_keep_followup_startup || gtk_secondary_startup || mixed_survivor_startup {16}
         else {8});
     if slower_qemu_fresh_import {
         println!("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT_STARTUP_BUDGET_SECONDS={}",startup_budget.as_secs());
@@ -6935,6 +6942,9 @@ fn stage_embedded_multi_shm(
         Ok(ready)=>{
             if mixed_survivor_startup {
                 println!("MELANIA_NATIVE_QEMU_MIXED_SURVIVOR_STARTUP_READY_MS={}",mailbox_started.elapsed().as_millis());
+            }
+            if gtk_secondary_startup {
+                println!("MELANIA_NATIVE_QEMU_GTK_SECONDARY_STARTUP_READY_MS={}",mailbox_started.elapsed().as_millis());
             }
             if gtk_keep_followup_startup {
                 println!("MELANIA_NATIVE_QEMU_GTK_KEEP_FOLLOWUP_STARTUP_READY_MS={}",mailbox_started.elapsed().as_millis());

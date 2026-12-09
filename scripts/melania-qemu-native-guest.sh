@@ -2102,6 +2102,9 @@ run_native_xdg_multihead_shm_probe() (
     client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_KEEP=YES_DISPOSABLE_QEMU)
   fi
   if [[ "$side" == secondary ]]; then
+    if [[ "$late" == YES_DISPOSABLE_QEMU ]]; then
+      server_environment+=(MELANIA_NATIVE_QEMU_GTK_SECONDARY_STARTUP=YES_DISPOSABLE_QEMU)
+    fi
     client_environment+=(MELANIA_QEMU_PREVIEW_SECONDARY=YES_DISPOSABLE_QEMU)
   elif [[ "$side" == half-turn ]]; then
     if [[ "$portrait" == no ]]; then

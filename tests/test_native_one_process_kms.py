@@ -71,7 +71,7 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertIsNotNone(schedule, "normal 8s, scoped 16s, protected fresh-import 32s")
         self.assertEqual(set(map(str.strip,schedule.group(1).split("||"))), {
             "disposable_input_startup","rotated_withdrawal_startup",
-            "gtk_keep_followup_startup","mixed_survivor_startup",
+            "gtk_keep_followup_startup","gtk_secondary_startup","mixed_survivor_startup",
         })
         selectors={
             "rotated_withdrawal_startup": {
@@ -85,6 +85,11 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
                 "MELANIA_NATIVE_QEMU_GTK_KEEP_FOLLOWUP_STARTUP",
                 "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
                 "MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP",
+            },
+            "gtk_secondary_startup": {
+                "MELANIA_NATIVE_QEMU_GTK_SECONDARY_STARTUP",
+                "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+                "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
             },
             "mixed_survivor_startup": {
                 "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_MIXED_STARTUP",
