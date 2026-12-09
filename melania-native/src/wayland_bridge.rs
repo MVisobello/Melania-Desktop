@@ -8213,6 +8213,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if lock_wire_dual_pam && ordinary_dual_notes.is_some()=>true,
         _=>return Err("dual replay requires the same disposable authenticated original Notes pair".into()),
     };
+    let lock_wire_dual_scoped_input=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_SCOPED_INPUT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_dual_replay=>true,
+        _=>return Err("dual scoped input requires exact authenticated replay on both original outputs".into()),
+    };
     let ordinary_notes_scoped_input=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_INPUT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if ordinary_notes.is_some() && lock_wire_pam=>true,
@@ -10102,7 +10107,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 if lock_wire_dual {
                     let verdict=qemu_ordinary_dual_bridge::observe(owner.duplicate_live_fd()?,
                         &still_active,trusted_lock_pid.ok_or("missing dual trusted locker PID")?,lock_wire_dual_pam,lock_wire_dual_replay,
-                        &mut state,&mut display,&mut events,dual_notes_ready.then_some((&listener,&mut handle)));
+                        lock_wire_dual_scoped_input,&mut state,&mut display,&mut events,dual_notes_ready.then_some((&listener,&mut handle)));
                     owner.release()?;
                     verdict?;
                     return Err("dual optics returned instead of holding its BOs".into());

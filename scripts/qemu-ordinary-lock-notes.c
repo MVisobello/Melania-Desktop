@@ -25,7 +25,7 @@ struct app {
     struct xdg_wm_base *wm;
     struct wl_surface *surface;
     bool configured,done,closed;
-    bool input,pointer_focus,keyboard_focus,failed;
+    bool input,input_observer,pointer_focus,keyboard_focus,failed;
     unsigned clicks,keys,pointer_enters,keyboard_enters;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
@@ -92,7 +92,7 @@ static void pointer_enter(void *p,struct wl_pointer *ptr,uint32_t serial,struct 
     (void)ptr;(void)serial;
     struct app *app=p;
     double px=wl_fixed_to_double(x),py=wl_fixed_to_double(y);
-    if(!app->done || app->failed || surface!=app->surface || ++app->pointer_enters!=1 ||
+    if(app->input_observer || !app->done || app->failed || surface!=app->surface || ++app->pointer_enters!=1 ||
        px<295. || px>329. || py<175. || py>209.) {input_fault(app);return;}
     app->pointer_focus=true;
 }
@@ -127,7 +127,7 @@ static void keyboard_keymap(void *p,struct wl_keyboard *kb,uint32_t format,int32
 static void keyboard_enter(void *p,struct wl_keyboard *kb,uint32_t serial,struct wl_surface *surface,struct wl_array *keys) {
     (void)kb;(void)serial;
     struct app *app=p;
-    if(!app->done || app->failed || !app->pointer_focus || surface!=app->surface || keys->size!=0 ||
+    if(app->input_observer || !app->done || app->failed || !app->pointer_focus || surface!=app->surface || keys->size!=0 ||
        ++app->keyboard_enters!=1) {input_fault(app);return;}
     app->keyboard_focus=true;
 }
@@ -231,11 +231,14 @@ int main(int argc,char **argv) {
     struct wl_display *display=wl_display_connect(name);
     if(!display) return 1;
     const char *input=getenv("MELANIA_QEMU_ORDINARY_NOTES_APP_INPUT");
-    struct app app={.input=input && strcmp(input,"YES_DISPOSABLE_QEMU")==0};
+    const char *observer=getenv("MELANIA_QEMU_ORDINARY_NOTES_APP_INPUT_OBSERVER");
+    struct app app={.input=input && strcmp(input,"YES_DISPOSABLE_QEMU")==0,
+                    .input_observer=observer && strcmp(observer,"YES_DISPOSABLE_QEMU")==0};
+    if(observer && (!app.input_observer || !secondary || !app.input || !replay)) return 78;
     struct wl_registry *reg=wl_display_get_registry(display);
     wl_registry_add_listener(reg,&reg_listener,&app);
     if(wl_display_roundtrip(display)<0 || !app.compositor || !app.shm || !app.wm) return 1;
-    if(secondary && app.input) return 78;
+    if(secondary && app.input && !app.input_observer) return 78;
     if(app.input && (wl_display_roundtrip(display)<0 || !app.pointer || !app.keyboard)) return 1;
     app.surface=wl_compositor_create_surface(app.compositor);
     struct xdg_surface *xdg=xdg_wm_base_get_xdg_surface(app.wm,app.surface);

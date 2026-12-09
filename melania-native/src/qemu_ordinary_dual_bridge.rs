@@ -32,7 +32,7 @@ fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant
 }
 
 pub(super) fn observe(
-    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,dual_pam:bool,replay:bool,
+    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,dual_pam:bool,replay:bool,scoped_input:bool,
     state:&mut BridgeState,display:&mut Display<BridgeState>,events:&mut calloop::EventLoop<'_,BridgeState>,
     mut desktop_admission:Option<(&ListeningSocket,&mut DisplayHandle)>,
 )->Result<(),Box<dyn Error>> {
@@ -150,6 +150,24 @@ pub(super) fn observe(
                     replay_nonces.push(echo);
                     println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_OPTICAL_REMAINING_MS={}",
                         deadline.saturating_duration_since(Instant::now()).as_millis());
+                    if scoped_input {
+                        let target=pair[0].0.wl_surface();
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_SCOPED_TARGET_HEAD=0");
+                        std::io::stdout().flush()?;
+                        // The shared diagnostic helper sends only the necessary
+                        // pointer/key events to this surface. The real general
+                        // lock gate never opens, and its focus is always revoked.
+                        probe_qemu_ordinary_restored_notes_input(state,display,events,target,lease,&notes_live,verify)?;
+                        pump(state,display,events,Duration::ZERO,true,verify)?;
+                        if state.ordinary_notes_input.is_some() || state.focused.is_some() ||
+                            !state.lock_input.input_blocked() || state.blocked_keys!=2 || state.blocked_buttons!=2 {
+                            return Err("dual scoped probe did not revoke all input routing".into());
+                        }
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_SCOPED_TARGET_FOCUS_REVOKED=true");
+                        let bounded=fresh_nonce(&replay_nonces)?;
+                        challenge("scoped-input",heads,bounded,Instant::now()+Duration::from_secs(5),verify)?;
+                        replay_nonces.push(bounded);
+                    }
                     state.ordinary_dual_replay_unmap=Some((pair[1].0.wl_surface().clone(),false));
                     println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ALLOW_EXACT_UNMAP=true");
                     std::io::stdout().flush()?;

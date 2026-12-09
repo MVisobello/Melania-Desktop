@@ -24,7 +24,7 @@ def read(serial):
     if len(b)>4*1024*1024:
         raise RuntimeError("unbounded dual serial")
     lines=b[:b.rfind(b"\n")+1].decode("ascii","replace").splitlines()
-    dual_pam=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN") in ("dual-pam","dual-pam-replay")
+    dual_pam=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN") in ("dual-pam","dual-pam-replay","dual-pam-replay-input")
     if any(x.startswith((D+"FAIL=","MELANIA_LOCK_ROLE_VM_FAIL=","MELANIA_NATIVE_ORDINARY_PAM_"))
            or (not dual_pam and x.startswith(D+"PAM_"))
            or "Kernel panic" in x for x in lines):
@@ -110,7 +110,7 @@ def capture(qmp,report,phase,pair,notes=False):
             elapsed_ms=int((time.monotonic()-started)*1000)
             print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_PRELOCK_QMP_READ head={head} elapsed_ms={elapsed_ms} bytes={len(data)}",flush=True)
             require_notes_window(data,head)
-        elif phase=="restored":
+        elif phase in ("restored","scoped-input"):
             if data!=(report/f"dual-visible-{head}.ppm").read_bytes():
                 raise RuntimeError(f"restored original Notes pixels differ on head {head}")
         elif phase=="visible":
@@ -123,11 +123,12 @@ def capture(qmp,report,phase,pair,notes=False):
 
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
-    replay=plan=="dual-pam-replay"
-    auth=plan in ("dual-pam","dual-pam-replay")
-    notes=plan in ("dual-owned","dual-pam","dual-pam-replay")
+    scoped=plan=="dual-pam-replay-input"
+    replay=plan in ("dual-pam-replay","dual-pam-replay-input")
+    auth=plan in ("dual-pam","dual-pam-replay","dual-pam-replay-input")
+    notes=plan in ("dual-owned","dual-pam","dual-pam-replay","dual-pam-replay-input")
     if os.environ.get("MELANIA_QEMU_NATIVE_VM")!="YES_DISPOSABLE_QEMU" or \
-       plan not in ("dual-held","dual-owned","dual-pam","dual-pam-replay"):
+       plan not in ("dual-held","dual-owned","dual-pam","dual-pam-replay","dual-pam-replay-input"):
         raise RuntimeError("dual fixture not selected")
     owner=qmp.parent.stat()
     if qmp.parent!=barrier.parent or qmp==barrier or owner.st_uid!=os.getuid() or stat.S_IMODE(owner.st_mode)!=0o700:
@@ -135,6 +136,7 @@ def run(qmp,barrier,serial,report):
     nonce_set=set()
     visible=None
     black=None
+    restored_pair=None
     end=time.monotonic()+800
     reaped="MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true"
     dropped=D+"INPUT_DROPPED=2,2 forwarded=0,0"
@@ -147,11 +149,21 @@ def run(qmp,barrier,serial,report):
         "pam-staged":"PAM_ACCEPTED_NO_RELEASE=true",
     }
     if auth:phases.extend(auth_stages)
-    if replay:phases.extend(("restored","rollback"))
+    if replay:phases.append("restored")
+    if scoped:phases.append("scoped-input")
+    if replay:phases.append("rollback")
+    source_ack="MELANIA_LOCK_ROLE_VM_DUAL_SCOPED_ORIGINAL_HEAD0_ONLY=1,2,2"
+    notes_input_ready="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_READY=true"
+    notes_outside_click="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_CLICK_DROPPED=2"
+    notes_outside_done="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_DROPPED=2,2"
+    notes_inside_click="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_CLICK_DELIVERED=2"
+    notes_delivered="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_KMS_INPUT=2,2 original=true"
+    focus_revoked=D+"SCOPED_TARGET_FOCUS_REVOKED=true"
+    scope_zero=D+"SCOPED_TARGET_HEAD=0"
     for phase in phases:
         gate=re.compile(rf"{D}AWAITING phase={phase} nonce=([0-9a-f]{{32}})")
         ready,lines=wait(serial,gate,end)
-        previous=visible if phase=="black" else black
+        previous=visible if phase=="black" else restored_pair if phase=="scoped-input" else black
         pair=exact_pair(lines,phase,ready[0],previous)
         if notes and phase=="visible":
             if any(x in lines for x in (W+"PEER_TRUSTED=true",W+"REQUEST_PENDING=true")):
@@ -189,13 +201,22 @@ def run(qmp,barrier,serial,report):
             events=[x for x in lines if re.fullmatch(D+r"RESTORE_ATOMIC_CRTC_EVENTS=\d+,\d+",x)]
             if len(events)!=1:raise RuntimeError("missing actual paired atomic DRM event receipt")
             marker(lines,D+"PAM_ACCEPTED_NO_RELEASE=true",D+"RECEIVED=pam-staged",events[0],ready[0])
+        elif phase=="scoped-input":
+            _,lines=wait(serial,re.compile(re.escape(source_ack)),end)
+            marker(lines,D+"RECEIVED=restored",scope_zero,notes_input_ready,notes_outside_click,
+                   notes_outside_done,notes_inside_click,notes_delivered,focus_revoked,ready[0])
+            marker(lines,focus_revoked,source_ack)
         elif phase=="rollback":
+            if scoped:marker(lines,D+"RECEIVED=scoped-input",D+"RESTORE_ALLOW_EXACT_UNMAP=true")
             marker(lines,D+"RECEIVED=restored",D+"RESTORE_ALLOW_EXACT_UNMAP=true",
                    D+"RESTORE_EXACT_UNMAP=true",D+"RESTORE_BLACK_ROLLBACK_EXACT=true",ready[0])
         nonce=bytes.fromhex(ready[1])
         if nonce==bytes(16) or nonce in nonce_set:
             raise RuntimeError("zero or repeated dual challenge")
         nonce_set.add(nonce)
+        if scoped and phase not in ("scoped-input","rollback") and any(x in lines for x in
+                    (scope_zero,notes_input_ready,source_ack,focus_revoked)):
+            raise RuntimeError("scope opened before complete original dual restore and independent receipt")
         try:
             capture(qmp,report,phase,pair,notes=notes)
             lines=read(serial)
@@ -238,6 +259,42 @@ def run(qmp,barrier,serial,report):
             inputs.extend({"type":"key","data":{"down":v,"key":{"type":"qcode","data":"f9"}}} for v in (True,False))
             for event in inputs:
                 QMP.qmp(qmp,"input-send-event",{"events":[event]})
+        elif phase=="restored" and scoped:
+            restored_pair=pair
+            _,lines=wait(serial,re.compile(re.escape(notes_input_ready)),end)
+            marker(lines,D+"RECEIVED=restored",scope_zero,notes_input_ready)
+            if any(x in lines for x in (notes_outside_done,notes_delivered,source_ack)):
+                raise RuntimeError("premature scoped dual input before host USB")
+            def move(pos):
+                QMP.qmp(qmp,"input-send-event",{"events":[{"type":"abs","data":{"axis":axis,"value":pos}} for axis in ("x","y")]})
+            def button():
+                for down in (True,False):
+                    QMP.qmp(qmp,"input-send-event",{"events":[{"type":"btn","data":{"down":down,"button":"left"}}]})
+            def key():
+                for down in (True,False):
+                    QMP.qmp(qmp,"input-send-event",{"events":[{"type":"key","data":{"down":down,"key":{"type":"qcode","data":"f9"}}}]})
+            move(512)
+            outside,_=wait(serial,re.compile(r"MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_POINT=x:(\d+(?:\.\d+)?) y:(\d+(?:\.\d+)?)"),end)
+            if not all(0<=float(n)<128 for n in outside.groups()):
+                raise RuntimeError("outside original Notes negative USB point did not arrive")
+            button()
+            _,lines=wait(serial,re.compile(re.escape(notes_outside_click)),end)
+            marker(lines,notes_input_ready,outside[0],notes_outside_click)
+            key()
+            _,lines=wait(serial,re.compile(re.escape(notes_outside_done)),end)
+            marker(lines,notes_outside_click,notes_outside_done)
+            if any(x in lines for x in (notes_delivered,source_ack)):
+                raise RuntimeError("out-of-window physical USB reached original Notes")
+            move(16384)
+            center,lines=wait(serial,re.compile(r"MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_CENTER_POINT=x:(\d+(?:\.\d+)?) y:(\d+(?:\.\d+)?)"),end)
+            x,y=map(float,center.groups())
+            if not (624<=x<657 and 384<=y<417):
+                raise RuntimeError("USB tablet did not confirm head zero Notes center")
+            marker(lines,notes_outside_done,center[0])
+            button()
+            _,lines=wait(serial,re.compile(re.escape(notes_inside_click)),end)
+            marker(lines,center[0],notes_inside_click)
+            key()
     _,lines=wait(serial,re.compile(re.escape(D+"PASS=true")),end)
     marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",D+"RECEIVED=dead",
            D+"INPUT_ARMED=true",dropped,D+"RECEIVED=input","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
@@ -258,6 +315,7 @@ def run(qmp,barrier,serial,report):
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
     if replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)
+    if scoped:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_SCOPED_ORIGINAL_USB_PASS=true",flush=True)
     elif auth:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PAM_HELD_PASS=true",flush=True)
 
 

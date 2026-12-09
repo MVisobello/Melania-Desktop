@@ -152,6 +152,24 @@ if confirm_dual_notes_clients; then exit 92; fi
                 with self.assertRaisesRegex(RuntimeError,"head 1"):
                     D.capture(p/"qmp",p,"restored",[(0,),(1,)],notes=True)
 
+    def test_primary_scoped_input_requires_paired_restored_optics_and_the_second_observer(self):
+        bridge=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
+        readback=bridge.index('challenge("restored",heads')
+        exact=bridge.index("plan.observe_pair(",readback)
+        target=bridge.index("let target=pair[0].0.wl_surface()",exact)
+        deliver=bridge.index("probe_qemu_ordinary_restored_notes_input(",target)
+        revoke=bridge.index("SCOPED_TARGET_FOCUS_REVOKED=true",deliver)
+        after=bridge.index('challenge("scoped-input",heads',revoke)
+        self.assertLess(readback,after)
+        self.assertNotIn("mark_unlocked",bridge[target:after])
+        guest=(ROOT/"scripts/qemu-ordinary-lock-account.py").read_text()
+        self.assertIn('read_exact(second[1],len(exact))!=exact',guest)
+        self.assertIn('if i==1:app_env["MELANIA_QEMU_ORDINARY_NOTES_APP_INPUT_OBSERVER"]',guest)
+        client=(ROOT/"scripts/qemu-ordinary-lock-notes.c").read_text()
+        self.assertIn("app->input_observer || !app->done",client)
+        host=(ROOT/"scripts/observe-qemu-native-lock-dual.py").read_text()
+        self.assertIn('phase in ("restored","scoped-input")',host)
+
     def test_needs_both_unique_complete_routes(self):
         visible=stage("visible")
         self.assertEqual(len(D.exact_pair(visible,"visible",visible[-1])),2)
