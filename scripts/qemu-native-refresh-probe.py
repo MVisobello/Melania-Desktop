@@ -138,7 +138,7 @@ def read(fd, connector_id, expected, *, output_number=1, dimensions=(1024, 768),
             raise ValueError("expected active framebuffer at exact connector/CRTC dimensions")
         exact_rows = select_rows((conn.modes[i] for i in range(conn.count_modes)), crtc.mode, expected)
         return dict(connector=conn.id, encoder=enc.id, crtc=crtc.id, framebuffer=crtc.fb,
-                    refresh_millihz=expected, rows=exact_rows)
+                    refresh_millihz=timing(crtc.mode,dimensions), rows=exact_rows)
     finally:
         for release, item in reversed(owned):
             release(item)
@@ -168,10 +168,11 @@ def select_right(modes, current, expected):
     for mode in modes:
         if (mode.hdisplay, mode.vdisplay) == (1024, 768):
             by_rate.setdefault(timing(mode), []).append(fingerprint(mode))
-    if (timing(current) != expected or
-            by_rate.get(expected) != [fingerprint(current)] or
-            (current.clock, current.htotal, current.vtotal) != EXPECTED_CLOCK_TOTALS[expected]):
-        raise ValueError("Virtual-2 current full timing is not the unique exact 60004 mHz row")
+    if expected not in (60004,74993) or timing(current)!=expected or by_rate.get(expected)!=[fingerprint(current)]:
+        raise ValueError("Virtual-2 current full timing is not the unique exact expected row")
+    origin = by_rate.get(60004,[])
+    if len(origin)!=1 or tuple(origin[0][field] for field in ("clock","htotal","vtotal")) != EXPECTED_CLOCK_TOTALS[60004]:
+        raise ValueError("Virtual-2 does not offer its original exact 60004 mHz DMT row")
     offered = by_rate.get(74993, [])
     if not offered:
         result = "absent_exact_pair"
@@ -181,7 +182,7 @@ def select_right(modes, current, expected):
         raise ValueError("Virtual-2 74993 mHz label is ambiguous or has different raw clock/blanking")
     return dict(result=result, offered=by_rate)
 
-def scan_dual():
+def scan_dual(edid=False):
     if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
         raise ValueError("explicit stock dual-head inventory opt-in required")
     left, dev = guest_connector(1)
@@ -195,8 +196,14 @@ def scan_dual():
             raise ValueError("DRM device disagrees with sysfs")
         def left_row():
             return read(fd, left, 74994, dimensions=(1280, 800), select_rows=select_left)
+        def edid_rows(modes,current,_):
+            rows=select_right(modes,current,timing(current))
+            if rows["result"]!="eligible_exact_pair":
+                raise ValueError("QEMU right EDID did not produce both actual offered kernel mode rows")
+            return rows
+
         def right_row():
-            return read(fd, right, 60004, output_number=2, select_rows=select_right)
+            return read(fd, right, 60004, output_number=2, select_rows=edid_rows if edid else select_right)
 
         # Interleave two independent snapshots across the same device.
         first = (left_row(), right_row())
@@ -209,15 +216,70 @@ def scan_dual():
         os.close(fd)
     return dict(device=dev, left=primary, right=secondary)
 
+def validate_secondary_edid(raw):
+    """QEMU-generated base EDID: precise detailed mode + VESA established DMT."""
+    if (len(raw) < 128 or len(raw) != (raw[126] + 1) * 128 or
+            raw[:8] != bytes.fromhex("00ffffffffffff00") or
+            any(sum(raw[i:i + 128]) % 256 for i in range(0,len(raw),128)) or
+            not raw[36] & 8):
+        raise ValueError("right EDID lacks valid checksums or DMT 1024x768@60")
+    exact = []
+    for i in range(54,126,18):
+        d = raw[i:i + 18]
+        width = d[2] | ((d[4] >> 4) << 8)
+        height = d[5] | ((d[7] >> 4) << 8)
+        hblank = d[3] | ((d[4] & 15) << 8)
+        vblank = d[6] | ((d[7] & 15) << 8)
+        if (width,height,hblank,vblank,int.from_bytes(d[:2],"little")) == (1024,768,358,26,8229):
+            exact.append(d)
+    if len(exact) != 1:
+        raise ValueError("right EDID does not contain one exact 74993 mHz detailed descriptor")
+
+
+def wait_secondary_edid(left_hash, right_hash):
+    import hashlib
+    import time
+    guest_connector(1)
+    if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
+        raise ValueError("explicit stock dual-head EDID observation opt-in required")
+    base = Path("/sys/class/drm")
+    def blob(index):
+        return (base / f"card0-Virtual-{index}" / "edid").read_bytes()
+    deadline = time.monotonic() + 10
+    reason = "right EDID did not change"
+    while time.monotonic() < deadline:
+        if hashlib.sha256(blob(1)).hexdigest() != left_hash:
+            raise ValueError("Virtual-1 EDID changed during Virtual-2 negotiation")
+        right = blob(2)
+        digest = hashlib.sha256(right).hexdigest()
+        if digest != right_hash:
+            try:
+                validate_secondary_edid(right)
+                print("MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256="+digest,flush=True)
+                return
+            except ValueError as error:
+                reason = str(error)
+        time.sleep(0.1)
+    raise ValueError(f"bounded pre-worker raw EDID verification did not pass: {reason}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action=parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--phase", choices=("baseline", "candidate", "restored"))
     action.add_argument("--dual-secondary-capability", action="store_true")
+    action.add_argument("--dual-secondary-edid-capability", action="store_true")
+    action.add_argument("--wait-secondary-edid", nargs=2, metavar=("LEFT_SHA256", "RIGHT_SHA256"))
     args = parser.parse_args()
-    if args.dual_secondary_capability:
+    if args.wait_secondary_edid:
         try:
-            proof=scan_dual()
+            wait_secondary_edid(*args.wait_secondary_edid)
+        except (OSError,ValueError) as err:
+            parser.exit(1,f"QEMU Virtual-2 EDID preflight failed: {err}\n")
+        return
+    if args.dual_secondary_capability or args.dual_secondary_edid_capability:
+        try:
+            proof=scan_dual(args.dual_secondary_edid_capability)
         except (OSError,ValueError) as err:
             parser.exit(1,f"QEMU dual refresh capability refused: {err}\n")
         print("MELANIA_QEMU_NATIVE_DUAL_REFRESH_CAPABILITY=" + json.dumps(proof,sort_keys=True))

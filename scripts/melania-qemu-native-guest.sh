@@ -2187,9 +2187,13 @@ run_native_xdg_multihead_shm_probe() (
     [[ "$(grep -Fxc 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$dir/server.log")" == 1 ]] ||
       fatal 'dual_refresh_inventory_missing_two_kernel_fronts'
     report 'MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true'
+    local inspect_mode=--dual-secondary-capability
+    if [[ "${MELANIA_QEMU_DUAL_REFRESH_EDID:-}" == YES_DISPOSABLE_QEMU ]]; then
+      inspect_mode=--dual-secondary-edid-capability
+    fi
     MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
       MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
-      python3 /mnt/melania-native/qemu-native-refresh-probe.py --dual-secondary-capability ||
+      python3 /mnt/melania-native/qemu-native-refresh-probe.py "$inspect_mode" ||
         fatal 'dual_refresh_inventory_observer_failed'
     kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
     server_pid=''
@@ -2967,8 +2971,34 @@ run_dual_output_probe() (
       "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'dual_output_guest_connected_inactive_baseline_missing'
   if [[ "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]]; then
+    local edid="${MELANIA_QEMU_DUAL_REFRESH_EDID:-}" left_hash='' right_hash=''
+    if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then
+      left_hash="$(sha256sum < "$first/edid" | cut -d' ' -f1)"
+      right_hash="$(sha256sum < "$second/edid" | cut -d' ' -f1)"
+      report 'MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true'
+      MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+        MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 12s \
+        python3 /mnt/melania-native/qemu-native-refresh-probe.py --wait-secondary-edid "$left_hash" "$right_hash" ||
+          fatal 'dual_refresh_right_raw_edid_not_verified_before_worker'
+      [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
+        fatal 'right_EDID_change_did_not_preserve_unowned_secondary_startup'
+    elif [[ -n "$edid" ]]; then
+      fatal 'invalid_explicit_dual_refresh_EDID_scope'
+    fi
     run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
     printf '%s\n' detect > "$second/status" || fatal 'dual_refresh_inventory_disconnect_restore_failed'
+    if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then
+      report 'MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RESET=true'
+      for _ in $(seq 1 100); do
+        [[ "$(cat "$second/status")" == disconnected &&
+           "$(sha256sum < "$second/edid" | cut -d' ' -f1)" == "$right_hash" ]] && break
+        sleep .1
+      done
+      [[ "$(sha256sum < "$first/edid" | cut -d' ' -f1)" == "$left_hash" &&
+         "$(sha256sum < "$second/edid" | cut -d' ' -f1)" == "$right_hash" ]] ||
+        fatal 'dual_refresh_original_EDID_bytes_not_restored'
+      report 'MELANIA_QEMU_VIRTUAL_EDID_STOCK_RESTORED=true'
+    fi
     for _ in $(seq 1 50); do
       [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] && break
       sleep .1

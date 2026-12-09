@@ -66,6 +66,9 @@ class RefreshObservation(unittest.TestCase):
         present = probe.select_right([self.dmt, self.preferred], self.dmt, 60004)
         self.assertEqual(present["result"], "eligible_exact_pair")
         self.assertEqual(set(present["offered"]), {74993,60004})
+        self.assertEqual(probe.select_right([self.dmt,self.preferred], self.preferred, 74993),present)
+        with self.assertRaisesRegex(ValueError, "original exact"):
+            probe.select_right([self.preferred], self.preferred, 74993)
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             probe.select_right([self.dmt, self.preferred, self.preferred], self.dmt, 60004)
         with self.assertRaisesRegex(ValueError, "current full timing"):

@@ -5,6 +5,7 @@ set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU ]] ||
   { echo 'Explicit disposable QEMU opt-in required' >&2; exit 78; }
 dual_refresh_inventory=0
+dual_refresh_edid=0
 case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   direct)
     guest_arg=--direct-gpu-only
@@ -174,6 +175,13 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true
     focused=$proof ;;
+  dual-refresh-edid-inventory)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_edid=1
+    proof=MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true
+    focused=MELANIA_QEMU_DUAL_REFRESH_INVENTORY_COMPLETE=true ;;
   dual-refresh-inventory)
     guest_arg=--dual-output-only
     vm_timeout=1200
@@ -222,6 +230,9 @@ dual_refresh_gate=''
 if [[ "$dual_refresh_inventory" == 1 ]]; then
   payload+=("qemu-native-refresh-probe.py=$root/scripts/qemu-native-refresh-probe.py")
   dual_refresh_gate='MELANIA_QEMU_DUAL_REFRESH_INVENTORY=YES_DISPOSABLE_QEMU '
+  if [[ "$dual_refresh_edid" == 1 ]]; then
+    dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_EDID=YES_DISPOSABLE_QEMU '
+  fi
 fi
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
@@ -264,7 +275,8 @@ report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-direct-gpu}"
 mkdir -p "$report"
 report="$(realpath "$report")"
 work="$(mktemp -d -t melania-direct-gpu-XXXXXXXX)"
-trap 'rm -rf "$work"' EXIT
+edid_bus_pid=''
+trap 'if [[ -n "$edid_bus_pid" ]]; then kill -TERM "$edid_bus_pid" 2>/dev/null || true; wait "$edid_bus_pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
 cd "$work"
 base=https://cloud-images.ubuntu.com/noble/current
 image=noble-server-cloudimg-amd64.img
@@ -315,6 +327,28 @@ serial="$report/serial.log"
 : > "$serial"
 drag_pid=''
 observer_log="$report/qmp-retained-drag.log"
+display_backend=none
+if [[ "$dual_refresh_edid" == 1 ]]; then
+  command -v dbus-daemon >/dev/null && command -v gdbus >/dev/null || exit 78
+  qemu-system-x86_64 -display help | grep -Eq '^[[:space:]]*dbus[[:space:]]*$' ||
+    { echo 'Stock host QEMU has no D-Bus display module' >&2; exit 78; }
+  mkdir -m 0700 "$work/edid-bus"
+  edid_socket="$work/edid-bus/control"
+  dbus-daemon --session --nofork --address="unix:path=$edid_socket" > "$report/edid-bus.log" 2>&1 &
+  edid_bus_pid=$!
+  for _ in $(seq 1 50); do
+    [[ -S "$edid_socket" ]] && break
+    kill -0 "$edid_bus_pid" 2>/dev/null || break
+    sleep .05
+  done
+  [[ -S "$edid_socket" ]] || { echo 'Private EDID session bus did not start' >&2; exit 1; }
+  display_backend="dbus,addr=unix:path=$edid_socket"
+  observer_log="$report/edid-host-console.log"
+  MELANIA_QEMU_VIRTUAL_EDID_HOST=YES_DISPOSABLE_QEMU \
+    python3 "$root/scripts/qemu-native-dual-edid-host.py" --private-socket "$edid_socket" \
+      --serial "$serial" --before "$observer_timeout" > "$observer_log" 2>&1 &
+  drag_pid=$!
+fi
 if [[ "$guest_arg" == --retained-gpu-only ]]; then
   python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
@@ -372,7 +406,7 @@ set +e
 "${qemu_bound[@]}" \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
+  -display "$display_backend" "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/melania-qmp.sock,server=on,wait=off" \
   -device qemu-xhci,id=melania-usb \
   -device usb-kbd,bus=melania-usb.0 -device usb-tablet,bus=melania-usb.0 \
@@ -412,7 +446,7 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
   fi
 done
 if [[ "$dual_refresh_inventory" == 1 ]]; then
-  python3 - "$normalized" <<'PY_DUAL_INVENTORY'
+  python3 - "$normalized" "$dual_refresh_edid" <<'PY_DUAL_INVENTORY'
 import json
 from pathlib import Path
 import sys
@@ -430,12 +464,17 @@ if not lines.index(start)<index<lines.index(done)<lines.index(end):
 right=report["right"]["rows"]
 left=report["left"]
 rows=right["offered"]
-if left["refresh_millihz"]!=74994 or report["right"]["refresh_millihz"]!=60004:
+active_right=(60004,74993) if sys.argv[2]=="1" else (60004,)
+if left["refresh_millihz"]!=74994 or report["right"]["refresh_millihz"] not in active_right:
     raise SystemExit("known active dual-head timings were not observed")
 result="eligible_exact_pair" if "74993" in rows else "absent_exact_pair"
 if (right["result"]!=result or len(rows.get("60004",[]))!=1 or
         (result=="eligible_exact_pair" and len(rows["74993"])!=1)):
     raise SystemExit("invalid dual exact-rate classification")
+if sys.argv[2]=="1" and (result!="eligible_exact_pair" or
+        sum(line.startswith("MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256=") for line in lines)!=1 or
+        lines.count("MELANIA_QEMU_VIRTUAL_EDID_STOCK_RESTORED=true")!=1):
+    raise SystemExit("right factory EDID request alone does not establish exact offered pair and reset")
 print("MELANIA_QEMU_DUAL_REFRESH_INVENTORY_RESULT="+result)
 PY_DUAL_INVENTORY
 fi
