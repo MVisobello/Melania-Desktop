@@ -860,11 +860,16 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     let (software_angle,candidate_transform)=preview_portrait.unwrap_or((180,wl_output::Transform::_180));
     let late_kind=std::env::var("MELANIA_QEMU_LATE_PREVIEW");
+    let rotate_removed=late_kind.as_deref()==Ok("HALF_TURN_WITHDRAWAL") && preview_half_turn &&
+        state.preview_withdrawal && !state.multihead_mixed_scale && preview_portrait.is_none();
+    if late_kind.as_deref()==Ok("HALF_TURN_WITHDRAWAL") && !rotate_removed {
+        return Err("software turn on the removed head requires the exact unscaled fixture".into());
+    }
     let half_turn_expiry=preview_half_turn && late_kind.as_deref()==Ok("HALF_TURN_EXPIRES");
     if preview_half_turn && (preview_secondary || !paced_mode_preview ||
         !matches!((late_kind.as_deref(),manual_mode_revert,manual_mode_keep),
             (Ok("REARM_AFTER_REVERT"),true,false)|(Ok("HALF_TURN_KEEP"),false,true)|
-            (Ok("HALF_TURN_EXPIRES"),false,false))) {
+            (Ok("HALF_TURN_EXPIRES"),false,false)|(Ok("HALF_TURN_WITHDRAWAL"),false,false))) {
         return Err("live half-turn client requires the explicit isolated settlement fixture".into());
     }
     if preview_secondary && !manual_mode_keep {
@@ -880,7 +885,7 @@ fn main()->Result<(),Box<dyn Error>> {
         return Err("late Settings fixture requires the declared monitor and mode decision".into());
     }
     if state.preview_withdrawal && (!paced_mode_preview || manual_mode_keep || manual_mode_revert ||
-        preview_secondary || preview_half_turn || late_preview || state.wake_input_probe ||
+        preview_secondary || (!rotate_removed && (preview_half_turn || late_preview)) || state.wake_input_probe ||
         dynamic || managed_role_pixels || state.tab_probe || state.alt_tab_probe ||
         state.multihead_pointer_probe || state.bound_absolute_probe || rotated_fixture.is_some()) {
         return Err("preview survivor client must not overlap another fixture".into());
@@ -992,7 +997,10 @@ fn main()->Result<(),Box<dyn Error>> {
                     (!state.multihead_mixed_scale || state.fractions==[120,120]) &&
                     state.paired_done.iter().any(|(proxy,mode,origin,done)|
                         proxy==&heads[0].0 && *mode==(1280,800,74994) &&
-                        *origin==(0,0) && *done>previous_done[0]) {
+                        *origin==(0,0) && if rotate_removed {
+                            *done>=previous_done[0] && state.paired_transforms.iter().any(|(head,angle)|
+                                head==proxy && *angle==wl_output::Transform::Normal)
+                        } else {*done>previous_done[0]}) {
                     println!("MELANIA_QEMU_PREVIEW_SURVIVOR_SAME_ROLES role_a={} role_b={} removed_global={}",
                         a.id().protocol_id(),b.id().protocol_id(),state.withdrawn_global.unwrap());
                     if state.multihead_mixed_scale {

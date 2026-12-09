@@ -1146,6 +1146,15 @@ fn preflight_qemu_live_scene<'card>(
         let (connector,timing)=primary.ok_or("no exact 1024x768 preflight timing on Virtual-1")?;
         SelectedDisplay{connector,timing,delta:DisplayDelta::Timing}
     };
+    // Only the opted-in, exact 0→180 software preview of the known
+    // departing right head can use the async continuation path.
+    if continue_survivor && std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+        (!matches!(target.delta,DisplayDelta::SoftwareOrientation{from:Orientation::Normal,to:Orientation::Degrees180}) ||
+         !half.is_some_and(|head|head.connector==target.connector &&
+             matches!(head.rendered,RenderedOrientation::HalfTurnCapable{inverted:false})) ||
+         current.outputs().iter().any(|head|head.scale.numerator()!=120)) {
+        return Err("isolated rotated withdrawal requires the exact unscaled secondary half-turn candidate".into());
+    }
     let candidate_half=match target.delta {
         DisplayDelta::Timing=>half,
         DisplayDelta::SoftwareOrientation{from,to}=>{
@@ -1407,7 +1416,11 @@ fn preflight_qemu_live_scene<'card>(
                 println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_TYPED_BOUNDARY survivor={} removed={} vblank={}",
                     u32::from(withdrawal.survivor.connector),u32::from(withdrawal.withdrawn.connector),
                     withdrawal.restored_vblank);
-                match stage_preview_withdrawal(current,live,&last_scene,last,withdrawal) {
+                let exact=if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").as_deref()
+                    ==Ok("YES_DISPOSABLE_QEMU") && withdrawal.withdrawn.connector!=target.connector {
+                    Err("the departed connector was not the selected half-turn head".into())
+                } else {stage_preview_withdrawal(current,live,&last_scene,last,withdrawal)};
+                match exact {
                     Ok(stage)=>{
                         println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SCENE_STAGED survivor={} sequence={} generation={} roles={}",
                             u32::from(withdrawal.survivor.connector),last.sequence,last.generation,
@@ -1609,9 +1622,17 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if asynchronous_preview=>true,
         _=>return Err("rearm after Keep requires isolated asynchronous QEMU preview".into()),
     };
+    let rotate_removed=match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if asynchronous_preview && !rearm_after_keep &&
+            std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_none()=>true,
+        _=>return Err("rotated withdrawal requires the explicit asynchronous unscaled half-turn fixture".into()),
+    };
     let continue_survivor=match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip && !asynchronous_preview && !rearm_after_keep &&
+        Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip && (!asynchronous_preview || rotate_removed) && !rearm_after_keep &&
             std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("preview survivor requires the isolated synchronous detached-head fixture".into()),

@@ -29,3 +29,13 @@ and preserves the departing head’s scale and timing until withdrawal. It
 does not enable general mixed-density mode switching. Arbitrary physical
 hotplug, seat changes, a rotated or high-density survivor, reconnect,
 and real-driver recovery are not certified by these tests.
+
+The opt-in `preview-rotate-removed` trial tests a Virtual-2 disconnect while
+its original mode is previewed at a software 180° orientation. Both
+outputs remain at 100%; the kernel plane stays Normal. The operator must
+see the original right Wayland output adopt 180° and match its newly
+painted B10 frame to an ordered flip on the same CRTC before disconnect.
+The surviving left route and logical geometry are unchanged. The trial
+then requires new frames and callbacks from both original windows and
+the original console restored. This case does not cover rotating the
+surviving monitor or production hardware.
