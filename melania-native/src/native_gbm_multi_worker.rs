@@ -172,6 +172,64 @@ fn publish_live_mode(
     Ok(())
 }
 
+fn qemu_probe_empty_event_queue(mut poll_now:impl FnMut()->io::Result<PollFlags>)->io::Result<()> {
+    let events=poll_now()?;
+    if events.is_empty() {Ok(())}
+    else {Err(io::Error::other("read-only R1 found a ready or failed DRM event queue"))}
+}
+
+// Probe only: the bridge still holds a duplicate and is synchronously
+// waiting for startup. This never grants a tagged-writer capability.
+fn qemu_read_only_queue_boundary(
+    card:&DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use std::{os::fd::AsRawFd,os::unix::fs::{FileTypeExt,MetadataExt}};
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+    let identity=||->io::Result<u64> {
+        let info=std::fs::metadata(format!("/proc/self/fd/{}",card.as_fd().as_raw_fd()))?;
+        if !info.file_type().is_char_device() || info.rdev()==0 {
+            return Err(io::Error::other("read-only R1 FD is not the acquired DRM node"));
+        }
+        Ok(info.rdev())
+    };
+    let empty=||qemu_probe_empty_event_queue(||{
+        let mut fds=[PollFd::new(card,PollFlags::IN)];
+        poll(&mut fds,0).map_err(io::Error::from)?;
+        Ok(fds[0].revents())
+    });
+    let master=||crate::native_drm_master::verify_drm_master(card.as_fd());
+    guard()?;
+    master()?;
+    let device=identity()?;
+    let before=inspect_stable_active_outputs_with_timings(card)?;
+    if before.0.active.len()!=2 {return Err("read-only R1 lost the exact live pair".into());}
+    empty()?;
+    guard()?;
+    master()?;
+    let after=inspect_stable_active_outputs_with_timings(card)?;
+    verify_unchanged_scanout_epoch(&before.0,&before.1,&after.0,&after.1)?;
+    empty()?;
+    master()?;
+    guard()?;
+    if identity()?!=device {return Err("read-only R1 acquired DRM identity changed".into());}
+    let mut routes=after.0.active;
+    routes.sort_unstable_by_key(|route|u32::from(route.connector));
+    let heads=routes.iter().map(|route|format!("{}:{}:{}",u32::from(route.connector),
+        u32::from(route.crtc),u32::from(route.original_fb))).collect::<Vec<_>>().join(",");
+    println!("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=device:{device} heads:{heads} polls:2 ready:0 events_read:0");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn r1_empty_queue_probe_refuses_readable_failed_and_interrupted_without_drain() {
+    assert!(qemu_probe_empty_event_queue(||Ok(PollFlags::empty())).is_ok());
+    for flags in [PollFlags::IN,PollFlags::ERR,PollFlags::HUP,PollFlags::NVAL] {
+        assert!(qemu_probe_empty_event_queue(||Ok(flags)).is_err());
+    }
+    assert!(qemu_probe_empty_event_queue(||Err(io::Error::from(io::ErrorKind::Interrupted))).is_err());
+}
+
 /// Wait at most one slice for actual DRM event readiness. Deadlines are
 /// enforced by the dispatcher; lack of POLLIN is never a presentation.
 pub(super) fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
@@ -1524,6 +1582,7 @@ pub fn run_qemu_multi_shm_worker(
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
+    escrow:Option<(std::sync::mpsc::SyncSender<()>,std::sync::mpsc::Receiver<()>)>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -1536,12 +1595,20 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
     let bootstrap=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP");
+    if escrow.is_some() != (std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref()==Ok("YES_DISPOSABLE_QEMU")) {
+        return Err("diagnostic R1 escrow was not delegated by its bridge".into());
+    }
     if retained_sleep.is_some() && retirement.is_none() {
         return Err("retained dual wake requires the verified retirement lane".into());
     }
     if retirement.is_some() && (bootstrap.as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
         std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
+    }
+    match std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>{},
+        Ok("YES_DISPOSABLE_QEMU") if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>{},
+        _=>return Err("read-only R1 requires exact R0 startup".into()),
     }
     match std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0").as_deref() {
         Err(std::env::VarError::NotPresent)=>{},
@@ -1559,15 +1626,15 @@ pub fn run_qemu_multi_shm_worker(
                 .iter().all(|key|std::env::var_os(key).is_none())=>{
             return crate::native_atomic_output_test::with_qemu_exact_right_dmt_startup(
                 &card,&mut seat_guard,|guard|run_active_multi_shm(
-                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,guard));
+                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,escrow,guard));
         },
         _=>return Err("exact right DMT startup requires isolated non-preview QEMU bootstrap".into()),
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,None,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,None,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1617,6 +1684,7 @@ fn run_active_multi_shm(
     mode_lane:QemuLiveModeLane,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
+    escrow:Option<(std::sync::mpsc::SyncSender<()>,std::sync::mpsc::Receiver<()>)>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -2038,6 +2106,16 @@ fn run_active_multi_shm(
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
             crate::native_atomic_output_test::qemu_exact_right_rate_test_only(&card,&mut guard)?;
+            if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+                if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
+                    return Err("read-only R1 refused a non-quiescent presenter".into());
+                }
+                let (request,grant)=escrow.ok_or("read-only R1 missing worker handoff")?;
+                request.try_send(()).map_err(|_|"read-only R1 lost escrow request lane")?;
+                grant.recv_timeout(Duration::from_secs(2)).map_err(|_|"read-only R1 bridge did not grant escrow")?;
+                guard()?;
+                qemu_read_only_queue_boundary(&card,&mut guard)?;
+            }
         }
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());

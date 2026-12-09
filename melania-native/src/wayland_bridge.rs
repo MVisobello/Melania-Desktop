@@ -6941,6 +6941,7 @@ fn stage_embedded_multi_shm(
     owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_input_startup:bool,
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<melania_native::retained_gpu_layout::SharedShmRecovery>,
+    mut lifecycle_pulse:impl FnMut()->Result<(),Box<dyn Error>>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
     // Only the disposable protected fresh-import lane gets more TCG
     // startup time. The presenter still owes both real DRM receipts.
@@ -6980,6 +6981,14 @@ fn stage_embedded_multi_shm(
     ].into_iter().all(|flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU")) &&
         std::env::var_os("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED").is_none() &&
         std::env::var_os("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").is_none();
+    let read_only_escrow=std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let lease_live=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let worker_lease=std::sync::Arc::clone(&lease_live);
+    let (main_escrow,worker_escrow)=if read_only_escrow {
+        let (request,requests)=std::sync::mpsc::sync_channel(1);
+        let (grant,grants)=std::sync::mpsc::sync_channel(1);
+        (Some((requests,grant)),Some((request,grants)))
+    } else {(None,None)};
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
     let identity=owner.identity();
@@ -6999,9 +7008,13 @@ fn stage_embedded_multi_shm(
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,||
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,worker_escrow,|| {
+            if !worker_lease.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("bridge revoked the R1 worker lifecycle".into());
+            }
             melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-                &path,&identity_fd,Some(identity)).map(|_|()))
+                &path,&identity_fd,Some(identity)).map(|_|())
+        })
             .map_err(EmbeddedKmsFailure::from_error)
     })?;
     // TCG can spend more than eight seconds rendering the live portrait
@@ -7021,7 +7034,33 @@ fn stage_embedded_multi_shm(
     if mixed_survivor_startup {
         println!("MELANIA_NATIVE_QEMU_MIXED_SURVIVOR_STARTUP_BOUND_SECONDS={}",startup_budget.as_secs());
     }
-    match ready_rx.recv_timeout(startup_budget) {
+    let result=if let Some((requests,grant))=main_escrow {
+        use std::{sync::mpsc::{TryRecvError,RecvTimeoutError},sync::atomic::Ordering};
+        let deadline=mailbox_started+startup_budget;
+        let mut granted=false;
+        loop {
+            if Instant::now()>=deadline {break Err(RecvTimeoutError::Timeout);}
+            if let Err(reason)=lifecycle_pulse() {
+                eprintln!("MELANIA_NATIVE_QEMU_R1_LIFECYCLE_REVOKED={reason}");
+                break Err(RecvTimeoutError::Disconnected);
+            }
+            match requests.try_recv() {
+                Ok(()) if !granted=>{
+                    println!("MELANIA_NATIVE_QEMU_R1_BRIDGE_ESCROW=live_dispatch_no_producer");
+                    if grant.try_send(()).is_err() {break Err(RecvTimeoutError::Disconnected);}
+                    granted=true;
+                },
+                Ok(())=>break Err(RecvTimeoutError::Disconnected),
+                Err(TryRecvError::Disconnected|TryRecvError::Empty)=>{},
+            }
+            match ready_rx.try_recv() {
+                Ok(value) if granted=>break Ok(value),
+                Ok(_)|Err(TryRecvError::Disconnected)=>break Err(RecvTimeoutError::Disconnected),
+                Err(TryRecvError::Empty)=>{},
+            }
+        }.inspect_err(|_|lease_live.store(false,Ordering::Release))
+    } else {ready_rx.recv_timeout(startup_budget)};
+    match result {
         Ok(ready)=>{
             if let Some(clock)=startup_clock {
                 println!("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_RECEIVED_MS={} budget_ms={}",clock.elapsed().as_millis(),startup_budget.as_millis());
@@ -9053,7 +9092,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 Some(QemuSleepRestoreProof{original,receipt})
             } else {None};
             let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute || qemu_x11_sleep_redraw,retirement,
-                qemu_dual_retained_sleep.then(||recovery.clone()))?;
+                qemu_dual_retained_sleep.then(||recovery.clone()),||{
+                    events.dispatch(Some(Duration::from_millis(5)),&mut state)?;
+                    if state.continuous_worker.is_some() || state.continuous_inflight.is_some() ||
+                        !state.native_presentation_guard.accepts(epoch,state.lifecycle.seat_active()) {
+                        return Err("pre-ready bridge lost the original seat or acquired a competing producer".into());
+                    }
+                    Ok(())
+                })?;
             multi_mode_rx=Some(modes);
             state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
             multi_head_ready=Some(ready);

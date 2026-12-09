@@ -245,6 +245,20 @@ class KernelOffers(unittest.TestCase):
         def r0(new):
             guest.validate_kernel_offers_serial(records[:7]+new+records[7:],exact_active=True,test_only=True)
         r0(inserted[:3]+[label]+inserted[3:])
+        queued="MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=device:57856 heads:36:35:481,43:42:482 polls:2 ready:0 events_read:0"
+        def r1(new):
+            guest.validate_kernel_offers_serial(records[:7]+new+records[7:],exact_active=True,test_only=True,r1_read_only=True)
+        grant="MELANIA_NATIVE_QEMU_R1_BRIDGE_ESCROW=live_dispatch_no_producer"
+        proof=inserted[:3]+[label,grant,queued]+inserted[3:]
+        r1(proof)
+        with self.assertRaises(ValueError):
+            r1(proof[:4]+proof[5:])
+        for replacement in ([],[queued,queued],[queued.replace("events_read:0","events_read:1")],
+                            [queued.replace("ready:0","ready:1")],[queued.replace("43:42:482","43:42:483")],
+                            [queued.replace("device:57856","device:57857")]):
+            with self.assertRaises(ValueError):
+                r1(proof[:5]+replacement+proof[6:])
+
         for bad in (inserted,inserted[:2]+[label]+inserted[2:],
                     inserted[:3]+[label,label]+inserted[3:],
                     inserted[:3]+[label.replace("36:37:35:481","36:37:35:483")]+inserted[3:],
@@ -273,3 +287,19 @@ class KernelOffers(unittest.TestCase):
         shape=rust.split("fn selected_mode_id_r0_request(",1)[1].split("fn guardless_exact_r0_pair(",1)[0]
         self.assertEqual(shape.count("add_property("),1)
         self.assertIn("result.add_property(crtc,property,property::Value::Blob(value));",shape)
+
+    def test_r1_bridge_dispatches_before_grant_and_before_first_client(self):
+        bridge=(ROOT/"melania-native/src/wayland_bridge.rs").read_text()
+        stage=bridge.split("fn stage_embedded_multi_shm(",1)[1].split("struct LivePreviewRevision",1)[0]
+        self.assertLess(stage.index("lifecycle_pulse()"),stage.index("grant.try_send(())"))
+        self.assertLess(stage.index("grant.try_send(())"),stage.index("ready_rx.try_recv()"))
+        self.assertIn("lease_live.store(false,Ordering::Release)",stage)
+        self.assertIn("worker_lease.load(std::sync::atomic::Ordering::Acquire)",stage)
+        self.assertIn("ready_rx.recv_timeout(startup_budget)",stage)
+        callsite=bridge.split("let (staged,ready,modes)=stage_embedded_multi_shm",1)[1]
+        self.assertLess(callsite.index("events.dispatch("),callsite.index("state.continuous_worker=Some(staged.worker)"))
+        self.assertIn("native_presentation_guard.accepts(epoch,state.lifecycle.seat_active())",callsite)
+        worker=(ROOT/"melania-native/src/native_gbm_multi_worker.rs").read_text()
+        body=worker.split("let (request,grant)=escrow.ok_or",1)[1]
+        self.assertLess(body.index("grant.recv_timeout"),body.index("qemu_read_only_queue_boundary(&card"))
+        self.assertNotIn("qemu_exact_right_rate_test_only",body.split("qemu_read_only_queue_boundary(&card",1)[0])

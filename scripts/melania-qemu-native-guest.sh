@@ -2045,7 +2045,13 @@ run_native_xdg_multihead_shm_probe() (
       fatal 'exact_right_startup_requires_kernel_offers_inventory'
     server_environment+=(MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT=YES_DISPOSABLE_QEMU)
     case "${MELANIA_QEMU_DUAL_REFRESH_R0:-}" in
-      YES_DISPOSABLE_QEMU) server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=YES_DISPOSABLE_QEMU) ;;
+      YES_DISPOSABLE_QEMU)
+        server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=YES_DISPOSABLE_QEMU)
+        case "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" in
+          YES_DISPOSABLE_QEMU) server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=YES_DISPOSABLE_QEMU) ;;
+          '') ;;
+          *) fatal 'invalid_explicit_R1_read_only_scope' ;;
+        esac ;;
       '') ;;
       *) fatal 'invalid_explicit_right_rate_test_only_scope' ;;
     esac
@@ -2199,6 +2205,10 @@ run_native_xdg_multihead_shm_probe() (
     if [[ "${MELANIA_QEMU_DUAL_REFRESH_R0:-}" == YES_DISPOSABLE_QEMU ]]; then
       [[ "$(grep -c '^MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=' "$dir/server.log")" == 1 ]] ||
         fatal 'dual_refresh_R0_required_before_ready'
+      if [[ "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" == YES_DISPOSABLE_QEMU ]]; then
+        [[ "$(grep -c '^MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=' "$dir/server.log")" == 1 ]] ||
+          fatal 'dual_refresh_R1_required_before_ready'
+      fi
     fi
     report 'MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true'
     local inspect_mode=--dual-secondary-capability

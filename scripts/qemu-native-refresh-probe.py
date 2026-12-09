@@ -401,7 +401,7 @@ def edid_ownership_boundary(stage, *, kernel_offers=False):
     return result
 
 
-def validate_kernel_offers_serial(lines, *, exact_active=False, test_only=False):
+def validate_kernel_offers_serial(lines, *, exact_active=False, test_only=False, r1_read_only=False):
     order=[]
     boundary=None
     prefix="MELANIA_QEMU_KERNEL_OFFERS_"
@@ -470,6 +470,15 @@ def validate_kernel_offers_serial(lines, *, exact_active=False, test_only=False)
                       " from:60004 trial:74993 test_only:1")
             if only(lambda line:line.startswith(key))!=key+expected:
                 raise ValueError("R0 TEST_ONLY receipt did not preserve both independently observed fronts")
+        if r1_read_only:
+            marker("MELANIA_NATIVE_QEMU_R1_BRIDGE_ESCROW=live_dispatch_no_producer")
+            key="MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY="
+            expected=(f"device:{live['device']} " +
+                      "heads:"+",".join(":".join(str(head[field]) for field in ("connector","crtc","framebuffer"))
+                                       for head in sorted((left,right),key=lambda head:head["connector"])) +
+                      " polls:2 ready:0 events_read:0")
+            if only(lambda line:line.startswith(key))!=key+expected:
+                raise ValueError("read-only R1 boundary does not match the independent two-front sample")
         marker("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true")
         phase("AFTER_WORKER")
     phase("RESET_ARMED")
@@ -486,7 +495,8 @@ def validate_kernel_offers_serial(lines, *, exact_active=False, test_only=False)
     if test_only:
         forbidden+=("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=",
                     "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_MANUAL_REVERT_MS=",
-                    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=")
+                    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=",
+                    "MELANIA_NATIVE_QEMU_R1_LIFECYCLE_REVOKED=")
     if not exact_active:
         forbidden+=("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_", "MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=")
     if order!=sorted(set(order)) or any(line.startswith(forbidden) for line in lines):
@@ -508,16 +518,19 @@ def main():
     action.add_argument("--dual-secondary-exact-active", action="store_true")
     action.add_argument("--kernel-offers-active-serial", type=Path)
     action.add_argument("--kernel-offers-r0-serial", type=Path)
+    action.add_argument("--kernel-offers-r1-read-only-serial", type=Path)
     args = parser.parse_args()
-    if args.kernel_offers_serial or args.kernel_offers_active_serial or args.kernel_offers_r0_serial:
+    if args.kernel_offers_serial or args.kernel_offers_active_serial or args.kernel_offers_r0_serial or args.kernel_offers_r1_read_only_serial:
         try:
-            serial=args.kernel_offers_serial or args.kernel_offers_active_serial or args.kernel_offers_r0_serial
+            serial=args.kernel_offers_serial or args.kernel_offers_active_serial or args.kernel_offers_r0_serial or args.kernel_offers_r1_read_only_serial
             validate_kernel_offers_serial(serial.read_text().splitlines(),
-                exact_active=bool(args.kernel_offers_active_serial or args.kernel_offers_r0_serial),
-                test_only=bool(args.kernel_offers_r0_serial))
+                exact_active=bool(args.kernel_offers_active_serial or args.kernel_offers_r0_serial or args.kernel_offers_r1_read_only_serial),
+                test_only=bool(args.kernel_offers_r0_serial or args.kernel_offers_r1_read_only_serial),
+                r1_read_only=bool(args.kernel_offers_r1_read_only_serial))
         except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
             parser.exit(1,f"QEMU kernel-offers serial proof refused: {err}\n")
-        print("MELANIA_QEMU_KERNEL_OFFERS_"+("SELECTED_TEST_ONLY_RESTORED" if args.kernel_offers_r0_serial else
+        print("MELANIA_QEMU_KERNEL_OFFERS_"+("SELECTED_QUEUE_READ_ONLY_RESTORED" if args.kernel_offers_r1_read_only_serial else
+              "SELECTED_TEST_ONLY_RESTORED" if args.kernel_offers_r0_serial else
               "EXACT_DMT_BOOT_RESTORED" if args.kernel_offers_active_serial else "STOCK_CHANGED_RESTORED")+"=true")
         return
     if args.kernel_offers_boundary:
