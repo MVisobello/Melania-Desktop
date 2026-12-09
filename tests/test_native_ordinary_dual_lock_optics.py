@@ -73,7 +73,7 @@ notes_births[1]="$((notes_births[1]+1))"
 if confirm_dual_notes_clients; then exit 92; fi
 ""","receipt-probe",tmp],check=True,capture_output=True,timeout=4)
         driver=(ROOT/"scripts/observe-qemu-native-lock-dual.py").read_text()
-        self.assertLess(driver.index("_,lines=wait(serial,guest_notes,end)"),driver.index('"input-send-event"'))
+        self.assertLess(driver.index("_,lines=wait(serial,guest_notes,end)"),driver.index("\n            inject_keys(qmp)"))
 
     def test_owned_lobby_does_not_reuse_the_desktop_time_as_lock_request(self):
         dual=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
@@ -151,6 +151,26 @@ if confirm_dual_notes_clients; then exit 92; fi
             with patch.object(D.QMP,"qmp",side_effect=qmp):
                 with self.assertRaisesRegex(RuntimeError,"head 1"):
                     D.capture(p/"qmp",p,"restored",[(0,),(1,)],notes=True)
+
+    def test_post_present_fault_is_typed_real_stale_echo_before_black_rollback(self):
+        now=bytes([11])*16
+        previous=bytes([22])*16
+        self.assertEqual(D.canary_echo(now,previous),b"P"+previous)
+        for not_previous in (None,bytes(16),now,b"short"):
+            with self.assertRaises(RuntimeError):
+                D.canary_echo(now,not_previous)
+        bridge=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
+        sequence=("plan.observe_pair(lease,Instant::now(),fronts,echo)",
+                  "FAULT_VISIBLE_INPUT_ARMED=true", "FAULT_VISIBLE_INPUT_DROPPED=2,2 forwarded=0,0",
+                  "Err(EchoError::Mismatch)", "return Err(Box::new(ObservedInjectedReplay))")
+        pos=[bridge.index(x) for x in sequence]
+        self.assertEqual(pos,sorted(set(pos)))
+        native=(ROOT/"melania-native/src/native_gbm_ordinary_dual.rs").read_text()
+        order=("let rollback_result=commit_pair", "RESTORE_BLACK_ROLLBACK_EXACT=true",
+               "FAULT_BLACK_ROLLBACK_MS=", "observe(OrdinaryDualPhase::RolledBack",
+               "error.is::<ObservedInjectedReplay>()","FAULT_REPLAY_ROLLBACK_PASS=true")
+        pos=[native.index(x) for x in order]
+        self.assertEqual(pos,sorted(set(pos)))
 
     def test_needs_both_unique_complete_routes(self):
         visible=stage("visible")

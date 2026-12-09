@@ -24,11 +24,21 @@ pub enum OrdinaryDualPhase {
     RolledBack,
 }
 
+/// A fixture-only typed rejection, not an authorization or scanout permit.
+#[derive(Debug)]
+pub struct ObservedInjectedReplay;
+impl std::fmt::Display for ObservedInjectedReplay {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("replayed post-present private optical echo was rejected")
+    }
+}
+impl Error for ObservedInjectedReplay {}
+
 pub type OrdinaryDualObserver<'a> = dyn FnMut(OrdinaryDualPhase,[OrdinaryDualHead;2],
     &dyn Fn()->Result<(),Box<dyn Error>>)->Result<Option<Instant>,Box<dyn Error>>+'a;
 
 pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&Cell<bool>,
-    notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
+    notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,fault:bool,observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
     let disposable=["/sys/class/dmi/id/sys_vendor","/sys/class/dmi/id/product_name"].iter()
         .filter_map(|path|std::fs::read_to_string(path).ok())
         .any(|s|["QEMU","Bochs"].iter().any(|tag|s.contains(tag)));
@@ -43,6 +53,8 @@ pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&
         std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("dual atomic replay requires the isolated original nonroot Notes pair".into());
     }
+    if fault && (!replay || std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY_FAULT").as_deref()
+        !=Ok("YES_DISPOSABLE_QEMU")) {return Err("missing isolated dual replay fault selection".into());}
     let card=DrmDeviceFd::new(DeviceFd::from(fd));
     let master=||->Result<(),Box<dyn Error>> {
         if !eligible() {return Err("dual ordinary optics lost the original libseat DRM lease".into());}
@@ -56,7 +68,7 @@ pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&
         println!("MELANIA_NATIVE_ORDINARY_DUAL_TOPOLOGY_OBSERVATION_ERROR={error}");
     }
     crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
-        |_| render_dual(&card,&master,published,notes,replay,observe))
+        |_| render_dual(&card,&master,published,notes,replay,fault,observe))
 }
 
 fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
@@ -83,7 +95,7 @@ fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
 }
 
 fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
-    published:&Cell<bool>,notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,
+    published:&Cell<bool>,notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,fault:bool,
     observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
     master()?;
     let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
@@ -285,19 +297,35 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
             })();
             // No fallible operation after attempted presentation can bypass
             // the paired black rollback on an exact still-owned route.
+            let rollback_started=Instant::now();
             let rollback_result=commit_pair(card,master,&front_set,&timings,restored,black,None);
             if let Err(error)=rollback_result {
                 eprintln!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_BLACK_ROLLBACK_FAILED={error}");
                 return Err("dual replay lost owned atomic black rollback".into());
             }
             println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_BLACK_ROLLBACK_EXACT=true");
+            if fault {
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_FAULT_BLACK_ROLLBACK_MS={}",rollback_started.elapsed().as_millis());
+                if rollback_started.elapsed()>=Duration::from_secs(2) {
+                    return Err("injected dual rejection missed bounded black rollback".into());
+                }
+            }
             let fence=||verify_pair(card,master,&front_set,&timings,black);
             fence()?;
             if observe(OrdinaryDualPhase::RolledBack,black,&fence)?.is_some() {
                 return Err("unexpected authority after dual black rollback".into());
             }
-            result?;
-            println!("MELANIA_NATIVE_ORDINARY_DUAL_REPLAY_PASS=true");
+            if fault {
+                match result {
+                    Err(error) if error.is::<ObservedInjectedReplay>() =>
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_FAULT_REPLAY_ROLLBACK_PASS=true"),
+                    Err(error)=>return Err(error),
+                    Ok(())=>return Err("fault case did not exercise the real replay rejection".into()),
+                }
+            } else {
+                result?;
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_REPLAY_PASS=true");
+            }
             println!("MELANIA_NATIVE_SESSION_READY=false");
             println!("MELANIA_NATIVE_ORDINARY_DUAL_PASS=true");
             std::io::stdout().flush()?;

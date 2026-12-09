@@ -24,7 +24,7 @@ def read(serial):
     if len(b)>4*1024*1024:
         raise RuntimeError("unbounded dual serial")
     lines=b[:b.rfind(b"\n")+1].decode("ascii","replace").splitlines()
-    dual_pam=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN") in ("dual-pam","dual-pam-replay")
+    dual_pam=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN") in ("dual-pam","dual-pam-replay","dual-pam-replay-fault")
     if any(x.startswith((D+"FAIL=","MELANIA_LOCK_ROLE_VM_FAIL=","MELANIA_NATIVE_ORDINARY_PAM_"))
            or (not dual_pam and x.startswith(D+"PAM_"))
            or "Kernel panic" in x for x in lines):
@@ -110,7 +110,7 @@ def capture(qmp,report,phase,pair,notes=False):
             elapsed_ms=int((time.monotonic()-started)*1000)
             print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_PRELOCK_QMP_READ head={head} elapsed_ms={elapsed_ms} bytes={len(data)}",flush=True)
             require_notes_window(data,head)
-        elif phase=="restored":
+        elif phase in ("restored","post-present-canary"):
             if data!=(report/f"dual-visible-{head}.ppm").read_bytes():
                 raise RuntimeError(f"restored original Notes pixels differ on head {head}")
         elif phase=="visible":
@@ -121,13 +121,28 @@ def capture(qmp,report,phase,pair,notes=False):
             QMP.require_all_black_ppm(data,SIZES[head])
 
 
+def canary_echo(expected,accepted_previous):
+    if (len(expected)!=16 or not accepted_previous or len(accepted_previous)!=16 or
+            expected==bytes(16) or accepted_previous==bytes(16) or accepted_previous==expected):
+        raise RuntimeError("fault packet must be an older legitimate optical echo")
+    return b"P"+accepted_previous
+
+
+def inject_keys(qmp):
+    inputs=[{"type":"btn","data":{"down":v,"button":"left"}} for v in (True,False)]
+    inputs.extend({"type":"key","data":{"down":v,"key":{"type":"qcode","data":"f9"}}} for v in (True,False))
+    for event in inputs:
+        QMP.qmp(qmp,"input-send-event",{"events":[event]})
+
+
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
-    replay=plan=="dual-pam-replay"
-    auth=plan in ("dual-pam","dual-pam-replay")
-    notes=plan in ("dual-owned","dual-pam","dual-pam-replay")
+    fault=plan=="dual-pam-replay-fault"
+    replay=plan in ("dual-pam-replay","dual-pam-replay-fault")
+    auth=plan in ("dual-pam","dual-pam-replay","dual-pam-replay-fault")
+    notes=plan in ("dual-owned","dual-pam","dual-pam-replay","dual-pam-replay-fault")
     if os.environ.get("MELANIA_QEMU_NATIVE_VM")!="YES_DISPOSABLE_QEMU" or \
-       plan not in ("dual-held","dual-owned","dual-pam","dual-pam-replay"):
+       plan not in ("dual-held","dual-owned","dual-pam","dual-pam-replay","dual-pam-replay-fault"):
         raise RuntimeError("dual fixture not selected")
     owner=qmp.parent.stat()
     if qmp.parent!=barrier.parent or qmp==barrier or owner.st_uid!=os.getuid() or stat.S_IMODE(owner.st_mode)!=0o700:
@@ -135,6 +150,8 @@ def run(qmp,barrier,serial,report):
     nonce_set=set()
     visible=None
     black=None
+    restored_pair=None
+    restored_nonce=None
     end=time.monotonic()+800
     reaped="MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true"
     dropped=D+"INPUT_DROPPED=2,2 forwarded=0,0"
@@ -147,11 +164,13 @@ def run(qmp,barrier,serial,report):
         "pam-staged":"PAM_ACCEPTED_NO_RELEASE=true",
     }
     if auth:phases.extend(auth_stages)
-    if replay:phases.extend(("restored","rollback"))
+    if replay:phases.append("restored")
+    if fault:phases.append("post-present-canary")
+    if replay:phases.append("rollback")
     for phase in phases:
         gate=re.compile(rf"{D}AWAITING phase={phase} nonce=([0-9a-f]{{32}})")
         ready,lines=wait(serial,gate,end)
-        previous=visible if phase=="black" else black
+        previous=visible if phase=="black" else restored_pair if phase=="post-present-canary" else black
         pair=exact_pair(lines,phase,ready[0],previous)
         if notes and phase=="visible":
             if any(x in lines for x in (W+"PEER_TRUSTED=true",W+"REQUEST_PENDING=true")):
@@ -189,9 +208,19 @@ def run(qmp,barrier,serial,report):
             events=[x for x in lines if re.fullmatch(D+r"RESTORE_ATOMIC_CRTC_EVENTS=\d+,\d+",x)]
             if len(events)!=1:raise RuntimeError("missing actual paired atomic DRM event receipt")
             marker(lines,D+"PAM_ACCEPTED_NO_RELEASE=true",D+"RECEIVED=pam-staged",events[0],ready[0])
+        elif phase=="post-present-canary":
+            marker(lines,D+"RECEIVED=restored",D+"FAULT_VISIBLE_INPUT_ARMED=true",
+                   D+"FAULT_VISIBLE_INPUT_DROPPED=2,2 forwarded=0,0",ready[0])
         elif phase=="rollback":
-            marker(lines,D+"RECEIVED=restored",D+"RESTORE_ALLOW_EXACT_UNMAP=true",
-                   D+"RESTORE_EXACT_UNMAP=true",D+"RESTORE_BLACK_ROLLBACK_EXACT=true",ready[0])
+            if fault:
+                timing=[x for x in lines if re.fullmatch(D+r"FAULT_BLACK_ROLLBACK_MS=\d+",x)]
+                if len(timing)!=1 or int(timing[0].split("=")[1])>=2000:
+                    raise RuntimeError("missing bounded fault rollback")
+                marker(lines,D+"RECEIVED=restored",D+"FAULT_STALE_ECHO_REJECTED=true",
+                       D+"RESTORE_BLACK_ROLLBACK_EXACT=true",timing[0],ready[0])
+            else:
+                marker(lines,D+"RECEIVED=restored",D+"RESTORE_ALLOW_EXACT_UNMAP=true",
+                       D+"RESTORE_EXACT_UNMAP=true",D+"RESTORE_BLACK_ROLLBACK_EXACT=true",ready[0])
         nonce=bytes.fromhex(ready[1])
         if nonce==bytes(16) or nonce in nonce_set:
             raise RuntimeError("zero or repeated dual challenge")
@@ -219,7 +248,11 @@ def run(qmp,barrier,serial,report):
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
             connection.settimeout(2)
             connection.connect(str(barrier))
-            connection.sendall(b"P"+nonce)
+            if phase=="post-present-canary":
+                connection.sendall(canary_echo(nonce,restored_nonce))
+                print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_DELIVERED_STALE_RESTORE_ECHO=true",flush=True)
+            else:
+                connection.sendall(b"P"+nonce)
         print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_CAPTURED={phase} count=2",flush=True)
         end=time.monotonic()+12
         if phase=="visible":
@@ -234,15 +267,24 @@ def run(qmp,barrier,serial,report):
                 guest_notes=re.compile("MELANIA_LOCK_ROLE_VM_DUAL_NOTES_LIVE_EXACT_CALLBACKS=2")
                 _,lines=wait(serial,guest_notes,end)
                 marker(lines,reaped,guest_notes.pattern)
-            inputs=[{"type":"btn","data":{"down":v,"button":"left"}} for v in (True,False)]
-            inputs.extend({"type":"key","data":{"down":v,"key":{"type":"qcode","data":"f9"}}} for v in (True,False))
-            for event in inputs:
-                QMP.qmp(qmp,"input-send-event",{"events":[event]})
+            inject_keys(qmp)
+        elif phase=="restored" and fault:
+            restored_pair,restored_nonce=pair,nonce
+            _,lines=wait(serial,re.compile(re.escape(D+"FAULT_VISIBLE_INPUT_ARMED=true")),end)
+            marker(lines,D+"RECEIVED=restored",D+"FAULT_VISIBLE_INPUT_ARMED=true")
+            inject_keys(qmp)
     _,lines=wait(serial,re.compile(re.escape(D+"PASS=true")),end)
     marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",D+"RECEIVED=dead",
            D+"INPUT_ARMED=true",dropped,D+"RECEIVED=input","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     marker(lines,published,exited,reaped)
-    if replay:
+    if fault:
+        marker(lines,D+"RECEIVED=restored",D+"FAULT_STALE_ECHO_REJECTED=true",
+               D+"RECEIVED=rollback",D+"FAULT_REPLAY_ROLLBACK_PASS=true",
+               "MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
+        if any(x in lines for x in (D+"RECEIVED=post-present-canary",D+"RESTORE_ALLOW_EXACT_UNMAP=true",
+                                    D+"REPLAY_PASS=true")):
+            raise RuntimeError("fault fixture changed its original app or accepted stale optical evidence")
+    elif replay:
         unmap=re.compile("MELANIA_LOCK_ROLE_VM_DUAL_REPLAY_EXACT_APP_UNMAP=true")
         _,lines=wait(serial,unmap,end)
         marker(lines,D+"RECEIVED=pam-staged",D+"RECEIVED=restored",D+"RESTORE_EXACT_UNMAP=true",
@@ -257,7 +299,8 @@ def run(qmp,barrier,serial,report):
     QMP.qmp(qmp,"quit")
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
-    if replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)
+    if fault:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_POST_PRESENT_FAULT_ROLLBACK_PASS=true",flush=True)
+    elif replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)
     elif auth:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PAM_HELD_PASS=true",flush=True)
 
 

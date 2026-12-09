@@ -46,7 +46,7 @@ def wait_for_socket(log):
 
 def verify_guest(card_name):
     if (os.getuid()!=0 or os.environ.get("MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST")!=OPT
-            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay")
+            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay","dual-pam-replay-fault")
             or Path("/sys/class/tty/tty0/active").read_text().strip()!="tty1"
             or not any(marker in (Path("/sys/class/dmi/id/sys_vendor").read_text()+
                                   Path("/sys/class/dmi/id/product_name").read_text())
@@ -68,8 +68,9 @@ def run(card_name):
     plan=(PAYLOAD/"plan").read_text().strip()
     restore=plan in ("restore","restore-input")
     scoped=plan=="restore-input"
-    dual=plan in ("dual-pam","dual-pam-replay")
+    dual=plan in ("dual-pam","dual-pam-replay","dual-pam-replay-fault")
     replay=plan=="dual-pam-replay"
+    fault=plan=="dual-pam-replay-fault"
 
     if os.path.lexists(HELPER) or os.path.lexists(PROFILE):
         raise RuntimeError("not overwriting an existing PAM configuration")
@@ -158,7 +159,8 @@ def run(card_name):
                 server_env.update(MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL=OPT,
                                   MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_PAM=OPT,
                                   MELANIA_NATIVE_QEMU_ORDINARY_DUAL_NOTES_PIDS=",".join(str(app.pid) for app,_,_ in dual_notes))
-                if replay:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY"]=OPT
+                if replay or fault:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY"]=OPT
+                if fault:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY_FAULT"]=OPT
             if notes is not None:
                 server_env["MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID"]=str(notes.pid)
             if scoped:

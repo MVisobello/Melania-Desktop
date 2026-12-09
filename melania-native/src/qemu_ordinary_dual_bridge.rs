@@ -2,7 +2,7 @@
 //! BOTH real CRTCs have to be black although the secondary has no lock role.
 //! The ordinary session input gate is never opened.
 use super::*;
-use super::qemu_ordinary_lock_echo::EchoChannel;
+use super::qemu_ordinary_lock_echo::{EchoChannel,EchoError};
 use super::qemu_ordinary_lock_gate::{Front,OrdinaryLock};
 use super::qemu_ordinary_dual_pam_plan::{Current,DualPamPlan};
 use super::qemu_ordinary_dual_restore_evidence::{Desktop,DualRestoreEvidence};
@@ -10,7 +10,7 @@ use super::qemu_ordinary_lock_pam::{credentials,await_receipt};
 use melania_native::native_wake_auth::{Password,ScopedAuthSupervisor};
 use std::num::NonZeroU64;
 use super::qemu_ordinary_lock_role_optics::fresh_nonce;
-use melania_native::native_gbm_scanout::{OrdinaryDualHead,OrdinaryDualPhase,qemu_ordinary_dual_optics};
+use melania_native::native_gbm_scanout::{OrdinaryDualHead,OrdinaryDualPhase,ObservedInjectedReplay,qemu_ordinary_dual_optics};
 
 fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant,
     verify:&dyn Fn()->Result<(),Box<dyn Error>>)->Result<[u8;16],Box<dyn Error>> {
@@ -32,7 +32,7 @@ fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant
 }
 
 pub(super) fn observe(
-    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,dual_pam:bool,replay:bool,
+    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,dual_pam:bool,replay:bool,fault:bool,
     state:&mut BridgeState,display:&mut Display<BridgeState>,events:&mut calloop::EventLoop<'_,BridgeState>,
     mut desktop_admission:Option<(&ListeningSocket,&mut DisplayHandle)>,
 )->Result<(),Box<dyn Error>> {
@@ -112,7 +112,7 @@ pub(super) fn observe(
         Ok(())
     };
     let notes_pixels=notes.as_ref().map(|pair|[pair[0].2.as_ref(),pair[1].2.as_ref()]);
-    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,replay,&mut |phase,heads,verify|{
+    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,replay,fault,&mut |phase,heads,verify|{
         if !matches!(phase,OrdinaryDualPhase::RolledBack) && !notes_live() {
             return Err("dual Notes original role vanished".into());
         }
@@ -150,6 +150,37 @@ pub(super) fn observe(
                     replay_nonces.push(echo);
                     println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_OPTICAL_REMAINING_MS={}",
                         deadline.saturating_duration_since(Instant::now()).as_millis());
+                    if fault {
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_FAULT_VISIBLE_INPUT_ARMED=true");
+                        std::io::stdout().flush()?;
+                        let end=Instant::now()+Duration::from_secs(2);
+                        while state.blocked_keys!=4 || state.blocked_buttons!=4 {
+                            if Instant::now()>=end || state.blocked_keys>4 || state.blocked_buttons>4 {
+                                return Err("dual replay did not block both real USB input pairs".into());
+                            }
+                            pump(state,display,events,Duration::from_millis(12),true,verify)?;
+                        }
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_FAULT_VISIBLE_INPUT_DROPPED=2,2 forwarded=0,0");
+                        let expected=fresh_nonce(&replay_nonces)?;
+                        verify()?;
+                        let channel=EchoChannel::open_private()?;
+                        for h in heads {
+                            println!("MELANIA_NATIVE_ORDINARY_DUAL_HEAD phase=post-present-canary index={} connector={} encoder={} crtc={} old_fb={} fb={} size={}x{}",
+                                h.head,h.connector,h.encoder,h.crtc,h.previous_fb,h.fb,h.mode.size().0,h.mode.size().1);
+                        }
+                        let tag=expected.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_AWAITING phase=post-present-canary nonce={tag}");
+                        std::io::stdout().flush()?;
+                        match channel.receive(expected,Instant::now()+Duration::from_secs(2)) {
+                            Err(EchoError::Mismatch)=>{
+                                verify()?;
+                                println!("MELANIA_NATIVE_ORDINARY_DUAL_FAULT_STALE_ECHO_REJECTED=true");
+                                return Err(Box::new(ObservedInjectedReplay));
+                            }
+                            Err(error)=>return Err(error.into()),
+                            Ok(_)=>return Err("negative fault canary did not send stale optical evidence".into()),
+                        }
+                    }
                     state.ordinary_dual_replay_unmap=Some((pair[1].0.wl_surface().clone(),false));
                     println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ALLOW_EXACT_UNMAP=true");
                     std::io::stdout().flush()?;
