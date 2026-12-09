@@ -4,6 +4,9 @@
 //! visibility or rollback semantics follow from such a cohort. Logind polling
 //! does not fence an unseen change out and back; real integration needs serialized
 //! seat/udev/logind invalidation and signed-off lock UI and rendering ownership.
+#[path = "ordinary_lock_launch_snapshot.rs"]
+mod launch_snapshot;
+
 use crate::seat_drm_lease::OwnedSeatCard;
 use drm::control::{connector, framebuffer, Device as ControlDevice};
 use futures_lite::future;
@@ -43,9 +46,12 @@ struct SessionPin {
     service: OwnedUniqueName,
     path: OwnedObjectPath,
     id: String,
+    pid: u32,
     uid: NonZeroU32,
     seat: String,
     seat_path: OwnedObjectPath,
+    kind: String,
+    vt: u32,
 }
 
 async fn proxy<'c>(
@@ -59,6 +65,13 @@ async fn proxy<'c>(
         .path(path)?
         .interface(interface)?
         .cache_properties(CacheProperties::No)
+        .build()
+        .await?)
+}
+
+async fn system_connection() -> Result<Connection> {
+    Ok(zbus::connection::Builder::address(SYSTEM_BUS)?
+        .method_timeout(LIMIT)
         .build()
         .await?)
 }
@@ -85,6 +98,8 @@ async fn snapshot(
     let user: (u32, OwnedObjectPath) = session.get_property("User").await?;
     let seat: (String, OwnedObjectPath) = session.get_property("Seat").await?;
     let class: String = session.get_property("Class").await?;
+    let kind: String = session.get_property("Type").await?;
+    let vt: u32 = session.get_property("VTNr").await?;
     let active: bool = session.get_property("Active").await?;
     let remote: bool = session.get_property("Remote").await?;
     if id.is_empty()
@@ -109,9 +124,12 @@ async fn snapshot(
         service: owner,
         path,
         id,
+        pid,
         uid,
         seat: seat.0,
         seat_path: seat.1,
+        kind,
+        vt,
     })
 }
 
@@ -136,10 +154,7 @@ impl<'a> SeatDrm<'a> {
         let name = owner.live_seat_name()?;
         let (pid, uid) = credentials()?;
         let lookup = async {
-            let bus = zbus::connection::Builder::address(SYSTEM_BUS)?
-                .method_timeout(LIMIT)
-                .build()
-                .await?;
+            let bus = system_connection().await?;
             let pin = snapshot(&bus, pid, uid, &name).await?;
             Ok((bus, pin))
         };
@@ -183,16 +198,21 @@ impl<'a> SeatDrm<'a> {
     }
 }
 
-fn credentials() -> Result<(u32, NonZeroU32)> {
-    // SAFETY: these POSIX calls take no arguments and always return process credentials.
-    let (real, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
-    if real != effective {
-        return Err("refusing unequal real/effective UIDs".into());
+fn ordinary_uid(real: u32, effective: u32, saved: u32) -> Result<NonZeroU32> {
+    if real != effective || real != saved {
+        return Err("refusing changed process UID credentials".into());
     }
-    let Some(uid) = NonZeroU32::new(real) else {
-        return Err("refusing a root session owner".into());
-    };
-    Ok((std::process::id(), uid))
+    NonZeroU32::new(real).ok_or_else(|| "refusing a root session owner".into())
+}
+
+fn credentials() -> Result<(u32, NonZeroU32)> {
+    let (mut real, mut effective, mut saved) = (0, 0, 0);
+    // SAFETY: all three output pointers have the correct uid_t type, lifetime,
+    // and distinct writable storage; zeroed values are not used on error.
+    if unsafe { libc::getresuid(&mut real, &mut effective, &mut saved) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok((std::process::id(), ordinary_uid(real, effective, saved)?))
 }
 
 async fn bounded<T>(work: impl Future<Output = Result<T>>, limit: Duration) -> Result<T> {
