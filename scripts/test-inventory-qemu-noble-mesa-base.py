@@ -1,11 +1,13 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SRC = Path(__file__).parent
 V = runpy.run_path(str(SRC/"inventory-qemu-noble-mesa-base.py"))
@@ -153,6 +155,58 @@ class Inventory(unittest.TestCase):
                 DB+b"\nPackage: libc6\nStatus: install ok installed\nVersion: 2.39-0ubuntu8.9\nArchitecture: amd64\n"):
             with self.assertRaises(ValueError):
                 V["parse_status"](changed)
+
+    def test_explicit_copied_appliance_requires_matching_kernel_header_path_hash(self):
+        release = "6.8.0-148-generic"
+        work = self.home/"private"
+        work.mkdir(mode=0o700)
+        kernel = work/f"vmlinuz-{release}"
+        payload = bytearray(2048)
+        payload[0x1f1]=2
+        payload[0x202:0x206]=b"HdrS"
+        payload[0x20e:0x210]=(0x100).to_bytes(2,"little")
+        identity = release.encode()+b" (test)\0"
+        payload[0x300:0x300+len(identity)] = identity
+        kernel.write_bytes(payload)
+        kernel.chmod(0o600)
+        digest = hashlib.sha256(payload).hexdigest()
+        modules = self.home/"module-root"
+        (modules/release).mkdir(parents=True)
+        binding=V["appliance_binding"]
+        for item, pattern in (((kernel,release,"0"*64),"hash differs"),
+                ((kernel,"../6.8.0-148-generic",digest),"release/hash"),
+                ((kernel,release+"x",digest),"release/hash"),
+                ((kernel,release.replace("148","149"),digest),"fixed private")):
+            with self.assertRaisesRegex(ValueError,pattern):
+                binding(item,modules)
+        moved=work/"vmlinuz-6.8.0-149-generic"
+        moved.write_bytes(payload)
+        moved.chmod(0o600)
+        with self.assertRaisesRegex(ValueError,"modules release differ"):
+            binding((moved,"6.8.0-149-generic",digest),modules)
+        os.link(kernel,work/"external-link")
+        with self.assertRaisesRegex(ValueError,"single regular file"):
+            binding((kernel,release,digest),modules)
+        (work/"external-link").unlink()
+        if os.getuid()==0:
+            env,_=binding((kernel,release,digest),modules)
+            self.assertEqual(env["SUPERMIN_MODULES"],str(modules/release))
+
+    def test_only_guestfish_gets_explicit_verified_appliance_vars(self):
+        appliance=(self.home/"staged/vmlinuz-6.8.0-148-generic","6.8.0-148-generic","a"*64)
+        env={"SUPERMIN_KERNEL":str(appliance[0]),"SUPERMIN_KERNEL_VERSION":appliance[1],
+             "SUPERMIN_MODULES":"/lib/modules/6.8.0-148-generic"}
+        inv=V["inventory"]
+        def commands(argv,**kw):
+            if argv[0]==V["GUESTFISH"]:
+                self.assertEqual({k:v for k,v in kw["env"].items() if k.startswith("SUPERMIN_")},env)
+            else:
+                self.assertFalse(any(k.startswith("SUPERMIN_") for k in kw["env"]))
+            return self.fake_tools(argv,**kw)
+        with patch.dict(inv.__globals__,appliance_binding=lambda arg:(env,(1,2,3))):
+            r=inv(self.image,MANIFEST,run=commands,expected=self.wanted,appliance=appliance)
+        self.assertEqual(r["appliance_kernel_sha256"],appliance[2])
+        self.assertEqual(r["appliance_kernel_release"],appliance[1])
 
 
 if __name__ == "__main__":

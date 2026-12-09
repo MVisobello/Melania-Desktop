@@ -126,8 +126,45 @@ def private_env(work):
             "LIBGUESTFS_HV":"/usr/bin/qemu-system-x86_64"}
 
 
-def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"]):
+def appliance_binding(appliance, modules_root=Path("/lib/modules")):
+    kernel, release, want = appliance
+    need(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic", release)
+         and re.fullmatch(r"[0-9a-f]{64}", want), "invalid private appliance release/hash")
+    need(kernel.is_absolute() and kernel.resolve(strict=True) == kernel
+         and kernel.name == f"vmlinuz-{release}", "not the fixed private appliance kernel path")
+    home = kernel.parent.stat(follow_symlinks=False)
+    need(stat.S_ISDIR(home.st_mode) and home.st_uid == os.getuid() and stat.S_IMODE(home.st_mode) == 0o700,
+         "appliance kernel staging is not private")
+    fd = os.open(kernel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+             and stat.S_IMODE(info.st_mode) == 0o600 and 0x300 <= info.st_size <= 64*1024**2,
+             "appliance kernel is not an owned, bounded single regular file")
+        s = snapshot(info)
+        header = os.pread(fd, 0x210, 0)
+        need(header[0x202:0x206] == b"HdrS", "appliance is not a Linux x86 bzImage")
+        offset = int.from_bytes(header[0x20e:0x210],"little")
+        limit = (header[0x1f1] or 4)*0x200
+        need(0 < offset < limit and (limit-offset) >= len(release)+2, "invalid bzImage release pointer")
+        actual, sep, _ = os.pread(fd, min(256,limit-offset), 0x200+offset).partition(b"\0")
+        need(sep and actual.split(b" ",1)[0] == release.encode("ascii"), "kernel bytes and modules release differ")
+        need(streamed_sha(fd, info.st_size) == want and snapshot(os.fstat(fd)) == s,
+             "private copied appliance kernel hash differs")
+    finally:
+        os.close(fd)
+    modules = modules_root/release
+    m = modules.stat(follow_symlinks=False)
+    need(stat.S_ISDIR(m.st_mode) and m.st_uid == 0 and not m.st_mode & 0o022 and
+         modules.resolve(strict=True) == modules_root.resolve(strict=True)/release,
+         "appliance modules are not the fixed distro directory")
+    return {"SUPERMIN_KERNEL":str(kernel), "SUPERMIN_MODULES":str(modules),
+            "SUPERMIN_KERNEL_VERSION":release}, s
+
+
+def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"], appliance=None):
     """Use only the held source FD. Injectable run/expected exist for local tests, not CLI."""
+    supermin, boot_state = appliance_binding(appliance) if appliance else ({}, None)
     fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         initial = snapshot(os.fstat(fd))
@@ -142,7 +179,10 @@ def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"]):
             def command(argv):
                 left = deadline-time.monotonic()
                 need(left > 0, "read-only inventory appliance deadline")
-                return run(argv, cwd=work, env=private_env(work), timeout=min(180,left),
+                env = private_env(work)
+                if argv[0] == GUESTFISH:
+                    env.update(supermin)
+                return run(argv, cwd=work, env=env, timeout=min(180,left),
                            text=True, capture_output=True, check=True).stdout
             try:
                 raw_info = command([QEMU_IMG, "info", "--output=json", "-f", "qcow2", held])
@@ -175,11 +215,15 @@ def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"]):
                 last = streamed_sha(fd, initial[2])
                 need(last == first and snapshot(os.fstat(fd)) == initial,
                      "base image SHA256 or held inode changed during read-only inventory")
+                if appliance:
+                    need(appliance_binding(appliance)[1] == boot_state, "private appliance kernel changed")
         return {"image_before_sha256":first, "image_after_sha256":last, "bytes":initial[2],
                 "guest_inspected_root":root, "source_role":"guest:/var/lib/dpkg/status",
                 "dpkg_status_sha256":hashlib.sha256(data).hexdigest(),
                 "dpkg_status_bytes":len(data), "installed_manifest_exact":True,
                 "installed_count":len(installed), "actual_image_abi_verified":False,
+                "appliance_kernel_sha256":appliance[2] if appliance else None,
+                "appliance_kernel_release":appliance[1] if appliance else None,
                 "target_guest_ran":False}
     finally:
         os.close(fd)
@@ -191,9 +235,15 @@ def main():
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--cloud-keyring", type=Path, required=True)
     parser.add_argument("--gpg-home", type=Path, required=True)
+    parser.add_argument("--appliance-kernel", type=Path)
+    parser.add_argument("--appliance-release")
+    parser.add_argument("--appliance-sha256")
     args = parser.parse_args()
+    appliance = (args.appliance_kernel, args.appliance_release, args.appliance_sha256)
+    if any(v is not None for v in appliance) and not all(v is not None for v in appliance):
+        parser.error("private appliance kernel, release and SHA256 must be provided together")
     base = C["verify_cloud_manifest"](args.metadata, args.cloud_keyring, args.gpg_home)
-    receipt = inventory(args.image, base)
+    receipt = inventory(args.image, base, appliance=appliance if all(appliance) else None)
     print(json.dumps({"profile":"noble-20261017-base-inventory-only",
                       "signed_manifest_sha256":C["MANIFEST"], **receipt}, sort_keys=True))
 

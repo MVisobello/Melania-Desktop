@@ -1,0 +1,121 @@
+name: Melania disposable Noble QCOW2 package inventory only
+on:
+  push:
+    branches: [probe/noble-base-inventory-only/82287488]
+    paths: [.github/workflows/qemu-noble-base-inventory-only.yml]
+permissions:
+  contents: read
+jobs:
+  inventory-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PINNED_IMAGE_URL: https://cloud-images.ubuntu.com/noble/20261017
+      PINNED_IMAGE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      PINNED_MANIFEST_SHA256: 78d7da6ab1556daa6c0f685bf4e0e3da36395f170e8fad411d7ba032f14d08c2
+      PINNED_CLOUD_SIGNER: D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Record exact source and run read-only inventory contracts
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/noble-base-inventory-report"
+          install -d -m 0700 "$out"
+          [[ "$GITHUB_REF" == refs/heads/probe/noble-base-inventory-only/82287488 ]]
+          [[ "$(git rev-parse HEAD^)" == 8228748886d1df3e0a32cef087a02c56f726a767 ]]
+          git rev-parse HEAD > "$out/checkout-sha.txt"
+          git write-tree > "$out/source-tree.txt"
+          cat <<'HASHES' | tee "$out/source.sha256" | sha256sum -c
+          aad13ec1430340bad7d8da8ed0e91a6eec2399635f5a08a67b437eccd56142ba  scripts/inventory-qemu-noble-mesa-base.py
+          101845d3794c6b91683d9f004255edf3e2b595af71de1e76f95bb10cf387f46b  scripts/test-inventory-qemu-noble-mesa-base.py
+          845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
+          HASHES
+          python3 scripts/test-inventory-qemu-noble-mesa-base.py
+          python3 scripts/test-qemu-noble-mesa-20261209-alt.py
+      - name: Authenticate immutable Canonical image and manifest
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-base-inventory-private"
+          out="$RUNNER_TEMP/noble-base-inventory-report"
+          install -d -m 0700 "$work" "$work/meta" "$work/gpg-home"
+          fetch () {
+            curl -fsS --proto '=https' --connect-timeout 20 --max-time "$1" --max-filesize "$2" "$3" -o "$4"
+          }
+          fetch 60 65536 "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$PINNED_CLOUD_SIGNER" "$work/cloud.asc"
+          gpg --no-options --batch --homedir "$work/gpg-home" --dearmor --output "$work/cloud.gpg" "$work/cloud.asc"
+          fetch 60 65536 "$PINNED_IMAGE_URL/SHA256SUMS" "$work/meta/noble-image-SHA256SUMS"
+          fetch 60 65536 "$PINNED_IMAGE_URL/SHA256SUMS.gpg" "$work/meta/noble-image-SHA256SUMS.gpg"
+          fetch 60 21275 "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.manifest" "$work/meta/noble.manifest"
+          status="$(gpg --no-options --batch --homedir "$work/gpg-home" --no-default-keyring --keyring "$work/cloud.gpg" \
+            --status-fd 1 --verify "$work/meta/noble-image-SHA256SUMS.gpg" "$work/meta/noble-image-SHA256SUMS")"
+          [[ "$(awk '$2=="VALIDSIG" {print $3}' <<< "$status")" == "$PINNED_CLOUD_SIGNER" ]]
+          [[ "$(awk '$2=="*noble-server-cloudimg-amd64.img" {print $1}' "$work/meta/noble-image-SHA256SUMS")" == "$PINNED_IMAGE_SHA256" ]]
+          [[ "$(awk '$2=="*noble-server-cloudimg-amd64.manifest" {print $1}' "$work/meta/noble-image-SHA256SUMS")" == "$PINNED_MANIFEST_SHA256" ]]
+          [[ "$(wc -c < "$work/meta/noble.manifest")" -eq 21275 ]]
+          printf '%s  %s\n' "$PINNED_MANIFEST_SHA256" "$work/meta/noble.manifest" | sha256sum -c
+          fetch 300 1073741824 "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.img" "$work/source.qcow2"
+          printf '%s  %s\n' "$PINNED_IMAGE_SHA256" "$work/source.qcow2" | sha256sum -c
+          printf 'image=%s/noble-server-cloudimg-amd64.img\nimage_sha256=%s\nmanifest_sha256=%s\nsigner=%s\n' \
+            "$PINNED_IMAGE_URL" "$PINNED_IMAGE_SHA256" "$PINNED_MANIFEST_SHA256" "$PINNED_CLOUD_SIGNER" > "$out/canonical-image.txt"
+      - name: Prepare copied appliance kernel on disposable Noble runner
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-base-inventory-private"
+          out="$RUNNER_TEMP/noble-base-inventory-report"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils qemu-system-x86 linux-image-virtual
+          install -d -m 0700 "$work/appliance"
+          boot="$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' -type f | LC_ALL=C sort -V | tail -1)"
+          release="${boot##*/vmlinuz-}"
+          [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic$ && -d "/lib/modules/$release" && ! -L "/lib/modules/$release" ]]
+          [[ "$(dpkg-query -S "$boot")" == "linux-image-$release: $boot" ]]
+          dpkg-query -W libguestfs-tools qemu-utils qemu-system-x86 linux-image-virtual "linux-image-$release" "linux-modules-$release" > "$out/tools.txt"
+          umask 077
+          sudo cat -- "$boot" > "$work/appliance/vmlinuz-$release"
+          source_sha="$(sudo sha256sum -- "$boot" | cut -d' ' -f1)"
+          copied_sha="$(sha256sum -- "$work/appliance/vmlinuz-$release" | cut -d' ' -f1)"
+          [[ "$source_sha" == "$copied_sha" ]]
+          printf '%s\n%s\n' "$release" "$source_sha" > "$work/appliance-identity"
+          printf 'release=%s\nappliance_kernel_sha256=%s\nbackend=direct,force_tcg\npurpose=appliance_only\n' \
+            "$release" "$source_sha" > "$out/appliance.txt"
+      - name: Inspect immutable disk roles without booting the target
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-base-inventory-private"
+          out="$RUNNER_TEMP/noble-base-inventory-report"
+          mapfile -t pin < "$work/appliance-identity"
+          [[ "${#pin[@]}" -eq 2 ]]
+          timeout --signal=TERM --kill-after=5s 9m python3 scripts/inventory-qemu-noble-mesa-base.py \
+            --image "$work/source.qcow2" --metadata "$work/meta" \
+            --cloud-keyring "$work/cloud.gpg" --gpg-home "$work/gpg-home" \
+            --appliance-kernel "$work/appliance/vmlinuz-${pin[0]}" \
+            --appliance-release "${pin[0]}" --appliance-sha256 "${pin[1]}" > "$work/receipt.json"
+          python3 - "$work/receipt.json" "${pin[0]}" "${pin[1]}" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          r = json.loads(Path(sys.argv[1]).read_text())
+          assert r["installed_manifest_exact"] is True and r["installed_count"] > 0
+          assert r["image_before_sha256"] == r["image_after_sha256"] == os.environ["PINNED_IMAGE_SHA256"]
+          assert r["signed_manifest_sha256"] == os.environ["PINNED_MANIFEST_SHA256"]
+          assert r["appliance_kernel_release"] == sys.argv[2] and r["appliance_kernel_sha256"] == sys.argv[3]
+          assert r["target_guest_ran"] is False and r["actual_image_abi_verified"] is False
+          PY
+          install -m 0600 "$work/receipt.json" "$out/inventory-only.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: noble-base-inventory-only
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/noble-base-inventory-report/checkout-sha.txt
+            ${{ runner.temp }}/noble-base-inventory-report/source-tree.txt
+            ${{ runner.temp }}/noble-base-inventory-report/source.sha256
+            ${{ runner.temp }}/noble-base-inventory-report/canonical-image.txt
+            ${{ runner.temp }}/noble-base-inventory-report/tools.txt
+            ${{ runner.temp }}/noble-base-inventory-report/appliance.txt
+            ${{ runner.temp }}/noble-base-inventory-report/inventory-only.json
+          if-no-files-found: warn
