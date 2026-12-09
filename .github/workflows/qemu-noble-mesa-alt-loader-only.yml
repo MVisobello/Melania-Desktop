@@ -1,0 +1,333 @@
+name: Melania disposable Noble .5 actual loader only
+on:
+  push:
+    branches: ['probe/graphics-noble-alt-loader-only/recipe']
+    paths: ['.github/workflows/qemu-noble-mesa-alt-loader-only.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  loader-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      UBUNTU_ARCHIVE: https://archive.ubuntu.com/ubuntu
+      PYTHONDONTWRITEBYTECODE: "1"
+      # Replace only with independently verified measured recipe values.
+      RECIPE_HEAD: 377430f2bed3ce9275fe0bc333d8e7b184dab77b
+      RECIPE_TREE: eed662bbcd7306adace16738e938368e60051041
+      RECIPE_ARTIFACT: "16313742060"
+      RECIPE_ARCHIVE_SHA: "2d675fa29e0b60753410f2c32493569074030187a2403662160a8f5c8fba023c"
+      RECIPE_MEMBER_SHA: "95b2bbb0106790014d2d8dd401c08f4c22239f472ee7a80bece3c4681e1c8385"
+      MEASURED_POLICY_SHA: "5fb3a5aa38e48c3b04e1865dcf747fd24a4cf88a5555143776d30b6e619b9de8"
+      EXACT_BUNDLE_SHA: bd9541d461cd625c5f3ab150d7c7370f2fda994c2744057d4080aa0974859358
+      EXACT_HELPER_SHA: 09fae09d145340f123a08db250d2c75653c6fc676fe7efd73f8bee4c690234de
+      EXACT_IMAGE_SHA: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      EXACT_BOOT_RECORD_SHA: be82fb7b8d5bf6a8c6ad306abb93ea6aa9ce0abd4cd073e0c67459f7a528a72c
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin reviewed probes and prerequisite code
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/probe/graphics-noble-alt-loader-only/recipe
+          # Deliberately disabled until the actual recipe provenance is pinned.
+          [[ "$RECIPE_HEAD" =~ ^[0-9a-f]{40}$ && "$RECIPE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RECIPE_ARTIFACT" =~ ^[1-9][0-9]{6,14}$ ]]
+          for pin in "$RECIPE_ARCHIVE_SHA" "$RECIPE_MEMBER_SHA" "$MEASURED_POLICY_SHA"; do
+            [[ "$pin" =~ ^[0-9a-f]{64}$ ]]
+          done
+          test "$(git rev-parse HEAD^)" = "$RECIPE_HEAD"
+          test "$(git rev-parse HEAD^{tree})" != "$RECIPE_TREE"
+          test "$(git rev-parse "$RECIPE_HEAD^{tree}")" = "$RECIPE_TREE"
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-noble-mesa-alt-loader-only.yml')"
+          work="$RUNNER_TEMP/noble-alt-loader-policy"
+          out="$RUNNER_TEMP/noble-alt-loader-policy-report"
+          install -d -m 0700 "$work" "$out" "$work/upstream"
+          git rev-parse HEAD > "$out/checkout-sha.txt"
+          git rev-parse HEAD^ > "$out/staging-parent-sha.txt"
+          git write-tree > "$out/source-tree.txt"
+          python3 scripts/test-qemu-noble-alt-loader-only.py
+          python3 scripts/test-stage-qemu-noble-mesa-alt-renderer.py
+          python3 scripts/test-inventory-qemu-noble-mesa-base-closure.py
+          python3 scripts/test-qemu-noble-mesa-20261209-alt.py
+          frozen=7d2b4b56eb11a65cb6bfa6a6a585d8fcd4d34184
+          timeout 90s git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$frozen"
+          test "$(git rev-parse "${frozen}^{tree}")" = 263e3b3ccd34dc4e9882b84252bddc4d64b5e75a
+          test "$(git rev-parse "$frozen:tests/fixtures/qemu-noble-mesa-20261209-public-signed")" = ac77e8ec5b1ee0f90538f32040e861e2287c7a0a
+          git archive "$frozen" scripts/qemu-noble-mesa-fixture-static-intake.py \
+            scripts/qemu-noble-mesa-security-sidecar.py scripts/inspect-qemu-noble-mesa-alt-elf.py \
+            scripts/check-qemu-noble-mesa-20261209-alt.py scripts/check-qemu-noble-mesa-payload.py \
+            docs/NATIVE-QEMU-NOBLE-MESA-20261209-ALT.json tests/fixtures/qemu-noble-mesa-20261209-public-signed \
+            | tar -xf - -C "$work/upstream"
+      - name: Authenticate immutable prior receipts by exact archive checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-alt-loader-policy"
+          for id in 16299649226 16308149587 16311149396 16314740736 16271737154; do
+            timeout --signal=TERM --kill-after=3s 30s gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$work/$id.zip"
+          done
+          timeout --signal=TERM --kill-after=3s 30s gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts/$RECIPE_ARTIFACT/zip" > "$work/recipe.zip"
+          python3 - "$work" <<'PY'
+          import hashlib,json,os,sys,zipfile
+          from pathlib import Path
+          work=Path(sys.argv[1])
+          inputs=(
+            (16299649226,'37ecac8bb06acdc620926d67be05b8bbd69f3e2e6b2105fc0a61e6e97152b68d','7d2b4b56eb11a65cb6bfa6a6a585d8fcd4d34184','checkout-sha.txt','static-elf-graph.json','f7efd84a7d78b40f1dd58d6b4bd8229cc13bdf0899a6eaded81342d917fd7757'),
+            (16308149587,'f1a4fa2f6804f6b7f918cc0058e876c7bf7ece8e6a69f6863a12c087181219d7','f0f0e1b21859949166b79f944f227510f21ac711','checkout-sha.txt','static-base-closure-only.json','dad3d9adaaa47fb8f41068e812d3fb8ed7cc6380efaf06dc8ab1913e6beab14d'),
+            (16311149396,'a4674c8c25d882d1e70b637a664eb04cb40271cb61f68edaa6e992ea18b779fe','2d19a5afdfb937ec737caddeff2f6da736824dd9','checkout-sha.txt','seed-receipt.json','af6714a8b6b03f637c881100cd8a568ce439a77444a05e02342fc8e1bba0bfe0'),
+            (16314740736,'956d7eea392c3c84e3f45013210683f2731ceb4be1d746e4cfc4353aabf81922','e03ac12cc21d97ecf170b4119bdaca6880548f8d','checkout-sha.txt','static-seat-extension-only.json','2d12f49d68b00627097539f29d03b7da2e1ca729749f9a634f5330b6cce74dc8'),
+            (16271737154,'a80936890aa32f08892df8b420a076b0181de398cbd64cf75ef39f3075d8e92a','bca6016d7a29970bdc3f58915e8601a52b8c44f6','fresh-black-target/checkout-sha.txt','fresh-black-target/boot-expected.txt','be82fb7b8d5bf6a8c6ad306abb93ea6aa9ce0abd4cd073e0c67459f7a528a72c'),
+          )
+          keys=[]
+          for aid,archive_sha,head,checkout,member,member_sha in inputs:
+              f=work/f'{aid}.zip'
+              assert 0 < f.stat().st_size < 262144
+              assert hashlib.sha256(f.read_bytes()).hexdigest()==archive_sha
+              with zipfile.ZipFile(f) as z:
+                  assert len(set(z.namelist()))==len(z.namelist())
+                  assert z.read(checkout)==(head+'\n').encode()
+                  assert 0 < z.getinfo(member).file_size <= 262144
+                  data=z.read(member)
+                  assert hashlib.sha256(data).hexdigest()==member_sha
+                  (work/Path(member).name).write_bytes(data)
+                  if aid==16271737154:
+                      image=b'04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94\n'
+                      cmd=b'root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0 drm_kms_helper.fbdev_emulation=0\n'
+                      assert z.read('fresh-black-exact/image.sha256')==image
+                      assert z.read('fresh-black-target/boot-admitted.txt')==data+cmd+b'tool=q35,accel=tcg network=none\n'
+                      kernel,initrd=data.splitlines()
+                      assert z.read('fresh-black-exact/direct-boot.sha256')==kernel+b'  direct-vmlinuz\n'+initrd+b'  direct-initrd\n'
+              keys.append(dict(artifact_id=aid,zip_sha256=archive_sha,checkout=head,
+                               member=member,member_sha256=member_sha))
+          path=work/'recipe.zip'
+          assert 0<path.stat().st_size<=65536
+          assert hashlib.sha256(path.read_bytes()).hexdigest()==os.environ['RECIPE_ARCHIVE_SHA']
+          name='loader-policy-recipe-only.json'
+          with zipfile.ZipFile(path) as z:
+              assert z.namelist()==[name] and 0<z.getinfo(name).file_size<=16384
+              raw=z.read(name)
+          assert hashlib.sha256(raw).hexdigest()==os.environ['RECIPE_MEMBER_SHA']
+          recipe=json.loads(raw)
+          boot=(work/'boot-expected.txt').read_text().splitlines()
+          assert recipe['source_checkout']==os.environ['RECIPE_HEAD'] and recipe['source_tree']==os.environ['RECIPE_TREE']
+          assert recipe['bound_inputs']==keys
+          assert recipe['policy_sha256']==os.environ['MEASURED_POLICY_SHA']
+          assert recipe['bundle_sha256']==os.environ['EXACT_BUNDLE_SHA'] and recipe['helper_sha256']==os.environ['EXACT_HELPER_SHA']
+          assert [recipe['boot_vmlinuz_sha256'],recipe['boot_initrd_sha256']]==boot
+          assert recipe['boot_record_sha256']==os.environ['EXACT_BOOT_RECORD_SHA']
+          assert recipe['target_guest_ran'] is False and recipe['actual_loader_preflight_passed'] is False
+          assert recipe['roots']==11 and 0<recipe['providers']<=48
+          (work/name).write_bytes(raw)
+          (work/'bound-inputs.json').write_text(json.dumps(keys,sort_keys=True)+'\n')
+          PY
+      - name: Build exact helper with verified signed seat headers
+        run: |
+          set -euo pipefail
+          target="$RUNNER_TEMP/noble-alt-loader-policy"
+          mkdir -m 0700 "$RUNNER_TEMP/noble-seat"
+          curl -fsSL --retry 2 --max-time 60 "$UBUNTU_ARCHIVE/dists/noble/InRelease" -o "$target/noble-InRelease"
+          gpgv --status-fd 1 --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg "$target/noble-InRelease" > "$target/noble-signature.txt"
+          grep -q '^\[GNUPG:\] VALIDSIG F6ECB3762474EDA9D21B7022871920D1991BC93C ' "$target/noble-signature.txt"
+          index=universe/binary-amd64/Packages.xz
+          sha=ba9057fa1b91438cc8a1d26808d00c85389fe101d0c1496254df97236405599a
+          grep -E "^ $sha +[0-9]+ $index$" "$target/noble-InRelease"
+          curl -fsSL --retry 2 --max-time 180 "$UBUNTU_ARCHIVE/dists/noble/$index" -o "$RUNNER_TEMP/noble-Packages.xz"
+          printf '%s  %s\n' "$sha" "$RUNNER_TEMP/noble-Packages.xz" | sha256sum -c
+          for pkg in seatd libseat1 libseat-dev; do
+            curl -fsSL --retry 2 --max-time 60 "$UBUNTU_ARCHIVE/pool/universe/s/seatd/${pkg}_0.8.0-1_amd64.deb" -o "$RUNNER_TEMP/noble-seat/$pkg.deb"
+          done
+          python3 - "$RUNNER_TEMP/noble-Packages.xz" "$RUNNER_TEMP/noble-seat" > "$target/seat-payload-verified.txt" <<'PY'
+          import hashlib, lzma, sys
+          from pathlib import Path
+          pins = {
+              "seatd": "63e1380bc564cb5e55e730e811d62b08bb6d1f9e5a4bb04ae22760dbc78adf6a",
+              "libseat1": "d6b1e6f19609044a6fc5f69a01305f3b869b588927ab3074e8a1dcea8d1c394f",
+              "libseat-dev": "f0be2c0a66145588838546011a4236e20a277b9a4a52acfca9f0cb7dcf80b812",
+          }
+          found = set()
+          for paragraph in lzma.open(sys.argv[1], "rt", encoding="utf-8").read().split("\n\n"):
+              row = dict(line.split(": ", 1) for line in paragraph.splitlines()
+                         if line and not line.startswith((" ", "\t")) and ": " in line)
+              p = row.get("Package")
+              if p not in pins:
+                  continue
+              expected = f"pool/universe/s/seatd/{p}_0.8.0-1_amd64.deb"
+              data = (Path(sys.argv[2]) / f"{p}.deb").read_bytes()
+              if (p in found or row["Version"] != "0.8.0-1" or row["Architecture"] != "amd64" or
+                      row["Filename"] != expected or row["SHA256"] != pins[p] or
+                      hashlib.sha256(data).hexdigest() != pins[p]):
+                  raise SystemExit("Signed Noble package mismatch")
+              found.add(p)
+              print(f"{pins[p]}  {p}.deb")
+          if found != set(pins):
+              raise SystemExit("Missing exact signed Noble package")
+          PY
+          sudo apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libdrm-dev libgbm-dev libegl-dev libgles-dev
+          dpkg-query -W gcc libc6 libdrm-dev libgbm-dev libegl-dev libgles-dev > "$target/build-packages.txt"
+          dpkg-deb -x "$RUNNER_TEMP/noble-seat/libseat1.deb" "$RUNNER_TEMP/noble-seat-sysroot"
+          dpkg-deb -x "$RUNNER_TEMP/noble-seat/libseat-dev.deb" "$RUNNER_TEMP/noble-seat-sysroot"
+          sysroot="$RUNNER_TEMP/noble-seat-sysroot/usr"
+          cc -std=c17 -O2 -Wall -Wextra -Werror -DMELANIA_FIXTURE_FRESH_GLES -I"$sysroot/include" -I/usr/include/libdrm \
+            scripts/qemu-drm-rebind-black.c scripts/qemu-drm-fresh-gles.c -o "$RUNNER_TEMP/fresh-black" \
+            -ldrm -L"$sysroot/lib/x86_64-linux-gnu" -lseat -lgbm -lEGL -lGLESv2
+          printf '%s  %s\n' 09fae09d145340f123a08db250d2c75653c6fc676fe7efd73f8bee4c690234de "$RUNNER_TEMP/fresh-black" | sha256sum -c
+      - name: Reauthenticate exact official packages and create a private seed digest
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-alt-loader-policy"
+          out="$RUNNER_TEMP/noble-alt-loader-policy-report"
+          timeout --signal=TERM --kill-after=5s 12m python3 - "$work" <<'PY'
+          from pathlib import Path
+          import runpy,sys,time
+          w=Path(sys.argv[1]); h=w/'gpg-home';h.mkdir(mode=0o700)
+          u=w/'upstream'
+          intake=runpy.run_path(str(u/'scripts/qemu-noble-mesa-fixture-static-intake.py'))
+          intake['FIXED']['install_keys'](w,h,deadline=time.monotonic()+75)
+          plan,_=intake['fixture_auth'](intake['FIXTURE'],w/'archive.gpg',w/'cloud.gpg',h)
+          intake['acquire'](plan,w/'packages')
+          PY
+          timeout --signal=TERM --kill-after=5s 5m python3 scripts/stage-qemu-noble-mesa-alt-renderer.py \
+            --metadata "$work/upstream/tests/fixtures/qemu-noble-mesa-20261209-public-signed" \
+            --packages "$work/packages" --keyring "$work/archive.gpg" --cloud-keyring "$work/cloud.gpg" \
+            --gpg-home "$work/gpg-home" --static-graph "$work/static-elf-graph.json" \
+            --base-closure "$work/static-base-closure-only.json" --seat "$RUNNER_TEMP/noble-seat" \
+            --helper "$RUNNER_TEMP/fresh-black" --bundle "$work/alt-seed.tar" > "$work/rebuilt-seed-receipt.json"
+          python3 - "$work" "$out" <<'PY'
+          import json,hashlib,sys,tarfile
+          from pathlib import Path
+          w,o=map(Path,sys.argv[1:])
+          assert (w/'rebuilt-seed-receipt.json').read_bytes()==(w/'seed-receipt.json').read_bytes()
+          r=json.loads((w/'seed-receipt.json').read_text())
+          assert r['bundle_sha256']=='bd9541d461cd625c5f3ab150d7c7370f2fda994c2744057d4080aa0974859358'
+          p=json.loads(Path('docs/NATIVE-QEMU-NOBLE-MESA-20261209-ALT.json').read_text())
+          expected={Path(row['path']).name:(row['size'],row['sha256']) for row in p['packages']}
+          with (w/'alt-seed.tar').open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()==r['bundle_sha256']
+          with tarfile.open(w/'alt-seed.tar',mode='r:') as t:
+              entries=t.getmembers()
+              assert len(entries)==len(expected)==20
+              assert len({m.name for m in entries})==20
+              for m in entries:
+                  size,sha=expected[m.name]
+                  assert m.isfile() and m.size==size and m.mtime==0
+                  with t.extractfile(m) as f:
+                      assert hashlib.file_digest(f,'sha256').hexdigest()==sha
+          assert r['llvm_origin_shadow_absent'] and not r['actual_loader_preflight_passed'] and not r['target_guest_ran']
+          PY
+      - name: Rebuild actual private policy and check the measured raw bytes
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-alt-loader-policy"
+          out="$RUNNER_TEMP/noble-alt-loader-policy-report"
+          install -d -m 0700 "$work/extracted" "$work/extracted/mesa" "$work/extracted/seat"
+          timeout --signal=TERM --kill-after=5s 4m python3 - "$work" "$RUNNER_TEMP/noble-seat" <<'PY'
+          import json,subprocess,sys
+          from pathlib import Path
+          w,s=map(Path,sys.argv[1:])
+          plan=json.loads(Path('docs/NATIVE-QEMU-NOBLE-MESA-20261209-ALT.json').read_text())
+          for row in plan['packages']:
+              archive=w/'packages'/Path(row['path']).name
+              subprocess.run(['/usr/bin/dpkg-deb','-x',str(archive),str(w/'extracted/mesa')],check=True,timeout=16)
+          for n in ('seatd.deb','libseat1.deb'):
+              subprocess.run(['/usr/bin/dpkg-deb','-x',str(s/n),str(w/'extracted/seat')],check=True,timeout=16)
+          PY
+          timeout --signal=TERM --kill-after=5s 2m python3 scripts/prepare-qemu-noble-alt-loader-policy.py \
+            --static-graph "$work/static-elf-graph.json" --base-closure "$work/static-base-closure-only.json" \
+            --seat-closure "$work/static-seat-extension-only.json" --seat-closure-sha 2d12f49d68b00627097539f29d03b7da2e1ca729749f9a634f5330b6cce74dc8 \
+            --seed "$work/rebuilt-seed-receipt.json" --seed-sha af6714a8b6b03f637c881100cd8a568ce439a77444a05e02342fc8e1bba0bfe0 \
+            --private-extracted "$work/extracted" --helper "$RUNNER_TEMP/fresh-black" > "$work/policy.json"
+          printf '%s  %s\n' "$MEASURED_POLICY_SHA" "$work/policy.json" | sha256sum -c
+          python3 - "$work" <<'PY'
+          import json,sys
+          from pathlib import Path
+          w=Path(sys.argv[1])
+          actual=json.loads((w/'policy.json').read_text())
+          previous=json.loads((w/'loader-policy-recipe-only.json').read_text())
+          assert len(actual['roots'])==previous['roots'] and len(actual['providers'])==previous['providers']
+          PY
+      - name: Authenticate unchanged Canonical qcow and prepare a private appliance
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-alt-loader-policy"
+          fixture="$work/upstream/tests/fixtures/qemu-noble-mesa-20261209-public-signed"
+          python3 - "$work" "$fixture" <<'PY'
+          import runpy,sys
+          from pathlib import Path
+          w,f=map(Path,sys.argv[1:])
+          c=runpy.run_path('scripts/check-qemu-noble-mesa-payload.py')
+          assert c['verify_cloud_manifest'](f,w/'cloud.gpg',w/'gpg-home')
+          PY
+          curl -fsS --proto '=https' --connect-timeout 20 --max-time 300 --max-filesize 621284352 \
+            https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img -o "$work/base.qcow2"
+          [[ "$(wc -c < "$work/base.qcow2")" == 621284352 ]]
+          printf '%s  %s\n' "$EXACT_IMAGE_SHA" "$work/base.qcow2" | sha256sum -c
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libguestfs-tools qemu-utils qemu-system-x86 linux-image-virtual cloud-image-utils
+          install -d -m 0700 "$work/appliance"
+          boot="$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' -type f | LC_ALL=C sort -V | tail -1)"
+          release="${boot##*/vmlinuz-}"
+          [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-generic$ && -d "/lib/modules/$release" && ! -L "/lib/modules/$release" ]]
+          [[ "$(dpkg-query -S "$boot")" == "linux-image-$release: $boot" ]]
+          umask 077
+          sudo cat -- "$boot" > "$work/appliance/vmlinuz-$release"
+          source_sha="$(sudo sha256sum -- "$boot" | cut -d' ' -f1)"
+          printf '%s  %s\n' "$source_sha" "$work/appliance/vmlinuz-$release" | sha256sum -c
+          printf '%s\n%s\n' "$release" "$source_sha" > "$work/appliance-identity"
+      - name: Run and independently verify only the actual offline loader transcript
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/noble-alt-loader-policy"
+          out="$RUNNER_TEMP/noble-alt-loader-policy-report"
+          mapfile -t pin < "$work/appliance-identity"
+          [[ "${#pin[@]}" == 2 ]]
+          printf '%s  %s\n' "${pin[1]}" "$work/appliance/vmlinuz-${pin[0]}" | sha256sum -c
+          printf '%s  %s\n' "$RECIPE_MEMBER_SHA" "$work/loader-policy-recipe-only.json" | sha256sum -c
+          printf '%s  %s\n' "$MEASURED_POLICY_SHA" "$work/policy.json" | sha256sum -c
+          printf '%s  %s\n' "$EXACT_BOOT_RECORD_SHA" "$work/boot-expected.txt" | sha256sum -c
+          SUPERMIN_KERNEL="$work/appliance/vmlinuz-${pin[0]}" SUPERMIN_MODULES="/lib/modules/${pin[0]}" \
+          LIBGUESTFS_HV=/usr/bin/qemu-system-x86_64 \
+          MELANIA_QEMU_LOADER_ONLY=YES_DISPOSABLE_QEMU MELANIA_NOBLE_ALT_BUNDLE_SHA256="$EXACT_BUNDLE_SHA" \
+          MELANIA_NOBLE_ALT_POLICY_SHA256="$MEASURED_POLICY_SHA" MELANIA_NOBLE_ALT_HELPER_SHA256="$EXACT_HELPER_SHA" \
+          MELANIA_NOBLE_ALT_BOOT_RECORD_SHA256="$EXACT_BOOT_RECORD_SHA" \
+          bash scripts/run-qemu-noble-alt-loader-only.sh "$work/base.qcow2" "$work/alt-seed.tar" \
+            "$RUNNER_TEMP/fresh-black" "$RUNNER_TEMP/noble-seat" "$work/policy.json" "$work/boot-expected.txt" "$work/runtime-report"
+          python3 - "$work" "$out" <<'PY'
+          import hashlib,json,os,sys
+          from pathlib import Path
+          w,o=map(Path,sys.argv[1:])
+          def sha(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          r=w/'runtime-report'
+          verified=r/'verified.json'
+          assert 0<verified.stat().st_size<=65536
+          result=json.loads(verified.read_text())
+          assert result['policy_sha256']==os.environ['MEASURED_POLICY_SHA']
+          assert result['actual_loader_preflight_passed'] is True
+          assert result['gpu_seat_vt_mutation'] is False and result['package_entrypoints_invoked'] is False
+          (o/'verified-loader-only.json').write_bytes(verified.read_bytes())
+          q={key.lower():os.environ[key] for key in ('RECIPE_HEAD','RECIPE_TREE','RECIPE_ARCHIVE_SHA',
+             'RECIPE_MEMBER_SHA','MEASURED_POLICY_SHA','EXACT_BUNDLE_SHA','EXACT_HELPER_SHA',
+             'EXACT_IMAGE_SHA','EXACT_BOOT_RECORD_SHA')}
+          q.update({'source_checkout':(o/'checkout-sha.txt').read_text().strip(),
+                    'source_tree':(o/'source-tree.txt').read_text().strip(),
+                    'serial_sha256':sha(r/'serial.log'),'verified_receipt_sha256':sha(verified),
+                    'purpose':'offline Noble .5 actual loader only; no rendering, GPU/seat/VT mutation or package entrypoint'})
+          (o/'evidence-envelope.json').write_text(json.dumps(q,sort_keys=True)+'\n')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: noble-alt-actual-loader-only
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/noble-alt-loader-policy-report/verified-loader-only.json
+            ${{ runner.temp }}/noble-alt-loader-policy-report/evidence-envelope.json
+          if-no-files-found: error
