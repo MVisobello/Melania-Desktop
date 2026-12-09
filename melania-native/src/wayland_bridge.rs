@@ -6870,6 +6870,15 @@ fn stage_embedded_multi_shm(
     // startup time. The presenter still owes both real DRM receipts.
     let slower_qemu_fresh_import=retirement.is_some() && retained_sleep.is_some() &&
         std::env::var("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    // Only the explicitly opted-in rotated departing-head fixture needs
+    // extra TCG startup scheduling time. Its real scanout proof is unchanged.
+    let rotated_withdrawal_startup=retirement.is_none() && retained_sleep.is_none() && [
+        "MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH",
+        "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR",
+        "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED",
+        "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+    ].into_iter().all(|flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"));
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
     let identity=owner.identity();
@@ -6889,16 +6898,28 @@ fn stage_embedded_multi_shm(
             .map_err(EmbeddedKmsFailure::from_error)
     })?;
     // TCG can spend more than eight seconds rendering the live portrait
-    // startup spares. Only dedicated input diagnostics get extra time;
+    // startup spares. Only dedicated input/rotation diagnostics get extra time;
     // no outputs or input are exposed until both real DRM receipts arrive.
     let startup_budget=Duration::from_secs(if slower_qemu_fresh_import {32}
-        else if disposable_input_startup {16} else {8});
+        else if disposable_input_startup || rotated_withdrawal_startup {16} else {8});
     if slower_qemu_fresh_import {
         println!("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT_STARTUP_BUDGET_SECONDS={}",startup_budget.as_secs());
     }
+    let mailbox_started=Instant::now();
+    if rotated_withdrawal_startup {
+        println!("MELANIA_NATIVE_QEMU_ROTATED_WITHDRAWAL_STARTUP_BOUND_SECONDS={}",startup_budget.as_secs());
+    }
     match ready_rx.recv_timeout(startup_budget) {
-        Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx)),
+        Ok(ready)=>{
+            if rotated_withdrawal_startup {
+                println!("MELANIA_NATIVE_QEMU_ROTATED_WITHDRAWAL_STARTUP_READY_MS={}",mailbox_started.elapsed().as_millis());
+            }
+            Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx))
+        },
         Err(error)=>{
+            if rotated_withdrawal_startup {
+                println!("MELANIA_NATIVE_QEMU_ROTATED_WITHDRAWAL_STARTUP_NO_READY_MS={}",mailbox_started.elapsed().as_millis());
+            }
             drop(gpu_tx);
             drop(worker);
             match presenter.join() {
