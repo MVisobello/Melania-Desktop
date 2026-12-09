@@ -72,6 +72,7 @@ pub mod native_mode_preview_ipc;
 pub(crate) mod native_display_catalog;
 pub mod native_atomic_output_test;
 pub mod physical_atomic_preflight;
+mod physical_plane_formats;
 pub mod native_kms_scanout;
 pub mod native_drm_flip;
 pub mod native_output_topology;

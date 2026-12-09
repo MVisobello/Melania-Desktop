@@ -17,8 +17,17 @@ or framebuffer is actually switched. The original fronts are read back
 after removal of the temporary registrations, and libseat is explicitly
 released even on failure.
 
+The candidate uses only a format and explicit modifier advertised both
+by the active primary plane and EGL for rendering; GBM must return that
+same layout, with no silent legacy or implicit-modifier fallback.
+A driver exposing no usable explicit pair stops before the atomic test.
+The format query uses the existing descriptor directly, not a graphics
+device wrapper whose teardown could send a restoring modeset.
+
 The test follows the separation of candidate validation and application
 described in the [Mutter KMS architecture notes](https://github.com/GNOME/mutter/blob/main/doc/mutter-kms-abstractions.md).
+The negotiation also takes architectural inspiration from [Mutter's
+native renderer](https://github.com/GNOME/mutter/blob/main/src/backends/native/meta-renderer-native.c).
 It does not copy their implementation. Support for modifiers, GPUs and
 output geometries is inferred only from the actual checked device and
 never from this program compiling.

@@ -6,7 +6,7 @@ use std::{env, error::Error, fs, os::fd::AsFd, path::{Path,PathBuf},
 use smithay::{
     backend::{
         allocator::{gbm::{GbmAllocator,GbmBufferFlags,GbmDevice},dmabuf::DmabufAllocator,
-            Allocator,Fourcc,Modifier},
+            Allocator,Buffer},
         drm::{gbm::framebuffer_from_dmabuf,DrmDeviceFd},
         egl::{EGLContext,EGLDisplay},
         renderer::{gles::GlesRenderer,Bind,Color32F,Frame,Renderer},
@@ -16,11 +16,13 @@ use smithay::{
     reexports::rustix::fs::OFlags,
     utils::{DeviceFd,Rectangle,Transform},
 };
+use drm::{ClientCapability, Device as _};
 use crate::{
     native_atomic_output_test::{self,ActiveTarget},
     native_drm_node_identity::verify_libseat_drm_primary_card,
     native_gpu_watch::NativeGpuWatch,
     native_output_topology::{self,ActiveOutputRoute},
+    physical_plane_formats::{exact_rgb_formats,renderable_on_plane},
 };
 
 const MAX_HEADS:usize=2;
@@ -120,6 +122,8 @@ pub fn run()->Result<(),Box<dyn Error>> {
             Ok(())
         };
         guard()?;
+        // Descriptor capabilities only; do not construct a device whose Drop restores a mode.
+        card.set_client_capability(ClientCapability::Atomic,true)?;
         let (before,before_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
         candidate_plan(&before.active)?;
         for &route in &before.active {
@@ -133,15 +137,34 @@ pub fn run()->Result<(),Box<dyn Error>> {
         let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT));
         let display=unsafe {EGLDisplay::new(gbm.clone())}?;
+        let egl_formats:Vec<_>=display.dmabuf_render_formats().iter().copied().collect();
         let context=EGLContext::new(&display)?;
         let mut renderer=unsafe {GlesRenderer::new(context)}?;
         let mut targets=Vec::with_capacity(before.active.len());
         let mut owned=Vec::with_capacity(before.active.len());
         for &route in &before.active {
             guard()?;
-            let mut buffer=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
-                Fourcc::Argb8888,&[Modifier::Linear])?;
-            let framebuffer=framebuffer_from_dmabuf(&card,&gbm,&buffer,true,true)?;
+            let blob=native_atomic_output_test::active_primary_format_blob(&card,route)?;
+            let scanout_formats=exact_rgb_formats(&blob)?;
+            let mut candidate=None;
+            for (code,modifiers) in renderable_on_plane(&scanout_formats,egl_formats.iter().copied()) {
+                if modifiers.is_empty() {continue;}
+                guard()?;
+                let Ok(buffer)=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
+                    code,&modifiers) else {continue;};
+                let actual=buffer.format();
+                if actual.code!=code || !modifiers.contains(&actual.modifier) {
+                    // GBM must not silently return an implicit or different layout.
+                    continue;
+                }
+                // Use the advertised fourcc exactly; no opaque reinterpretation
+                // or legacy framebuffer fallback.
+                let Ok(framebuffer)=framebuffer_from_dmabuf(&card,&gbm,&buffer,false,false) else {continue;};
+                candidate=Some((framebuffer,buffer));
+                break;
+            }
+            let (framebuffer,mut buffer)=candidate
+                .ok_or("no explicit primary-plane layout was both renderable and allocatable")?;
             let fence={
                 let size=(i32::from(route.width),i32::from(route.height));
                 let mut bound=renderer.bind(&mut buffer)?;

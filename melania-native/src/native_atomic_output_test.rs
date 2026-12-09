@@ -118,6 +118,22 @@ fn apply_qemu_modes(
     Ok(test_targets(card,targets,desired,Commit::Present,guard)?.1)
 }
 
+/// Query the currently owning primary plane on the same descriptor used
+/// for TEST_ONLY. No surface or restoring device wrapper is constructed.
+pub(crate) fn active_primary_format_blob(
+    card:&impl ControlDevice, route:ActiveOutputRoute,
+)->Result<Vec<u8>,Box<dyn Error>> {
+    let plane=primary_plane(card,route,&card.plane_handles()?)?;
+    let (handle,raw)=get_property(card,plane,b"IN_FORMATS")?;
+    let property::Value::Blob(blob)=card.get_property(handle)?.value_type().convert_value(raw) else {
+        return Err("IN_FORMATS is not a DRM property blob".into());
+    };
+    if blob==0 || u32::try_from(blob).is_err() {
+        return Err("invalid IN_FORMATS blob identity".into());
+    }
+    Ok(card.get_property_blob(blob)?)
+}
+
 pub(crate) fn read_orientation(
     card:&impl ControlDevice,route:ActiveOutputRoute,
 )->Result<crate::native_mode_preview::OutputOrientation,Box<dyn Error>> {
