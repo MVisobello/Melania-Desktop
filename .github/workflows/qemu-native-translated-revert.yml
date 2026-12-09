@@ -1,0 +1,67 @@
+name: Melania translated preview Revert probe
+on:
+  push:
+    branches:
+      - 'probe/monitor/translated-preview-main-v1'
+    paths:
+      - '.github/workflows/qemu-native-translated-revert.yml'
+permissions:
+  contents: read
+concurrency:
+  group: native-translated-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  translated-preview-revert:
+    name: Translated two-output preview and Revert (no detach)
+    if: github.repository == 'MVisobello/Melania-Desktop' && github.ref == 'refs/heads/probe/monitor/translated-preview-main-v1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+      MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-translated-preview-revert
+      MELANIA_QEMU_FOCUSED_MODE: translated-preview-revert
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Record and verify the exact diagnostic checkout
+        run: |
+          set -euo pipefail
+          mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
+          git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
+          git rev-parse HEAD^ > "$MELANIA_QEMU_NATIVE_REPORT_DIR/harness-parent-sha.txt"
+          test "$(cat "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt")" = "$GITHUB_SHA"
+          test "$(cat "$MELANIA_QEMU_NATIVE_REPORT_DIR/harness-parent-sha.txt")" = '0a46f4d2e72905ea48d94f14f716eb305cc40a94'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-native-translated-revert.yml')"
+          printf '%s  %s\n' \
+            '6576914bd443278f0315f4e6c28087041f4fe21ca57abd5a6523c350594e7631' 'scripts/qemu-focused-signed-apt.sh' \
+            '02ceb23769b370083da564f425d3c12a7f8a68df7c13060f2dd07211271eefa6' 'scripts/qemu-disposable-phase-deadline.py' \
+            | tee "$MELANIA_QEMU_NATIVE_REPORT_DIR/provisioning-sha256.txt" | sha256sum -c
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and verify the real translated compositor and clients
+        run: |
+          set -euo pipefail
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          bash -n scripts/qemu-focused-signed-apt.sh
+          python3 -m unittest discover -s tests -p test_native_focused_gpu.py
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libwayland-dev libxkbcommon-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev \
+            libdrm-dev libgbm-dev libinput-dev qemu-system-x86 \
+            qemu-utils cloud-image-utils genisoimage curl
+          cargo test -p melania-native --lib translated_pre_detach_prospect_preserves_stock_timing_and_only_turns_named_right
+          cargo test -p melania-native --bin qemu-continuous-two-windows translated_right_output_commits_geometry_scale_and_transform_only_at_done
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+      - name: Run and preserve the isolated real GPU acceptance case
+        run: bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-translated-preview-revert-evidence
+          path: reports/qemu-translated-preview-revert/
+          if-no-files-found: warn
