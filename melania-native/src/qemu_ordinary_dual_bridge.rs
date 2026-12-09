@@ -181,6 +181,12 @@ pub(super) fn observe(
         Ok(())
     };
     let notes_pixels=notes.as_ref().map(|pair|[pair[0].2.as_ref(),pair[1].2.as_ref()]);
+    if prompt_requested {
+        if let Some((_,_,_,_,requested,_))=wire.as_ref() {
+            println!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_TIMING stage=bridge-entry request_ms={}",
+                requested.elapsed().as_millis());
+        }
+    }
     qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,replay,replay_mode == ReplayMode::Fault,&mut |phase,heads,verify,offscreen,roundtrip|{
         if !matches!(phase,OrdinaryDualPhase::RolledBack) && !notes_live() {
             return Err("dual Notes original role vanished".into());
@@ -306,7 +312,13 @@ pub(super) fn observe(
                     ready.duration_since(arranging).as_millis(),visible_by.saturating_duration_since(ready).as_millis(),
                     heads[0].fb,heads[1].fb);
             }
-            if let Err(error)=challenge("visible",heads,nonce,visible_by,verify) {
+            let visible_sent=prompt_requested.then(Instant::now);
+            let visible_echo=challenge("visible",heads,nonce,visible_by,verify);
+            if let (Some(visible_sent),Some((_,_,_,_,requested,_)))=(visible_sent,wire.as_ref()) {
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_TIMING stage=visible-echo request_ms={} challenge_ms={} accepted={}",
+                    requested.elapsed().as_millis(),visible_sent.elapsed().as_millis(),visible_echo.is_ok());
+            }
+            if let Err(error)=visible_echo {
                 if cold {
                     let failed=Instant::now();
                     eprintln!("MELANIA_NATIVE_ORDINARY_DUAL_PRELOCK_WITNESS_FAILED elapsed_ms={} remaining_ms={} expired={} reason={error}",
@@ -352,6 +364,10 @@ pub(super) fn observe(
         let gate=proof.as_mut().ok_or("missing complete dual visible proof")?;
         let (lock,peer,watched,role,requested,deadline)=wire.as_ref().ok_or("missing exact black locker")?;
         let now=Instant::now();
+        if prompt_requested {
+            println!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_TIMING stage=both-black-ready request_ms={}",
+                now.duration_since(*requested).as_millis());
+        }
         if now>=*deadline {
             return Err(format!("dual both-head black receipt exhausted the unchanged request deadline ({}ms)",
                 now.duration_since(*requested).as_millis()).into());

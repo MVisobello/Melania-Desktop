@@ -81,8 +81,11 @@ pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&
     if let Err(error)=report_disposable_topology(&card) {
         println!("MELANIA_NATIVE_ORDINARY_DUAL_TOPOLOGY_OBSERVATION_ERROR={error}");
     }
+    // Diagnostic clock only; validation and the real lock deadline do not use it.
+    let timing= (std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS").as_deref()
+        == Ok("YES_DISPOSABLE_QEMU")).then(Instant::now);
     crate::native_atomic_output_test::with_qemu_secondary_output(&card,&mut guard,false,false,
-        |_| render_dual(&card,&master,published,notes,replay,fault,observe))
+        |_| render_dual(&card,&master,published,notes,replay,fault,observe,timing))
 }
 
 fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
@@ -110,8 +113,12 @@ fn report_disposable_topology(card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
 
 fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
     published:&Cell<bool>,notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,fault:bool,
-    observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
+    observe:&mut OrdinaryDualObserver<'_>,timing:Option<Instant>)->Result<(),Box<dyn Error>> {
     master()?;
+    if let Some(start)=timing {
+        println!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_TIMING stage=secondary-ready optics_ms={}",
+            start.elapsed().as_millis());
+    }
     let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
     if baseline.active.len()!=2 || timings.len()!=2 {return Err("need both active CRTCs".into());}
     let footprint=baseline.active.iter().map(|r|u64::from(r.width)*u64::from(r.height)*if replay {12}else{8}).sum::<u64>();
@@ -149,6 +156,10 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
     }
     let egl=unsafe {EGLDisplay::new(gbm.clone())}?;
     let mut renderer=unsafe {GlesRenderer::new(EGLContext::new(&egl)?)}?;
+    if let Some(start)=timing {
+        println!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_TIMING stage=renderer-ready optics_ms={}",
+            start.elapsed().as_millis());
+    }
     let images=notes.map(|pair|->Result<_,Box<dyn Error>>{
         if pair.iter().any(|p|p.dimensions()!=(624,384)||!p.is_opaque()) ||
             pair[0].bytes()==pair[1].bytes() {return Err("invalid distinct dual Notes sources".into());}
@@ -168,6 +179,8 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
         let mut original_black=None;
         for generation in 1..=2 {
             let black=generation==2;
+            let started=timing.map(|_|Instant::now());
+            let mut measures=[(0,0,0);2];
             let (mut wanted,mut tickets)=(Vec::new(),Vec::new());
             for route in &baseline.active {flips.invalidate_output(route.connector);}
             if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|mapping,fb,_|{
@@ -183,6 +196,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 }
                 let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb).ok_or("dual target is not owned")?;
                 {
+                    let draw_started=timing.map(|_|Instant::now());
                     let mut target=renderer.bind(buffer).map_err(|e|e.to_string())?;
                     let mut draw=renderer.render(&mut target,(w,h).into(),Transform::Normal).map_err(|e|e.to_string())?;
                     let color=if black {Color32F::new(0.0,0.0,0.0,1.0)}
@@ -198,7 +212,12 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                             .map_err(|e|e.to_string())?;
                     }
                     draw.finish().map_err(|e|e.to_string())?.wait().map_err(|e|e.to_string())?;
+                    let read_started=timing.map(|_|Instant::now());
                     verify_blackout_pixels(&mut renderer,w,h,black).map_err(|e|e.to_string())?;
+                    if let (Some(draw_started),Some(read_started))=(draw_started,read_started) {
+                        measures[head as usize].0=read_started.duration_since(draw_started).as_millis();
+                        measures[head as usize].1=read_started.elapsed().as_millis();
+                    }
                 }
                 wanted.push((route.connector,fb));
                 if black {
@@ -209,6 +228,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                     .ok_or("missing dual rollback record")?.submitted=true;
                 master().map_err(|e|e.to_string())
             })?!=2 || wanted.len()!=2 {return Err("did not queue both owned frames".into());}
+            let queued=started.map(|t|t.elapsed().as_millis());
             let mut observed=Vec::new();
             while observed.len()<2 {
                 master()?;
@@ -234,6 +254,9 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                         crtc:prior.crtc.into(),previous_fb:prior.original_fb.into(),fb:r.framebuffer.into(),
                         mode:t.mode,position:t.position});
                     prior.original_fb=r.framebuffer;
+                    if let Some(t)=started {
+                        measures[head as usize].2=t.elapsed().as_millis();
+                    }
                 }
             }
             if !flips.verify_quiescent_topology()? || (black && !blackout.complete()) {
@@ -248,6 +271,12 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 master()
             };
             verify()?;
+            if let (Some(t),Some(queued))=(started,queued) {
+                println!(concat!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_TIMING stage=scanout generation={} ",
+                    "queued_ms={} total_ms={} draw_ms={},{} full_read_ms={},{} receipt_ms={},{}"),
+                    generation,queued,t.elapsed().as_millis(),measures[0].0,measures[1].0,
+                    measures[0].1,measures[1].1,measures[0].2,measures[1].2);
+            }
             // The caller runs synchronously inside this same render owner.
             // There is no fd/BO handoff, no executor and no writable shared
             // route. Both old fronts stay in buffers/flips across the call.

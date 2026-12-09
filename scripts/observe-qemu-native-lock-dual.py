@@ -335,6 +335,7 @@ def run(qmp,barrier,serial,report):
     for phase in phases:
         gate=re.compile(rf"{D}AWAITING phase={phase} nonce=([0-9a-f]{{32}})")
         ready,lines=wait(serial,gate,end)
+        admission_clock=time.monotonic() if prompt and phase in ("visible","black") else None
         if phase=="preprompt":
             observe_preprompt(qmp,barrier,serial,report,ready,lines,black,nonce_set)
             end=time.monotonic()+12
@@ -438,6 +439,8 @@ def run(qmp,barrier,serial,report):
                 print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_DELIVERED_STALE_RESTORE_ECHO=true",flush=True)
             else:
                 connection.sendall(b"P"+nonce)
+        if admission_clock is not None:
+            print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_NEUTRAL_TIMING stage={phase} capture_and_echo_ms={int(1000*(time.monotonic()-admission_clock))}",flush=True)
         print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_CAPTURED={phase} count=2",flush=True)
         end=time.monotonic()+12
         if phase=="visible":
