@@ -1,0 +1,63 @@
+name: Melania disposable driver rebind custody
+on:
+  push:
+    branches: [probe/graphics-driver-rebind-observer/3b39cb2]
+    paths:
+      - scripts/qemu-drm-driver-rebind-guest.py
+      - scripts/qemu-drm-parent-witness.py
+      - scripts/check-qemu-drm-driver-rebind.py
+      - scripts/run-qemu-drm-driver-rebind.sh
+      - tests/test_qemu_drm_driver_rebind_*.py
+      - tests/test_qemu_drm_parent_witness.py
+      - .github/workflows/qemu-drm-driver-rebind-observer.yml
+permissions:
+  contents: read
+jobs:
+  render-fd-custody:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PINNED_IMAGE_URL: https://cloud-images.ubuntu.com/noble/20261017
+      PINNED_IMAGE_SHA256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+      MELANIA_QEMU_DRM_PARENT_REBIND: YES_DISPOSABLE_QEMU
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate fixture sources and exact target
+        run: |
+          set -euo pipefail
+          mkdir -p reports/target
+          git rev-parse HEAD > reports/target/checkout-sha.txt
+          sha256sum scripts/{qemu-drm-parent-witness.py,qemu-drm-driver-rebind-guest.py,check-qemu-drm-driver-rebind.py,run-qemu-drm-driver-rebind.sh} > reports/target/source.sha256
+          cat <<'HASHES' | sha256sum -c
+          f66735b4ac846997f37a1d2f43a43c679600cf69f89f40a33a6c1125cd1630eb  scripts/qemu-drm-parent-witness.py
+          1c3d55159a89a1478f021093399888557c47c7ec5d9b94a08d40f026ba9e20de  scripts/qemu-drm-driver-rebind-guest.py
+          c9ed716d1b3f843bcfe6b233ebf87f1097564b67cda46f76d384d716b25a7002  scripts/check-qemu-drm-driver-rebind.py
+          1b8ffb705e76461a91adaf2ae1847713e2a1d0887e999d5e6a963df7e9277ed6  scripts/run-qemu-drm-driver-rebind.sh
+          HASHES
+          printf 'QEMU q35 TCG x86_64\nPCI 0000:00:05.0 virtio-vga id=melania-rebind-gpu 1af4:1050\nNo NIC, input, host device, PCI passthrough or share\n' > reports/target/device.txt
+          bash -n scripts/run-qemu-drm-driver-rebind.sh
+          for test in test_qemu_drm_driver_rebind_guest.py test_qemu_drm_driver_rebind_host.py test_qemu_drm_parent_witness.py; do
+            python3 -m unittest discover -s tests -p "$test"
+          done
+      - name: Verify the independently pinned official image or stop
+        run: |
+          set -euo pipefail
+          curl --retry 2 --connect-timeout 20 --max-time 60 -fsSL "$PINNED_IMAGE_URL/SHA256SUMS" -o reports/target/official-SHA256SUMS
+          declared="$(awk '$2=="*noble-server-cloudimg-amd64.img" {print $1}' reports/target/official-SHA256SUMS)"
+          [[ "$declared" == "$PINNED_IMAGE_SHA256" ]] || { echo "Official checksum no longer matches approved image; no VM launched"; exit 1; }
+          printf '%s/noble-server-cloudimg-amd64.img\n%s\n' "$PINNED_IMAGE_URL" "$PINNED_IMAGE_SHA256" > reports/target/image.txt
+          curl --retry 2 --connect-timeout 20 --max-time 300 -fsSL "$PINNED_IMAGE_URL/noble-server-cloudimg-amd64.img" -o "$RUNNER_TEMP/noble-pinned.qcow2"
+          printf '%s  %s\n' "$PINNED_IMAGE_SHA256" "$RUNNER_TEMP/noble-pinned.qcow2" | sha256sum -c
+      - name: Install only ephemeral host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          dpkg-query -W qemu-system-x86 qemu-utils cloud-image-utils > reports/target/tools.txt
+      - name: Run one disposable render-FD custody witness
+        run: bash scripts/run-qemu-drm-driver-rebind.sh "$RUNNER_TEMP/noble-pinned.qcow2" "$PINNED_IMAGE_SHA256" reports/rebind
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-drm-driver-rebind-custody-exact
+          path: reports/
+          if-no-files-found: warn
