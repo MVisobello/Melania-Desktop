@@ -82,6 +82,16 @@ use crate::{native_client_frame,qemu_continuous_receiver};
 use smithay::reexports::rustix::fs::OFlags;
 use std::os::fd::OwnedFd;
 use crate::seat_drm_lease::OwnedSeatCard;
+#[path="qemu_ordinary_lock_echo.rs"]
+mod qemu_ordinary_lock_echo;
+#[path="qemu_ordinary_lock_role_optics.rs"]
+mod qemu_ordinary_lock_role_optics;
+#[path="qemu_ordinary_lock_gate.rs"]
+mod qemu_ordinary_lock_gate;
+#[path="qemu_ordinary_lock_pam.rs"]
+mod qemu_ordinary_lock_pam;
+#[path="qemu_ordinary_notes_input.rs"]
+mod qemu_ordinary_notes_input;
 use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
@@ -157,6 +167,7 @@ struct BridgeClientState {
     kernel_peer_pid: Option<u32>,
     // Only present in the explicitly disposable, three-process IME probe.
     ime_guest_lifecycle: Option<(Arc<ImeGuestLifecycle>,bool)>,
+    lock_held_disconnected:Option<Arc<AtomicBool>>,
 }
 
 /// A Wayland registry global is filtered using immutable SO_PEERCRED
@@ -168,6 +179,7 @@ fn trusted_ime_peer(kernel_peer_pid:Option<u32>,allowed_pid:u32)->bool {
 impl ClientData for BridgeClientState {
     fn initialized(&self,_:ClientId) {}
     fn disconnected(&self,_:ClientId,_:DisconnectReason) {
+        if let Some(flag)=&self.lock_held_disconnected {flag.store(true,Ordering::Release);}
         if let Some((lifecycle,trusted))=&self.ime_guest_lifecycle {
             let counter=if *trusted {
                 &lifecycle.trusted_disconnects
@@ -188,6 +200,13 @@ impl PreparedVt {
     fn blocks_input(self)->bool {
         !matches!(self, Self::Off | Self::Armed | Self::Complete)
     }
+}
+
+struct OrdinaryNotes {
+    pid:u32,
+    role:Option<ToplevelSurface>,
+    pixels:Option<Arc<melania_native::owned_shm::RetainedShmPixels>>,
+    frame:Option<(wl_buffer::WlBuffer,WlCallback)>,
 }
 
 struct QemuWakeFrame {
@@ -522,7 +541,13 @@ struct BridgeState {
     delivered_keys: u32,
     lock_input_probe:bool,
     lock_wire_manager:Option<SessionLockManagerState>,
+    ordinary_notes:Option<OrdinaryNotes>,
+    // Present only between verified optical restore and the one-target
+    // input receipt. Normal locked routing never uses this private queue.
+    ordinary_notes_input:Option<Vec<(String,qemu_ordinary_notes_input::Sample)>>,
     lock_wire_pending:Option<SessionLocker>,
+    lock_wire_optics:bool,
+    lock_wire_optical_commit:bool,
     lock_wire_surface:Option<LockSurface>,
     lock_wire_requested_at:Option<Instant>,
     lock_wire_finished_at:Option<Instant>,
@@ -3868,6 +3893,35 @@ impl CompositorHandler for BridgeState {
             scope.failed=true;
             return;
         }
+        if let Some(notes)=self.ordinary_notes.as_mut().filter(|n|
+            n.role.as_ref().is_some_and(|role|role.wl_surface()==surface)) {
+            let (assignment,mut callbacks)=with_states(surface,|states|{
+                let mut attrs=states.cached_state.get::<SurfaceAttributes>();
+                let attrs=attrs.current();
+                (attrs.buffer.take(),std::mem::take(&mut attrs.frame_callbacks))
+            });
+            if assignment.is_none() && callbacks.is_empty() {return;}
+            if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
+                if !self.lock_input.input_blocked() && notes.pixels.is_none() && callbacks.len()==1 {
+                    let source=with_buffer_contents(&buffer,|ptr,len,meta|{
+                        if (meta.width,meta.height)!=(624,384) {return None;}
+                        melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,meta)
+                            .ok().filter(|source|source.is_opaque())
+                    }).ok().flatten();
+                    if let Some(source)=source {
+                        notes.pixels=Some(Arc::new(source));
+                        notes.frame=Some((buffer,callbacks.pop().unwrap()));
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_OWNED_SHM_READY=true");
+                        let _=std::io::stdout().flush();
+                        return;
+                    }
+                }
+                buffer.release();
+            }
+            // Unexpected replacement would make a retained visual restore stale.
+            self.lock_wire_error=true;
+            return;
+        }
         if let Some(slot)=self.qemu_wake_frame.as_mut() {
             let (assignment,mut callbacks)=with_states(surface,|states|{
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
@@ -3900,16 +3954,26 @@ impl CompositorHandler for BridgeState {
                 states.cached_state.get::<SurfaceAttributes>().current().buffer.take()
             });
             if let Some(BufferAssignment::NewBuffer(buffer))=assignment{
-                let valid=with_buffer_contents(&buffer,|_,_,metadata|{
-                    metadata.width==1280&&metadata.height==800
+                let valid=with_buffer_contents(&buffer,|ptr,len,metadata|{
+                    let exact=metadata.width==1280&&metadata.height==800;
+                    if !exact {return false;}
+                    if !self.lock_wire_optics {return true;}
+                    use melania_native::owned_shm::{copy_bounded_client_shm,AlphaType};
+                    !self.lock_wire_optical_commit &&
+                    copy_bounded_client_shm(ptr,len,metadata).is_ok_and(|pixels|
+                        pixels.alpha==AlphaType::Opaque && pixels.data.iter().all(|byte|*byte==0))
                 }).unwrap_or(false);
                 buffer.release();
                 if valid&&self.lock_wire_pending.is_some()&&!self.lock_wire_error{
                     println!("MELANIA_NATIVE_LOCK_WIRE_CONFIGURED_BUFFER=true");
                     // No protected KMS receipt: dropping SessionLocker
                     // sends finished, NEVER locked. This is a safe refusal.
-                    self.lock_wire_pending.take();
-                    self.lock_wire_finished_at=Some(Instant::now());
+                    if self.lock_wire_optics {
+                        self.lock_wire_optical_commit=true;
+                    } else {
+                        self.lock_wire_pending.take();
+                        self.lock_wire_finished_at=Some(Instant::now());
+                    }
                 }else{self.lock_wire_error=true;}
             }else{self.lock_wire_error=true;}
             return;
@@ -4937,6 +5001,8 @@ impl SessionLockHandler for BridgeState{
     }
     fn lock(&mut self,confirmation:SessionLocker){
         if self.lock_wire_manager.is_none()||self.lock_wire_requested_at.is_some()||
+            self.ordinary_notes.as_ref().is_some_and(|notes|notes.pixels.is_none() ||
+                !notes.role.as_ref().is_some_and(|role|role.wl_surface().is_alive())) ||
             !self.lock_input.request_lock(){
             drop(confirmation);return;
         }
@@ -5081,6 +5147,14 @@ impl XdgShellHandler for BridgeState {
     fn xdg_shell_state(&mut self)->&mut XdgShellState {&mut self.xdg_shell}
     fn new_toplevel(&mut self,top:ToplevelSurface) {
         self.xdg_toplevel_count=self.xdg_toplevel_count.saturating_add(1);
+        if let Some(notes)=self.ordinary_notes.as_mut().filter(|notes|
+            top.wl_surface().client().and_then(|client|
+                client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid)
+            )==Some(notes.pid)) {
+            if notes.role.is_some() {self.lock_wire_error=true;return;}
+            notes.role=Some(top.clone());
+            println!("MELANIA_NATIVE_ORDINARY_NOTES_KERNEL_PEER_BOUND=true");
+        }
         // A window created after GTK4's taskbar has already mapped must
         // inherit the active work area before any Super+arrow operation.
         let inherited_work_area=if self.gtk_layer_mode && self.dynamic_window_mode {
@@ -5640,6 +5714,37 @@ fn bounded_v120(value:Option<f64>)->Option<i32> {
         .map(|v|v.round() as i32)
 }
 
+fn capture_ordinary_notes_input(state:&mut BridgeState,event:&InputEvent<LibinputInputBackend>)->bool {
+    use qemu_ordinary_notes_input::Sample;
+    let (device,sample)=match event{
+        InputEvent::PointerMotionAbsolute{event}=>{
+            let p:Point<f64,Logical>=event.position_transformed((1280,800).into());
+            (InputDevice::id(&event.device()),Sample::Absolute{x:p.x,y:p.y,time:event.time_msec()})
+        },
+        InputEvent::PointerButton{event}=>{
+            let sample=if event.button_code()==0x110 {
+                Sample::Left{down:event.state()==ButtonState::Pressed,time:event.time_msec()}
+            } else {Sample::Unexpected};
+            (InputDevice::id(&event.device()),sample)
+        },
+        InputEvent::Keyboard{event}=>{
+            let sample=if u32::from(event.key_code())==67+8 {
+                Sample::F9{down:event.state()==KeyState::Pressed,time:event.time_msec()}
+            } else {Sample::Unexpected};
+            (InputDevice::id(&event.device()),sample)
+        },
+        InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}=>return false,
+        _=>return true, // no relative movement, wheel, touch or gestures may reach the target
+    };
+    if state.lifecycle.input_registry_mut().event(&device).is_ok() {
+        if let Some(queue)=state.ordinary_notes_input.as_mut() {
+            if queue.len()>=12 {state.lock_wire_error=true;}
+            else {queue.push((device,sample));}
+        }
+    }
+    true
+}
+
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Continue dispatching seat/udev events during shutdown, not user input.
     // No new WM action or pixel request may race the final KMS receipt.
@@ -5677,6 +5782,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Do not process any application input or compositor shortcut while
     // isolated. Keep device registration events flowing for seat cleanup.
     if state.lock_input.input_blocked(){
+        if state.ordinary_notes_input.is_some() && capture_ordinary_notes_input(state,&event) {return;}
         match &event{
             InputEvent::Keyboard{event}=>{
                 if state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok(){
@@ -7383,6 +7489,126 @@ fn probe_qemu_authenticated_wake_input(
     result
 }
 
+// Opt-in ordinary-lock visual restore only. A precise optical echo and
+// KMS readback have already passed. Keep the general lock/input gate
+// closed. Read only the bounded current libinput samples, verify before each
+// delivery, use one retained surface, and remove both focus types on all exits.
+fn probe_qemu_ordinary_restored_notes_input(
+    state:&mut BridgeState,display:&mut Display<BridgeState>,events:&mut calloop::EventLoop<'_,BridgeState>,
+    role:&WlSurface,lease:PresentationToken,live:&dyn Fn()->bool,
+    verify:&dyn Fn()->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    use qemu_ordinary_notes_input::{Action,Sample,Scope};
+    let keyboard=state.seat.get_keyboard().ok_or("missing Notes scoped keyboard")?;
+    let pointer=state.seat.get_pointer().ok_or("missing Notes scoped pointer")?;
+    let require=|state:&BridgeState|->Result<(),Box<dyn Error>> {
+        verify()?;
+        if !live() || !role.is_alive() || state.lock_wire_error || !state.lock_input.input_blocked() ||
+            state.focused.as_ref().is_some_and(|target|target!=role) ||
+            state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+            state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+            return Err("scoped Notes input lost exact owner, focus or fresh KMS front".into());
+        }
+        Ok(())
+    };
+    require(state)?;
+    if state.ordinary_notes_input.is_some() || state.focused.is_some() {
+        return Err("scoped Notes input requires no preexisting focus or queue".into());
+    }
+    state.ordinary_notes_input=Some(Vec::new());
+    let result=(||->Result<(),Box<dyn Error>>{
+        let mut scope=Scope::new();
+        let mut pointer_device=None;
+        let mut keyboard_device=None;
+        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_READY=true");
+        std::io::stdout().flush()?;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        while Instant::now()<deadline {
+            events.dispatch(Some(Duration::from_millis(12)),state)?;
+            display.dispatch_clients(state)?;
+            require(state)?;
+            for (device,sample) in std::mem::take(state.ordinary_notes_input.as_mut().ok_or("lost scoped sample queue")?) {
+                require(state)?;
+                let expected=match sample{
+                    Sample::Absolute{..}|Sample::Left{..}=>&mut pointer_device,
+                    Sample::F9{..}=>&mut keyboard_device,
+                    Sample::Unexpected=>return Err("unexpected physical input in scoped Notes fixture".into()),
+                };
+                if expected.get_or_insert(device.clone())!=&device {
+                    return Err("scoped Notes input changed registered hardware source".into());
+                }
+                let at=format!("{:?}",scope.phase());
+                match scope.step(sample).ok_or_else(||format!("Notes scoped input rejected {sample:?} at {at}"))? {
+                    Action::NoDelivery=>{},
+                    Action::OutsidePoint{x,y}=>{
+                        if state.focused.is_some() {return Err("out-of-window motion established Notes focus".into());}
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_POINT=x:{x:.1} y:{y:.1}");
+                        std::io::stdout().flush()?;
+                    },
+                    Action::OutsideClickComplete=>{
+                        if state.focused.is_some() {return Err("outside left release established Notes focus".into());}
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_CLICK_DROPPED=2");
+                        std::io::stdout().flush()?;
+                    },
+                    Action::NegativeComplete=>{
+                        if state.focused.is_some() {return Err("out-of-window Notes input established focus".into());}
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_DROPPED=2,2");
+                        std::io::stdout().flush()?;
+                    },
+                    Action::Point{x,y,time}=>{
+                        let point:Point<f64,Logical>=(x,y).into();
+                        let origin:Point<f64,Logical>=(328.0,208.0).into();
+                        pointer.motion(state,Some((role.clone(),origin)),&MotionEvent{
+                            location:point,serial:SERIAL_COUNTER.next_serial(),time,
+                        });
+                        pointer.frame(state);
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_CENTER_POINT=x:{x:.1} y:{y:.1}");
+                        std::io::stdout().flush()?;
+                    },
+                    Action::Left{down,time}=>{
+                        if down {
+                            keyboard.set_focus(state,Some(NativeKeyboardTarget::Wayland(role.clone())),
+                                SERIAL_COUNTER.next_serial());
+                            state.focused=Some(role.clone());
+                        }
+                        if state.focused.as_ref()!=Some(role) {return Err("Notes click lost exact focus".into());}
+                        pointer.button(state,&ButtonEvent{
+                            button:0x110,state:if down {ButtonState::Pressed} else {ButtonState::Released},
+                            serial:SERIAL_COUNTER.next_serial(),time,
+                        });
+                        pointer.frame(state);
+                        if !down {
+                            display.flush_clients()?;
+                            println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_CLICK_DELIVERED=2");
+                            std::io::stdout().flush()?;
+                        }
+                    },
+                    Action::F9{down,time}=>{
+                        if state.focused.as_ref()!=Some(role) {return Err("Notes F9 lost exact focus".into());}
+                        keyboard.input::<(),_>(state,(67u32+8).into(),if down {KeyState::Pressed} else {KeyState::Released},
+                            SERIAL_COUNTER.next_serial(),time,|_,_,_|FilterResult::Forward);
+                    },
+                }
+                display.flush_clients()?;
+            }
+            if scope.done() {
+                require(state)?;
+                println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_KMS_INPUT=2,2 original=true");
+                return Ok(());
+            }
+        }
+        Err("no complete fresh virtual hardware input for original Notes window".into())
+    })();
+    state.ordinary_notes_input=None;
+    revoke_wayland_input_for_lost_seat(state);
+    display.flush_clients()?;
+    result?;
+    require(state)?;
+    if state.focused.is_some() {return Err("scoped Notes focus stayed open".into());}
+    println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_REVOKED=true");
+    Ok(())
+}
+
 fn probe_qemu_authenticated_wake_redraw(
     state:&mut BridgeState,display:&mut Display<BridgeState>,role:WlSurface,
     retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,
@@ -7607,6 +7833,38 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .and_then(|v|v.parse::<u32>().ok()).filter(|pid|*pid>1)
             .ok_or("lock wire probe requires trusted locker PID")?)
     }else{None};
+    let lock_wire_optics=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_OPTICS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if trusted_lock_pid.is_some() &&
+            std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("ordinary lock optics requires its private QEMU trusted locker".into()),
+    };
+    let lock_wire_held=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_HELD").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_optics=>true,
+        _=>return Err("held black lock requires the isolated role optics gate".into()),
+    };
+    let lock_wire_pam=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PAM").as_deref() {
+        Err(std::env::VarError::NotPresent) if std::env::var_os("MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD").is_none()=>false,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_held &&
+            std::env::var_os("MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD").is_some() &&
+            unsafe{libc::getuid()}!=0=>true,
+        _=>return Err("ordinary PAM requires the isolated nonroot held-black fixture".into()),
+    };
+    let ordinary_notes=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok(raw) if lock_wire_pam => {
+            let pid=raw.parse::<u32>().ok().filter(|pid|*pid>1 && Some(*pid)!=trusted_lock_pid)
+                .ok_or("invalid ordinary Notes peer")?;
+            Some(OrdinaryNotes{pid,role:None,pixels:None,frame:None})
+        }
+        _=>return Err("Notes restore requires the disposable ordinary PAM lane".into()),
+    };
+    let ordinary_notes_scoped_input=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_INPUT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if ordinary_notes.is_some() && lock_wire_pam=>true,
+        _=>return Err("scoped Notes input requires isolated PAM + original app restore".into()),
+    };
     let lock_wire_manager=trusted_lock_pid.map(|pid|
         SessionLockManagerState::new::<BridgeState,_>(&handle,move|client|{
             client.get_data::<BridgeClientState>().is_some_and(|data|data.kernel_peer_pid==Some(pid))
@@ -7819,7 +8077,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
         lock_input:Default::default(),blocked_keys:0,blocked_buttons:0,
-        lock_wire_manager,lock_wire_pending:None,lock_wire_surface:None,
+        lock_wire_manager,ordinary_notes,ordinary_notes_input:None,lock_wire_pending:None,lock_wire_surface:None,
+        lock_wire_optics,lock_wire_optical_commit:false,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
         delivered_scroll_frames:0,
@@ -9351,6 +9610,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             }
             handle.insert_client(stream,Arc::new(BridgeClientState{
                 kernel_peer_pid,
+                lock_held_disconnected:(lock_wire_held && kernel_peer_pid.is_some() && kernel_peer_pid==trusted_lock_pid)
+                    .then(||Arc::new(AtomicBool::new(false))),
                 ime_guest_lifecycle:ime_guest_lifecycle.as_ref()
                     .map(|tracker|(Arc::clone(tracker),trusted_ime_socket)),
                 ..BridgeClientState::default()
@@ -9362,12 +9623,267 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.persistent_stop_pending() {break;}
         if trusted_lock_pid.is_some(){
             if state.lock_wire_error{return Err("invalid lock wire request or buffer".into());}
+            if state.lock_wire_optics && state.lock_wire_optical_commit &&
+                state.lock_wire_pending.is_some() {
+                let pending=state.lock_wire_pending.as_ref().ok_or("missing optical role")?;
+                let role=state.lock_wire_surface.as_ref().ok_or("missing optical role surface")?;
+                let client=pending.ext_session_lock().client().ok_or("optical locker disappeared")?;
+                let peer=client.id();
+                let lock_resource=pending.ext_session_lock().clone();
+                let disconnected=client.get_data::<BridgeClientState>()
+                    .and_then(|d|d.lock_held_disconnected.clone());
+                if !role.wl_surface().client().is_some_and(|client|client.id()==peer) ||
+                    !state.lock_input.input_blocked() || integrated_drm.is_some() {
+                    return Err("ordinary lock optics requires a pinned isolated role".into());
+                }
+                let deadline=state.lock_wire_requested_at
+                    .and_then(|at|at.checked_add(Duration::from_secs(8)))
+                    .ok_or("missing ordinary lock optics deadline")?;
+                if Instant::now()>=deadline {return Err("ordinary lock optics expired before scanout".into());}
+                let path=state.gpu_watch.single_primary_card()
+                    .map_err(|error|format!("ordinary lock DRM card: {error:?}"))?;
+                let mut owner=OwnedSeatCard::acquire(&mut session,path,None)?;
+                let still_active=||session.is_active() && owner.verify_identity().is_ok();
+                let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                    .ok_or("lock optics lacks its original presentation token")?;
+                let requested=state.lock_wire_requested_at.ok_or("missing lock request")?;
+                let mut gate=None;
+                let mut visible_nonce=None;
+                let mut restore_plan:Option<(qemu_ordinary_lock_pam::DesktopStage<PresentationToken,_>,Vec<[u8;16]>)>=None;
+                let auth_staged=std::cell::Cell::new(false);
+                let notes=state.ordinary_notes.as_ref().and_then(|slot|slot.pixels.clone());
+                let notes_role=state.ordinary_notes.as_ref().and_then(|slot|slot.role.clone());
+                let notes_live=|| notes_role.as_ref().is_none_or(|role|
+                    role.alive() && role.wl_surface().is_alive());
+                if !notes_live() || state.ordinary_notes.is_some()!=notes.is_some() {
+                    return Err("ordinary Notes restore lost its exact live client pixels".into());
+                }
+                let result=qemu_ordinary_lock_role_optics::observe(owner.duplicate_live_fd()?,
+                    &still_active,deadline,notes.as_deref(),&auth_staged,|front,verify,nonce,echo|{
+                        if !lock_wire_held {return Ok(());}
+                        use qemu_ordinary_lock_gate::{Front,OrdinaryLock};
+                        use qemu_ordinary_lock_role_optics::{exchange,fresh_nonce};
+                        let disconnected=disconnected.as_ref().ok_or("missing exact locker disconnect watcher")?;
+                        let exact=[Front{connector:front.connector,encoder:front.encoder,
+                            crtc:front.crtc,fb:front.fb,timing:(front.mode,front.position)}];
+                        if front.restored_desktop {
+                            let (mut staged,challenged):(_,Vec<[u8;16]>)=
+                                restore_plan.take().ok_or("missing bound ordinary desktop stage")?;
+                            events.dispatch(Some(Duration::ZERO),&mut state)?;
+                            display.dispatch_clients(&mut state)?;
+                            verify()?;
+                            let flip=front.flip.ok_or("missing real Notes flip receipt")?;
+                            if !notes_live() || state.lock_wire_error || !state.lock_input.input_blocked() ||
+                                state.focused.is_some() || state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) ||
+                                !staged.verify_fresh_front(lease,exact[0],flip) {
+                                return Err("fresh Notes front did not satisfy protected desktop stage".into());
+                            }
+                            println!("MELANIA_NATIVE_ORDINARY_NOTES_KMS_FRONT_VERIFIED flip={flip} fb={}",front.fb);
+                            let stage_nonce=fresh_nonce(&challenged)?;
+                            exchange(front,"restored",stage_nonce,Instant::now()+Duration::from_secs(5),verify)?;
+                            events.dispatch(Some(Duration::ZERO),&mut state)?;
+                            display.dispatch_clients(&mut state)?;
+                            verify()?;
+                            if !notes_live() || state.lock_wire_error || !state.lock_input.input_blocked() ||
+                                state.focused.is_some() || state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                return Err("restored Notes lost original protected client after optical check".into());
+                            }
+                            if ordinary_notes_scoped_input {
+                                let target=notes_role.as_ref().ok_or("missing original Notes target")?.wl_surface();
+                                probe_qemu_ordinary_restored_notes_input(&mut state,&mut display,&mut events,
+                                    target,lease,&notes_live,verify)?;
+                                let mut seen=challenged;
+                                seen.push(stage_nonce);
+                                let input_nonce=fresh_nonce(&seen)?;
+                                exchange(front,"notes-input",input_nonce,Instant::now()+Duration::from_secs(5),verify)?;
+                                events.dispatch(Some(Duration::ZERO),&mut state)?;
+                                display.dispatch_clients(&mut state)?;
+                                verify()?;
+                                if !notes_live() || state.lock_wire_error || !state.lock_input.input_blocked() ||
+                                    state.ordinary_notes_input.is_some() || state.focused.is_some() ||
+                                    state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                    state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                    return Err("scoped Notes proof reopened general input".into());
+                                }
+                            }
+                            println!("MELANIA_NATIVE_ORDINARY_NOTES_RESTORED_INPUT_CLOSED=true");
+                            println!("MELANIA_NATIVE_SESSION_READY=false");
+                            println!("MELANIA_NATIVE_ORDINARY_LOCK_HELD_PASS=true");
+                            std::io::stdout().flush()?;
+                            return Ok(());
+                        }
+                        if !front.black {
+                            if echo.is_some() {
+                                if let Some(slot)=state.ordinary_notes.as_mut() {
+                                    if !notes_live() {return Err("original Notes client died before its frame ACK".into());}
+                                    let (buffer,callback)=slot.frame.take().ok_or("missing owned real Notes frame callback")?;
+                                    buffer.release();
+                                    callback.done(0);
+                                    display.flush_clients()?;
+                                    println!("MELANIA_NATIVE_ORDINARY_NOTES_INITIAL_REAL_KMS_FRONT={}",front.fb);
+                                }
+                                gate=OrdinaryLock::begin(lease,peer.clone(),&exact,requested);
+                                visible_nonce=Some(nonce);
+                            }
+                            return Ok(());
+                        }
+                        let gate=gate.as_mut().ok_or("held lock lacks visible epoch")?;
+                        if echo.is_none() {
+                            if !gate.record_black(lease,Instant::now(),front.previous_fb,exact[0]) ||
+                               !gate.arm_capture(lease,Instant::now(),&exact,nonce) {
+                                return Err("held lock rejected black receipt".into());
+                            }
+                            return Ok(());
+                        }
+                        let visible_nonce=visible_nonce.ok_or("held lock lacks visible challenge")?;
+                        // Drain pending requests/seat events before publishing, then confirm
+                        // the original Seat epoch, exact live role and actual current FB.
+                        events.dispatch(Some(Duration::ZERO),&mut state)?;
+                        display.dispatch_clients(&mut state)?;
+                        verify()?;
+                        if state.lock_wire_error || disconnected.load(Ordering::Acquire) ||
+                            !lock_resource.is_alive() ||
+                            !state.lock_wire_surface.as_ref().is_some_and(|r|r.wl_surface().is_alive() &&
+                                r.wl_surface().client().is_some_and(|owner|owner.id()==peer)) ||
+                            state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) ||
+                            !state.lock_input.input_blocked() || state.focused.is_some() {
+                            return Err("held lock lost exact role, seat, or input isolation before publication".into());
+                        }
+                        let locker=state.lock_wire_pending.take().ok_or("missing wire lock at publication")?;
+                        let mut published=false;
+                        if !gate.confirm(lease,Instant::now(),&peer,&exact,echo.ok_or("missing verified echo")?,||{
+                            if state.lock_input.confirm_outputs_covered(true,true) {
+                                locker.lock();
+                                published=true;
+                            }
+                        }) || !published {
+                            return Err("held lock rejected gated publication".into());
+                        }
+                        // Beyond publication DO NOT unwind into Restore or release the
+                        // FB/seat in this VM. The host powers off this disposable guest
+                        // after independent capture. Faults park the same owned FB,
+                        // leave input fail-closed and ask the host watchdog to stop.
+                        let held=(||->Result<(),Box<dyn Error>>{
+                            use melania_native::session_lock::LockPhase;
+                            println!("MELANIA_NATIVE_ORDINARY_LOCK_HELD_PUBLISHED=true");
+                            display.flush_clients()?;
+                            let mut step=||->Result<(),Box<dyn Error>>{
+                                events.dispatch(Some(Duration::from_millis(12)),&mut state)?;
+                                display.dispatch_clients(&mut state)?;
+                                display.flush_clients()?;
+                                verify()?;
+                                if state.lock_wire_error || state.lock_input.phase()!=LockPhase::Locked ||
+                                    !state.lock_input.input_blocked() || state.focused.is_some() ||
+                                    state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                    state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                    return Err("held lock lost seat, phase or input isolation".into());
+                                }
+                                Ok(())
+                            };
+                            let death_by=Instant::now()+Duration::from_secs(5);
+                            while !disconnected.load(Ordering::Acquire) {
+                                if Instant::now()>=death_by {return Err("exact locker did not disconnect".into());}
+                                step()?;
+                            }
+                            step()?;
+                            if lock_resource.is_alive() ||
+                                !gate.locker_died(lease,&peer,&exact) || !gate.post_death_coverage(lease,&exact) {
+                                return Err("locker-death transition rejected".into());
+                            }
+                            println!("MELANIA_NATIVE_ORDINARY_LOCK_HELD_EXACT_DISCONNECT=true");
+                            let death_nonce=fresh_nonce(&[visible_nonce,nonce])?;
+                            exchange(front,"dead",death_nonce,Instant::now()+Duration::from_secs(5),verify)?;
+                            step()?;
+                            drop(step);
+                            if state.blocked_keys!=0 || state.blocked_buttons!=0 {
+                                return Err("unexpected input before injection gate".into());
+                            }
+                            println!("MELANIA_NATIVE_ORDINARY_LOCK_HELD_INPUT_ARMED=true");
+                            let until=Instant::now()+Duration::from_secs(5);
+                            loop {
+                                events.dispatch(Some(Duration::from_millis(12)),&mut state)?;
+                                display.dispatch_clients(&mut state)?;
+                                display.flush_clients()?;
+                                verify()?;
+                                if state.lock_wire_error || state.lock_input.phase()!=LockPhase::Locked ||
+                                    !state.lock_input.input_blocked() || state.focused.is_some() ||
+                                    state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                    state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) ||
+                                    !gate.post_death_coverage(lease,&exact) {
+                                    return Err("held lock input isolation failed".into());
+                                }
+                                if state.blocked_keys==2 && state.blocked_buttons==2 {break;}
+                                if Instant::now()>=until || state.blocked_keys>2 || state.blocked_buttons>2 {
+                                    return Err("guest did not block exactly the two key and two button transitions".into());
+                                }
+                            }
+                            println!("MELANIA_NATIVE_ORDINARY_LOCK_HELD_INPUT_DROPPED=2,2 forwarded=0,0");
+                            let after_nonce=fresh_nonce(&[visible_nonce,nonce,death_nonce])?;
+                            exchange(front,"input",after_nonce,Instant::now()+Duration::from_secs(5),verify)?;
+                            verify()?;
+                            if lock_wire_pam {
+                                let mut current=||->Result<(),Box<dyn Error>>{
+                                    events.dispatch(Some(Duration::ZERO),&mut state)?;
+                                    display.dispatch_clients(&mut state)?;
+                                    display.flush_clients()?;
+                                    verify()?;
+                                    if state.lock_wire_error || state.lock_input.phase()!=LockPhase::Locked ||
+                                        !state.lock_input.input_blocked() || state.focused.is_some() ||
+                                        state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                        state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) ||
+                                        !gate.post_death_coverage(lease,&exact) || !notes_live() {
+                                        return Err("ordinary PAM lost exact black/input/seat scope".into());
+                                    }
+                                    Ok(())
+                                };
+                                let mut challenged=vec![visible_nonce,nonce,death_nonce,after_nonce];
+                                let mut staged=qemu_ordinary_lock_pam::prove(lease,exact[0],
+                                    front.desktop_candidate.unwrap_or(front.previous_fb),&mut current,|phase|{
+                                    let auth_nonce=fresh_nonce(&challenged)?;
+                                    exchange(front,phase,auth_nonce,Instant::now()+Duration::from_secs(5),verify)?;
+                                    challenged.push(auth_nonce);
+                                    Ok(())
+                                })?;
+                                current()?;
+                                if notes.is_some() {
+                                    if !notes_live() || front.desktop_candidate.is_none() ||
+                                       !staged.arm_next_flip(lease,exact[0],front.flip.ok_or("black front lacks routed flip")?) {
+                                        return Err("ordinary Notes restore could not arm its fresh candidate".into());
+                                    }
+                                    restore_plan=Some((staged,challenged));
+                                    auth_staged.set(true);
+                                    return Ok(());
+                                }
+                            }
+                            println!("MELANIA_NATIVE_SESSION_READY=false");
+                            println!("MELANIA_NATIVE_ORDINARY_LOCK_HELD_PASS=true");
+                            std::io::stdout().flush()?;
+                            Ok(())
+                        })();
+                        if let Err(error)=held {
+                            eprintln!("MELANIA_NATIVE_ORDINARY_LOCK_HELD_FAIL={error}");
+                        }
+                        if auth_staged.get() {return Ok(());}
+                        gate.invalidate();
+                        loop {std::thread::park();}
+                    });
+                owner.release()?;
+                result?;
+                // This slice does not yet retain scanout after owner death.
+                // Keep refusal/input isolation, even after hardware evidence.
+                state.lock_wire_pending.take();
+                state.lock_wire_finished_at=Some(Instant::now());
+                println!("MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_REFUSES_LOCKED=true");
+                display.flush_clients()?;
+            }
             if state.lock_wire_pending.is_some()&&state.lock_wire_requested_at.is_some_and(|t|t.elapsed()>=Duration::from_secs(8)){
                 state.lock_wire_pending.take();display.flush_clients()?;
                 return Err("lock wire configure/commit deadline exceeded".into());
             }
             if state.lock_wire_finished_at.is_some_and(|t|t.elapsed()>=Duration::from_secs(3)){
-                println!("MELANIA_NATIVE_LOCK_WIRE_REFUSED_NO_SCANOUT=true");
+                if !state.lock_wire_optics {println!("MELANIA_NATIVE_LOCK_WIRE_REFUSED_NO_SCANOUT=true");}
                 println!("MELANIA_NATIVE_SESSION_READY=false");
                 return Ok(());
             }
