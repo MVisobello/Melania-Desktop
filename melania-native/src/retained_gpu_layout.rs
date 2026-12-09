@@ -195,6 +195,104 @@ pub(crate) fn stage_horizontal_oriented_mode_layout_anchored(
     Ok((mappings,candidate,GpuViewport::new(new_edge,height)?))
 }
 
+/// Prospective boot and software-half-turn trial for the fixed 100% QEMU
+/// pre-detach fixture. Pure geometry only: the worker must separately prove
+/// disposable QEMU/DMI, dedicated tty1, live DRM master and exact Virtual-1/2
+/// connector/full KMS modes before passing those original connector IDs.
+/// No launcher, runtime selection, display publication, or detach is wired.
+pub(crate) struct QemuShiftedPreDetachLayouts {
+    pub boot:crate::output_scale::ScaledDesktopLayout,
+    pub trial:crate::output_scale::ScaledDesktopLayout,
+    pub viewport:GpuViewport,
+}
+
+pub(crate) fn stage_qemu_shifted_pre_detach_layouts(
+    acquired:&crate::output_scale::ScaledDesktopLayout,
+    virtual_pair:[u32;2],
+    exact_modes:[(u32,crate::outputs::ExactModeKey);2],
+)->Result<QemuShiftedPreDetachLayouts,&'static str> {
+    use crate::native_mode_preview::OutputOrientation::{Degrees180,Normal};
+    use crate::output_scale::{ScaledDesktopLayout,ScanoutProjection,ScaledOutput};
+    use crate::outputs::ExactModeKey;
+    let [left,right]=virtual_pair;
+    if left==0 || right==0 || left==right || acquired.projections().len()!=2 {
+        return Err("translated boot requires the exact original Virtual-1/2 pair");
+    }
+    let stock=|id,x,w,h,hz|->Result<(ScaledOutput,ExactModeKey),&'static str>{
+        let p=acquired.projections().iter().find(|p|p.native_head().id==id)
+            .ok_or("translated boot connector is not active")?;
+        let head=p.native_head();
+        if p.orientation()!=Normal ||
+            (head.logical_x,head.logical_y,head.physical_width,head.physical_height,head.scale.numerator())
+                !=(x,0,u32::from(w),u32::from(h),120) {
+            return Err("translated boot is not the fixed stock unrotated output geometry");
+        }
+        let mut keys=exact_modes.iter().filter(|(connector,_)|*connector==id);
+        let mode=ExactModeKey{width:w,height:h,refresh_millihz:hz};
+        if keys.next()!=Some(&(id,mode)) || keys.next().is_some() {
+            return Err("translated boot no longer has the exact physical mode");
+        }
+        Ok((head,mode))
+    };
+    let (a,mode_a)=stock(left,0,1280,800,74994)?;
+    let (b,mode_b)=stock(right,1280,1024,768,60004)?;
+    let project=|head,logical_x|ScanoutProjection::new(ScaledOutput{logical_x,..head},Normal)
+        .ok_or("invalid translated initial projection");
+    let mut translated=ScaledDesktopLayout::default();
+    translated.reconfigure_projected(vec![project(a,64)?,project(b,1344)?])
+        .map_err(|_|"invalid translated boot layout")?;
+    let (_,boot,viewport)=stage_horizontal_oriented_mode_layout_anchored(
+        &translated,&[(left,mode_a,Normal),(right,mode_b,Normal)],HorizontalPreviewAnchor::Translated64)?;
+    let (_,trial,trial_viewport)=stage_horizontal_oriented_mode_layout_anchored(
+        &boot,&[(left,mode_a,Normal),(right,mode_b,Degrees180)],HorizontalPreviewAnchor::Translated64)?;
+    if boot.projections()!=translated.projections() || viewport.size()!=(2368,768) || viewport!=trial_viewport {
+        return Err("translated trial must retain the exact verified boot geometry and viewport");
+    }
+    Ok(QemuShiftedPreDetachLayouts{boot,trial,viewport})
+}
+
+#[test]
+fn translated_pre_detach_prospect_preserves_stock_timing_and_only_turns_named_right() {
+    use crate::{native_mode_preview::OutputOrientation::{Degrees180,Normal},
+        output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput,ScanoutProjection},
+        outputs::ExactModeKey};
+    let left=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+        scale:OutputScale120::new(120).unwrap()};
+    let right=ScaledOutput{id:43,logical_x:1280,physical_width:1024,physical_height:768,..left};
+    let modes=[(36,ExactModeKey{width:1280,height:800,refresh_millihz:74994}),
+        (43,ExactModeKey{width:1024,height:768,refresh_millihz:60004})];
+    let mut stock=ScaledDesktopLayout::default();
+    stock.reconfigure_projected(vec![ScanoutProjection::new(left,Normal).unwrap(),
+        ScanoutProjection::new(right,Normal).unwrap()]).unwrap();
+    let plan=stage_qemu_shifted_pre_detach_layouts(&stock,[36,43],modes).unwrap();
+    assert_eq!(plan.viewport.size(),(2368,768));
+    assert_eq!(stock.projections()[0].native_head(),left);
+    assert_eq!(stock.projections()[1].native_head(),right);
+    let boot=&plan.boot.projections();
+    let trial=&plan.trial.projections();
+    assert_eq!(boot[0].native_head(),ScaledOutput{logical_x:64,..left});
+    assert_eq!(boot[1].native_head(),ScaledOutput{logical_x:1344,..right});
+    assert_eq!(trial[0],boot[0]);
+    assert_eq!(trial[1].native_head(),boot[1].native_head());
+    assert_eq!(trial[1].orientation(),Degrees180);
+    let (_,restored,viewport)=stage_horizontal_oriented_mode_layout_anchored(&plan.trial,
+        &[(36,modes[0].1,Normal),(43,modes[1].1,Normal)],HorizontalPreviewAnchor::Translated64).unwrap();
+    assert_eq!(restored.projections(),*boot);
+    assert_eq!(viewport,plan.viewport);
+    assert!(stage_qemu_shifted_pre_detach_layouts(&stock,[43,36],modes).is_err());
+    assert!(stage_qemu_shifted_pre_detach_layouts(&stock,[36,44],modes).is_err());
+    assert!(stage_qemu_shifted_pre_detach_layouts(&stock,[36,43],[modes[0],modes[0]]).is_err());
+    assert!(stage_qemu_shifted_pre_detach_layouts(&stock,[36,43],
+        [modes[0],(43,ExactModeKey{refresh_millihz:60000,..modes[1].1})]).is_err());
+    let mut foreign=ScaledDesktopLayout::default();
+    for other in [ScanoutProjection::new(ScaledOutput{logical_x:1281,..right},Normal).unwrap(),
+        ScanoutProjection::new(ScaledOutput{scale:OutputScale120::new(180).unwrap(),..right},Normal).unwrap(),
+        ScanoutProjection::new(right,Degrees180).unwrap()] {
+        foreign.reconfigure_projected(vec![ScanoutProjection::new(left,Normal).unwrap(),other]).unwrap();
+        assert!(stage_qemu_shifted_pre_detach_layouts(&foreign,[36,43],modes).is_err());
+    }
+}
+
 impl GpuRect {
     fn contains(self,x:f64,y:f64)->bool {
         x>=f64::from(self.x) && y>=f64::from(self.y) &&
