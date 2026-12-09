@@ -1,0 +1,36 @@
+name: Melania scoped wake clipboard client probe
+on:
+  push:
+    branches:
+      - 'probe/x11-s3-clipboard/**'
+permissions:
+  contents: read
+jobs:
+  clipboard-client-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile normal and opt-in GTK payloads and check evidence contract
+        run: |
+          set -euxo pipefail
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libx11-dev xvfb xauth xdotool
+          mkdir -p reports/x11-wake-clipboard
+          git rev-parse HEAD > reports/x11-wake-clipboard/checkout-sha.txt
+          cc -O2 -Wall -Wextra -Werror -std=c11 scripts/melania-qemu-clipboard-gtk.c \
+            -o /tmp/melania-gtk-normal $(pkg-config --cflags --libs gtk4)
+          cc -O2 -Wall -Wextra -Werror -std=c11 -DMELANIA_QEMU_X11_SLEEP_TEST \
+            scripts/melania-qemu-clipboard-gtk.c -o /tmp/melania-gtk-sleep \
+            $(pkg-config --cflags --libs gtk4 x11)
+          python3 -m unittest discover -s tests -p test_qemu_x11_wake_clipboard.py
+          xvfb-run -a bash scripts/test-qemu-x11-wake-clipboard-client.sh \
+            /tmp/melania-gtk-sleep /tmp/melania-gtk-normal reports/x11-wake-clipboard
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isolated-x11-wake-clipboard-client-fixture
+          path: reports/x11-wake-clipboard/
+          if-no-files-found: warn
