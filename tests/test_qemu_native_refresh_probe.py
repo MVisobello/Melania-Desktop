@@ -48,6 +48,49 @@ class RefreshObservation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "current CRTC"):
             probe.select([self.preferred, self.dmt], changed, 60004)
 
+    def test_dual_inventory_requires_independent_stable_routes(self):
+        left = dict(connector=36, encoder=37, crtc=35, framebuffer=39, refresh_millihz=74994)
+        right = dict(connector=43, encoder=42, crtc=41, framebuffer=44, refresh_millihz=60004)
+        self.assertEqual(probe.stable_dual((left, right), (left, right)), (left, right))
+        for field in ("connector", "encoder", "crtc", "framebuffer"):
+            aliased = dict(right, **{field:left[field]})
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                probe.stable_dual((left, aliased), (left, aliased))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            probe.stable_dual((left, right), (left, dict(right, framebuffer=45)))
+
+    def test_dual_secondary_proper_absence_is_not_an_observer_error(self):
+        absent = probe.select_right([self.dmt], self.dmt, 60004)
+        self.assertEqual(absent["result"], "absent_exact_pair")
+        self.assertEqual(list(absent["offered"]), [60004])
+        present = probe.select_right([self.dmt, self.preferred], self.dmt, 60004)
+        self.assertEqual(present["result"], "eligible_exact_pair")
+        self.assertEqual(set(present["offered"]), {74993,60004})
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            probe.select_right([self.dmt, self.preferred, self.preferred], self.dmt, 60004)
+        with self.assertRaisesRegex(ValueError, "current full timing"):
+            probe.select_right([self.preferred], self.dmt, 60004)
+
+    def test_dual_primary_timing_is_not_replaced_by_a_resolution_label(self):
+        left = row(107300, 1600, 1638, 1728, 804, 808, 828)
+        left.hdisplay, left.vdisplay = 1280, 800
+        rate = probe.timing(left, (1280,800))
+        self.assertEqual(probe.select_left([left], left, rate), {rate:probe.fingerprint(left)})
+        with self.assertRaisesRegex(ValueError, "boot timing"):
+            probe.select_left([left], left, rate - 1)
+        with self.assertRaisesRegex(ValueError, "uniquely advertised"):
+            probe.select_left([left, left], left, rate)
+
+    def test_dual_probe_has_an_independent_opt_in(self):
+        env = dict(os.environ)
+        env.pop(probe.DUAL_OPT_IN, None)
+        env[probe.OPT_IN] = "YES_DISPOSABLE_QEMU"
+        result = subprocess.run([sys.executable, SCRIPT, "--dual-secondary-capability"],
+                                env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("explicit stock dual-head inventory opt-in required", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_refuses_unrequested_execution_before_touching_drm(self):
         env = dict(os.environ)
         env.pop(probe.OPT_IN, None)

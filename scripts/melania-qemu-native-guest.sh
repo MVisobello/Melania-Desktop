@@ -1969,6 +1969,10 @@ run_gtk_display_probe() (
 )
 
 run_native_xdg_multihead_shm_probe() (
+  local inventory="${12:-no}"
+  if [[ "$inventory" != no && "$inventory" != YES_DISPOSABLE_QEMU ]]; then
+    fatal 'invalid_explicit_dual_refresh_inventory_scope'
+  fi
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
@@ -2133,7 +2137,7 @@ run_native_xdg_multihead_shm_probe() (
     server_environment+=(MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
     client_environment+=(MELANIA_QEMU_EXPECT_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
   fi
-  if [[ "$mixed" == 0 || "$half_settlement" != no || "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$inventory" == no && ( "$mixed" == 0 || "$half_settlement" != no || "$survivor" == YES_DISPOSABLE_QEMU ) ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
     if [[ "$idle" != YES_DISPOSABLE_QEMU ]]; then
@@ -2175,6 +2179,25 @@ run_native_xdg_multihead_shm_probe() (
     sleep .05
   done
   [[ -n "$socket" ]] || fatal 'native_xdg_multihead_wayland_socket_missing'
+  if [[ "$inventory" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "$#" == 12 && "$mixed" == 0 && "$manual" == 0 && "$driver" == ipc &&
+       "$idle" == no && "$black_boot" == no && "$bound_absolute" == no && "$unplug" == no &&
+       "$rotated" == no && "$portrait" == no && "$late" == no && "$side" == primary ]] ||
+      fatal 'dual_refresh_inventory_disallows_other_scenarios'
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$dir/server.log")" == 1 ]] ||
+      fatal 'dual_refresh_inventory_missing_two_kernel_fronts'
+    report 'MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true'
+    MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+      MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
+      python3 /mnt/melania-native/qemu-native-refresh-probe.py --dual-secondary-capability ||
+        fatal 'dual_refresh_inventory_observer_failed'
+    kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
+    server_pid=''
+    if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_SELECTION|LIVE_MODE_REQUEST_ACCEPTED|LIVE_MODE_CANDIDATE_CRTCS)' "$dir/server.log"; then
+      fatal 'dual_refresh_inventory_must_not_submit_a_display_choice'
+    fi
+    return 0
+  fi
   if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
     awk '
       /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+ generation=1$/ {
@@ -2943,6 +2966,20 @@ run_dual_output_probe() (
   [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
       "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'dual_output_guest_connected_inactive_baseline_missing'
+  if [[ "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]]; then
+    run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+    printf '%s\n' detect > "$second/status" || fatal 'dual_refresh_inventory_disconnect_restore_failed'
+    for _ in $(seq 1 50); do
+      [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] && break
+      sleep .1
+    done
+    [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+       "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+      fatal 'dual_refresh_inventory_console_not_restored'
+    restored=1
+    report 'MELANIA_QEMU_DUAL_REFRESH_INVENTORY_COMPLETE=true'
+    return 0
+  fi
   # First, have a read-only libseat owner observe a real kernel connector
   # transition. Its lease must close before reconnect and the KMS proof.
   local observer watcher observer_status=0 watcher_status=0

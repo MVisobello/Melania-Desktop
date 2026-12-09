@@ -15,6 +15,7 @@ U, H, I = C.c_uint32, C.c_uint16, C.c_int
 BASELINE, TRIAL = 74993, 60004
 EXPECTED_CLOCK_TOTALS = {BASELINE: (82290, 1382, 794), TRIAL: (65000, 1344, 806)}
 OPT_IN = "MELANIA_QEMU_NATIVE_REFRESH_PROBE"
+DUAL_OPT_IN = "MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY"
 
 
 class Mode(C.Structure):
@@ -54,13 +55,13 @@ def fingerprint(mode):
     return {name: getattr(mode, name) for name in names}
 
 
-def timing(mode):
-    if (mode.hdisplay, mode.vdisplay) != (1024, 768):
+def timing(mode, dimensions=(1024, 768)):
+    if (mode.hdisplay, mode.vdisplay) != dimensions:
         raise ValueError("unexpected physical mode size")
     if mode.flags & ((1 << 4) | (1 << 5)) or mode.vscan > 1:
         raise ValueError("expected progressive DMT/virtual timing")
-    if not (1024 < mode.hsync_start < mode.hsync_end < mode.htotal and
-            768 < mode.vsync_start < mode.vsync_end < mode.vtotal and mode.clock):
+    if not (dimensions[0] < mode.hsync_start < mode.hsync_end < mode.htotal and
+            dimensions[1] < mode.vsync_start < mode.vsync_end < mode.vtotal and mode.clock):
         raise ValueError("invalid active timing")
     count = mode.htotal * mode.vtotal
     return (mode.clock * 1_000_000 + count // 2) // count
@@ -85,7 +86,7 @@ def select(modes, current, expected):
     return {rate: fingerprint(items[0]) for rate, items in options.items()}
 
 
-def guest_connector():
+def guest_connector(output_number=1):
     if os.environ.get(OPT_IN) != "YES_DISPOSABLE_QEMU" or os.geteuid() != 0:
         raise ValueError("explicit root disposable-QEMU opt-in required")
     dmi = Path("/sys/class/dmi/id")
@@ -98,15 +99,15 @@ def guest_connector():
     if not any(path.is_symlink() and path.resolve(strict=True).name == "virtio_gpu"
                for path in (device / "driver", *device.glob("virtio*/driver"))):
         raise ValueError("expected the guest virtio_gpu")
-    output = Path("/sys/class/drm/card0-Virtual-1")
+    output = Path(f"/sys/class/drm/card0-Virtual-{output_number}")
     if ((output / "status").read_text().strip() != "connected" or
             (output / "enabled").read_text().strip() != "enabled"):
-        raise ValueError("stock primary virtual connector must already be connected and active")
+        raise ValueError(f"stock Virtual-{output_number} must already be connected and active")
     major, minor = map(int, (sys_card / "dev").read_text().strip().split(":"))
     return int((output / "connector_id").read_text()), os.makedev(major, minor)
 
 
-def read(fd, connector_id, expected):
+def read(fd, connector_id, expected, *, output_number=1, dimensions=(1024, 768), select_rows=select):
     lib = C.CDLL("libdrm.so.2", use_errno=True)
     owned = []
 
@@ -125,17 +126,17 @@ def read(fd, connector_id, expected):
         # Current avoids the connector-probe variant of GETCONNECTOR. No
         # SETCRTC, DRM master request, atomic commit or test-only is issued.
         conn = get("ConnectorCurrent", (fd, connector_id), Connector, "Connector")
-        if ((conn.id, conn.kind, conn.kind_id, conn.connection) != (connector_id, 15, 1, 1)
+        if ((conn.id, conn.kind, conn.kind_id, conn.connection) != (connector_id, 15, output_number, 1)
                 or not conn.encoder or not 1 <= conn.count_modes <= 512 or not conn.modes):
-            raise ValueError("expected exact stock primary virtio DRM connector and mode list")
+            raise ValueError("expected exact stock virtio DRM connector and mode list")
         enc = get("Encoder", (fd, conn.encoder), Encoder, "Encoder")
         if enc.id != conn.encoder or not enc.crtc:
             raise ValueError("offered timings lack a matching active encoder")
         crtc = get("Crtc", (fd, enc.crtc), Crtc, "Crtc")
         if (crtc.id != enc.crtc or crtc.valid != 1 or not crtc.fb or
-                (crtc.x, crtc.y, crtc.width, crtc.height) != (0, 0, 1024, 768)):
-            raise ValueError("expected active framebuffer on exact connector's 1024x768 CRTC")
-        exact_rows = select((conn.modes[i] for i in range(conn.count_modes)), crtc.mode, expected)
+                (crtc.x, crtc.y, crtc.width, crtc.height) != (0, 0, *dimensions)):
+            raise ValueError("expected active framebuffer at exact connector/CRTC dimensions")
+        exact_rows = select_rows((conn.modes[i] for i in range(conn.count_modes)), crtc.mode, expected)
         return dict(connector=conn.id, encoder=enc.id, crtc=crtc.id, framebuffer=crtc.fb,
                     refresh_millihz=expected, rows=exact_rows)
     finally:
@@ -143,10 +144,85 @@ def read(fd, connector_id, expected):
             release(item)
 
 
+def stable_dual(before, after):
+    if before != after:
+        raise ValueError("dual-head route, timing or framebuffer changed during inventory")
+    for field in ("connector", "encoder", "crtc", "framebuffer"):
+        if before[0][field] == before[1][field]:
+            raise ValueError(f"dual-head inventory did not prove distinct {field} identities")
+    return before
+
+
+def select_left(modes, current, expected):
+    dims = (1280, 800)
+    if timing(current, dims) != expected:
+        raise ValueError("Virtual-1 lost its independently proven boot timing")
+    exact = fingerprint(current)
+    if sum(fingerprint(mode) == exact for mode in modes) != 1:
+        raise ValueError("Virtual-1 current full timing is not uniquely advertised")
+    return {expected: exact}
+
+
+def select_right(modes, current, expected):
+    by_rate = {}
+    for mode in modes:
+        if (mode.hdisplay, mode.vdisplay) == (1024, 768):
+            by_rate.setdefault(timing(mode), []).append(fingerprint(mode))
+    if (timing(current) != expected or
+            by_rate.get(expected) != [fingerprint(current)] or
+            (current.clock, current.htotal, current.vtotal) != EXPECTED_CLOCK_TOTALS[expected]):
+        raise ValueError("Virtual-2 current full timing is not the unique exact 60004 mHz row")
+    offered = by_rate.get(74993, [])
+    if not offered:
+        result = "absent_exact_pair"
+    elif len(offered) == 1 and tuple(offered[0][field] for field in ("clock","htotal","vtotal")) == EXPECTED_CLOCK_TOTALS[74993]:
+        result = "eligible_exact_pair"
+    else:
+        raise ValueError("Virtual-2 74993 mHz label is ambiguous or has different raw clock/blanking")
+    return dict(result=result, offered=by_rate)
+
+def scan_dual():
+    if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
+        raise ValueError("explicit stock dual-head inventory opt-in required")
+    left, dev = guest_connector(1)
+    right, right_dev = guest_connector(2)
+    if dev != right_dev or left == right:
+        raise ValueError("expected distinct virtual connectors on the same DRM device")
+    fd = os.open("/dev/dri/card0", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISCHR(info.st_mode) or info.st_rdev != dev:
+            raise ValueError("DRM device disagrees with sysfs")
+        def left_row():
+            return read(fd, left, 74994, dimensions=(1280, 800), select_rows=select_left)
+        def right_row():
+            return read(fd, right, 60004, output_number=2, select_rows=select_right)
+
+        # Interleave two independent snapshots across the same device.
+        first = (left_row(), right_row())
+        second_right = right_row()
+        second = (left_row(), second_right)
+        primary, secondary = stable_dual(first, second)
+        if guest_connector(1) != (left, dev) or guest_connector(2) != (right, dev):
+            raise ValueError("dual sysfs connector identity changed during inventory")
+    finally:
+        os.close(fd)
+    return dict(device=dev, left=primary, right=secondary)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phase", choices=("baseline", "candidate", "restored"), required=True)
-    phase = parser.parse_args().phase
+    action=parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--phase", choices=("baseline", "candidate", "restored"))
+    action.add_argument("--dual-secondary-capability", action="store_true")
+    args = parser.parse_args()
+    if args.dual_secondary_capability:
+        try:
+            proof=scan_dual()
+        except (OSError,ValueError) as err:
+            parser.exit(1,f"QEMU dual refresh capability refused: {err}\n")
+        print("MELANIA_QEMU_NATIVE_DUAL_REFRESH_CAPABILITY=" + json.dumps(proof,sort_keys=True))
+        return
+    phase = args.phase
     expected = TRIAL if phase == "candidate" else BASELINE
     try:
         connector, device = guest_connector()
