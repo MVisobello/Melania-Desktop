@@ -65,14 +65,23 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertIn("=>return Err(",setup)
         multi_stage=BRIDGE.split("fn stage_embedded_multi_shm(",1)[1].split(
             "/// Monotonic preview",1)[0]
+        budget=BRIDGE.split("fn qemu_startup_budget(",1)[1].split(
+            "fn finish_failed_qemu_startup(",1)[0]
+        self.assertRegex(budget, r"Duration::from_secs\(if fresh \{32\} else if extended \{16\} else \{8\}\)")
         schedule=re.search(
-            r"Duration::from_secs\(if slower_qemu_fresh_import \{32\}\s+else if (.*?) \{16\}\s+else \{8\}\)",
+            r"let startup_budget=qemu_startup_budget\(\s*(.*?),\s*slower_qemu_fresh_import,\s*\);",
             multi_stage, re.S)
         self.assertIsNotNone(schedule, "normal 8s, scoped 16s, protected fresh-import 32s")
         self.assertEqual(set(map(str.strip,schedule.group(1).split("||"))), {
-            "disposable_input_startup","rotated_withdrawal_startup",
+            "diagnostic","disposable_input_startup","rotated_withdrawal_startup",
             "gtk_keep_followup_startup","gtk_secondary_startup","mixed_survivor_startup",
         })
+        diagnostic=BRIDGE.split("fn exact_qemu_startup_diagnostic(",1)[1].split("fn qemu_startup_budget(",1)[0]
+        self.assertEqual(set(re.findall(r'Some\("([a-z-]+)"\)=>',diagnostic)), {
+            "preview-hot-unplug","gtk-half-turn-mixed-keep","retained-dual-redraw",
+        })
+        self.assertIn("_=>false",diagnostic)
+        self.assertRegex(multi_stage, r'let diagnostic=exact_qemu_startup_diagnostic\(\s*std::env::var\("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC"\)')
         selectors={
             "rotated_withdrawal_startup": {
                 "MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH",
@@ -111,6 +120,8 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
                         self.assertIn(f'var_os("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_{excluded}").is_none()',check)
         self.assertIn("match ready_rx.recv_timeout(startup_budget)",multi_stage)
         self.assertIn("Err(error)=>",multi_stage)
+        self.assertEqual(multi_stage.count("ready_rx.recv"),1)
+        self.assertRegex(multi_stage, r"let cleanup=presenter.join\(\);\s*drop\(ready_rx\);\s*Err\(finish_failed_qemu_startup")
         multi_call=m.group(0)
         multi=BRIDGE.index(multi_call)
         for installation in ("state.continuous_worker=Some(staged.worker)",
