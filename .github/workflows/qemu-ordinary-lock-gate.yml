@@ -121,7 +121,7 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == probe/lock/ordinary-auth-vm/* ]]; then
             cargo test -p melania-native --bin melania-native qemu_ordinary_lock_pam::tests::
             rustc --edition 2021 -D warnings --test melania-native/auth/supervisor.rs -o "$RUNNER_TEMP/native-supervisor"
-            "$RUNNER_TEMP/native-supervisor"
+            "$RUNNER_TEMP/native-supervisor" --test-threads=1
           fi
       - name: Observe actual optical fronts for the real Wayland role (${{ matrix.plan }})
         env:
