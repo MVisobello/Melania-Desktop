@@ -32,6 +32,46 @@ observer=''
 trap 'if [[ -n "$observer" ]]; then kill -TERM "$observer" 2>/dev/null || true; fi; rm -rf -- "$work"' EXIT
 cd "$work"
 boot_mode="${MELANIA_QEMU_FRESH_BLACK_BOOT:-}"
+renderer_mode="${MELANIA_QEMU_FRESH_RENDERER:-}"
+if [[ -n "$renderer_mode" ]]; then
+  [[ "$renderer_mode" == YES_DISPOSABLE_QEMU && "$boot_mode" == PINNED_NOBLE_NO_FBDEV ]] || exit 78
+  printf '%s\n' "$renderer_mode" > "$report/renderer-profile.txt"
+fi
+mesa_files=''
+guest_timeout=35s
+if [[ -n "$renderer_mode" ]]; then
+  guest_timeout=105s  # Offline extraction only; helper and QMP bounds unchanged.
+  mesa="$(realpath -e -- "${MELANIA_QEMU_MESA_SOURCE_ROOT:?signed mesa metadata and packages required}")"
+  plan="$root/docs/NATIVE-QEMU-NOBLE-MESA-PAYLOAD.json"
+  plan_sha=54576f4bd25579bcd70e336bde3a11f35e76b8bdd4de816f235307b92ceb7
+  bundle_sha=93dfc20b421e207df641426444503fcd20e56019ae6cde5c600608fd45e276ca
+  [[ "$(sha256sum "$plan" | cut -d' ' -f1)" == "$plan_sha" ]]
+  mkdir -m 0700 "$work/gpg-home"
+  # Required signed metadata, exact ABI/symbol and dependency paths before
+  # creating overlay, attaching the payload, or executing the actual guest.
+  python3 "$root/scripts/check-qemu-noble-mesa-payload.py" --plan "$plan" \
+    --metadata "$mesa" --packages "$mesa/debs" --keyring "$mesa/ubuntu-archive-2018.gpg" \
+    --cloud-keyring "$mesa/ubuntu-cloud-image.gpg" --gpg-home "$work/gpg-home" \
+    --new-prefix "$work/mesa-reference" --base-abi-packages "$mesa/base-debs" \
+    --new-base-abi-prefix "$work/base-reference" --write-bundle "$work/mesa-additions.tar" \
+    > "$report/mesa-host-preflight.txt"
+  [[ "$(sha256sum "$work/mesa-additions.tar" | cut -d' ' -f1)" == "$bundle_sha" ]]
+  printf '%s  %s\n' "$bundle_sha" mesa-additions.tar "$plan_sha" mesa-plan.json > "$report/mesa-payload.sha256"
+  payload_b64="$(base64 -w0 "$work/mesa-additions.tar")"
+  plan_b64="$(base64 -w0 "$plan")"
+  mesa_files="$(cat <<FILES
+  - path: /opt/melania-rebind/mesa-additions.tar
+    permissions: '0600'
+    encoding: b64
+    content: $payload_b64
+  - path: /opt/melania-rebind/mesa-plan.json
+    permissions: '0600'
+    encoding: b64
+    content: $plan_b64
+FILES
+)"
+  unset payload_b64 plan_b64
+fi
 boot_args=()
 case "$boot_mode" in
   '') ;;
@@ -93,8 +133,9 @@ write_files:
     permissions: '0600'
     encoding: b64
     content: $library
+$mesa_files
 runcmd:
-  - [ bash, -c, 'code=0; MELANIA_QEMU_FRESH_BLACK=YES_DISPOSABLE_QEMU MELANIA_QEMU_FRESH_BLACK_BOOT=$boot_mode MELANIA_QEMU_DRM_PARENT_REBIND=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s 35s python3 /opt/melania-rebind/qemu-drm-fresh-black-guest.py --isolated-fresh-seat > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'code=0; MELANIA_QEMU_FRESH_BLACK=YES_DISPOSABLE_QEMU MELANIA_QEMU_FRESH_BLACK_BOOT=$boot_mode MELANIA_QEMU_FRESH_RENDERER=$renderer_mode MELANIA_QEMU_DRM_PARENT_REBIND=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s $guest_timeout python3 /opt/melania-rebind/qemu-drm-fresh-black-guest.py --isolated-fresh-seat > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]
 CLOUD
 cloud-localds seed.iso user-data meta-data
 printf '%s\n' "$image_sha" > "$report/image.sha256"
@@ -102,6 +143,9 @@ printf '%s  %s\n' "$helper_sha" fresh-black "$seat_sha" seatd.deb "$lib_sha" lib
 git -C "$root" rev-parse HEAD > "$report/checkout-sha.txt"
 qemu-system-x86_64 --version > "$report/qemu-version.txt"
 (cd "$root"; sha256sum scripts/{qemu-drm-parent-witness.py,qemu-drm-driver-rebind-guest.py,check-qemu-drm-driver-rebind.py,run-qemu-drm-fresh-black.sh,run-qemu-drm-fresh-black-host.py,qemu-drm-fresh-black-guest.py,qemu-drm-rebind-black.c,check-qemu-drm-rebind-black.py}) > "$report/source.sha256"
+if [[ -n "$renderer_mode" ]]; then
+  (cd "$root"; sha256sum scripts/{qemu-drm-fresh-gles.c,qemu-drm-fresh-gles.h,check-qemu-noble-mesa-payload.py} docs/NATIVE-QEMU-NOBLE-MESA-PAYLOAD.json) >> "$report/source.sha256"
+fi
 : > "$report/serial.log"
 python3 "$root/scripts/run-qemu-drm-fresh-black-host.py" --report "$report" \
   --qmp "$work/rebind-qmp.sock" --barrier "$work/rebind-arm.sock" > "$report/host.log" 2>&1 &

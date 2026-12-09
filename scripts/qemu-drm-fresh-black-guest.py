@@ -1,11 +1,13 @@
 """Disposable opt-in only: extend verified parent custody with a new seat and black front."""
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import runpy
 import stat
+import tarfile
 import struct
 import subprocess
 import sys
@@ -26,6 +28,10 @@ BOOT_MODE = "PINNED_NOBLE_NO_FBDEV"
 KERNEL = "6.8.0-147-generic"
 BOOT_ARGS = b"root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0 drm_kms_helper.fbdev_emulation=0"
 BOOT_MARKER = "MELANIA_QEMU_DRM_REBIND_NO_FBDEV_BOOT"
+MESA_PREFIX = PAYLOAD / "mesa-runtime"
+MESA_TRIPLE = "usr/lib/x86_64-linux-gnu"
+MESA_PLAN_SHA = "54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7"
+MESA_BUNDLE_SHA = "93dfc20b421e207df641426444503fcd20e56019ae6cde5c600608fd45e276ca"
 
 
 def need(test, why):
@@ -46,6 +52,81 @@ def verify_boot(phase):
                    Path("/sys/module/drm_kms_helper/parameters/fbdev_emulation").read_bytes(),
                    (entry.name for entry in Path("/sys/class/graphics").iterdir()))
     print(f"{BOOT_MARKER} phase={phase} kernel={KERNEL} fbdev=N framebuffers=0", flush=True)
+
+
+def mesa_env(prefix):
+    return {
+        "LD_LIBRARY_PATH": str(prefix / MESA_TRIPLE) + ":" + str(EXTRACTED / MESA_TRIPLE),
+        "__EGL_VENDOR_LIBRARY_FILENAMES": str(prefix / "usr/share/glvnd/egl_vendor.d/50_mesa.json"),
+        "LIBGL_DRIVERS_PATH": str(prefix / MESA_TRIPLE / "dri"),
+        "GBM_BACKENDS_PATH": str(prefix / MESA_TRIPLE / "gbm"),
+    }
+
+
+def extract_mesa_payload(payload, prefix):
+    plan = payload / "mesa-plan.json"
+    bundle = payload / "mesa-additions.tar"
+    need(plan.stat().st_size <= 65536 and bundle.stat().st_size <= 48 * 1024 * 1024,
+         "unexpected Mesa seed size")
+    for path, digest in ((plan, MESA_PLAN_SHA), (bundle, MESA_BUNDLE_SHA)):
+        # Seed files are regular root-owned and nonwritable to other users.
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and not info.st_uid,
+             "unsafe private Mesa seed file")
+        with path.open("rb") as f:
+            need(hashlib.file_digest(f, "sha256").hexdigest() == digest, "wrong Mesa seed checksum")
+    plan_rows = json.loads(plan.read_text())["packages"]
+    pins = {Path(pin["path"]).name: pin["sha256"] for pin in plan_rows}
+    need(len(plan_rows) == len(pins) == 20, "wrong Mesa archive cohort")
+    unpacked = prefix.parent / "mesa-debs"
+    unpacked.mkdir(mode=0o700)
+    prefix.mkdir(mode=0o700)
+    with tarfile.open(bundle, "r:") as tar:
+        seen = set()
+        for member in tar:
+            need(member.isfile() and member.name in pins and member.name not in seen and
+                 0 < member.size <= 32 * 1024 * 1024, "unexpected Mesa archive member")
+            out = unpacked / member.name
+            raw = tar.extractfile(member).read()
+            need(hashlib.sha256(raw).hexdigest() == pins[member.name], "Mesa package digest mismatch")
+            fd = os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, "wb") as file:
+                file.write(raw)
+            seen.add(member.name)
+        need(seen == set(pins), "Mesa archive omitted a reviewed package")
+    for name in sorted(pins):
+        subprocess.run(["/usr/bin/dpkg-deb", "-x", str(unpacked / name), str(prefix)], check=True, timeout=16)
+    vendor = prefix / "usr/share/glvnd/egl_vendor.d/50_mesa.json"
+    need(vendor.resolve(strict=True).is_relative_to(prefix) and
+         json.loads(vendor.read_text())["ICD"]["library_path"] == "libEGL_mesa.so.0",
+         "wrong isolated GLVND vendor")
+
+
+def renderer_preflight():
+    # Still before driver detach/rebind; no GL/GBM entry point is called.
+    extract_mesa_payload(PAYLOAD, MESA_PREFIX)
+    subprocess.run(["/usr/bin/python3", "-c", """
+import ctypes, pathlib, sys
+prefix = pathlib.Path(sys.argv[1])
+rows = {
+    'libgbm.so.1': 'gbm_create_device',
+    'libEGL.so.1': 'eglGetPlatformDisplay',
+    'libGLESv2.so.2': 'glReadPixels',
+    'libEGL_mesa.so.0': '__egl_Main',
+    'dri/virtio_gpu_dri.so': '__driDriverGetExtensions_virtio_gpu',
+    'dri/kms_swrast_dri.so': '__driDriverGetExtensions_kms_swrast',
+    'dri/swrast_dri.so': '__driDriverGetExtensions_swrast',
+}
+for path, sym in rows.items():
+    resolved = (prefix / path).resolve(strict=True)
+    if not resolved.is_relative_to(prefix) or not resolved.is_file():
+        raise SystemExit('graphics module escaped exact isolated prefix')
+    getattr(ctypes.CDLL(str(resolved)), sym)
+    if str(resolved) not in pathlib.Path('/proc/self/maps').read_text():
+        raise SystemExit('graphics module not mapped from verified prefix')
+""", str(MESA_PREFIX / MESA_TRIPLE)], env={"LANG":"C", **mesa_env(MESA_PREFIX)},
+                   stdin=subprocess.DEVNULL, check=True, timeout=8)
+    print(f"MELANIA_QEMU_DRM_REBIND_MESA_PAYLOAD_SHA256={MESA_BUNDLE_SHA}", flush=True)
 
 
 def active_vt(tty):
@@ -146,6 +227,10 @@ def after_custody(parent, cards):
                "SEATD_SOCK": str(RUNTIME / "seatd.sock"), "LIBSEAT_BACKEND": "seatd",
                "MELANIA_QEMU_FRESH_BLACK": "YES_DISPOSABLE_QEMU",
                "LD_LIBRARY_PATH": str(EXTRACTED / "usr/lib/x86_64-linux-gnu")}
+        if os.getenv("MELANIA_QEMU_FRESH_RENDERER") == "YES_DISPOSABLE_QEMU":
+            env["MELANIA_QEMU_FRESH_RENDERER"] = "YES_DISPOSABLE_QEMU"
+            env["MELANIA_QEMU_FRESH_BLACK_BOOT"] = BOOT_MODE
+            env.update(mesa_env(MESA_PREFIX))
         # Noble seatd 0.8 has a compiled /run/seatd.sock, not a -s
         # option. Bind only the new private directory over /run in
         # seatd's own mount namespace so it cannot see any ambient socket.
@@ -216,7 +301,16 @@ if __name__ == "__main__":
         sys.argv[1:] = ["--isolated-driver-rebind"]
         mode = os.getenv("MELANIA_QEMU_FRESH_BLACK_BOOT", "")
         need(mode in ("", BOOT_MODE), "unknown or unreviewed boot mode")
-        before = (lambda: verify_boot("before")) if mode == BOOT_MODE else None
+        renderer = os.getenv("MELANIA_QEMU_FRESH_RENDERER", "")
+        need(renderer in ("", "YES_DISPOSABLE_QEMU") and (not renderer or mode == BOOT_MODE),
+             "fresh renderer requires exact opt-in clean-boot profile")
+
+        def admit_before():
+            verify_boot("before")
+            if renderer:
+                renderer_preflight()
+
+        before = admit_before if mode == BOOT_MODE else None
         runpy.run_path(str(PAYLOAD / "qemu-drm-driver-rebind-guest.py"))["main"](after_custody, before)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError) as error:
         print(f"MELANIA_FRESH_BLACK_REFUSED={error}", file=sys.stderr)

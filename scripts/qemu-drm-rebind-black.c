@@ -17,6 +17,9 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <drm_fourcc.h>
+#ifdef MELANIA_FIXTURE_FRESH_GLES
+#include "qemu-drm-fresh-gles.h"
+#endif
 
 #define PARENT "/sys/devices/pci0000:00/0000:00:05.0"
 static bool active, revoked;
@@ -90,18 +93,56 @@ static bool has(int fd, uint32_t obj, uint32_t type, const char *name, uint64_t 
     return matched;
 }
 
-static bool ack(struct libseat *seat)
+#ifdef MELANIA_FIXTURE_FRESH_GLES
+static bool exact_front(int fd, uint32_t connector, uint32_t crtc, uint32_t plane,
+                        uint32_t fb, uint32_t blob, const drmModeModeInfo *mode)
+{
+    drmModeCrtcPtr c = drmModeGetCrtc(fd, crtc);
+    drmModePlanePtr p = drmModeGetPlane(fd, plane);
+    bool match = c && p && c->mode_valid && c->buffer_id == fb && !c->x && !c->y &&
+                 !memcmp(&c->mode, mode, sizeof(*mode)) && p->crtc_id == crtc && p->fb_id == fb &&
+                 has(fd, connector, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", crtc) &&
+                 has(fd, crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE", 1) &&
+                 has(fd, crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID", blob);
+    drmModeFreePlane(p);
+    drmModeFreeCrtc(c);
+    return match;
+}
+
+static bool switch_front(int fd, uint32_t plane, uint32_t fb, uint32_t flags)
+{
+    drmModeAtomicReq *req = drmModeAtomicAlloc();
+    if (!req) return false;
+    bool ok = prop(fd, req, plane, DRM_MODE_OBJECT_PLANE, "FB_ID", fb) >= 0 &&
+              drmModeAtomicCommit(fd, req, flags, NULL) == 0;
+    drmModeAtomicFree(req);
+    return ok;
+}
+#endif
+
+static bool ack(struct libseat *seat, char expected)
 {
     struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {libseat_get_fd(seat), POLLIN, 0}};
     char b[2];
     /* Private host bytes bound to current run. No retry or late success. */
     return poll(fds, 2, 2000) == 1 && fds[0].revents == POLLIN &&
-           fds[1].revents == 0 && read(STDIN_FILENO, b, sizeof(b)) == 1 && b[0] == 'B';
+           fds[1].revents == 0 && read(STDIN_FILENO, b, sizeof(b)) == 1 && b[0] == expected;
 }
 
 int main(int argc, char **argv)
 {
     unsigned minor_number;
+    const char *renderer_flag = getenv("MELANIA_QEMU_FRESH_RENDERER");
+    if (renderer_flag && strcmp(renderer_flag, "YES_DISPOSABLE_QEMU")) return 78;
+#ifdef MELANIA_FIXTURE_FRESH_GLES
+    bool fresh_renderer = renderer_flag != NULL;
+    if (fresh_renderer &&
+        (!getenv("MELANIA_QEMU_FRESH_BLACK_BOOT") ||
+         strcmp(getenv("MELANIA_QEMU_FRESH_BLACK_BOOT"), "PINNED_NOBLE_NO_FBDEV")))
+        return 78;
+#else
+    if (renderer_flag) return 78;
+#endif
     char extra, node[32], sys[PATH_MAX], dev_attr[PATH_MAX], wanted[32];
     /* fd 3 holds the original PCI parent, fd 4 the new sysfs card directory.
      * No KMS, client, input or old-render fd is transferred to this process. */
@@ -129,6 +170,10 @@ int main(int argc, char **argv)
     if (!seat) return 1;
     int fd = -1, device = -1, result = 1;
     bool committed = false;
+#ifdef MELANIA_FIXTURE_FRESH_GLES
+    bool renderer_committed = false, output_disabled = false;
+    struct melania_gles g = {0};
+#endif
     drmModeResPtr r = NULL;
     drmModeConnectorPtr connector = NULL;
     drmModePlaneResPtr planes = NULL;
@@ -247,10 +292,41 @@ int main(int argc, char **argv)
     printf("MELANIA_FRESH_BLACK_HELD card=%s node_inode=%ju connector=%u crtc=%u plane=%u fb=%u width=%u height=%u\n",
            argv[2], (uintmax_t)st.st_ino, connector->connector_id, crtc, plane, fb, dumb.width, dumb.height);
     fflush(stdout);
-    CHECK(ack(seat) && CURRENT());
+    CHECK(ack(seat, 'B') && CURRENT());
+#ifdef MELANIA_FIXTURE_FRESH_GLES
+    if (fresh_renderer) {
+        /* Same new verified lease stays open and original black stays live
+         * while creating fresh resources. Do not retain or enable client state. */
+#define EXACT_FRONT(target) exact_front(fd, connector->connector_id, crtc, plane, target, blob, &mode)
+        CHECK(EXACT_FRONT(fb) && melania_gles_new_black(fd, dumb.width, dumb.height, &g) &&
+              g.fb && g.fb != fb && CURRENT() && EXACT_FRONT(fb));
+        CHECK(switch_front(fd, plane, g.fb, DRM_MODE_ATOMIC_TEST_ONLY) &&
+              CURRENT() && EXACT_FRONT(fb));
+        puts("MELANIA_FRESH_RENDERER_TEST_ONLY_UNCHANGED=true");
+        /* Blocking atomic commit: no old event queue or cached ACK used. */
+        CHECK(switch_front(fd, plane, g.fb, 0));
+        renderer_committed = true;
+        CHECK(CURRENT() && EXACT_FRONT(g.fb));
+        printf("MELANIA_FRESH_RENDERER_HELD previous_fb=%u card=%s node_inode=%ju connector=%u crtc=%u plane=%u fb=%u width=%u height=%u\n",
+               fb, argv[2], (uintmax_t)st.st_ino, connector->connector_id, crtc, plane, g.fb,
+               dumb.width, dumb.height);
+        fflush(stdout);
+        CHECK(ack(seat, 'G') && CURRENT() && EXACT_FRONT(g.fb));
+    }
+#endif
     result = 0;
 out:
     drmModeAtomicFree(req);
+#ifdef MELANIA_FIXTURE_FRESH_GLES
+    if (renderer_committed) {
+        /* If still admissible, restore the actual independently captured
+         * first black front before disabling. Never issue stale ioctls. */
+        if (!CURRENT() || !switch_front(fd, plane, fb, 0) || !CURRENT() || !EXACT_FRONT(fb))
+            result = 1;
+        else
+            puts("MELANIA_FRESH_RENDERER_BASELINE_RESTORED=true");
+    }
+#endif
     if (committed) {
         if (!CURRENT()) result = 1; /* Revocation: no old-authority ioctl. */
         else {
@@ -269,11 +345,21 @@ out:
                 !has(fd, crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE", 0) ||
                 !has(fd, plane, DRM_MODE_OBJECT_PLANE, "FB_ID", 0))
                 result = 1;
+#ifdef MELANIA_FIXTURE_FRESH_GLES
+            else
+                output_disabled = true;
+#endif
             drmModeFreeCrtc(restored_crtc);
         }
     }
     /* Preserve fail-closed behavior on terminal loss. The isolated owner FD
      * close releases its resources; don't issue teardown ioctls after revoke. */
+#ifdef MELANIA_FIXTURE_FRESH_GLES
+    /* Destructors may touch DRM; on revoked or unverified detach let
+     * termination clean userspace and release the owned device FD. */
+    if (g.device && (!output_disabled || !CURRENT() || !melania_gles_destroy(fd, &g)))
+        result = 1;
+#endif
     if (pixels != MAP_FAILED) munmap(pixels, dumb.size);
     drmModeFreeCrtc(readback); drmModeFreeCrtc(before);
     drmModeFreePlaneResources(planes);

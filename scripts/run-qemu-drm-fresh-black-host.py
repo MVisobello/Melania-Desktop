@@ -16,6 +16,15 @@ PRIMARY = (r"MELANIA_FRESH_BLACK_PRIMARY card=(card(?:0|[1-9][0-9]?)) "
            r"node_inode=([1-9][0-9]*) sysfs_inode=([1-9][0-9]*) vt=8")
 CAPTURE = r"MELANIA_HOST_FRESH_BLACK_QMP_HEAD=melania-rebind-gpu:0 SHA256=([0-9a-f]{64})"
 B = "MELANIA_HOST_FRESH_BLACK_PRIVATE_B_SENT=true"
+RENDER_PREFIX = "MELANIA_FRESH_RENDERER_"
+RENDER_HOST_PREFIX = "MELANIA_HOST_FRESH_RENDERER_"
+RENDER_CAPTURE = r"MELANIA_HOST_FRESH_RENDERER_QMP_HEAD=melania-rebind-gpu:0 SHA256=([0-9a-f]{64})"
+RENDER_ACK = "MELANIA_HOST_FRESH_RENDERER_PRIVATE_G_SENT=true"
+RENDER_MODE = b"YES_DISPOSABLE_QEMU\n"
+MESA_SHA = "93dfc20b421e207df641426444503fcd20e56019ae6cde5c600608fd45e276ca"
+MESA_PLAN_SHA = "54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7"
+MESA_GUEST = "MELANIA_QEMU_DRM_REBIND_MESA_PAYLOAD_SHA256=" + MESA_SHA
+
 BOOT_PREFIX = "MELANIA_QEMU_DRM_REBIND_NO_FBDEV_BOOT"
 BOOT_CMDLINE = b"root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0 drm_kms_helper.fbdev_emulation=0\n"
 
@@ -85,6 +94,61 @@ def raster_receipt(report, rows, end=False):
     return width, height
 
 
+def renderer_enabled(report):
+    profile = report / "renderer-profile.txt"
+    if not profile.exists():
+        return False
+    if profile.read_bytes() != RENDER_MODE or not (report / "direct-boot.sha256").is_file():
+        raise ValueError("renderer mode requires exact independently pinned clean boot")
+    expected = f"{MESA_SHA}  mesa-additions.tar\n{MESA_PLAN_SHA}  mesa-plan.json\n"
+    if (report / "mesa-payload.sha256").read_text() != expected or not (
+            report / "mesa-host-preflight.txt").read_text().endswith(
+                "Validation mode: static + signed base ABI loader paths\n"):
+        raise ValueError("renderer mode requires compiled exact Mesa bundle/ABI preflight records")
+    return True
+
+
+def verify_renderer_payload_guest(rows):
+    witness, _ = CUSTODY["one"](rows, re.escape(MESA_GUEST))
+    armed, _ = CUSTODY["one"](rows, re.escape(CUSTODY["ARM"]))
+    prior, _ = CUSTODY["one"](rows, r"MELANIA_QEMU_DRM_REBIND_PARENT phase=before dev=[1-9][0-9]* inode=[1-9][0-9]*")
+    if not armed < witness < prior:
+        raise ValueError("Mesa payload not verified before driver custody")
+    if sum(line.startswith("MELANIA_QEMU_DRM_REBIND_MESA_PAYLOAD_SHA256=") for line in rows) != 1:
+        raise ValueError("ambiguous Mesa payload guest witness")
+
+
+def renderer_receipt(report, rows, end=False):
+    pos, card, inode = selected(rows)
+    verify_direct_boot(report, rows, pos)
+    base_held, _ = CUSTODY["one"](rows, r"MELANIA_FRESH_BLACK_HELD .+")
+    upper = CUSTODY["one"](rows, r"MELANIA_FRESH_RENDERER_DRIVER_HEX=([0-9a-f]{2,320})")
+    driver, (driver_hex,) = upper
+    if len(driver_hex) % 2:
+        raise ValueError("malformed renderer identification")
+    tested, _ = CUSTODY["one"](rows, r"MELANIA_FRESH_RENDERER_TEST_ONLY_UNCHANGED=true")
+    second, (prior, restored_card, details) = CUSTODY["one"](
+        rows, r"MELANIA_FRESH_RENDERER_HELD previous_fb=([1-9][0-9]*) card=(card[0-9]+) (.+)")
+    if not pos < base_held < driver < tested < second:
+        raise ValueError("second renderer was not independently sequenced")
+    canonical = f"MELANIA_FRESH_BLACK_HELD card={restored_card} {details}".encode()
+    wh = BLACK["parse_held"](canonical, card, inode)
+    original = BLACK["HELD"].fullmatch(rows[base_held].encode()).groups()
+    new = BLACK["HELD"].fullmatch(canonical).groups()
+    if original[:-3] != new[:-3] or original[-2:] != new[-2:] or int(prior) != int(original[-3]) or new[-3] == original[-3]:
+        raise ValueError("renderer reused predecessor FB or changed the KMS route")
+    keep = {driver, tested, second}
+    if end:
+        rollback, _ = CUSTODY["one"](rows, r"MELANIA_FRESH_RENDERER_BASELINE_RESTORED=true")
+        closed, _ = CUSTODY["one"](rows, re.escape(BLACK["CLOSED"].decode()))
+        if not second < rollback < closed:
+            raise ValueError("second-frame rollback/close receipt out of order")
+        keep.add(rollback)
+    if any(row.startswith(RENDER_PREFIX) and i not in keep for i, row in enumerate(rows)):
+        raise ValueError("malformed or unexpected second renderer receipt")
+    return wh
+
+
 def screendump(qmp, path):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(.75)
@@ -118,6 +182,8 @@ def screendump(qmp, path):
 def live(report, qmp, barrier, max_seconds):
     end = time.monotonic() + max_seconds
     serial, capture = report / "serial.log", report / "fresh-black.ppm"
+    second = report / "fresh-renderer.ppm"
+    renderer = renderer_enabled(report)
     with socket.socket(socket.AF_UNIX) as sock:
         while True:
             try:
@@ -129,7 +195,7 @@ def live(report, qmp, barrier, max_seconds):
                 time.sleep(.025)
         CUSTODY["require_pci"](CUSTODY["qmp_inventory"](qmp))
         print("MELANIA_HOST_DRM_REBIND_QMP_EXACT_PCI=0000:00:05.0 1af4:1050", flush=True)
-        sent = False
+        sent = first_captured = False
         while time.monotonic() < end:
             rows = list(CUSTODY["lines"](serial, live=True))
             if CUSTODY["ARM"] in rows and not sent:
@@ -137,10 +203,12 @@ def live(report, qmp, barrier, max_seconds):
                 sock.sendall(b"R")
                 print(CUSTODY["TOKEN"], flush=True)
                 sent = True
-            if any(row.startswith("MELANIA_FRESH_BLACK_HELD ") for row in rows):
-                if not sent or capture.exists():
+            if not first_captured and any(row.startswith("MELANIA_FRESH_BLACK_HELD ") for row in rows):
+                if not sent or capture.exists() or any(row.startswith(RENDER_PREFIX) for row in rows):
                     raise ValueError("invalid fresh capture transaction")
                 width, height = raster_receipt(report, rows)
+                if renderer:
+                    verify_renderer_payload_guest(rows)
                 screendump(qmp, capture)
                 data = capture.read_bytes()
                 BLACK["verify_ppm"](data, width, height)
@@ -148,6 +216,20 @@ def live(report, qmp, barrier, max_seconds):
                 print(f"MELANIA_HOST_FRESH_BLACK_QMP_HEAD=melania-rebind-gpu:0 SHA256={digest}", flush=True)
                 sock.sendall(b"B")
                 print(B, flush=True)
+                first_captured = True
+                if not renderer:
+                    return
+            if renderer and any(row.startswith("MELANIA_FRESH_RENDERER_HELD ") for row in rows):
+                if not first_captured or second.exists():
+                    raise ValueError("invalid second capture transaction")
+                wh = renderer_receipt(report, rows)
+                screendump(qmp, second)
+                rgb = second.read_bytes()
+                BLACK["verify_ppm"](rgb, *wh)
+                digest = hashlib.sha256(rgb).hexdigest()
+                print(f"MELANIA_HOST_FRESH_RENDERER_QMP_HEAD=melania-rebind-gpu:0 SHA256={digest}", flush=True)
+                sock.sendall(b"G")
+                print(RENDER_ACK, flush=True)
                 return
             if any(row.startswith("MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=") for row in rows):
                 raise ValueError("guest ended before positive held-proof capture")
@@ -160,7 +242,8 @@ def verify(report):
     for name in ("serial.log", "host.log"):
         raw = (report / name).read_bytes()
         for row in raw.splitlines(keepends=True):
-            if row.startswith((b"MELANIA_FRESH_BLACK_", b"MELANIA_HOST_FRESH_BLACK_")):
+            if row.startswith((b"MELANIA_FRESH_BLACK_", b"MELANIA_HOST_FRESH_BLACK_",
+                               RENDER_PREFIX.encode(), RENDER_HOST_PREFIX.encode())):
                 if not row.endswith(b"\n") or any(c < 32 or c > 126 for c in row.rstrip(b"\r\n")):
                     raise ValueError("invalid fresh seat marker framing")
     raster_hash = raster_receipt(report, list(CUSTODY["lines"](report / "serial.log")), end=True)
@@ -170,6 +253,23 @@ def verify(report):
     barrier, _ = CUSTODY["one"](host, re.escape(B))
     if not token < capture < barrier or digest != raster_hash:
         raise ValueError("invalid private capture/barrier order or altered raster")
+    guest = list(CUSTODY["lines"](report / "serial.log"))
+    renderer_path = report / "fresh-renderer.ppm"
+    if renderer_enabled(report):
+        verify_renderer_payload_guest(guest)
+        wh = renderer_receipt(report, guest, end=True)
+        raster = renderer_path.read_bytes()
+        BLACK["verify_ppm"](raster, *wh)
+        renderer_capture, (r_digest,) = CUSTODY["one"](host, RENDER_CAPTURE)
+        renderer_ack, _ = CUSTODY["one"](host, re.escape(RENDER_ACK))
+        if not barrier < renderer_capture < renderer_ack or hashlib.sha256(raster).hexdigest() != r_digest:
+            raise ValueError("wrong second capture barrier order or hash")
+        if any(row.startswith(RENDER_HOST_PREFIX) and i not in {renderer_capture,renderer_ack}
+               for i,row in enumerate(host)):
+            raise ValueError("unexpected additional second host receipt")
+    elif renderer_path.exists() or any(row.startswith((RENDER_PREFIX, "MELANIA_QEMU_DRM_REBIND_MESA_PAYLOAD_SHA256=")) for row in guest) or any(
+            row.startswith(RENDER_HOST_PREFIX) for row in host):
+        raise ValueError("renderer record outside authorized scope")
     return custody_hash, raster_hash
 
 
