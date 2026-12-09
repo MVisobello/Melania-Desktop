@@ -16,6 +16,8 @@ CORE = ("seatd", "libseat1", "libinput10", "libudev1", "libdrm2", "libgbm1",
         "libwayland-server0", "libdisplay-info1")
 XWAYLAND = {"--native-xwayland-clipboard-only", "--native-xwayland-multihead", "--native-xwayland-mixed"}
 GDB = {"--direct-gpu-only", "--retained-gpu-only"}
+GTK_HTTPS = ("--gtk-display-half-turn-only", "--gtk-display-half-turn-expiry-only",
+             "--gtk-display-half-turn-portrait-keep-only")
 LEGACY_PROVISION_CLASSES = {(900, 1200), (1400, 180), (1400, 240), (1400, 300), (1400, 420)}
 FAKE_APT = r'''
 import hashlib
@@ -130,26 +132,41 @@ class FocusedSignedApt(unittest.TestCase):
             env = {**os.environ, "root": str(root), "encoded": "FAKE_COMPOSITOR_GUEST",
                    "guest_arg": mode, "MELANIA_QEMU_FOCUSED_APT_HTTPS": canary,
                    "phase_marker": "echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; "}
-            subprocess.run(["bash", "-eu", "-c", "payload=()\n" + inventory + "\n" + config],
-                           cwd=tmp, env=env, check=True, text=True, capture_output=True)
+            subprocess.run(["bash", "-eu", "-c", 'source "$1"\npayload=()\n' + inventory + "\n" + config,
+                            "test", APT], cwd=tmp, env=env, check=True, text=True, capture_output=True)
             return (root / "user-data").read_text()
 
-    def test_https_canary_accepts_only_explicit_gtk_half_turn(self):
-        for mode, value, code in (
-                ("--gtk-display-half-turn-only", "YES_DISPOSABLE_QEMU", 0),
+    def test_https_canary_accepts_only_the_three_explicit_gtk_half_turn_modes(self):
+        opted_in = "YES_DISPOSABLE_QEMU"
+        scoped = [(mode, opted_in, 0 if mode in GTK_HTTPS else 78) for mode in self.accepted_modes()]
+        for mode, value, code in (*scoped,
                 ("--gtk-display-half-turn-only", "yes", 78),
-                ("--gtk-display-half-turn-expiry-only", "YES_DISPOSABLE_QEMU", 78),
-                ("--translated-preview-revert-only", "YES_DISPOSABLE_QEMU", 78),
+                ("--gtk-display-half-turn-only-extra", opted_in, 78),
                 ("--direct-gpu-only", "", 0)):
             r = subprocess.run(["bash", "-c", 'source "$1"; focused_https_canary_valid "$2"',
                                 "test", APT, mode], text=True, capture_output=True,
                                env={**os.environ, "MELANIA_QEMU_FOCUSED_APT_HTTPS": value})
             self.assertEqual(r.returncode, code, r.stderr)
         flag = "MELANIA_QEMU_FOCUSED_APT_HTTPS=YES_DISPOSABLE_QEMU"
-        self.assertIn(flag + " MELANIA_QEMU_FOCUSED_SIGNED_APT", self.render(
-            "--gtk-display-half-turn-only", "YES_DISPOSABLE_QEMU"))
-        self.assertNotIn(flag, self.render("--gtk-display-half-turn-only"))
-        self.assertNotIn(flag, self.render("--translated-preview-revert-only", "YES_DISPOSABLE_QEMU"))
+        for mode in GTK_HTTPS:
+            self.assertIn(flag + " MELANIA_QEMU_FOCUSED_SIGNED_APT", self.render(mode, opted_in))
+            self.assertNotIn(flag, self.render(mode))
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.render("--translated-preview-revert-only", opted_in)
+        self.assertEqual(error.exception.returncode, 78)
+
+    def test_gtk_workflow_selects_exactly_the_three_existing_https_jobs(self):
+        workflow = (ROOT / ".github/workflows/qemu-native-gtk-display.yml").read_text()
+        settings = [line for line in workflow.splitlines() if "MELANIA_QEMU_FOCUSED_APT_HTTPS:" in line]
+        self.assertEqual(len(settings), 1)
+        selected = tuple(re.findall(r"matrix\.focus == '([^']+)'", settings[0]))
+        self.assertEqual(selected, ("gtk-display-half-turn", "gtk-display-half-turn-expiry", "gtk-display-portrait-keep"))
+        focus = re.search(r"(?m)^\s+focus: \[([^\]]+)\]$", workflow)
+        self.assertIsNotNone(focus)
+        self.assertTrue(set(selected) <= set(focus[1].split(", ")))
+        self.assertIn('== gtk-display-portrait-keep ]]; then\n      guest_arg=--gtk-display-half-turn-portrait-keep-only',
+                      RUNNER.read_text())
+        self.assertIn("&& 'YES_DISPOSABLE_QEMU' || ''", settings[0])
 
     def test_https_canary_has_only_official_signed_pockets_and_optional_omissions(self):
         sources = subprocess.run(["bash", "-c", 'source "$1"; focused_https_canary_sources',

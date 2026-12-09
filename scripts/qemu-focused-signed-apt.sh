@@ -113,7 +113,9 @@ PY_APT_ARCHIVES
 # This experiment is intentionally unavailable to every other diagnostic.
 focused_https_canary_valid() {
   case "${MELANIA_QEMU_FOCUSED_APT_HTTPS:-}:${1:-}" in
-    :*|YES_DISPOSABLE_QEMU:--gtk-display-half-turn-only) return 0 ;;
+    :*|YES_DISPOSABLE_QEMU:--gtk-display-half-turn-only|\
+    YES_DISPOSABLE_QEMU:--gtk-display-half-turn-expiry-only|\
+    YES_DISPOSABLE_QEMU:--gtk-display-half-turn-portrait-keep-only) return 0 ;;
     *) echo 'Unapproved focused HTTPS APT canary' >&2; return 78 ;;
   esac
 }

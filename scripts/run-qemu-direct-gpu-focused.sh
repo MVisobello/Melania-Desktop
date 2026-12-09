@@ -279,7 +279,8 @@ for pkg in "${bootstrap_packages[@]}"; do
 done
 apt_encoded="$(base64 -w0 "$root/scripts/qemu-focused-signed-apt.sh")"
 https_canary_prefix=''
-if [[ "${MELANIA_QEMU_FOCUSED_APT_HTTPS:-}" == YES_DISPOSABLE_QEMU && "$guest_arg" == --gtk-display-half-turn-only ]]; then
+if [[ -n "${MELANIA_QEMU_FOCUSED_APT_HTTPS:-}" ]]; then
+  focused_https_canary_valid "$guest_arg" || exit 78
   https_canary_prefix='MELANIA_QEMU_FOCUSED_APT_HTTPS=YES_DISPOSABLE_QEMU '
 fi
 strict_command="${https_canary_prefix}MELANIA_QEMU_FOCUSED_SIGNED_APT=YES_DISPOSABLE_QEMU bash /usr/local/sbin/melania-qemu-focused-apt.sh $guest_arg ${bootstrap_packages[*]} > /dev/ttyS0 2>&1 || { code=\$?; echo MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f; exit \$code; }; "
