@@ -8,6 +8,9 @@ use std::cell::Cell;
 // Private offscreen-only renderer; no foreign or scanout capability.
 #[path = "native_gbm_ordinary_prompt.rs"]
 mod prompt_prepare;
+#[allow(dead_code)]
+#[path = "native_gbm_ordinary_black_rollback.rs"]
+mod black_rollback;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct OrdinaryDualHead {

@@ -32,6 +32,7 @@ struct Pattern {
     pitch: usize,
     visible: usize,
     len: usize,
+    black_only: bool,
 }
 impl Pattern {
     fn new((width, height): (u16, u16), pitch: u32, len: usize) -> Result<Self> {
@@ -47,6 +48,7 @@ impl Pattern {
             pitch,
             visible,
             len,
+            black_only: false,
         })
     }
     fn pixel(self, x: usize, y: usize) -> [u8; 4] {
@@ -54,7 +56,7 @@ impl Pattern {
         let h = self.height.min(12);
         let left = (self.width - w) / 2;
         let top = (self.height - h) / 2;
-        if x >= left && x < left + w && y >= top && y < top + h {
+        if !self.black_only && x >= left && x < left + w && y >= top && y < top + h {
             NEUTRAL
         } else {
             BLACK
@@ -138,6 +140,33 @@ fn guest() -> bool {
         && std::env::var_os("WAYLAND_DISPLAY").is_none()
 }
 
+#[derive(Clone, Copy)]
+enum Content { Neutral, Black }
+
+pub(super) struct UnsubmittedBlackPair<'a> {
+    slots: Vec<Offscreen<'a>>,
+    heads: [OrdinaryDualHead; 2],
+}
+impl UnsubmittedBlackPair<'_> {
+    pub(super) fn heads(&self) -> [OrdinaryDualHead; 2] { self.heads }
+    // Only the actual synchronous render owner calls this after strict
+    // independent exact-original-front confirmation.
+    pub(super) fn discard(self) -> Result<()> { discard_slots(self.slots) }
+}
+
+pub(super) fn prepare_black_replacement<'a>(
+    card: &'a DrmDeviceFd,
+    still_owned: &dyn Fn() -> Result<()>,
+    baseline: &Topology,
+    timings: &[Timing],
+    black: [OrdinaryDualHead; 2],
+    coverage: &BlackoutCoverage<crtc::Handle>,
+    deadline: Instant,
+) -> Result<UnsubmittedBlackPair<'a>> {
+    let (slots, heads) = prepare_pair(card, still_owned, baseline, timings, black, coverage, deadline, Content::Black)?;
+    Ok(UnsubmittedBlackPair { slots, heads })
+}
+
 pub(super) fn prepare_and_discard(
     card: &DrmDeviceFd,
     still_owned: &dyn Fn() -> Result<()>,
@@ -147,6 +176,27 @@ pub(super) fn prepare_and_discard(
     coverage: &BlackoutCoverage<crtc::Handle>,
     deadline: Instant,
 ) -> Result<()> {
+    let (slots, _) = prepare_pair(card, still_owned, baseline, timings, black, coverage, deadline, Content::Neutral)?;
+    discard_slots(slots)?;
+    let guarded = || -> Result<()> {
+        if Instant::now() >= deadline { return Err("expired protected-prompt discard".into()); }
+        still_owned()?;
+        verify_drm_master(card.as_fd())?;
+        Ok(())
+    };
+    verify_pair(card, &guarded, baseline, timings, black)
+}
+
+fn prepare_pair<'a>(
+    card: &'a DrmDeviceFd,
+    still_owned: &dyn Fn() -> Result<()>,
+    baseline: &Topology,
+    timings: &[Timing],
+    black: [OrdinaryDualHead; 2],
+    coverage: &BlackoutCoverage<crtc::Handle>,
+    deadline: Instant,
+    content: Content,
+) -> Result<(Vec<Offscreen<'a>>, [OrdinaryDualHead; 2])> {
     if !guest()
         || baseline.active.len() != 2
         || timings.len() != 2
@@ -194,7 +244,8 @@ pub(super) fn prepare_and_discard(
         let pitch = bo.pitch();
         {
             let mut mapped = card.map_dumb_buffer(bo)?;
-            let pattern = Pattern::new(size, pitch, mapped.len())?;
+            let pattern = Pattern { black_only: matches!(content, Content::Black),
+                ..Pattern::new(size, pitch, mapped.len())? };
             pattern.paint(mapped.as_mut())?;
         }
         // Verify transparently through a new mapping of the same kernel BO,
@@ -202,7 +253,8 @@ pub(super) fn prepare_and_discard(
         guarded()?;
         {
             let mapped = card.map_dumb_buffer(bo)?;
-            let pattern = Pattern::new(size, pitch, mapped.len())?;
+            let pattern = Pattern { black_only: matches!(content, Content::Black),
+                ..Pattern::new(size, pitch, mapped.len())? };
             pattern.verify(mapped.as_ref())?;
         }
         verify_pair(card, &guarded, baseline, timings, black)?;
@@ -220,16 +272,23 @@ pub(super) fn prepare_and_discard(
     if created.len() != 2 {
         return Err("missing exact two-slot protected-prompt pair".into());
     }
-    // Prove both unsubmitted resources were actually released. On an error
-    // Drop still cleans any remaining private handles; no handle is exported.
+    let mut heads = black;
+    for (head, slot) in heads.iter_mut().zip(&created) {
+        head.previous_fb = head.fb;
+        head.fb = u32::from(slot.fb.ok_or("missing exact verified owned framebuffer")?);
+    }
+    Ok((created, heads))
+}
+
+fn discard_slots(mut created: Vec<Offscreen<'_>>) -> Result<()> {
     for slot in &mut created {
         let fb = slot.fb.ok_or("missing owned offscreen framebuffer")?;
-        card.destroy_framebuffer(fb)?;
+        slot.card.destroy_framebuffer(fb)?;
         slot.fb = None;
         let bo = slot.bo.take().ok_or("missing owned offscreen BO")?;
-        card.destroy_dumb_buffer(bo)?;
+        slot.card.destroy_dumb_buffer(bo)?;
     }
-    verify_pair(card, &guarded, baseline, timings, black)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -262,6 +321,16 @@ mod tests {
             assert_eq!(count, 72 * 12);
             assert!(mapped[h * pitch as usize..].iter().all(|b| *b == 0));
         }
+    }
+    #[test]
+    fn rollback_candidate_is_exactly_black_including_rectangle_and_padding() {
+        let pattern = Pattern { black_only: true, ..Pattern::new((128, 64), 528, 33_800).unwrap() };
+        let mut pixels = vec![255; 33_800];
+        pattern.paint(&mut pixels).unwrap();
+        pattern.verify(&pixels).unwrap();
+        assert!(pixels.iter().all(|&b| b == 0));
+        pixels[32 * 528 + 64 * 4] = 96;
+        assert!(pattern.verify(&pixels).is_err());
     }
     #[test]
     fn malformed_pitch_extent_length_and_buffer_corruption_are_refused() {
