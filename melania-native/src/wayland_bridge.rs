@@ -38,7 +38,7 @@ use smithay::{
     reexports::{
         input::{self as libinput, DeviceCapability, Libinput},
         wayland_server::{
-            backend::{ClientData,ClientId,DisconnectReason,ObjectId},
+            backend::{ClientData,ClientId,DisconnectReason,GlobalId,ObjectId},
             protocol::{wl_buffer,wl_callback::WlCallback,wl_surface::WlSurface,wl_seat,wl_output::{self,WlOutput}},
             Client, Display, DisplayHandle, Resource, ListeningSocket,
         },
@@ -6704,7 +6704,8 @@ fn stage_embedded_kms(
 }
 
 type LiveMultiModeNotice=melania_native::native_gbm_scanout::QemuLiveModeNotice;
-type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeNotice>;
+type LiveMultiModeEvent=melania_native::native_gbm_scanout::QemuLiveModeEvent;
+type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeEvent>;
 
 fn stage_embedded_multi_shm(
     owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_bound_input:bool,
@@ -6964,6 +6965,7 @@ struct SavedLiveWaylandMode {
 #[derive(Default)]
 struct LiveMultiModeBridge {
     base:Vec<LiveWaylandOutput>,
+    globals:std::collections::BTreeMap<u32,GlobalId>,
     half_turn_connector:Option<u32>,
     portrait_connector:Option<u32>,
     saved:Option<SavedLiveWaylandMode>,
@@ -6971,6 +6973,94 @@ struct LiveMultiModeBridge {
 }
 
 impl LiveMultiModeBridge {
+    fn apply_withdrawal(&mut self,state:&mut BridgeState,
+        notice:&melania_native::native_gbm_scanout::QemuLiveWithdrawalNotice,
+        owner:&OwnedSeatCard,
+    )->Result<(),Box<dyn Error>> {
+        use melania_native::native_mode_preview::OutputOrientation;
+        use melania_native::output_scale::ScanoutProjection;
+        use std::os::fd::AsFd;
+        let key=notice.key;
+        let seat_active=state.lifecycle.seat_active();
+        if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+            !self.revision.accepts(key.catalog_revision,true,false) || self.base.len()!=2 ||
+            self.globals.len()!=2 || self.half_turn_connector.is_some() || self.portrait_connector.is_some() ||
+            state.native_presentation_guard.ticket(seat_active)!=Some(notice.before) ||
+            state.continuous_inflight.is_some() || state.continuous_presentation_token.is_some() ||
+            state.direct_gpu_pending.is_some() || state.window_interaction.active_key().is_some() ||
+            !state.pointer_buttons_held.is_empty() || state.known_window_surfaces.live_count()!=2 ||
+            state.known_window_surfaces.retiring_count()!=0 ||
+            state.presented_output_membership.mapped_count()!=2 {
+            return Err("one-head receipt is stale or the original desktop is not quiescent".into());
+        }
+        let saved=self.saved.as_ref().ok_or("missing pre-preview state for withdrawal")?;
+        let current=state.verified_shm_outputs.as_ref().ok_or("missing original active preview")?;
+        let (head,timing,orientation)=notice.output;
+        if current.legacy_physical_scale.is_some() || current.layout.outputs().len()!=2 ||
+            key.survivor==key.removed || !self.globals.contains_key(&key.removed) ||
+            !self.globals.contains_key(&key.survivor) ||
+            !self.base.iter().any(|(old,_,_)|old.id==key.removed) ||
+            !equal_live_wayland_outputs(&[notice.output],&self.base.iter().copied()
+                .filter(|(old,_,_)|old.id==key.survivor).collect::<Vec<_>>()) ||
+            orientation!=OutputOrientation::Normal || head.scale.numerator()!=120 ||
+            (head.logical_x,head.logical_y)!=(0,0) ||
+            notice.viewport.size()!=(i32::from(timing.width),i32::from(timing.height)) {
+            return Err("survivor receipt disagrees with the settled original output".into());
+        }
+        let survivor=state.presented_output_membership.registered_output(key.survivor)
+            .ok_or("missing original survivor global")?;
+        let mut layout=ScaledDesktopLayout::default();
+        layout.reconfigure_projected(vec![ScanoutProjection::new(head,orientation)
+            .ok_or("invalid sole surviving scanout projection")?])
+            .map_err(|e|format!("invalid sole surviving Wayland layout: {e:?}"))?;
+        let staged=saved.scene.stage_qemu_single_output(notice.viewport,&notice.rects)?;
+        let next=DirectOutputLayout{layout,legacy_physical_scale:None};
+        let mut assignments=Vec::new();
+        for ((slot,rect),original) in staged.bottom_to_top().zip(&saved.roles) {
+            let surface=state.known_window_surfaces.get(slot)
+                .filter(|s|s.is_alive() && *s==original)
+                .ok_or("survivor recovery replaced an original Wayland role")?;
+            let membership=next.assignment(rect,None)?;
+            if membership.entered.as_slice()!=[key.survivor] {
+                return Err("original window did not relocate onto the surviving monitor".into());
+            }
+            assignments.push((surface.clone(),membership));
+        }
+        if assignments.len()!=2 {return Err("withdrawal omitted an original live Wayland role".into());}
+        let timing=Mode{size:(i32::from(timing.width),i32::from(timing.height)).into(),
+            refresh:i32::try_from(timing.refresh_millihz)?};
+        // Freeze old ACK tokens on the same seat; the new token is
+        // conditional on exact borrowed-FD readback, not a purported VT
+        // reacquisition or blindly trusting an asynchronous udev event.
+        let now=Instant::now();
+        let fence=state.native_presentation_guard.begin_qemu_preview_withdrawal(notice.before,seat_active,key,now)
+            .map_err(|e|format!("preview topology fence: {e:?}"))?;
+        let verified=owner.live_fd().and_then(|fd|notice.verify_live_scanout(fd.as_fd()).map_err(|e|e.to_string()));
+        state.native_presentation_guard.finish_qemu_preview_withdrawal(
+            fence,notice.proof,state.lifecycle.seat_active(),Instant::now(),|_|verified.is_ok())
+            .map_err(|e|format!("preview topology verification: {e:?}; {verified:?}"))?;
+        let (width,height)=notice.viewport.size();
+        if !state.window_interaction.resize_output(width,height) {
+            return Err("cannot update input viewport for sole survivor".into());
+        }
+        state.confirmed_multihead_pointer_layout.confirm_mode(staged.clone())?;
+        state.absolute_output_devices.accepted_motion(None);
+        state.verified_shm_outputs=Some(next);
+        state.direct_gpu_layout=staged;
+        state.pointer_position=notice.viewport.clamp_pointer(state.pointer_position.x,state.pointer_position.y).into();
+        let retiring=self.globals.remove(&key.removed).ok_or("lost retiring global")?;
+        let _retired=state.presented_output_membership.withdraw_confirmed(key.removed,
+            assignments.iter().map(|(surface,membership)|(surface,membership.clone())).collect())?;
+        state.display_handle.remove_global::<BridgeState>(retiring);
+        survivor.change_current_state(Some(timing),None,None,Some((0,0).into()));
+        self.saved.take();
+        self.revision.record_verified(key.catalog_revision,true,false);
+        self.base=vec![notice.output];
+        println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_SURVIVOR_WAYLAND survivor={} removed={} original_roles=2",
+            key.survivor,key.removed);
+        Ok(())
+    }
+
     fn apply(&mut self,state:&mut BridgeState,notice:&LiveMultiModeNotice)->Result<(),Box<dyn Error>> {
         if !self.revision.accepts(notice.catalog_revision,notice.restored,notice.kept) ||
             (notice.rearm_after_keep && !notice.kept) ||
@@ -8521,7 +8611,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 Some((head.logical_x,head.logical_y).into()));
             output.set_preferred(mode);
             state.presented_output_membership.register(head.id,output.clone())?;
-            output.create_global::<BridgeState>(&handle);
+            let global=output.create_global::<BridgeState>(&handle);
+            if multi_mode_bridge.globals.insert(head.id,global).is_some() {
+                return Err("two outputs advertised the same connector identity".into());
+            }
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector={} size={}x{} refresh_millihz={}",
                 head.id,key.width,key.height,key.refresh_millihz);
         }
@@ -9318,10 +9411,19 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         if let Some(rx)=multi_mode_rx.as_ref() {
             match rx.try_recv() {
-                Ok(notice)=>{
+                Ok(LiveMultiModeEvent::Preview(notice))=>{
                     multi_mode_bridge.apply(&mut state,&notice)?;
                     display.flush_clients()?;
                     notice.observed.try_send(()).map_err(|_|"expired Wayland mode notice acknowledgement")?;
+                }
+                Ok(LiveMultiModeEvent::Withdrawal(notice))=>{
+                    // Use the same live owned card, with an independent
+                    // readback first. The retained repaint is NOT a frame
+                    // callback for either original client surface.
+                    let owner=integrated_drm.as_ref().ok_or("preview survivor has no original live card")?;
+                    multi_mode_bridge.apply_withdrawal(&mut state,&notice,owner)?;
+                    display.flush_clients()?;
+                    notice.observed.try_send(()).map_err(|_|"expired Wayland survivor acknowledgement")?;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) if multi_mode_bridge.saved.is_some()=>{
                     return Err("native multihead mode worker vanished before Wayland restore".into());

@@ -43,7 +43,9 @@ class ReusableGpuNativeStage108(unittest.TestCase):
         self.assertIn("stream.set_read_timeout(None)?;",READER)
         self.assertIn("Ok(0)=> {",READER)
         self.assertIn("stream.set_read_timeout(None)?;",READER)
-        self.assertIn("read_exact_before_deadline_guarded(stream,&mut header[1..],&mut guard)?;",READER)
+        self.assertRegex(READER,
+                         r"reader\.read_exact_before_deadline_guarded\(stream,&mut header\[1\.\.\],\|\|\s*"
+                         r"guard\(FrameReadPhase::InFlight\)\)\?;")
         self.assertIn("self.read_exact_before_deadline_guarded(stream,pixels,&mut guard)?;",READER)
         begin=GUEST.index("# A fixed-length receiver would have exited after frame 24")
         segment=GUEST[begin:GUEST.index("kill -TERM \"$persistent_server_pid\"",begin)]

@@ -10,9 +10,11 @@ GUEST = (ROOT / "scripts/melania-qemu-native-guest.sh").read_text()
 
 class NativeAtomicOutputTest(unittest.TestCase):
     def test_one_test_only_for_complete_inventory_with_exact_existing_modes(self):
-        preflight = PREFLIGHT.split('fn qemu_two_output_mode_timeout(', 1)[0]
+        plane = PREFLIGHT.split('fn primary_plane(', 1)[1].split('fn test_targets(', 1)[0]
+        self.assertIn("PlaneType::Primary", plane)
+        preflight = PREFLIGHT.split('fn test_targets(', 1)[1].split('pub(crate) struct LiveModeCohort', 1)[0]
         for marker in ("before.active.len()!=targets.len()", "target.route==*route", "trial_ids.insert",
-                       "route.original_fb==target.owned_framebuffer", "PlaneType::Primary",
+                       "route.original_fb==target.owned_framebuffer", "primary_plane(card,route,&planes)?;",
                        'b"MODE_ID"', 'b"ACTIVE"', 'b"CRTC_ID"',
                        "AtomicCommitFlags::TEST_ONLY | AtomicCommitFlags::ALLOW_MODESET",
                        "verify_unchanged_scanout_epoch", "unchanged_since(&baseline)"):
