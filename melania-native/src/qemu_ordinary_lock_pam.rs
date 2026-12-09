@@ -77,7 +77,7 @@ impl<L:Copy+Eq,M:Copy+Eq> Gate<L,M> {
 
 /// One private inherited guest-only pipe, two equal ephemeral PAM passwords,
 /// bounded and never exposed on Wayland, argv, logs, or the host's QMP port.
-fn credentials()->Result<(Password,Password),Box<dyn Error>> {
+pub(super) fn credentials()->Result<(Password,Password),Box<dyn Error>> {
     let fd=std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD")?.parse::<i32>()?;
     if !(3..=1024).contains(&fd) {return Err("unexpected private credential descriptor".into());}
     // Validate the inherited fd before taking its unique ownership.
@@ -159,7 +159,7 @@ pub(super) fn prove<L:Copy+Eq,M:Copy+Eq>(
     Ok(DesktopStage(gate))
 }
 
-fn await_receipt<S:Copy+Eq>(auth:&mut ScopedAuthSupervisor<S>,scope:S,
+pub(super) fn await_receipt<S:Copy+Eq>(auth:&mut ScopedAuthSupervisor<S>,scope:S,
     verify:&mut dyn FnMut()->Result<(),Box<dyn Error>>)->Result<Option<ScopedReceipt<S>>,Box<dyn Error>> {
     let end=Instant::now()+Duration::from_secs(8);
     loop {

@@ -93,6 +93,8 @@ mod qemu_ordinary_lock_role_optics;
 mod qemu_ordinary_lock_gate;
 #[path="qemu_ordinary_dual_bridge.rs"]
 mod qemu_ordinary_dual_bridge;
+#[path="qemu_ordinary_dual_pam_plan.rs"]
+mod qemu_ordinary_dual_pam_plan;
 #[path="qemu_ordinary_lock_pam.rs"]
 mod qemu_ordinary_lock_pam;
 #[path="qemu_ordinary_notes_input.rs"]
@@ -170,6 +172,7 @@ struct BridgeClientState {
     // attached at accept() and cannot be forged via a Wayland request.
     // None for clients outside the isolated IME probe; fail closed.
     kernel_peer_pid: Option<u32>,
+    kernel_peer_uid: Option<u32>,
     // Only present in the explicitly disposable, three-process IME probe.
     ime_guest_lifecycle: Option<(Arc<ImeGuestLifecycle>,bool)>,
     lock_held_disconnected:Option<Arc<AtomicBool>>,
@@ -193,11 +196,12 @@ fn exact_wayland_socket_peer(stream:&UnixStream)->Result<libc::ucred,Box<dyn Err
 fn accept_prepared_lock_peer(listener:&ListeningSocket,handle:&mut DisplayHandle,expected:u32)
     ->Result<(),Box<dyn Error>> {
     while let Some(stream)=listener.accept()? {
-        let pid=u32::try_from(exact_wayland_socket_peer(&stream)?.pid).ok().filter(|pid|*pid>1);
+        let credentials=exact_wayland_socket_peer(&stream)?;
+        let pid=u32::try_from(credentials.pid).ok().filter(|pid|*pid>1);
         let trusted=pid==Some(expected);
         println!("MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED={trusted}");
         handle.insert_client(stream,Arc::new(BridgeClientState{
-            kernel_peer_pid:pid,
+            kernel_peer_pid:pid,kernel_peer_uid:Some(credentials.uid),
             lock_held_disconnected:trusted.then(||Arc::new(AtomicBool::new(false))),
             ..BridgeClientState::default()
         }))?;
@@ -8151,15 +8155,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             unsafe{libc::getuid()}!=0=>true,
         _=>return Err("ordinary PAM requires the isolated nonroot held-black fixture".into()),
     };
+    let lock_wire_dual_pam=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_PAM").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_pam &&
+            std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            unsafe{libc::getuid()}==unsafe{libc::geteuid()}=>true,
+        _=>return Err("dual PAM requires the exact disposable ordinary nonroot lock fixture".into()),
+    };
     let lock_wire_dual=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if lock_wire_held && !lock_wire_pam &&
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_held && (!lock_wire_pam || lock_wire_dual_pam) &&
             std::env::var_os("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID").is_none()=>true,
         _=>return Err("dual ordinary lock requires no-credential held optics".into()),
     };
     let lock_wire_prewarm=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPARE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if lock_wire_pam && lock_wire_held=>true,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_pam && lock_wire_held && !lock_wire_dual=>true,
         _=>return Err("KMS prewarm requires isolated ordinary PAM/lock diagnostics".into()),
     };
     let ordinary_notes=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID").as_deref() {
@@ -8173,7 +8184,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     };
     let ordinary_dual_notes=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_DUAL_NOTES_PIDS").as_deref() {
         Err(std::env::VarError::NotPresent)=>None,
-        Ok(raw) if lock_wire_dual && !lock_wire_pam && ordinary_notes.is_none() => {
+        Ok(raw) if lock_wire_dual && (!lock_wire_pam || lock_wire_dual_pam) && ordinary_notes.is_none() => {
             let (left,right)=raw.split_once(',').ok_or("missing two ordinary dual Notes PIDs")?;
             let pid=|value:&str|value.parse::<u32>().ok().filter(|pid|*pid>1 && Some(*pid)!=trusted_lock_pid)
                 .ok_or("invalid ordinary dual Notes PID");
@@ -8183,6 +8194,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         _=>return Err("ordinary dual Notes requires guarded non-PAM dual optics".into()),
     };
+    if lock_wire_dual_pam && ordinary_dual_notes.is_none() {
+        return Err("dual ordinary PAM requires both exact original Notes processes".into());
+    }
     let ordinary_notes_scoped_input=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_INPUT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if ordinary_notes.is_some() && lock_wire_pam=>true,
@@ -9996,10 +10010,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // kernel SO_PEERCRED, never an app-supplied name or declared PID.
         while let Some(stream)=listener.accept()? {
             let mut kernel_peer_pid=None;
+            let mut kernel_peer_uid=None;
             let mut trusted_ime_socket=false;
             if trusted_ime_pid.is_some()||trusted_lock_pid.is_some() {
                 let credentials=exact_wayland_socket_peer(&stream)?;
                 kernel_peer_pid=u32::try_from(credentials.pid).ok().filter(|pid|*pid>1);
+                kernel_peer_uid=Some(credentials.uid);
                 if trusted_lock_pid.is_some(){
                     println!("MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED={}",kernel_peer_pid==trusted_lock_pid);
                 }
@@ -10017,7 +10033,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 let _=std::io::stdout().flush();
             }
             handle.insert_client(stream,Arc::new(BridgeClientState{
-                kernel_peer_pid,
+                kernel_peer_pid,kernel_peer_uid,
                 lock_held_disconnected:(lock_wire_held && kernel_peer_pid.is_some() && kernel_peer_pid==trusted_lock_pid)
                     .then(||Arc::new(AtomicBool::new(false))),
                 ime_guest_lifecycle:ime_guest_lifecycle.as_ref()
@@ -10069,7 +10085,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 let still_active=||session.is_active() && owner.verify_identity().is_ok();
                 if lock_wire_dual {
                     let verdict=qemu_ordinary_dual_bridge::observe(owner.duplicate_live_fd()?,
-                        &still_active,trusted_lock_pid.ok_or("missing dual trusted locker PID")?,
+                        &still_active,trusted_lock_pid.ok_or("missing dual trusted locker PID")?,lock_wire_dual_pam,
                         &mut state,&mut display,&mut events,dual_notes_ready.then_some((&listener,&mut handle)));
                     owner.release()?;
                     verdict?;

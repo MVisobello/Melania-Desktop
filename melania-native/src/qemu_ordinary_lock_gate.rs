@@ -74,7 +74,11 @@ impl<L:Copy+Eq,P:Eq,M:Copy+Eq> OrdinaryLock<L,P,M> {
     }
 
     pub(super) fn post_death_coverage(&self,lease:L,live:&[Front<M>])->bool {
-        self.phase==Phase::Dead && lease==self.lease && exact(&self.black,live)
+        self.post_death_coverage_for(lease,&self.peer,live)
+    }
+
+    pub(super) fn post_death_coverage_for(&self,lease:L,peer:&P,live:&[Front<M>])->bool {
+        self.phase==Phase::Dead && lease==self.lease && peer==&self.peer && exact(&self.black,live)
     }
 
     pub(super) fn invalidate(&mut self) {self.fault();}

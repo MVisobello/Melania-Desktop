@@ -1,7 +1,7 @@
 name: Ordinary native lock (QEMU diagnostics)
 on:
   push:
-    branches: ['review/lock/ordinary/**', 'probe/lock/ordinary-dual-vm/**', 'probe/lock/ordinary-prewarm-vm/**', 'probe/lock/ordinary-integrated-vm/**', 'probe/lock/ordinary-dual-owned-vm/**']
+    branches: ['review/lock/ordinary/**', 'probe/lock/ordinary-dual-vm/**', 'probe/lock/ordinary-prewarm-vm/**', 'probe/lock/ordinary-integrated-vm/**', 'probe/lock/ordinary-dual-owned-vm/**', 'probe/lock/ordinary-dual-pam-vm/**']
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -40,7 +40,7 @@ jobs:
             rustc --test --edition=2021 -D warnings "$RUNNER_TEMP/$module.rs" -o "$RUNNER_TEMP/$module"
             "$RUNNER_TEMP/$module"
           done
-          for module in qemu_ordinary_lock_gate qemu_ordinary_dual_restore_evidence; do
+          for module in qemu_ordinary_lock_gate qemu_ordinary_dual_restore_evidence qemu_ordinary_dual_pam_plan; do
             printf '#[path="%s/melania-native/src/%s.rs"]\nmod %s;\n' "$PWD" "$module" "$module"
           done > "$RUNNER_TEMP/qemu_dual_restore_evidence.rs"
           rustc --test --edition=2021 -D warnings "$RUNNER_TEMP/qemu_dual_restore_evidence.rs" -o "$RUNNER_TEMP/qemu_dual_restore_evidence"
@@ -77,7 +77,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-dual-owned-vm/') && fromJSON('["dual-owned"]') || startsWith(github.ref_name, 'probe/lock/ordinary-integrated-vm/') && fromJSON('["dual-held", "restore"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-vm/') && fromJSON('["dual-held"]') || startsWith(github.ref_name, 'probe/lock/ordinary-prewarm-vm/') && fromJSON('["restore"]') || fromJSON('["refusal", "auth", "restore", "restore-input"]') }}
+        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-dual-pam-vm/') && fromJSON('["dual-pam"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-owned-vm/') && fromJSON('["dual-owned"]') || startsWith(github.ref_name, 'probe/lock/ordinary-integrated-vm/') && fromJSON('["dual-held", "restore"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-vm/') && fromJSON('["dual-held"]') || startsWith(github.ref_name, 'probe/lock/ordinary-prewarm-vm/') && fromJSON('["restore"]') || fromJSON('["refusal", "auth", "restore", "restore-input"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     steps:

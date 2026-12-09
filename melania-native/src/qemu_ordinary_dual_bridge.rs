@@ -4,6 +4,10 @@
 use super::*;
 use super::qemu_ordinary_lock_echo::EchoChannel;
 use super::qemu_ordinary_lock_gate::{Front,OrdinaryLock};
+use super::qemu_ordinary_dual_pam_plan::{Current,DualPamPlan};
+use super::qemu_ordinary_lock_pam::{credentials,await_receipt};
+use melania_native::native_wake_auth::{Password,ScopedAuthSupervisor};
+use std::num::NonZeroU64;
 use super::qemu_ordinary_lock_role_optics::fresh_nonce;
 use melania_native::native_gbm_scanout::{OrdinaryDualHead,qemu_ordinary_dual_optics};
 
@@ -27,16 +31,21 @@ fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant
 }
 
 pub(super) fn observe(
-    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,
+    fd:OwnedFd,eligible:&dyn Fn()->bool,trusted_pid:u32,dual_pam:bool,
     state:&mut BridgeState,display:&mut Display<BridgeState>,events:&mut calloop::EventLoop<'_,BridgeState>,
     mut desktop_admission:Option<(&ListeningSocket,&mut DisplayHandle)>,
 )->Result<(),Box<dyn Error>> {
+    let uid=unsafe{libc::getuid()};
+    if dual_pam && (uid==0 || uid!=unsafe{libc::geteuid()} || desktop_admission.is_none()) {
+        return Err("dual ordinary PAM requires its nonroot same-seat owner".into());
+    }
     let capture_locker=|state:&BridgeState|->Result<_,Box<dyn Error>>{
         let locker=state.lock_wire_pending.as_ref().ok_or("dual fixture lacks its pending locker")?;
         let lock=locker.ext_session_lock().clone();
         let client=lock.client().ok_or("dual locker died before black")?;
         let data=client.get_data::<BridgeClientState>().ok_or("dual locker lacks kernel credentials")?;
-        if data.kernel_peer_pid!=Some(trusted_pid) || !state.lock_wire_optical_commit ||
+        if data.kernel_peer_pid!=Some(trusted_pid) ||
+            (dual_pam && data.kernel_peer_uid!=Some(uid)) || !state.lock_wire_optical_commit ||
             !state.lock_input.input_blocked() {
             return Err("dual locker is not the exact trusted pending optical role".into());
         }
@@ -60,9 +69,12 @@ pub(super) fn observe(
             let slot=&slots[i];
             let top=slot.role.clone().filter(|top|top.alive()).ok_or("unknown original dual Notes role")?;
             let client=top.wl_surface().client().filter(|c|slot.pid!=trusted_pid &&
-                c.get_data::<BridgeClientState>().and_then(|d|d.kernel_peer_pid)==Some(slot.pid))
+                c.get_data::<BridgeClientState>().is_some_and(|data|data.kernel_peer_pid==Some(slot.pid) &&
+                    (!dual_pam || data.kernel_peer_uid==Some(uid))))
                 .ok_or("dual Notes role lacks exact nonlocker peer")?;
-            Ok((top,client.id(),slot.pixels.clone().ok_or("missing dual Notes SHM")?))
+            let source=NonZeroU64::new((u64::from(slot.pid)<<32)|u64::from(top.wl_surface().id().protocol_id()))
+                .ok_or("missing exact original dual Notes source epoch")?;
+            Ok((top,client.id(),slot.pixels.clone().ok_or("missing dual Notes SHM")?,source))
         };
         let pair=[snapshot(0)?,snapshot(1)?];
         if pair[0].1==pair[1].1 || pair[0].2.bytes()==pair[1].2.bytes() ||
@@ -71,7 +83,7 @@ pub(super) fn observe(
         }
         Ok(pair)
     }).transpose()?;
-    let notes_live=|| notes.as_ref().is_none_or(|pair|pair.iter().all(|(top,client,_)|
+    let notes_live=|| notes.as_ref().is_none_or(|pair|pair.iter().all(|(top,client,_,_)|
         top.alive() && top.wl_surface().is_alive() &&
         top.wl_surface().client().is_some_and(|owner|owner.id()==*client)));
     let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
@@ -219,6 +231,68 @@ pub(super) fn observe(
         challenge("input",heads,after,Instant::now()+Duration::from_secs(5),verify)?;
         pump(state,display,events,Duration::ZERO,true,verify)?;
         if !gate.post_death_coverage(lease,&fronts) {return Err("dual black lost after input".into());}
+        if dual_pam {
+            let sources=notes.as_ref().ok_or("dual PAM requires both original Notes surfaces")?;
+            let current=Current{lease,peer,owner:uid,black:fronts,scenes:[sources[0].3,sources[1].3]};
+            let mut plan=DualPamPlan::bind(gate,current).ok_or("dual PAM lost exact black, death, or owner proof")?;
+            let (poison,correct)=credentials()?;
+            let wrong=Password::from_owned(vec![b'z';64].into_boxed_slice()).ok_or("missing dual denial canary")?;
+            let mut supervisor=ScopedAuthSupervisor::default();
+            let mut history=vec![prev,nonce,post,after];
+            for (phase,password) in [("pam-denied",wrong),("pam-poison",poison),("pam-staged",correct)] {
+                let scope=plan.begin(&current,Instant::now()).ok_or("cannot open current dual PAM scope")?;
+                supervisor.begin(scope,password)?;
+                let mut hold=||->Result<(),Box<dyn Error>> {
+                    pump(state,display,events,Duration::ZERO,true,verify)?;
+                    if lock.is_alive() || !watched.load(Ordering::Acquire) ||
+                        state.blocked_keys!=2 || state.blocked_buttons!=2 ||
+                        !plan.scope_current(&current,scope,Instant::now()) {
+                        return Err("dual PAM lost exact protected source/store/owner evidence".into());
+                    }
+                    Ok(())
+                };
+                let receipt=await_receipt(&mut supervisor,scope,&mut hold)?;
+                hold()?;
+                match phase {
+                    "pam-denied" if receipt.is_none()=> {
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_PAM_DENIED_WITH_BOTH_BLACK=true");
+                    }
+                    "pam-poison"=> {
+                        let revoked=receipt.ok_or("dual PAM poison credential was rejected unexpectedly")?;
+                        let mut other=DualPamPlan::bind(gate,current).ok_or("cannot make independent dual scope")?;
+                        let foreign=other.begin(&current,Instant::now()).ok_or("cannot make foreign dual scope")?;
+                        if plan.scope_current(&current,foreign,Instant::now()) {
+                            return Err("foreign dual PAM scope accepted".into());
+                        }
+                        supervisor.revoke();
+                        plan.revoke_attempt();
+                        if supervisor.consume(revoked,scope) || plan.scope_current(&current,scope,Instant::now()) {
+                            return Err("revoked dual PAM receipt was accepted".into());
+                        }
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_PAM_FOREIGN_AND_REVOKED_REJECTED=true");
+                    }
+                    "pam-staged"=> {
+                        let allowed=receipt.ok_or("correct dual PAM credential was denied")?;
+                        if !plan.scope_current(&current,scope,Instant::now()) || !supervisor.consume(allowed,scope) {
+                            return Err("correct dual PAM result was not scoped to both original black heads".into());
+                        }
+                        // No compositor restore or input capability is produced here.
+                        println!("MELANIA_NATIVE_ORDINARY_DUAL_PAM_ACCEPTED_NO_RELEASE=true");
+                    }
+                    _=>return Err("wrong dual PAM credential was accepted".into()),
+                }
+                plan.revoke_attempt();
+                let echo=fresh_nonce(&history)?;
+                challenge(phase,heads,echo,Instant::now()+Duration::from_secs(5),verify)?;
+                history.push(echo);
+                pump(state,display,events,Duration::ZERO,true,verify)?;
+                if !gate.post_death_coverage_for(lease,peer,&fronts) ||
+                    state.blocked_keys!=2 || state.blocked_buttons!=2 {
+                    return Err("dual PAM changed the current black fronts or protected input".into());
+                }
+            }
+            println!("MELANIA_NATIVE_ORDINARY_DUAL_PAM_HELD_NO_RESTORE=true");
+        }
         println!("MELANIA_NATIVE_SESSION_READY=false");
         println!("MELANIA_NATIVE_ORDINARY_DUAL_PASS=true");
         std::io::stdout().flush()?;

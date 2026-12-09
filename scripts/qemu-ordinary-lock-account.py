@@ -45,7 +45,7 @@ def wait_for_socket(log):
 
 def verify_guest(card_name):
     if (os.getuid()!=0 or os.environ.get("MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST")!=OPT
-            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input")
+            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam")
             or Path("/sys/class/tty/tty0/active").read_text().strip()!="tty1"
             or not any(marker in (Path("/sys/class/dmi/id/sys_vendor").read_text()+
                                   Path("/sys/class/dmi/id/product_name").read_text())
@@ -67,6 +67,7 @@ def run(card_name):
     plan=(PAYLOAD/"plan").read_text().strip()
     restore=plan in ("restore","restore-input")
     scoped=plan=="restore-input"
+    dual=plan=="dual-pam"
 
     if os.path.lexists(HELPER) or os.path.lexists(PROFILE):
         raise RuntimeError("not overwriting an existing PAM configuration")
@@ -76,6 +77,7 @@ def run(card_name):
     acl={}
     created=[]
     children=[]
+    receipt_dir=None
     try:
         # Leave ACLs on the targeted guest resources only; never chmod a card
         # or add the account to a privileged group. Preserve preexisting ACLs.
@@ -104,6 +106,23 @@ def run(card_name):
         target=RUNTIME/"socket-name"
         notes_target=RUNTIME/"notes-socket-name"
         notes=None
+        dual_notes=[]
+        if dual:
+            # Receipt storage stays root-owned and inaccessible to clients.
+            # The two original children only inherit their own append ends.
+            receipt_dir=Path(tempfile.mkdtemp(prefix="melania-dual-pam-receipts-",dir="/run"))
+            for i in (0,1):
+                cache=RUNTIME/f"dual-notes-cache-{i}"
+                cache.mkdir(mode=0o700)
+                os.chown(cache,account.pw_uid,account.pw_gid)
+                stdout,stderr=(receipt_dir/f"dual-notes-{i}.stdout",receipt_dir/f"dual-notes-{i}.stderr")
+                with stdout.open("xb") as out, stderr.open("xb") as err:
+                    app=sp.Popen([*launch,str(PAYLOAD/"notes"),str(notes_target),
+                                  *(["secondary-qemu-optics"] if i==1 else [])],
+                                 stdin=sp.DEVNULL,stdout=out,stderr=err,
+                                 env=dict(base,XDG_CACHE_HOME=str(cache),MELANIA_QEMU_ORDINARY_NOTES_APP=OPT))
+                dual_notes.append((app,stdout,stderr))
+                children.append(app)
         if restore:
             notes_env=dict(base,MELANIA_QEMU_ORDINARY_NOTES_APP=OPT)
             if scoped:
@@ -130,6 +149,11 @@ def run(card_name):
                             MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD=str(fd),
                             MELANIA_NATIVE_LOCK_WIRE_PROBE="YES_QEMU_VM",MELANIA_NATIVE_WAYLAND_EXPERIMENT="YES_QEMU_VM",
                             MELANIA_NATIVE_TRUSTED_LOCK_PID=str(client.pid))
+            if dual:
+                server_env.pop("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPARE")
+                server_env.update(MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL=OPT,
+                                  MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_PAM=OPT,
+                                  MELANIA_NATIVE_QEMU_ORDINARY_DUAL_NOTES_PIDS=",".join(str(app.pid) for app,_,_ in dual_notes))
             if notes is not None:
                 server_env["MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID"]=str(notes.pid)
             if scoped:
@@ -160,15 +184,16 @@ def run(card_name):
                 if notes.poll() is not None or time.monotonic()>=by:
                     raise RuntimeError("standalone Notes window did not submit owned SHM")
                 time.sleep(.025)
-        # Registry/Notes source are ready first; otherwise cold EGL could
-        # starve the intruder visibility check in the already private VM.
-        fd=os.open(RUNTIME/"prewarm-request",os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o444)
-        os.close(fd)
-        # No protocol lock request before the same DRM lease owns a prepared
-        # EGL renderer and verified inactive black buffer. The guest bridge
-        # still takes its normal fixed 8s deadline from the actual request.
+        if dual:
+            deliver_name(notes_target)
+            ready=re.compile(r"^MELANIA_NATIVE_ORDINARY_DUAL_NOTES_READY_FOR_LOCK_MS=\d+$",re.M)
+        else:
+            # Both fixture varieties admit the locker only after their
+            # original independent desktop preparation/validation.
+            fd=os.open(RUNTIME/"prewarm-request",os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o444)
+            os.close(fd)
+            ready=re.compile(r"^MELANIA_NATIVE_ORDINARY_LOCK_GPU_PREPARED_INACTIVE_MS=\d+$",re.M)
         until=time.monotonic()+12
-        ready=re.compile(r"^MELANIA_NATIVE_ORDINARY_LOCK_GPU_PREPARED_INACTIVE_MS=\d+$",re.M)
         while not ready.search(log.read_text()):
             if server.poll() is not None or time.monotonic()>=until:
                 raise RuntimeError("ordinary GPU prewarm did not become ready")
@@ -206,6 +231,23 @@ def run(card_name):
         if notes is not None:
             wait_notes(b"MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true",3)
         print("MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true",flush=True)
+        if dual:
+            end=time.monotonic()+1.2
+            exact=b"MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true\n"
+            while time.monotonic()<end:
+                states=[]
+                for app,stdout,stderr in dual_notes:
+                    with stdout.open("rb") as out,stderr.open("rb") as err:
+                        got=out.read(len(exact)+1)
+                        if app.poll() is not None or err.read(1) or got not in (b"",exact):
+                            raise RuntimeError("dual PAM requires each exact original Notes client callback")
+                    states.append(got==exact)
+                if all(states):
+                    print("MELANIA_LOCK_ROLE_VM_DUAL_NOTES_LIVE_EXACT_CALLBACKS=2",flush=True)
+                    break
+                time.sleep(.025)
+            else:
+                raise RuntimeError("dual PAM Notes callback deadline elapsed")
         if scoped:
             wait_notes(b"MELANIA_ORDINARY_NOTES_EXACT_FOCUS_CLICK_F9=1,2,2",35)
         # The host QMP watchdog quits the disposable VM while black is
@@ -217,6 +259,10 @@ def run(card_name):
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+        if receipt_dir is not None:
+            for result in receipt_dir.iterdir():
+                result.unlink()
+            receipt_dir.rmdir()
         for saved in acl.values():
             sp.run(["/usr/bin/setfacl","--restore=-"],input=saved,check=True,timeout=5)
         for path in reversed(created):

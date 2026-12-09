@@ -110,6 +110,27 @@ if confirm_dual_notes_clients; then exit 92; fi
                 with self.assertRaises(RuntimeError):
                     D.require_notes_window(bad,i)
 
+    def test_dual_pam_has_no_restore_or_input_authority(self):
+        dual=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
+        probe=dual.split("let sources=notes.as_ref().ok_or",1)[1]
+        markers=('DualPamPlan::bind(gate,current)', 'supervisor.begin(scope,password)?',
+                 'await_receipt(&mut supervisor,scope,&mut hold)?',
+                 'supervisor.revoke()', 'supervisor.consume(allowed,scope)',
+                 'PAM_ACCEPTED_NO_RELEASE=true', 'challenge(phase,heads,echo',
+                 'PAM_HELD_NO_RESTORE=true', 'MELANIA_NATIVE_SESSION_READY=false')
+        order=[probe.index(x) for x in markers]
+        self.assertEqual(order,sorted(set(order)))
+        for bypass in ("unlock", "report_presented", "locker.lock()", "finish_restore", "forward_key"):
+            self.assertNotIn(bypass,probe)
+        with tempfile.TemporaryDirectory() as tmp:
+            serial=Path(tmp)/"serial"
+            serial.write_text(D.D+"PAM_ACCEPTED_NO_RELEASE=true\n")
+            with patch.dict(D.os.environ,{"MELANIA_LOCK_ROLE_VM_PLAN":"dual-owned"}):
+                with self.assertRaises(RuntimeError):
+                    D.read(serial)
+            with patch.dict(D.os.environ,{"MELANIA_LOCK_ROLE_VM_PLAN":"dual-pam"}):
+                self.assertEqual(D.read(serial),[D.D+"PAM_ACCEPTED_NO_RELEASE=true"])
+
     def test_needs_both_unique_complete_routes(self):
         visible=stage("visible")
         self.assertEqual(len(D.exact_pair(visible,"visible",visible[-1])),2)

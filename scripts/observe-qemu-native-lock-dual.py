@@ -24,7 +24,9 @@ def read(serial):
     if len(b)>4*1024*1024:
         raise RuntimeError("unbounded dual serial")
     lines=b[:b.rfind(b"\n")+1].decode("ascii","replace").splitlines()
+    dual_pam=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")=="dual-pam"
     if any(x.startswith((D+"FAIL=","MELANIA_LOCK_ROLE_VM_FAIL=","MELANIA_NATIVE_ORDINARY_PAM_"))
+           or (not dual_pam and x.startswith(D+"PAM_"))
            or "Kernel panic" in x for x in lines):
         raise RuntimeError("dual fixture failed or used a credential path")
     return lines
@@ -118,9 +120,10 @@ def capture(qmp,report,phase,pair,notes=False):
 
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
-    notes=plan=="dual-owned"
+    auth=plan=="dual-pam"
+    notes=plan in ("dual-owned","dual-pam")
     if os.environ.get("MELANIA_QEMU_NATIVE_VM")!="YES_DISPOSABLE_QEMU" or \
-       plan not in ("dual-held","dual-owned"):
+       plan not in ("dual-held","dual-owned","dual-pam"):
         raise RuntimeError("dual fixture not selected")
     owner=qmp.parent.stat()
     if qmp.parent!=barrier.parent or qmp==barrier or owner.st_uid!=os.getuid() or stat.S_IMODE(owner.st_mode)!=0o700:
@@ -133,7 +136,14 @@ def run(qmp,barrier,serial,report):
     dropped=D+"INPUT_DROPPED=2,2 forwarded=0,0"
     published=D+"PUBLISHED=true"
     exited=W+"CLIENT_LOCKED_EXIT=true"
-    for phase in ("visible","black","dead","input"):
+    phases=["visible","black","dead","input"]
+    auth_stages={
+        "pam-denied":"PAM_DENIED_WITH_BOTH_BLACK=true",
+        "pam-poison":"PAM_FOREIGN_AND_REVOKED_REJECTED=true",
+        "pam-staged":"PAM_ACCEPTED_NO_RELEASE=true",
+    }
+    if auth:phases.extend(auth_stages)
+    for phase in phases:
         gate=re.compile(rf"{D}AWAITING phase={phase} nonce=([0-9a-f]{{32}})")
         ready,lines=wait(serial,gate,end)
         previous=visible if phase=="black" else black
@@ -167,6 +177,9 @@ def run(qmp,barrier,serial,report):
             marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",ready[0])
         if phase=="input":
             marker(lines,D+"RECEIVED=dead",D+"INPUT_ARMED=true",dropped,ready[0])
+        if phase in auth_stages:
+            predecessor={"pam-denied":"input","pam-poison":"pam-denied","pam-staged":"pam-poison"}[phase]
+            marker(lines, reaped, dropped, D+f"RECEIVED={predecessor}", D+auth_stages[phase], ready[0])
         nonce=bytes.fromhex(ready[1])
         if nonce==bytes(16) or nonce in nonce_set:
             raise RuntimeError("zero or repeated dual challenge")
@@ -204,12 +217,16 @@ def run(qmp,barrier,serial,report):
     marker(lines,D+"RECEIVED=black",published,D+"EXACT_DISCONNECT=true",D+"RECEIVED=dead",
            D+"INPUT_ARMED=true",dropped,D+"RECEIVED=input","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     marker(lines,published,exited,reaped)
+    if auth:
+        marker(lines,D+"RECEIVED=pam-staged",D+"PAM_HELD_NO_RESTORE=true",
+               "MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     if any(k in lines for k in ("MELANIA_NATIVE_SESSION_READY=true",W+"CLIENT_REFUSED=true")):
         raise RuntimeError("unexpected readiness or refusal in dual fixture")
     capture(qmp,report,"final",black)
     QMP.qmp(qmp,"quit")
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
+    if auth:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PAM_HELD_PASS=true",flush=True)
 
 
 if __name__=="__main__":
