@@ -15,7 +15,11 @@ class NativeSeatRevocation(unittest.TestCase):
         bridge=(ROOT/"melania-native/src/wayland_bridge.rs").read_text()
         lib=(ROOT/"melania-native/src/lib.rs").read_text()
         self.assertIn("pub mod native_presentation_guard;",lib)
-        self.assertIn("pub enum PresentationPhase { Cold, Active, Revoked }",guard)
+        self.assertIn("pub enum PresentationPhase { Cold, Active, TopologyQuarantined, Revoked }",guard)
+        ticket=guard.split("pub fn ticket(",1)[1].split("pub fn accepts(",1)[0]
+        self.assertIn("(seat_active && self.phase==PresentationPhase::Active)",ticket)
+        resume=guard.split("pub fn arm_fresh_lease(",1)[1].split("pub fn begin_qemu_preview_withdrawal",1)[0]
+        self.assertIn("self.phase!=PresentationPhase::Revoked",resume)
         self.assertIn("pub fn ticket(&self,seat_active:bool)",guard)
         self.assertIn("pub fn accepts(&self,token:PresentationToken,seat_active:bool)",guard)
         self.assertIn("self.epoch=self.epoch.saturating_add(1);",guard)

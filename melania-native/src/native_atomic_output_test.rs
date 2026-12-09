@@ -22,7 +22,7 @@ pub struct ActiveTarget {
     pub owned_framebuffer:framebuffer::Handle,
 }
 
-fn find_property(card:&DrmDeviceFd,object:impl ResourceHandle,name:&[u8])
+fn find_property(card:&impl ControlDevice,object:impl ResourceHandle,name:&[u8])
     ->Result<Option<(property::Handle,u64)>,Box<dyn Error>> {
     let properties=card.get_properties(object)?;
     if properties.iter().count()>MAX_PROPERTIES {
@@ -39,7 +39,7 @@ fn find_property(card:&DrmDeviceFd,object:impl ResourceHandle,name:&[u8])
     Ok(matched)
 }
 
-fn get_property(card:&DrmDeviceFd,object:impl ResourceHandle,name:&[u8])
+pub(crate) fn get_property(card:&impl ControlDevice,object:impl ResourceHandle,name:&[u8])
     ->Result<(property::Handle,u64),Box<dyn Error>> {
     find_property(card,object,name)?.ok_or_else(||
         format!("required KMS atomic property missing: {}",String::from_utf8_lossy(name)).into())
@@ -119,7 +119,7 @@ fn apply_qemu_modes(
 }
 
 pub(crate) fn read_orientation(
-    card:&DrmDeviceFd,route:ActiveOutputRoute,
+    card:&impl ControlDevice,route:ActiveOutputRoute,
 )->Result<crate::native_mode_preview::OutputOrientation,Box<dyn Error>> {
     use crate::native_mode_preview::OutputOrientation::*;
     let plane=primary_plane(card,route,&card.plane_handles()?)?;
@@ -130,7 +130,7 @@ pub(crate) fn read_orientation(
 }
 
 fn primary_plane(
-    card:&DrmDeviceFd,route:ActiveOutputRoute,planes:&[drm::control::plane::Handle],
+    card:&impl ControlDevice,route:ActiveOutputRoute,planes:&[drm::control::plane::Handle],
 )->Result<drm::control::plane::Handle,Box<dyn Error>> {
     if planes.is_empty() || planes.len()>MAX_PLANES {
         return Err("invalid DRM plane inventory for atomic output test".into());
@@ -565,6 +565,246 @@ impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
     }
 }
 
+/// One exact KMS-side termination of a two-head preview. This is not
+/// authority to publish Wayland state or release any candidate BO: the
+/// consumer must still bind the receipt to its live seat and verify a
+/// fresh surviving-head flip from the original client scene.
+#[derive(Debug)]
+pub(crate) struct LivePreviewWithdrawal {
+    pub(crate) survivor: ActiveOutputRoute,
+    pub(crate) withdrawn: ActiveOutputRoute,
+    pub(crate) restored_mode: Mode,
+    pub(crate) restored_vblank: u32,
+}
+impl std::fmt::Display for LivePreviewWithdrawal {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        let (width,height)=self.restored_mode.size();
+        write!(f,"isolated preview lost connector {}; survivor {} restored to {}x{} at event {}",
+            u32::from(self.withdrawn.connector),u32::from(self.survivor.connector),
+            width,height,self.restored_vblank)
+    }
+}
+impl Error for LivePreviewWithdrawal {}
+
+/// Retire the private preview BOs only after proving none of them are
+/// present on any hardware plane, including planes no longer in the
+/// active connector cohort. The caller still owns these buffers and
+/// the exact seat; this never performs an ioctl to change scanout.
+pub(crate) fn verify_preview_candidate_retirement(
+    card:&DrmDeviceFd,loss:&LivePreviewWithdrawal,candidates:&[framebuffer::Handle],
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let ids=candidates.iter().map(|fb|u64::from(u32::from(*fb))).collect::<BTreeSet<_>>();
+    if candidates.len()!=4 || ids.len()!=candidates.len() ||
+        ids.contains(&u64::from(u32::from(loss.survivor.original_fb))) {
+        return Err("retiring buffers do not match the bounded preview-owned swapchain".into());
+    }
+    let mut snapshot=||->Result<_,Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (topology,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        let route=topology.single_active()?;
+        let gone=card.get_connector(loss.withdrawn.connector,false)?;
+        let disabled=card.get_crtc(loss.withdrawn.crtc)?;
+        if route.connector!=loss.survivor.connector || route.crtc!=loss.survivor.crtc ||
+            route.original_encoder!=loss.survivor.original_encoder ||
+            (route.width,route.height)!=loss.restored_mode.size() ||
+            ids.contains(&u64::from(u32::from(route.original_fb))) ||
+            !timings.iter().any(|mode|
+                mode.crtc==route.crtc && mode.position==(0,0) && mode.mode==loss.restored_mode) ||
+            read_orientation(card,route)?!=crate::native_mode_preview::OutputOrientation::Normal ||
+            gone.state()!=connector::State::Disconnected || disabled.framebuffer().is_some() ||
+            disabled.mode().is_some() {
+            return Err("survivor or disconnected CRTC changed before buffer retirement".into());
+        }
+        let planes=card.plane_handles()?;
+        if planes.is_empty() || planes.len()>MAX_PLANES {
+            return Err("unknown plane inventory during preview retirement".into());
+        }
+        let mut fronts=Vec::new();
+        for plane in planes {
+            let state=card.get_plane(plane)?;
+            let raw=get_property(card,plane,b"FB_ID")?.1;
+            let legacy=state.framebuffer().map(|fb|u64::from(u32::from(fb))).unwrap_or(0);
+            let crtc=get_property(card,plane,b"CRTC_ID")?.1;
+            if raw!=legacy || ids.contains(&raw) ||
+                crtc==u64::from(u32::from(loss.withdrawn.crtc)) {
+                return Err("a preview candidate might still be held by a hardware plane".into());
+            }
+            fronts.push((u32::from(plane),crtc,raw));
+        }
+        fronts.sort_unstable();
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok((route,fronts))
+    };
+    if snapshot()?!=snapshot()? {return Err("planes changed while pinning preview buffer retirement".into());}
+    Ok(())
+}
+
+/// Classify a missing route and optionally perform the tightly guarded
+/// physical detach and KMS rollback. Observing absence or TEST_ONLY
+/// success alone does not produce a withdrawal receipt.
+fn observe_preview_connector_loss(
+    card:&DrmDeviceFd,pinned:&QemuPairedModeBaseline,
+    expected:&native_output_topology::NativeOutputTopology,
+    timings:&[native_output_topology::ActiveOutputTiming<Mode>],
+)->Result<Option<LivePreviewWithdrawal>,Box<dyn Error>> {
+    use native_output_topology::{inspect_stable_active_outputs_with_timings,verify_single_preview_survivor};
+    let read=||->Result<_,Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        pinned.check_inventory(card)?;
+        let (live,live_timings)=inspect_stable_active_outputs_with_timings(card)?;
+        let survivor=live.single_active()?;
+        let gone=expected.active.iter().find(|r|r.connector!=survivor.connector)
+            .ok_or("preview loss has no named connector")?;
+        verify_single_preview_survivor(expected,timings,gone.connector,&live,&live_timings)?;
+        let descriptor=card.get_connector(gone.connector,false)?;
+        if descriptor.state()!=connector::State::Disconnected {
+            return Err("unavailable preview route did not report disconnected".into());
+        }
+        let crtc=card.get_crtc(gone.crtc)?;
+        let id=u64::from(u32::from(gone.crtc));
+        let binding=get_property(card,gone.connector,b"CRTC_ID")?.1;
+        let active=get_property(card,gone.crtc,b"ACTIVE")?.1;
+        let mode=get_property(card,gone.crtc,b"MODE_ID")?.1;
+        let planes=card.plane_handles()?;
+        if planes.is_empty() || planes.len()>MAX_PLANES {
+            return Err("invalid plane inventory during preview loss".into());
+        }
+        let mut attached=Vec::new();
+        for plane in planes {
+            let state=card.get_plane(plane)?;
+            let bound=get_property(card,plane,b"CRTC_ID")?.1;
+            let plane_front=get_property(card,plane,b"FB_ID")?.1;
+            let legacy_bound=state.crtc()==Some(gone.crtc);
+            let reuses_gone_front=state.framebuffer()==Some(gone.original_fb) ||
+                plane_front==u64::from(u32::from(gone.original_fb));
+            if bound==id || legacy_bound || reuses_gone_front {
+                if bound!=id || !legacy_bound || state.framebuffer()!=Some(gone.original_fb) ||
+                    plane_front!=u64::from(u32::from(gone.original_fb)) ||
+                    get_property(card,plane,b"type")?.1!=PlaneType::Primary as u64 {
+                    return Err("lost preview route has a foreign or inconsistent plane".into());
+                }
+                attached.push(plane);
+            }
+        }
+        let expected_timing=timings.iter().find(|t|t.crtc==gone.crtc)
+            .ok_or("lost preview route has no pinned timing")?;
+        let retained=if binding==0 && active==0 && mode==0 && crtc.mode().is_none() &&
+            crtc.framebuffer().is_none() && attached.is_empty() {
+            false
+        } else if binding==id && active==1 && mode!=0 && crtc.mode()==Some(expected_timing.mode) &&
+            crtc.position()==expected_timing.position && crtc.framebuffer()==Some(gone.original_fb) &&
+            attached.len()==1 {
+            true
+        } else {
+            return Err("lost preview CRTC is neither detached nor exactly retained".into());
+        };
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        Ok((survivor,*gone,retained,mode,attached))
+    };
+    let first=read()?;
+    if read()?!=first {return Err("preview loss readback changed between samples".into());}
+    let (survivor,gone,retained,_,attached)=&first;
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_READBACK survivor={} crtc={} fb={} removed={} route={}",
+        u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
+        u32::from(gone.connector),if *retained {"retained"} else {"detached"});
+    if !*retained {return Ok(None);}
+    let [plane]=attached.as_slice() else {return Err("lost head lacks its pinned primary plane".into());};
+    // Prepare recovery without touching the still-visible scanout.
+    // The QEMU trial covers only the proved, disconnected cohort.
+    let request=||->Result<AtomicModeReq,Box<dyn Error>> {
+        let mut detach=AtomicModeReq::new();
+        for (object,property) in [
+            (gone.connector.into(),get_property(card,gone.connector,b"CRTC_ID")?.0),
+            (gone.crtc.into(),get_property(card,gone.crtc,b"ACTIVE")?.0),
+            (gone.crtc.into(),get_property(card,gone.crtc,b"MODE_ID")?.0),
+            ((*plane).into(),get_property(card,*plane,b"CRTC_ID")?.0),
+            ((*plane).into(),get_property(card,*plane,b"FB_ID")?.0),
+        ] {detach.add_raw_property(object,property,0);}
+        Ok(detach)
+    };
+    let dry_run=request()?;
+    if read()?!=first {return Err("preview loss changed before detach test".into());}
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,dry_run)?;
+    if read()?!=first {return Err("preview loss changed during detach test".into());}
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_DETACH_TEST_ONLY survivor={} fb={} removed={}",
+        u32::from(survivor.connector),u32::from(survivor.original_fb),u32::from(gone.connector));
+    match std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref() {
+        Err(std::env::VarError::NotPresent)=>return Ok(None),
+        Ok("YES_DISPOSABLE_QEMU")
+            if std::env::args_os().nth(1).is_some_and(|a|a=="--experimental-wayland-seat")=>{},
+        _=>return Err("preview detach requires the guarded QEMU Wayland seat".into()),
+    }
+    // This diagnostic never changes the survivor mode or hands off a
+    // Wayland layout. It proves solely that the orphan can be disabled
+    // while the same surviving scanout is still owned by this process.
+    let detach=request()?;
+    if read()?!=first {return Err("preview loss changed before real detach".into());}
+    card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,detach)?;
+    let settled=read()?;
+    if settled.0!=*survivor || settled.1!=*gone || settled.2 || settled.3!=0 ||
+        !settled.4.is_empty() || get_property(card,*plane,b"CRTC_ID")?.1!=0 ||
+        get_property(card,*plane,b"FB_ID")?.1!=0 || read()?!=settled {
+        return Err("preview loss detach did not preserve the exact survivor".into());
+    }
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REAL_DETACH survivor={} crtc={} fb={} removed={}",
+        u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
+        u32::from(gone.connector));
+    // Only the surviving route may change from the candidate to its
+    // previously confirmed exact mode. The pair-wide baseline still
+    // cannot be restored, and this is not a Wayland handoff.
+    let stable=pinned.topology.active.iter().find(|r|r.connector==survivor.connector &&
+        r.crtc==survivor.crtc && r.original_encoder==survivor.original_encoder)
+        .ok_or("no previous survivor route in the pinned preview baseline")?;
+    let old=pinned.timings.iter().find(|t|t.crtc==stable.crtc)
+        .ok_or("no previous survivor mode in the pinned preview baseline")?;
+    let candidate_timing=timings.iter().find(|t|t.crtc==survivor.crtc)
+        .ok_or("no current survivor preview timing")?;
+    if stable.original_fb==survivor.original_fb || old.mode==candidate_timing.mode ||
+        old.position!=(0,0) || old.mode.size()!=(stable.width,stable.height) ||
+        read_orientation(card,*survivor)?!=crate::native_mode_preview::OutputOrientation::Normal ||
+        !card.get_connector(stable.connector,false)?.modes().contains(&old.mode) {
+        return Err("preview survivor has no distinct restorable previous timing".into());
+    }
+    let guard_loss=||->Result<(),String> {
+        crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|e|e.to_string())?;
+        pinned.check_inventory(card).map_err(|e|e.to_string())?;
+        let absent=card.get_connector(gone.connector,false).map_err(|e|e.to_string())?;
+        let disabled=card.get_crtc(gone.crtc).map_err(|e|e.to_string())?;
+        if absent.state()!=connector::State::Disconnected ||
+            disabled.framebuffer().is_some() || disabled.mode().is_some() ||
+            get_property(card,gone.connector,b"CRTC_ID").map_err(|e|e.to_string())?.1!=0 ||
+            get_property(card,gone.crtc,b"ACTIVE").map_err(|e|e.to_string())?.1!=0 ||
+            get_property(card,gone.crtc,b"MODE_ID").map_err(|e|e.to_string())?.1!=0 ||
+            get_property(card,*plane,b"CRTC_ID").map_err(|e|e.to_string())?.1!=0 ||
+            get_property(card,*plane,b"FB_ID").map_err(|e|e.to_string())?.1!=0 {
+            return Err("withdrawn scanout changed during survivor rollback".into());
+        }
+        Ok(())
+    };
+    if read()?!=settled {return Err("preview survivor changed before rollback".into());}
+    let vblank=apply_qemu_mode(card,ActiveTarget{route:*survivor,owned_framebuffer:stable.original_fb},
+        old.mode,guard_loss)?;
+    guard_loss()?;
+    let (observed,observed_timings)=inspect_stable_active_outputs_with_timings(card)?;
+    native_output_topology::verify_unchanged_scanout_epoch(
+        &native_output_topology::NativeOutputTopology{active:vec![*stable]},
+        std::slice::from_ref(old),&observed,&observed_timings)?;
+    if read_orientation(card,*stable)?!=crate::native_mode_preview::OutputOrientation::Normal {
+        return Err("survivor rollback changed the pinned KMS orientation".into());
+    }
+    guard_loss()?;
+    let key=crate::outputs::exact_mode_key(&old.mode).ok_or("invalid restored timing label")?;
+    println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SURVIVOR_RESTORED survivor={} crtc={} fb={} removed={} size={}x{} refresh_millihz={} vblank={}",
+        u32::from(stable.connector),u32::from(stable.crtc),u32::from(stable.original_fb),
+        u32::from(gone.connector),key.width,key.height,key.refresh_millihz,vblank);
+    Ok(Some(LivePreviewWithdrawal{
+        survivor:*stable,withdrawn:*gone,restored_mode:old.mode,restored_vblank:vblank,
+    }))
+}
+
 /// Run one real candidate-and-restore transaction while the isolated
 /// persistent worker is between client frames. Both candidate BOs
 /// already contain that worker's retained scene. A timely Keep may hand
@@ -576,7 +816,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
     mut guard:impl FnMut()->Result<(),String>,
     mut present_live_frames:impl FnMut(
         &mut dyn FnMut()->Result<(),String>,
-        &dyn Fn(&[framebuffer::Handle])->Result<(),Box<dyn Error>>,
+        &dyn Fn(&[framebuffer::Handle],bool)->Result<(),Box<dyn Error>>,
         std::time::Instant,
         &LiveModeCohort,
     )->Result<(Vec<framebuffer::Handle>,LiveModeRevert),Box<dyn Error>>,
@@ -614,12 +854,44 @@ pub(crate) fn qemu_live_scene_roundtrip(
     if !change.validates(selected_connector,picked.route.original_fb,picked.owned_framebuffer,before,&selected_mode) {
         return Err("live roundtrip lacks a valid timing change or verified software rotation front".into());
     }
-    let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool|
+    let withdrawn=std::cell::RefCell::new(None);
+    let restore_targets=|expected_fronts:Option<&[framebuffer::Handle]>,emergency:bool,at_frame_boundary:bool|
         ->Result<Vec<ActiveTarget>,Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         pinned.check_inventory(card)?;
         let (live,timings)=inspect_stable_active_outputs_with_timings(card)?;
         if live.active.len()!=targets.len() {
+            // Tearing down a half-read frame cannot be a safe handoff:
+            // a new reader would interpret that packet's suffix as a header.
+            if live.active.len()==1 && at_frame_boundary {
+                if let Some(fronts)=expected_fronts.filter(|fronts|fronts.len()==targets.len()) {
+                    let expected=(||->Result<_,Box<dyn Error>> {
+                        let mut routes=Vec::with_capacity(targets.len());
+                        let mut timings=Vec::with_capacity(targets.len());
+                        for (target,&front) in targets.iter().zip(fronts) {
+                            let mut route=target.route;
+                            let (_,mode)=desired.iter().find(|(id,_)|*id==route.connector)
+                                .or_else(||old_modes.iter().find(|(id,_)|*id==route.connector))
+                                .ok_or("missing expected preview timing")?;
+                            let (_,slots)=candidate_slots.iter().find(|(id,_)|*id==route.connector)
+                                .ok_or("missing expected preview scanout slots")?;
+                            if !slots.contains(&front) {return Err("unowned preview front evidence".into());}
+                            route.original_fb=front;
+                            (route.width,route.height)=mode.size();
+                            routes.push(route);
+                            timings.push(native_output_topology::ActiveOutputTiming{
+                                crtc:route.crtc,mode:*mode,position:(0,0)});
+                        }
+                        Ok((native_output_topology::NativeOutputTopology{active:routes},timings))
+                    })();
+                    match expected.and_then(|(routes,timings)|
+                        observe_preview_connector_loss(card,&pinned,&routes,&timings)) {
+                        Ok(Some(receipt))=>{withdrawn.replace(Some(receipt));},
+                        Ok(None)=>{},
+                        Err(error)=>println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_UNCLASSIFIED={error}"),
+                    }
+                }
+            }
             return Err("live roundtrip output inventory changed".into());
         }
         let mut restore=Vec::new();
@@ -655,7 +927,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
         pinned.verify(card)?;
         let applied_events=apply_qemu_modes(card,targets,desired,&mut guard)?;
         guard()?;
-        restore_targets(None,false)?;
+        restore_targets(None,false,false)?;
         let combined=old_modes.iter().map(|&(id,old)|
             (id,desired.iter().find(|(connector,_)|*connector==id).map_or(old,|(_,mode)|*mode))
         ).collect::<Vec<_>>();
@@ -671,10 +943,10 @@ pub(crate) fn qemu_live_scene_roundtrip(
         let visible=std::time::Instant::now();
         let deadline=visible+crate::native_mode_preview::MODE_CONFIRMATION_WINDOW;
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2");
-        let verify_fronts=|fronts:&[framebuffer::Handle]| restore_targets(Some(fronts),false).map(|_|());
+        let verify_fronts=|fronts:&[framebuffer::Handle],boundary| restore_targets(Some(fronts),false,boundary).map(|_|());
         let (fronts,reason)=present_live_frames(&mut guard,&verify_fronts,deadline,&candidate)?;
         guard()?;
-        let restore=restore_targets(Some(&fronts),false)?;
+        let restore=restore_targets(Some(&fronts),false,false)?;
         match reason {
             LiveModeRevert::Expired if std::time::Instant::now()>=deadline=>{},
             LiveModeRevert::Requested(accepted)|LiveModeRevert::Adopted(accepted)
@@ -697,6 +969,13 @@ pub(crate) fn qemu_live_scene_roundtrip(
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_{cause}_MS={}",visible.elapsed().as_millis());
         Ok(())
     })();
+    if let Some(receipt)=withdrawn.borrow_mut().take() {
+        // Do not run paired cleanup over a proved single-head topology.
+        // The worker still treats this as terminal until it can stage
+        // the surviving scene and prove fresh scanout before publishing.
+        guard()?;
+        return Err(Box::new(receipt));
+    }
     if work.is_err() {
         // An event can fail after commit. If the lease is still ours and
         // both candidate heads match exactly, restore both together even
@@ -705,7 +984,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
         let cleanup=(||->Result<(),Box<dyn Error>> {
             guard()?;
             if pinned.verify(card).is_ok() {return Ok(());}
-            let restore=restore_targets(None,true)?;
+            let restore=restore_targets(None,true,false)?;
             test_targets(card,&restore,&old_modes,Commit::EmergencyRestore,&mut guard)?;
             pinned.verify(card)
         })();
@@ -1314,6 +1593,39 @@ pub fn with_qemu_secondary_output(
     let restored=(||->Result<(),Box<dyn Error>> {
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        // A narrowly opted-in preview may already have detached this exact
+        // secondary and restored the primary's original console. Replaying a
+        // second two-head detach would fail on a legitimately missing route.
+        // Confirm the original single console and every owned atomic binding,
+        // twice under the live seat. This is cleanup only: the inner result
+        // still governs whether the protocol/worker succeeded.
+        if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::args_os().nth(1).is_some_and(|a|a=="--experimental-wayland-seat") &&
+            card.get_connector(secondary,false)?.state()==connector::State::Disconnected {
+            let detached_console=||->Result<(),Box<dyn Error>> {
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                verify_lower(false)?;
+                if card.get_connector(secondary,false)?.state()!=connector::State::Disconnected ||
+                    get_property(card,secondary,b"CRTC_ID")?.1!=0 ||
+                    get_property(card,second,b"ACTIVE")?.1!=0 ||
+                    get_property(card,second,b"MODE_ID")?.1!=0 ||
+                    get_property(card,plane,b"CRTC_ID")?.1!=0 ||
+                    get_property(card,plane,b"FB_ID")?.1!=0 ||
+                    read_orientation(card,first)?!=crate::native_mode_preview::OutputOrientation::Normal {
+                    return Err("disconnected secondary or original console changed during final readback".into());
+                }
+                Ok(())
+            };
+            detached_console()?;
+            guard()?;
+            detached_console()?;
+            guard()?;
+            blobs.close()?;
+            println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_SINGLE_CONSOLE_RESTORED survivor={} crtc={} fb={} removed={}",
+                u32::from(first.connector),u32::from(first.crtc),u32::from(first.original_fb),
+                u32::from(secondary));
+            return Ok(());
+        }
         // Never disable an unknown scanout, even after an inner failure.
         verify_lower(true)?;
         card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,detach.clone())?;

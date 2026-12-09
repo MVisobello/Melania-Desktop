@@ -522,7 +522,7 @@ class RealClientDmabufToKms(unittest.TestCase):
         self.assertIn("GPU focus missing real D to A seat enters",CLIENT)
 
     def test_pointer_mode_geometry_is_committed_before_wayland_advertisement(self):
-        bridge=BRIDGE.split("impl LiveMultiModeBridge {",1)[1].split("// Retain resource identity",1)[0]
+        bridge=BRIDGE.split("fn apply(&mut self,state:&mut BridgeState,notice:&LiveMultiModeNotice)",1)[1].split("// Retain resource identity",1)[0]
         self.assertLess(bridge.index("state.native_presentation_guard.ticket("),
                         bridge.index("confirm_mode(staged.clone())?"))
         self.assertLess(bridge.index("rects!=notice.rects"),

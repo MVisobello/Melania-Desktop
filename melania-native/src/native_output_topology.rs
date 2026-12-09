@@ -356,6 +356,33 @@ pub fn verify_unchanged_scanout_epoch<M:PartialEq>(
     Ok(())
 }
 
+/// Readback evidence for exactly one named connector loss during a two-head
+/// preview. Only the still-active route is compared here. The caller must
+/// independently prove physical disconnect, lease ownership, and that the
+/// removed CRTC/plane is detached or still references its own exact buffer.
+pub fn verify_single_preview_survivor<M:PartialEq>(
+    preview:&NativeOutputTopology,preview_timings:&[ActiveOutputTiming<M>],
+    removed:connector::Handle,observed:&NativeOutputTopology,
+    observed_timings:&[ActiveOutputTiming<M>],
+)->Result<ActiveOutputRoute,String> {
+    verify_unchanged_scanout_epoch(preview,preview_timings,preview,preview_timings)?;
+    if preview.active.len()!=2 || !preview.active.iter().any(|r|r.connector==removed) {
+        return Err("display preview did not establish the affected connector pair".into());
+    }
+    let survivor=observed.single_active()?;
+    if survivor.connector==removed {
+        return Err("lost display preview connector still appears active".into());
+    }
+    let pinned=preview.active.iter().find(|r|r.connector!=removed)
+        .ok_or("no pinned survivor in display preview")?;
+    let timing=preview_timings.iter().find(|t|t.crtc==pinned.crtc)
+        .ok_or("no pinned survivor timing in display preview")?;
+    let expected=NativeOutputTopology{active:vec![*pinned]};
+    verify_unchanged_scanout_epoch(
+        &expected,std::slice::from_ref(timing),observed,observed_timings)?;
+    Ok(survivor)
+}
+
 /// Inspect every active route and the full kernel CRTC scanout timing in the
 /// same two-pass stability transaction. Never combine a timing from one
 /// topology epoch with connector/encoder IDs from another epoch.
@@ -526,6 +553,41 @@ mod tests {
         }];
         assert!(verify_unchanged_scanout_epoch(&routes,&timings,&routes,&foreign).is_err());
         assert!(verify_unchanged_scanout_epoch(&routes,&timings,&routes,&timings[..1]).is_err());
+    }
+    #[test]
+    fn preview_hot_unplug_requires_same_surviving_connector_crtc_fb_and_timing() {
+        let first=route(11,21,31,1920,1080);
+        let second=route(12,22,32,1280,720);
+        let preview=NativeOutputTopology{active:vec![first,second]};
+        let timing_first=ActiveOutputTiming{crtc:first.crtc,mode:60_000u32,position:(0,0)};
+        let timing_second=ActiveOutputTiming{crtc:second.crtc,mode:75_000u32,position:(0,0)};
+        let timings=[timing_first,timing_second];
+        let current=NativeOutputTopology{active:vec![first]};
+        assert_eq!(verify_single_preview_survivor(
+            &preview,&timings,second.connector,&current,&[timing_first]),Ok(first));
+        assert!(verify_single_preview_survivor(
+            &preview,&timings,first.connector,&current,&[timing_first]).is_err());
+        assert!(verify_single_preview_survivor(
+            &preview,&timings,second.connector,&preview,&timings).is_err());
+        assert!(verify_single_preview_survivor(&preview,&timings,second.connector,
+            &NativeOutputTopology{active:vec![]},&[]).is_err());
+        for rogue in [
+            ActiveOutputRoute{original_fb:control::from_u32(99).unwrap(),..first},
+            ActiveOutputRoute{original_encoder:control::from_u32(99).unwrap(),..first},
+            ActiveOutputRoute{connector:control::from_u32(99).unwrap(),..first},
+        ] {
+            assert!(verify_single_preview_survivor(&preview,&timings,second.connector,
+                &NativeOutputTopology{active:vec![rogue]},&[timing_first]).is_err());
+        }
+        for rogue in [
+            ActiveOutputTiming{mode:75_000,..timing_first},
+            ActiveOutputTiming{position:(1,0),..timing_first},
+        ] {
+            assert!(verify_single_preview_survivor(&preview,&timings,second.connector,
+                &current,&[rogue]).is_err());
+        }
+        assert!(verify_single_preview_survivor(&preview,&[timing_first,timing_first],
+            second.connector,&current,&[timing_first]).is_err());
     }
     #[test]
     fn active_crtc_readbacks_reject_same_size_mode_timing_position_and_fb_changes() {

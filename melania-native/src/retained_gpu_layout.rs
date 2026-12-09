@@ -26,6 +26,11 @@ impl GpuViewport {
     pub fn clamp_pointer(self,x:f64,y:f64)->(f64,f64) {
         (x.clamp(0.0,f64::from(self.width-1)),y.clamp(0.0,f64::from(self.height-1)))
     }
+    fn holds_entire_rect(self,rect:GpuRect)->bool {
+        rect.x>=0 && rect.y>=0 && rect.width>0 && rect.height>0 &&
+            rect.x.checked_add(rect.width).is_some_and(|x|x<=self.width) &&
+            rect.y.checked_add(rect.height).is_some_and(|y|y<=self.height)
+    }
     fn fit(self,x:i32,y:i32,width:i32,height:i32)->Option<GpuRect> {
         let inset=DECORATION_MARGIN;
         if !(1..=self.width-2*inset).contains(&width) ||
@@ -198,6 +203,28 @@ impl RetainedGpuLayout {
         Ok(next)
     }
 
+    /// Reuse exact original slot identities after a KMS-proved removal.
+    /// No new/reordered role, visibility change or client resize is part
+    /// of this bounded transition. The verified pixels may legitimately
+    /// reach the edge of the sole surviving viewport.
+    pub fn stage_qemu_single_output(
+        &self,viewport:GpuViewport,rects:&[(u64,GpuRect)],
+    )->Result<Self,&'static str> {
+        if rects.len()!=2 || self.rects.len()!=rects.len() || !self.hidden.is_empty() {
+            return Err("single-output recovery requires the exact two visible original roles");
+        }
+        let mut next=self.clone();
+        next.viewport=viewport;
+        for ((old_id,old),(id,new)) in self.bottom_to_top().zip(rects) {
+            if old_id!=*id || (old.width,old.height)!=(new.width,new.height) ||
+                !viewport.holds_entire_rect(*new) {
+                return Err("single-output recovery changed a role, order, extent or viewport");
+            }
+            next.rects.insert(*id,*new);
+        }
+        Ok(next)
+    }
+
     pub fn update_buffer(&mut self,slot:u64,width:i32,height:i32)->Result<GpuRect,&'static str> {
         if !(1..=MAX_PLACED_WINDOWS).contains(&slot) {return Err("invalid GPU surface slot");}
         let prior=self.rects.get(&slot).copied();
@@ -217,7 +244,13 @@ impl RetainedGpuLayout {
     /// leave later client resizes and drags on the committed placement.
     pub fn place_multihead_buffer(&mut self,slot:u64,width:i32,height:i32,
         outputs:&[crate::output_scale::ScaledOutput])->Result<GpuRect,&'static str> {
-        if self.geometry(slot).is_some() {return self.update_buffer(slot,width,height);}
+        if let Some(old)=self.geometry(slot) {
+            if outputs.len()==1 && (old.width,old.height)==(width,height) &&
+                self.viewport.holds_entire_rect(old) {
+                return Ok(old);
+            }
+            return self.update_buffer(slot,width,height);
+        }
         if outputs.len()!=2 || slot==0 {return Err("invalid two-head SHM placement inventory");}
         let mut heads=[outputs[0],outputs[1]];
         heads.sort_unstable_by_key(|head|(head.logical_x,head.id));
