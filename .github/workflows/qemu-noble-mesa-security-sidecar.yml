@@ -1,0 +1,57 @@
+name: Melania signed Noble metadata sidecar only
+on:
+  push:
+    branches: [probe/noble-mesa-metadata-sidecar/eb6dfa42]
+    paths: [.github/workflows/qemu-noble-mesa-security-sidecar.yml]
+permissions:
+  contents: read
+jobs:
+  public-metadata-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm exact source and public metadata-only contract
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/probe/noble-mesa-metadata-sidecar/eb6dfa42 ]]
+          [[ "$(git rev-parse HEAD^)" == eb6dfa424c0a72c3126d65b9b6a7058b30621352 ]]
+          cat <<'HASHES' | sha256sum -c
+          eac33ed781e691b1735edb2a8ab730e198d1a54dd676430386ef5af46e27dfdb  scripts/qemu-noble-mesa-security-sidecar.py
+          52986413acc5f6167057e21ce277ccd9c50be36b0391adfa76d7f6ba6b084d7e  scripts/test-qemu-noble-mesa-security-sidecar.py
+          9e3cb21df3f0ef2e5dd3b073969084b3164ad18404c34bb4e20f6c8fcd8ca112  scripts/check-qemu-noble-mesa-20261209-alt.py
+          fcda097ed4d4bc32736120b9955fb18b272d2a81b0b8be6db0fd1ad3c19bdd78  docs/NATIVE-QEMU-NOBLE-MESA-20261209-ALT.json
+          845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
+          HASHES
+          python3 scripts/test-qemu-noble-mesa-security-sidecar.py
+          python3 scripts/test-qemu-noble-mesa-20261209-alt.py
+      - name: Freeze exact Canonical public metadata, never package or image bytes
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/noble-mesa-public-metadata-exact"
+          timeout --signal=TERM --kill-after=5s 160s python3 scripts/qemu-noble-mesa-security-sidecar.py --out "$out"
+          git rev-parse HEAD > "$out/checkout-sha.txt"
+          git write-tree > "$out/source-tree.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: noble-mesa-public-metadata-ce768286
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble.InRelease
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble.main.xz
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble-updates.InRelease
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble-updates.main.xz
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble-security.InRelease
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble-security.main.xz
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble.manifest
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble-image-SHA256SUMS
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/noble-image-SHA256SUMS.gpg
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/receipt.json
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/checkout-sha.txt
+            ${{ runner.temp }}/noble-mesa-public-metadata-exact/source-tree.txt
