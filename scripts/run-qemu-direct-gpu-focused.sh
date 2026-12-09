@@ -278,14 +278,8 @@ genisoimage -quiet -R -J -V MELANIA_BIN -o payload.iso -graft-points \
   "${payload[@]}"
 printf '%s\n' 'instance-id: melania-direct-gpu-focused' 'local-hostname: melania-native-qemu' > meta-data
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
-cat > user-data <<EOF
-#cloud-config
-growpart:
-  mode: auto
-  devices: ["/"]
-resize_rootfs: true
-ssh_pwauth: false
-disable_root: false
+# Keep the existing cloud-config package stanza byte-for-byte in all old modes.
+package_config="$(cat <<EOF_STOCK_PACKAGES
 packages:
   - seatd
   - libseat1
@@ -301,13 +295,51 @@ packages:
   - libdisplay-info1
 $gdb_package
 $extra_packages
+EOF_STOCK_PACKAGES
+printf .
+)"
+package_config="${package_config%$'\n'.}"
+apt_seed=''
+strict_command=''
+if [[ "$guest_arg" == --translated-preview-revert-only ]]; then
+  source "$root/scripts/qemu-focused-signed-apt.sh"
+  limits="$(focused_qemu_phase_budget "$guest_arg")" ||
+    { echo 'Missing translated provisioning policy' >&2; exit 78; }
+  read -r provision_seconds workload_seconds <<< "$limits"
+  (( provision_seconds + workload_seconds == vm_timeout )) ||
+    { echo 'Translated provisioning may not expand the total VM budget' >&2; exit 78; }
+  # Exact original ordered package set; this mode has no GDB/GTK/XWayland extras.
+  bootstrap_packages=(seatd libseat1 libinput10 libudev1 libdrm2 libgbm1 libegl1 libgles2
+    libxkbcommon0 libwayland-client0 libwayland-server0 libdisplay-info1)
+  [[ -z "$gdb_package$extra_packages" ]] || exit 78
+  package_config=$'package_update: false\npackage_upgrade: false'
+  apt_encoded="$(base64 -w0 "$root/scripts/qemu-focused-signed-apt.sh")"
+  apt_seed=$'\n'"$(cat <<EOF_SIGNED_APT
+  - path: /usr/local/sbin/melania-qemu-focused-apt.sh
+    permissions: '0700'
+    encoding: b64
+    content: $apt_encoded
+EOF_SIGNED_APT
+)"
+  strict_command="MELANIA_QEMU_FOCUSED_SIGNED_APT=YES_DISPOSABLE_QEMU bash /usr/local/sbin/melania-qemu-focused-apt.sh $guest_arg ${bootstrap_packages[*]} > /dev/ttyS0 2>&1 || { code=\$?; echo MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f; exit \$code; }; "
+  phase_marker='echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; '
+fi
+cat > user-data <<EOF
+#cloud-config
+growpart:
+  mode: auto
+  devices: ["/"]
+resize_rootfs: true
+ssh_pwauth: false
+disable_root: false
+$package_config
 write_files:
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
     permissions: '0700'
     encoding: b64
-    content: $encoded
+    content: ${encoded}${apt_seed}
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${phase_marker}${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${strict_command}${phase_marker}${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"

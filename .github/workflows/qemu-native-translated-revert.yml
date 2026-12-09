@@ -33,8 +33,12 @@ jobs:
           git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
           git rev-parse HEAD^ > "$MELANIA_QEMU_NATIVE_REPORT_DIR/harness-parent-sha.txt"
           test "$(cat "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt")" = "$GITHUB_SHA"
-          test "$(cat "$MELANIA_QEMU_NATIVE_REPORT_DIR/harness-parent-sha.txt")" = '2768d4a02fc77b94900c21eb2f6c624d7b402ebe'
-          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-native-translated-revert.yml')"
+          test "$(cat "$MELANIA_QEMU_NATIVE_REPORT_DIR/harness-parent-sha.txt")" = '77bdb3071765ef45bc5e108ef27dfeb11025dc29'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'M\t.github/workflows/qemu-native-translated-revert.yml\nA\tscripts/qemu-focused-signed-apt.sh\nM\tscripts/run-qemu-direct-gpu-focused.sh')"
+          printf '%s  %s\n' \
+            '6576914bd443278f0315f4e6c28087041f4fe21ca57abd5a6523c350594e7631' 'scripts/qemu-focused-signed-apt.sh' \
+            '02ceb23769b370083da564f425d3c12a7f8a68df7c13060f2dd07211271eefa6' 'scripts/qemu-disposable-phase-deadline.py' \
+            | tee "$MELANIA_QEMU_NATIVE_REPORT_DIR/provisioning-sha256.txt" | sha256sum -c
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build and verify the real translated compositor and clients
@@ -42,6 +46,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/melania-qemu-native-guest.sh
           bash -n scripts/run-qemu-direct-gpu-focused.sh
+          bash -n scripts/qemu-focused-signed-apt.sh
           python3 -m unittest discover -s tests -p test_native_focused_gpu.py
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
