@@ -82,3 +82,48 @@ class ProtectedClipboardTests(unittest.TestCase):
         self.b[-2] = bridge("revoked", 13_000_000)
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_scoped_real_usb_requires_all_ordered_gestures_and_no_fixture_mode(self):
+        mark = PROOF["USB_PREFIX"]
+        good = ["open", "MELANIA_NATIVE_X11_WAKE_CLIP_INPUT=real_usb"] + [
+            f"{mark}{edge} sequence={i} slot={slot} evdev={key}"
+            for i,(slot,key) in enumerate(PROOF["USB_STAGES"],1)
+            for edge in ("WAIT","DELIVERED")
+        ] + ["revoked"]
+        def audit(lines):
+            PROOF["verify_usb"](lines,lines.index("open"),lines.index("revoked"))
+        audit(good)
+        for altered in (
+            good[:1]+["MELANIA_NATIVE_X11_WAKE_CLIP_INPUT=fixture_control"]+good[2:],
+            good[:3]+good[4:],
+            good[:3]+[good[3].replace("slot=1","slot=2")]+good[4:],
+            good[:-2]+[good[-1],good[-2]],
+            good[:1]+[good[3]]+good[1:],
+        ):
+            with self.assertRaises(ValueError):
+                audit(altered)
+
+    def test_qmp_driver_uses_real_clicks_and_ctrl_c_v_chords(self):
+        from unittest.mock import patch
+        wake = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                  "scripts/wake-qemu-native-sleep.py"))
+        probe = wake["probe_x11_clipboard_usb"]
+        serial = "\n".join(
+            f"MELANIA_NATIVE_X11_WAKE_CLIP_USB_{edge} sequence={i} slot={slot} evdev={code}"
+            for i,(slot,code,_) in enumerate(wake["X11_CLIP_USB_STAGES"],1)
+            for edge in ("WAIT","DELIVERED")
+        ) + "\n"
+        calls = []
+        def record(_,verb,body):
+            self.assertEqual(verb,"input-send-event")
+            calls.append(body["events"])
+        with patch.object(Path,"read_text",return_value=serial), patch.dict(probe.__globals__,qmp=record):
+            probe(Path("qmp"),Path("serial"))
+        self.assertEqual(sum(call[0]["type"]=="abs" for call in calls),7)
+        self.assertEqual(sum(call[0]["type"]=="btn" for call in calls),14)
+        codes = [(item["data"]["key"]["data"],item["data"]["down"])
+                 for call in calls for item in call if item["type"]=="key"]
+        self.assertEqual(codes.count(("ctrl",True)),4)
+        self.assertEqual(codes.count(("ctrl",False)),4)
+        self.assertEqual(codes.count(("c",True)),2)
+        self.assertEqual(codes.count(("v",True)),2)

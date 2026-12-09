@@ -101,3 +101,14 @@ surface that anchors the kernel-credentialed client; Smithay's selection
 wrapper does not expose its internal source resource ID. Only that exact
 client can set/request the scoped clipboard under the temporary focus.
 For X11 receipts the resource field is the actual owner/requestor XID.
+
+The distinct USB profile drives actual absolute tablet clicks on the two
+retained slots, then receives F10 arm, Ctrl+C/Ctrl+V, and F11 cleanup events
+through QMP's emulated USB HID devices and the guest's libinput. Its
+clipboard-control profile refuses diagnostic F6/F7. Physical click is used
+for focus selection only; no ordinary pointer dispatch or unrelated keys
+are admitted. Each exact Ctrl down/key down/key up/Ctrl up sequence is
+checked while the expected original window has focus. Both logs require
+seven ordered scoped gestures between the existing post-PAM proof and
+revocation, with the same payload and end-to-end transfer checks as before.
+This is virtualized USB exercise, not physical hardware qualification.

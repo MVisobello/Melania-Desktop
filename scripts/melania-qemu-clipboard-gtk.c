@@ -28,7 +28,7 @@ typedef struct {
     int status;
 #ifdef MELANIA_QEMU_X11_SLEEP_TEST
     gboolean sleep_probe, sleep_redraw;
-    gboolean wake_clipboard, wake_clipboard_armed, wake_clipboard_copied;
+    gboolean wake_clipboard, wake_clipboard_armed, wake_clipboard_copied, wake_clipboard_usb;
     char *wake_own, *wake_peer;
     guint sleep_source, sleep_attempts;
     GtkWidget *sleep_canvas, *sleep_window;
@@ -242,6 +242,17 @@ static gboolean key(GtkEventControllerKey *controller, guint keyval, guint keyco
 #ifdef MELANIA_QEMU_X11_SLEEP_TEST
     if (p->sleep_probe && keyval == GDK_KEY_F9)
         return request_sleep_redraw(p);
+    if (p->wake_clipboard_usb) {
+        if (keyval==GDK_KEY_F6 || keyval==GDK_KEY_F7)
+            return fail_wake_clipboard(p, "fixture_keys_refused_in_usb_profile");
+        if (modifiers & GDK_CONTROL_MASK) {
+            switch (gdk_keyval_to_lower(keyval)) {
+                case GDK_KEY_c: keyval=GDK_KEY_F6; break;
+                case GDK_KEY_v: keyval=GDK_KEY_F7; break;
+                default: break;
+            }
+        }
+    }
     if (p->wake_clipboard && wake_clipboard_key(p, keyval))
         return TRUE;
     if (p->wake_clipboard && keyval == GDK_KEY_F6) {
@@ -299,12 +310,15 @@ int main(int argc, char **argv) {
     p.own = p.x11 ? x11_text : wayland_text;
     p.peer = p.x11 ? wayland_text : x11_text;
     const char *clipboard_token = g_getenv("MELANIA_QEMU_X11_WAKE_CLIPBOARD_TOKEN");
+    const char *usb_clip = g_getenv("MELANIA_QEMU_X11_WAKE_CLIPBOARD_USB");
+    if (usb_clip && (!clipboard_token || strcmp(usb_clip, "YES_DISPOSABLE_QEMU"))) return 2;
     if (clipboard_token) {
 #ifdef MELANIA_QEMU_X11_SLEEP_TEST
         if (strlen(clipboard_token) != 32 || strspn(clipboard_token, "0123456789abcdef") != 32 ||
             p.allow_geometry || (p.x11 && !p.sleep_probe))
             return 2;
         p.wake_clipboard = TRUE;
+        p.wake_clipboard_usb = usb_clip != NULL;
         p.wake_own = g_strdup_printf("melania-wake:%s:%s", clipboard_token, p.role);
         p.wake_peer = g_strdup_printf("melania-wake:%s:%s", clipboard_token, p.x11 ? "WAYLAND" : "X11");
         p.own = p.wake_own;

@@ -1,8 +1,8 @@
-name: Melania protected S3 original-peer clipboard probe
+name: Melania protected S3 original-peer USB clipboard probe
 on:
   push:
     branches:
-      - 'probe/x11-s3-clipboard-runtime/**'
+      - 'probe/x11-s3-clipboard-usb/**'
 permissions:
   contents: read
 concurrency:
@@ -102,7 +102,7 @@ jobs:
           MELANIA_QEMU_SLEEP_AUTH: retained-dual-replay
           MELANIA_QEMU_SLEEP_X11_IDENTITY: enabled
           MELANIA_QEMU_SLEEP_X11_REPLAY: redraw
-          MELANIA_QEMU_SLEEP_X11_CLIPBOARD: enabled
+          MELANIA_QEMU_SLEEP_X11_CLIPBOARD: usb
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - name: Reverify archived evidence against the exact built checkout
         run: |

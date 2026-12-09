@@ -28,7 +28,26 @@ def digest(token, sender):
     return hashlib.sha256(f"melania-wake:{token}:{sender}".encode()).hexdigest()
 
 
-def verify(bridge_lines, client_logs, pinned, token):
+USB_STAGES = ((1,68),(1,46),(2,68),(2,47),(2,46),(1,47),(2,87))
+USB_PREFIX = "MELANIA_NATIVE_X11_WAKE_CLIP_USB_"
+
+
+def verify_usb(lines, open_index, revoke_index):
+    profiles = [line for line in lines if line.startswith("MELANIA_NATIVE_X11_WAKE_CLIP_INPUT=")]
+    if profiles != ["MELANIA_NATIVE_X11_WAKE_CLIP_INPUT=real_usb"]:
+        raise ValueError("the clipboard must report real USB rather than fixture control")
+    wanted = [
+        f"{USB_PREFIX}{edge} sequence={i} slot={slot} evdev={key}"
+        for i,(slot,key) in enumerate(USB_STAGES,1)
+        for edge in ("WAIT","DELIVERED")
+    ]
+    got = [(i,line) for i,line in enumerate(lines) if line.startswith(USB_PREFIX)]
+    if ([line for _,line in got] != wanted or not
+            (open_index < got[0][0] < got[-1][0] < revoke_index)):
+        raise ValueError("wrong, missing, repeated or out-of-scope physical clipboard gestures")
+
+
+def verify(bridge_lines, client_logs, pinned, token, require_usb=False):
     if re.fullmatch(r"[0-9a-f]{32}", token) is None:
         raise ValueError("the diagnostic token must be fresh 128-bit hexadecimal")
     if set(pinned) != set(ROLES) or set(client_logs) != set(ROLES):
@@ -60,6 +79,9 @@ def verify(bridge_lines, client_logs, pinned, token):
     revoked = "MELANIA_NATIVE_SLEEP_WAKE_LEASE_REMAINS_REVOKED=true"
     if bridge_lines.count(revoked) != 1 or bridge[-1][0] >= bridge_lines.index(revoked):
         raise ValueError("scope must close before normal revocation is confirmed")
+
+    if require_usb:
+        verify_usb(bridge_lines,bridge[0][0],bridge[-1][0])
 
     expected = [
         ("open", "-", "-", "-"), ("owner", "W2X", "WAYLAND", "X11"),
@@ -122,11 +144,12 @@ def main():
     parser.add_argument("--wayland-id", nargs=2, type=int, required=True, metavar=("PID", "START"))
     parser.add_argument("--x11-id", nargs=2, type=int, required=True, metavar=("PID", "START"))
     parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--require-usb", action="store_true")
     args = parser.parse_args()
     verify(args.bridge.read_text().splitlines(),
            {"WAYLAND": args.wayland.read_text().splitlines(), "X11": args.x11.read_text().splitlines()},
            {"WAYLAND": tuple(args.wayland_id), "X11": tuple(args.x11_id)},
-           args.token_file.read_text().strip())
+           args.token_file.read_text().strip(), require_usb=args.require_usb)
     print("Verified exact fresh text in both directions inside the protected wake scope.")
 
 

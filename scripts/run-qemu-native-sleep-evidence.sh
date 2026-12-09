@@ -33,14 +33,15 @@ case "$x11_replay:$x11_identity:$sleep_auth:$source_mode:$guest_image:$fresh_imp
 esac
 x11_clipboard="${MELANIA_QEMU_SLEEP_X11_CLIPBOARD:-disabled}"
 case "$x11_clipboard:$x11_replay:$x11_identity:$source_mode:$guest_image" in
-  disabled:*|enabled:redraw:enabled:bridge:forky) ;;
+  disabled:*|enabled:redraw:enabled:bridge:forky|usb:redraw:enabled:bridge:forky) ;;
   *) echo "X11 clipboard proof requires the isolated original-client F9 fixture" >&2; exit 78 ;;
 esac
-if [[ "$x11_clipboard" == enabled ]]; then
+if [[ "$x11_clipboard" != disabled ]]; then
   clipboard_broker="$root/target/debug/melania-qemu-x11-wake-clipboard-broker"
   [[ -x "$clipboard_broker" ]] || { echo "Build the limited X11 clipboard broker" >&2; exit 78; }
 fi
 qmp_flags=()
+[[ "$x11_clipboard" != usb ]] || qmp_flags+=(--require-x11-clipboard-usb)
 vm_options=(-vga none -net none)
 payload_files=()
 vm_cpu=max
@@ -228,10 +229,17 @@ case "$x11_replay:$x11_identity:$sleep_auth:$source_mode:$fresh_import" in
 esac
 x11_clipboard="$(cat /mnt/melania-native-sleep/sleep-x11-clipboard)"
 case "$x11_clipboard:$x11_replay:$x11_identity:$source_mode" in
-  disabled:*|enabled:redraw:enabled:bridge) ;;
+  disabled:*|enabled:redraw:enabled:bridge|usb:redraw:enabled:bridge) ;;
   *) fail invalid_x11_clipboard_fixture ;;
 esac
 unset MELANIA_NATIVE_QEMU_X11_WAKE_CLIPBOARD_TOKEN MELANIA_QEMU_X11_WAKE_CLIPBOARD_TOKEN
+unset MELANIA_NATIVE_QEMU_X11_WAKE_CLIPBOARD_USB MELANIA_QEMU_X11_WAKE_CLIPBOARD_USB
+clip_verify_args=()
+clip_expected_input=fixture_control
+if [[ "$x11_clipboard" == usb ]]; then
+  clip_verify_args+=(--require-usb)
+  clip_expected_input=real_usb
+fi
 clip_client_env=()
 unset MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY MELANIA_NATIVE_QEMU_X11_SLEEP_REPLAY MELANIA_NATIVE_QEMU_X11_SLEEP_REDRAW
 case "$sleep_auth" in disabled|authenticated|retained-dual|retained-dual-pam|retained-dual-replay|retained-dual-input|retained-dual-redraw) ;; *) fail invalid_wake_fixture ;; esac
@@ -306,13 +314,17 @@ if [[ "$source_mode" == bridge ]]; then
       (cd /mnt/melania-native-sleep && sha256sum gtk-client) > "$fixture/gtk.manifest"
       install -m 0555 /mnt/melania-native-sleep/gtk-client "$fixture/gtk-client"
       (cd "$fixture" && sha256sum -c --strict gtk.manifest) || fail x11_gtk_payload_mismatch
-      if [[ "$x11_clipboard" == enabled ]]; then
+      if [[ "$x11_clipboard" != disabled ]]; then
         install -m 0555 /mnt/melania-native-sleep/clipboard-broker "$fixture/clipboard-broker"
         cmp /mnt/melania-native-sleep/clipboard-broker "$fixture/clipboard-broker" || fail x11_clipboard_payload_mismatch
         clip_token="$(cat /mnt/melania-native-sleep/sleep-clipboard-token)"
         [[ "$clip_token" =~ ^[0-9a-f]{32}$ ]] || fail x11_clipboard_bad_test_token
         clip_client_env+=(MELANIA_QEMU_X11_WAKE_CLIPBOARD_TOKEN="$clip_token")
         export MELANIA_NATIVE_QEMU_X11_WAKE_CLIPBOARD_TOKEN="$clip_token"
+        if [[ "$x11_clipboard" == usb ]]; then
+          export MELANIA_NATIVE_QEMU_X11_WAKE_CLIPBOARD_USB=YES_DISPOSABLE_QEMU
+          clip_client_env+=(MELANIA_QEMU_X11_WAKE_CLIPBOARD_USB=YES_DISPOSABLE_QEMU)
+        fi
       fi
       export MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY=YES_DISPOSABLE_QEMU
       if [[ "$x11_replay" != disabled ]]; then
@@ -409,7 +421,7 @@ if [[ "$source_mode" == bridge ]]; then
     [[ "${BASH_REMATCH[1]}" == "$x11_pid" ]] || fail x11_wrong_gtk_child
     grep -Fq "MELANIA_NATIVE_X11_SLEEP_BEFORE gtk=$x11_pid gtk_start=${BASH_REMATCH[2]} xid=${BASH_REMATCH[3]} xwayland=" "$work/clock.log" ||
       fail x11_gtk_role_mismatch
-    if [[ "$x11_clipboard" == enabled ]]; then
+    if [[ "$x11_clipboard" != disabled ]]; then
       x11_start="${BASH_REMATCH[2]}"
       wayland_start="$(sed 's/^.*) //' "/proc/$client_pid/stat" | cut -d ' ' -f20)"
       [[ "$wayland_start" =~ ^[1-9][0-9]*$ ]] || fail x11_bad_wayland_peer_start
@@ -487,12 +499,12 @@ if [[ "$source_mode" == bridge && "$x11_identity" == enabled ]]; then
     gtk_after="$(sed -n 's/^MELANIA_QEMU_X11_CONTINUITY_AFTER //p' "$work/x11.log")"
     [[ -n "$gtk_before" && "$gtk_before" == "$gtk_after" ]] || fail x11_original_f9_roundtrip_missing
     [[ "$(grep -Ec '^MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true protocol_callback=(true|false)$' "$work/clock.log")" == 1 ]] || fail x11_f9_kms_receipt_missing
-    if [[ "$x11_clipboard" == enabled ]]; then
+    if [[ "$x11_clipboard" != disabled ]]; then
       python3 /mnt/melania-native-sleep/verify-x11-wake-clipboard.py \
         --bridge "$work/clock.log" --wayland "$work/client.log" --x11 "$work/x11.log" \
         --wayland-id "$client_pid" "$wayland_start" --x11-id "$x11_pid" "$x11_start" \
-        --token-file /mnt/melania-native-sleep/sleep-clipboard-token || fail x11_unverified_clipboard
-      log 'MELANIA_QEMU_X11_WAKE_CLIP_BIDIRECTIONAL=true input=fixture_control'
+        --token-file /mnt/melania-native-sleep/sleep-clipboard-token "${clip_verify_args[@]}" || fail x11_unverified_clipboard
+      log "MELANIA_QEMU_X11_WAKE_CLIP_BIDIRECTIONAL=true input=$clip_expected_input"
     else
     ! grep -Eq '^MELANIA_QEMU_CLIP_(X11|WAYLAND)_(COPY|PASTE)' "$work/x11.log" "$work/client.log" || fail x11_unexpected_clipboard
     fi
@@ -557,7 +569,7 @@ printf '%s\n' "$client_protocol" > sleep-client-protocol
 printf '%s\n' "$x11_identity" > sleep-x11-identity
 printf '%s\n' "$x11_replay" > sleep-x11-replay
 printf '%s\n' "$x11_clipboard" > sleep-x11-clipboard
-if [[ "$x11_clipboard" == enabled ]]; then
+if [[ "$x11_clipboard" != disabled ]]; then
   cp "$clipboard_broker" clipboard-broker
   cp "$root/scripts/verify-qemu-x11-wake-clipboard.py" verify-x11-wake-clipboard.py
   python3 -c 'import secrets; print(secrets.token_hex(16))' > sleep-clipboard-token
@@ -600,7 +612,7 @@ PACKAGES
   fi
   if [[ "$x11_identity" == enabled ]]; then
     printf '%s\n' '  - xwayland' '  - libgtk-4-1' >> user-data
-    [[ "$x11_clipboard" != enabled ]] || printf '%s\n' '  - libxres1' >> user-data
+    [[ "$x11_clipboard" == disabled ]] || printf '%s\n' '  - libxres1' >> user-data
   fi
 fi
 cat >> user-data <<'USER'
@@ -707,7 +719,10 @@ if [[ "$x11_replay" == redraw ]]; then
   grep -Fqx 'MELANIA_QEMU_DUAL_REPLAY_REAL_USB_INPUT=true' "$report/qmp-wake.log"
   grep -Fqx 'MELANIA_QEMU_X11_FRESH_RIGHT_AND_UNCHANGED_LEFT=true' "$report/qmp-wake.log"
 fi
-if [[ "$x11_clipboard" == enabled ]]; then
+if [[ "$x11_clipboard" == usb ]]; then
+  grep -Fqx 'MELANIA_QEMU_X11_WAKE_CLIP_BIDIRECTIONAL=true input=real_usb' "$report/serial.normalized.log"
+  grep -Fqx 'MELANIA_QEMU_X11_WAKE_CLIP_REAL_USB_COMPLETE=true' "$report/qmp-wake.log"
+elif [[ "$x11_clipboard" == enabled ]]; then
   grep -Fqx 'MELANIA_QEMU_X11_WAKE_CLIP_BIDIRECTIONAL=true input=fixture_control' "$report/serial.normalized.log"
 fi
 if [[ "$fresh_import" == enabled ]]; then

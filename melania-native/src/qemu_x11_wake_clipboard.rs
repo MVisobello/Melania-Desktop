@@ -7,6 +7,8 @@ const MIME:&str="text/plain;charset=utf-8";
 const ALT:&str="text/plain";
 const LIMIT:usize=64;
 type Owner=(u32,u64,u32);
+#[path="qemu_x11_wake_clipboard_usb.rs"]
+mod usb;
 
 fn tick()->u64 {
     let mut now=libc::timespec{tv_sec:0,tv_nsec:0};
@@ -103,9 +105,36 @@ impl Broker {
     }
 }
 
-fn press(state:&mut BridgeState,target:NativeKeyboardTarget,code:u32)->Result<(),Box<dyn Error>> {
+fn focus_target(state:&mut BridgeState,target:NativeKeyboardTarget,offer:Option<u64>)
+    ->Result<(),Box<dyn Error>> {
     let keyboard=state.seat.get_keyboard().ok_or("clipboard controls lack a keyboard object")?;
+    let client=target.surface().client().ok_or("clipboard target client disappeared")?;
+    if let Some(id)=offer {
+        if !matches!(&target,NativeKeyboardTarget::Wayland(_)) ||
+            state.qemu_x11_clipboard.as_ref().is_none_or(|scope|scope.client!=client.id() ||
+                scope.reverse.as_ref().is_none_or(|(expected,_,_)|*expected!=id)) {
+            return Err("clipboard offer focused a different client".into());
+        }
+    }
     keyboard.set_focus(state,Some(target),SERIAL_COUNTER.next_serial());
+    if let Some(id)=offer {
+        set_data_device_focus(&state.display_handle,&state.seat,Some(client));
+        set_data_device_selection(&state.display_handle,&state.seat,vec![MIME.to_owned(),ALT.to_owned()],
+            X11ClipboardOffer::QemuWake(id));
+    }
+    Ok(())
+}
+
+fn trigger(usb:&mut Option<usb::Usb>,state:&mut BridgeState,target:NativeKeyboardTarget,
+    slot:u64,code:u32,offer:Option<u64>,deadline:Instant,
+    pump:&mut impl FnMut(&mut BridgeState)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    if let Some(usb)=usb {
+        let evdev=match code {64=>46,65=>47,other=>other};
+        return usb.gesture(state,target,slot,evdev,offer,deadline,pump);
+    }
+    focus_target(state,target,offer)?;
+    let keyboard=state.seat.get_keyboard().ok_or("clipboard controls lack a keyboard object")?;
     for transition in [KeyState::Pressed,KeyState::Released] {
         keyboard.input::<(),_>(state,(code+8).into(),transition,SERIAL_COUNTER.next_serial(),
             (tick()/1000) as u32,|_,_,_|FilterResult::Forward);
@@ -115,6 +144,7 @@ fn press(state:&mut BridgeState,target:NativeKeyboardTarget,code:u32)->Result<()
 
 pub(super) fn run(state:&mut BridgeState,display:&mut Display<BridgeState>,roles:&[(u64,WlSurface)],
     pin:&qemu_x11_sleep_identity::Identity,eligible:&dyn Fn()->bool,token:&str,
+    usb_context:Option<libinput::Libinput>,
 )->Result<(),Box<dyn Error>> {
     let choose=|id|roles.iter().find(|r|r.0==id).map(|r|r.1.clone()).ok_or("missing clipboard role");
     let left=choose(1)?;let right=choose(2)?;
@@ -144,6 +174,7 @@ pub(super) fn run(state:&mut BridgeState,display:&mut Display<BridgeState>,roles
         accepting:false,source:None,reverse:None,sent:false,failed:false});
     let result=(||->Result<(),Box<dyn Error>> {
         let mut broker=Broker::start(&path,display_number,x,token)?;
+        let mut input=usb_context.map(usb::Usb::resume).transpose()?;
         let seat=state.seat.clone();
         clear_data_device_selection(&state.display_handle,&seat);
         let (_unused,discard)=UnixStream::pair()?;
@@ -168,10 +199,11 @@ pub(super) fn run(state:&mut BridgeState,display:&mut Display<BridgeState>,roles
         if next(&mut pump,&mut broker,state)?!="EMPTY_AND_PINNED"{return Err("stale X selection at wake".into());}
         println!("MELANIA_NATIVE_X11_WAKE_CLIP_STALE_BOTH_CLEARED=true");
         receipt("open","-","-","-",None,None,"-",tick());
-        println!("MELANIA_NATIVE_X11_WAKE_CLIP_INPUT=fixture_control");
-        press(state,wl.clone(),68)?; // F10 arm, no USB claim.
+        println!("MELANIA_NATIVE_X11_WAKE_CLIP_INPUT={}",
+            if input.is_some() {"real_usb"} else {"fixture_control"});
+        trigger(&mut input,state,wl.clone(),1,68,None,deadline,&mut pump)?;
         state.qemu_x11_clipboard.as_mut().unwrap().accepting=true;
-        press(state,wl.clone(),64)?; // F6 copy.
+        trigger(&mut input,state,wl.clone(),1,64,None,deadline,&mut pump)?;
         let mime=loop{pump(state)?;if let Some(mime)=state.qemu_x11_clipboard.as_ref().unwrap().source.clone(){break mime;}};
         state.qemu_x11_clipboard.as_mut().unwrap().accepting=false;
         receipt("owner","W2X","WAYLAND","X11",Some(w),None,"-",tick());
@@ -192,14 +224,16 @@ pub(super) fn run(state:&mut BridgeState,display:&mut Display<BridgeState>,roles
         if actual!=format!("melania-wake:{token}:WAYLAND").as_bytes(){return Err("wrong bytes from original Wayland source".into());}
         broker.1.write_all(&actual)?;broker.1.write_all(b"\n")?;
         if next(&mut pump,&mut broker,state)?!="PUBLISHED"{return Err("missing temporary X selection owner".into());}
-        press(state,xr.clone(),68)?;pump(state)?;press(state,xr.clone(),65)?; // arm, then F7 paste.
+        trigger(&mut input,state,xr.clone(),2,68,None,deadline,&mut pump)?;
+        pump(state)?;
+        trigger(&mut input,state,xr.clone(),2,65,None,deadline,&mut pump)?;
         let line=next(&mut pump,&mut broker,state)?;
         let parts=line.split(' ').collect::<Vec<_>>();
         let ["SENT",xid,at]=parts.as_slice() else{return Err("missing exact XSelectionRequest".into());};
         receipt("requested","W2X","WAYLAND","X11",Some(w),
             Some((x.0,x.1,u32::from_str_radix(xid,16)?)),MIME,at.parse()?);
         for _ in 0..20 {pump(state)?;}
-        press(state,xr.clone(),64)?;broker.1.write_all(b"PULL\n")?;
+        trigger(&mut input,state,xr.clone(),2,64,None,deadline,&mut pump)?;broker.1.write_all(b"PULL\n")?;
         let line=next(&mut pump,&mut broker,state)?;
         let parts=line.splitn(4,' ').collect::<Vec<_>>();
         let ["RECEIVED",xid,at,actual]=parts.as_slice() else{return Err("missing original X selection receipt".into());};
@@ -208,16 +242,15 @@ pub(super) fn run(state:&mut BridgeState,display:&mut Display<BridgeState>,roles
         receipt("owner","X2W","X11","WAYLAND",Some(owner),None,"-",at.parse()?);
         let id=tick();
         state.qemu_x11_clipboard.as_mut().unwrap().reverse=Some((id,(*actual).to_owned(),owner));
-        let key=seat.get_keyboard().ok_or("lost clipboard Wayland keyboard")?;
-        key.set_focus(state,Some(wl.clone()),SERIAL_COUNTER.next_serial());
-        set_data_device_focus(&state.display_handle,&seat,Some(client.clone()));
-        set_data_device_selection(&state.display_handle,&seat,vec![MIME.to_owned(),ALT.to_owned()],
-            X11ClipboardOffer::QemuWake(id));
-        for _ in 0..20 {pump(state)?;}
-        press(state,wl,65)?;
+        if input.is_none() {
+            focus_target(state,wl.clone(),Some(id))?;
+            for _ in 0..20 {pump(state)?;}
+        }
+        let offer=input.as_ref().map(|_|id);
+        trigger(&mut input,state,wl,1,65,offer,deadline,&mut pump)?;
         loop{pump(state)?;if state.qemu_x11_clipboard.as_ref().unwrap().sent{break;}}
         for _ in 0..20 {pump(state)?;}
-        press(state,xr,87)?; // F11: original GTK relinquishes its own X selection.
+        trigger(&mut input,state,xr,2,87,None,deadline,&mut pump)?; // F11 clears original GTK X selection.
         broker.1.write_all(b"CHECK_CLEAR\n")?;
         if next(&mut pump,&mut broker,state)?!="FINAL_X11_EMPTY" {
             return Err("original X11 selection survived clipboard teardown".into());

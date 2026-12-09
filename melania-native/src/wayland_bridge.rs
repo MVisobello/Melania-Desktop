@@ -8357,6 +8357,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))=>Some(token),
         _=>return Err("clipboard proof needs isolated authenticated original XWayland wake".into()),
     };
+    let clip_usb=match std::env::var("MELANIA_NATIVE_QEMU_X11_WAKE_CLIPBOARD_USB").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if clip_token.is_some() && qemu_x11_sleep_redraw=>true,
+        _=>return Err("real USB clipboard proves only the authenticated original fixture".into()),
+    };
     let qemu_dual_input=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_replay=>true,
@@ -9178,7 +9183,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                                 &roles,eligible,redraw,1,b'F',"X11_REDRAW",Some(pinned))?;
                                             if let Some(token)=clip_token.as_deref() {
                                                 qemu_x11_wake_clipboard::run(&mut state,&mut display,
-                                                    &roles,pinned,eligible,token)?;
+                                                    &roles,pinned,eligible,token,clip_usb.then(||resume_input_context.clone()))?;
                                             }
                                         }
                                         if qemu_dual_input {
