@@ -111,6 +111,17 @@ class AuthenticatedGuestContract(unittest.TestCase):
         self.assertIn('"$native_id" != "$labwc_id"', collector)
         self.assertIn('n<bad && bad<first && first<l && l<second && second<d', collector)
 
+    def test_only_the_disposable_labwc_fallback_uses_software_on_real_drm(self):
+        source = (ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        renderer = "WLR_BACKENDS=drm,libinput WLR_RENDERER=pixman"
+        self.assertEqual(source.count(renderer), 1)
+        self.assertLess(source.index("MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true"),
+                        source.index(renderer))
+        self.assertLess(source.index(renderer), source.index("no_real_labwc_client"))
+        self.assertLess(source.index("labwc_shutdown_failed"),
+                        source.index("MELANIA_QEMU_DM_LABWC_PIXMAN_DRM_FIXTURE=true"))
+        self.assertNotIn("WLR_BACKENDS=headless", source)
+
     def test_payload_and_workflow_enable_real_login_only_on_explicit_probe_ref(self):
         host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
         workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()

@@ -81,7 +81,11 @@ else
     fail labwc_started_before_native_release
   # The fallback is a second display-manager login, not a renderer swap
   # inside the old process and never a change to the default session.
-  labwc -C "$work/empty-config" -s "/usr/bin/bash $payload/login-labwc-client.sh" \
+  # Noble's packaged wlroots EGL device enumeration crashes with this
+  # virtio fixture. Use its explicit CPU renderer only for the Labwc fallback,
+  # while still requiring the real DRM backend on the authenticated seat.
+  WLR_BACKENDS=drm,libinput WLR_RENDERER=pixman \
+  /usr/bin/labwc -C "$work/empty-config" -s "/usr/bin/bash $payload/login-labwc-client.sh" \
     > "$work/labwc-server.log" 2>&1 &
   child=$!
   for ((i=0;i<300;i++)); do
@@ -94,5 +98,6 @@ else
   kill -TERM "$child"
   wait "$child" || fail labwc_shutdown_failed
   child=''
+  printf '%s\n' 'MELANIA_QEMU_DM_LABWC_PIXMAN_DRM_FIXTURE=true'
   printf '%s\n' 'MELANIA_QEMU_DM_LABWC_CLIENT_AND_LOGOUT=true'
 fi
