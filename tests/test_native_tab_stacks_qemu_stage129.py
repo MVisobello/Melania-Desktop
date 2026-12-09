@@ -61,6 +61,17 @@ class NativeTabStackQemu(unittest.TestCase):
         self.assertIn("scripts/inject-qemu-native-tab-stacks.py",CI)
         self.assertIn("test_native_tab_stacks_qemu_stage129.py",CI)
 
+    def test_late_tab_observer_uses_existing_host_budget_without_extending_guest(self):
+        launcher = HOST.split('python3 "$root/scripts/inject-qemu-native-tab-stacks.py"', 1)[1]
+        launcher = launcher.split("native_tabs_input_pid=$!", 1)[0]
+        self.assertIn('--out-dir "$report" --timeout 1900', launcher)
+        self.assertNotIn("--timeout 2350", launcher)
+        guest = GUEST.split("# Stage129:", 1)[1].split("real_Wayland_USB_tab_client_failed", 1)[0]
+        self.assertIn("timeout --signal=TERM --kill-after=3s 150s", guest)
+        tab = CLIENT.split('println!("MELANIA_QEMU_TAB_TWO_WAYLAND_SURFACES_READY=true");', 1)[1]
+        tab = tab.split("QEMU USB tab input/screenshots/release timed out", 1)[0]
+        self.assertIn("Duration::from_secs(90)", tab)
+
     def test_wayland_keyboard_and_owned_buffers_cannot_be_faked(self):
         for marker in (
             "MELANIA_QEMU_TAB_TWO_WAYLAND_SURFACES_READY=true",

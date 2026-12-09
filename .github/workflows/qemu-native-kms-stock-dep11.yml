@@ -28,8 +28,8 @@ jobs:
       - name: Pin the isolated workflow to the exact stock guest source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '4e50857ca330af2055abb35b77126bae375865f1'
-          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-native-kms-stock-dep11.yml')"
+          test "$(git rev-parse HEAD^)" = '490348f0659ea68ff02798a1663e986285bae5fa'
+          diff -u <(printf 'M\t.github/workflows/qemu-native-kms-stock-dep11.yml\nM\tscripts/run-qemu-melania-native.sh\nM\ttests/test_native_tab_stacks_qemu_stage129.py\n') <(git diff --name-status HEAD^ HEAD)
           mkdir -p reports/qemu-native
           git rev-parse HEAD > reports/qemu-native/checkout-sha.txt
           git rev-parse HEAD^ > reports/qemu-native/harness-parent-sha.txt
