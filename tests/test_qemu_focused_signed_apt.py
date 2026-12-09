@@ -1,5 +1,6 @@
 """Contracts for strictly scoped signed package provisioning in native GPU QEMU."""
 import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -13,8 +14,9 @@ APT = ROOT / "scripts/qemu-focused-signed-apt.sh"
 CORE = ("seatd", "libseat1", "libinput10", "libudev1", "libdrm2", "libgbm1",
         "libegl1", "libgles2", "libxkbcommon0", "libwayland-client0",
         "libwayland-server0", "libdisplay-info1")
-TARGETS = {"--direct-shm-alt-boot": (), "--native-xwayland-mixed": ("xwayland", "libgtk-4-1"),
-           "--gtk-display-idle-only": ("libgtk-4-1", "xvfb", "xauth")}
+XWAYLAND = {"--native-xwayland-clipboard-only", "--native-xwayland-multihead", "--native-xwayland-mixed"}
+GDB = {"--direct-gpu-only", "--retained-gpu-only"}
+LEGACY_PROVISION_CLASSES = {(900, 1200), (1400, 180), (1400, 240), (1400, 300), (1400, 420)}
 FAKE_APT = r'''
 import os
 from pathlib import Path
@@ -62,51 +64,75 @@ else:
 
 
 class FocusedSignedApt(unittest.TestCase):
-    def render(self, mode, extra, strict, gdb=""):
-        text = RUNNER.read_text()
-        config = 'package_block="packages:' + text.split('package_block="packages:', 1)[1].split(
-            "\ncloud-localds seed.iso", 1)[0]
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "root": str(ROOT), "encoded": "FAKE_COMPOSITOR_GUEST",
-                   "strict_provision": "yes" if strict else "", "guest_arg": mode,
-                   "extra_packages": "\n".join("  - " + x for x in extra), "gdb_package": gdb,
-                   "phase_marker": "echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; " if strict else "",
-                   "gdb_gate": "MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM " if gdb else ""}
-            subprocess.run(["bash", "-eu", "-c", config], cwd=tmp, env=env, check=True,
-                           text=True, capture_output=True)
-            return (Path(tmp) / "user-data").read_text()
+    def accepted_modes(self):
+        return sorted(set(re.findall(r"(?m)^\s*guest_arg=(--[a-z0-9-]+)$", RUNNER.read_text())))
 
-    def test_seed_preserves_exact_package_inventory_and_phase_starts_after_bootstrap(self):
-        for mode, extra in TARGETS.items():
+    def render(self, mode):
+        text = RUNNER.read_text()
+        inventory = "bootstrap_packages=(" + text.split("bootstrap_packages=(", 1)[1].split("\nreport=", 1)[0]
+        config = text.split('# Only package names from the original per-mode inventory are embedded.', 1)[1]
+        config = config.split("\ncloud-localds seed.iso", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+            target = root / "target/debug"
+            target.mkdir(parents=True)
+            for name in ("melania-qemu-clipboard-gtk", "melania-gtk-display-fixture"):
+                fake = target / name
+                fake.touch(mode=0o755)
+            env = {**os.environ, "root": str(root), "encoded": "FAKE_COMPOSITOR_GUEST",
+                   "guest_arg": mode,
+                   "phase_marker": "echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; "}
+            subprocess.run(["bash", "-eu", "-c", "payload=()\n" + inventory + "\n" + config],
+                           cwd=tmp, env=env, check=True, text=True, capture_output=True)
+            return (root / "user-data").read_text()
+
+    def test_every_accepted_dispatch_preserves_original_repository_packages_and_gdb(self):
+        modes = self.accepted_modes()
+        self.assertGreaterEqual(len(modes), 30)
+        for mode in modes:
             with self.subTest(mode=mode):
-                result = self.render(mode, extra, True)
+                result = self.render(mode)
                 self.assertNotIn("\npackages:\n", result)
                 self.assertIn("package_update: false\npackage_upgrade: false", result)
-                self.assertIn("/usr/local/sbin/melania-qemu-focused-apt.sh", result)
                 launch = result.split("/usr/local/sbin/melania-qemu-focused-apt.sh " + mode + " ", 1)[1]
                 packages = shlex.split(launch.split(" > /dev/ttyS0", 1)[0])
+                extra = (("gdb",) if mode in GDB else
+                         ("xwayland", "libgtk-4-1") if mode in XWAYLAND else
+                         ("libgtk-4-1", "xvfb", "xauth") if mode.startswith("--gtk-display") else ())
                 self.assertEqual(tuple(packages), CORE + extra)
+                self.assertEqual("MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM" in launch, mode in GDB)
                 self.assertLess(launch.index('poweroff -f; exit $code'), launch.index("FOCUSED_WORKLOAD_START"))
                 self.assertLess(launch.index("FOCUSED_WORKLOAD_START"), launch.index("bash /usr/local/sbin/melania-qemu-native-guest.sh"))
 
-    def test_inherited_modes_do_not_gain_strict_apt_or_lose_gdb_or_cloud_init_packages(self):
-        result = self.render("--direct-gpu-only", (), False, "  - gdb")
-        packages = result.split("packages:\n", 1)[1].split("\nwrite_files:", 1)[0]
-        self.assertEqual(tuple(x[4:] for x in packages.splitlines() if x.startswith("  - ")), CORE + ("gdb",))
-        self.assertNotIn("melania-qemu-focused-apt.sh", result)
-        self.assertNotIn("FOCUSED_WORKLOAD_START", result)
-        self.assertIn("MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM", result)
-
-    def test_exact_modes_and_bounded_host_handoff(self):
+    def test_phase_policy_matches_all_and_only_the_run_modes_and_preserves_outer_workload_ceilings(self):
         source = RUNNER.read_text()
-        block = source[source.index("case \"$guest_arg\" in\n  --direct-shm-alt-boot|"):]
-        allowed = block.splitlines()[1].strip().removesuffix(")").split("|")
-        self.assertEqual(set(allowed), set(TARGETS))
-        self.assertEqual(source.count("strict_provision=yes"), 1)
-        self.assertIn("provision_seconds=1400", block)
-        self.assertIn("workload_seconds=180", block)
-        self.assertIn('if [[ "$guest_arg" == --gtk-display-idle-only ]]; then workload_seconds=240; fi', block)
+        mode_cases = source.split('root="$(cd ', 1)[0]
+        ceilings = {}
+        for arm in mode_cases.split(";;"):
+            old = re.search(r"(?m)^\s*vm_timeout=(\d+)$", arm)
+            if old:
+                for mode in re.findall(r"(?m)^\s*guest_arg=(--[a-z0-9-]+)$", arm):
+                    ceilings[mode] = int(old[1])
+        self.assertEqual(sorted(ceilings), self.accepted_modes())
+        helper_modes = set(re.findall(r"--[a-z0-9-]+", APT.read_text().split("focused_qemu_phase_budget()")[1].split("focused_signed_apt_main")[0]))
+        self.assertEqual(helper_modes, set(ceilings))
+        groups = set()
+        for mode, previous in ceilings.items():
+            with self.subTest(mode=mode):
+                result = subprocess.run(["bash", "-c", 'source "$1"; focused_qemu_phase_budget "$2"',
+                                         "test", APT, mode], capture_output=True, text=True, check=True)
+                boot, runtime = map(int, result.stdout.split())
+                self.assertLessEqual(runtime, previous)
+                self.assertLessEqual(boot + runtime, 2100)
+                groups.add((boot, runtime))
+        self.assertEqual(groups, LEGACY_PROVISION_CLASSES)
         self.assertIn("--boot \"$provision_seconds\" --workload \"$workload_seconds\"", source)
+        self.assertNotIn('--timeout "$vm_timeout"', source)
+        self.assertIn('kill -TERM "$drag_pid"', source)
+        unknown = subprocess.run(["bash", "-c", 'source "$1"; focused_qemu_phase_budget "$2"',
+                                  "test", APT, "--gtk-display-future-only"], capture_output=True, text=True)
+        self.assertEqual(unknown.returncode, 78)
         refused = subprocess.run(["bash", APT, "--native-xwayland-mixed", "seatd"],
                                  env={"PATH": "/usr/bin:/bin"}, text=True, capture_output=True)
         self.assertEqual(refused.returncode, 78)

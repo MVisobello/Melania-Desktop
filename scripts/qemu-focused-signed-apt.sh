@@ -33,6 +33,35 @@ apt_install_from_fresh_lists() (
   exit 100
 )
 
+# One explicit policy for the host scheduler and guest admission. These
+# are host ceilings, never deadlines passed into the compositor.
+focused_qemu_phase_budget() {
+  case "${1:-}" in
+    --direct-gpu-only|--direct-shm-alt-boot|--native-xwayland-multihead|--native-xwayland-mixed)
+      printf '%s\n' '1400 180' ;;
+    --gtk-display-only|--gtk-display-secondary-only|--gtk-display-late-only|--gtk-display-idle-only|\
+    --gtk-display-rearm-only|--gtk-display-repeat-only|--gtk-display-keep-followup-only|\
+    --gtk-display-half-turn-only|--gtk-display-half-turn-keep-only|--gtk-display-half-turn-mixed-keep-only|\
+    --gtk-display-half-turn-expiry-only|--gtk-display-half-turn-portrait-keep-only|--gtk-display-half-turn-portrait-expiry-only|\
+    --preview-hot-unplug-only|--preview-survivor-only|--preview-survivor-mixed-only|\
+    --preview-rotate-removed-only|--preview-survivor-left-150-only|\
+    --persistent-shm-resize-only|--persistent-dma-resize-only|--native-xwayland-clipboard-only|\
+    --prepared-vt-only|--idle-vt-only|--pending-vt-only|--direct-shm-idle-vt-only|\
+    --gbm-shm-idle-vt-only|--dual-idle-vt-only)
+      printf '%s\n' '1400 240' ;;
+    --direct-shm-fractional|--bound-absolute-only)
+      printf '%s\n' '1400 300' ;;
+    --direct-shm-only)
+      # SHM plus three finite standalone display-preview runs.
+      printf '%s\n' '1400 420' ;;
+    --retained-gpu-only|--dual-output-only)
+      # Five/seven sequential proofs: keep the old 1200s workload ceiling.
+      # A 900s boot ceiling keeps the combined watchdog within CI's 40min.
+      printf '%s\n' '900 1200' ;;
+    *) return 78 ;;
+  esac
+}
+
 focused_signed_apt_main() {
   local vendor model pkg
   [[ "${MELANIA_QEMU_FOCUSED_SIGNED_APT:-}" == YES_DISPOSABLE_QEMU && $EUID == 0 ]] ||
@@ -41,10 +70,9 @@ focused_signed_apt_main() {
   model="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
   [[ "$vendor $model" == *QEMU* || "$vendor $model" == *Bochs* || "$vendor $model" == *KVM* ]] ||
     { echo 'QEMU DMI required before focused package provisioning' >&2; return 78; }
-  case "${1:-}" in
-    --direct-shm-alt-boot|--native-xwayland-mixed|--gtk-display-idle-only) shift ;;
-    *) echo 'Unapproved focused package mode' >&2; return 78 ;;
-  esac
+  focused_qemu_phase_budget "${1:-}" >/dev/null ||
+    { echo 'Unapproved focused package mode' >&2; return 78; }
+  shift
   (( $# > 0 )) || return 78
   for pkg in "$@"; do
     [[ "$pkg" =~ ^[a-z0-9][a-z0-9+.-]*$ && "$pkg" != *.deb ]] ||
