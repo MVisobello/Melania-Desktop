@@ -164,6 +164,63 @@ pub struct ScaledDesktopLayout {
     outputs:Vec<ScaledOutput>,
     projections:Vec<ScanoutProjection>,
 }
+/// Raw KMS geometry after independent route/ownership verification.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct RestoredConnectorGeometry {
+    pub connector:u32,
+    pub physical_width:u32,
+    pub physical_height:u32,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct ViewportWindow {
+    pub id:u64,
+    pub x:i32,
+    pub y:i32,
+    pub width:u32,
+    pub height:u32,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ViewportRebaseError {
+    Topology(crate::output_layout::LayoutError),
+    InvalidWindow,
+    TooManyWindows,
+    InvalidPointer,
+}
+
+/// Prospective layout and scene coordinates only. These values do not
+/// grant presentation authority and never change the live scene. A caller
+/// must independently verify a new scanout receipt and the current source
+/// generations before publishing the relocation, layout or focus together.
+#[derive(Debug)]
+pub(crate) struct ViewportRebasePlan {
+    source_revision:u64,
+    source_projections:Vec<ScanoutProjection>,
+    source_scene_generation:u64,
+    source_windows:Vec<ViewportWindow>,
+    source_pointer:(f64,f64),
+    layout:ScaledDesktopLayout,
+    windows:Vec<ViewportWindow>,
+    pointer:(f64,f64),
+}
+
+impl ViewportRebasePlan {
+    pub(crate) fn matches_source(
+        &self,layout:&ScaledDesktopLayout,scene_generation:u64,
+        windows:&[ViewportWindow],pointer:(f64,f64),
+    )->bool {
+        self.source_revision==layout.logical().revision() &&
+            self.source_projections==layout.projections() &&
+            self.source_scene_generation==scene_generation &&
+            self.source_windows==windows && self.source_pointer==pointer
+    }
+
+    pub(crate) fn prospective(&self)->(&ScaledDesktopLayout,&[ViewportWindow],(f64,f64)) {
+        (&self.layout,&self.windows,self.pointer)
+    }
+}
+
 impl ScaledDesktopLayout {
     pub fn outputs(&self)->&[ScaledOutput] {&self.outputs}
     pub fn logical(&self)->&crate::output_layout::OutputLayout {&self.logical}
@@ -199,6 +256,83 @@ impl ScaledDesktopLayout {
         self.projections=projections;
         Ok(changed)
     }
+    /// Withdrawal-only projection preserving the confirmed signed logical
+    /// position, scale and orientation of the strict surviving subset.
+    pub(crate) fn stage_withdrawal_projections(
+        &self,confirmed_revision:u64,restored:&[RestoredConnectorGeometry],
+    )->Result<Self,crate::output_layout::LayoutError> {
+        use crate::output_layout::LayoutError;
+        if confirmed_revision!=self.logical.revision() {
+            return Err(LayoutError::StaleRevision);
+        }
+        if restored.is_empty() || restored.len()>=self.projections.len() {
+            return Err(LayoutError::InvalidOutput);
+        }
+        let mut projections=Vec::with_capacity(restored.len());
+        let mut seen=std::collections::BTreeSet::new();
+        for observed in restored {
+            if !seen.insert(observed.connector) {return Err(LayoutError::InvalidOutput);}
+            let projection=self.projections.iter().find(|projection|
+                projection.native_head().id==observed.connector).ok_or(LayoutError::InvalidOutput)?;
+            let raw=projection.native_head();
+            if (raw.physical_width,raw.physical_height)!=(observed.physical_width,observed.physical_height) {
+                return Err(LayoutError::InvalidOutput);
+            }
+            projections.push(*projection);
+        }
+        let mut staged=Self::default();
+        staged.reconfigure_projected(projections)?;
+        Ok(staged)
+    }
+
+    /// Convert one independently proved original survivor into an
+    /// origin-zero prospective viewport, without modifying raw scanout
+    /// geometry. Fit existing windows fully, with original extents and
+    /// order, and clamp the pointer to the half-open logical viewport.
+    pub(crate) fn stage_single_survivor_rebase(
+        &self,confirmed_revision:u64,scene_generation:u64,restored:RestoredConnectorGeometry,
+        windows:&[ViewportWindow],pointer:(f64,f64),
+    )->Result<ViewportRebasePlan,ViewportRebaseError> {
+        use crate::output_layout::LayoutError;
+        use ViewportRebaseError as Error;
+        let survivor=self.stage_withdrawal_projections(confirmed_revision,&[restored])
+            .map_err(Error::Topology)?;
+        let projection=survivor.projections()[0];
+        let viewport=survivor.logical().get(restored.connector)
+            .ok_or(Error::Topology(LayoutError::InvalidOutput))?;
+        let native=ScaledOutput{logical_x:0,logical_y:0,..projection.native_head()};
+        let rebased=ScanoutProjection::new(native,projection.orientation())
+            .ok_or(Error::Topology(LayoutError::InvalidOutput))?;
+        let mut layout=Self::default();
+        layout.reconfigure_projected(vec![rebased]).map_err(Error::Topology)?;
+
+        if windows.len()>crate::window_placement::MAX_PLACED_WINDOWS as usize {
+            return Err(Error::TooManyWindows);
+        }
+        let mut seen=std::collections::BTreeSet::new();
+        let fit=|start:i32,origin:i32,size:u32,extent:u32| {
+            let maximum=i64::from(extent.checked_sub(size).filter(|_|size>0)?);
+            let translated=(i64::from(start)-i64::from(origin)).clamp(0,maximum);
+            i32::try_from(translated).ok()
+        };
+        let mut mapped=Vec::with_capacity(windows.len());
+        for &window in windows {
+            if window.id==0 || !seen.insert(window.id) {return Err(Error::InvalidWindow);}
+            let x=fit(window.x,viewport.x,window.width,viewport.width).ok_or(Error::InvalidWindow)?;
+            let y=fit(window.y,viewport.y,window.height,viewport.height).ok_or(Error::InvalidWindow)?;
+            mapped.push(ViewportWindow{x,y,..window});
+        }
+        let clamp=|value:f64,origin:i32,extent:u32| {
+            value.is_finite().then(||(value-f64::from(origin)).clamp(0.0,f64::from(extent).next_down()))
+        };
+        let rebased_pointer=(clamp(pointer.0,viewport.x,viewport.width).ok_or(Error::InvalidPointer)?,
+            clamp(pointer.1,viewport.y,viewport.height).ok_or(Error::InvalidPointer)?);
+        Ok(ViewportRebasePlan{source_revision:confirmed_revision,
+            source_projections:self.projections.clone(),source_scene_generation:scene_generation,
+            source_windows:windows.to_vec(),source_pointer:pointer,
+            layout,windows:mapped,pointer:rebased_pointer})
+    }
+
     /// Membership and preferred scale of a committed surface in logical
     /// coordinates. A window spanning outputs enters all intersected heads,
     /// but takes one buffer scale from its largest *logical* visible area.
@@ -619,5 +753,118 @@ mod texture_projection_tests {
         assert_eq!(draw.source,[50.0,40.0,50.0,40.0]);
         assert_eq!(draw.destination,DamageRect{x:0,y:0,width:25,height:20});
         assert!(output.project_texture(i32::MAX,0,u32::MAX,5,50,5).is_none());
+    }
+}
+
+#[cfg(test)]
+mod survivor_rebase_tests {
+    use super::*;
+    use crate::{native_mode_preview::OutputOrientation::{Degrees180,Degrees270,Normal},
+        output_layout::{DisplayRect,LayoutError}};
+
+    fn geometry(head:ScaledOutput)->RestoredConnectorGeometry {
+        RestoredConnectorGeometry{connector:head.id,physical_width:head.physical_width,
+            physical_height:head.physical_height}
+    }
+
+    fn fixtures()->(ScaledDesktopLayout,[ScanoutProjection;3]) {
+        let scale=|units|OutputScale120::new(units).unwrap();
+        let projections=[
+            ScanoutProjection::new(ScaledOutput{id:36,logical_x:-1200,logical_y:-140,
+                physical_width:900,physical_height:600,scale:scale(180)},Degrees270).unwrap(),
+            ScanoutProjection::new(ScaledOutput{id:43,logical_x:0,logical_y:30,
+                physical_width:1280,physical_height:800,scale:scale(120)},Normal).unwrap(),
+            ScanoutProjection::new(ScaledOutput{id:50,logical_x:1700,logical_y:17,
+                physical_width:800,physical_height:600,scale:scale(120)},Normal).unwrap(),
+        ];
+        let mut current=ScaledDesktopLayout::default();
+        current.reconfigure_projected(projections.to_vec()).unwrap();
+        (current,projections)
+    }
+
+    #[test]
+    fn exact_nonorigin_projection_is_kept_until_rebase_is_requested() {
+        let (current,[left,_,other])=fixtures();
+        let revision=current.logical().revision();
+        let staged=current.stage_withdrawal_projections(revision,
+            &[geometry(other.native_head()),geometry(left.native_head())]).unwrap();
+        assert_eq!(staged.projections(),&[left,other]);
+        assert_eq!(staged.logical().get(36),Some(DisplayRect{id:36,x:-1200,y:-140,width:400,height:600}));
+        assert_eq!(current.projections().len(),3);
+        assert_eq!(current.logical().revision(),revision);
+    }
+
+    #[test]
+    fn mixed_dpi_negative_origin_rebases_roles_and_pointer_without_changing_scanout_pixels() {
+        let (current,[survivor,home,_])=fixtures();
+        let revision=current.logical().revision();
+        let windows=[ViewportWindow{id:2,x:30,y:100,width:180,height:150},
+            ViewportWindow{id:1,x:-1150,y:-90,width:180,height:150}];
+        let pointer=(-1100.25,-40.5);
+        let plan=current.stage_single_survivor_rebase(revision,7,geometry(survivor.native_head()),&windows,pointer).unwrap();
+        assert!(plan.matches_source(&current,7,&windows,pointer));
+        assert!(!plan.matches_source(&current,7,&windows,(pointer.0+1.0,pointer.1)));
+        assert!(!plan.matches_source(&current,7,&[ViewportWindow{id:3,..windows[0]},windows[1]],pointer));
+        let (layout,positions,pointer)=plan.prospective();
+        assert_eq!(layout.logical().outputs(),&[DisplayRect{id:36,x:0,y:0,width:400,height:600}]);
+        assert_eq!(layout.projections()[0].orientation(),Degrees270);
+        assert_eq!(layout.projections()[0].native_head(),ScaledOutput{logical_x:0,logical_y:0,..survivor.native_head()});
+        assert_eq!(positions,[ViewportWindow{x:220,y:240,..windows[0]},ViewportWindow{x:50,y:50,..windows[1]}]);
+        assert_eq!(pointer,(99.75,99.5));
+        assert_eq!(survivor.desktop_to_scanout(-1100.25,-40.5),layout.projections()[0].desktop_to_scanout(pointer.0,pointer.1));
+        assert_eq!(layout.surface_output_assignment(50,50,180,150,None).preferred,
+            Some((36,OutputScale120::new(180).unwrap())));
+        assert_eq!(current.projections()[1],home);
+        assert_eq!(windows[0].x,30);
+        assert!(layout.damage(50,50,180,150).iter().all(|(id,_)|*id==36));
+    }
+
+    #[test]
+    fn overflow_and_outside_policy_clamp_only_valid_windows_and_finite_pointer() {
+        let (current,[survivor,_,_])=fixtures();
+        let revision=current.logical().revision();
+        let head=geometry(survivor.native_head());
+        let w=ViewportWindow{id:1,x:i32::MAX,y:i32::MIN,width:400,height:10};
+        let plan=current.stage_single_survivor_rebase(revision,0,head,&[w],(f64::MAX,-f64::MAX)).unwrap();
+        let (layout,windows,pointer)=plan.prospective();
+        assert_eq!(windows,&[ViewportWindow{x:0,y:0,..w}]);
+        assert_eq!(pointer,(400.0_f64.next_down(),0.0));
+        assert!(layout.logical().get(36).unwrap().contains(pointer.0,pointer.1));
+        assert!(matches!(current.stage_single_survivor_rebase(revision,0,head,&[w],(f64::NAN,0.0)),
+            Err(ViewportRebaseError::InvalidPointer)));
+        for bad in [vec![ViewportWindow{width:401,..w}],vec![ViewportWindow{height:0,..w}],vec![w,w],
+            vec![ViewportWindow{id:0,..w}]] {
+            assert!(matches!(current.stage_single_survivor_rebase(revision,0,head,&bad,(0.0,0.0)),
+                Err(ViewportRebaseError::InvalidWindow)));
+        }
+        assert!(matches!(current.stage_single_survivor_rebase(revision,0,head,&[w;17],(0.0,0.0)),
+            Err(ViewportRebaseError::TooManyWindows)));
+    }
+
+    #[test]
+    fn projection_revision_and_scene_generation_reject_stale_or_replacement_inputs() {
+        let (mut current,[survivor,right,last])=fixtures();
+        let revision=current.logical().revision();
+        let head=geometry(survivor.native_head());
+        let plan=current.stage_single_survivor_rebase(revision,9,head,&[],(-1200.0,-140.0)).unwrap();
+        assert!(!plan.matches_source(&current,10,&[],(-1200.0,-140.0)));
+        let mut aliased=ScaledDesktopLayout::default();
+        aliased.reconfigure_projected(vec![survivor,last]).unwrap();
+        assert_eq!(aliased.logical().revision(),revision);
+        assert!(!plan.matches_source(&aliased,9,&[],(-1200.0,-140.0)));
+        current.reconfigure_projected(vec![survivor,ScanoutProjection::new(right.native_head(),Degrees180).unwrap(),last]).unwrap();
+        assert!(!plan.matches_source(&current,9,&[],(-1200.0,-140.0)));
+        assert!(matches!(current.stage_single_survivor_rebase(revision,9,head,&[],(0.0,0.0)),
+            Err(ViewportRebaseError::Topology(LayoutError::StaleRevision))));
+        let revision=current.logical().revision();
+        for geometry in [RestoredConnectorGeometry{connector:99,..head},
+            RestoredConnectorGeometry{physical_width:600,physical_height:900,..head}] {
+            assert!(matches!(current.stage_single_survivor_rebase(revision,9,geometry,&[],(0.0,0.0)),
+                Err(ViewportRebaseError::Topology(LayoutError::InvalidOutput))));
+        }
+        for snapshot in [vec![],vec![head,head],vec![head,geometry(right.native_head()),geometry(last.native_head())]] {
+            assert!(matches!(current.stage_withdrawal_projections(revision,&snapshot),Err(LayoutError::InvalidOutput)));
+        }
+        assert_eq!(current.logical().revision(),revision);
     }
 }

@@ -918,15 +918,18 @@ fn stage_preview_withdrawal(
         !outputs.iter().any(|head|head.id==withdrawn) {
         return Err("preview withdrawal does not match the confirmed desktops".into());
     }
-    let head=previous.projections().iter().find(|projection|
-        projection.native_head().id==survivor).ok_or("lost surviving confirmed desktop")?;
-    let native=head.native_head();
-    if (native.physical_width,native.physical_height)!=
-        (u32::from(receipt.survivor.width),u32::from(receipt.survivor.height)) ||
-        (native.logical_x,native.logical_y)!=(0,0) {
+    let layout=previous.stage_withdrawal_projections(previous.logical().revision(),&[
+        crate::output_scale::RestoredConnectorGeometry{
+            connector:survivor, physical_width:u32::from(receipt.survivor.width),
+            physical_height:u32::from(receipt.survivor.height),
+        },
+    ]).map_err(|e|format!("preview withdrawal projection: {e:?}"))?;
+    let remaining=layout.logical().get(survivor).ok_or("missing surviving output rect")?;
+    // The existing QEMU protocol/scene contract still assumes a zero-origin
+    // sole desktop. The pure projection planner does not impose that policy.
+    if (remaining.x,remaining.y)!=(0,0) {
         return Err("preview withdrawal does not match the restored output geometry".into());
     }
-    let remaining=previous.logical().get(survivor).ok_or("missing surviving output rect")?;
     let mut topology=OutputTopology::default();
     topology.replace_all(outputs).map_err(|e|format!("preview withdrawal baseline: {e:?}"))?;
     let source=last_confirmed.restore_mode_geometry(base_scene)?;
@@ -940,9 +943,6 @@ fn stage_preview_withdrawal(
         !roles.iter().zip(source.windows()).any(|(new,old)|new.rect!=old.rect) {
         return Err("preview withdrawal did not relocate the same visible roles and pixels".into());
     }
-    let mut layout=crate::output_scale::ScaledDesktopLayout::default();
-    layout.reconfigure_projected(vec![*head])
-        .map_err(|e|format!("preview withdrawal projection: {e:?}"))?;
     Ok(StagedPreviewWithdrawal{plan,source,topology,layout,last})
 }
 
