@@ -238,6 +238,60 @@ genisoimage -quiet -R -J -V MELANIA_BIN -o payload.iso -graft-points \
   "${payload[@]}"
 printf '%s\n' 'instance-id: melania-direct-gpu-focused' 'local-hostname: melania-native-qemu' > meta-data
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
+guest_setup=''
+guest_launch="MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg"
+if [[ "$guest_arg" == --standalone-egl-recovery-only ]]; then
+  # The device flag adds a second connector, not a connected display.
+  # Use the same disposable, inactive Virtual-2 preparation as the
+  # other dual-output scenarios, before Melania takes its DRM lease.
+  cat > egl-topology.sh <<'GUEST_TOPOLOGY'
+#!/bin/bash
+set -euo pipefail
+fail() { printf 'MELANIA_QEMU_NATIVE_FAIL=egl_fixture_%s\n' "$*"; exit 1; }
+first=/sys/class/drm/card0-Virtual-1
+second=/sys/class/drm/card0-Virtual-2
+dmi="$(cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name)"
+[[ "$EUID" == 0 && ( "$dmi" == *QEMU* || "$dmi" == *Bochs* || "$dmi" == *KVM* ) &&
+   -c /dev/virtio-ports/org.melania.qemu.egl-recovery ]] || fail unexpected_guest
+virtio=0
+for link in /sys/class/drm/card0/device/driver /sys/class/drm/card0/device/virtio*/driver; do
+  if [[ -L "$link" && "$(basename "$(readlink -f "$link")")" == virtio_gpu ]]; then virtio=1; fi
+done
+[[ "$virtio" == 1 && -w "$second/status" && "$(cat "$first/status")" == connected &&
+   "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == disconnected &&
+   "$(cat "$second/enabled")" == disabled ]] || fail unexpected_single_head
+trap 'printf "%s\n" detect > "$second/status" || true' EXIT
+printf '%s\n' on > "$second/status" || fail connect
+for _ in $(seq 1 50); do
+  [[ "$(cat "$second/status")" == connected ]] && break
+  sleep .1
+done
+[[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
+   "$(cat "$second/enabled")" == disabled ]] || fail second_head_not_connected_unused
+echo MELANIA_QEMU_EGL_FIXTURE_SECOND_HEAD_CONNECTED_UNUSED=true
+code=0
+bash /usr/local/sbin/melania-qemu-native-guest.sh --standalone-egl-recovery-only || code=$?
+# The KMS worker, not this setup script, must release its CRTC.
+[[ "$(cat "$second/enabled")" == disabled ]] || fail second_head_crtc_not_released
+printf '%s\n' detect > "$second/status" || fail unforce
+for _ in $(seq 1 50); do
+  [[ "$(cat "$second/status")" == disconnected ]] && break
+  sleep .1
+done
+[[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+   "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+  fail original_console_topology_not_restored
+trap - EXIT
+echo MELANIA_QEMU_EGL_FIXTURE_RESTORED_SINGLE_HEAD=true
+exit "$code"
+GUEST_TOPOLOGY
+  bash -n egl-topology.sh
+  guest_setup="  - path: /usr/local/sbin/melania-qemu-egl-topology.sh
+    permissions: '0700'
+    encoding: b64
+    content: $(base64 -w0 egl-topology.sh)"
+  guest_launch='bash /usr/local/sbin/melania-qemu-egl-topology.sh'
+fi
 cat > user-data <<EOF
 #cloud-config
 growpart:
@@ -266,8 +320,9 @@ write_files:
     permissions: '0700'
     encoding: b64
     content: $encoded
+$guest_setup
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; $guest_launch > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
