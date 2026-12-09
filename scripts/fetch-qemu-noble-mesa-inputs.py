@@ -4,9 +4,11 @@ import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 from pathlib import Path
 import runpy
 import signal
+import stat
 import subprocess
 import time
 from urllib.parse import quote, unquote, urlsplit
@@ -27,6 +29,9 @@ MAX_TRANSFER_SECONDS = 180
 PINNED_GUEST_MANIFEST_SIZE = 21275
 BYTES_PER_SECOND_RESERVE = 32 * 1024
 WORKERS = 8
+LOCKED_FILE_COUNT = 42
+LOCKED_PACKAGE_BYTES = 58_922_842
+MAX_CACHE_BYTES = 64 * 1024 * 1024
 RELEASE_CACHE = Path(__file__).resolve().parents[1] / "tests/fixtures/qemu-noble-mesa-snapshot-20261017"
 HISTORICAL_RELEASES = {
     "noble-updates": "https://snapshot.ubuntu.com/ubuntu/20261017T001000Z/dists/noble-updates/InRelease",
@@ -195,13 +200,182 @@ def acquire_signed_index(out, pocket, route, pins, *, budget, cache=RELEASE_CACH
           route["sizes"]["index"], pins["index_sha256"], route["sizes"]["index"],
           quick=True, budget=budget)
     budget.check()
-    rows = {(r["Package"], r["Version"], r["Architecture"], r.get("Filename")): r
-            for r in C["signed_index"](out, pocket, out/"ubuntu-archive-2018.gpg",
-                                       out/"gpg-home", pins)}
+    rows = {}
+    for r in C["signed_index"](out, pocket, out/"ubuntu-archive-2018.gpg", out/"gpg-home", pins):
+        ident = (r["Package"], r["Version"], r["Architecture"], r.get("Filename"))
+        C["need"](ident not in rows or rows[ident] == r, f"{pocket}: conflicting exact signed package row")
+        rows[ident] = r
     C["need"](rows, f"{pocket}: empty verified index")
     print(json.dumps({"pocket":pocket, "packages":len(rows),
                       "status":"canonical-signature-and-signed-index-verified"}), flush=True)
     return rows
+
+
+def bind_packages(plan, approved, rows, base):
+    """Bind the whole lock to freshly authenticated indexes before consulting cache."""
+    records = {}
+    tasks = [(pin, "debs") for pin in plan["packages"]] + [(pin, "base-debs") for pin in plan["base_abi_packages"]]
+    for pin, folder in tasks:
+        name, version, arch, path = (pin["name"], pin["version"], pin["arch"], pin["path"])
+        signed = rows[pin["pocket"]].get((name, version, arch, path))
+        C["need"](signed is not None, f"{name}: missing exact freshly signed package row")
+        signed_size = int(signed["Size"])
+        C["need"](0 < signed_size <= MAX_PACKAGE and pin["sha256"] == signed["SHA256"],
+                  f"{name}: unreviewed size/pin")
+        C["need"](folder != "base-debs" or base.get(name) == version, f"{name}: base ABI version drift")
+        audited = approved["packages"][name]
+        C["need"](audited["size"] == signed_size, f"{name}: transport report does not match signed size")
+        basename = Path(path).name
+        C["need"](basename not in records, f"{name}: ambiguous cache filename")
+        records[basename] = (pin, folder, signed_size, audited["exact_url"])
+    C["need"](len(records) == LOCKED_FILE_COUNT and
+              sum(r[2] for r in records.values()) == LOCKED_PACKAGE_BYTES <= MAX_CACHE_BYTES,
+              "unexpected count/total bytes for the exact Mesa package cache")
+    return records
+
+
+def cache_log(status, **extra):
+    print(json.dumps({"package_cache":status, **extra}), flush=True)
+
+
+class PackageCache:
+    """Transport only: a raw restored namespace and a newly written, vetted union."""
+    def __init__(self, path, out, records, budget, *, restored_ok=True):
+        self.budget = budget
+        self.reader = None
+        self.members = frozenset()
+        self.writer = path
+        self.ready = out/"package-cache-export-ready"
+        incoming = out/"untrusted-package-cache"
+        try:
+            # Cache actions must use the same path for restore and save. Move the
+            # raw entry without following symlinks, then create a fresh output.
+            path.rename(incoming)
+        except FileNotFoundError:
+            pass
+        path.mkdir(mode=0o700)
+        if not restored_ok:
+            cache_log("cold-restore-failed")
+            return
+        try:
+            fd = os.open(incoming, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            cache_log("cold-no-regular-cache-directory")
+            return
+        names, count, size = set(), 0, 0
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    budget.check()
+                    count += 1
+                    if count > LOCKED_FILE_COUNT or entry.name not in records or entry.name in names:
+                        raise ValueError("unexpected member or count")
+                    current = entry.stat(follow_symlinks=False)
+                    size += current.st_size
+                    if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                            or current.st_size != records[entry.name][2] or size > MAX_CACHE_BYTES):
+                        raise ValueError("member kind, link or size mismatch")
+                    names.add(entry.name)
+        except (OSError, ValueError):
+            os.close(fd)
+            cache_log("cold-malformed-cache-namespace")
+            return
+        except BaseException:
+            os.close(fd)
+            raise
+        self.reader, self.members = fd, frozenset(names)
+        cache_log("subset-awaiting-byte-validation", files=count, bytes=size)
+
+    def close(self):
+        if self.reader is not None:
+            os.close(self.reader)
+            self.reader = None
+
+    def copy_valid(self, dest, length, digest):
+        if dest.name not in self.members:
+            return False
+        stage = dest.with_suffix(".deb.cache-part")
+        try:
+            self.budget.check()
+            raw = os.open(dest.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.reader)
+            with os.fdopen(raw, "rb") as source:
+                st = os.fstat(source.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != length:
+                    return False
+                hashed, left = hashlib.sha256(), length
+                with stage.open("xb") as target:
+                    while left:
+                        self.budget.check()
+                        block = source.read(min(left, 1024 * 1024))
+                        if not block:
+                            return False
+                        target.write(block)
+                        hashed.update(block)
+                        left -= len(block)
+                if source.read(1) or hashed.hexdigest() != digest:
+                    cache_log("member-digest-rejected", file=dest.name)
+                    return False
+            self.budget.check()
+            stage.rename(dest)
+            cache_log("member-exact-signed-bytes", file=dest.name, bytes=length)
+            return True
+        except OSError:
+            cache_log("member-unreadable-cold", file=dest.name)
+            return False
+        finally:
+            stage.unlink(missing_ok=True)
+
+    def preserve(self, dest, *, export=True):
+        self.budget.check()
+        # Separate, fresh namespace, populated only after exact copy/hash or
+        # exact origin download. No speculative objects or unverified links.
+        os.link(dest, self.writer/dest.name, follow_symlinks=False)
+        if export:
+            self.ready.touch()
+        cache_log("member-authenticated-in-staging", file=dest.name)
+
+
+def acquire_packages(out, records, *, budget, cache=None):
+    missing = []
+    reused = 0
+    for item in records.items():
+        basename, (pin, folder, length, _) = item
+        dest = out/folder/basename
+        if cache is not None and cache.copy_valid(dest, length, pin["sha256"]):
+            cache.preserve(dest, export=False)
+            reused += 1
+        else:
+            missing.append(item)
+    if reused:
+        # Never publish a smaller "newest" subset by running out of time
+        # while validating the previous one. Finish reading it before network.
+        budget.check()
+        cache.ready.touch()
+    cache_log("restore-validation-complete", reused=reused, missing=len(missing))
+
+    def deb(item):
+        basename, (pin, folder, length, audited_url) = item
+        name, version, path = pin["name"], pin["version"], pin["path"]
+        dest = out/folder/basename
+        encoded = quote(path, safe="/~")
+        launchpad = "https://launchpad.net/ubuntu/+archive/primary/+files/"
+        fetch(dest, [audited_url, f"{BASE}/{encoded}", launchpad + quote(basename, safe="~"),
+                     f"{SNAPSHOT}/{encoded}"], length, pin["sha256"], length, budget=budget)
+        if cache is not None:
+            cache.preserve(dest)
+        print(f"Verified package bytes: {name} {version}", flush=True)
+
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        # Keep collecting independent completions even if another mirror fails,
+        # without admitting a partially successful cohort.
+        failures = []
+        for future in [pool.submit(deb, item) for item in missing]:
+            try:
+                future.result()
+            except (OSError, ValueError, SystemExit) as exc:
+                failures.append(str(exc))
+        if failures:
+            raise SystemExit(f"incomplete exact acquisition ({len(failures)}): " + "; ".join(failures))
 
 
 def main():
@@ -209,6 +383,8 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--new-inputs", type=Path, required=True)
     parser.add_argument("--transport", type=Path, required=True)
+    parser.add_argument("--package-cache", type=Path)
+    parser.add_argument("--cold-package-cache", action="store_true")
     a = parser.parse_args()
     budget = StageBudget()
     signal.signal(signal.SIGALRM, stage_alarm)
@@ -240,30 +416,17 @@ def main():
     rows = {}
     for pocket, p in plan["metadata"].items():
         rows[pocket] = acquire_signed_index(out, pocket, approved["metadata"][pocket], p, budget=budget)
-    def deb(task):
-        pin, folder = task
-        name, version, arch, path = (pin["name"], pin["version"], pin["arch"], pin["path"])
-        r = rows[pin["pocket"]][(name, version, arch, path)]
-        signed_size = int(r["Size"])
-        C["need"](0 < signed_size <= MAX_PACKAGE and pin["sha256"] == r["SHA256"],
-                  "unreviewed size/pin")
-        C["need"](folder != "base-debs" or base.get(name) == version, "base ABI version drift")
-        name_only = Path(path).name
-        encoded = quote(path, safe="/~")
-        launchpad = "https://launchpad.net/ubuntu/+archive/primary/+files/"
-        audited = approved["packages"][name]
-        C["need"](audited["size"] == signed_size, "transport report does not match signed size")
-        fetch(out/folder/name_only,
-              [audited["exact_url"], f"{BASE}/{encoded}", launchpad + quote(name_only, safe="~"),
-               f"{SNAPSHOT}/{encoded}"],
-              signed_size, pin["sha256"], signed_size, budget=budget)
-        print(f"Verified package bytes: {name} {version}", flush=True)
-    tasks = [(pin, "debs") for pin in plan["packages"]] + [(pin, "base-debs") for pin in plan["base_abi_packages"]]
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        list(pool.map(deb, tasks))
+    records = bind_packages(plan, approved, rows, base)
+    cache = (PackageCache(a.package_cache, out, records, budget, restored_ok=not a.cold_package_cache)
+             if a.package_cache is not None else None)
+    try:
+        acquire_packages(out, records, budget=budget, cache=cache)
+    finally:
+        if cache is not None:
+            cache.close()
     budget.check()
     signal.setitimer(signal.ITIMER_REAL, 0)
-    print(f"Complete authenticated acquisition: {len(tasks)} fixed files", flush=True)
+    print(f"Complete authenticated acquisition: {len(records)} fixed files", flush=True)
 
 
 if __name__ == "__main__":
