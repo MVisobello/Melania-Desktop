@@ -30,7 +30,8 @@ jobs:
           f66735b4ac846997f37a1d2f43a43c679600cf69f89f40a33a6c1125cd1630eb  scripts/qemu-drm-parent-witness.py
           8e77a7914f5efe8298b64115dbdf17c95da4535942d1a7458d10aa2287d8e86c  scripts/qemu-drm-driver-rebind-guest.py
           c9ed716d1b3f843bcfe6b233ebf87f1097564b67cda46f76d384d716b25a7002  scripts/check-qemu-drm-driver-rebind.py
-          fe5aa310067e8cac99b1f33e74805e22117a34e9e4dc6b689ba2d47557d08f3e  scripts/run-qemu-drm-fresh-black.sh
+          2243d5b1afad45742bd83e540ad7cc775849d361dc5e4ea38fa19eb7998b1604  scripts/run-qemu-drm-fresh-black.sh
+          92e2e0f08b69a0688483d82ee0f8bae4b1d100ba2c9f285b255d4644f4105bc9  scripts/test-qemu-noble-mesa-launcher-pin.py
           96d1a29c04845189a2a13d181063da8d3a9ad7f56f98eeaccb1fdccaa073267c  scripts/run-qemu-drm-fresh-black-host.py
           47c607777198c31886e3303b89e7ce2fba0cfa7acc064fb816d7e18efa111646  scripts/qemu-drm-fresh-black-guest.py
           52636bf1c618c3d6fd9e22117d5d1c99fe5cec0b18e3e26ed60ac04eb7b14584  scripts/qemu-drm-rebind-black.c
@@ -57,6 +58,7 @@ jobs:
           python3 scripts/test-qemu-noble-mesa-payload.py
           python3 scripts/test-qemu-noble-mesa-transport.py
           python3 scripts/test-qemu-noble-mesa-release-cache.py
+          python3 scripts/test-qemu-noble-mesa-launcher-pin.py
           for test in test_qemu_drm_driver_rebind_guest.py test_qemu_drm_driver_rebind_host.py test_qemu_drm_parent_witness.py; do
             python3 -m unittest discover -s tests -p "$test"
           done
