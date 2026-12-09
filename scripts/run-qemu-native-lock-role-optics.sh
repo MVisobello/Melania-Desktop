@@ -42,6 +42,52 @@ client=''
 server=''
 forced_second=''
 notes_pids=()
+notes_births=()
+notes_process_birth() {
+  local raw
+  local -a fields
+  [[ "$1" =~ ^[1-9][0-9]*$ && -r "/proc/$1/stat" ]] || return 1
+  raw="$(cat "/proc/$1/stat")" || return 1
+  read -r -a fields <<< "${raw##*) }"
+  [[ "${fields[0]:-}" =~ ^[RSDTtIW]$ && "${fields[19]:-}" =~ ^[1-9][0-9]*$ ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+dump_dual_notes_failure() {
+  [[ "$plan" == dual-owned ]] || return 0
+  local i birth file
+  for i in 0 1; do
+    birth="$(notes_process_birth "${notes_pids[i]:-0}" || true)"
+    file="/run/melania-native-qemu/notes-$i.log"
+    printf 'MELANIA_LOCK_ROLE_VM_DUAL_NOTES_CLIENT_DIAGNOSTIC=%d original_live=%s bytes=%s\n'       "$i" "$([[ -n "$birth" && "$birth" == "${notes_births[i]:-}" ]] && echo true || echo false)"       "$(if [[ -f "$file" && ! -L "$file" ]]; then wc -c < "$file"; else echo missing; fi)"
+    if [[ -f "$file" && ! -L "$file" ]]; then
+      head -c 2048 "$file" | sed "s/^/DUAL_NOTES_CLIENT_$i: /"
+    fi
+  done
+}
+confirm_dual_notes_clients() {
+  local i j file birth pending
+  local exact='MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true'
+  [[ "${#notes_pids[@]}" == 2 && "${#notes_births[@]}" == 2 && "${notes_pids[0]}" != "${notes_pids[1]}" ]] || return 1
+  # Separate bounded check within the already-running protected hold. Never
+  # inject while a client has only received server-side callback enqueue.
+  for j in $(seq 1 24); do
+    pending=false
+    for i in 0 1; do
+      birth="$(notes_process_birth "${notes_pids[i]}")" || return 1
+      [[ "$birth" == "${notes_births[i]}" ]] || return 1
+      file="/run/melania-native-qemu/notes-$i.log"
+      [[ -f "$file" && ! -L "$file" ]] || return 1
+      if [[ ! -s "$file" ]]; then
+        pending=true
+      elif ! cmp -s -- "$file" <(printf '%s\n' "$exact"); then
+        return 1
+      fi
+    done
+    [[ "$pending" == true ]] || return 0
+    sleep .05
+  done
+  return 1
+}
 clear_failed_dual_detection() {
   # Do not withdraw a scanned-out or already protected head during failure.
   # In that case the disposable QEMU shutdown discards the override instead.
@@ -53,7 +99,7 @@ clear_failed_dual_detection() {
     fi
   fi
 }
-trap 'for pid in "$client" "$server" "${notes_pids[@]}"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then
+trap 'if [[ "$code" != 0 ]]; then dump_dual_notes_failure; fi; for pid in "$client" "$server" "${notes_pids[@]}"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done; if [[ "$code" != 0 ]]; then
   clear_failed_dual_detection
   for f in /run/melania-native-qemu/{server,client}.log; do [[ ! -s "$f" ]] || tail -n 40 "$f"; done
   echo "MELANIA_LOCK_ROLE_VM_FAIL=$stage"
@@ -138,6 +184,7 @@ if [[ "$plan" == dual-owned ]]; then
     [[ "$i" == 0 ]] || args+=(secondary-qemu-optics)
     MELANIA_QEMU_ORDINARY_NOTES_APP=YES_DISPOSABLE_QEMU /mnt/lock-proof/notes       "$notes_target" "${args[@]}" > "$XDG_RUNTIME_DIR/notes-$i.log" 2>&1 &
     notes_pids+=("$!")
+    notes_births+=("$(notes_process_birth "${notes_pids[i]}")")
   done
   export MELANIA_NATIVE_QEMU_ORDINARY_DUAL_NOTES_PIDS="${notes_pids[0]},${notes_pids[1]}"
 fi
@@ -201,12 +248,10 @@ if [[ "$plan" == held || "$plan" == dual-held || "$plan" == dual-owned ]]; then
   grep -Fxq 'MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true' "$client_log"
   echo 'MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true'
   if [[ "$plan" == dual-owned ]]; then
-    for i in 0 1; do
-      kill -0 "${notes_pids[i]}"
-      [[ "$(grep -Fxc 'MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true' "$XDG_RUNTIME_DIR/notes-$i.log")" == 1 ]]
-      [[ "$(wc -l < "$XDG_RUNTIME_DIR/notes-$i.log")" == 1 ]]
-    done
+    stage=dual_notes_exact_client_callbacks
+    confirm_dual_notes_clients
     echo 'MELANIA_LOCK_ROLE_VM_DUAL_NOTES_LIVE_EXACT_CALLBACKS=2'
+    stage=wait_for_host_to_quit_with_black_fb
   fi
   # The host owns the VM exit. Do not let a successful fixture restore
   # the console, kill the compositor or run a VT handoff before QMP quit.

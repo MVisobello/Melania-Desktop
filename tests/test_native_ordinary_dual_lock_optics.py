@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -37,6 +38,36 @@ class OrdinaryDualHost(unittest.TestCase):
                                r"queue\.roundtrip\(&mut s\)\?;\s*"
                                r"if s\.finished[^\n]+\n\s*"
                                r'println!\("MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"\)')
+
+    def test_exact_dual_client_receipts_wait_for_second_and_reject_extra_or_reused(self):
+        runner=(ROOT/"scripts/run-qemu-native-lock-role-optics.sh").read_text()
+        helper=runner[runner.index("notes_process_birth()"):runner.index("clear_failed_dual_detection()")]
+        helper=helper.replace("/run/melania-native-qemu/notes-", "$FIXTURE_NOTES/notes-")
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["bash","-euo","pipefail","-c",helper+"""
+FIXTURE_NOTES="$1"
+sleep 5 &
+a=$!
+sleep 5 &
+b=$!
+trap 'kill "$a" "$b" 2>/dev/null || true; wait "$a" "$b" 2>/dev/null || true' EXIT
+notes_pids=("$a" "$b")
+notes_births=("$(notes_process_birth "$a")" "$(notes_process_birth "$b")")
+expected=MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true
+printf '%s\n' "$expected" > "$FIXTURE_NOTES/notes-0.log"
+: > "$FIXTURE_NOTES/notes-1.log"
+(sleep .12; printf '%s\n' "$expected" > "$FIXTURE_NOTES/notes-1.log") &
+writer=$!
+confirm_dual_notes_clients
+wait "$writer"
+printf '%s\n' "$expected" >> "$FIXTURE_NOTES/notes-1.log"
+if confirm_dual_notes_clients; then exit 91; fi
+printf '%s\n' "$expected" > "$FIXTURE_NOTES/notes-1.log"
+notes_births[1]="$((notes_births[1]+1))"
+if confirm_dual_notes_clients; then exit 92; fi
+""","receipt-probe",tmp],check=True,capture_output=True,timeout=4)
+        driver=(ROOT/"scripts/observe-qemu-native-lock-dual.py").read_text()
+        self.assertLess(driver.index("_,lines=wait(serial,guest_notes,end)"),driver.index('"input-send-event"'))
 
     def test_owned_lobby_does_not_reuse_the_desktop_time_as_lock_request(self):
         dual=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
