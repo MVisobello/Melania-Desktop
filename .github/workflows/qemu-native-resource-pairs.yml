@@ -1,6 +1,11 @@
 name: Melania native paired idle polling comparison
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'probe/native/resource-pairs/d336ea33'
+    paths:
+      - '.github/workflows/qemu-native-resource-pairs.yml'
 permissions:
   contents: read
 concurrency:
