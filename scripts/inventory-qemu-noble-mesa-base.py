@@ -173,7 +173,7 @@ def appliance_binding(appliance, modules_root=Path("/lib/modules")):
             "SUPERMIN_KERNEL_VERSION":release}, s
 
 
-def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"], appliance=None):
+def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"], appliance=None, observe=None):
     """Use only the held source FD. Injectable run/expected exist for local tests, not CLI."""
     supermin, boot_state = appliance_binding(appliance) if appliance else ({}, None)
     fd = os.open(image, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -195,6 +195,7 @@ def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"], appli
                     env.update(supermin)
                 return run(argv, cwd=work, env=env, timeout=min(180,left),
                            text=True, capture_output=True, check=True).stdout
+            observation = {}
             try:
                 raw_info = command([QEMU_IMG, "info", "--output=json", "-f", "qcow2", held])
                 standalone_qcow2(json.loads(raw_info), initial[2])
@@ -220,6 +221,8 @@ def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"], appli
                 need(got == manifest, "installed status differs from signed manifest: "
                      f"missing={len(want-got.keys())}, extra={len(got.keys()-want)}, "
                      f"version_drift={sum(got[p]!=manifest[p] for p in want & got.keys())}")
+                if observe is not None:
+                    observation = {"read_only_observation":observe(command,guestfish,work,root,data,installed)}
             finally:
                 # Rehash even when the appliance failed. An exception above
                 # does not suppress these mandatory ending custody checks.
@@ -235,7 +238,7 @@ def inventory(image, manifest, *, run=subprocess.run, expected=C["IMAGE"], appli
                 "installed_count":len(installed), "actual_image_abi_verified":False,
                 "appliance_kernel_sha256":appliance[2] if appliance else None,
                 "appliance_kernel_release":appliance[1] if appliance else None,
-                "target_guest_ran":False}
+                "target_guest_ran":False, **observation}
     finally:
         os.close(fd)
 

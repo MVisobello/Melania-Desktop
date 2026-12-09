@@ -1,0 +1,155 @@
+{
+  "base_inventory_receipt_sha256": "1ae00538bf9fe0714f4abf99f8857918d86abffe7b210102f65e2b247f2f5bd8",
+  "expected_dpkg_status_sha256": "451a1e0514c959eb18ee94501a025f7728fea601502274ab6a86a67870305cf6",
+  "providers": {
+    "ld-linux-x86-64.so.2": {
+      "owner": "libc6",
+      "required_versions": [
+        "GLIBC_2.3"
+      ],
+      "version": "2.39-0ubuntu8.9"
+    },
+    "libc.so.6": {
+      "owner": "libc6",
+      "required_versions": [
+        "GLIBC_2.11",
+        "GLIBC_2.14",
+        "GLIBC_2.15",
+        "GLIBC_2.17",
+        "GLIBC_2.2.5",
+        "GLIBC_2.25",
+        "GLIBC_2.26",
+        "GLIBC_2.27",
+        "GLIBC_2.28",
+        "GLIBC_2.3",
+        "GLIBC_2.3.2",
+        "GLIBC_2.3.4",
+        "GLIBC_2.32",
+        "GLIBC_2.33",
+        "GLIBC_2.34",
+        "GLIBC_2.36",
+        "GLIBC_2.38",
+        "GLIBC_2.4",
+        "GLIBC_2.6",
+        "GLIBC_2.7",
+        "GLIBC_2.8",
+        "GLIBC_2.9"
+      ],
+      "version": "2.39-0ubuntu8.9"
+    },
+    "libdrm.so.2": {
+      "owner": "libdrm2",
+      "required_versions": [],
+      "version": "2.4.125-1ubuntu0.1~24.04.2"
+    },
+    "libdrm_amdgpu.so.1": {
+      "owner": "libdrm-amdgpu1",
+      "required_versions": [],
+      "version": "2.4.125-1ubuntu0.1~24.04.2"
+    },
+    "libedit.so.2": {
+      "owner": "libedit2",
+      "required_versions": [],
+      "version": "3.1-20230828-1build1"
+    },
+    "libelf.so.1": {
+      "owner": "libelf1t64",
+      "required_versions": [
+        "ELFUTILS_1.0",
+        "ELFUTILS_1.5"
+      ],
+      "version": "0.190-1.1ubuntu0.1"
+    },
+    "libexpat.so.1": {
+      "owner": "libexpat1",
+      "required_versions": [],
+      "version": "2.6.1-2ubuntu0.6"
+    },
+    "libffi.so.8": {
+      "owner": "libffi8",
+      "required_versions": [
+        "LIBFFI_BASE_8.0"
+      ],
+      "version": "3.4.6-1build1"
+    },
+    "libgcc_s.so.1": {
+      "owner": "libgcc-s1",
+      "required_versions": [
+        "GCC_3.0",
+        "GCC_3.3",
+        "GCC_3.4"
+      ],
+      "version": "14.2.0-4ubuntu2~24.04.1"
+    },
+    "libm.so.6": {
+      "owner": "libc6",
+      "required_versions": [
+        "GLIBC_2.2.5",
+        "GLIBC_2.27",
+        "GLIBC_2.29",
+        "GLIBC_2.38"
+      ],
+      "version": "2.39-0ubuntu8.9"
+    },
+    "libsensors.so.5": {
+      "owner": "libsensors5",
+      "required_versions": [],
+      "version": "1:3.6.0-9build1"
+    },
+    "libstdc++.so.6": {
+      "owner": "libstdc++6",
+      "required_versions": [
+        "CXXABI_1.3",
+        "CXXABI_1.3.11",
+        "CXXABI_1.3.13",
+        "CXXABI_1.3.3",
+        "CXXABI_1.3.5",
+        "CXXABI_1.3.8",
+        "CXXABI_1.3.9",
+        "GLIBCXX_3.4",
+        "GLIBCXX_3.4.11",
+        "GLIBCXX_3.4.14",
+        "GLIBCXX_3.4.15",
+        "GLIBCXX_3.4.17",
+        "GLIBCXX_3.4.18",
+        "GLIBCXX_3.4.19",
+        "GLIBCXX_3.4.20",
+        "GLIBCXX_3.4.21",
+        "GLIBCXX_3.4.22",
+        "GLIBCXX_3.4.26",
+        "GLIBCXX_3.4.28",
+        "GLIBCXX_3.4.29",
+        "GLIBCXX_3.4.30",
+        "GLIBCXX_3.4.32",
+        "GLIBCXX_3.4.9"
+      ],
+      "version": "14.2.0-4ubuntu2~24.04.1"
+    },
+    "libxcb.so.1": {
+      "owner": "libxcb1",
+      "required_versions": [],
+      "version": "1.15-1ubuntu2"
+    },
+    "libxml2.so.2": {
+      "owner": "libxml2",
+      "required_versions": [
+        "LIBXML2_2.4.30",
+        "LIBXML2_2.6.0"
+      ],
+      "version": "2.9.14+dfsg-1.3ubuntu3.10"
+    },
+    "libz.so.1": {
+      "owner": "zlib1g",
+      "required_versions": [
+        "ZLIB_1.2.0"
+      ],
+      "version": "1:1.3.dfsg-3.1ubuntu2.2"
+    },
+    "libzstd.so.1": {
+      "owner": "libzstd1",
+      "required_versions": [],
+      "version": "1.5.5+dfsg2-2build1.1"
+    }
+  },
+  "static_additive_graph_sha256": "f7efd84a7d78b40f1dd58d6b4bd8229cc13bdf0899a6eaded81342d917fd7757"
+}
