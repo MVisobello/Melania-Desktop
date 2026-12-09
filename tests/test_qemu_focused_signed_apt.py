@@ -114,7 +114,7 @@ class FocusedSignedApt(unittest.TestCase):
     def accepted_modes(self):
         return sorted(set(re.findall(r"(?m)^\s*guest_arg=(--[a-z0-9-]+)$", RUNNER.read_text())))
 
-    def render(self, mode):
+    def render(self, mode, canary=""):
         text = RUNNER.read_text()
         inventory = "bootstrap_packages=(" + text.split("bootstrap_packages=(", 1)[1].split("\nreport=", 1)[0]
         config = text.split('# Only package names from the original per-mode inventory are embedded.', 1)[1]
@@ -128,11 +128,73 @@ class FocusedSignedApt(unittest.TestCase):
                 fake = target / name
                 fake.touch(mode=0o755)
             env = {**os.environ, "root": str(root), "encoded": "FAKE_COMPOSITOR_GUEST",
-                   "guest_arg": mode,
+                   "guest_arg": mode, "MELANIA_QEMU_FOCUSED_APT_HTTPS": canary,
                    "phase_marker": "echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; "}
             subprocess.run(["bash", "-eu", "-c", "payload=()\n" + inventory + "\n" + config],
                            cwd=tmp, env=env, check=True, text=True, capture_output=True)
             return (root / "user-data").read_text()
+
+    def test_https_canary_accepts_only_explicit_gtk_half_turn(self):
+        for mode, value, code in (
+                ("--gtk-display-half-turn-only", "YES_DISPOSABLE_QEMU", 0),
+                ("--gtk-display-half-turn-only", "yes", 78),
+                ("--gtk-display-half-turn-expiry-only", "YES_DISPOSABLE_QEMU", 78),
+                ("--translated-preview-revert-only", "YES_DISPOSABLE_QEMU", 78),
+                ("--direct-gpu-only", "", 0)):
+            r = subprocess.run(["bash", "-c", 'source "$1"; focused_https_canary_valid "$2"',
+                                "test", APT, mode], text=True, capture_output=True,
+                               env={**os.environ, "MELANIA_QEMU_FOCUSED_APT_HTTPS": value})
+            self.assertEqual(r.returncode, code, r.stderr)
+        flag = "MELANIA_QEMU_FOCUSED_APT_HTTPS=YES_DISPOSABLE_QEMU"
+        self.assertIn(flag + " MELANIA_QEMU_FOCUSED_SIGNED_APT", self.render(
+            "--gtk-display-half-turn-only", "YES_DISPOSABLE_QEMU"))
+        self.assertNotIn(flag, self.render("--gtk-display-half-turn-only"))
+        self.assertNotIn(flag, self.render("--translated-preview-revert-only", "YES_DISPOSABLE_QEMU"))
+
+    def test_https_canary_has_only_official_signed_pockets_and_optional_omissions(self):
+        sources = subprocess.run(["bash", "-c", 'source "$1"; focused_https_canary_sources',
+                                  "test", APT], text=True, capture_output=True, check=True).stdout
+        self.assertEqual(sources.split("\n\n"), [
+            "Types: deb\nURIs: https://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates noble-backports\n"
+            "Components: main restricted universe multiverse\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+            "Types: deb\nURIs: https://security.ubuntu.com/ubuntu/\nSuites: noble-security\n"
+            "Components: main restricted universe multiverse\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n",
+        ])
+        text = APT.read_text()
+        self.assertIn('Dir::Etc::sourcelist=$scratch/ubuntu.sources', text)
+        self.assertIn('Dir::Etc::sourceparts=$scratch/empty-sourceparts', text)
+        self.assertIn("Acquire::https::Verify-Peer=true -o Acquire::https::Verify-Host=true", text)
+        self.assertIn("Acquire::https::AllowRedirect=false", text)
+        self.assertEqual(re.findall(r"Acquire::IndexTargets::deb::(\S+)::DefaultEnabled=false", text),
+                         ["DEP-11", "DEP-11-icons-small", "DEP-11-icons", "DEP-11-icons-hidpi",
+                          "DEP-11-icons-large", "DEP-11-icons-large-hidpi"])
+        self.assertNotIn("Acquire::By-Hash=", text)
+
+    def test_https_worker_trace_exports_counts_only(self):
+        digest = "a" * 64
+        base = "https://security.ubuntu.com/ubuntu/dists/noble-security/main/binary-amd64/"
+        def debug(direction, status, url):
+            return f" {direction} https:{status}%0aURI: {url}%0aPrivate-Token: DO_NOT_LOG%0a"
+        trace = "\n".join((
+            debug("->", "600 URI Acquire", base + "by-hash/SHA256/" + digest),
+            debug("<-", "201 URI Done", base + "by-hash/SHA256/" + digest),
+            debug("->", "600 URI Acquire", base + "Packages.xz"),
+            debug("->", "600 URI Acquire", base + "Packages.xz?private=DO_NOT_LOG"),
+            debug("->", "600 URI Acquire", base.replace("security.ubuntu.com", "else.invalid") + "Packages.xz"),
+            debug("->", "600 URI Acquire", base.replace("noble-security", "noble-updates") + "Packages.xz"),
+            debug("->", "601 Configuration", base + "Packages.xz"),
+            " -> https:",
+            "DO_NOT_LOG",
+        ))
+        r = subprocess.run(["bash", "-c", 'source "$1"; focused_https_canary_counts 2',
+                            "test", APT], input=trace, text=True, capture_output=True, check=True)
+        self.assertEqual(r.stdout.splitlines(), [
+            "MELANIA_QEMU_APT_HTTPS_INDEX attempt=2 source=archive by_hash_requested=0 by_hash_method_done=0 "
+            "named_requested=0 named_method_done=0",
+            "MELANIA_QEMU_APT_HTTPS_INDEX attempt=2 source=security by_hash_requested=1 by_hash_method_done=1 "
+            "named_requested=1 named_method_done=0",
+        ])
+        self.assertNotIn("DO_NOT_LOG", r.stdout + r.stderr)
 
     def test_every_accepted_dispatch_preserves_original_repository_packages_and_gdb(self):
         modes = self.accepted_modes()
