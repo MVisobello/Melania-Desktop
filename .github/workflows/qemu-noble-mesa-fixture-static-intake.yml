@@ -1,0 +1,56 @@
+name: Melania signed Noble Mesa additive ELF static inspection only
+on:
+  push:
+    branches: [probe/noble-mesa-fixture-static-intake/4066a3ce]
+    paths: [.github/workflows/qemu-noble-mesa-fixture-static-intake.yml]
+permissions:
+  contents: read
+jobs:
+  signed-static-graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm exact retained fixture and separately scoped static observer source
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/probe/noble-mesa-fixture-static-intake/4066a3ce ]]
+          [[ "$(git rev-parse HEAD^)" == 4066a3cecebb259f77c17394b4c9626de9343ba3 ]]
+          cat <<'HASHES' | sha256sum -c
+          6e222619886a72aa6ba27c099709e24a0742cb58996c8fd618e1ed9cee1caca4  scripts/qemu-noble-mesa-fixture-static-intake.py
+          65ef5139895adb219621ebf1098ef1c11278bdd7f6dd2104d3b23248005e2605  scripts/test-qemu-noble-mesa-fixture-static-intake.py
+          c272aa59a36310fab5cf5d552e2c45cba6212c14c6de67c09ee05d3ef93550d3  scripts/inspect-qemu-noble-mesa-alt-elf.py
+          17c09f8105600db31fdf4e30b34c0ac12aa18ae82b59de0da5b90058d263469e  scripts/test-inspect-qemu-noble-mesa-alt-elf.py
+          eac33ed781e691b1735edb2a8ab730e198d1a54dd676430386ef5af46e27dfdb  scripts/qemu-noble-mesa-security-sidecar.py
+          9e3cb21df3f0ef2e5dd3b073969084b3164ad18404c34bb4e20f6c8fcd8ca112  scripts/check-qemu-noble-mesa-20261209-alt.py
+          fcda097ed4d4bc32736120b9955fb18b272d2a81b0b8be6db0fd1ad3c19bdd78  docs/NATIVE-QEMU-NOBLE-MESA-20261209-ALT.json
+          770b25b24a0ba185e3f49a19b98ea857ef6b5178c2df4f119f3386d068deef43  tests/fixtures/qemu-noble-mesa-20261209-public-signed/ORIGIN.json
+          845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
+          HASHES
+          python3 scripts/test-qemu-noble-mesa-fixture-static-intake.py
+          python3 scripts/test-inspect-qemu-noble-mesa-alt-elf.py
+          python3 scripts/test-qemu-noble-mesa-20261209-alt.py
+      - name: Authenticate exact twenty archives and inspect only additive ELF records
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/noble-mesa-fixture-static-report"
+          install -d -m 0700 "$out"
+          timeout --signal=TERM --kill-after=5s 530s python3 scripts/qemu-noble-mesa-fixture-static-intake.py --out "$out/static-elf-graph.json"
+          git rev-parse HEAD > "$out/checkout-sha.txt"
+          git write-tree > "$out/source-tree.txt"
+          readelf --version | head -n 1 > "$out/readelf.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: noble-mesa-additive-static-elf-only
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/noble-mesa-fixture-static-report/static-elf-graph.json
+            ${{ runner.temp }}/noble-mesa-fixture-static-report/checkout-sha.txt
+            ${{ runner.temp }}/noble-mesa-fixture-static-report/source-tree.txt
+            ${{ runner.temp }}/noble-mesa-fixture-static-report/readelf.txt
