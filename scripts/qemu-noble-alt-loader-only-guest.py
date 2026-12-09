@@ -169,20 +169,28 @@ def extract(payload,policy,bundle_sha):
                        stdin=subprocess.DEVNULL,env={"LANG":"C","PATH":"/usr/bin:/bin"})
 
 
+def progress(value):
+    print("MELANIA_NOBLE_ALT_LOADER_STAGE="+value,flush=True)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy-sha",required=True)
     parser.add_argument("--bundle-sha",required=True)
     a=parser.parse_args()
     prove_vm()
+    progress("vm-admitted")
     path=PAYLOAD/"policy.json"
     need(HEX.fullmatch(a.policy_sha) and sha(path,256*1024)==a.policy_sha,
          "wrong root-approved sealed loader policy")
     policy=json.loads(path.read_text())
+    progress("extracting-seed")
     extract(PAYLOAD,policy,a.bundle_sha)
+    progress("listing-dependencies")
     # No ELF other than the immutable loader is executed. --list verifies the
     # dynamic paths; neither the helper nor the daemon's entry point is entered.
     results=probe(policy)
+    progress("closures-checked")
     print("MELANIA_NOBLE_ALT_LOADER_ONLY="+json.dumps({
         "policy_sha256":a.policy_sha,"closures":results,"actual_loader_preflight_passed":True,
         "package_entrypoints_invoked":False,"gpu_seat_vt_mutation":False},sort_keys=True),flush=True)

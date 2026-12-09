@@ -60,10 +60,11 @@ seed_file() {
     seed_file policy.json "$policy"
     seed_file mesa-plan.json "$plan"
     seed_file mesa-additions.tar "$bundle"
-    printf "runcmd:\n  - [ bash, -c, 'code=0; MELANIA_QEMU_LOADER_ONLY=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s 170s python3 /opt/melania-loader-only/guest.py --policy-sha %s --bundle-sha %s > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_NOBLE_ALT_LOADER_ONLY_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]\n" \
+    printf "runcmd:\n  - [ bash, -c, 'code=0; echo MELANIA_NOBLE_ALT_LOADER_STAGE=runcmd > /dev/ttyS0; MELANIA_QEMU_LOADER_ONLY=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s 170s python3 /opt/melania-loader-only/guest.py --policy-sha %s --bundle-sha %s > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_NOBLE_ALT_LOADER_ONLY_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]\n" \
       "$MELANIA_NOBLE_ALT_POLICY_SHA256" "$MELANIA_NOBLE_ALT_BUNDLE_SHA256"
 } >> user-data
 cloud-localds seed.iso user-data meta-data
+qemu_status=0
 timeout --signal=TERM --kill-after=5s 800s qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -kernel direct-vmlinuz -initrd direct-initrd -append "$cmdline" \
@@ -73,6 +74,12 @@ timeout --signal=TERM --kill-after=5s 800s qemu-system-x86_64 \
   -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
   -drive if=none,file=seed.iso,id=seed,format=raw,media=cdrom -device scsi-cd,drive=seed \
-  -nic none > "$report/qemu.log" 2>&1
+  -nic none > "$report/qemu.log" 2>&1 || qemu_status=$?
 checked "$image" "$img_sha"
+# Preserve only a bounded, whitelisted diagnostic before propagating failure.
+python3 "$root/scripts/verify-qemu-noble-alt-loader-receipt.py" --classify "$qemu_status" \
+  "$report/serial.log" "$report/qemu.log" > "$report/boot-status.json"
+if ((qemu_status)); then
+    exit "$qemu_status"
+fi
 python3 "$root/scripts/verify-qemu-noble-alt-loader-receipt.py" "$policy" "$report/serial.log" > "$report/verified.json"

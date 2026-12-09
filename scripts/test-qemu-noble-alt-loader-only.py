@@ -50,6 +50,33 @@ class LoaderContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unproved loader dependency"):
             P["graph_closure"]({"needed":["a"]},{"a":{"needed":["b"]}})
 
+    def test_diagnostic_whitelists_ordered_phases_and_never_echoes_serial(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as work:
+            s=Path(work)/"serial"
+            q=Path(work)/"qemu"
+            missing=V["classify"](124,s,q)
+            self.assertEqual((missing["serial_state"],missing["loader_progress"]),("absent","no-loader-marker"))
+            secret=b"confidential-unapproved-test-transcript"
+            s.write_bytes(b"[    0.000] Linux version 6.8.0-147-generic test\r\n"+secret+b"\n"+
+                          V["STAGE"]+b"runcmd\r\n"+V["STAGE"]+b"vm-admitted\n"+
+                          V["STAGE"]+b"extracting-seed\n"+V["STAGE"]+b"listing-dependencies")
+            q.write_bytes(b"qemu-system-x86_64: Could not open "+secret+b"\n")
+            good=V["classify"](124,s,q)
+            self.assertEqual(good["loader_progress"],"extracting-seed")
+            self.assertEqual(good["serial_clues"],["pinned_linux"])
+            self.assertEqual(good["qemu_clues"],["disk_error"])
+            self.assertEqual(good["host_outcome"],"deadline")
+            self.assertNotIn(secret.decode(),json.dumps(good))
+            s.write_bytes(V["STAGE"]+b"listing-dependencies\n"+V["EXIT"]+b"78\n")
+            bad=V["classify"](0,s,q)
+            self.assertEqual((bad["loader_progress"],bad["guest_exit_marker"]),("invalid-loader-order",78))
+            self.assertFalse(bad["actual_loader_preflight_passed"])
+            s.write_bytes(b"x"*(V["CAP"]+1))
+            over=V["classify"](0,s,q)
+            self.assertEqual(over["serial_state"],"oversized")
+            self.assertIsNone(over["serial_sha256"])
+
     def test_guest_receipt_rejects_replay_missing_scope_and_forged_path(self):
         pins={"libc.so.6":{"path":"/usr/lib/x86_64-linux-gnu/libc.so.6","sha256":"a"*64}}
         plan={"providers":pins,"roots":{"seatd":{"needed_closure":["libc.so.6"]}}}
