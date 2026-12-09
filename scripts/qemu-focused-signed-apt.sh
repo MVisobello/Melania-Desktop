@@ -111,7 +111,17 @@ PY_APT_ARCHIVES
 }
 
 apt_install_from_fresh_lists() (
-  local scratch attempt rc started plan
+  local scratch attempt rc started plan target
+  local -a update_targets=()
+  if [[ "${1:-}" == --skip-optional-dep11 ]]; then
+    shift
+    # AppStream catalogs/icons are not inputs to package authentication.
+    # Do not request these optional targets in the denial VM only.
+    for target in DEP-11 DEP-11-icons-small DEP-11-icons DEP-11-icons-hidpi \
+                  DEP-11-icons-large DEP-11-icons-large-hidpi; do
+      update_targets+=(-o "Acquire::IndexTargets::deb::${target}::DefaultEnabled=false")
+    done
+  fi
   scratch="$(mktemp -d -t melania-apt-XXXXXXXX)" || exit 1
   trap 'rm -rf -- "$scratch"' EXIT
   chmod 0755 "$scratch" || exit 1  # _apt may traverse; only root owns lists/cache.
@@ -130,7 +140,7 @@ apt_install_from_fresh_lists() (
       -o "Dir::Cache::archives=$scratch/archives-$attempt"
       -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=
     )
-    if timeout --signal=TERM --kill-after=5s 120s "${apt[@]}" update; then
+    if timeout --signal=TERM --kill-after=5s 120s "${apt[@]}" "${update_targets[@]}" update; then
       # A single preparation budget, including the new local validation:
       # neither the package transfer nor the QEMU workload gets more time.
       started=$SECONDS
@@ -217,7 +227,7 @@ focused_signed_apt_main() {
     (( $# == 1 )) || return 78
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     export DEBIAN_FRONTEND=noninteractive
-    apt_install_from_fresh_lists -y seatd libinput10 libdrm2 libgbm1 libegl1 libgles2 \
+    apt_install_from_fresh_lists --skip-optional-dep11 -y seatd libinput10 libdrm2 libgbm1 libegl1 libgles2 \
       libgl1-mesa-dri libxkbcommon0 libwayland-client0 libwayland-server0 acl gcc libc6-dev libpam0g-dev
     return $?
   fi
