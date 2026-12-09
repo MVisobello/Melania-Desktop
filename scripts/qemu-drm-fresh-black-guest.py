@@ -149,12 +149,22 @@ def after_custody(parent, cards):
         # Noble seatd 0.8 has a compiled /run/seatd.sock, not a -s
         # option. Bind only the new private directory over /run in
         # seatd's own mount namespace so it cannot see any ambient socket.
-        daemon = subprocess.Popen([
-            "/usr/bin/unshare", "--mount", "--propagation", "private",
-            "/bin/sh", "-ec",
-            'mount --bind /run/melania-fresh-black /run; exec "$1" -l info',
-            "melania-seatd", str(EXTRACTED / "usr/sbin/seatd"),
-        ], env=env, stdin=subprocess.DEVNULL)
+        # Only the synchronous helper/guest own the serial evidence stream.
+        # seatd writes diagnostics in multiple syscalls and may interleave
+        # bytes with a valid helper marker unless both of its outputs are
+        # redirected before exec.
+        log_fd = os.open(RUNTIME / "seatd.log",
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600)
+        try:
+            daemon = subprocess.Popen([
+                "/usr/bin/unshare", "--mount", "--propagation", "private",
+                "/bin/sh", "-ec",
+                'mount --bind /run/melania-fresh-black /run; exec "$1" -l info',
+                "melania-seatd", str(EXTRACTED / "usr/sbin/seatd"),
+            ], env=env, stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd)
+        finally:
+            os.close(log_fd)
         end = time.monotonic() + 2
         socket = Path(env["SEATD_SOCK"])
         while not socket.exists() and daemon.poll() is None and time.monotonic() < end:

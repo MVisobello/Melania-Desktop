@@ -1,7 +1,7 @@
 name: Melania disposable fresh DRM primary protected black with clean boot
 on:
   push:
-    branches: [probe/graphics-fresh-primary-clean-boot/185a2c9]
+    branches: [probe/graphics-fresh-primary-clean-framing/65ea651]
     paths: [.github/workflows/qemu-drm-fresh-primary-black-clean-boot.yml]
 permissions:
   contents: read
@@ -31,7 +31,7 @@ jobs:
           c9ed716d1b3f843bcfe6b233ebf87f1097564b67cda46f76d384d716b25a7002  scripts/check-qemu-drm-driver-rebind.py
           88952d9fe3888e23471a1ec7ec7c8cdd8fe10db14ec87e985474af72c0d80be8  scripts/run-qemu-drm-fresh-black.sh
           24746faff432843c754c39ad37cf41f1696bca7d9bdcb49c200fc421ac06e3ea  scripts/run-qemu-drm-fresh-black-host.py
-          95a9005e0d79eec8428cd8e595dbd8446e6faffa4dd89691b5f77cda9dcf72c6  scripts/qemu-drm-fresh-black-guest.py
+          31ea90f04400c933e2c0682f11edc119530c5e0fcb54aa8365e5f88e18dbd32d  scripts/qemu-drm-fresh-black-guest.py
           3adcc2c6b06135358e781fa4d1e6068fd736eb7dfa441c50bf3078750528506a  scripts/qemu-drm-rebind-black.c
           3b6d801896feb615e176108ddbc637c96dcb4279578c8a882c4e3ca447a11590  scripts/check-qemu-drm-rebind-black.py
           eaf92543ccdaaef35606ee1a8a1e76b789ae3832a2b803144d2ff2f0508a39b6  scripts/test-qemu-drm-rebind-black.py
