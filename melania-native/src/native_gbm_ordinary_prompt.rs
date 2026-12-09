@@ -33,6 +33,7 @@ struct Pattern {
     visible: usize,
     len: usize,
     black_only: bool,
+    bulk_neutral: bool,
 }
 impl Pattern {
     fn new((width, height): (u16, u16), pitch: u32, len: usize) -> Result<Self> {
@@ -49,6 +50,7 @@ impl Pattern {
             visible,
             len,
             black_only: false,
+            bulk_neutral: false,
         })
     }
     fn pixel(self, x: usize, y: usize) -> [u8; 4] {
@@ -63,6 +65,7 @@ impl Pattern {
         }
     }
     fn paint(self, dst: &mut [u8]) -> Result<()> {
+        if self.bulk_neutral { return self.paint_neutral_bulk(dst); }
         if dst.len() != self.len {
             return Err("prompt mapping changed before paint".into());
         }
@@ -76,6 +79,7 @@ impl Pattern {
         Ok(())
     }
     fn verify(self, mapped: &[u8]) -> Result<()> {
+        if self.bulk_neutral { return self.verify_neutral_bulk(mapped); }
         if mapped.len() != self.len {
             return Err("prompt mapping changed before verification".into());
         }
@@ -87,6 +91,66 @@ impl Pattern {
                 .chunks_exact(4)
                 .enumerate()
                 .all(|(x, p)| p == self.pixel(x, y))
+                || row[self.visible..].iter().any(|b| *b != 0)
+            {
+                return Err("protected-prompt row or padding mismatch".into());
+            }
+        }
+        if mapped[self.height * self.pitch..].iter().any(|b| *b != 0) {
+            return Err("protected-prompt trailing padding mismatch".into());
+        }
+        Ok(())
+    }
+    fn neutral_rect(self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        let w = self.width.min(72);
+        let h = self.height.min(12);
+        let left = (self.width - w) / 2;
+        let top = (self.height - h) / 2;
+        (top..top + h, left * 4..(left + w) * 4)
+    }
+    fn paint_neutral_bulk(self, dst: &mut [u8]) -> Result<()> {
+        if dst.len() != self.len {
+            return Err("prompt mapping changed before paint".into());
+        }
+        dst.fill(0);
+        if !self.black_only {
+            let (rows, cols) = self.neutral_rect();
+            let stripe = NEUTRAL.repeat(cols.len() / 4);
+            for y in rows {
+                let at = y * self.pitch;
+                dst[at + cols.start..at + cols.end].copy_from_slice(&stripe);
+            }
+        }
+        Ok(())
+    }
+    fn verify_neutral_bulk(self, mapped: &[u8]) -> Result<()> {
+        if mapped.len() != self.len {
+            return Err("prompt mapping changed before verification".into());
+        }
+        // Keep full verification of the independently remapped BO. Compare
+        // byte slices with one expected row of each kind; do not sample pixels.
+        // Width is u16 and the scratch size depends on width, never pitch.
+        let black_row = vec![0; self.visible];
+        let (neutral_rows, neutral_cols) = self.neutral_rect();
+        let gray_row = if self.black_only {
+            None
+        } else {
+            let mut row = black_row.clone();
+            for pixel in row[neutral_cols].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&NEUTRAL);
+            }
+            Some(row)
+        };
+        for (y, row) in mapped[..self.height * self.pitch]
+            .chunks_exact(self.pitch)
+            .enumerate()
+        {
+            let expected = if neutral_rows.contains(&y) {
+                gray_row.as_deref().unwrap_or(&black_row)
+            } else {
+                black_row.as_slice()
+            };
+            if &row[..self.visible] != expected
                 || row[self.visible..].iter().any(|b| *b != 0)
             {
                 return Err("protected-prompt row or padding mismatch".into());
@@ -141,7 +205,7 @@ fn guest() -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum Content { Neutral, Black }
+enum Content { Neutral, NeutralBulk, Black }
 
 pub(super) struct UnsubmittedProtectedPair<'a> {
     slots: Vec<Offscreen<'a>>,
@@ -166,7 +230,7 @@ pub(super) fn prepare_protected_replacement<'a>(
 ) -> Result<UnsubmittedProtectedPair<'a>> {
     let content=match content {
         super::ProtectedRoundtripContent::Black=>Content::Black,
-        super::ProtectedRoundtripContent::NeutralPrompt=>Content::Neutral,
+        super::ProtectedRoundtripContent::NeutralPrompt=>Content::NeutralBulk,
     };
     let (slots, heads) = prepare_pair(card, still_owned, baseline, timings, black, coverage, deadline, content)?;
     Ok(UnsubmittedProtectedPair { slots, heads })
@@ -250,6 +314,7 @@ fn prepare_pair<'a>(
         {
             let mut mapped = card.map_dumb_buffer(bo)?;
             let pattern = Pattern { black_only: matches!(content, Content::Black),
+                bulk_neutral: matches!(content, Content::NeutralBulk),
                 ..Pattern::new(size, pitch, mapped.len())? };
             pattern.paint(mapped.as_mut())?;
         }
@@ -259,6 +324,7 @@ fn prepare_pair<'a>(
         {
             let mapped = card.map_dumb_buffer(bo)?;
             let pattern = Pattern { black_only: matches!(content, Content::Black),
+                bulk_neutral: matches!(content, Content::NeutralBulk),
                 ..Pattern::new(size, pitch, mapped.len())? };
             pattern.verify(mapped.as_ref())?;
         }
@@ -303,7 +369,7 @@ mod tests {
     fn exact_full_content_opaque_xrgb_grey_on_black_with_separate_head_sizes() {
         for (size, pitch) in [((1280, 800), 5184), ((1024, 768), 4160)] {
             let len = pitch as usize * usize::from(size.1) + 16;
-            let info = Pattern::new(size, pitch, len).unwrap();
+            let info = Pattern { bulk_neutral: true, ..Pattern::new(size, pitch, len).unwrap() };
             let mut mapped = vec![0xa5; len];
             info.paint(&mut mapped).unwrap();
             info.verify(&mapped).unwrap();
@@ -325,6 +391,16 @@ mod tests {
             }
             assert_eq!(count, 72 * 12);
             assert!(mapped[h * pitch as usize..].iter().all(|b| *b == 0));
+            for corrupt in [
+                w * 4, // padded byte immediately after the first row
+                ly * pitch as usize + lx * 4 + 3, // opaque XRGB reserved byte
+                h * pitch as usize, // mapping tail
+                (h - 1) * pitch as usize + (w - 1) * 4, // far black corner
+            ] {
+                mapped[corrupt] ^= 1;
+                assert!(info.verify(&mapped).is_err());
+                mapped[corrupt] ^= 1;
+            }
         }
     }
     #[test]
@@ -337,6 +413,36 @@ mod tests {
         pixels[32 * 528 + 64 * 4] = 96;
         assert!(pattern.verify(&pixels).is_err());
     }
+    #[test]
+    fn bulk_rows_match_scalar_reference_for_small_odd_and_padded_maps() {
+        for (w, h) in [(1usize, 1usize), (9, 15), (73, 13), (91, 23)] {
+            let stride = w * 4 + 19;
+            let len = stride * h + 11;
+            for bulk_neutral in [false, true] {
+                let pattern = Pattern { bulk_neutral,
+                    ..Pattern::new((w as u16, h as u16), stride as u32, len).unwrap() };
+                let (tw, th) = (w.min(72), h.min(12));
+                let (x0, y0) = ((w-tw)/2, (h-th)/2);
+                let mut scalar=vec![0; len];
+                for y in y0..y0+th {
+                    for x in x0..x0+tw {
+                        let at=y*stride+x*4;
+                        scalar[at..at+4].copy_from_slice(&[96,96,96,0]);
+                    }
+                }
+                let mut pixels=vec![255; len];
+                pattern.paint(&mut pixels).unwrap();
+                assert_eq!(pixels,scalar);
+                pattern.verify(&scalar).unwrap();
+                for index in [0, (y0*stride+x0*4)+3, w*4, stride*h, len-1] {
+                    scalar[index]^=1;
+                    assert!(pattern.verify(&scalar).is_err());
+                    scalar[index]^=1;
+                }
+            }
+        }
+    }
+
     #[test]
     fn malformed_pitch_extent_length_and_buffer_corruption_are_refused() {
         assert!(Pattern::new((0, 5), 32, 160).is_err());
