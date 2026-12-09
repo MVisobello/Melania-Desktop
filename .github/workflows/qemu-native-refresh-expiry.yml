@@ -21,8 +21,9 @@ jobs:
       - name: Record exact source and verify the scoped fixture
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '1b3cde235055b9906c90d141874f38618f456425'
-          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-native-refresh-expiry.yml')"
+          test "$(git rev-parse HEAD^)" = '76afa5d05b5084513ce28d4faad6f6cd43b5d0b2'
+          test "$(git rev-parse HEAD^^)" = '1b3cde235055b9906c90d141874f38618f456425'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'M\t.github/workflows/qemu-native-refresh-expiry.yml')"
           mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
           git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
           git rev-parse HEAD^ > "$MELANIA_QEMU_NATIVE_REPORT_DIR/harness-parent-sha.txt"
@@ -45,7 +46,7 @@ jobs:
             libdrm-dev libgbm-dev libinput-dev qemu-system-x86 \
             qemu-utils cloud-image-utils genisoimage curl
           cargo test -p melania-native --lib qemu_refresh_fixture::tests:: 2>&1 | tee "$MELANIA_QEMU_NATIVE_REPORT_DIR/local-rust.txt"
-          grep -q '2 passed; 0 failed' "$MELANIA_QEMU_NATIVE_REPORT_DIR/local-rust.txt"
+          grep -q '3 passed; 0 failed' "$MELANIA_QEMU_NATIVE_REPORT_DIR/local-rust.txt"
           cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
       - name: Observe the physical timing change and 50-second retained preview in QEMU
         run: |
