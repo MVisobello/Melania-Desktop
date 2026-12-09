@@ -47,7 +47,7 @@ pub(super) fn commit_black_roundtrip(
     let deadline = |now: Instant| now.checked_add(STAGE).ok_or("black roundtrip clock overflow");
     let forward_phase=match (content,std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS")) {
         (ProtectedRoundtripContent::Black,Err(std::env::VarError::NotPresent))=>BlackRoundtripPhase::Replacement,
-        (ProtectedRoundtripContent::NeutralPrompt,Ok(v)) if v=="YES_DISPOSABLE_QEMU" => BlackRoundtripPhase::Prompt,
+        (ProtectedRoundtripContent::NeutralPrompt|ProtectedRoundtripContent::NeutralPromptForScopedReplay,Ok(v)) if v=="YES_DISPOSABLE_QEMU" => BlackRoundtripPhase::Prompt,
         _=>return Err("protected roundtrip content is not the selected private diagnostic".into()),
     };
     let owned = prompt_prepare::prepare_protected_replacement(card, master, baseline, timings,

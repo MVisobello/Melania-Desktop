@@ -47,7 +47,7 @@ def wait_for_socket(log):
 
 def verify_guest(card_name):
     if (os.getuid()!=0 or os.environ.get("MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST")!=OPT
-            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault","dual-held-neutral-denial")
+            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault","dual-held-neutral-denial","dual-held-neutral-auth-restore-input")
             or Path("/sys/class/tty/tty0/active").read_text().strip()!="tty1"
             or not any(marker in (Path("/sys/class/dmi/id/sys_vendor").read_text()+
                                   Path("/sys/class/dmi/id/product_name").read_text())
@@ -67,6 +67,9 @@ def verify_guest(card_name):
 def run(card_name):
     card,port=verify_guest(card_name)
     plan=(PAYLOAD/"plan").read_text().strip()
+    combined=plan=="dual-held-neutral-auth-restore-input"
+    if combined:
+        plan="dual-pam-replay-input"
     restore=plan in ("restore","restore-input")
     scoped=plan=="restore-input"
     dual=plan in ("dual-pam","dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault")
@@ -180,6 +183,10 @@ def run(card_name):
                 if replay:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY"]=OPT
                 if fault:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY_FAULT"]=OPT
                 if dual_scoped:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_SCOPED_INPUT"]=OPT
+            if combined:
+                for key in ("LOCK_PREPROMPT_PROOF","PROMPT_PREPARE","BLACK_ROUNDTRIP",
+                            "NEUTRAL_PROMPT_OPTICS","NEUTRAL_POSITIVE"):
+                    server_env["MELANIA_NATIVE_QEMU_ORDINARY_"+key]=OPT
             if notes is not None:
                 server_env["MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID"]=str(notes.pid)
             if scoped:

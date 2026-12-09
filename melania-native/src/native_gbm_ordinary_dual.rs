@@ -44,7 +44,7 @@ type OffscreenOnly<'a> = dyn Fn(Instant)->Result<(),Box<dyn Error>>+'a;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlackRoundtripPhase { Replacement, Prompt, Original }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProtectedRoundtripContent { Black, NeutralPrompt }
+pub enum ProtectedRoundtripContent { Black, NeutralPrompt, NeutralPromptForScopedReplay }
 type BlackRoundtripObserver<'a> = dyn FnMut(BlackRoundtripPhase,[OrdinaryDualHead;2],[u32;2],Instant,
     &dyn Fn()->Result<(),Box<dyn Error>>)->Result<(),Box<dyn Error>>+'a;
 type BlackRoundtripOnly<'a> = dyn Fn(ProtectedRoundtripContent,&mut BlackRoundtripObserver<'_>)->Result<(),Box<dyn Error>>+'a;
@@ -289,7 +289,12 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 verify()
             };
             let roundtrip=|content: ProtectedRoundtripContent,observe: &mut BlackRoundtripObserver<'_>|{
-                if replay || notes.is_some() || !published.get() || used.replace(true) {
+                let eligible=match content {
+                    ProtectedRoundtripContent::NeutralPromptForScopedReplay=>replay && notes.is_some() && !fault
+                        && std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_POSITIVE").as_deref()==Ok("YES_DISPOSABLE_QEMU"),
+                    _=>!replay && notes.is_none(),
+                };
+                if !eligible || !published.get() || used.replace(true) {
                     return Err("strict black roundtrip lacks its single held route".into());
                 }
                 black_rollback::commit_black_roundtrip(card,master,&front_set,&timings,pair,&blackout,content,observe)

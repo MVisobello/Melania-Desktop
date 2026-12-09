@@ -21,6 +21,41 @@ def stage(phase,front=(43,67),old=(41,66),routes=((36,37,35),(39,40,38))):
 
 
 class OrdinaryDualHost(unittest.TestCase):
+    def test_combined_positive_host_requires_exact_scoped_mode_neutral_and_black_before_pam(self):
+        names=("NEUTRAL_POSITIVE","PREPROMPT_PROOF","BLACK_ROUNDTRIP","NEUTRAL_PROMPT_OPTICS")
+        allowed={f"MELANIA_QEMU_NATIVE_{n}":"YES_DISPOSABLE_QEMU" for n in names}
+        mode="dual-pam-replay-input"
+        self.assertFalse(D.combined_host_mode(mode,{}))
+        self.assertTrue(D.combined_host_mode(mode,allowed))
+        for wrong in ("dual-held","dual-pam-replay","dual-pam-replay-fault"):
+            with self.assertRaises(RuntimeError):
+                D.combined_host_mode(wrong,allowed)
+        for key in ("MELANIA_QEMU_NATIVE_NEUTRAL_DENIAL","MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN"):
+            with self.assertRaises(RuntimeError):
+                D.combined_host_mode(mode,dict(allowed,**{key:"YES_DISPOSABLE_QEMU"}))
+        for key in allowed:
+            with self.assertRaises(RuntimeError):
+                D.combined_host_mode(mode,dict(allowed,**{key:"true"}))
+        lines=[D.D+"RECEIVED=protected-prompt",D.D+"RECEIVED=original-black",
+               D.D+"POSITIVE_NEUTRAL_HANDOFF=true",D.D+"NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true",
+               D.D+"PAM_DENIED_WITH_BOTH_BLACK=true"]
+        D.combined_pam_order(lines,lines[-1])
+        for bad in ([lines[0],lines[2],lines[1],*lines[3:]], lines[1:], [*lines[:3],*lines[2:]],
+                    [*lines[:2],*lines[3:]], [lines[-1],*lines[:-1]]):
+            with self.assertRaises(RuntimeError):
+                D.combined_pam_order(bad,lines[-1])
+
+    def test_combined_bridge_reads_credentials_only_after_real_echo_and_consumed_handoff(self):
+        src=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
+        stages=("positive.take().ok_or", 'challenge("preprompt",heads,preprompt_nonce,by,verify)?',
+                'challenge(step,actual,next,deadline,verify_current)?', 'proof.record(&current,phase,readback,echo',
+                'proof.handoff(&current,Instant::now())', 'POSITIVE_NEUTRAL_HANDOFF=true',
+                'DualPamPlan::bind(gate,current)', 'combined_history.take().ok_or',
+                'let (poison,correct)=credentials()?;', 'supervisor.begin(scope,password)?')
+        pos=0
+        for stage in stages:
+            pos=src.index(stage,pos)+len(stage)
+
     def test_denial_requires_exact_pam_error_then_unforwarded_input_and_same_black(self):
         black=stage("black")
         original=D.exact_pair(black,"black",black[-1])

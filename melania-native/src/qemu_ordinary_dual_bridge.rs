@@ -12,6 +12,9 @@ use std::num::NonZeroU64;
 use super::qemu_ordinary_lock_role_optics::fresh_nonce;
 use melania_native::native_gbm_scanout::{OrdinaryDualHead,OrdinaryDualPhase,BlackRoundtripPhase,ProtectedRoundtripContent,ObservedInjectedReplay,qemu_ordinary_dual_optics};
 
+#[path = "qemu_ordinary_neutral_positive.rs"]
+mod neutral_positive;
+
 fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant,
     verify:&dyn Fn()->Result<(),Box<dyn Error>>)->Result<[u8;16],Box<dyn Error>> {
     verify().map_err(|e|format!("{phase} exact KMS fence before QMP: {e}"))?;
@@ -138,33 +141,50 @@ pub(super) fn observe(
         Err(std::env::VarError::NotPresent)=>None,
         Err(_)=>return Err("invalid preprompt proof opt-in".into()),
     };
-    let preprompt=preprompt_selected(flag.as_deref(),dual_pam||replay||
-        replay_mode!=ReplayMode::Baseline||desktop_admission.is_some()||state.ordinary_dual_notes.is_some())?;
     let offscreen_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_PROMPT_PREPARE") {
         Ok(v)=>Some(v),
         Err(std::env::VarError::NotPresent)=>None,
         Err(_)=>return Err("invalid offscreen protected prompt opt-in".into()),
     };
-    let offscreen_requested=preprompt_selected(offscreen_flag.as_deref(),!preprompt)?;
     let roundtrip_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_BLACK_ROUNDTRIP") {
         Ok(v)=>Some(v),
         Err(std::env::VarError::NotPresent)=>None,
         Err(_)=>return Err("invalid strict black roundtrip opt-in".into()),
     };
-    let roundtrip_requested=preprompt_selected(roundtrip_flag.as_deref(),!preprompt||!offscreen_requested)?;
     let prompt_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS") {
         Ok(v)=>Some(v),
         Err(std::env::VarError::NotPresent)=>None,
         Err(_)=>return Err("invalid protected prompt optics opt-in".into()),
     };
-    let prompt_requested=preprompt_selected(prompt_flag.as_deref(),!roundtrip_requested)?;
     let denial_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_DENIAL") {
         Ok(v)=>Some(v),
         Err(std::env::VarError::NotPresent)=>None,
         Err(_)=>return Err("invalid neutral denial opt-in".into()),
     };
-    let denial=preprompt_selected(denial_flag.as_deref(),!prompt_requested)?;
+    let combined_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_POSITIVE") {
+        Ok(v)=>Some(v),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(_)=>return Err("invalid combined neutral/PAM opt-in".into()),
+    };
     let uid=unsafe{libc::getuid()};
+    let exact=|flag:&Option<String>|flag.as_deref()==Some("YES_DISPOSABLE_QEMU");
+    let mut positive=neutral_positive::Selected::select(combined_flag.as_deref(),replay_mode,uid,
+        unsafe{libc::geteuid()},neutral_positive::Route {
+            dual_pam,replay,desktop_admission:desktop_admission.is_some(),
+            two_original_notes:state.ordinary_dual_notes.as_ref().is_some_and(|notes|
+                notes.iter().all(|note|note.frame.is_some())),
+            preprompt:exact(&flag),
+            strict_roundtrip:exact(&roundtrip_flag)&&exact(&offscreen_flag),
+            neutral_prompt:exact(&prompt_flag),denial:denial_flag.is_some(),
+            prepare_only:offscreen_flag.is_some()&&!exact(&roundtrip_flag),
+        })?;
+    let combined=positive.is_some();
+    let preprompt=preprompt_selected(flag.as_deref(),!combined&&(dual_pam||replay||
+        replay_mode!=ReplayMode::Baseline||desktop_admission.is_some()||state.ordinary_dual_notes.is_some()))?;
+    let offscreen_requested=preprompt_selected(offscreen_flag.as_deref(),!preprompt)?;
+    let roundtrip_requested=preprompt_selected(roundtrip_flag.as_deref(),!preprompt||!offscreen_requested)?;
+    let prompt_requested=preprompt_selected(prompt_flag.as_deref(),!roundtrip_requested)?;
+    let denial=preprompt_selected(denial_flag.as_deref(),!prompt_requested)?;
     if denial && (uid==0 || uid!=unsafe{libc::geteuid()}) {
         return Err("neutral denial requires its own nonroot locked account".into());
     }
@@ -488,6 +508,7 @@ pub(super) fn observe(
         challenge("input",heads,after,Instant::now()+Duration::from_secs(5),verify)?;
         pump(state,display,events,Duration::ZERO,true,verify)?;
         if !gate.post_death_coverage(lease,&fronts) {return Err("dual black lost after input".into());}
+        let mut combined_history=None;
         if preprompt {
             let begin=Instant::now();
             let by=begin.checked_add(Duration::from_secs(3)).ok_or("preprompt deadline overflow")?;
@@ -497,19 +518,36 @@ pub(super) fn observe(
                 state.blocked_keys!=2 || state.blocked_buttons!=2 {
                 return Err("preprompt lost held-black scope before challenge".into());
             }
-            challenge("preprompt",heads,preprompt_nonce,by,verify)?;
+            let live=if combined {
+                let sources=notes.as_ref().ok_or("combined neutral/PAM lost the actual original Notes")?;
+                Some(Current{lease,peer,owner:uid,black:fronts,scenes:[sources[0].3,sources[1].3]})
+            } else {None};
+            let mut join=if let Some(current)=live {
+                Some(neutral_positive::PromptJoin::bind(
+                    positive.take().ok_or("combined neutral/PAM selection already consumed")?,
+                    gate,current,[prev,nonce,post,after],begin)
+                    .ok_or("combined neutral/PAM missing exact post-lock source proof")?)
+            } else {None};
+            let preprompt_echo=challenge("preprompt",heads,preprompt_nonce,by,verify)?;
             pump(state,display,events,Duration::ZERO,true,verify)?;
             if Instant::now()>=by || !gate.post_death_coverage_for(lease,peer,&fronts) ||
                 !watched.load(Ordering::Acquire) || lock.is_alive() ||
                 !state.lock_input.input_blocked() || state.blocked_keys!=2 || state.blocked_buttons!=2 {
                 return Err("preprompt lost held-black scope after challenge".into());
             }
+            if let (Some(proof),Some(current))=(join.as_mut(),live) {
+                if !proof.record(&current,neutral_positive::Phase::Preprompt,fronts,
+                    preprompt_echo,Instant::now(),by) {
+                    return Err("combined neutral/PAM refused its preprompt evidence".into());
+                }
+            }
             // Not a KMS or allocator grant. Both old black BOs remain owned.
             println!("MELANIA_NATIVE_ORDINARY_DUAL_PREPROMPT_HELD_BLACK_PREPARE_ONLY=true");
             if roundtrip_requested {
                 let execute=roundtrip.ok_or("no current KMS owner for strict black roundtrip")?;
                 let mut history=vec![prev,nonce,post,after,preprompt_nonce];
-                let content=if prompt_requested {ProtectedRoundtripContent::NeutralPrompt}
+                let content=if combined {ProtectedRoundtripContent::NeutralPromptForScopedReplay}
+                    else if prompt_requested {ProtectedRoundtripContent::NeutralPrompt}
                     else {ProtectedRoundtripContent::Black};
                 execute(content,&mut |phase,actual,sequences,deadline,verify_current| {
                     let step=match phase {
@@ -529,16 +567,33 @@ pub(super) fn observe(
                         println!("MELANIA_NATIVE_ORDINARY_DUAL_ROUNDTRIP_EVENT phase={step} index={} crtc={} sequence={sequence}",h.head,h.crtc);
                     }
                     let next=fresh_nonce(&history)?;
-                    challenge(step,actual,next,deadline,verify_current)?;
-                    history.push(next);
+                    let echo=challenge(step,actual,next,deadline,verify_current)?;
+                    history.push(echo);
                     pump(state,display,events,Duration::ZERO,true,verify_current)?;
                     if Instant::now()>=deadline || !gate.post_death_coverage_for(lease,peer,&fronts) ||
                         state.blocked_keys!=2 || state.blocked_buttons!=2 {
                         return Err("strict black observation expired or lost blocked input".into());
                     }
+                    if let (Some(proof),Some(current))=(join.as_mut(),live) {
+                        let phase=match phase {
+                            BlackRoundtripPhase::Prompt=>neutral_positive::Phase::Prompt,
+                            BlackRoundtripPhase::Original=>neutral_positive::Phase::OriginalBlack,
+                            _=>return Err("foreign combined neutral/PAM proof phase".into()),
+                        };
+                        let readback=actual.map(|h|Front{connector:h.connector,encoder:h.encoder,
+                            crtc:h.crtc,fb:h.fb,timing:(h.mode,h.position)});
+                        if !proof.record(&current,phase,readback,echo,Instant::now(),deadline) {
+                            return Err("combined neutral/PAM rejected actual optical phase".into());
+                        }
+                    }
                     Ok(())
                 })?;
                 pump(state,display,events,Duration::ZERO,true,verify)?;
+                if let (Some(proof),Some(current))=(join.take(),live) {
+                    combined_history=Some(proof.handoff(&current,Instant::now())
+                        .ok_or("combined neutral/PAM refused exact original black return")?);
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_POSITIVE_NEUTRAL_HANDOFF=true");
+                }
                 if prompt_requested {
                     println!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true");
                 } else {
@@ -591,10 +646,15 @@ pub(super) fn observe(
             let sources=notes.as_ref().ok_or("dual PAM requires both original Notes surfaces")?;
             let current=Current{lease,peer,owner:uid,black:fronts,scenes:[sources[0].3,sources[1].3]};
             let mut plan=DualPamPlan::bind(gate,current).ok_or("dual PAM lost exact black, death, or owner proof")?;
+            // No credential FD is read until the selected combined actor has
+            // consumed the actual fresh original-black echo and the existing
+            // PAM planner has checked the still-exact held scope independently.
+            let mut history=if combined {
+                combined_history.take().ok_or("combined PAM is missing its neutral-to-black proof")?
+            } else {vec![prev,nonce,post,after]};
             let (poison,correct)=credentials()?;
             let wrong=Password::from_owned(vec![b'z';64].into_boxed_slice()).ok_or("missing dual denial canary")?;
             let mut supervisor=ScopedAuthSupervisor::default();
-            let mut history=vec![prev,nonce,post,after];
             for (phase,password) in [("pam-denied",wrong),("pam-poison",poison),("pam-staged",correct)] {
                 let scope=plan.begin(&current,Instant::now()).ok_or("cannot open current dual PAM scope")?;
                 supervisor.begin(scope,password)?;

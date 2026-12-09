@@ -286,13 +286,32 @@ def post_denial_order(lines,boundary,require_input=False):
     marker(lines,*stages,boundary)
 
 
+def combined_host_mode(plan,environ):
+    flag=environ.get("MELANIA_QEMU_NATIVE_NEUTRAL_POSITIVE")
+    if flag is None:
+        return False
+    if flag!="YES_DISPOSABLE_QEMU" or plan!="dual-pam-replay-input" or any(
+        environ.get(key)!="YES_DISPOSABLE_QEMU" for key in ("MELANIA_QEMU_NATIVE_PREPROMPT_PROOF",
+            "MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP","MELANIA_QEMU_NATIVE_NEUTRAL_PROMPT_OPTICS")) or any(
+        key in environ for key in ("MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN","MELANIA_QEMU_NATIVE_NEUTRAL_DENIAL")):
+        raise RuntimeError("combined host needs the exclusive disposable neutral/PAM route")
+    return True
+
+
+def combined_pam_order(lines,boundary):
+    marker(lines,D+"RECEIVED=protected-prompt",D+"RECEIVED=original-black",
+           D+"POSITIVE_NEUTRAL_HANDOFF=true",D+"NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true",boundary)
+
+
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
-    preprompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_PROOF"))
-    offscreen=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN"))
-    roundtrip=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP"))
-    prompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_NEUTRAL_PROMPT_OPTICS"))
-    denial=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_NEUTRAL_DENIAL"))
+    combined=combined_host_mode(plan,os.environ)
+    optics_plan="dual-held" if combined else plan
+    preprompt=preprompt_mode(optics_plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_PROOF"))
+    offscreen=preprompt_mode(optics_plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN"))
+    roundtrip=preprompt_mode(optics_plan,os.environ.get("MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP"))
+    prompt=preprompt_mode(optics_plan,os.environ.get("MELANIA_QEMU_NATIVE_NEUTRAL_PROMPT_OPTICS"))
+    denial=preprompt_mode(optics_plan,os.environ.get("MELANIA_QEMU_NATIVE_NEUTRAL_DENIAL"))
     if denial and not prompt:
         raise RuntimeError("wrong-password proof requires exact held neutral and black return")
 
@@ -349,6 +368,10 @@ def run(qmp,barrier,serial,report):
         gate=re.compile(rf"{D}AWAITING phase={phase} nonce=([0-9a-f]{{32}})")
         ready,lines=wait(serial,gate,end)
         admission_clock=time.monotonic() if prompt and phase in ("visible","black") else None
+        if combined and phase in ("visible","black","dead","input","preprompt","protected-prompt","original-black"):
+            if any(line.startswith(D+"PAM_") or line==D+"POSITIVE_NEUTRAL_HANDOFF=true" or line==scope_zero
+                   for line in lines):
+                raise RuntimeError("combined authorization appeared before original black optical return")
         if phase=="preprompt":
             observe_preprompt(qmp,barrier,serial,report,ready,lines,black,nonce_set)
             end=time.monotonic()+12
@@ -398,6 +421,8 @@ def run(qmp,barrier,serial,report):
         if phase=="input":
             marker(lines,D+"RECEIVED=dead",D+"INPUT_ARMED=true",dropped,ready[0])
         if phase in auth_stages:
+            if combined:
+                combined_pam_order(lines,D+auth_stages[phase])
             predecessor={"pam-denied":"input","pam-poison":"pam-denied","pam-staged":"pam-poison"}[phase]
             marker(lines, reaped, dropped, D+f"RECEIVED={predecessor}", D+auth_stages[phase], ready[0])
         if phase=="restored":
@@ -528,6 +553,13 @@ def run(qmp,barrier,serial,report):
         marker(lines,D+"RECEIVED=input",D+"RECEIVED=preprompt",
                D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     require_offscreen_result(lines,offscreen)
+    if combined:
+        combined_pam_order(lines,D+"PAM_DENIED_WITH_BOTH_BLACK=true")
+        marker(lines,D+"PAM_DENIED_WITH_BOTH_BLACK=true",D+"PAM_FOREIGN_AND_REVOKED_REJECTED=true",
+               D+"PAM_ACCEPTED_NO_RELEASE=true",D+"RECEIVED=pam-staged",D+"RECEIVED=restored",
+               scope_zero,focus_revoked,D+"RECEIVED=scoped-input",D+"RECEIVED=rollback",D+"PASS=true")
+    elif D+"POSITIVE_NEUTRAL_HANDOFF=true" in lines:
+        raise RuntimeError("combined PAM handoff contaminated another diagnostic")
     if denial:
         marker(lines,D+"RECEIVED=original-black",D+"DENIAL_EXACT_PAM_AUTH_ERR=true",
                D+"DENIAL_INPUT_ARMED=true",D+"DENIAL_INPUT_DROPPED=2,2 forwarded=0,0",
@@ -573,6 +605,7 @@ def run(qmp,barrier,serial,report):
     if prompt:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_NEUTRAL_PROMPT_EXACT_AND_BLACK_RESTORED=true",flush=True)
     elif roundtrip:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_BLACK_ROUNDTRIP_PASS=true",flush=True)
     if denial:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_NEUTRAL_DENIAL_EXACT_BLACK_INPUT_BLOCKED=true",flush=True)
+    if combined:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_NEUTRAL_AUTH_RESTORE_SCOPED_PASS=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
     if fault:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_POST_PRESENT_FAULT_ROLLBACK_PASS=true",flush=True)
     elif replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)

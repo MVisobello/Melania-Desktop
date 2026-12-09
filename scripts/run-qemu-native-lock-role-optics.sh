@@ -5,7 +5,7 @@ set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
 requested_plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
 plan="$requested_plan"
-unset MELANIA_QEMU_NATIVE_NEUTRAL_DENIAL MELANIA_QEMU_NATIVE_PREPROMPT_PROOF MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP MELANIA_QEMU_NATIVE_NEUTRAL_PROMPT_OPTICS
+unset MELANIA_QEMU_NATIVE_NEUTRAL_POSITIVE MELANIA_QEMU_NATIVE_NEUTRAL_DENIAL MELANIA_QEMU_NATIVE_PREPROMPT_PROOF MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP MELANIA_QEMU_NATIVE_NEUTRAL_PROMPT_OPTICS
 preprompt_env=()
 if [[ "$requested_plan" == dual-held-preprompt || "$requested_plan" == dual-held-preprompt-offscreen || "$requested_plan" == dual-held-black-roundtrip || "$requested_plan" == dual-held-neutral-prompt || "$requested_plan" == dual-held-neutral-denial ]]; then
   plan=dual-held
@@ -21,6 +21,13 @@ if [[ "$requested_plan" == dual-held-preprompt || "$requested_plan" == dual-held
       fi
     fi
   fi
+fi
+if [[ "$requested_plan" == dual-held-neutral-auth-restore-input ]]; then
+  plan=dual-pam-replay-input
+  preprompt_env=(MELANIA_QEMU_NATIVE_PREPROMPT_PROOF=YES_DISPOSABLE_QEMU
+    MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP=YES_DISPOSABLE_QEMU
+    MELANIA_QEMU_NATIVE_NEUTRAL_PROMPT_OPTICS=YES_DISPOSABLE_QEMU
+    MELANIA_QEMU_NATIVE_NEUTRAL_POSITIVE=YES_DISPOSABLE_QEMU)
 fi
 [[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]] || exit 78
 guest="$(realpath "$1")"
@@ -53,6 +60,9 @@ cat > guest.sh <<'GUEST'
 set -euo pipefail
 guest_plan="$(cat /mnt/lock-proof/plan)"
 plan="$guest_plan"
+if [[ "$guest_plan" == dual-held-neutral-auth-restore-input ]]; then
+  plan=dual-pam-replay-input
+fi
 unset MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPROMPT_PROOF MELANIA_NATIVE_QEMU_ORDINARY_PROMPT_PREPARE MELANIA_NATIVE_QEMU_ORDINARY_BLACK_ROUNDTRIP MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS
 if [[ "$plan" == dual-held-neutral-prompt || "$plan" == dual-held-neutral-denial ]]; then
   export MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS=YES_DISPOSABLE_QEMU
@@ -142,11 +152,14 @@ trap 'if [[ "$code" != 0 ]]; then dump_dual_notes_failure; fi; for pid in "$clie
   for f in /run/melania-native-qemu/{server,client}.log; do [[ ! -s "$f" ]] || tail -n 40 "$f"; done
   echo "MELANIA_LOCK_ROLE_VM_FAIL=$stage"
 fi; systemctl --no-block poweroff' EXIT
-if [[ "${MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS:-}" == YES_DISPOSABLE_QEMU ]]; then
+if [[ "${MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS:-}" == YES_DISPOSABLE_QEMU ||
+      "$guest_plan" == dual-held-neutral-auth-restore-input ]]; then
   stage=neutral_signed_provision
   apt_mode=--ordinary-lock-neutral-prompt-only
   if [[ "$guest_plan" == dual-held-neutral-denial ]]; then
     apt_mode=--ordinary-lock-neutral-denial-only
+  elif [[ "$guest_plan" == dual-held-neutral-auth-restore-input ]]; then
+    apt_mode=--ordinary-lock-neutral-auth-restore-input-only
   fi
   MELANIA_QEMU_FOCUSED_SIGNED_APT=YES_DISPOSABLE_QEMU bash \
     /mnt/lock-proof/qemu-focused-signed-apt.sh "$apt_mode"
@@ -347,7 +360,8 @@ if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$pla
   cp "$root/qemu-ordinary-lock-account.py" "$root/../melania-native/auth/pam-verifier.c" .
   payload+=(qemu-ordinary-lock-account.py pam-verifier.c)
 fi
-if [[ "$requested_plan" == dual-held-neutral-prompt || "$requested_plan" == dual-held-neutral-denial ]]; then
+if [[ "$requested_plan" == dual-held-neutral-prompt || "$requested_plan" == dual-held-neutral-denial ||
+      "$requested_plan" == dual-held-neutral-auth-restore-input ]]; then
   install -m 0444 "$root/qemu-focused-signed-apt.sh" qemu-focused-signed-apt.sh
   payload+=(qemu-focused-signed-apt.sh)
 fi
@@ -357,7 +371,8 @@ if [[ "$requested_plan" == dual-held-neutral-denial ]]; then
   payload+=(qemu-ordinary-lock-account.py qemu-ordinary-lock-pam-rejection.c pam-verifier.c)
 fi
 genisoimage -quiet -r -V MELANIALOCK -o probe.iso "${payload[@]}"
-if [[ "$requested_plan" == dual-held-neutral-prompt || "$requested_plan" == dual-held-neutral-denial ]]; then
+if [[ "$requested_plan" == dual-held-neutral-prompt || "$requested_plan" == dual-held-neutral-denial ||
+      "$requested_plan" == dual-held-neutral-auth-restore-input ]]; then
   # The guest uses the reviewed verified-archive bootstrap before touching
   # DRM/Wayland, instead of cloud-init's mutable-index package transaction.
   cat > user-data <<'SEED'
@@ -383,7 +398,7 @@ packages:
   - libwayland-server0
 SEED
 fi
-if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
+if [[ "$requested_plan" != dual-held-neutral-auth-restore-input ]] && [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   cat >> user-data <<'SEED'
   - acl
   - gcc
@@ -391,7 +406,7 @@ if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$pla
   - libpam0g-dev
 SEED
 fi
-if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
+if [[ "$requested_plan" != dual-held-neutral-auth-restore-input ]] && [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   cat >> user-data <<'SEED'
   - libcairo2
   - fonts-dejavu-core
@@ -448,6 +463,6 @@ fi
 wait "$vm"
 vm=''
 cat "$report/host.log"
-if [[ "$requested_plan" == dual-held-preprompt || "$requested_plan" == dual-held-preprompt-offscreen || "$requested_plan" == dual-held-black-roundtrip || "$requested_plan" == dual-held-neutral-prompt || "$requested_plan" == dual-held-neutral-denial ]]; then
+if [[ "$requested_plan" == dual-held-preprompt || "$requested_plan" == dual-held-preprompt-offscreen || "$requested_plan" == dual-held-black-roundtrip || "$requested_plan" == dual-held-neutral-prompt || "$requested_plan" == dual-held-neutral-denial || "$requested_plan" == dual-held-neutral-auth-restore-input ]]; then
   printf '%s\n' 'MELANIA_LOCK_ROLE_VM_HOST_PREPROMPT_QEMU_EXIT=0' | tee -a "$report/host.log"
 fi

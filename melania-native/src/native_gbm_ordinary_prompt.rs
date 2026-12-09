@@ -230,7 +230,8 @@ pub(super) fn prepare_protected_replacement<'a>(
 ) -> Result<UnsubmittedProtectedPair<'a>> {
     let content=match content {
         super::ProtectedRoundtripContent::Black=>Content::Black,
-        super::ProtectedRoundtripContent::NeutralPrompt=>Content::NeutralBulk,
+        super::ProtectedRoundtripContent::NeutralPrompt|
+        super::ProtectedRoundtripContent::NeutralPromptForScopedReplay=>Content::NeutralBulk,
     };
     let (slots, heads) = prepare_pair(card, still_owned, baseline, timings, black, coverage, deadline, content)?;
     Ok(UnsubmittedProtectedPair { slots, heads })
