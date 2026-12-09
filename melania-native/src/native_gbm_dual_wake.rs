@@ -55,6 +55,28 @@ pub fn qemu_protect_dual_after_system_sleep(
     Ok(())
 }
 
+// Warm the exact scanout render target and both SHM texture variants
+// without asking for retained pixels. This helper has no DRM card, KMS
+// handle, client credentials, replay token, ordinary input, or scene.
+fn warm_x11_black_replay_target(
+    renderer:&mut GlesRenderer, buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+    output:crate::output_scale::ScaledOutput,
+)->Result<(),Box<dyn Error>> {
+    let neutral=[0u8;16*16*4];
+    let opaque=renderer.import_memory(&neutral,Fourcc::Xrgb8888,(16,16).into(),false)?;
+    let alpha=renderer.import_memory(&neutral,Fourcc::Argb8888,(16,16).into(),false)?;
+    let size=(output.physical_width as i32,output.physical_height as i32);
+    let mut target=renderer.bind(buffer)?;
+    let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+    frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+    draw_logical_output_scene(&mut frame,output,&[
+        LogicalGpuWindow{texture:&opaque,x:output.logical_x,y:output.logical_y,width:16,height:16},
+        LogicalGpuWindow{texture:&alpha,x:output.logical_x,y:output.logical_y,width:16,height:16},
+    ])?;
+    frame.finish()?.wait()?;
+    Ok(())
+}
+
 fn render_black_cohort(
     card:&DrmDeviceFd,gate:&mut SystemSleepGate,epoch:SleepEpoch,revoked:&NativePresentationGuard,
     guard:&mut dyn FnMut()->Result<(),String>, observe:impl FnOnce()->Result<(),Box<dyn Error>>,
@@ -190,6 +212,31 @@ fn render_black_cohort(
                 guard()?;
                 Ok(())
             };
+            // On slow TCG the uninitialized target import and lazy shader
+            // paths can use the entire 2s authorized handoff window. Prime
+            // only owned inactive BOs and synthetic black sources, while
+            // live fronts and the no-input PAM scope stay protected.
+            let warm_x11=replay.as_ref().is_some_and(|proof|proof.retain_live_background);
+            if warm_x11 {
+                let started=Instant::now();
+                still_protected()?;
+                for route in &live.active {
+                    let output=*flips.scaled_layout().outputs().iter()
+                        .find(|o|o.id==u32::from(route.connector)).ok_or("missing black warmup output")?;
+                    let (_,slots)=swapchains.iter().find(|(id,_)|*id==route.connector)
+                        .ok_or("missing black warmup swapchain")?;
+                    if !slots.contains(&route.original_fb) {
+                        return Err("black warmup front is not in the protected swapchain".into());
+                    }
+                    let pending=*slots.iter().find(|&&fb|fb!=route.original_fb)
+                        .ok_or("no inactive black warmup target")?;
+                    let (_,buffer,_)=buffers.iter_mut().find(|(fb,_,_)|*fb==pending)
+                        .ok_or("inactive black warmup BO missing")?;
+                    warm_x11_black_replay_target(&mut renderer,buffer,output)?;
+                    still_protected()?;
+                }
+                println!("MELANIA_NATIVE_X11_REPLAY_BLACK_WARMUP_MS={}",started.elapsed().as_millis());
+            }
             // The test account secret is hex. This deliberate non-hex
             // credential cannot equal it, and goes through the real PAM verifier.
             let wrong=Password::from_owned(vec![b'z';64].into_boxed_slice())
@@ -228,6 +275,7 @@ fn render_black_cohort(
                 if std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
                     return Err("missing isolated dual replay opt-in".into());
                 }
+                let staging_started=Instant::now();
                 let snapshot={
                     let cache=replay.cache.lock().map_err(|_|"dual replay backing poisoned")?;
                     gate.begin_confirmed_scene_replay(&mut supervisor,auth,&local,true,generation,
@@ -251,6 +299,9 @@ fn render_black_cohort(
                 let mut router=crate::native_drm_flip::DrmFlipEventRouter::default();
                 router.bind_active_crtcs(&black.active.iter().map(|r|r.crtc).collect::<Vec<_>>())?;
                 let textures=rebuild_logical_scene_textures(&mut renderer,&snapshot)?;
+                if warm_x11 {
+                    println!("MELANIA_NATIVE_X11_REPLAY_TEXTURES_READY_MS={}",staging_started.elapsed().as_millis());
+                }
                 let windows=snapshot.windows().iter().map(|window|{
                     Ok::<_,&str>(LogicalGpuWindow{
                         texture:textures.get(&window.id).ok_or("lost dual replay texture")?,
@@ -284,10 +335,17 @@ fn render_black_cohort(
                     let token=*routes.iter().find(|r|r.connector.get()==u32::from(route.connector))
                         .ok_or("missing retained replay route token")?;
                     submissions.push((token,*route,timing,pending));
+                    if warm_x11 {
+                        println!("MELANIA_NATIVE_X11_REPLAY_OUTPUTS_PAINTED={} ms={}",
+                            submissions.len(),staging_started.elapsed().as_millis());
+                    }
                 }
                 let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
                 verify_unchanged_scanout_epoch(&black,&black_modes,&live,&modes)?;
                 let guard=std::cell::RefCell::new(&mut *guard);
+                if warm_x11 {
+                    println!("MELANIA_NATIVE_X11_REPLAY_FIRST_QUEUE_READY_MS={}",staging_started.elapsed().as_millis());
+                }
                 for (i,(token,route,timing,pending)) in submissions.into_iter().enumerate() {
                     let allowed=crate::native_wake_scanout::present_first_wake_frame(card,&mut router,gate,
                         &local,generation,||guard.borrow_mut()().is_ok(),token,route,timing,pending)?;

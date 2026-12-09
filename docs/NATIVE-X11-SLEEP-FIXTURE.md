@@ -29,6 +29,14 @@ PAM configuration, clipboard policy, the host desktop, or default sessions.
   actually submitted one. Always revoke scoped access and restore the
   original scanout/console; guest exit status and revocation are checked.
 
+Before authentication, the dedicated X11 fixture primes renderer setup on
+the owned **inactive** scanout buffers using only synthetic all-black data.
+Both active black fronts and their timings are checked before and after the
+warmup. No original window data is read, and no new scanout or input is
+allowed. This keeps lazy target/shader initialization out of the unchanged
+two-second real post-authentication replay admission window; the serial
+artifact includes per-stage timings to diagnose missed deadlines.
+
 The artifact includes all eight raw P6 images, guest and QMP logs, checkout
 revision, payload and Cargo-lock fingerprints, and scanout checksums. To
 review a downloaded exact run locally:

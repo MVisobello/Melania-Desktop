@@ -37,6 +37,23 @@ class X11SleepContinuity(unittest.TestCase):
         with self.assertRaises(ValueError):
             PROOF.verify_gtk_identity(serial[:-1])
 
+    def test_pre_auth_warmup_has_only_neutral_pixels_and_no_scanout_authority(self):
+        wake = (ROOT / "melania-native/src/native_gbm_dual_wake.rs").read_text()
+        warm = wake.split("fn warm_x11_black_replay_target(", 1)[1].split("fn render_black_cohort(", 1)[0]
+        self.assertIn("let neutral=[0u8;16*16*4]", warm)
+        self.assertEqual(warm.count("renderer.import_memory(&neutral"), 2)
+        self.assertIn("frame.finish()?.wait()?", warm)
+        for forbidden in ("replay.scene", "snapshot", "card:", "page_flip", "submit", "input"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, warm)
+        before = wake.split("if warm_x11 {", 1)[1].split("let wrong=Password", 1)[0]
+        self.assertLess(before.index("still_protected()?"), before.index("warm_x11_black_replay_target("))
+        self.assertIn("slots.iter().find(|&&fb|fb!=route.original_fb)", before)
+        self.assertGreater(before.rindex("still_protected()?"), before.index("warm_x11_black_replay_target("))
+        self.assertLess(wake.index("begin_confirmed_scene_replay"), wake.index("take_confirmed_scene_for_renderer"))
+        self.assertLess(wake.index("take_confirmed_scene_for_renderer"), wake.index("rebuild_logical_scene_textures"))
+        self.assertLess(wake.index("rebuild_logical_scene_textures"), wake.index("present_first_wake_frame"))
+
     def test_fixture_uses_original_gdk_x11_connection_under_test_only_flag(self):
         fixture = (ROOT / "scripts/melania-qemu-clipboard-gtk.c").read_text()
         self.assertIn('#ifdef MELANIA_QEMU_X11_SLEEP_TEST', fixture)
