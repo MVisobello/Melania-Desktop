@@ -218,7 +218,8 @@ class KernelOffers(unittest.TestCase):
         self.assertIn("return 0",branch)
         self.assertNotIn("dual_refresh_exact_active=1",mode)
         active_case=branch.split('case "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}"',1)[1]
-        self.assertEqual(branch.count("run_native_xdg_multihead_shm_probe"),1)
+        self.assertEqual(branch.count("run_native_xdg_multihead_shm_probe"),2)
+        self.assertIn("run_native_xdg_multihead_shm_probe 0 1 ipc primary",active_case)
         self.assertIn("run_native_xdg_multihead_shm_probe",active_case.split("''",1)[0])
         self.assertNotIn("--verify-secondary-edid",branch)
 
@@ -248,3 +249,43 @@ class KernelOffers(unittest.TestCase):
             check([line for line in inserted if "outputs=2 verified=2" not in line])
         with self.assertRaises(ValueError):
             check(inserted[:-1])
+
+    def test_exact_rate_revert_requires_all_kernel_and_wire_phases(self):
+        import json
+        records=self.serial()
+        current=json.loads(records[6].split("=",1)[1])
+        left=dict(current["left"],framebuffer=481)
+        right=dict(connector=43,encoder=44,crtc=42,framebuffer=482,refresh_millihz=60004,
+                   rows=dict(result="eligible_exact_pair",offered=current["offers"]))
+        def readback(phase,rate,**wrong):
+            live=dict(left=left,right=dict(right,refresh_millihz=rate,**wrong),device=current["device"])
+            return "MELANIA_QEMU_EXACT_RIGHT_KERNEL_"+phase+"="+json.dumps(live)
+        inserted=[
+            readback("BASELINE",60004), readback("CANDIDATE",74993), readback("RESTORED",60004),
+            "MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=1024x768 outputs=2 test_only=1 fronts_preserved=1",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2",
+            "MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true",
+            "MELANIA_QEMU_XDG_EXACT_RIGHT_RATE_SAME_PROXIES=74993 before_frame=3 left=7 right=8",
+            "MELANIA_QEMU_XDG_EXACT_RIGHT_RATE_SAME_PROXIES=60004 before_frame=11 left=7 right=8",
+            "MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=12 window=B",
+            "MELANIA_QEMU_XDG_EXACT_RIGHT_RATE_ORIGINAL_CLIENT_HELD=true",
+            records[6].replace("_CHANGED=","_AFTER_WORKER="),
+        ]
+        def check(new):
+            guest.validate_kernel_offers_serial(records[:7]+new+records[7:],exact_preview=True)
+        check(inserted)
+        for failure in (
+            inserted[:1]+[readback("CANDIDATE",60004)]+inserted[2:],
+            inserted[:2]+[readback("RESTORED",60004,crtc=58)]+inserted[3:],
+            inserted[:5]+inserted[6:],
+            inserted[:12]+[inserted[12].replace("right=8","right=12")]+inserted[13:],
+            inserted[:13]+inserted[14:],
+            inserted+["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_TIMEOUT_MS=50003"],
+        ):
+            with self.assertRaises(ValueError):
+                check(failure)

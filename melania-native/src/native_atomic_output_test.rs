@@ -1414,17 +1414,21 @@ const VIRTUAL_QEMU_74993:ExactVirtualTiming=ExactVirtualTiming {
     clock:82290,size:(1024,768),hsync:(1280,1310,1382),vsync:(771,774,794),flags:10,hskew:0,vscan:0,
 };
 
-fn select_exact_virtual_dmt(modes:&[Mode])->Result<Mode,&'static str>{
+pub(crate) fn exact_virtual_refresh_pair(modes:&[Mode])->Result<(Mode,Mode),&'static str>{
     let mut origin=None;
-    let mut alternate=false;
+    let mut alternate=None;
     for &mode in modes.iter().filter(|mode|mode.size()==(1024,768)) {
         match ExactVirtualTiming::from(mode) {
             VIRTUAL_DMT_60004 if origin.is_none()=>origin=Some(mode),
-            VIRTUAL_QEMU_74993 if !alternate=>alternate=true,
+            VIRTUAL_QEMU_74993 if alternate.is_none()=>alternate=Some(mode),
             _=>return Err("unexpected or duplicate exact Virtual-2 startup timing"),
         }
     }
-    origin.filter(|_|alternate).ok_or("both exact Virtual-2 startup timings are required")
+    origin.zip(alternate).ok_or("both exact Virtual-2 startup timings are required")
+}
+
+fn select_exact_virtual_dmt(modes:&[Mode])->Result<Mode,&'static str>{
+    exact_virtual_refresh_pair(modes).map(|pair|pair.0)
 }
 
 #[cfg(test)]

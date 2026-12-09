@@ -790,6 +790,7 @@ fn qemu_fixture_modes(
     guard()?;
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
     if topology.active.len()!=2 {return Err("live preflight requires two verified heads".into());}
+    let exact_right_preview=std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_REFRESH_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let mut supported=Vec::new();
     let mut primary=None;
     let mut original_labels=Vec::new();
@@ -802,6 +803,16 @@ fn qemu_fixture_modes(
         if info.interface()!=connector::Interface::Virtual {return Err("fixture requires only virtual heads".into());}
         if info.modes().len()>512 {return Err("unbounded fixture mode inventory".into());}
         match info.interface_id() {
+            1 if exact_right_preview=>{
+                if exact_mode_key(&before).is_none_or(|key|(key.width,key.height,key.refresh_millihz)!=(1280,800,74994)) {
+                    return Err("exact right preview lost original Virtual-1 timing".into());
+                }
+            },
+            2 if exact_right_preview=>{
+                let (dmt,alternate)=crate::native_atomic_output_test::exact_virtual_refresh_pair(info.modes())?;
+                if before!=dmt {return Err("exact right preview lost original DMT timing".into());}
+                supported.push((route.connector,alternate));
+            },
             1=>{
                 // Preserve the certified diagnostic incumbent.
                 let mut matching=info.modes().iter().copied().filter(|mode|
@@ -826,6 +837,9 @@ fn qemu_fixture_modes(
             },
             _=>return Err("unrelated virtual head in the fixture".into()),
         }
+    }
+    if exact_right_preview && supported.len()!=1 {
+        return Err("exact right preview must admit one right rate and no other timing".into());
     }
     Ok(FixtureModes{original:original_labels,supported,primary})
 }
@@ -1197,6 +1211,10 @@ fn preflight_qemu_live_scene<'card>(
     }
     let (_,layout,viewport)=crate::retained_gpu_layout::stage_horizontal_oriented_mode_layout(
         current,&oriented(&labels,candidate_half))?;
+    if std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_REFRESH_PREVIEW").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+        (layout.projections()!=current.projections() || viewport!=original_viewport) {
+        return Err("isolated same-size rate change must preserve both complete display projections".into());
+    }
     let candidate=live.stage_mode_layout(current,&layout,viewport)?;
     let check_opposite=move |id|candidate_half.is_some_and(|head|u32::from(head.connector)==id);
     let slots_per_head=if roundtrip {2} else {1};
@@ -1543,13 +1561,21 @@ pub fn run_qemu_multi_shm_worker(
         std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
+    let exact_right_preview=match std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_REFRESH_PREVIEW").as_deref(){
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP"]
+                .iter().all(|key|std::env::var(key).as_deref()==Ok("YES_DISPOSABLE_QEMU"))=>true,
+        _=>return Err("exact right refresh requires isolated exact DMT startup and live roundtrip".into()),
+    };
     match std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref() {
         Err(std::env::VarError::NotPresent)=>{},
         Ok("YES_DISPOSABLE_QEMU") if bootstrap.as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             retirement.is_none() && retained_sleep.is_none() &&
             std::env::args_os().nth(1).is_some_and(|arg|arg=="--experimental-wayland-seat") &&
-            ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
-             "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW","MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT",
+            (exact_right_preview || ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP"]
+                .iter().all(|key|std::env::var_os(key).is_none())) &&
+            ["MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW","MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT",
              "MELANIA_NATIVE_VM_DUAL_MODE_TIMEOUT","MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH"]
                 .iter().all(|key|std::env::var_os(key).is_none())=>{
             return crate::native_atomic_output_test::with_qemu_exact_right_dmt_startup(

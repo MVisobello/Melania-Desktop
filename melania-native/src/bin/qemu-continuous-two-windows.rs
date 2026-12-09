@@ -868,6 +868,7 @@ fn main()->Result<(),Box<dyn Error>> {
     let manual_mode_keep=paced_mode_preview &&
         std::env::var("MELANIA_QEMU_PACED_LIVE_MODE_KEEP").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     if manual_mode_keep && manual_mode_revert {return Err("two resolution choices overlap".into());}
+    let exact_right_refresh=std::env::var("MELANIA_QEMU_PREVIEW_EXACT_RIGHT_REFRESH").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let preview_secondary=std::env::var("MELANIA_QEMU_PREVIEW_SECONDARY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let preview_half_turn=std::env::var("MELANIA_QEMU_PREVIEW_HALF_TURN").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let preview_portrait=match std::env::var("MELANIA_QEMU_LIVE_PORTRAIT_DEGREES").as_deref() {
@@ -889,6 +890,11 @@ fn main()->Result<(),Box<dyn Error>> {
             (Ok("REARM_AFTER_REVERT"),true,false)|(Ok("HALF_TURN_KEEP"),false,true)|
             (Ok("HALF_TURN_EXPIRES"),false,false)|(Ok("HALF_TURN_WITHDRAWAL"),false,false))) {
         return Err("live half-turn client requires the explicit isolated settlement fixture".into());
+    }
+    if exact_right_refresh && (!manual_mode_revert || !paced_mode_preview || preview_secondary ||
+        preview_half_turn || state.preview_withdrawal || !state.multihead_shm || state.multihead_mixed_scale ||
+        std::env::var_os("MELANIA_QEMU_LATE_PREVIEW").is_some()) {
+        return Err("exact right refresh requires the isolated unscaled manual-revert client".into());
     }
     if preview_secondary && !manual_mode_keep {
         return Err("secondary fixture requires the paced confirmed mode".into());
@@ -1043,7 +1049,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 let wanted=if repeat_mode && index==7 {(1280,800,74994)}else{(1024,768,60004)};
                 loop {
                     queue.roundtrip(&mut state)?;
-                    let target=if preview_secondary || preview_half_turn {1} else {0};
+                    let target=if preview_secondary || preview_half_turn || exact_right_refresh {1} else {0};
                     if state.paired_done.iter().any(|(output,mode,origin,count)|
                         output==&heads[target].0 && *count>previous_done[target] &&
                         (if preview_half_turn {
@@ -1051,6 +1057,8 @@ fn main()->Result<(),Box<dyn Error>> {
                             (*mode,*origin)==((1024,768,60004),(1280,0)) &&
                                 state.paired_transforms.iter().any(|(proxy,angle)|
                                     proxy==output && *angle==transform)
+                        } else if exact_right_refresh {
+                            (*mode,*origin)==((1024,768,if index==11 {60004}else{74993}),(1280,0))
                         } else if preview_secondary {
                             // The exact independent GTK timing receipt is
                             // checked below, after the selected head changes.
@@ -1063,8 +1071,10 @@ fn main()->Result<(),Box<dyn Error>> {
             queue.roundtrip(&mut state)?;
             let restore=(index==11 && !manual_mode_keep) || (repeat_mode && index==7);
             let kept=index==11 && manual_mode_keep;
-            let left=if restore || preview_secondary || preview_half_turn {(1280,800,74994)}else{(1024,768,60004)};
-            let right=if preview_secondary && !restore {
+            let left=if restore || preview_secondary || preview_half_turn || exact_right_refresh {(1280,800,74994)}else{(1024,768,60004)};
+            let right=if exact_right_refresh {
+                (1024,768,if restore {60004}else{74993})
+            } else if preview_secondary && !restore {
                 let report=std::env::var_os("MELANIA_QEMU_SECONDARY_CHOICE_FILE")
                     .ok_or("missing GTK secondary choice receipt path")?;
                 let text=std::fs::read_to_string(report)?;
@@ -1076,14 +1086,14 @@ fn main()->Result<(),Box<dyn Error>> {
                 }
                 (*w,*h,*hz)
             } else {(1024,768,60004)};
-            let seam=if restore || preview_secondary || preview_half_turn {original_seam}else{candidate_seam};
+            let seam=if restore || preview_secondary || preview_half_turn || exact_right_refresh {original_seam}else{candidate_seam};
             let expected=[(left,(0,0)),(right,(seam,0))];
             if state.paired_done.len()!=2 {return Err("live wl_output replaced an original global".into());}
             for (i,(output,_)) in heads.iter().enumerate() {
                 let (_,mode,origin,done)=state.paired_done.iter().find(|(head,_,_,_)|head==output)
                     .ok_or("live wl_output lost a bound head")?;
                 let complete=if kept {*done==previous_done[i]}
-                    else if (preview_secondary || preview_half_turn) && i==0 {*done>=previous_done[i]}
+                    else if (preview_secondary || preview_half_turn || exact_right_refresh) && i==0 {*done>=previous_done[i]}
                     else {*done>previous_done[i]};
                 if (*mode,*origin)!=expected[i] || !complete {
                     return Err(format!("wl_output did not publish the exact paired mode and origin before frame {index}: {mode:?} at {origin:?}").into());
@@ -1095,6 +1105,10 @@ fn main()->Result<(),Box<dyn Error>> {
                         return Err("live half-turn did not update only the original right head".into());
                     }
                 }
+            }
+            if exact_right_refresh {
+                println!("MELANIA_QEMU_XDG_EXACT_RIGHT_RATE_SAME_PROXIES={} before_frame={} left={} right={}",
+                    right.2,index,heads[0].0.id().protocol_id(),heads[1].0.id().protocol_id());
             }
             if preview_half_turn {
                 println!("MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES={} before_frame={index}",
@@ -1539,6 +1553,21 @@ fn main()->Result<(),Box<dyn Error>> {
                 thread::sleep(Duration::from_millis(25));
             }
         }
+    }
+    if exact_right_refresh {
+        let gate=std::env::var_os("MELANIA_QEMU_EXACT_RIGHT_RESTORED_READBACK")
+            .ok_or("missing independent final KMS observer gate")?;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        while !std::path::Path::new(&gate).is_file() {
+            if Instant::now()>=deadline {return Err("missing live final exact rate readback".into());}
+            queue.roundtrip(&mut state)?;
+            thread::sleep(Duration::from_millis(25));
+        }
+        if state.frame_done_count!=12 || !first.is_alive() || !second.is_alive() ||
+            state.first_surface.as_ref()!=Some(&first) || state.second_surface.as_ref()!=Some(&second) {
+            return Err("final exact rate readback did not retain the original app roles".into());
+        }
+        println!("MELANIA_QEMU_XDG_EXACT_RIGHT_RATE_ORIGINAL_CLIENT_HELD=true");
     }
     // Dedicated tab-stack QEMU scenario keeps both *real* XDG clients
     // mapped after 12 kernel-confirmed frames. It terminates only when a

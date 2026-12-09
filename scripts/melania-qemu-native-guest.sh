@@ -1690,7 +1690,7 @@ from pathlib import Path
 
 log = Path(sys.argv[1])
 kind = sys.argv[2]
-if kind not in {"live", "live-unplug", "live-rotated-unplug", "live-revert", "live-keep", "console"}:
+if kind not in {"live", "live-unplug", "live-rotated-unplug", "live-revert", "live-exact-right-revert", "live-keep", "console"}:
     raise RuntimeError("invalid test probe scope")
 is_live = kind != "console"
 
@@ -1753,6 +1753,7 @@ def read_mode(connector, index):
 primary = None
 secondary = None
 rotate_removed = kind == "live-rotated-unplug"
+exact_right_revert = kind == "live-exact-right-revert"
 for index in range(2):
     row = request(f"DISP HEAD {revision} {index}\n").split()
     if len(row) != 7 or row[:2] != ["DISP", "HEAD"] or int(row[2]) != revision:
@@ -1762,9 +1763,13 @@ for index in range(2):
         raise RuntimeError("invalid active display catalog")
     timing = read_mode(connector, current)
     if timing[:2] == (1280, 800):
-        if primary is not None or orientations != 1 or (rotate_removed and timing[2] != 74994):
+        if primary is not None or orientations != 1 or ((rotate_removed or exact_right_revert) and timing[2] != 74994):
             raise RuntimeError("primary output was ambiguous")
         primary = connector, current, count
+    elif exact_right_revert:
+        if secondary is not None or orientations != 1 or timing != (1024, 768, 60004):
+            raise RuntimeError("expected original exact DMT on the ordinary right head")
+        secondary = connector, current, count
     elif rotate_removed:
         if secondary is not None or orientations != 5 or timing != (1024, 768, 60004):
             raise RuntimeError("right output did not advertise only its known 0 and 180 degree modes")
@@ -1773,7 +1778,47 @@ for index in range(2):
         raise RuntimeError("unexpected orientation-capable display in ordinary fixture")
 if primary is None:
     raise RuntimeError("catalog did not report the actual primary timing")
-if rotate_removed:
+def read_dual_exact(rate):
+    import json
+    import subprocess
+    flag="--dual-secondary-exact-candidate" if rate==74993 else "--dual-secondary-exact-active"
+    env=dict(os.environ,MELANIA_QEMU_NATIVE_REFRESH_PROBE="YES_DISPOSABLE_QEMU",
+             MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY="YES_DISPOSABLE_QEMU")
+    line=subprocess.check_output([sys.executable,"/mnt/melania-native/qemu-native-refresh-probe.py",flag],
+                                 env=env,timeout=3,text=True).strip()
+    prefix="MELANIA_QEMU_NATIVE_DUAL_REFRESH_CAPABILITY="
+    if not line.startswith(prefix):
+        raise RuntimeError("exact kernel readback missing")
+    return json.loads(line[len(prefix):])
+
+
+def report_exact_phase(phase, report, origin=None):
+    import json
+    if report["left"]["connector"]!=primary[0] or report["right"]["connector"]!=secondary[0]:
+        raise RuntimeError("kernel and IPC disagree on exact rate connector")
+    if origin is not None:
+        if report["device"]!=origin["device"] or any(
+            report[head][key]!=origin[head][key] for head in ("left","right")
+            for key in ("connector","encoder","crtc","rows")):
+            raise RuntimeError("same-size rate switch lost original exact routes or offered timing rows")
+    print("MELANIA_QEMU_EXACT_RIGHT_KERNEL_"+phase+"="+json.dumps(report,sort_keys=True),flush=True)
+
+
+if exact_right_revert:
+    if secondary is None:
+        raise RuntimeError("missing exact right rates")
+    connector,current,count=secondary
+    labels=[(index,read_mode(connector,index)) for index in range(count)]
+    [candidate]=[index for index,label in labels if label==(1024,768,74993)]
+    angle=0
+    if request(f"DISP TRY {revision} {connector} {current} 0\n") != "DISP REJECTED":
+        raise RuntimeError("exact rate fixture accepted a no-op")
+    left_other=[index for index in range(primary[2]) if index!=primary[1]]
+    if not left_other or request(f"DISP TRY {revision} {primary[0]} {left_other[0]} 0\n") != "DISP REJECTED":
+        raise RuntimeError("exact right fixture did not reject a different left mode")
+    origin=read_dual_exact(60004)
+    report_exact_phase("BASELINE",origin)
+elif rotate_removed:
     if secondary is None:
         raise RuntimeError("display catalog did not offer the exact independent half-turn cohort")
     if request(f"DISP ORIENTATION {revision} {secondary[0]}\n") != f"DISP ORIENTATION {revision} {secondary[0]} 0":
@@ -1862,13 +1907,21 @@ if kind in {"live-unplug", "live-rotated-unplug"}:
     print("MELANIA_QEMU_PREVIEW_UNPLUG_DECISION=" +
           ("endpoint-closed" if decision is None else "rejected"), flush=True)
     sys.exit(0)
-if kind == "live-revert":
+if kind == "live-revert" or exact_right_revert:
     if request(f"MODE REVERT {generation+1}\n") != "MODE REJECTED":
         raise RuntimeError("stale revert generation accepted")
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
+    if exact_right_revert:
+        wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=10 window=B$",Path(sys.argv[3]))
+        report_exact_phase("CANDIDATE",read_dual_exact(74993),origin)
     if request(f"MODE REVERT {generation}\n") != "MODE OK":
         raise RuntimeError("current same-UID revert request was not accepted")
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_MANUAL_REVERT_MS=\d+$")
+    if exact_right_revert:
+        wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2$")
+        wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=12 window=B$",Path(sys.argv[3]))
+        report_exact_phase("RESTORED",read_dual_exact(60004),origin)
+        Path(sys.argv[3]).with_suffix(".exact-rate-readback").touch(exist_ok=False)
     print("MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true", flush=True)
 if kind == "live-keep":
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
@@ -2040,7 +2093,18 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'unknown_display_selection_fixture_head'
   fi
   local -a server_environment=() client_environment=()
-  if [[ "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU ]]; then
+  local exact_right_preview="${MELANIA_QEMU_DUAL_REFRESH_EXACT_PREVIEW:-}"
+  if [[ -n "$exact_right_preview" ]]; then
+    [[ "$exact_right_preview" == YES_DISPOSABLE_QEMU && "$#" == 11 && "$inventory" == no &&
+       "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}" == YES_DISPOSABLE_QEMU &&
+       "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot:$unplug" == 0:1:ipc:primary:no:no:no:no:no:no:no ]] || fatal 'invalid_exact_right_refresh_preview_scope'
+    server_environment+=(MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT=YES_DISPOSABLE_QEMU
+      MELANIA_NATIVE_QEMU_EXACT_RIGHT_REFRESH_PREVIEW=YES_DISPOSABLE_QEMU)
+    client_environment+=(MELANIA_QEMU_PREVIEW_EXACT_RIGHT_REFRESH=YES_DISPOSABLE_QEMU)
+    candidate_viewport=2304x768
+    candidate_seam=1280
+  elif [[ "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$inventory" == YES_DISPOSABLE_QEMU && "${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}" == YES_DISPOSABLE_QEMU ]] ||
       fatal 'exact_right_startup_requires_kernel_offers_inventory'
     server_environment+=(MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT=YES_DISPOSABLE_QEMU)
@@ -2104,6 +2168,7 @@ run_native_xdg_multihead_shm_probe() (
   if [[ "$manual" == 1 ]]; then
     [[ "$mixed" == 0 ]] || fatal 'native_xdg_multihead_revert_fixture_scope_conflict'
     mode_control=live-revert
+    if [[ "$exact_right_preview" == YES_DISPOSABLE_QEMU ]]; then mode_control=live-exact-right-revert; fi
     client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_REVERT=YES_DISPOSABLE_QEMU)
   elif [[ "$manual" == 2 ]]; then
     [[ "$mixed" == 0 || "$half_settlement" == keep ]] || fatal 'native_xdg_multihead_keep_fixture_scope_conflict'
@@ -2153,6 +2218,9 @@ run_native_xdg_multihead_shm_probe() (
   local client=/mnt/melania-native/melania-two-continuous-client
   [[ -x "$server" && -x "$client" ]] || fatal 'native_xdg_multihead_binaries_missing'
   dir="$(mktemp -d -t melania-xdg-multihead-XXXXXX)"
+  if [[ "$exact_right_preview" == YES_DISPOSABLE_QEMU ]]; then
+    client_environment+=(MELANIA_QEMU_EXACT_RIGHT_RESTORED_READBACK="$dir/client.exact-rate-readback")
+  fi
   local secondary_choice="$dir/secondary-choice"
   if [[ "$side" == secondary || "$late" == REPEAT_KEEP_RESTORE ]]; then
     client_environment+=(MELANIA_QEMU_SECONDARY_CHOICE_FILE="$secondary_choice")
@@ -3008,7 +3076,12 @@ run_dual_output_probe() (
     kernel_offers_sample CHANGED changed
     case "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" in
       YES_DISPOSABLE_QEMU)
-        run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+        if [[ "${MELANIA_QEMU_DUAL_REFRESH_EXACT_PREVIEW:-}" == YES_DISPOSABLE_QEMU ]]; then
+          run_native_xdg_multihead_shm_probe 0 1 ipc primary no no no no no no no
+        else
+          [[ -z "${MELANIA_QEMU_DUAL_REFRESH_EXACT_PREVIEW:-}" ]] || fatal 'invalid_exact_rate_preview_optin'
+          run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+        fi
         kernel_offers_sample AFTER_WORKER changed ;;
       '') ;;
       *) fatal 'invalid_explicit_dual_refresh_active_scope' ;;

@@ -8,6 +8,7 @@ dual_refresh_inventory=0
 dual_refresh_edid=0
 dual_refresh_kernel_offers=0
 dual_refresh_exact_active=0
+dual_refresh_exact_preview=0
 case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   direct)
     guest_arg=--direct-gpu-only
@@ -192,6 +193,15 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     dual_refresh_exact_active=1
     proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
     focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-exact-rate-revert)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    dual_refresh_exact_active=1
+    dual_refresh_exact_preview=1
+    proof=MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
   dual-refresh-edid-inventory)
     guest_arg=--dual-output-only
     vm_timeout=1200
@@ -253,6 +263,9 @@ if [[ "$dual_refresh_inventory" == 1 ]]; then
     dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS=YES_DISPOSABLE_QEMU '
     if [[ "$dual_refresh_exact_active" == 1 ]]; then
       dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE=YES_DISPOSABLE_QEMU '
+      if [[ "$dual_refresh_exact_preview" == 1 ]]; then
+        dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_EXACT_PREVIEW=YES_DISPOSABLE_QEMU '
+      fi
     fi
   fi
 fi
@@ -470,6 +483,7 @@ done
 if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
   oracle_flag=--kernel-offers-serial
   if [[ "$dual_refresh_exact_active" == 1 ]]; then oracle_flag=--kernel-offers-active-serial; fi
+  if [[ "$dual_refresh_exact_preview" == 1 ]]; then oracle_flag=--kernel-offers-preview-serial; fi
   python3 "$root/scripts/qemu-native-refresh-probe.py" "$oracle_flag" "$normalized"
   grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_REQUEST_ACK=true' "$observer_log"
   grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true' "$observer_log"
