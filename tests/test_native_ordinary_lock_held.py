@@ -65,6 +65,20 @@ class HeldLock(unittest.TestCase):
         self.assertLess(host.index("move_notes(512)"),host.index("move_notes(16384)"))
         self.assertIn("out-of-window events reached the original Notes client",host)
 
+    def test_offscreen_preparation_timing_does_not_replace_actual_request_bound(self):
+        role=L+"CONFIGURED_BUFFER=true"
+        prepared="MELANIA_NATIVE_ORDINARY_LOCK_GPU_PREPARED_INACTIVE_MS=7100"
+        request=L+"REQUEST_PENDING=true"
+        admitted="MELANIA_NATIVE_ORDINARY_LOCK_WIRE_AFTER_PREP_MS=100"
+        left=P+"REMAINING_MS=7100 black=false"
+        visible=P+"AWAITING phase=visible"
+        rows=[prepared,request,role,admitted,left,visible]
+        self.assertEqual(OBSERVER.prewarm_timing(rows,role,visible),(7100,100,7100))
+        for wrong in ([request,prepared,role,admitted,left,visible],
+                      [prepared,request,role,admitted,P+"REMAINING_MS=8100 black=false",visible]):
+            with self.assertRaises(RuntimeError):
+                OBSERVER.prewarm_timing(wrong,role,visible)
+
     def test_refusal_default_rejects_any_client_locked_marker(self):
         with tempfile.TemporaryDirectory() as work:
             serial=Path(work)/"serial"

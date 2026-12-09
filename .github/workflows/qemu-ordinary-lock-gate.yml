@@ -1,7 +1,7 @@
 name: Ordinary native lock (QEMU diagnostics)
 on:
   push:
-    branches: ['review/lock/ordinary/**']
+    branches: ['review/lock/ordinary/**', 'probe/lock/ordinary-prewarm-vm/**']
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -72,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plan: [refusal, auth, restore, restore-input]
+        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-prewarm-vm/') && fromJSON('["restore"]') || fromJSON('["refusal", "auth", "restore", "restore-input"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     steps:

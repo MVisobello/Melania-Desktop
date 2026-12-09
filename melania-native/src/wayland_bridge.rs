@@ -173,6 +173,33 @@ struct BridgeClientState {
 /// A Wayland registry global is filtered using immutable SO_PEERCRED
 /// captured at accept(), never an app-supplied PID or the compositor PID.
 /// A missing/invalid credential cannot grant the privileged IME global.
+fn exact_wayland_socket_peer(stream:&UnixStream)->Result<libc::ucred,Box<dyn Error>> {
+    use std::os::fd::AsRawFd;
+    let mut credentials=libc::ucred{pid:0,uid:0,gid:0};
+    let mut length=std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc=unsafe{libc::getsockopt(stream.as_raw_fd(),libc::SOL_SOCKET,libc::SO_PEERCRED,
+        (&mut credentials as *mut libc::ucred).cast(),&mut length)};
+    if rc!=0 || length as usize!=std::mem::size_of::<libc::ucred>() {
+        return Err("Wayland guest socket peer credentials unavailable".into());
+    }
+    Ok(credentials)
+}
+
+fn accept_prepared_lock_peer(listener:&ListeningSocket,handle:&mut DisplayHandle,expected:u32)
+    ->Result<(),Box<dyn Error>> {
+    while let Some(stream)=listener.accept()? {
+        let pid=u32::try_from(exact_wayland_socket_peer(&stream)?.pid).ok().filter(|pid|*pid>1);
+        let trusted=pid==Some(expected);
+        println!("MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED={trusted}");
+        handle.insert_client(stream,Arc::new(BridgeClientState{
+            kernel_peer_pid:pid,
+            lock_held_disconnected:trusted.then(||Arc::new(AtomicBool::new(false))),
+            ..BridgeClientState::default()
+        }))?;
+    }
+    Ok(())
+}
+
 fn trusted_ime_peer(kernel_peer_pid:Option<u32>,allowed_pid:u32)->bool {
     allowed_pid>1 && kernel_peer_pid==Some(allowed_pid)
 }
@@ -7851,6 +7878,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             unsafe{libc::getuid()}!=0=>true,
         _=>return Err("ordinary PAM requires the isolated nonroot held-black fixture".into()),
     };
+    let lock_wire_prewarm=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPARE").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if lock_wire_pam && lock_wire_held=>true,
+        _=>return Err("KMS prewarm requires isolated ordinary PAM/lock diagnostics".into()),
+    };
     let ordinary_notes=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID").as_deref() {
         Err(std::env::VarError::NotPresent)=>None,
         Ok(raw) if lock_wire_pam => {
@@ -9579,18 +9611,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             let mut kernel_peer_pid=None;
             let mut trusted_ime_socket=false;
             if trusted_ime_pid.is_some()||trusted_lock_pid.is_some() {
-                use std::os::fd::AsRawFd;
-                let mut credentials=libc::ucred{pid:0,uid:0,gid:0};
-                let mut length=std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-                let result=unsafe {
-                    libc::getsockopt(stream.as_raw_fd(),libc::SOL_SOCKET,
-                        libc::SO_PEERCRED,
-                        (&mut credentials as *mut libc::ucred).cast(),
-                        &mut length)
-                };
-                if result!=0 || length as usize!=std::mem::size_of::<libc::ucred>() {
-                    return Err("Wayland IME guest socket peer credentials unavailable".into());
-                }
+                let credentials=exact_wayland_socket_peer(&stream)?;
                 kernel_peer_pid=u32::try_from(credentials.pid).ok().filter(|pid|*pid>1);
                 if trusted_lock_pid.is_some(){
                     println!("MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED={}",kernel_peer_pid==trusted_lock_pid);
@@ -9623,30 +9644,42 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.persistent_stop_pending() {break;}
         if trusted_lock_pid.is_some(){
             if state.lock_wire_error{return Err("invalid lock wire request or buffer".into());}
-            if state.lock_wire_optics && state.lock_wire_optical_commit &&
-                state.lock_wire_pending.is_some() {
-                let pending=state.lock_wire_pending.as_ref().ok_or("missing optical role")?;
-                let role=state.lock_wire_surface.as_ref().ok_or("missing optical role surface")?;
-                let client=pending.ext_session_lock().client().ok_or("optical locker disappeared")?;
-                let peer=client.id();
-                let lock_resource=pending.ext_session_lock().clone();
-                let disconnected=client.get_data::<BridgeClientState>()
-                    .and_then(|d|d.lock_held_disconnected.clone());
-                if !role.wl_surface().client().is_some_and(|client|client.id()==peer) ||
-                    !state.lock_input.input_blocked() || integrated_drm.is_some() {
-                    return Err("ordinary lock optics requires a pinned isolated role".into());
-                }
-                let deadline=state.lock_wire_requested_at
-                    .and_then(|at|at.checked_add(Duration::from_secs(8)))
-                    .ok_or("missing ordinary lock optics deadline")?;
-                if Instant::now()>=deadline {return Err("ordinary lock optics expired before scanout".into());}
+            let optical_role_ready=state.lock_wire_optical_commit && state.lock_wire_pending.is_some();
+            let prepare_ready=lock_wire_prewarm && state.lock_wire_requested_at.is_none() &&
+                state.ordinary_notes.as_ref().is_none_or(|notes|notes.pixels.is_some()) &&
+                fs::symlink_metadata("/run/melania-native-qemu/prewarm-request").is_ok_and(|meta|{
+                    use std::os::unix::fs::MetadataExt;
+                    meta.is_file() && meta.uid()==0 && meta.mode()&0o022==0
+                });
+            if lock_wire_prewarm && state.lock_wire_requested_at.is_some() {
+                return Err("ordinary test locker arrived before isolated prewarm".into());
+            }
+            if state.lock_wire_optics && (optical_role_ready || prepare_ready) {
+                if integrated_drm.is_some() {return Err("ordinary lock optics may not share a KMS worker".into());}
+                let capture_real_locker=|state:&BridgeState| {
+                    let pending=state.lock_wire_pending.as_ref().ok_or("missing optical role")?;
+                    let role=state.lock_wire_surface.as_ref().ok_or("missing optical role surface")?;
+                    let client=pending.ext_session_lock().client().ok_or("optical locker disappeared")?;
+                    let peer=client.id();
+                    if !role.wl_surface().client().is_some_and(|client|client.id()==peer) ||
+                        !state.lock_input.input_blocked() {
+                        return Err("ordinary lock optics requires a pinned isolated role");
+                    }
+                    let requested=state.lock_wire_requested_at.ok_or("missing real lock request timestamp")?;
+                    let deadline=requested.checked_add(Duration::from_secs(8)).ok_or("missing ordinary lock optics deadline")?;
+                    if Instant::now()>=deadline {return Err("ordinary lock optics expired before scanout");}
+                    let watched=client.get_data::<BridgeClientState>().and_then(|d|d.lock_held_disconnected.clone());
+                    Ok((requested,deadline,peer,pending.ext_session_lock().clone(),watched))
+                };
+                let mut identity=if lock_wire_prewarm {None} else {Some(capture_real_locker(&state)?)};
+                let deadline=std::cell::Cell::new(identity.as_ref().map(|proof|proof.1));
+                let preparing_at=Instant::now();
                 let path=state.gpu_watch.single_primary_card()
                     .map_err(|error|format!("ordinary lock DRM card: {error:?}"))?;
                 let mut owner=OwnedSeatCard::acquire(&mut session,path,None)?;
                 let still_active=||session.is_active() && owner.verify_identity().is_ok();
                 let lease=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                     .ok_or("lock optics lacks its original presentation token")?;
-                let requested=state.lock_wire_requested_at.ok_or("missing lock request")?;
                 let mut gate=None;
                 let mut visible_nonce=None;
                 let mut restore_plan:Option<(qemu_ordinary_lock_pam::DesktopStage<PresentationToken,_>,Vec<[u8;16]>)>=None;
@@ -9659,7 +9692,47 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     return Err("ordinary Notes restore lost its exact live client pixels".into());
                 }
                 let result=qemu_ordinary_lock_role_optics::observe(owner.duplicate_live_fd()?,
-                    &still_active,deadline,notes.as_deref(),&auth_staged,|front,verify,nonce,echo|{
+                    &still_active,&deadline,lock_wire_prewarm,notes.as_deref(),&auth_staged,|front,verify,nonce,echo|{
+                        let Some(front)=front else {
+                            verify()?;
+                            if !lock_wire_prewarm || identity.is_some() || !notes_live() ||
+                                state.lock_wire_requested_at.is_some() ||
+                                state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                return Err("prewarm lost original unclaimed route before locker".into());
+                            }
+                            let prepared=Instant::now();
+                            println!("MELANIA_NATIVE_ORDINARY_LOCK_GPU_PREPARED_INACTIVE_MS={}",
+                                prepared.duration_since(preparing_at).as_millis());
+                            std::io::stdout().flush()?;
+                            // Keep the exact prepared renderer and its BOs in
+                            // this stack. The private launcher now releases the
+                            // socket name to the actual trusted test locker.
+                            let end=prepared+Duration::from_secs(5);
+                            loop {
+                                if Instant::now()>=end {return Err("prepared locker connection missed its preflight bound".into());}
+                                events.dispatch(Some(Duration::from_millis(12)),&mut state)?;
+                                accept_prepared_lock_peer(&listener,&mut handle,
+                                    trusted_lock_pid.ok_or("missing prepared locker PID")?)?;
+                                display.dispatch_clients(&mut state)?;
+                                display.flush_clients()?;
+                                verify()?;
+                                if state.lock_wire_error || !notes_live() ||
+                                    state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                    return Err("prepared locker lost initial role/lease before scanout".into());
+                                }
+                                if state.lock_wire_optical_commit && state.lock_wire_pending.is_some() {
+                                    let actual=capture_real_locker(&state)?;
+                                    if actual.0<prepared {return Err("trusted lock request preceded offscreen preparation".into());}
+                                    println!("MELANIA_NATIVE_ORDINARY_LOCK_WIRE_AFTER_PREP_MS={}",
+                                        actual.0.duration_since(prepared).as_millis());
+                                    deadline.set(Some(actual.1));
+                                    identity=Some(actual);
+                                    return Ok(());
+                                }
+                            }
+                        };
+                        let (requested,_,peer,lock_resource,disconnected)=identity.as_ref().cloned()
+                            .ok_or("missing real locker after preparation")?;
                         if !lock_wire_held {return Ok(());}
                         use qemu_ordinary_lock_gate::{Front,OrdinaryLock};
                         use qemu_ordinary_lock_role_optics::{exchange,fresh_nonce};

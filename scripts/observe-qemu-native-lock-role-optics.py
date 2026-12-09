@@ -73,6 +73,27 @@ def snap(qmp, path, black, notes=False):
         raise RuntimeError("visible optical predecessor is not the expected solid scene")
 
 
+def prewarm_timing(lines, role_marker, visible_marker):
+    marks=[]
+    for pattern in (
+        r"MELANIA_NATIVE_ORDINARY_LOCK_GPU_PREPARED_INACTIVE_MS=(\d+)",
+        r"MELANIA_NATIVE_ORDINARY_LOCK_WIRE_AFTER_PREP_MS=(\d+)",
+        PREFIX+r"REMAINING_MS=(\d+) black=false",
+    ):
+        found=[m for line in lines if (m:=re.fullmatch(pattern,line))]
+        if len(found)!=1:
+            raise RuntimeError("missing or duplicated prewarm/request timing")
+        marks.append(found[0])
+    i=[lines.index(line) for line in (marks[0][0],"MELANIA_NATIVE_LOCK_WIRE_REQUEST_PENDING=true",
+                                     role_marker,marks[1][0],marks[2][0],visible_marker)]
+    if i!=sorted(set(i)):
+        raise RuntimeError("ordinary locker was admitted before same-lease offscreen preparation")
+    elapsed,admit,remaining=(int(m[1]) for m in marks)
+    if not (0<=admit<5000 and 0<remaining<=8000):
+        raise RuntimeError("ordinary timings disagree with the unchanged request/protection bounds")
+    return elapsed,admit,remaining
+
+
 def run(qmp, barrier, serial, report):
     if os.environ.get("MELANIA_QEMU_NATIVE_VM") != "YES_DISPOSABLE_QEMU":
         raise RuntimeError("fixture requires disposable QEMU")
@@ -142,6 +163,10 @@ def run(qmp, barrier, serial, report):
                           r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*) nonce=([0-9a-f]{32})")
         ready, lines = await_line(serial, gate, deadline, held)
         ordered(lines, same_peer, role_marker, ready[0])
+        if auth and phase=="visible":
+            cold,admit,remaining=prewarm_timing(lines,role_marker,ready[0])
+            print(f"MELANIA_LOCK_ROLE_VM_HOST_PREWARM_TIMING=prewarm:{cold}ms admit:{admit}ms request_remaining_at_visible:{remaining}ms",
+                  flush=True)
         current = ready.groups()
         if phase == "black":
             if current[:2]!=proof[0][:2] or current[2]!=proof[0][3] or current[3]==current[2]:

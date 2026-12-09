@@ -126,6 +126,7 @@ def run(card_name):
             server_env=dict(base,MELANIA_EXPERIMENTAL_SEAT="1",MELANIA_KMS_TEST_ONLY="YES_QEMU_VM",
                             MELANIA_NATIVE_QEMU_ORDINARY_LOCK=OPT,MELANIA_NATIVE_QEMU_ORDINARY_LOCK_OPTICS=OPT,
                             MELANIA_NATIVE_QEMU_ORDINARY_LOCK_HELD=OPT,MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PAM=OPT,
+                            MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPARE=OPT,
                             MELANIA_NATIVE_QEMU_ORDINARY_PAM_FD=str(fd),
                             MELANIA_NATIVE_LOCK_WIRE_PROBE="YES_QEMU_VM",MELANIA_NATIVE_WAYLAND_EXPERIMENT="YES_QEMU_VM",
                             MELANIA_NATIVE_TRUSTED_LOCK_PID=str(client.pid))
@@ -159,6 +160,19 @@ def run(card_name):
                 if notes.poll() is not None or time.monotonic()>=by:
                     raise RuntimeError("standalone Notes window did not submit owned SHM")
                 time.sleep(.025)
+        # Registry/Notes source are ready first; otherwise cold EGL could
+        # starve the intruder visibility check in the already private VM.
+        fd=os.open(RUNTIME/"prewarm-request",os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o444)
+        os.close(fd)
+        # No protocol lock request before the same DRM lease owns a prepared
+        # EGL renderer and verified inactive black buffer. The guest bridge
+        # still takes its normal fixed 8s deadline from the actual request.
+        until=time.monotonic()+12
+        ready=re.compile(r"^MELANIA_NATIVE_ORDINARY_LOCK_GPU_PREPARED_INACTIVE_MS=\d+$",re.M)
+        while not ready.search(log.read_text()):
+            if server.poll() is not None or time.monotonic()>=until:
+                raise RuntimeError("ordinary GPU prewarm did not become ready")
+            time.sleep(.025)
         deliver_name(target)
         data=client.communicate(timeout=14)[0]
         for marker in (b"MELANIA_NATIVE_LOCK_WIRE_CLIENT_ACK=true",b"MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"):

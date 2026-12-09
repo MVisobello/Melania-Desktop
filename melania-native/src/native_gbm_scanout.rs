@@ -642,7 +642,7 @@ pub struct QemuOrdinaryLockOpticalFront {
 }
 
 pub type OrdinaryOpticsObserver<'a> = dyn FnMut(
-    QemuOrdinaryLockOpticalFront,
+    Option<QemuOrdinaryLockOpticalFront>,
     &dyn Fn()->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> + 'a;
 
@@ -655,6 +655,7 @@ pub fn qemu_ordinary_lock_optics(
     card_fd:OwnedFd,
     desktop:Option<&crate::owned_shm::RetainedShmPixels>,
     auth_staged:&std::cell::Cell<bool>,
+    prewarm:bool,
     lease_live:&dyn Fn()->bool,
     observe:&mut OrdinaryOpticsObserver<'_>,
 )->Result<(),Box<dyn Error>> {
@@ -668,13 +669,13 @@ pub fn qemu_ordinary_lock_optics(
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return Err("ordinary lock optics requires its dedicated disposable QEMU seat".into());
     }
-    qemu_gpu_frames_observed(card_fd,4,true,Some((lease_live,observe)),desktop,Some(auth_staged))
+    qemu_gpu_frames_observed(card_fd,4,true,Some((lease_live,observe)),desktop,Some(auth_staged),prewarm)
 }
 
 fn qemu_gpu_frames(card_fd:OwnedFd,total_frames:u32,blackout_proof:bool)
     ->Result<(),Box<dyn Error>>
 {
-    qemu_gpu_frames_observed(card_fd,total_frames,blackout_proof,None,None,None)
+    qemu_gpu_frames_observed(card_fd,total_frames,blackout_proof,None,None,None,false)
 }
 
 fn qemu_gpu_frames_observed(
@@ -682,6 +683,7 @@ fn qemu_gpu_frames_observed(
     mut optics:Option<(&dyn Fn()->bool,&mut OrdinaryOpticsObserver<'_>)>,
     desktop:Option<&crate::owned_shm::RetainedShmPixels>,
     auth_staged:Option<&std::cell::Cell<bool>>,
+    prewarm:bool,
 )->Result<(),Box<dyn Error>>
 {
     if !(2..=24).contains(&total_frames) || (blackout_proof&&total_frames!=4) {
@@ -783,6 +785,36 @@ fn qemu_gpu_frames_observed(
         Ok(())
     };
     let work=(||->Result<(),Box<dyn Error>> {
+        if prewarm {
+            let (live,observer)=optics.as_mut().ok_or("ordinary prewarm requires isolated optical lane")?;
+            let verify_original=||->Result<(),Box<dyn Error>> {
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                if !live() || !crate::native_kms_scanout::verify_original_encoder_frame_at_baseline(
+                    &card,crtc,connector,original_encoder,route.original_fb,(w,h),
+                    mode,original.position())? {
+                    return Err("prewarm lost its original console/seat/route".into());
+                }
+                crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                if !live() {return Err("prewarm lost exact seat after readback".into());}
+                Ok(())
+            };
+            verify_original()?;
+            // Shader/EGL/GBM preparation only. No modeset, flip, event
+            // acknowledgement, actual lock frame or visible desktop output.
+            // The ordinary loop repaints its own current frames after the
+            // real locker arrives and still checks all black pixels anew.
+            {
+                let mut offscreen=renderer.bind(&mut b)?;
+                let size=(i32::from(w),i32::from(h));
+                let mut frame=renderer.render(&mut offscreen,size.into(),Transform::Normal)?;
+                frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+                frame.finish()?.wait()?;
+                verify_blackout_pixels(&mut renderer,size.0,size.1,true)?;
+            }
+            verify_original()?;
+            observer(None,&verify_original)?;
+            verify_original()?;
+        }
         for index in 0..total_frames {
             require_optical_seat(&mut rollback).inspect_err(|_|event_router.revoke())?;
             // Never render into the currently visible buffer: the preceding
@@ -951,12 +983,12 @@ fn qemu_gpu_frames_observed(
                         event_router.revoke();
                         return Err(failure);
                     }
-                    let result=observe(QemuOrdinaryLockOpticalFront{
+                    let result=observe(Some(QemuOrdinaryLockOpticalFront{
                         connector:connector.into(),encoder:original_encoder.into(),crtc:crtc.into(),
                         previous_fb:prior_fb.into(),fb:front.into(),mode,position:original.position(),black:blackout,
                         restored_desktop:restore,desktop_candidate:desktop_candidate.map(Into::into),
                         flip:std::num::NonZeroU64::new(flip_ledger.completed_count() as u64),
-                    },&verify);
+                    }),&verify);
                     if let Err(failure)=verify() {
                         rollback.ownership_lost=true;
                         event_router.revoke();
