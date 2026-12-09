@@ -78,7 +78,7 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         })
         diagnostic=BRIDGE.split("fn exact_qemu_startup_diagnostic(",1)[1].split("fn qemu_startup_budget(",1)[0]
         self.assertEqual(set(re.findall(r'Some\("([a-z-]+)"\)=>',diagnostic)), {
-            "preview-hot-unplug","gtk-half-turn-mixed-keep","retained-dual-redraw",
+            "preview-hot-unplug","gtk-half-turn-mixed-keep","retained-dual-redraw","translated-preview-revert",
         })
         self.assertIn("_=>false",diagnostic)
         self.assertRegex(multi_stage, r'let diagnostic=exact_qemu_startup_diagnostic\(\s*std::env::var\("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC"\)')

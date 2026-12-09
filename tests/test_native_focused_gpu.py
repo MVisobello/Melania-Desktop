@@ -19,6 +19,10 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("translated-preview-revert)",HOST)
         self.assertIn("guest_arg=--translated-preview-revert-only",HOST)
         self.assertNotIn("translated-preview-revert",CI)
+        private_launch=GUEST.split("server_environment+=(MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH=",1)[1].split(")",1)[0]
+        label="MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=translated-preview-revert"
+        self.assertIn(label,private_launch)
+        self.assertEqual(GUEST.count(label),1)
 
     def test_translated_revert_uses_observed_pair_and_exact_active_revision(self):
         controller=GUEST.split("<<'PY_DUAL_PREVIEW'\n",1)[1].split("\nPY_DUAL_PREVIEW",1)[0]

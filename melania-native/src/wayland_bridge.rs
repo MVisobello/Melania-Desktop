@@ -6861,15 +6861,42 @@ type LiveMultiModeNotice=melania_native::native_gbm_scanout::QemuLiveModeNotice;
 type LiveMultiModeEvent=melania_native::native_gbm_scanout::QemuLiveModeEvent;
 type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeEvent>;
 
+// Exact translated no-detach opt-ins. This can only extend the mailbox
+// wait; worker admission and both real scanout receipts still gate readiness.
+const TRANSLATED_STARTUP_REQUIRED:[&str;7]=[
+    "MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+    "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+];
+const TRANSLATED_STARTUP_FORBIDDEN:[&str;10]=[
+    "MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH",
+    "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR",
+    "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED",
+    "MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT",
+    "MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP",
+    "MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT",
+    "MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE",
+    "MELANIA_NATIVE_XWAYLAND",
+];
+
 // A launcher label changes only the private QEMU mailbox budget, and
 // only when it matches the already admitted worker lane.
 fn exact_qemu_startup_diagnostic(
-    label:Option<&str>,protected_dual:bool,enabled:impl Fn(&str)->bool,
+    label:Option<&str>,protected_dual:bool,translated_exclusive:bool,
+    enabled:impl Fn(&str)->bool,
 )->bool {
     let detach=enabled("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH");
     let mixed=enabled("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE");
     let preview=enabled("MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW");
     match label {
+        Some("translated-preview-revert")=>!protected_dual && translated_exclusive &&
+            TRANSLATED_STARTUP_REQUIRED.into_iter().all(enabled),
         Some("preview-hot-unplug")=>!protected_dual && detach && !preview && !mixed &&
             !enabled("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR"),
         Some("gtk-half-turn-mixed-keep")=>!protected_dual && !detach && mixed && preview &&
@@ -6903,29 +6930,44 @@ mod qemu_startup_mailbox_tests {
     #[test]
     fn exact_opt_in_and_fixed_bounds() {
         let detach=|f:&str|f=="MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH";
-        assert!(!exact_qemu_startup_diagnostic(None,false,detach));
-        assert!(!exact_qemu_startup_diagnostic(Some("unknown"),false,detach));
-        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,|_|false));
-        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),true,detach));
-        let diagnostic=exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,detach);
+        assert!(!exact_qemu_startup_diagnostic(None,false,false,detach));
+        assert!(!exact_qemu_startup_diagnostic(Some("unknown"),false,false,detach));
+        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,false,|_|false));
+        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),true,false,detach));
+        let diagnostic=exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,false,detach);
         assert!(diagnostic);
-        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,
+        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,false,
             |f|detach(f)||f=="MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR"));
         let gtk=|f:&str|matches!(f,"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE"|
             "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW"|"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN");
-        assert!(exact_qemu_startup_diagnostic(Some("gtk-half-turn-mixed-keep"),false,gtk));
-        assert!(!exact_qemu_startup_diagnostic(Some("gtk-half-turn-mixed-keep"),false,
+        assert!(exact_qemu_startup_diagnostic(Some("gtk-half-turn-mixed-keep"),false,false,gtk));
+        assert!(!exact_qemu_startup_diagnostic(Some("gtk-half-turn-mixed-keep"),false,false,
             |f|gtk(f)&&f!="MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE"));
         let redraw=|f:&str|matches!(f,"MELANIA_NATIVE_QEMU_DUAL_RETAINED_PAM"|
             "MELANIA_NATIVE_QEMU_DUAL_REPLAY"|"MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT"|
             "MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW");
-        assert!(exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),true,redraw));
-        assert!(!exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),false,redraw));
-        assert!(!exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),true,
+        assert!(exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),true,false,redraw));
+        assert!(!exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),false,false,redraw));
+        assert!(!exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),true,false,
             |f|redraw(f)||f=="MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT"));
         assert_eq!(qemu_startup_budget(false,false),Duration::from_secs(8));
         assert_eq!(qemu_startup_budget(diagnostic,false),Duration::from_secs(16));
         assert_eq!(qemu_startup_budget(false,true),Duration::from_secs(32));
+    }
+    #[test]
+    fn translated_label_requires_exclusive_fixture_and_every_exact_flag() {
+        let label=Some("translated-preview-revert");
+        let all=|flag:&str|TRANSLATED_STARTUP_REQUIRED.contains(&flag);
+        let hit=exact_qemu_startup_diagnostic(label,false,true,all);
+        assert!(hit);
+        assert_eq!(qemu_startup_budget(hit,false),Duration::from_secs(16));
+        assert!(!exact_qemu_startup_diagnostic(None,false,true,all));
+        assert!(!exact_qemu_startup_diagnostic(Some("translated-preview-revert-extra"),false,true,all));
+        assert!(!exact_qemu_startup_diagnostic(label,true,true,all));
+        assert!(!exact_qemu_startup_diagnostic(label,false,false,all));
+        for removed in TRANSLATED_STARTUP_REQUIRED {
+            assert!(!exact_qemu_startup_diagnostic(label,false,true,|flag|all(flag)&&flag!=removed));
+        }
     }
     #[test]
     fn late_ready_stays_terminal_and_cleanup_error_is_reported() {
@@ -6993,6 +7035,8 @@ fn stage_embedded_multi_shm(
     let diagnostic=exact_qemu_startup_diagnostic(
         std::env::var("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC").ok().as_deref(),
         retirement.is_some() && retained_sleep.is_some(),
+        retirement.is_none() && retained_sleep.is_none() &&
+            TRANSLATED_STARTUP_FORBIDDEN.into_iter().all(|flag|std::env::var_os(flag).is_none()),
         |flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"),
     );
     let startup_clock=(diagnostic || slower_qemu_fresh_import).then(Instant::now);
