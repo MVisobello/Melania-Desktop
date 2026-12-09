@@ -11,8 +11,8 @@ case "$login_mode" in
 esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 case "$login_mode:$login_load" in
-  *:finite|YES_DISPOSABLE_QEMU:persistent) ;;
-  *) die 'Persistent login workload requires the disposable display-manager probe' ;;
+  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete) ;;
+  *) die 'Nondefault login workload requires the disposable display-manager probe' ;;
 esac
 previous="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS:-}"
 previous_commit="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT:-}"
@@ -78,6 +78,13 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' persistent > payload/login-workload
     install -m 0444 "$root/scripts/measure-native-resources.py" payload/login-measure.py
     files+=(login-workload login-measure.py)
+  elif [[ "$login_load" == startup-refusal ]]; then
+    printf '%s\n' startup-refusal > payload/login-workload
+    files+=(login-workload)
+  elif [[ "$login_load" == runtime-incomplete ]]; then
+    printf '%s\n' runtime-incomplete > payload/login-workload
+    install -m 0444 "$root/scripts/qemu-native-runtime-retirement.py" payload/login-runtime-witness.py
+    files+=(login-workload login-runtime-witness.py)
   fi
 fi
 (cd payload && sha256sum "${files[@]}" > SHA256SUMS)
@@ -117,7 +124,13 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
 fi
 cloud-localds seed.iso user-data meta-data
 status=0
-timeout --signal=TERM --kill-after=10s 1200s qemu-system-x86_64 \
+watchdog=(timeout --signal=TERM --kill-after=10s 1200s)
+if [[ "$login_mode" == YES_DISPOSABLE_QEMU &&
+      ( "$login_load" == startup-refusal || "$login_load" == runtime-incomplete ) ]]; then
+  watchdog=(python3 "$root/scripts/watch-qemu-package-refusal.py" --serial "$report/serial.log"
+    --receipt "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" --)
+fi
+"${watchdog[@]}" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -display none -vga virtio -serial "file:$report/serial.log" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
@@ -133,8 +146,19 @@ normalized="$report/serial.normalized.log"
 proof=MELANIA_QEMU_INSTALLED_NATIVE_KMS_RETURNED=true
 if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   proof=MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true
-  [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
-    die 'No authenticated native and Labwc sequence observed'
+  if [[ "$login_load" == startup-refusal ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 0 ]] ||
+      die 'No exact packaged startup refusal and fresh Labwc login observed'
+  elif [[ "$login_load" == runtime-incomplete ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 0 &&
+       "$(grep -Fxc 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true' "$normalized")" == 0 ]] ||
+      die 'No exact installed runtime failure and fresh Labwc login observed'
+  else
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
+      die 'No authenticated native and Labwc sequence observed'
+  fi
   if [[ "$login_load" == persistent ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true' "$normalized")" == 1 ]] ||
       die 'No authenticated persistent workload and quiet interval observed'

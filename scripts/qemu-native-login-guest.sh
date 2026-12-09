@@ -79,12 +79,83 @@ EOF
 # Stop the disposable guest's tty1 getty so two owners never touch the VT.
 systemctl stop getty@tty1.service
 systemctl mask --runtime getty@tty1.service >/dev/null
-systemd-run --quiet --unit="$session_unit" --property=Type=simple   --property=KillMode=control-group --property=TimeoutStopSec=10   /usr/sbin/greetd --config "$base/greetd.toml"
 workload=finite
 if [[ -f "$payload/login-workload" ]]; then
-  [[ "$(cat "$payload/login-workload")" == persistent && -f "$payload/login-measure.py" ]] ||
-    die invalid_authenticated_workload
-  workload=persistent
+  case "$(cat "$payload/login-workload")" in
+    persistent)
+      [[ -f "$payload/login-measure.py" ]] || die invalid_authenticated_workload
+      workload=persistent ;;
+    startup-refusal)
+      [[ ! -e "$payload/login-measure.py" && ! -e "$payload/previous.deb" ]] ||
+        die startup_refusal_requires_single_package
+      workload=startup-refusal ;;
+    runtime-incomplete)
+      [[ -f "$payload/login-runtime-witness.py" && ! -e "$payload/login-measure.py" &&
+         ! -e "$payload/previous.deb" ]] || die runtime_incomplete_requires_single_package_and_witness
+      workload=runtime-incomplete ;;
+    *) die invalid_authenticated_workload ;;
+  esac
+fi
+systemd-run --quiet --unit="$session_unit" --property=Type=simple   --property=KillMode=control-group --property=TimeoutStopSec=10   /usr/sbin/greetd --config "$base/greetd.toml"
+
+publish_root_observation() {
+  printf '%s\n' "$1" > "$base/.root-observation"
+  chmod 0444 "$base/.root-observation"
+  mv -T -- "$base/.root-observation" "$base/$2"
+}
+
+if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; then
+  # Pin the old ID from logind, not from a log controlled by the session UID.
+  initial_deadline=$((SECONDS+60))
+  while :; do
+    (( SECONDS < initial_deadline )) || die native_PAM_session_never_observed
+    [[ ! -e "$base/greeter/abort" ]] || die fixture_greeter_aborted
+    loginctl list-sessions --no-legend > "$registry" || die cannot_query_logind
+    mapfile -t matches < <(awk -v uid="$uid" '$2==uid {print $1}' "$registry")
+    (( ${#matches[@]} <= 1 )) || die ambiguous_native_PAM_session
+    if (( ${#matches[@]} == 1 )); then
+      old_id="${matches[0]}"
+      [[ "$old_id" =~ ^[A-Za-z0-9]{1,64}$ ]] || die unsafe_native_session_id
+      old_scope="$(loginctl show-session "$old_id" -p Scope --value)" || die cannot_query_native_scope
+      if [[ "$(loginctl show-session "$old_id" -p Service --value)" == greetd &&
+            "$(loginctl show-session "$old_id" -p Type --value)" == wayland &&
+            "$(loginctl show-session "$old_id" -p Seat --value)" == seat0 &&
+            "$(loginctl show-session "$old_id" -p VTNr --value)" == 1 &&
+            "$(loginctl show-session "$old_id" -p Active --value)" == yes &&
+            "$old_scope" == "session-$old_id.scope" &&
+            "$(systemctl show "$old_scope" -p ActiveState --value)" == active &&
+            "$(cat /sys/class/tty/tty0/active)" == tty1 ]]; then
+        break
+      fi
+    fi
+    sleep .2
+  done
+  printf 'MELANIA_QEMU_DM_ROOT_NATIVE_SESSION_PINNED=%s seat0 vt1\n' "$old_id"
+  publish_root_observation "$old_id" native-observed
+  if [[ "$workload" == runtime-incomplete ]]; then
+    cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die cannot_query_native_scope
+    /usr/bin/python3 "$payload/login-runtime-witness.py" "$uid" "$old_id" "$cgroup" ||
+      die native_runtime_not_independently_retired
+  fi
+  retirement_deadline=$((SECONDS+25))
+  while :; do
+    (( SECONDS < retirement_deadline )) || die native_scope_did_not_retire
+    loginctl list-sessions --no-legend > "$registry" || die cannot_query_logind
+    scope_snapshot="$(systemctl list-units --type=scope --all --plain --no-legend --no-pager "$old_scope")" ||
+      die cannot_query_native_scope
+    if ! awk -v id="$old_id" -v uid="$uid" '$1==id || $2==uid {found=1} END {exit !found}' "$registry" &&
+       ! awk -v unit="$old_scope" '$1==unit && $3!="inactive" {found=1} END {exit !found}' <<< "$scope_snapshot"; then
+      break
+    fi
+    sleep .2
+  done
+  printf 'MELANIA_QEMU_DM_ROOT_NATIVE_SESSION_GONE=%s\n' "$old_id"
+  if [[ "$workload" == runtime-incomplete ]]; then
+    [[ -f "$base/user/native.log" && ! -L "$base/user/native.log" &&
+       "$(grep -Fxc "MELANIA_QEMU_DM_NATIVE_RUNTIME_INCOMPLETE=1 id=$old_id frames=12/24" "$base/user/native.log")" == 1 ]] ||
+      die missing_expected_runtime_failure
+  fi
+  publish_root_observation "$old_id" fresh-login-authorized
 fi
 # The authenticated workload has its own explicit bounds; keep the
 # already-tested finite login deadline and false-release policy unchanged.
@@ -107,19 +178,30 @@ labwc_line="$(grep -Ex 'MELANIA_QEMU_DM_AUTHENTICATED_SESSION=labwc uid=[0-9]+ i
 native_id="${native_line##*id=}"
 labwc_id="${labwc_line##*id=}"
 [[ "$native_id" != "$labwc_id" ]] || die Labwc_reused_the_native_session
-grep -Fxq 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true' "$base/user/native.log" ||
-  die installed_native_DRM_release_was_not_observed
+if [[ "$workload" == startup-refusal ]]; then
+  [[ "$native_id" == "$old_id" &&
+     "$(grep -Fxc "MELANIA_QEMU_DM_NATIVE_STARTUP_REFUSED=78 id=$native_id" "$base/user/native.log")" == 1 &&
+     "$(cat "$base/user/render.log")" == 'NATIVE_STAGE1_BLOCKED: MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM required' ]] ||
+    die installed_native_startup_refusal_not_observed
+elif [[ "$workload" == runtime-incomplete ]]; then
+  [[ "$native_id" == "$old_id" ]] || die wrong_retired_runtime_session
+else
+  grep -Fxq 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true' "$base/user/native.log" ||
+    die installed_native_DRM_release_was_not_observed
+fi
 grep -Fxq 'MELANIA_QEMU_DM_LABWC_CLIENT_AND_LOGOUT=true' "$base/user/labwc.log" ||
   die authenticated_fallback_not_observed
-awk '
+awk -v refusal="$workload" -v prior="$native_id" '
   /^GREETER_ACTIVE stage=native pid=/ {n=NR; ncount++}
   /^PAM_WRONG_PASSWORD_REJECTED=true$/ {bad=NR; bcount++}
   /^PAM_CORRECT_PASSWORD_ACCEPTED stage=native$/ {first=NR; fcount++}
   /^GREETER_ACTIVE stage=labwc pid=/ {l=NR; lcount++}
+  $0=="ROOT_TEARDOWN_WITNESSED id=" prior {gone=NR; gcount++}
   /^PAM_CORRECT_PASSWORD_ACCEPTED stage=labwc$/ {second=NR; scount++}
   /^GREETER_ACTIVE stage=done pid=/ {d=NR; dcount++}
   END {exit !(ncount==1 && bcount==1 && fcount==1 && lcount==1 && scount==1 && dcount==1 &&
-              n<bad && bad<first && first<l && l<second && second<d)}
+              n<bad && bad<first && first<l && l<second && second<d &&
+              ((refusal=="startup-refusal" || refusal=="runtime-incomplete") ? (gcount==1 && l<gone && gone<second) : gcount==0))}
 ' "$base/greeter/trace" || die invalid_display_manager_or_PAM_order
 for _ in $(seq 1 100); do
   loginctl list-sessions --no-legend > "$registry"
@@ -131,4 +213,10 @@ done
 ! awk -v n="$native_id" -v l="$labwc_id" '$1==n || $1==l {found=1} END{exit !found}' "$registry" ||
   die logind_did_not_remove_both_sessions
 printf 'MELANIA_QEMU_DM_DISTINCT_LOGIND_SESSIONS=%s %s\n' "$native_id" "$labwc_id"
-printf '%s\n' 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true'
+if [[ "$workload" == startup-refusal ]]; then
+  printf '%s\n' 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true'
+elif [[ "$workload" == runtime-incomplete ]]; then
+  printf '%s\n' 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true'
+else
+  printf '%s\n' 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true'
+fi

@@ -1,13 +1,16 @@
 """Contract tests for the disposable authenticated login fixture, not runtime proof."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import socket
 import struct
+import sys
 import subprocess
 import threading
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/qemu-native-session-greeter.py"
@@ -15,6 +18,212 @@ spec = importlib.util.spec_from_file_location("qemu_native_session_greeter", SCR
 greeter = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
 spec.loader.exec_module(greeter)
+
+WATCHDOG = ROOT / "scripts/watch-qemu-package-refusal.py"
+watchdog_spec = importlib.util.spec_from_file_location("refusal_vm_watchdog", WATCHDOG)
+watchdog = importlib.util.module_from_spec(watchdog_spec)
+assert watchdog_spec.loader is not None
+watchdog_spec.loader.exec_module(watchdog)
+ARCHIVE_RECEIPT = "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=" + "a" * 40 + " 0.1~vm2"
+
+
+class StartupRefusalVmWatchdog(unittest.TestCase):
+    def test_only_exact_complete_archive_identity_switches_stage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            serial = Path(temp) / "serial.log"
+            reader = watchdog.ReceiptReader(serial, ARCHIVE_RECEIPT)
+            self.assertFalse(reader.seen())
+            serial.write_bytes(b"prefix " + ARCHIVE_RECEIPT.encode() + b"\r\n")
+            self.assertFalse(reader.seen())
+            with serial.open("ab") as stream:
+                stream.write(ARCHIVE_RECEIPT[:-4].encode())
+                self.assertFalse(reader.seen())
+                stream.write(ARCHIVE_RECEIPT[-4:].encode() + b"\r\n")
+            self.assertTrue(reader.seen())
+            self.assertFalse(reader.seen())
+
+    def test_host_watchdog_entrypoint_fails_if_guest_exits_without_receipt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            serial = Path(temp) / "serial.log"
+            checked = subprocess.run([sys.executable, WATCHDOG, "--serial", serial,
+                                      "--receipt", ARCHIVE_RECEIPT, "--", sys.executable, "-c", "pass"],
+                                     capture_output=True, text=True, timeout=5)
+            self.assertEqual(checked.returncode, 78)
+            self.assertIn("exited without exact archive receipt", checked.stderr)
+
+    def test_host_watchdog_times_out_and_terminates_a_stalled_provisioner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            serial = Path(temp) / "serial.log"
+            checked = watchdog.run(serial, ARCHIVE_RECEIPT,
+                                   [sys.executable, "-c", "import time; time.sleep(10)"],
+                                   legacy=.1, provisioning=.3, completion=.15, interval=.01)
+            self.assertEqual(checked, 124)
+
+    def test_late_receipt_never_rearms_and_early_receipt_keeps_legacy_bound(self):
+        for times, receipt_sequence, expected_checks in [
+            ([0, 1, 1210, 1509, 1510], [False, True], 2),
+            ([0, 10, 1199, 1200], [True], 1),
+        ]:
+            with self.subTest(times=times), \
+                 patch.object(watchdog.time, "monotonic", side_effect=times), \
+                 patch.object(watchdog.time, "sleep"), \
+                 patch.object(watchdog.ReceiptReader, "seen", side_effect=receipt_sequence) as receipts, \
+                 patch.object(watchdog.subprocess, "Popen") as vm, \
+                 patch.object(watchdog, "terminate"):
+                vm.return_value.poll.return_value = None
+                self.assertEqual(watchdog.run(Path("serial.log"), ARCHIVE_RECEIPT, ["vm"]), 124)
+                self.assertEqual(receipts.call_count, expected_checks)
+
+    def test_runner_keeps_default_one_phase_and_lookup_is_scoped(self):
+        source = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        self.assertIn('watchdog=(timeout --signal=TERM --kill-after=10s 1200s)', source)
+        self.assertIn('( "$login_load" == startup-refusal || "$login_load" == runtime-incomplete ) ]]; then\n  watchdog=(python3', source)
+        self.assertIn('MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version', source)
+        self.assertEqual((watchdog.LEGACY_SECONDS, watchdog.PROVISION_SECONDS,
+                          watchdog.MIN_COMPLETION_SECONDS), (1200, 1500, 300))
+
+
+WITNESS = ROOT / "scripts/qemu-native-runtime-retirement.py"
+witness_spec = importlib.util.spec_from_file_location("runtime_retirement", WITNESS)
+witness = importlib.util.module_from_spec(witness_spec)
+assert witness_spec.loader is not None
+witness_spec.loader.exec_module(witness)
+
+
+class InstalledRuntimeRetirementContract(unittest.TestCase):
+    def test_nomination_disallows_link_bad_ownership_and_arbitrary_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "nomination"
+            self.assertIsNone(witness.read_candidate(path, os.getuid()))
+            path.write_bytes(b"42 melania-native-seat-1\n")
+            path.chmod(0o600)
+            self.assertEqual(witness.read_candidate(path, os.getuid()), (42, "melania-native-seat-1"))
+            with self.assertRaisesRegex(ValueError, "unsafe"):
+                witness.read_candidate(path, os.getuid() + 1)
+            link = path.with_name("link")
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                witness.read_candidate(link, os.getuid())
+            path.write_bytes(b"42 ../../foreign\n")
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                witness.read_candidate(path, os.getuid())
+
+    def test_unix_listener_and_stale_socket_or_lock_both_block_handoff(self):
+        # socketpair is allowed inside the test sandbox; binding a new
+        # AF_UNIX listener is reserved for the disposable QEMU guest.
+        peer, mate = socket.socketpair()
+        with tempfile.TemporaryDirectory() as temp, peer, mate:
+            path = Path(temp) / "native"
+            inode = os.readlink(f"/proc/self/fd/{peer.fileno()}").split("[")[1].rstrip("]")
+            lines = [f"0000: 0002 00000000 00010000 0001 01 {inode} {path}"]
+            self.assertEqual(witness.unix_listener(lines, path), inode)
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                witness.unix_listener([lines[0].replace("00010000", "00000000")], path)
+            with self.assertRaisesRegex(ValueError, "listener still exists"):
+                witness.require_socket_retired(path, lines, inode)
+            path.touch()
+            with self.assertRaisesRegex(ValueError, "socket or lock"):
+                witness.require_socket_retired(path, [], inode)
+            path.unlink()
+            lock = path.with_suffix(".lock")
+            lock.symlink_to(Path(temp) / "unavailable")
+            with self.assertRaisesRegex(ValueError, "socket or lock"):
+                witness.require_socket_retired(path, [], inode)
+            lock.unlink()
+            witness.require_socket_retired(path, [], inode)
+
+    def test_terminal_evidence_rejects_unordered_cleanup_and_success_target(self):
+        source = (ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        rule = source.split("[[ $code == 1 ]] && awk '", 1)[1].split("' \"$work/render.log\"", 1)[0]
+        transcript = [
+            "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=12",
+            "MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true",
+            "MELANIA_NATIVE_IN_PROCESS_KMS_ERROR=finite KMS frame exceeded its original absolute deadline",
+            "MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true",
+            "MELANIA_NATIVE_IN_PROCESS_KMS_ERROR_CLEANUP_ATTEMPTED=true",
+            "Melania QEMU Wayland input bridge: QEMU Wayland input bridge incomplete: focused=false keys=0 buttons=0",
+        ]
+        def valid(lines):
+            return subprocess.run(["awk", rule], input="\n".join(lines) + "\n", text=True,
+                                  capture_output=True).returncode == 0
+        self.assertTrue(valid(transcript))
+        self.assertFalse(valid(transcript[:2] + transcript[3:]))
+        self.assertFalse(valid(transcript[:2] + [transcript[3], transcript[2]] + transcript[4:]))
+        self.assertFalse(valid(transcript + ["MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=24"]))
+
+    def test_stock_presenter_error_cleanup_and_exact_workflow_gate(self):
+        root = (ROOT / "melania-native/src/wayland_bridge.rs").read_text()
+        renderer = (ROOT / "melania-native/src/native_gbm_scanout.rs").read_text()
+        receiver = (ROOT / "melania-native/src/native_persistent_frame_receive.rs").read_text()
+        main = (ROOT / "melania-native/src/main.rs").read_text()
+        worker = renderer[renderer.index("// The finite transport uses the same absolute budget"):]
+        self.assertIn("Duration::from_secs(12)", worker)
+        self.assertLess(worker.index("let restored=rollback.restore();"), worker.index("attempt?;"))
+        self.assertIn("finite KMS frame exceeded its original absolute deadline", receiver)
+        self.assertIn("saturating_mul(3).clamp(70,240)", root)
+        errored = root[root.index("if integrated_kms && run_result.is_err()"):]
+        self.assertLess(errored.index("join.join()"), errored.index("owner.release()"))
+        self.assertLess(errored.index("MELANIA_NATIVE_IN_PROCESS_KMS_ERROR="),
+                        errored.index("MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true"))
+        entry = main[main.index("if let Err(error)=wayland_bridge::run()"):]
+        self.assertLess(entry.index("Melania QEMU Wayland input bridge: {error}"),
+                        entry.index("std::process::exit(1);"))
+        workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()
+        self.assertIn("'probe/packaging/native-greetd-runtime/**'", workflow)
+        self.assertIn("^probe/packaging/native-greetd-runtime/[0-9a-f]{7,40}$", workflow)
+
+    def test_actual_witness_and_scope_retirement_precede_pam_handoff(self):
+        host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        root = (ROOT / "scripts/qemu-native-login-guest.sh").read_text()
+        session = (ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        self.assertIn('YES_DISPOSABLE_QEMU:runtime-incomplete', host)
+        self.assertLess(root.index('die native_runtime_not_independently_retired'),
+                        root.index('die missing_expected_runtime_failure'))
+        self.assertLess(root.index('die missing_expected_runtime_failure'),
+                        root.index('publish_root_observation "$old_id" fresh-login-authorized'))
+        self.assertLess(session.index('unverified_runtime_Wayland_KMS_frame_'),
+                        session.index('> "$work/runtime-ready.pending"'))
+        self.assertIn('MELANIA_NATIVE_QEMU_FRAME_TARGET=24', session)
+        self.assertIn('runtime_incomplete=yes', session)
+        self.assertIn('require_socket_retired(path', WITNESS.read_text())
+        self.assertNotIn('.unlink(', WITNESS.read_text())
+
+
+class PackagedFailureSourceScope(unittest.TestCase):
+    def test_no_workload_can_bypass_vm_login_or_join_an_upgrade(self):
+        script = ROOT / "scripts/run-qemu-native-diagnostic-package.sh"
+        for workload in ("startup-refusal", "runtime-incomplete"):
+            with self.subTest(workload=workload):
+                profile = {"PATH": "/usr/bin:/bin", "MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD": workload}
+                def denied(expected_message, **additional):
+                    result = subprocess.run(["bash", script], env={**profile, **additional},
+                                            text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 78)
+                    self.assertIn(expected_message, result.stderr)
+                denied("Disposable QEMU opt-in required",
+                       MELANIA_QEMU_INSTALLED_NATIVE_LOGIN="YES_DISPOSABLE_QEMU")
+                denied("requires the disposable display-manager probe",
+                       MELANIA_QEMU_NATIVE_VM="YES_DISPOSABLE_QEMU")
+                denied("transition requires the persistent",
+                       MELANIA_QEMU_NATIVE_VM="YES_DISPOSABLE_QEMU",
+                       MELANIA_QEMU_INSTALLED_NATIVE_LOGIN="YES_DISPOSABLE_QEMU",
+                       MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS="previous.deb",
+                       MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT="a" * 40)
+
+    def test_failure_profiles_are_disposable_payloads_not_packaged_login_entries(self):
+        host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()
+        builder = (ROOT / "scripts/package-native-diagnostic-deb.py").read_text()
+        guest = (ROOT / "scripts/qemu-native-login-guest.sh").read_text()
+        self.assertIn('login_mode="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN:-no}"', host)
+        self.assertIn('login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"', host)
+        self.assertIn("login=no\n          workload=finite", workflow)
+        self.assertIn('install -m 0444 "$root/scripts/qemu-native-runtime-retirement.py" payload/login-runtime-witness.py', host)
+        self.assertIn("systemctl, mask, --runtime, greetd.service", host)
+        self.assertNotIn("[initial_session]", guest)
+        for diagnostic in ("login-runtime-witness.py", "login-greeter.py", "watch-qemu-package-refusal.py",
+                           "wayland-sessions", "default_session", "DEBIAN/postinst"):
+            self.assertNotIn(diagnostic, builder)
 
 
 class GreetdHandshake(unittest.TestCase):
@@ -82,6 +291,29 @@ class GreetdHandshake(unittest.TestCase):
             greeter.advance(stage, "labwc")
             self.assertEqual(greeter.private_fixture_file(stage), "done")
 
+    def test_refusal_requires_a_root_read_only_teardown_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "receipt"
+            with self.assertRaisesRegex(RuntimeError, "not witnessed"):
+                greeter.require_retired_native(receipt, timeout=0)
+            receipt.write_text("c123\n")
+            receipt.chmod(0o666)
+            with self.assertRaisesRegex(RuntimeError, "untrusted"):
+                greeter.require_retired_native(receipt)
+            receipt.chmod(0o444)
+            actual = receipt.stat()
+            with patch.object(greeter.os, "fstat", return_value=type(
+                "RootMetadata", (), {"st_uid": 0, "st_mode": actual.st_mode})()):
+                self.assertEqual(greeter.require_retired_native(receipt), "c123")
+                receipt.chmod(0o600)
+                receipt.write_text("not/a/session\n")
+                with self.assertRaisesRegex(RuntimeError, "invalid retired"):
+                    greeter.require_retired_native(receipt)
+            link = receipt.with_name("link")
+            link.symlink_to(receipt)
+            with self.assertRaises(OSError):
+                greeter.require_retired_native(link)
+
     def test_declared_frame_length_is_bounded_before_requester_reads_body(self):
         client, peer = socket.socketpair()
         with client, peer:
@@ -91,6 +323,42 @@ class GreetdHandshake(unittest.TestCase):
 
 
 class AuthenticatedGuestContract(unittest.TestCase):
+    def test_refusal_cannot_reuse_the_clean_native_success_or_authenticate_early(self):
+        session = (ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        root = (ROOT / "scripts/qemu-native-login-guest.sh").read_text()
+        source = SCRIPT.read_text()
+        runner = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
+        self.assertLess(root.index('loginctl list-sessions'),
+                        root.index('publish_root_observation "$old_id" native-observed'))
+        self.assertLess(root.index('$1==unit && $3!="inactive"'),
+                        root.index('publish_root_observation "$old_id" fresh-login-authorized'))
+        self.assertLess(source.index('retired = require_retired_native'),
+                        source.index('authenticate(connection, secret, should_pass=True)'))
+        self.assertIn('l<gone && gone<second', root)
+        refusal = session[session.index('if [[ "$mode:$refusal" == native:yes ]]'):
+                          session.index('elif [[ "$mode" == native ]]')]
+        self.assertIn('env -u MELANIA_NATIVE_WAYLAND_EXPERIMENT', refusal)
+        self.assertIn('MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM', refusal)
+        self.assertIn('wrong_installed_startup_failure', refusal)
+        # Reach the intended installed binary's gate, not an earlier refusal.
+        main = (ROOT / "melania-native/src/main.rs").read_text()
+        wayland = main[main.index('if flag=="--experimental-wayland-seat"'):
+                       main.index('if flag=="--experimental-kms-test"')]
+        self.assertLess(wayland.index('assert_dedicated_console();'),
+                        wayland.index('assert_qemu_test_guest();'))
+        self.assertLess(wayland.index('assert_qemu_test_guest();'),
+                        wayland.index('MELANIA_NATIVE_WAYLAND_EXPERIMENT'))
+        self.assertLess(wayland.index('MELANIA_NATIVE_WAYLAND_EXPERIMENT'),
+                        wayland.index('wayland_bridge::run()'))
+        self.assertIn('MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true', runner)
+        refused = subprocess.run(["bash", ROOT / "scripts/run-qemu-native-diagnostic-package.sh"],
+                                 env={"PATH": "/usr/bin:/bin", "MELANIA_QEMU_NATIVE_VM": "YES_DISPOSABLE_QEMU",
+                                      "MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD": "startup-refusal"},
+                                 text=True, capture_output=True)
+        self.assertEqual(refused.returncode, 78)
+        self.assertIn("requires the disposable display-manager probe", refused.stderr)
+
+
     def test_only_exact_guest_opt_in_can_prepare_a_login_manager(self):
         shell = ROOT / "scripts/qemu-native-login-guest.sh"
         checked = subprocess.run(["bash", shell], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
