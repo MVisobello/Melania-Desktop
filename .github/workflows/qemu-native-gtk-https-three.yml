@@ -1,0 +1,82 @@
+name: Three exact GTK diagnostics with signed HTTPS provisioning
+on:
+  push:
+    branches: ['probe/monitor/gtk-https-three/1745']
+    paths: ['.github/workflows/qemu-native-gtk-https-three.yml']
+
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  gtk-display:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        focus: [gtk-display-half-turn, gtk-display-half-turn-expiry, gtk-display-portrait-keep]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin the isolated signed HTTPS test source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '18be8ef87f778728202638fe11885e82f56a28ea'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-native-gtk-https-three.yml')"
+          mkdir -p reports/qemu-native-gtk-display
+          git rev-parse HEAD > reports/qemu-native-gtk-display/checkout-sha.txt
+          git rev-parse HEAD^ > reports/qemu-native-gtk-display/harness-parent-sha.txt
+          python3 -m unittest discover -s tests -p test_qemu_focused_signed_apt.py
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build native compositor and real Settings widgets
+        run: |
+          set -euo pipefail
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libgtk-4-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+          cargo test -p melania-settings --bin melania-settings --no-run --message-format=json > gtk-display-build.json
+          python3 - <<'PY'
+          import json, pathlib, shutil
+          results = [json.loads(line) for line in pathlib.Path("gtk-display-build.json").read_text().splitlines()]
+          [test] = [row["executable"] for row in results if row.get("reason") == "compiler-artifact" and
+                    row.get("executable") and row["target"]["name"] == "melania-settings" and row["profile"]["test"]]
+          shutil.copy2(test, "target/debug/melania-gtk-display-fixture")
+          PY
+      - name: Use real Settings controls with two native scanout routes
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-native-gtk-display
+          MELANIA_QEMU_FOCUSED_MODE: ${{ matrix.focus }}
+          MELANIA_QEMU_FOCUSED_APT_HTTPS: ${{ (matrix.focus == 'gtk-display-half-turn' || matrix.focus == 'gtk-display-half-turn-expiry' || matrix.focus == 'gtk-display-portrait-keep') && 'YES_DISPOSABLE_QEMU' || '' }}
+          MELANIA_QEMU_FOCUSED_PHASE_BUDGET: ${{ (matrix.focus == 'gtk-display-rearm' || matrix.focus == 'gtk-display-half-turn') && 'YES_DISPOSABLE_QEMU' || '' }}
+        run: |
+          set -euo pipefail
+          test "$MELANIA_QEMU_FOCUSED_APT_HTTPS" = YES_DISPOSABLE_QEMU
+          bash scripts/run-qemu-direct-gpu-focused.sh
+          python3 - "$MELANIA_QEMU_NATIVE_REPORT_DIR/serial.normalized.log" <<'PY'
+          from pathlib import Path
+          import re,sys
+          p=re.compile(r"MELANIA_QEMU_APT_HTTPS_INDEX attempt=([1-3]) source=(archive|security) by_hash_requested=(\d+) by_hash_method_done=(\d+) named_requested=(\d+) named_method_done=(\d+)")
+          rows=[m.groups() for x in Path(sys.argv[1]).read_text(errors='replace').splitlines() if (m:=p.fullmatch(x))]
+          assert rows and len(set((a,source) for a,source,*n in rows))==len(rows)
+          assert {source for _,source,*n in rows}=={"archive","security"}
+          for source in ("archive","security"):
+              assert any(s==source and int(h)>0 for _,s,h,*rest in rows)
+          print("Sanitized canonical HTTPS hash-addressed requests observed and exact focused GTK workload passed.")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-native-${{ matrix.focus }}
+          path: reports/qemu-native-gtk-display/
+          if-no-files-found: warn
