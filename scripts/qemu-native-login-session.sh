@@ -30,12 +30,36 @@ fail() { printf 'MELANIA_QEMU_DM_SESSION_FAIL=%s\n' "$*"; exit 1; }
 [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]] || fail stale_display
 printf 'MELANIA_QEMU_DM_AUTHENTICATED_SESSION=%s uid=%s id=%s\n' "$mode" "$EUID" "$XDG_SESSION_ID"
 export LIBSEAT_BACKEND=logind
+refusal=no
+if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == startup-refusal ]]; then
+  refusal=yes
+fi
 child=''
 cleanup() {
   if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi
 }
 trap cleanup EXIT
-if [[ "$mode" == native ]]; then
+if [[ "$mode:$refusal" == native:yes ]]; then
+  # Root must first pin our actual live PAM/logind session. The installed
+  # executable then takes its real pre-Wayland gate; nothing fakes its exit.
+  for ((i=0;i<100;i++)); do
+    [[ -f "$base/native-observed" ]] && break
+    sleep .2
+  done
+  [[ "$(cat "$base/native-observed")" == "$XDG_SESSION_ID" ]] || fail root_did_not_pin_native_session
+  code=0
+  env -u MELANIA_NATIVE_WAYLAND_EXPERIMENT \
+    MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
+    /usr/bin/melania-native-diagnostic --experimental-wayland-seat > "$work/render.log" 2>&1 || code=$?
+  [[ $code == 78 && "$(cat "$work/render.log")" == \
+    'NATIVE_STAGE1_BLOCKED: MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM required' ]] ||
+    fail wrong_installed_startup_failure
+  for socket in "$XDG_RUNTIME_DIR"/melania-native-seat-*; do
+    [[ ! -e "$socket" && ! -L "$socket" ]] || fail unexpected_native_socket_after_refusal
+  done
+  printf 'MELANIA_QEMU_DM_NATIVE_STARTUP_REFUSED=78 id=%s\n' "$XDG_SESSION_ID"
+  exit 78
+elif [[ "$mode" == native ]]; then
   frames=24 client_timeout=100s
   client_extra=()
   persistent=no
@@ -130,9 +154,15 @@ PY_RESOURCES
   if [[ "$persistent" == yes ]]; then printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true'; fi
   printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true'
 else
-  [[ -f "$work/native.log" ]] &&
-    grep -Fxq 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true' "$work/native.log" ||
-    fail labwc_started_before_native_release
+  if [[ "$refusal" == yes ]]; then
+    previous="$(cat "$base/fresh-login-authorized")"
+    [[ "$previous" =~ ^[A-Za-z0-9]+$ && "$previous" != "$XDG_SESSION_ID" ]] ||
+      fail old_logind_session_not_retired
+  else
+    [[ -f "$work/native.log" ]] &&
+      grep -Fxq 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true' "$work/native.log" ||
+      fail labwc_started_before_native_release
+  fi
   # The fallback is a second display-manager login, not a renderer swap
   # inside the old process and never a change to the default session.
   # Noble's packaged wlroots EGL device enumeration crashes with this

@@ -6,6 +6,7 @@ on:
       - 'probe/packaging/native-greetd/**'
       - 'probe/packaging/native-greetd-persistent/**'
       - 'probe/packaging/native-greetd-upgrade/**'
+      - 'probe/packaging/native-greetd-refusal/**'
   pull_request:
     paths:
       - '.github/workflows/qemu-native-installed-package.yml'
@@ -84,6 +85,9 @@ jobs:
           elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-persistent/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
             workload=persistent
+          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-refusal/[0-9a-f]{7,40}$ ]]; then
+            login=YES_DISPOSABLE_QEMU
+            workload=startup-refusal
           elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-upgrade/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
             workload=persistent
