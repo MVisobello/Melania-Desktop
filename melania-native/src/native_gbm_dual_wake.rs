@@ -198,6 +198,11 @@ fn render_black_cohort(
             let scope=gate.wake_auth_scope(&local,true,generation)
                 .map_err(|e|format!("dual wake authentication scope: {e:?}"))?;
             let mut supervisor=WakeAuthSupervisor::default();
+            // The verification closure mutably borrows the live topology.
+            // Copy only the already verified output descriptors beforehand;
+            // it still revalidates the live cohort around each warmup.
+            let warm_x11=replay.as_ref().is_some_and(|proof|proof.retain_live_background);
+            let warm_outputs=warm_x11.then(||flips.scaled_layout().outputs().to_vec());
             let mut still_protected=||->Result<(),Box<dyn Error>> {
                 guard()?;
                 if !flips.verify_quiescent_topology()? ||
@@ -216,12 +221,11 @@ fn render_black_cohort(
             // paths can use the entire 2s authorized handoff window. Prime
             // only owned inactive BOs and synthetic black sources, while
             // live fronts and the no-input PAM scope stay protected.
-            let warm_x11=replay.as_ref().is_some_and(|proof|proof.retain_live_background);
-            if warm_x11 {
+            if let Some(outputs)=warm_outputs {
                 let started=Instant::now();
                 still_protected()?;
                 for route in &live.active {
-                    let output=*flips.scaled_layout().outputs().iter()
+                    let output=*outputs.iter()
                         .find(|o|o.id==u32::from(route.connector)).ok_or("missing black warmup output")?;
                     let (_,slots)=swapchains.iter().find(|(id,_)|*id==route.connector)
                         .ok_or("missing black warmup swapchain")?;

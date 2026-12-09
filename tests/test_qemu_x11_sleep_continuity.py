@@ -46,7 +46,9 @@ class X11SleepContinuity(unittest.TestCase):
         for forbidden in ("replay.scene", "snapshot", "card:", "page_flip", "submit", "input"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, warm)
-        before = wake.split("if warm_x11 {", 1)[1].split("let wrong=Password", 1)[0]
+        self.assertLess(wake.index("let warm_outputs=warm_x11.then("),
+                        wake.index("let mut still_protected="))
+        before = wake.split("if let Some(outputs)=warm_outputs {", 1)[1].split("let wrong=Password", 1)[0]
         self.assertLess(before.index("still_protected()?"), before.index("warm_x11_black_replay_target("))
         self.assertIn("slots.iter().find(|&&fb|fb!=route.original_fb)", before)
         self.assertGreater(before.rindex("still_protected()?"), before.index("warm_x11_black_replay_target("))
