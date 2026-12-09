@@ -118,6 +118,26 @@ def advance(stage_file: Path, stage: str) -> None:
         temp.unlink(missing_ok=True)
 
 
+def require_retired_native(path: Path, timeout: float = 35) -> str:
+    """Wait for the root supervisor's logind observation, never a client log."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            time.sleep(0.1)
+            continue
+        with os.fdopen(fd, "r", encoding="ascii") as permit:
+            info = os.fstat(permit.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError("untrusted root teardown receipt")
+            session_id = permit.read(129).strip()
+        if re.fullmatch(r"[A-Za-z0-9]{1,64}", session_id):
+            return session_id
+        raise RuntimeError("invalid retired logind session")
+    raise RuntimeError("previous logind teardown not witnessed")
+
+
 def run() -> None:
     if not guest_scope():
         raise RuntimeError("greetd automation is available only in the isolated QEMU fixture")
@@ -144,6 +164,10 @@ def run() -> None:
                 if roundtrip(connection, {"type": "cancel_session"})["type"] not in {"success", "error"}:
                     raise RuntimeError("greetd did not retire the rejected conversation")
             mark("PAM_WRONG_PASSWORD_REJECTED=true")
+        workload = Path(PAYLOAD) / "login-workload"
+        if stage == "labwc" and workload.is_file() and workload.read_text().strip() in {"startup-refusal", "runtime-incomplete"}:
+            retired = require_retired_native(BASE / "fresh-login-authorized")
+            mark(f"ROOT_TEARDOWN_WITNESSED id={retired}")
         with connect_greetd() as connection:
             authenticate(connection, secret, should_pass=True)
             result = roundtrip(connection, {

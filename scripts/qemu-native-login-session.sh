@@ -30,16 +30,53 @@ fail() { printf 'MELANIA_QEMU_DM_SESSION_FAIL=%s\n' "$*"; exit 1; }
 [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]] || fail stale_display
 printf 'MELANIA_QEMU_DM_AUTHENTICATED_SESSION=%s uid=%s id=%s\n' "$mode" "$EUID" "$XDG_SESSION_ID"
 export LIBSEAT_BACKEND=logind
+refusal=no
+runtime_incomplete=no
+if [[ -f "$payload/login-workload" ]]; then
+  case "$(cat "$payload/login-workload")" in
+    startup-refusal) refusal=yes ;;
+    runtime-incomplete) runtime_incomplete=yes ;;
+  esac
+fi
 child=''
 cleanup() {
   if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi
 }
 trap cleanup EXIT
-if [[ "$mode" == native ]]; then
+if [[ "$mode:$refusal" == native:yes ]]; then
+  # Root must first pin our actual live PAM/logind session. The installed
+  # executable then takes its real pre-Wayland gate; nothing fakes its exit.
+  for ((i=0;i<100;i++)); do
+    [[ -f "$base/native-observed" ]] && break
+    sleep .2
+  done
+  [[ "$(cat "$base/native-observed")" == "$XDG_SESSION_ID" ]] || fail root_did_not_pin_native_session
+  code=0
+  env -u MELANIA_NATIVE_WAYLAND_EXPERIMENT \
+    MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
+    /usr/bin/melania-native-diagnostic --experimental-wayland-seat > "$work/render.log" 2>&1 || code=$?
+  [[ $code == 78 && "$(cat "$work/render.log")" == \
+    'NATIVE_STAGE1_BLOCKED: MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM required' ]] ||
+    fail wrong_installed_startup_failure
+  for socket in "$XDG_RUNTIME_DIR"/melania-native-seat-*; do
+    [[ ! -e "$socket" && ! -L "$socket" ]] || fail unexpected_native_socket_after_refusal
+  done
+  printf 'MELANIA_QEMU_DM_NATIVE_STARTUP_REFUSED=78 id=%s\n' "$XDG_SESSION_ID"
+  exit 78
+elif [[ "$mode" == native ]]; then
   frames=24 client_timeout=100s
   client_extra=()
   persistent=no
-  if [[ -f "$payload/login-workload" ]]; then
+  if [[ "$runtime_incomplete" == yes ]]; then
+    # Stock finite compositor target stays 24; this finite client supplies
+    # only twelve real frames, then retires. No test kill or crash injection.
+    for ((i=0;i<100;i++)); do
+      [[ -f "$base/native-observed" ]] && break
+      sleep .2
+    done
+    [[ "$(cat "$base/native-observed")" == "$XDG_SESSION_ID" ]] || fail root_did_not_pin_native_session
+    frames=12
+  elif [[ -f "$payload/login-workload" ]]; then
     [[ "$(cat "$payload/login-workload")" == persistent && -f "$payload/login-measure.py" ]] ||
       fail invalid_authenticated_workload
     persistent=yes
@@ -77,6 +114,37 @@ if [[ "$mode" == native ]]; then
     WAYLAND_DISPLAY="$socket" env "${client_extra[@]}" \
       timeout --signal=TERM --kill-after=3s "$client_timeout" "$payload/client" \
       > "$work/client.log" 2>&1 || fail actual_Wayland_client_failed
+  if [[ "$runtime_incomplete" == yes ]]; then
+    for ((i=1;i<=12;i++)); do
+      [[ "$(grep -Fxc "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=$i" "$work/render.log")" == 1 &&
+         "$(grep -Ec "^MELANIA_NATIVE_CONTINUOUS_KMS_ACK=$i generation=[1-9][0-9]*$" "$work/render.log")" == 1 &&
+         "$(grep -Fxc "MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=$i" "$work/client.log")" == 1 ]] ||
+        fail "unverified_runtime_Wayland_KMS_frame_$i"
+    done
+    [[ "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native &&
+       -S "$XDG_RUNTIME_DIR/$socket" ]] || fail native_exited_before_runtime_witness
+    printf '%s %s\n' "$child" "$socket" > "$work/runtime-ready.pending"
+    mv -T -- "$work/runtime-ready.pending" "$work/runtime-ready"
+    code=0
+    wait "$child" || code=$?
+    child=''
+    [[ $code == 1 ]] && awk '
+      /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=12$/ {frame=NR; f++}
+      /^MELANIA_NATIVE_GBM_KMS_CRTC_RESTORE=true$/ {restore=NR; r++}
+      /^MELANIA_NATIVE_IN_PROCESS_KMS_ERROR=finite KMS frame exceeded its original absolute deadline$/ {timed=NR; t++}
+      /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true$/ {release=NR; d++}
+      /^MELANIA_NATIVE_IN_PROCESS_KMS_ERROR_CLEANUP_ATTEMPTED=true$/ {clean=NR; c++}
+      /^Melania QEMU Wayland input bridge: QEMU Wayland input bridge incomplete: focused=(true|false) keys=0 buttons=0$/ {fatal=NR; e++}
+      /^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=24$|^MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true$/ {bad=1}
+      END {exit !(f==1 && r==1 && t==1 && d==1 && c==1 && e==1 && !bad &&
+                  frame<restore && restore<timed && timed<release && release<clean && clean<fatal)}
+    ' "$work/render.log" || fail wrong_runtime_failure_or_DRM_cleanup
+    [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -L "$XDG_RUNTIME_DIR/$socket" &&
+       ! -e "$XDG_RUNTIME_DIR/$socket.lock" && ! -L "$XDG_RUNTIME_DIR/$socket.lock" ]] ||
+      fail stale_native_socket_after_runtime_failure
+    printf 'MELANIA_QEMU_DM_NATIVE_RUNTIME_INCOMPLETE=1 id=%s frames=12/24\n' "$XDG_SESSION_ID"
+    exit 1
+  fi
   if [[ "$persistent" == yes ]]; then
     # App stopped committing after frame 48. Capture process-only
     # resources during a separate measured quiet window; this is QEMU,
@@ -130,9 +198,15 @@ PY_RESOURCES
   if [[ "$persistent" == yes ]]; then printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true'; fi
   printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true'
 else
-  [[ -f "$work/native.log" ]] &&
-    grep -Fxq 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true' "$work/native.log" ||
-    fail labwc_started_before_native_release
+  if [[ "$refusal" == yes || "$runtime_incomplete" == yes ]]; then
+    previous="$(cat "$base/fresh-login-authorized")"
+    [[ "$previous" =~ ^[A-Za-z0-9]+$ && "$previous" != "$XDG_SESSION_ID" ]] ||
+      fail old_logind_session_not_retired
+  else
+    [[ -f "$work/native.log" ]] &&
+      grep -Fxq 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true' "$work/native.log" ||
+      fail labwc_started_before_native_release
+  fi
   # The fallback is a second display-manager login, not a renderer swap
   # inside the old process and never a change to the default session.
   # Noble's packaged wlroots EGL device enumeration crashes with this
