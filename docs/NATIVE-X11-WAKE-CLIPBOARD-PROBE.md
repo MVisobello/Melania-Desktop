@@ -47,3 +47,31 @@ events in order inside a 12-second monotonic cap. Both individual client
 logs and the bridge log must come from the same exact guest. The current
 Xvfb smoke tests only the real GTK F9/F10/F6 gating and self-read refusal;
 it is not a two-way transport or VM proof.
+
+## Independent X11 resource check
+
+The separate XRes probe implements the identity check that ordinary
+Smithay selection callbacks cannot provide. It matches XRes 1.2's
+server-side resource base/mask and **local** client PID to the already
+pinned main X window, while checking the kernel process start time. A
+GTK clipboard owner or requestor may be a hidden window, but it must come
+from that exact X connection, not just another connection with the same
+PID. The helper also rejects synthetic SelectionRequest events, rechecks
+selection ownership, and accepts only UTF8_STRING on the specified
+CLIPBOARD selection. It is not linked or packaged into the compositor.
+
+The small Xvfb fixture exercises two actual X selections in opposite
+directions, a different connection in the same process, a wrong PID or
+start time, a synthetic request, and the dead peer. This is only an
+X-side capability check, not QEMU, Wayland transfer or S3 evidence.
+
+For the next QEMU runtime step, a test-only selection broker can receive
+the real X server requestor event while it temporarily owns CLIPBOARD, and
+validate the original X selection owner before and after the reverse
+request, using this helper. The broker must be bound to the exact original
+Wayland resource by a private, bounded per-wake capability. A valid XRes
+result does not itself open any data device, graphics seat, keyboard or
+clipboard access, and does not replace checking that the compositor's
+original mapped top-level is still live. The proof still needs both
+actual original GTK↔Wayland transfers in the guest, independently of this
+Xvfb result.

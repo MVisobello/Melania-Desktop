@@ -1,0 +1,35 @@
+name: Melania scoped X11 selection resource proof
+on:
+  push:
+    branches:
+      - 'probe/x11-s3-clipboard-xres/**'
+permissions:
+  contents: read
+jobs:
+  xres-resource-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require actual X11 owner and requestor pin, including a same-PID negative
+        run: |
+          set -euxo pipefail
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxres-dev xvfb xauth
+          mkdir -p reports/x11-wake-clipboard-xres
+          git rev-parse HEAD > reports/x11-wake-clipboard-xres/checkout-sha.txt
+          cc -O2 -Wall -Wextra -Werror -std=c11 -Iscripts \
+            scripts/melania-qemu-x11-selection-identity.c tests/fixtures/qemu_x11_selection_identity.c \
+            -o /tmp/melania-x11-selection-identity $(pkg-config --cflags --libs x11 xres)
+          sha256sum /tmp/melania-x11-selection-identity > reports/x11-wake-clipboard-xres/payload.sha256
+          /tmp/melania-x11-selection-identity --proc-only | tee reports/x11-wake-clipboard-xres/proc.log
+          ulimit -c 0
+          timeout 25 xvfb-run -a /tmp/melania-x11-selection-identity | tee reports/x11-wake-clipboard-xres/xvfb.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isolated-x11-selection-resource-proof
+          path: reports/x11-wake-clipboard-xres/
+          if-no-files-found: warn
