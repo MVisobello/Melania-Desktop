@@ -1,0 +1,211 @@
+{
+  "additive_bytes": 41987966,
+  "image": {
+    "build": "20261017",
+    "manifest_sha256": "78d7da6ab1556daa6c0f685bf4e0e3da36395f170e8fad411d7ba032f14d08c2",
+    "sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+  },
+  "metadata": {
+    "noble": {
+      "index_sha256": "2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451",
+      "index_size": 1401160,
+      "release_sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0",
+      "release_size": 255850
+    },
+    "noble-security": {
+      "index_sha256": "ee24c86da62288eee3941c8f8809409f239919369f47b5ce438b9319d3bb2c60",
+      "index_size": 1309512,
+      "release_sha256": "4e6a90a09330c6529484f4eb22baa1f7a810586a27465b7a47b3a317576d1c01",
+      "release_size": 126127
+    },
+    "noble-updates": {
+      "index_sha256": "63d507b5b755a0452da59693ca263caae978bb74c6b5933c7923b806008fee9e",
+      "index_size": 1549268,
+      "release_sha256": "6aa6c15ef3015555a0db635d1ed232df885bbf2c96f84c1f3c7e8f4834d619bf",
+      "release_size": 126125
+    }
+  },
+  "packages": [
+    {
+      "arch": "amd64",
+      "name": "libdrm-intel1",
+      "path": "pool/main/libd/libdrm/libdrm-intel1_2.4.125-1ubuntu0.1~24.04.2_amd64.deb",
+      "pocket": "noble-security",
+      "sha256": "847195765b9ef7e7886677aeae9987aa54e496758b4e6e5a4ed2cb580b252244",
+      "size": 63868,
+      "version": "2.4.125-1ubuntu0.1~24.04.2"
+    },
+    {
+      "arch": "amd64",
+      "name": "libegl-mesa0",
+      "path": "pool/main/m/mesa/libegl-mesa0_25.2.8-0ubuntu0.24.04.5_amd64.deb",
+      "pocket": "noble-updates",
+      "sha256": "c04cdb8c4d29667ab9d2c3abac6bb38dc066f5cdb874d867f85f5e238d546f82",
+      "size": 117190,
+      "version": "25.2.8-0ubuntu0.24.04.5"
+    },
+    {
+      "arch": "amd64",
+      "name": "libegl1",
+      "path": "pool/main/libg/libglvnd/libegl1_1.7.0-1build1_amd64.deb",
+      "pocket": "noble",
+      "sha256": "e549f7776216f7bd3b1c216729fb40a97a562e2eb7c563cde632b4931f9a4e57",
+      "size": 28670,
+      "version": "1.7.0-1build1"
+    },
+    {
+      "arch": "amd64",
+      "name": "libgbm1",
+      "path": "pool/main/m/mesa/libgbm1_25.2.8-0ubuntu0.24.04.5_amd64.deb",
+      "pocket": "noble-updates",
+      "sha256": "e841e7d681bec57ffff70df1a9950e5ff42b0f6def7d1a98d7e8671b180bbbe8",
+      "size": 34204,
+      "version": "25.2.8-0ubuntu0.24.04.5"
+    },
+    {
+      "arch": "amd64",
+      "name": "libgl1-mesa-dri",
+      "path": "pool/main/m/mesa/libgl1-mesa-dri_25.2.8-0ubuntu0.24.04.5_amd64.deb",
+      "pocket": "noble-updates",
+      "sha256": "c7ed56ca57d9fd6bcc0f6d88ab98c00e22ffc55063bfcd5af726c8365c148e4c",
+      "size": 37952,
+      "version": "25.2.8-0ubuntu0.24.04.5"
+    },
+    {
+      "arch": "amd64",
+      "name": "libgles2",
+      "path": "pool/main/libg/libglvnd/libgles2_1.7.0-1build1_amd64.deb",
+      "pocket": "noble",
+      "sha256": "9dec2d79a2eebb80522f7cce77995f7a8ded22f0e3916f13353d066c62f97fac",
+      "size": 17122,
+      "version": "1.7.0-1build1"
+    },
+    {
+      "arch": "amd64",
+      "name": "libglvnd0",
+      "path": "pool/main/libg/libglvnd/libglvnd0_1.7.0-1build1_amd64.deb",
+      "pocket": "noble",
+      "sha256": "33f5e07c74f73c2bfb44086ae0f9e6da52acd6c104d30ffe8fd768d8253d5e82",
+      "size": 69594,
+      "version": "1.7.0-1build1"
+    },
+    {
+      "arch": "amd64",
+      "name": "libllvm20",
+      "path": "pool/main/l/llvm-toolchain-20/libllvm20_20.1.2-0ubuntu1~24.04.3_amd64.deb",
+      "pocket": "noble-security",
+      "sha256": "f018e71c72c7a4742fb1aff9dc98b45586f42e6ea464d4918af7e3772b7f0658",
+      "size": 30574382,
+      "version": "1:20.1.2-0ubuntu1~24.04.3"
+    },
+    {
+      "arch": "amd64",
+      "name": "libpciaccess0",
+      "path": "pool/main/libp/libpciaccess/libpciaccess0_0.17-3ubuntu0.24.04.3_amd64.deb",
+      "pocket": "noble-updates",
+      "sha256": "87a3b1c2a09f54d229e5e1f5424adc806e8f99bbb8aa8c8dea114b727f7a5a96",
+      "size": 19220,
+      "version": "0.17-3ubuntu0.24.04.3"
+    },
+    {
+      "arch": "amd64",
+      "name": "libvulkan1",
+      "path": "pool/main/v/vulkan-loader/libvulkan1_1.3.275.0-1build1_amd64.deb",
+      "pocket": "noble",
+      "sha256": "ccf4fe8f4461442f27ea2494c7ae650b60bd396fec2688b0c44a27d66a222f74",
+      "size": 142010,
+      "version": "1.3.275.0-1build1"
+    },
+    {
+      "arch": "amd64",
+      "name": "libwayland-client0",
+      "path": "pool/main/w/wayland/libwayland-client0_1.22.0-2.1build1_amd64.deb",
+      "pocket": "noble",
+      "sha256": "6af0aed41d75149bea22fa468f01eb058ffe3e35ef07ff2f13fb88a90387881d",
+      "size": 26406,
+      "version": "1.22.0-2.1build1"
+    },
+    {
+      "arch": "amd64",
+      "name": "libx11-xcb1",
+      "path": "pool/main/libx/libx11/libx11-xcb1_1.8.7-1ubuntu0.1_amd64.deb",
+      "pocket": "noble-security",
+      "sha256": "5ce7093e58aaaf753ed0904351a4e07f209e0c282ee8ef4f5f7988d0b40dccc1",
+      "size": 7796,
+      "version": "2:1.8.7-1ubuntu0.1"
+    },
+    {
+      "arch": "amd64",
+      "name": "libxcb-dri3-0",
+      "path": "pool/main/libx/libxcb/libxcb-dri3-0_1.15-1ubuntu2_amd64.deb",
+      "pocket": "noble",
+      "sha256": "3d3d0e95e56ae16010a84883196b8153cba62d6831f9aaee2a68c46f20c7c004",
+      "size": 7142,
+      "version": "1.15-1ubuntu2"
+    },
+    {
+      "arch": "amd64",
+      "name": "libxcb-present0",
+      "path": "pool/main/libx/libxcb/libxcb-present0_1.15-1ubuntu2_amd64.deb",
+      "pocket": "noble",
+      "sha256": "2e36e6557e87dbfd64df3143cbf81a4f75c3447501a545b4730511d228b0dd17",
+      "size": 5676,
+      "version": "1.15-1ubuntu2"
+    },
+    {
+      "arch": "amd64",
+      "name": "libxcb-randr0",
+      "path": "pool/main/libx/libxcb/libxcb-randr0_1.15-1ubuntu2_amd64.deb",
+      "pocket": "noble",
+      "sha256": "b5cb519823a05a617b543dc9b6a9289b7648b20048244abe021caa706309835a",
+      "size": 17862,
+      "version": "1.15-1ubuntu2"
+    },
+    {
+      "arch": "amd64",
+      "name": "libxcb-shm0",
+      "path": "pool/main/libx/libxcb/libxcb-shm0_1.15-1ubuntu2_amd64.deb",
+      "pocket": "noble",
+      "sha256": "229d1280d459f1ba44c22939d3f9b61d9d20932d9a646b3fe4ce50be4cdf2325",
+      "size": 5756,
+      "version": "1.15-1ubuntu2"
+    },
+    {
+      "arch": "amd64",
+      "name": "libxcb-sync1",
+      "path": "pool/main/libx/libxcb/libxcb-sync1_1.15-1ubuntu2_amd64.deb",
+      "pocket": "noble",
+      "sha256": "14286795a258593259923619073e50c15345673befae2733f7b0577b07359aa8",
+      "size": 9312,
+      "version": "1.15-1ubuntu2"
+    },
+    {
+      "arch": "amd64",
+      "name": "libxcb-xfixes0",
+      "path": "pool/main/libx/libxcb/libxcb-xfixes0_1.15-1ubuntu2_amd64.deb",
+      "pocket": "noble",
+      "sha256": "0b2ab64af92a71e3d1a35e3c819880ee28d04bfac81360df68ae8d8e9663ebd2",
+      "size": 10190,
+      "version": "1.15-1ubuntu2"
+    },
+    {
+      "arch": "amd64",
+      "name": "libxshmfence1",
+      "path": "pool/main/libx/libxshmfence/libxshmfence1_1.3-1build5_amd64.deb",
+      "pocket": "noble",
+      "sha256": "bc6de4bfaf9050a8ba83d4bcfb114131b081084a7972c03417f8523d52b5c742",
+      "size": 4764,
+      "version": "1.3-1build5"
+    },
+    {
+      "arch": "amd64",
+      "name": "mesa-libgallium",
+      "path": "pool/main/m/mesa/mesa-libgallium_25.2.8-0ubuntu0.24.04.5_amd64.deb",
+      "pocket": "noble-updates",
+      "sha256": "36a2813f4dc26c713a716a776fab407e49e831706960b19fd7007ef907da38eb",
+      "size": 10788850,
+      "version": "25.2.8-0ubuntu0.24.04.5"
+    }
+  ],
+  "profile": "noble-20261209-canonical-observed-mesa-25.2.8-0ubuntu0.24.04.5-observed"
+}
