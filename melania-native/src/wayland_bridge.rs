@@ -693,6 +693,7 @@ impl BridgeState {
 
     fn publish_direct_output_membership(&mut self,update:DirectOutputMembershipUpdate)
         ->Result<(),Box<dyn Error>> {
+        if self.worker_first_ingress_frozen() {return Err("worker-first loss cannot publish old membership".into());}
         if self.known_window_surfaces.get(update.slot)!=Some(&update.role) || !update.role.is_alive() {
             // Legitimate closing of a role while its old frame was in flight
             // never grants membership to a replacement or dead object.
@@ -967,6 +968,7 @@ impl BridgeState {
     }
 
     fn poll_continuous_kms(&mut self)->Result<(),Box<dyn Error>> {
+        if self.worker_first_ingress_frozen() {return Ok(());}
         // Never process even a valid-looking queued ACK after an error.
         self.continuous_submission_failure.check()?;
         if !self.continuous_kms_mode {return Ok(());}
