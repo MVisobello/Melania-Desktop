@@ -6,3 +6,5 @@ mod ordinary_lock_seat_adapter;
 mod seat_drm_lease;
 #[path = "../src/ordinary_lock_lifecycle.rs"]
 mod ordinary_lock_lifecycle;
+#[path = "../src/ordinary_lock_prompt.rs"]
+mod ordinary_lock_prompt;
