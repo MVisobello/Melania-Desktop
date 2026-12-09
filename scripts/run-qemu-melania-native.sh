@@ -150,6 +150,7 @@ genisoimage -quiet -R -J -V MELANIA_BIN -o melania-payload.iso \
   -graft-points "melania-native=$native" "melania-vt-guest.py=$root/scripts/melania-vt-guest.py" "melania-fb2-probe=$fb_probe" "melania-visible-probe=$visible_probe" "melania-wayland-client=$client_probe" "melania-shell-client=$shell_probe" "melania-pixel-client=$pixel_client" "melania-pixel-scanout=$pixel_scanout" "melania-rust-kms=$rust_kms" "melania-rust-stream=$stream_kms" "melania-continuous-kms=$continuous_kms" "melania-continuous-client=$continuous_client" "melania-two-continuous-client=$two_continuous_client" "melania-ime-roundtrip=$ime_probe" "melania-lock-wire-client=$lock_wire_probe" "melania-auth-resize-client=$auth_resize_client" "melania-real-popup-client=$real_popup_client" "melania-super-snap-client=$snap_client" "melania-edge-drop-client=$edge_client" "melania-layer-panel-client=$layer_client" "melania-gtk-five-roles=$gtk_five_client" "melania-panel=$gtk_panel" "libgtk4-layer-shell.so.0=$gtk_layer_lib" "icons=$fluent_icons"
 printf '%s\n' 'instance-id: melania-native-stage17' 'local-hostname: melania-native-qemu' > meta-data
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
+apt_encoded="$(base64 -w0 "$root/scripts/qemu-focused-signed-apt.sh")"
 cat > user-data <<EOF
 #cloud-config
 growpart:
@@ -158,28 +159,42 @@ growpart:
 resize_rootfs: true
 ssh_pwauth: false
 disable_root: false
-packages:
-  - seatd
-  - libseat1
-  - libinput10
-  - libudev1
-  - libdrm2
-  - libgbm1
-  - libegl1
-  - libgles2
-  - libxkbcommon0
-  - libwayland-client0
-  - libwayland-server0
-  - libdisplay-info1
-  - libgtk-4-1
-  - gsettings-desktop-schemas
+# The disposable Noble guest keeps cloud-init's stock signed repository
+# template and package list. Use HTTPS on the same hosts; the apt_configure
+# stage runs before the separate final-stage package installation.
+apt:
+  preserve_sources_list: false
+  primary:
+    - arches: [amd64]
+      uri: https://archive.ubuntu.com/ubuntu/
+  security:
+    - arches: [amd64]
+      uri: https://security.ubuntu.com/ubuntu/
+package_update: false
+package_upgrade: false
 write_files:
+  # NoCloud guest only: cloud-init writes this during init, before the final
+  # package module. Skip the optional AppStream catalogue and icons, never
+  # apt's Packages/InRelease metadata, hash checks, or Ubuntu security suites.
+  - path: /etc/apt/apt.conf.d/99-melania-qemu-no-dep11
+    permissions: '0644'
+    content: |
+      Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons-small::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons-hidpi::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons-large::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons-large-hidpi::DefaultEnabled "false";
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
     permissions: '0700'
     encoding: b64
     content: $encoded
+  - path: /usr/local/sbin/melania-qemu-stock-signed-apt.sh
+    permissions: '0700'
+    encoding: b64
+    content: $apt_encoded
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; bash /usr/local/sbin/melania-qemu-native-guest.sh > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'MELANIA_QEMU_STOCK_SIGNED_APT=YES_DISPOSABLE_QEMU bash /usr/local/sbin/melania-qemu-stock-signed-apt.sh --stock-native-kms-test-only > /dev/ttyS0 2>&1 || { code=\$?; echo MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f; exit \$code; }; modprobe virtio_gpu 2>/dev/null || true; bash /usr/local/sbin/melania-qemu-native-guest.sh > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 

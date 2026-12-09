@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage17: real compiled Rust backend must run in isolated QEMU, never host."""
 from pathlib import Path
+import re
 import subprocess
 import unittest
 
@@ -9,6 +10,7 @@ HOST = (ROOT / "scripts/run-qemu-melania-native.sh").read_text()
 GUEST = (ROOT / "scripts/melania-qemu-native-guest.sh").read_text()
 CI = (ROOT / ".github/workflows/qemu-melania-native.yml").read_text()
 NATIVE = (ROOT / "melania-native/src/main.rs").read_text()
+APT = (ROOT / "scripts/qemu-focused-signed-apt.sh").read_text()
 
 class NativeGuestEndToEnd(unittest.TestCase):
     def test_host_refuses_without_explicit_vm_consent(self):
@@ -44,6 +46,59 @@ class NativeGuestEndToEnd(unittest.TestCase):
         self.assertIn('dpkg --audit', GUEST)
         self.assertIn('MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=', HOST)
         self.assertIn('MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=', GUEST)
+
+    def test_guest_seed_uses_stock_apt_template_with_only_official_https_mirrors(self):
+        seed = HOST.split("cat > user-data <<EOF\n", 1)[1].split("\nEOF", 1)[0]
+        self.assertEqual(seed.split("\napt:\n", 1)[1].split("\npackage_update:", 1)[0], (
+            "  preserve_sources_list: false\n"
+            "  primary:\n"
+            "    - arches: [amd64]\n"
+            "      uri: https://archive.ubuntu.com/ubuntu/\n"
+            "  security:\n"
+            "    - arches: [amd64]\n"
+            "      uri: https://security.ubuntu.com/ubuntu/"
+        ))
+        self.assertNotIn("sources_list:", seed.replace("preserve_sources_list:", ""))
+        self.assertNotIn("Verify-Peer", seed)
+        self.assertNotIn("Verify-Host", seed)
+
+    def test_guest_seed_skips_only_optional_appstream_indexes_before_packages(self):
+        seed = HOST.split("cat > user-data <<EOF\n", 1)[1].split("\nEOF", 1)[0]
+        self.assertNotIn("\npackages:\n", seed)
+        self.assertIn("package_update: false\npackage_upgrade: false", seed)
+        extra = seed.split("write_files:\n", 1)[1].split(
+            "  - path: /usr/local/sbin/melania-qemu-native-guest.sh", 1)[0]
+        self.assertIn("  - path: /etc/apt/apt.conf.d/99-melania-qemu-no-dep11\n", extra)
+        self.assertNotIn("defer:", extra)
+        settings = extra.split("    content: |\n", 1)[1].splitlines()
+        self.assertEqual(settings, [
+            f'      Acquire::IndexTargets::deb::{target}::DefaultEnabled "false";'
+            for target in ("DEP-11", "DEP-11-icons-small", "DEP-11-icons",
+                           "DEP-11-icons-hidpi", "DEP-11-icons-large", "DEP-11-icons-large-hidpi")
+        ])
+        self.assertNotIn("No-Cache", seed)
+        self.assertNotIn("apt.conf.d/99-melania-qemu-no-dep11", HOST.split("cat > user-data", 1)[0])
+        self.assertIn("cloud-localds seed.iso user-data meta-data", HOST)
+
+    def test_stock_seed_requires_bounded_signed_apt_before_starting_kms(self):
+        seed = HOST.split("cat > user-data <<EOF\n", 1)[1].split("\nEOF", 1)[0]
+        self.assertIn("  - path: /usr/local/sbin/melania-qemu-stock-signed-apt.sh\n", seed)
+        cmd = seed.split("runcmd:\n", 1)[1]
+        point = cmd.index("MELANIA_QEMU_STOCK_SIGNED_APT=YES_DISPOSABLE_QEMU bash")
+        retire = cmd.index("poweroff -f; exit", point)
+        launch = cmd.index("bash /usr/local/sbin/melania-qemu-native-guest.sh", retire)
+        self.assertLess(point, retire)
+        self.assertLess(retire, launch)
+        stock = APT.split("focused_stock_kms_signed_apt_main() {", 1)[1].split("\n}", 1)[0]
+        names = re.search(r"local -a packages=\(([^)]+)\)", stock)[1].split()
+        self.assertEqual(names, ["seatd", "libseat1", "libinput10", "libudev1", "libdrm2", "libgbm1",
+                                 "libegl1", "libgles2", "libxkbcommon0", "libwayland-client0",
+                                 "libwayland-server0", "libdisplay-info1", "libgtk-4-1",
+                                 "gsettings-desktop-schemas"])
+        self.assertIn('[[ $# == 1 && "$1" == --stock-native-kms-test-only ]]', stock)
+        self.assertIn('focused_signed_apt_require_guest "${MELANIA_QEMU_STOCK_SIGNED_APT:-}"', stock)
+        self.assertIn("MELANIA_QEMU_FOCUSED_APT_HTTPS=YES_DISPOSABLE_QEMU apt_install_from_fresh_lists", stock)
+        self.assertIn("timeout --signal=TERM --kill-after=10s 2350s", HOST)
 
     def test_guest_requires_dedicated_vm_tty_and_seatd(self):
         for needle in ("QEMU_DMI_required", "/dev/tty1", "/dev/dri/card0",

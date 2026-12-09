@@ -50,6 +50,7 @@ jobs:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-native-gtk-display
           MELANIA_QEMU_FOCUSED_MODE: ${{ matrix.focus }}
+          MELANIA_QEMU_FOCUSED_APT_HTTPS: ${{ (matrix.focus == 'gtk-display-half-turn' || matrix.focus == 'gtk-display-half-turn-expiry' || matrix.focus == 'gtk-display-portrait-keep') && 'YES_DISPOSABLE_QEMU' || '' }}
           MELANIA_QEMU_FOCUSED_PHASE_BUDGET: ${{ (matrix.focus == 'gtk-display-rearm' || matrix.focus == 'gtk-display-half-turn') && 'YES_DISPOSABLE_QEMU' || '' }}
         run: bash scripts/run-qemu-direct-gpu-focused.sh
       - uses: actions/upload-artifact@v4
