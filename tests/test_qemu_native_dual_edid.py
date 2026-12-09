@@ -208,7 +208,7 @@ class KernelOffers(unittest.TestCase):
 
     def test_host_mode_is_explicit_and_never_uses_worker_or_raw_edid_profile(self):
         runner=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
-        mode=runner.split("  dual-refresh-kernel-offers)",1)[1].split("  dual-refresh-edid-inventory)",1)[0]
+        mode=runner.split("  dual-refresh-kernel-offers)",1)[1].split("  dual-refresh-exact-dmt-startup)",1)[0]
         self.assertIn("dual_refresh_kernel_offers=1",mode)
         self.assertNotIn("dual_refresh_edid=1",mode)
         script=(ROOT/"scripts/melania-qemu-native-guest.sh").read_text()
@@ -216,5 +216,35 @@ class KernelOffers(unittest.TestCase):
         self.assertIn('-z "$edid"',branch)
         self.assertIn("kernel_offers_sample FINAL closed",branch)
         self.assertIn("return 0",branch)
-        self.assertNotIn("run_native_xdg_multihead_shm_probe",branch)
+        self.assertNotIn("dual_refresh_exact_active=1",mode)
+        active_case=branch.split('case "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}"',1)[1]
+        self.assertEqual(branch.count("run_native_xdg_multihead_shm_probe"),1)
+        self.assertIn("run_native_xdg_multihead_shm_probe",active_case.split("''",1)[0])
         self.assertNotIn("--verify-secondary-edid",branch)
+
+
+    def test_exact_active_receipt_requires_distinct_fronts_exact_rate_and_cleanup(self):
+        import json
+        records=self.serial()
+        current=json.loads(records[6].split("=",1)[1])
+        left=dict(current["left"],framebuffer=481)
+        right=dict(connector=43,encoder=44,crtc=42,framebuffer=482,refresh_millihz=60004,
+                   rows=dict(result="eligible_exact_pair",offered=current["offers"]))
+        prefix="MELANIA_QEMU_NATIVE_DUAL_REFRESH_CAPABILITY="
+        live=dict(left=left,right=right,device=current["device"])
+        after=records[6].replace("_CHANGED=","_AFTER_WORKER=")
+        inserted=["MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true",
+                  prefix+json.dumps(live),
+                  "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2",
+                  "MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true",
+                  after]
+        def check(new):
+            guest.validate_kernel_offers_serial(records[:7]+new+records[7:],exact_active=True)
+        check(inserted)
+        for wrong in (dict(right,framebuffer=481),dict(right,refresh_millihz=74993),dict(right,crtc=35)):
+            with self.assertRaises(ValueError):
+                check(inserted[:1]+[prefix+json.dumps(dict(live,right=wrong))]+inserted[2:])
+        with self.assertRaises(ValueError):
+            check([line for line in inserted if "outputs=2 verified=2" not in line])
+        with self.assertRaises(ValueError):
+            check(inserted[:-1])

@@ -1543,6 +1543,21 @@ pub fn run_qemu_multi_shm_worker(
         std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
+    match std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>{},
+        Ok("YES_DISPOSABLE_QEMU") if bootstrap.as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            retirement.is_none() && retained_sleep.is_none() &&
+            std::env::args_os().nth(1).is_some_and(|arg|arg=="--experimental-wayland-seat") &&
+            ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+             "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW","MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT",
+             "MELANIA_NATIVE_VM_DUAL_MODE_TIMEOUT","MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH"]
+                .iter().all(|key|std::env::var_os(key).is_none())=>{
+            return crate::native_atomic_output_test::with_qemu_exact_right_dmt_startup(
+                &card,&mut seat_guard,|guard|run_active_multi_shm(
+                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,guard));
+        },
+        _=>return Err("exact right DMT startup requires isolated non-preview QEMU bootstrap".into()),
+    }
     match bootstrap.as_deref() {
         Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{

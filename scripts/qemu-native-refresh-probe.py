@@ -192,9 +192,11 @@ def select_right(modes, current, expected):
         raise ValueError("Virtual-2 74993 mHz label is ambiguous or has different raw clock/blanking")
     return dict(result=result, offered=by_rate)
 
-def scan_dual(edid=False):
+def scan_dual(edid=False, *, exact_active=False):
     if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
         raise ValueError("explicit stock dual-head inventory opt-in required")
+    if exact_active and os.environ.get(OFFERS_OPT_IN)!="YES_DISPOSABLE_QEMU":
+        raise ValueError("explicit kernel-offers active scope required")
     left, dev = guest_connector(1)
     right, right_dev = guest_connector(2)
     if dev != right_dev or left == right:
@@ -208,12 +210,16 @@ def scan_dual(edid=False):
             return read(fd, left, 74994, dimensions=(1280, 800), select_rows=select_left)
         def edid_rows(modes,current,_):
             rows=select_right(modes,current,timing(current))
+            if exact_active:
+                validate_kernel_offers(rows["offered"],True)
+                if timing(current)!=60004:
+                    raise ValueError("actual right KMS startup is not the exact DMT origin")
             if rows["result"]!="eligible_exact_pair":
                 raise ValueError("QEMU right EDID did not produce both actual offered kernel mode rows")
             return rows
 
         def right_row():
-            return read(fd, right, 60004, output_number=2, select_rows=edid_rows if edid else select_right)
+            return read(fd, right, 60004, output_number=2, select_rows=edid_rows if edid or exact_active else select_right)
 
         # Interleave two independent snapshots across the same device.
         first = (left_row(), right_row())
@@ -395,7 +401,7 @@ def edid_ownership_boundary(stage, *, kernel_offers=False):
     return result
 
 
-def validate_kernel_offers_serial(lines):
+def validate_kernel_offers_serial(lines, *, exact_active=False):
     order=[]
     boundary=None
     prefix="MELANIA_QEMU_KERNEL_OFFERS_"
@@ -417,7 +423,7 @@ def validate_kernel_offers_serial(lines):
             if offers is not None:
                 raise ValueError(f"{stage} was not the unowned disconnected fence")
         else:
-            validate_kernel_offers({int(rate):rows for rate,rows in offers.items()},stage=="CHANGED")
+            validate_kernel_offers({int(rate):rows for rate,rows in offers.items()},stage in ("CHANGED","AFTER_WORKER"))
         if boundary is None:
             boundary=sample
         if sample!=boundary:
@@ -439,6 +445,26 @@ def validate_kernel_offers_serial(lines):
     marker("MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true")
     phase("NOTIFIED")
     phase("CHANGED")
+    if exact_active:
+        marker("MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true")
+        prefix_active="MELANIA_QEMU_NATIVE_DUAL_REFRESH_CAPABILITY="
+        live=json.loads(only(lambda line:line.startswith(prefix_active))[len(prefix_active):])
+        ref=boundary["left"]
+        left,right=live["left"],live["right"]
+        for key in ("connector","encoder","crtc","refresh_millihz","rows"):
+            if left[key]!=ref[key]:
+                raise ValueError("original left timing and route changed at the live active witness")
+        if (live["device"]!=boundary["device"] or right["connector"]!=boundary["right"] or
+                right["refresh_millihz"]!=60004 or right["rows"]["result"]!="eligible_exact_pair" or
+                any(left[key]==right[key] or min(left[key],right[key])<=0
+                    for key in ("connector","encoder","crtc","framebuffer"))):
+            raise ValueError("both actual fronts and exact 60004 startup were not observed")
+        validate_kernel_offers({int(rate):rows for rate,rows in right["rows"]["offered"].items()},True)
+        # Server log is emitted after process teardown, not a serial wall-clock
+        # report of the actual boot moment. The guest gates the live witness on it.
+        marker("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2")
+        marker("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true")
+        phase("AFTER_WORKER")
     phase("RESET_ARMED")
     marker("MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RESET=true")
     marker("MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_RESET_HOTPLUG=true")
@@ -446,11 +472,14 @@ def validate_kernel_offers_serial(lines):
     phase("FINAL")
     marker(prefix+"INVENTORY_COMPLETE=true")
     marker("MELANIA_QEMU_NATIVE_GUEST_EXIT=0")
-    if order!=sorted(set(order)) or any(
-            line.startswith(("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_", "MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=",
-                             "MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256="))
-            for line in lines):
-        raise ValueError("kernel-offers inventory is not an ordered read-only pre-worker proof")
+    forbidden=("MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256=",
+               "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_SELECTION",
+               "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_REQUEST_ACCEPTED",
+               "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS")
+    if not exact_active:
+        forbidden+=("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_", "MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=")
+    if order!=sorted(set(order)) or any(line.startswith(forbidden) for line in lines):
+        raise ValueError("kernel-offers inventory has unexpected ordering or a forbidden action")
 
 
 def main():
@@ -465,13 +494,16 @@ def main():
     action.add_argument("--wait-right-kernel-reset", metavar="LEFT_SHA256")
     action.add_argument("--kernel-offers-boundary", choices=("closed","stock","changed"))
     action.add_argument("--kernel-offers-serial", type=Path)
+    action.add_argument("--dual-secondary-exact-active", action="store_true")
+    action.add_argument("--kernel-offers-active-serial", type=Path)
     args = parser.parse_args()
-    if args.kernel_offers_serial:
+    if args.kernel_offers_serial or args.kernel_offers_active_serial:
         try:
-            validate_kernel_offers_serial(args.kernel_offers_serial.read_text().splitlines())
+            serial=args.kernel_offers_serial or args.kernel_offers_active_serial
+            validate_kernel_offers_serial(serial.read_text().splitlines(),exact_active=bool(args.kernel_offers_active_serial))
         except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
             parser.exit(1,f"QEMU kernel-offers serial proof refused: {err}\n")
-        print("MELANIA_QEMU_KERNEL_OFFERS_STOCK_CHANGED_RESTORED=true")
+        print("MELANIA_QEMU_KERNEL_OFFERS_"+("EXACT_DMT_BOOT_RESTORED" if args.kernel_offers_active_serial else "STOCK_CHANGED_RESTORED")+"=true")
         return
     if args.kernel_offers_boundary:
         stage=args.kernel_offers_boundary
@@ -503,9 +535,9 @@ def main():
         except (OSError,ValueError) as err:
             parser.exit(1,f"QEMU Virtual-2 EDID preflight failed: {err}\n")
         return
-    if args.dual_secondary_capability or args.dual_secondary_edid_capability:
+    if args.dual_secondary_capability or args.dual_secondary_edid_capability or args.dual_secondary_exact_active:
         try:
-            proof=scan_dual(args.dual_secondary_edid_capability)
+            proof=scan_dual(args.dual_secondary_edid_capability,exact_active=args.dual_secondary_exact_active)
         except (OSError,ValueError) as err:
             parser.exit(1,f"QEMU dual refresh capability refused: {err}\n")
         print("MELANIA_QEMU_NATIVE_DUAL_REFRESH_CAPABILITY=" + json.dumps(proof,sort_keys=True))

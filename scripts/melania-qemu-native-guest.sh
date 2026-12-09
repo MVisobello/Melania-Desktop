@@ -2040,6 +2040,11 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'unknown_display_selection_fixture_head'
   fi
   local -a server_environment=() client_environment=()
+  if [[ "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "$inventory" == YES_DISPOSABLE_QEMU && "${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}" == YES_DISPOSABLE_QEMU ]] ||
+      fatal 'exact_right_startup_requires_kernel_offers_inventory'
+    server_environment+=(MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT=YES_DISPOSABLE_QEMU)
+  fi
   if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH=YES_DISPOSABLE_QEMU)
     if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
@@ -2190,6 +2195,8 @@ run_native_xdg_multihead_shm_probe() (
     local inspect_mode=--dual-secondary-capability
     if [[ "${MELANIA_QEMU_DUAL_REFRESH_EDID:-}" == YES_DISPOSABLE_QEMU ]]; then
       inspect_mode=--dual-secondary-edid-capability
+    elif [[ "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU ]]; then
+      inspect_mode=--dual-secondary-exact-active
     fi
     MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
       MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
@@ -2999,6 +3006,13 @@ run_dual_output_probe() (
     kernel_offers_sample NOTIFIED closed
     printf '%s\n' on > "$second/status" || fatal 'kernel_offers_changed_reprobe_failed'
     kernel_offers_sample CHANGED changed
+    case "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" in
+      YES_DISPOSABLE_QEMU)
+        run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+        kernel_offers_sample AFTER_WORKER changed ;;
+      '') ;;
+      *) fatal 'invalid_explicit_dual_refresh_active_scope' ;;
+    esac
     printf '%s\n' off > "$second/status" || fatal 'kernel_offers_reset_force_off_failed'
     kernel_offers_sample RESET_ARMED closed
     kernel_offers_probe 12s --wait-right-kernel-reset "$left_hash" ||

@@ -1389,11 +1389,93 @@ pub(crate) fn present_updated_preview_heads(
 /// Give the disposable two-scanout virtio guest an active second CRTC.
 /// Never used by a login path. The QEMU CLI supplies its verified libseat
 /// epoch, and the caller pins this fixture until the test has rolled back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExactVirtualTiming {
+    clock: u32,
+    size: (u16,u16),
+    hsync: (u16,u16,u16),
+    vsync: (u16,u16,u16),
+    flags: u32,
+    hskew: u16,
+    vscan: u16,
+}
+
+impl From<Mode> for ExactVirtualTiming {
+    fn from(mode:Mode)->Self {
+        let raw:drm_ffi::drm_mode_modeinfo=mode.into();
+        Self {clock:mode.clock(),size:mode.size(),hsync:mode.hsync(),vsync:mode.vsync(),
+            flags:raw.flags,hskew:mode.hskew(),vscan:mode.vscan()}
+    }
+}
+const VIRTUAL_DMT_60004:ExactVirtualTiming=ExactVirtualTiming {
+    clock:65000,size:(1024,768),hsync:(1048,1184,1344),vsync:(771,777,806),flags:10,hskew:0,vscan:0,
+};
+const VIRTUAL_QEMU_74993:ExactVirtualTiming=ExactVirtualTiming {
+    clock:82290,size:(1024,768),hsync:(1280,1310,1382),vsync:(771,774,794),flags:10,hskew:0,vscan:0,
+};
+
+fn select_exact_virtual_dmt(modes:&[Mode])->Result<Mode,&'static str>{
+    let mut origin=None;
+    let mut alternate=false;
+    for &mode in modes.iter().filter(|mode|mode.size()==(1024,768)) {
+        match ExactVirtualTiming::from(mode) {
+            VIRTUAL_DMT_60004 if origin.is_none()=>origin=Some(mode),
+            VIRTUAL_QEMU_74993 if !alternate=>alternate=true,
+            _=>return Err("unexpected or duplicate exact Virtual-2 startup timing"),
+        }
+    }
+    origin.filter(|_|alternate).ok_or("both exact Virtual-2 startup timings are required")
+}
+
+#[cfg(test)]
+#[test]
+fn exact_virtual_startup_selects_only_unique_dmt_and_full_alternate() {
+    fn raw(t:ExactVirtualTiming)->drm_ffi::drm_mode_modeinfo{
+        drm_ffi::drm_mode_modeinfo {
+            clock:t.clock,hdisplay:t.size.0,vdisplay:t.size.1,hskew:t.hskew,vscan:t.vscan,flags:t.flags,
+            hsync_start:t.hsync.0,hsync_end:t.hsync.1,htotal:t.hsync.2,
+            vsync_start:t.vsync.0,vsync_end:t.vsync.1,vtotal:t.vsync.2,..Default::default()
+        }
+    }
+    let origin:Mode=raw(VIRTUAL_DMT_60004).into();
+    let alternate:Mode=raw(VIRTUAL_QEMU_74993).into();
+    for pair in [[alternate,origin],[origin,alternate]] {
+        assert_eq!(select_exact_virtual_dmt(&pair),Ok(origin));
+    }
+    let mut stale=raw(VIRTUAL_QEMU_74993);
+    stale.hsync_end+=1;
+    assert!(select_exact_virtual_dmt(&[origin,stale.into()]).is_err());
+    let mut wrong_flags=raw(VIRTUAL_DMT_60004);
+    wrong_flags.flags|=1<<31;
+    assert!(select_exact_virtual_dmt(&[wrong_flags.into(),alternate]).is_err());
+    assert!(select_exact_virtual_dmt(&[origin]).is_err());
+    assert!(select_exact_virtual_dmt(&[origin,alternate,origin]).is_err());
+}
+
 pub fn with_qemu_secondary_output(
     card:&DrmDeviceFd,
     guard:&mut dyn FnMut()->Result<(),String>,
     observe_active_disconnect:bool,
     retain_across_disconnect:bool,
+    run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    with_qemu_secondary_output_inner(card,guard,observe_active_disconnect,retain_across_disconnect,false,run)
+}
+
+// Invoked only by the already DMI + dedicated-VT gated SHM bootstrap worker.
+pub(crate) fn with_qemu_exact_right_dmt_startup(
+    card:&DrmDeviceFd,guard:&mut dyn FnMut()->Result<(),String>,
+    run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    with_qemu_secondary_output_inner(card,guard,false,false,true,run)
+}
+
+fn with_qemu_secondary_output_inner(
+    card:&DrmDeviceFd,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    observe_active_disconnect:bool,
+    retain_across_disconnect:bool,
+    exact_right_dmt:bool,
     run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use smithay::backend::{
@@ -1443,9 +1525,19 @@ pub fn with_qemu_secondary_output(
     let [encoder]=encoders.as_slice() else {
         return Err("dual virtio fixture needs one unclaimed encoder for Virtual-2".into());
     };
-    let mode=*info.modes().iter().find(|mode|
-        mode.size()==(1024,768) && crate::outputs::exact_mode_key(mode).is_some())
-        .ok_or("Virtual-2 did not advertise exact 1024x768 timing")?;
+    let mode=if exact_right_dmt {
+        let primary=card.get_connector(first.connector,false)?;
+        if primary.interface_id()!=1 || (first.width,first.height)!=(1280,800) ||
+            original_modes.as_slice().first().and_then(|timing|crate::outputs::exact_mode_key(&timing.mode))
+                .is_none_or(|key|key.refresh_millihz!=74994) {
+            return Err("exact right startup requires original Virtual-1 scanout".into());
+        }
+        select_exact_virtual_dmt(info.modes())?
+    } else {
+        *info.modes().iter().find(|mode|
+            mode.size()==(1024,768) && crate::outputs::exact_mode_key(mode).is_some())
+            .ok_or("Virtual-2 did not advertise exact 1024x768 timing")?
+    };
     let planes=card.plane_handles()?;
     if planes.is_empty() || planes.len()>MAX_PLANES {
         return Err("dual virtio fixture invalid plane inventory".into());
@@ -1524,6 +1616,9 @@ pub fn with_qemu_secondary_output(
         native_output_topology::verify_unchanged_scanout_epoch(&original,&original_modes,&primaries,&primary_modes)?;
         let crtc=card.get_crtc(second)?;
         let conn=card.get_connector(secondary,false)?;
+        if exact_right_dmt && select_exact_virtual_dmt(conn.modes())?!=mode {
+            return Err("exact Virtual-2 timing catalogue changed under the boot lease".into());
+        }
         if installed {
             if observed.active.len()!=2 || conn.state()!=connector::State::Connected ||
                 conn.current_encoder()!=Some(*encoder) || crtc.mode()!=Some(mode) ||
