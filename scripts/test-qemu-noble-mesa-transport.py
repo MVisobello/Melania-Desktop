@@ -44,7 +44,7 @@ class Transport(unittest.TestCase):
             with patch.object(LOAD["subprocess"], "run", fake_run):
                 LOAD["fetch"](dest, ["https://snapshot.ubuntu.com/first",
                                      "https://snapshot.ubuntu.com/second"],
-                              len(payload), digest, len(payload), quick=True)
+                              len(payload), digest, len(payload), quick=True, budget=LOAD["StageBudget"]())
             self.assertEqual(dest.read_bytes(), payload)
             self.assertFalse(dest.with_suffix(dest.suffix+".part").exists())
             rows = [json.loads(row) for row in buf.getvalue().splitlines()]
@@ -57,8 +57,58 @@ class Transport(unittest.TestCase):
             with patch.object(LOAD["subprocess"], "run",
                               return_value=subprocess.CompletedProcess([], 22, "404", "")):
                 with self.assertRaises(SystemExit):
-                    LOAD["fetch"](target, ["https://snapshot.ubuntu.com/first"], 32, "0"*64, quick=True)
+                    LOAD["fetch"](target, ["https://snapshot.ubuntu.com/first"], 32, "0"*64,
+                                  quick=True, budget=LOAD["StageBudget"]())
             self.assertFalse(target.exists())
+
+
+    def test_pinned_index_gets_size_aware_budget_but_big_packages_are_capped(self):
+        for size,want in [(126125,30),(1397344,58),(1143768,50),(30574382,180)]:
+            self.assertEqual(LOAD["transfer_seconds"](size), want)
+        self.assertEqual(LOAD["ACQUISITION_SECONDS"], 600)
+        self.assertEqual(LOAD["WORKERS"], 8)
+
+    def test_partial_http_200_timeout_only_allows_fresh_attempt(self):
+        buf = io.StringIO()
+        data = b"whole signed payload"
+        calls = []
+        digest = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(buf):
+            dest = Path(work)/"noble-updates.main.xz"
+            def fake_run(args, **kw):
+                staging = Path(args[-1])
+                self.assertFalse(staging.exists(), "must not resume a partial record")
+                self.assertNotIn("-C", args)
+                calls.append(args)
+                if len(calls) == 1:
+                    staging.write_bytes(data[:-1])
+                    return subprocess.CompletedProcess(args, 28, "200", "")
+                staging.write_bytes(data)
+                return subprocess.CompletedProcess(args, 0, "200", "")
+            with patch.object(LOAD["subprocess"], "run", fake_run):
+                LOAD["fetch"](dest, ["https://snapshot.ubuntu.com/one"], len(data), digest, len(data),
+                              quick=True, budget=LOAD["StageBudget"]())
+            self.assertEqual(dest.read_bytes(), data)
+        self.assertEqual([json.loads(r)["status"] for r in buf.getvalue().splitlines()], ["transport","exact-bytes"])
+
+    def test_two_resources_share_remaining_time_and_cannot_overrun_stage(self):
+        now = [0.0]
+        budget = LOAD["StageBudget"](10, clock=lambda: now[0])
+        calls = []
+        def fake_run(args, **kw):
+            calls.append(kw["timeout"])
+            now[0] += 6
+            return subprocess.CompletedProcess(args, 22, "404", "")
+        with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
+            target = Path(work)/"index.xz"
+            with patch.object(LOAD["subprocess"], "run", fake_run):
+                with self.assertRaises(SystemExit):
+                    LOAD["fetch"](target, ["https://snapshot.ubuntu.com/one"], 13, "0"*64, budget=budget)
+                with self.assertRaises(LOAD["AcquisitionExpired"]):
+                    LOAD["fetch"](target, ["https://snapshot.ubuntu.com/two"], 13, "0"*64, budget=budget)
+                with self.assertRaises(LOAD["AcquisitionExpired"]):
+                    LOAD["fetch"](target, ["https://snapshot.ubuntu.com/three"], 13, "0"*64, budget=budget)
+        self.assertEqual(calls, [10,4])
 
 
 if __name__ == "__main__":

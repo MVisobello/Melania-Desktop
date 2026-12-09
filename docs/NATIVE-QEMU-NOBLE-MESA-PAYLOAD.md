@@ -75,3 +75,34 @@ the guest. Any guest loader error stops before the guarded driver detach.
 The second KMS/independent QMP capture deadlines are unchanged; only the outer
 guest command reserves bounded time for offline extraction before custody.
 No workflow was created/updated, and no new VM was started in this patch.
+
+## Historical source transfer bounds
+
+The transport retry proved the signed updates Release itself and saw HTTP
+200 for the exact 1,397,344-byte updates index, but curl's 22-second cutoff
+discarded a 1,374,469-byte transfer. The local acquisition-only replacement
+sizes its time budget from the exact observed metadata length or package
+size signed by the fixed Release/index chain. The unchanged historical
+SHA256, signer, suite/arches, ABI/closure and deterministic tar checks still
+control all acceptance.
+
+- Predict a conservative 32 KiB/s with 15 seconds startup allowance, at
+  least 30s and at most 180s per attempt. Expect 58s for the updates index
+  and 50s for security; normal transfers return sooner. A transport timeout
+  with HTTP 200 may retry from byte zero only. No ranges or partial content
+  are resumed, passed forward or used to create/arm a guest.
+- One 600-second monotonic budget is shared by all official URL attempts,
+  signature/index verification and at most eight package workers.
+  A process timer also covers local cryptography and parsing. Each
+  subprocess shares the smaller remaining budget, so per-file retry sums
+  cannot extend the stage. Preserve expected size, actual bytes, timeout,
+  remaining time, HTTP/exit and the public attempted source in the report.
+- The existing workflow's outer fetch watchdog is 18 minutes, leaving
+  an 8-minute safety margin versus this stage's own ten-minute limit.
+  Conservatively adding 3m whole-ABI preflight, 4m separate read-only boot
+  file checksum appliance, 4m target runner boot extraction and 21m
+  target VM pin gives 42m, leaving 5m of the 47m job for setup and other
+  host proof; image download and setup have their own bounds and can
+  exhaust that margin, in which case the job cap must fail, not relax
+  any guest protections. The common path is much shorter. No QEMU or
+  hosted retry was run for this code change.

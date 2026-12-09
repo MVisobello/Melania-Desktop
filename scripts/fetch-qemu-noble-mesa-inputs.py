@@ -2,9 +2,12 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 from pathlib import Path
 import runpy
+import signal
 import subprocess
+import time
 from urllib.parse import quote, unquote, urlsplit
 
 C = runpy.run_path(str(Path(__file__).with_name("check-qemu-noble-mesa-payload.py")))
@@ -13,8 +16,45 @@ BASE = "https://archive.ubuntu.com/ubuntu"
 SNAPSHOT = "https://snapshot.ubuntu.com/ubuntu/20261017T000000Z"
 MAX_PACKAGE = 32 * 1024 * 1024
 LOCK_HASH = "54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7"
-TRANSPORT_HASH = "dc7fa26ded4d18d232738f11add680abae01765cb568413f977ae3582561cf24"
+TRANSPORT_HASH = "eba9520a6934c5fc3f687e81175f6c26a5fc85885e190ff8993d5444504effca"
 
+
+
+ACQUISITION_SECONDS = 600
+MIN_TRANSFER_SECONDS = 30
+MAX_TRANSFER_SECONDS = 180
+PINNED_GUEST_MANIFEST_SIZE = 21275
+BYTES_PER_SECOND_RESERVE = 32 * 1024
+WORKERS = 8
+
+
+class AcquisitionExpired(SystemExit):
+    pass
+
+
+class StageBudget:
+    """One immutable monotonic budget shared by the sequential and worker lanes."""
+    def __init__(self, seconds=ACQUISITION_SECONDS, clock=time.monotonic):
+        self.clock = clock
+        self.deadline = clock() + seconds
+
+    def left(self):
+        return max(0.0, self.deadline - self.clock())
+
+    def check(self):
+        if self.left() < 0.1:
+            raise AcquisitionExpired("shared authenticated acquisition deadline reached")
+
+
+def transfer_seconds(pinned_bytes):
+    # This is a conservative budget estimate, not a min-speed acceptance
+    # rule. Signed SHA and exact bytes still determine acceptance.
+    return min(MAX_TRANSFER_SECONDS, max(MIN_TRANSFER_SECONDS,
+               15 + math.ceil(pinned_bytes / BYTES_PER_SECOND_RESERVE)))
+
+
+def stage_alarm(signum, frame):
+    raise AcquisitionExpired(f"shared {ACQUISITION_SECONDS}s acquisition deadline reached before target")
 
 
 def official_url(url, hosts):
@@ -49,6 +89,9 @@ def checked_routes(plan, transport):
         rows = transport["metadata"][pocket]
         for kind in ("release", "index"):
             options = rows[kind]
+            size = rows["sizes"][kind]
+            C["need"](type(size) is int and 0 < size <= (2 if kind == "release" else 16)*1024*1024,
+                      "invalid pinned historical transport size")
             C["need"](0 < len(options) <= 4 and len(set(options)) == len(options), "unbounded metadata routes")
             for url in options:
                 C["need"](official_url(url, {"snapshot.ubuntu.com", "archive.ubuntu.com"}),
@@ -68,20 +111,27 @@ def checked_routes(plan, transport):
     return transport
 
 
-def fetch(out, origins, cap, digest=None, size=None, quick=False):
+def fetch(out, origins, cap, digest=None, size=None, quick=False, *, budget):
     temporary = out.with_suffix(out.suffix + ".part")
-    limit = 22 if quick else 115
+    limit = transfer_seconds(size if size is not None else cap)
     # Public inputs only. Log flight status for every bounded candidate,
     # including byte-identical-status failures; never log auth or signed URLs.
     for url in dict.fromkeys(origins):
         for attempt in range(1, 3 if quick else 2):
             temporary.unlink(missing_ok=True)
+            left = budget.left()
+            if left < 0.1:
+                print(json.dumps({"file":out.name, "url":url, "attempt":attempt,
+                                  "status":"global-deadline-before-transfer"}), flush=True)
+                budget.check()
+            effective = min(limit, left)
             try:
                 r = subprocess.run(
                     ["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
-                     "--connect-timeout", "8", "--max-time", str(limit),
+                     "--connect-timeout", "{:.3f}".format(min(8.0, effective)),
+                     "--max-time", "{:.3f}".format(effective),
                      "--max-filesize", str(cap), "--write-out", "%{http_code}", url, "-o", str(temporary)],
-                    timeout=limit + 3, capture_output=True, text=True)
+                    timeout=min(left, effective + 2), capture_output=True, text=True)
                 http = r.stdout.strip()[-3:]
                 rc = r.returncode
             except subprocess.TimeoutExpired:
@@ -92,13 +142,20 @@ def fetch(out, origins, cap, digest=None, size=None, quick=False):
             verdict = ("exact-bytes" if exact and digest else "structure-pending-signature" if exact else
                        "transport" if rc != 0 else "wrong-digest-or-length")
             print(json.dumps({"file":out.name, "url":url, "attempt":attempt, "http":http,
-                              "curl_exit":rc, "bytes":length, "status":verdict}), flush=True)
+                              "curl_exit":rc, "bytes":length, "expected_bytes":size,
+                              "timeout_s":round(effective,3), "budget_before_s":round(left,3),
+                              "status":verdict}), flush=True)
             if exact:
+                budget.check()
                 temporary.rename(out)
                 return
             temporary.unlink(missing_ok=True)
-            if rc == 0 or http not in ("000", "500", "502", "503", "504"):
+            # A receive timeout with HTTP 200 is still a failed transfer.
+            # Retry a bounded candidate only from zero: never use partial data.
+            transient = rc in (28, 124) or (rc != 0 and http in ("000", "500", "502", "503", "504"))
+            if not transient:
                 break
+    budget.check()
     raise SystemExit(f"exact bounded artifact unavailable: {out.name}")
 
 
@@ -108,6 +165,9 @@ def main():
     parser.add_argument("--new-inputs", type=Path, required=True)
     parser.add_argument("--transport", type=Path, required=True)
     a = parser.parse_args()
+    budget = StageBudget()
+    signal.signal(signal.SIGALRM, stage_alarm)
+    signal.setitimer(signal.ITIMER_REAL, ACQUISITION_SECONDS)
     C["need"](C["sha"](a.plan) == LOCK_HASH, "unexpected Mesa lock")
     plan = json.loads(a.plan.read_text())
     C["need"](C["sha"](a.transport) == TRANSPORT_HASH, "unexpected public transport plan")
@@ -118,7 +178,7 @@ def main():
         (out/name).mkdir(mode=0o700)
     for name, fpr in (("ubuntu-archive-2018", C["KEY"]), ("ubuntu-cloud-image", C["CLOUD_KEY"])):
         armored = out / (name + ".asc")
-        fetch(armored, [f"https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x{fpr}"], 65536, quick=True)
+        fetch(armored, [f"https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x{fpr}"], 65536, quick=True, budget=budget)
         subprocess.run(["gpg", "--no-options", "--batch", "--homedir", str(out/"gpg-home"),
                         "--dearmor", "--output", str(out/(name + ".gpg")), str(armored)],
                        check=True, timeout=30)
@@ -127,15 +187,22 @@ def main():
         ("noble-image-SHA256SUMS", "SHA256SUMS", None),
         ("noble-image-SHA256SUMS.gpg", "SHA256SUMS.gpg", None),
     ):
-        fetch(out/ready, [f"{IMAGE}/{remote}"], 65536, digest, quick=True)
+        fetch(out/ready, [f"{IMAGE}/{remote}"], 65536, digest,
+              PINNED_GUEST_MANIFEST_SIZE if ready == "noble.manifest" else None,
+              quick=True, budget=budget)
+    budget.check()
     base = C["verify_cloud_manifest"](out, out/"ubuntu-cloud-image.gpg", out/"gpg-home")
     rows = {}
     for pocket, p in plan["metadata"].items():
         route = approved["metadata"][pocket]
+        budget.check()
         fetch(out/(pocket + ".InRelease"), route["release"],
-              2 * 1024 * 1024, p["release_sha256"], quick=True)
+              route["sizes"]["release"], p["release_sha256"], route["sizes"]["release"],
+              quick=True, budget=budget)
         fetch(out/(pocket + ".main.xz"), route["index"],
-              16 * 1024 * 1024, p["index_sha256"], quick=True)
+              route["sizes"]["index"], p["index_sha256"], route["sizes"]["index"],
+              quick=True, budget=budget)
+        budget.check()
         rows[pocket] = {(r["Package"], r["Version"], r["Architecture"], r.get("Filename")): r
                         for r in C["signed_index"](out, pocket, out/"ubuntu-archive-2018.gpg",
                                                    out/"gpg-home", p)}
@@ -155,11 +222,13 @@ def main():
         fetch(out/folder/name_only,
               [audited["exact_url"], f"{BASE}/{encoded}", launchpad + quote(name_only, safe="~"),
                f"{SNAPSHOT}/{encoded}"],
-              signed_size, pin["sha256"], signed_size)
+              signed_size, pin["sha256"], signed_size, budget=budget)
         print(f"Verified package bytes: {name} {version}", flush=True)
     tasks = [(pin, "debs") for pin in plan["packages"]] + [(pin, "base-debs") for pin in plan["base_abi_packages"]]
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         list(pool.map(deb, tasks))
+    budget.check()
+    signal.setitimer(signal.ITIMER_REAL, 0)
     print(f"Complete authenticated acquisition: {len(tasks)} fixed files", flush=True)
 
 
