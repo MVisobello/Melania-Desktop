@@ -2204,6 +2204,12 @@ run_native_xdg_multihead_shm_probe() (
       client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_PREVIEW=YES_DISPOSABLE_QEMU)
     fi
   fi
+  # Only this exact unscaled GTK half-turn revert/rearm startup gets the
+  # existing longer QEMU mailbox bucket, not Keep, portrait, or detach.
+  if [[ "$driver:$side:$late:$manual:$mixed:$portrait:$rotated:$unplug:$survivor:$bound_absolute:$black_boot:$idle:$translated" == gtk:half-turn:REARM_AFTER_REVERT:1:0:no:no:no:no:no:no:no:no ]]; then
+    server_environment+=(MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=gtk-half-turn-revert
+      MELANIA_NATIVE_QEMU_GTK_HALF_TURN_REVERT_STARTUP=YES_DISPOSABLE_QEMU)
+  fi
   if [[ "$translated" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=translated-preview-revert

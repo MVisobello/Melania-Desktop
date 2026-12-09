@@ -6910,6 +6910,38 @@ fn exact_qemu_startup_diagnostic(
     }
 }
 
+// The plain GTK 180-degree revert/rearm launcher is not the mixed-density
+// Keep fixture. Its witness flags are consumed only for this boot mailbox.
+const GTK_PLAIN_HALF_TURN_REVERT_STARTUP_REQUIRED: [&str; 7] = [
+    "MELANIA_NATIVE_QEMU_GTK_HALF_TURN_REVERT_STARTUP",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+    "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+];
+const GTK_PLAIN_HALF_TURN_REVERT_STARTUP_EXTRA_FORBIDDEN: [&str; 4] = [
+    "MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH",
+    "MELANIA_NATIVE_QEMU_GTK_KEEP_FOLLOWUP_STARTUP",
+    "MELANIA_NATIVE_QEMU_GTK_SECONDARY_STARTUP",
+    "MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT",
+];
+
+fn exact_gtk_plain_half_turn_revert_startup(
+    label: Option<&str>,
+    unprotected: bool,
+    enabled: impl Fn(&str) -> bool,
+    absent: impl Fn(&str) -> bool,
+) -> bool {
+    label == Some("gtk-half-turn-revert")
+        && unprotected
+        && GTK_PLAIN_HALF_TURN_REVERT_STARTUP_REQUIRED.into_iter().all(enabled)
+        && TRANSLATED_STARTUP_FORBIDDEN.into_iter()
+            .chain(GTK_PLAIN_HALF_TURN_REVERT_STARTUP_EXTRA_FORBIDDEN)
+            .all(absent)
+}
+
 fn qemu_startup_budget(extended:bool,fresh:bool)->Duration {
     Duration::from_secs(if fresh {32} else if extended {16} else {8})
 }
@@ -6969,6 +7001,28 @@ mod qemu_startup_mailbox_tests {
             assert!(!exact_qemu_startup_diagnostic(label,false,true,|flag|all(flag)&&flag!=removed));
         }
     }
+    #[test]
+    fn plain_gtk_half_turn_revert_matches_only_exact_unscaled_launcher() {
+        let label = Some("gtk-half-turn-revert");
+        let all = |flag: &str| GTK_PLAIN_HALF_TURN_REVERT_STARTUP_REQUIRED.contains(&flag);
+        let hit = exact_gtk_plain_half_turn_revert_startup(label, true, all, |_| true);
+        assert!(hit);
+        assert_eq!(qemu_startup_budget(hit, false), Duration::from_secs(16));
+        for unrelated in [None, Some("gtk-half-turn-revert-extra"), Some("gtk-half-turn-mixed-keep")] {
+            let denied = exact_gtk_plain_half_turn_revert_startup(unrelated, true, all, |_| true);
+            assert!(!denied);
+            assert_eq!(qemu_startup_budget(denied, false), Duration::from_secs(8));
+        }
+        assert!(!exact_gtk_plain_half_turn_revert_startup(label, false, all, |_| true));
+        for missing in GTK_PLAIN_HALF_TURN_REVERT_STARTUP_REQUIRED {
+            assert!(!exact_gtk_plain_half_turn_revert_startup(label, true, |flag| all(flag) && flag != missing, |_| true));
+        }
+        for incompatible in TRANSLATED_STARTUP_FORBIDDEN.into_iter()
+            .chain(GTK_PLAIN_HALF_TURN_REVERT_STARTUP_EXTRA_FORBIDDEN) {
+            assert!(!exact_gtk_plain_half_turn_revert_startup(label, true, all, |flag| flag != incompatible));
+        }
+    }
+
     #[test]
     fn late_ready_stays_terminal_and_cleanup_error_is_reported() {
         let (sender,receiver)=std::sync::mpsc::sync_channel(1);
@@ -7032,13 +7086,19 @@ fn stage_embedded_multi_shm(
     let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
     let (mode_tx,mode_rx)=std::sync::mpsc::sync_channel(1);
+    let gtk_plain_revert_startup=exact_gtk_plain_half_turn_revert_startup(
+        std::env::var("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC").ok().as_deref(),
+        retirement.is_none() && retained_sleep.is_none(),
+        |flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"),
+        |flag|std::env::var_os(flag).is_none(),
+    );
     let diagnostic=exact_qemu_startup_diagnostic(
         std::env::var("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC").ok().as_deref(),
         retirement.is_some() && retained_sleep.is_some(),
         retirement.is_none() && retained_sleep.is_none() &&
             TRANSLATED_STARTUP_FORBIDDEN.into_iter().all(|flag|std::env::var_os(flag).is_none()),
         |flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"),
-    );
+    ) || gtk_plain_revert_startup;
     let startup_clock=(diagnostic || slower_qemu_fresh_import).then(Instant::now);
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
