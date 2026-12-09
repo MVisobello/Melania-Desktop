@@ -5,6 +5,11 @@ use crate::native_output_dispatch::NativeMultiOutputFlips;
 use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
 use std::cell::Cell;
 
+// Compiled but with no runtime caller or dispatch/entry path.
+#[allow(dead_code)]
+#[path = "native_gbm_ordinary_prompt.rs"]
+mod prompt_prepare;
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct OrdinaryDualHead {
     pub head:u32,

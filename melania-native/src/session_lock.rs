@@ -81,6 +81,12 @@ impl<T:Copy+Eq> BlackoutCoverage<T>{
     pub fn complete(&self)->bool{
         !self.revoked&&self.outputs.iter().all(|e|e.2.is_none()&&e.3)
     }
+    /// Complete coverage for this exact route inventory, not merely a
+    /// previous unrelated complete blackout. Still not a KMS or lease proof.
+    pub(crate) fn complete_for(&self, routes:&[T])->bool {
+        self.complete() && self.outputs.len()==routes.len()
+            && self.outputs.iter().all(|entry|routes.iter().filter(|r|**r==entry.0).count()==1)
+    }
     /// Discard every pending receipt on hotplug, VT pause or failure.
     /// This instance cannot be re-armed. A fresh epoch must be acquired.
     pub fn revoke(&mut self){
@@ -104,6 +110,11 @@ mod tests {
         assert!(coverage.confirm_verified(a));assert!(!coverage.complete());
         assert!(!coverage.confirm_verified(a));
         assert!(coverage.confirm_verified(b));assert!(coverage.complete());
+        assert!(coverage.complete_for(&[2,1]));
+        assert!(!coverage.complete_for(&[1,3]));
+        assert!(!coverage.complete_for(&[1,1]));
+        assert!(!coverage.complete_for(&[1]));
+
         let repaint=coverage.queue(1,2).unwrap();
         assert!(!coverage.complete());assert!(!coverage.confirm_verified(a));
         assert!(coverage.confirm_verified(repaint));assert!(coverage.complete());
