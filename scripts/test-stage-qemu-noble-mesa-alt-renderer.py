@@ -92,6 +92,25 @@ class StageContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"wrong additive ELF body"):
                     S["inspect_prefix"](root,graph)
 
+    def test_exact_noble_seat_paths_do_not_fall_back_to_usr_bin(self):
+        with tempfile.TemporaryDirectory() as work:
+            prefix=Path(work)
+            wrong=prefix/"usr/bin/seatd"
+            wanted=prefix/"usr/sbin/seatd"
+            library=prefix/C["TRIPLE"]/"libseat.so.1"
+            for p in (wrong,wanted,library):
+                p.parent.mkdir(parents=True,exist_ok=True)
+            wrong.touch()
+            library.touch()
+            with self.assertRaises(FileNotFoundError):
+                S["seat_runtime_roles"](prefix)
+            wanted.symlink_to("../bin/seatd")
+            with self.assertRaisesRegex(ValueError,"unexpected exact Noble seat payload role"):
+                S["seat_runtime_roles"](prefix)
+            wanted.unlink()
+            wanted.touch()
+            self.assertEqual(S["seat_runtime_roles"](prefix),(wanted,library))
+
     def test_static_readelf_of_existing_program_never_executes_it(self):
         receipt=S["static_role"](Path("/usr/bin/true"),elf_program=True)
         self.assertIn("libc.so.6",receipt["needed"])

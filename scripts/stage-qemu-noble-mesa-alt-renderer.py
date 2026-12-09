@@ -132,6 +132,15 @@ def static_role(path, *, elf_program, soname=None):
     return {"sha256":C["sha"](path),**BC["dynamic"](raw)}
 
 
+def seat_runtime_roles(prefix):
+    daemon=prefix/"usr/sbin/seatd"
+    library=prefix/C["TRIPLE"]/"libseat.so.1"
+    NEED(C["confined"](prefix,"usr/sbin/seatd")==daemon and
+         C["confined"](prefix,f'{C["TRIPLE"]}/libseat.so.1')==library,
+         "unexpected exact Noble seat payload role")
+    return daemon,library
+
+
 def seat_and_helper(scratch, seat, helper):
     NEED(stat.S_ISREG(helper.lstat().st_mode) and helper.stat().st_size<=2*1024**2, "wrong isolated helper file")
     files=[]
@@ -141,8 +150,7 @@ def seat_and_helper(scratch, seat, helper):
         files.append(path)
     prefix=scratch/"seat"
     C["extract_archive_files"](files,prefix)
-    seatd=C["confined"](prefix,"usr/bin/seatd")
-    api=C["confined"](prefix,f'{C["TRIPLE"]}/libseat.so.1')
+    seatd,api=seat_runtime_roles(prefix)
     result={"renderer_helper":static_role(helper,elf_program=True),
             "seatd":static_role(seatd,elf_program=True),"libseat":static_role(api,elf_program=False,soname="libseat.so.1")}
     NEED(set(result["renderer_helper"]["needed"])=={"libdrm.so.2","libseat.so.1","libgbm.so.1","libEGL.so.1",

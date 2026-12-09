@@ -31,7 +31,9 @@ GBM DRI backend export and three exact DRI symbol aliases. LLVM's sole
 `$ORIGIN/../lib` route expands to the isolated `usr/lib/lib`, required
 absent with no dangling alias. The C helper and separately pinned Noble
 `seatd` and `libseat1` have their direct ELF interpreter/SONAME,
-`DT_NEEDED` and GNU version requests recorded independently. Any helper/seat
+`DT_NEEDED` and GNU version requests recorded independently. The pinned Noble archives supply exactly
+`usr/sbin/seatd` and `usr/lib/x86_64-linux-gnu/libseat.so.1`;
+no alternate executable path or ambient package is accepted. Any helper/seat
 need outside the established Mesa/base graph is distinctly reported; the
 result is never labeled an actual loader preflight. Existing .4 or
 single-black scripts/workflow are not modified.
