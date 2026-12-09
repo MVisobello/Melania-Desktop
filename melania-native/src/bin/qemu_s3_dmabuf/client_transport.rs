@@ -46,6 +46,10 @@ impl FixtureImage {
         Self::paint([211, 93, 167])
     }
 
+    pub(crate) fn for_pre_sleep_presentation() -> Result<Self> {
+        Self::paint([222, 143, 45])
+    }
+
     /// Build a different buffer to back the pre-suspend stale params.
     /// This does not submit a frame or register it on a later epoch.
     pub(crate) fn for_pre_sleep_stale_params() -> Result<Self> {

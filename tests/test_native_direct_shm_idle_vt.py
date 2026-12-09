@@ -11,9 +11,18 @@ class DirectRetainedShmIdleVt(unittest.TestCase):
         transition=bridge.split("PreparedVt::Armed if idle_vt_loss",1)[1].split("PreparedVt::IdleRevoked",1)[0]
         self.assertIn("state.direct_gpu_clients.is_idle()",transition)
         self.assertIn("state.direct_gpu_removal_queue.is_empty()",transition)
-        roles=bridge.split("fn vt_live_shm_roles(",1)[1].split("pub fn run()",1)[0]
+        ordinary, shared=bridge.split("fn vt_live_shm_roles(",1)[1].split(
+            "fn retained_sleep_or_vt_roles(",1)
+        # Ordinary VT reacquisition always uses native_gpu_root; the
+        # exact X11 sleep fixture's role predicate grants identity only.
+        self.assertIn("retained_sleep_or_vt_roles(state,count,direct,false)",ordinary)
+        roles=shared.split("fn wait_for_qemu_sleep_capture(",1)[0]
+        self.assertIn("state.known_window_surfaces.get(slot)",roles)
+        self.assertIn("surface.is_alive() && state.direct_gpu_slots.contains(&slot)",roles)
+        self.assertRegex(roles, r"if identity_only_x11 && slot==2\s*\{\s*"
+                         r"qemu_x11_sleep_identity::mapped_role\(state,slot,surface\)\.is_some\(\)"
+                         r"\s*\} else \{state\.native_gpu_root\(surface\)\}")
         self.assertIn("Ok((slot,surface.clone()))",roles)
-        self.assertIn("surface.is_alive() && state.native_gpu_root(surface)",roles)
 
     def test_replay_plan_only_after_worker_exit_and_release(self):
         bridge=read("melania-native/src/wayland_bridge.rs")

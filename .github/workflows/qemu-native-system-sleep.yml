@@ -24,6 +24,8 @@ on:
       - scripts/qemu-wake-ordinary-account.py
       - melania-native/auth/pam-verifier.c
       - tests/test_qemu_native_sleep.py
+      - tests/test_qemu_s3_dmabuf_before_after.py
+      - scripts/verify-qemu-s3-dmabuf-before-after.py
       - .github/workflows/qemu-native-system-sleep.yml
   workflow_dispatch:
     inputs:
@@ -74,6 +76,12 @@ jobs:
             wake: retained-dual-redraw
             fresh_import: enabled
             client_dmabuf: enabled
+          - source: bridge
+            image: forky
+            wake: retained-dual-redraw
+            fresh_import: enabled
+            client_dmabuf: enabled
+            pre_dmabuf: enabled
           - source: logind
             image: forky
             wake: disabled
@@ -91,6 +99,8 @@ jobs:
           set -euo pipefail
           bash -n scripts/run-qemu-native-sleep-evidence.sh
           python3 -m unittest discover -s tests -p test_qemu_native_sleep.py
+          python3 -m unittest discover -s tests -p test_qemu_merged_sleep_capture.py
+          python3 -m unittest discover -s tests -p test_qemu_s3_dmabuf_before_after.py
           sudo apt-get update
           firmware=ovmf
           if [[ "${{ matrix.image }}" == forky ]]; then firmware=ovmf-generic; fi
@@ -119,10 +129,11 @@ jobs:
           MELANIA_QEMU_SLEEP_AUTH: ${{ matrix.wake }}
           MELANIA_QEMU_SLEEP_FRESH_IMPORT: ${{ matrix.fresh_import || 'disabled' }}
           MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL: ${{ matrix.client_dmabuf || 'disabled' }}
+          MELANIA_QEMU_SLEEP_PRE_DMA: ${{ matrix.pre_dmabuf || 'disabled' }}
         run: bash scripts/run-qemu-native-sleep-evidence.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake != 'disabled' && format('-{0}', matrix.wake) || '' }}${{ matrix.fresh_import == 'enabled' && '-fresh-import' || '' }}${{ matrix.client_dmabuf == 'enabled' && '-same-client-dmabuf' || '' }}-suspend-evidence
+          name: native-${{ matrix.source }}-${{ matrix.image }}${{ matrix.wake != 'disabled' && format('-{0}', matrix.wake) || '' }}${{ matrix.fresh_import == 'enabled' && '-fresh-import' || '' }}${{ matrix.client_dmabuf == 'enabled' && '-same-client-dmabuf' || '' }}${{ matrix.pre_dmabuf == 'enabled' && '-before-after' || '' }}-suspend-evidence
           path: reports/qemu-system-sleep/
           if-no-files-found: warn

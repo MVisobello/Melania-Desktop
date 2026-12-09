@@ -20,6 +20,11 @@ use crate::{
 };
 use melania_control::display_catalog::Orientation;
 
+/// Preserve the existing live two-head scene clear on opt-in X11 replay.
+pub(super) fn live_multihead_background()->Color32F {
+    Color32F::new(0.08,0.12,0.18,1.0)
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct SoftwareRotationHead {connector:connector::Handle,rendered:RenderedOrientation,fractional:bool}
 
@@ -1579,6 +1584,8 @@ fn run_active_multi_shm(
         crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
     };
     guard()?;
+    let pre_sleep_dma=std::env::var("MELANIA_NATIVE_QEMU_S3_PRE_DMA").as_deref()==Ok("YES_DISPOSABLE_QEMU")
+        && retained_sleep.is_some();
     let proof_pixels=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU")=>true,
@@ -1588,6 +1595,11 @@ fn run_active_multi_shm(
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
         _=>return Err("black boot requires the isolated two-output pixel oracle".into()),
+    };
+    let x11_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && black_boot_probe=>true,
+        _=>return Err("X11 identity requires the isolated black GPU boot oracle".into()),
     };
     let preview_preflight=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -1776,6 +1788,7 @@ fn run_active_multi_shm(
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
+        let pre_sleep_source=std::cell::RefCell::new(None::<smithay::backend::allocator::dmabuf::Dmabuf>);
         let mut draw=|candidate:&RecoverableLogicalScene,
             projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>,black_boot:bool,
             retained_samples:bool|->Result<(),String>{
@@ -1797,8 +1810,13 @@ fn run_active_multi_shm(
                     Ok::<_,Box<dyn Error>>(renderer.import_memory(&image.data,window.format(),
                         (i32::try_from(image.width)?,i32::try_from(image.height)?).into(),false)?)
                 })?;
+                let dma=pre_sleep_source.borrow();
+                let override_texture=dma.as_ref().map(|source|
+                    crate::native_client_dmabuf::import_client_dmabuf(renderer,source)).transpose()?;
                 let windows=candidate.windows().iter().filter(|window|window.visible).map(|window|{
-                    let texture=textures.texture(window.id).ok_or("missing persistent SHM texture")?;
+                    let texture=if window.id==2 && override_texture.is_some() {
+                        override_texture.as_ref().expect("checked right override")
+                    } else {textures.texture(window.id).ok_or("missing persistent SHM texture")?};
                     let rect=window.rect;
                     Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
                         width:rect.width as u32,height:rect.height as u32})
@@ -1811,7 +1829,7 @@ fn run_active_multi_shm(
                     return Err("isolated black boot must not access client pixels".into());
                 }
                 let color=if black_boot {Color32F::new(0.0,0.0,0.0,1.0)}
-                    else {Color32F::new(0.08,0.12,0.18,1.0)};
+                    else {live_multihead_background()};
                 frame.clear(color,&[Rectangle::from_size(size.into())])?;
                 if !black_boot {
                     draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
@@ -2069,6 +2087,83 @@ fn run_active_multi_shm(
                     guard()?;
                     println!("MELANIA_NATIVE_XDG_SHM_REJECTED_PAINT_PINNED_FRONTS=2 first={first} failing={failing}");
                 }
+                if let DirectGpuUpdate::Buffer(source)=&job.2 {
+                    use smithay::backend::allocator::Buffer as _;
+                    if !pre_sleep_dma || identity.sequence!=3 || job.1!=2 ||
+                        scene.windows().len()!=2 || scene.windows().iter().any(|w|!w.visible) ||
+                        !flips.verify_quiescent_topology()? {
+                        return Err("unscoped DMA-BUF refused by retained SHM worker".into());
+                    }
+                    let right=scene.get(2).ok_or("missing right SHM recovery backing")?.rect;
+                    let head=flips.scaled_layout().outputs().iter().max_by_key(|head|head.logical_x)
+                        .ok_or("missing right DMA-BUF output")?.id;
+                    let assignment=flips.scaled_layout().surface_output_assignment(
+                        right.x,right.y,right.width as u32,right.height as u32,None);
+                    let size=source.size();
+                    if assignment.entered.as_slice()!=[head] || (size.w,size.h)!=(right.width,right.height) {
+                        return Err("pre-S3 DMA-BUF must fit only in its original right surface".into());
+                    }
+                    let (before,before_modes)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                    let route=before.active.iter().find(|r|u32::from(r.connector)==head)
+                        .ok_or("lost right DMA-BUF DRM route")?;
+                    let mut present_right=|preserve:bool|->Result<(),Box<dyn Error>>{
+                        guard()?;
+                        flips.invalidate_output(route.connector);
+                        if flips.render_projected_dirty_outputs(identity.generation,Duration::from_secs(3),|mapping,fb,_|{
+                            if mapping.native_head().id!=head {return Err("unexpected left DMA-BUF damage".into());}
+                            guard()?;
+                            draw(&scene,mapping,fb,None,false,false)
+                        })?!=1 {return Err("pre-S3 DMA-BUF must queue exactly one right flip".into());}
+                        let receipt=loop {
+                            guard()?;
+                            flips.check_deadlines(Instant::now())?;
+                            if !drm_readable(&card)? {continue;}
+                            let received=flips.receive_ready()?;
+                            if received.is_empty() {continue;}
+                            let [receipt]=received.as_slice() else {return Err("multiple pre-S3 output receipts".into());};
+                            if receipt.connector!=route.connector || receipt.crtc!=route.crtc ||
+                                receipt.generation!=identity.generation {
+                                return Err("unrelated KMS receipt during pre-S3 right present".into());
+                            }
+                            break *receipt;
+                        };
+                        let mut expected=before.clone();
+                        let new=expected.active.iter_mut().find(|r|r.connector==route.connector)
+                            .ok_or("lost retained right DRM route")?;
+                        if (receipt.framebuffer==new.original_fb)!=preserve {
+                            return Err("unexpected framebuffer in pre-S3 right flip".into());
+                        }
+                        new.original_fb=receipt.framebuffer;
+                        let verify=||->Result<(),Box<dyn Error>>{
+                            let (live,modes)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+                            crate::native_output_topology::verify_unchanged_scanout_epoch(&expected,&before_modes,&live,&modes)?;
+                            Ok(())
+                        };
+                        if !flips.verify_quiescent_topology()? {return Err("pre-S3 right front is not settled".into());}
+                        verify()?;
+                        if !preserve {
+                            println!("MELANIA_NATIVE_S3_PRE_DMA_KMS_FRONT_VERIFIED connector={} crtc={} old_fb={} fb={} generation={}",
+                                head,u32::from(route.crtc),u32::from(route.original_fb),u32::from(receipt.framebuffer),receipt.generation);
+                            super::qemu_sleep_capture_barrier(b'P',"PRE_DMA")?;
+                            guard()?;
+                            verify()?;
+                        }
+                        Ok(())
+                    };
+                    *pre_sleep_source.borrow_mut()=Some(source.clone());
+                    let result=present_right(false);
+                    pre_sleep_source.borrow_mut().take();
+                    result?;
+                    // Deliberately restore verified SHM backing; neither a
+                    // client GPU object nor an EGL import crosses S3.
+                    present_right(true)?;
+                    guard()?;
+                    println!("MELANIA_NATIVE_S3_PRE_DMA_SHM_FRONT_RESTORED=true");
+                    // Preserve the original protected recovery snapshot.
+                    acknowledge(&mut stream,identity)?;
+                    prior=Some(identity);
+                    continue;
+                }
                 let ticket=job.0;
                 let placement=match &job.2 {
                     DirectGpuUpdate::Shm(pixels) if scene.get(job.1).is_none()=>{
@@ -2104,7 +2199,7 @@ fn run_active_multi_shm(
                     }
                     egl_retry_head.set(Some(*head));
                 }
-                let oracle=(proof_pixels && (1..=12).contains(&identity.sequence))
+                let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false,false))?;
