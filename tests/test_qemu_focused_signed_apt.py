@@ -18,6 +18,7 @@ XWAYLAND = {"--native-xwayland-clipboard-only", "--native-xwayland-multihead", "
 GDB = {"--direct-gpu-only", "--retained-gpu-only"}
 LEGACY_PROVISION_CLASSES = {(900, 1200), (1400, 180), (1400, 240), (1400, 300), (1400, 420)}
 FAKE_APT = r'''
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -39,25 +40,71 @@ lists = Path(pairs["Dir::State::lists"])
 cache = Path(pairs["Dir::Cache::archives"])
 attempt = int(lists.name.rsplit("-", 1)[-1])
 assert cache.name == f"archives-{attempt}" and lists.parent == cache.parent
-with Path(os.environ["FAKE_TRACE"]).open("a") as out:
-    print(f"{attempt}:{arg}", file=out)
 mode = os.environ["FAKE_MODE"]
+first = "seatd_1_amd64.deb"
+second = "libseat1_1_amd64.deb"
+expected = {
+    first: b"signed data" if mode != "changed-hash" or attempt == 1 else b"fresh!data!",
+    second: b"another signed archive",
+}
+step = "plan" if arg == "-qq" else arg
+with Path(os.environ["FAKE_TRACE"]).open("a") as out:
+    print(f"{attempt}:{step}", file=out)
 if arg == "update":
     assert not any(lists.iterdir()) and not any(cache.iterdir())
     if mode == "deny-update" or (mode == "recover" and attempt == 1):
         (lists / "bad-partial-index").touch()
         sys.exit(100)
     (lists / "signed-index").touch()
+elif arg == "-qq":
+    assert not any(cache.iterdir())
+    assert pairs["Acquire::ForceHash"] == "SHA256"
+    assert list(args) == ["--print-uris", "--download-only", "install", "-y", "seatd"]
+    assert (lists / "signed-index").is_file()
+    for name, data in expected.items():
+        where, size, label = f"https://archive.ubuntu.com/ubuntu/pool/{name}", len(data), "SHA256"
+        if mode == "weak-hash":
+            label = "MD5Sum"
+        elif mode == "untrusted-url":
+            where = f"file:///repo/{name}"
+        elif mode == "oversize":
+            size = 512 * 1024 * 1024
+        print(f"'{where}' {name} {size} {label}:{hashlib.sha256(data).hexdigest()}")
 else:
     assert list(args) == ["install", "-y", "seatd"]
     assert (lists / "signed-index").is_file()
     if arg == "--download-only":
+        assert "FAKE_OFFLINE" not in os.environ
+        if mode == "corrupt-success":
+            for name, data in expected.items():
+                (cache / name).write_bytes(data)
+            (cache / first).write_bytes(b"not matching")
+            sys.exit(0)
         if mode == "deny-download" or (mode == "recover" and attempt == 2):
-            (cache / "bad-partial-archive").touch()
+            (cache / "partial").mkdir()
+            for name, data in expected.items():
+                (cache / "partial" / name).write_bytes(data)
             sys.exit(100)
-        (cache / "signed-package").touch()
+        if mode in ("carry", "changed-hash", "symlink") and attempt == 1:
+            before = cache / first
+            if mode == "symlink":
+                outside = cache.parent / "untrusted"
+                outside.write_bytes(expected[first])
+                before.symlink_to(outside)
+            else:
+                before.write_bytes(expected[first])
+            (cache / "partial").mkdir()
+            (cache / "partial" / second).write_bytes(expected[second])
+            sys.exit(100)
+        assert (cache / first).exists() == (mode == "carry")
+        assert not (cache / second).exists()
+        if mode == "carry":
+            assert (cache / first).read_bytes() == expected[first]
+        for name, data in expected.items():
+            (cache / name).write_bytes(data)
     else:
-        assert arg == "--no-download" and (cache / "signed-package").is_file()
+        assert arg == "--no-download" and os.environ["FAKE_OFFLINE"] == "1"
+        assert all((cache / name).read_bytes() == data for name, data in expected.items())
         if mode == "dpkg-fails":
             sys.exit(31)
 '''
@@ -144,6 +191,9 @@ class FocusedSignedApt(unittest.TestCase):
             apt = path / "apt-get"
             apt.write_text("#!" + sys.executable + "\n" + FAKE_APT)
             apt.chmod(0o755)
+            unshare = path / "unshare"
+            unshare.write_text('#!/bin/bash\nset -eu\n[[ "$1 $2" == "--net --" ]]; shift 2\nexport FAKE_OFFLINE=1\nexec "$@"\n')
+            unshare.chmod(0o755)
             trace = path / "trace"
             result = subprocess.run(["bash", "-c", 'sleep() { :; }; source "$1"; apt_install_from_fresh_lists -y seatd',
                                      "test", APT],
@@ -155,11 +205,11 @@ class FocusedSignedApt(unittest.TestCase):
     def test_partial_mirror_errors_use_new_empty_state_before_one_offline_install(self):
         code, stages, error = self.mock_stage("recover")
         self.assertEqual(code, 0, error)
-        self.assertEqual(stages, ["1:update", "2:update", "2:--download-only",
-                                  "3:update", "3:--download-only", "3:--no-download"])
+        self.assertEqual(stages, ["1:update", "2:update", "2:plan", "2:--download-only",
+                                  "3:update", "3:plan", "3:--download-only", "3:--no-download"])
 
     def test_update_or_fetch_failure_exhausts_bounded_retries_without_dpkg(self):
-        for mode, attempted in [("deny-update", ["update"]), ("deny-download", ["update", "--download-only"])]:
+        for mode, attempted in [("deny-update", ["update"]), ("deny-download", ["update", "plan", "--download-only"])]:
             code, stages, _ = self.mock_stage(mode)
             self.assertEqual(code, 100)
             self.assertEqual(stages, [f"{n}:{step}" for n in (1, 2, 3) for step in attempted])
@@ -167,4 +217,27 @@ class FocusedSignedApt(unittest.TestCase):
     def test_dpkg_failure_does_not_retry(self):
         code, stages, _ = self.mock_stage("dpkg-fails")
         self.assertEqual(code, 31)
-        self.assertEqual(stages, ["1:update", "1:--download-only", "1:--no-download"])
+        self.assertEqual(stages, ["1:update", "1:plan", "1:--download-only", "1:--no-download"])
+
+    def test_retry_only_restores_complete_archives_matching_new_signed_plan(self):
+        for mode in ("carry", "changed-hash", "symlink"):
+            with self.subTest(mode=mode):
+                code, stages, error = self.mock_stage(mode)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(stages, ["1:update", "1:plan", "1:--download-only",
+                                          "2:update", "2:plan", "2:--download-only", "2:--no-download"])
+                self.assertIn("MELANIA_QEMU_APT_PREPARE_RETRY=1/3", error)
+
+    def test_weak_oversized_or_non_repository_plan_never_fetches_or_installs(self):
+        for mode in ("weak-hash", "untrusted-url", "oversize"):
+            with self.subTest(mode=mode):
+                code, stages, error = self.mock_stage(mode)
+                self.assertEqual(code, 100, error)
+                self.assertIn("Focused APT archive check failed", error)
+                self.assertEqual(stages, [f"{n}:{step}" for n in (1, 2, 3) for step in ("update", "plan")])
+
+    def test_transfer_success_cannot_install_unverified_bytes(self):
+        code, stages, error = self.mock_stage("corrupt-success")
+        self.assertEqual(code, 100, error)
+        self.assertIn("complete verified archive set not available", error)
+        self.assertNotIn("--no-download", " ".join(stages))

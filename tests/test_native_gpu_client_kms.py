@@ -428,10 +428,18 @@ class RealClientDmabufToKms(unittest.TestCase):
     def test_focused_mixed_budget_covers_entire_guest_and_keeps_receipts(self):
         focused=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
         workflow=(ROOT/".github/workflows/qemu-direct-gpu-focused.yml").read_text()
-        self.assertIn("vm_timeout=850",focused)
-        self.assertIn("vm_timeout=1200",focused)
-        self.assertIn('--timeout "$vm_timeout"',focused)
-        self.assertIn('timeout --signal=TERM --kill-after=10s "${vm_timeout}s"',focused)
+        policy=(ROOT/"scripts/qemu-focused-signed-apt.sh").read_text()
+        retained_plan=focused.split("  retained)\n",1)[1].split(";;",1)[0]
+        retained_observer=focused.split('observer_log="$report/qmp-retained-drag.log"',1)[1].split("elif",1)[0]
+        retained_budget=policy.split("--retained-gpu-only|--dual-output-only)",1)[1].split(";;",1)[0]
+        self.assertIn("vm_timeout=1200",retained_plan)
+        self.assertIn("'900 1200'",retained_budget)
+        self.assertIn('(( workload_seconds <= vm_timeout ))',focused)
+        self.assertIn('observer_timeout=$((provision_seconds+workload_seconds))',focused)
+        self.assertIn('inject-qemu-retained-gpu-drag.py',retained_observer)
+        self.assertIn('--timeout "$observer_timeout"',retained_observer)
+        self.assertIn('qemu-disposable-phase-deadline.py',focused)
+        self.assertIn('--boot "$provision_seconds" --workload "$workload_seconds"',focused)
         self.assertIn("qemu-img resize -q overlay.qcow2 +4G",focused)
         self.assertIn("resize_rootfs: true",focused)
         self.assertIn("timeout-minutes: 40",workflow)
