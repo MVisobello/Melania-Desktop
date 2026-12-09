@@ -7355,6 +7355,109 @@ fn software_withdrawal_requires_only_the_departed_head_to_turn() {
     assert!(!exact_removed_half_turn(&base,&[base[0],(shifted,b,Degrees180)],36,43));
 }
 
+/// Historical, read-only Wayland facts for the dormant translated diagnostic.
+/// This is not a worker SHM-backing identity, a DRM receipt, or permission to
+/// change Wayland globals or input. Only the worker owns the old pixel Arcs.
+#[derive(PartialEq)]
+struct ShiftedWithdrawalBridgeSnapshot {
+    before:PresentationToken,
+    key:melania_native::native_presentation_guard::QemuPreviewTopologyKey,
+    accepted:melania_native::native_frame_order::FrameIdentity,
+    projection_revision:u64,
+    projections:[melania_native::output_scale::ScanoutProjection;2],
+    roles:[(u64,WlSurface,GpuRect);2],
+    pointer:(f64,f64),
+}
+
+impl ShiftedWithdrawalBridgeSnapshot {
+    fn still_matches(&self,bridge:&LiveMultiModeBridge,state:&BridgeState,
+        notice:&melania_native::native_gbm_scanout::QemuLiveWithdrawalNotice)->bool {
+        bridge.snapshot_shifted_withdrawal(state,notice).is_ok_and(|now|now==*self)
+    }
+}
+
+impl LiveMultiModeBridge {
+    fn snapshot_shifted_withdrawal(
+        &self,state:&BridgeState,notice:&melania_native::native_gbm_scanout::QemuLiveWithdrawalNotice,
+    )->Result<ShiftedWithdrawalBridgeSnapshot,Box<dyn Error>> {
+        use melania_native::output_scale::ScanoutProjection;
+        let key=notice.key;
+        let current=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
+        let unsettled=state.continuous_inflight.is_some() ||
+            state.continuous_presentation_token.is_some() || state.continuous_pending.is_some() ||
+            state.continuous_client_ledger.waiting_len()!=0 || !state.direct_gpu_clients.is_idle() ||
+            state.direct_gpu_pending.is_some() || state.direct_gpu_shm_inflight.is_some() ||
+            !state.direct_gpu_shm_waiting.is_empty() || !state.direct_gpu_removal_queue.is_empty() ||
+            state.direct_gpu_removal_inflight.is_some() || state.direct_gpu_move_inflight.is_some() ||
+            state.direct_gpu_raise_inflight.is_some() || state.direct_gpu_visibility_inflight.is_some() ||
+            !state.gpu_visibility_queue.is_empty() || state.gpu_resize_pending.is_some() ||
+            state.gpu_resize_latest.is_some() || state.gpu_managed_configure.is_some() ||
+            state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty();
+        let accepted=state.continuous_kms_boundary.snapshot(current,unsettled)
+            .filter(|frame|current==Some(notice.before) &&
+                frame.generation==state.presented_layout_generation)
+            .ok_or("shifted withdrawal has no current exact accepted KMS boundary")?;
+        if state.gpu_watch.revoked() || state.persistent_stop_pending() ||
+            !self.revision.accepts(key.catalog_revision,true,false) || self.globals.len()!=2 ||
+            !self.globals.contains_key(&key.survivor) || !self.globals.contains_key(&key.removed) ||
+            self.half_turn_connector!=Some(key.removed) || self.portrait_connector.is_some() ||
+            state.known_window_surfaces.live_count()!=2 || state.known_window_surfaces.retiring_count()!=0 ||
+            state.presented_output_membership.mapped_count()!=2 {
+            return Err("shifted withdrawal no longer names the original preview/role cohort".into());
+        }
+        let saved=self.saved.as_ref().ok_or("shifted withdrawal has no saved original preview")?;
+        if !exact_removed_half_turn(&self.base,&saved.candidate,key.survivor,key.removed) {
+            return Err("shifted withdrawal is not an exact departing-only half turn".into());
+        }
+        let expected=|id,x,w,h,hz|self.base.iter().find(|(head,mode,_)|
+            head.id==id && (head.logical_x,head.logical_y)==(x,0) &&
+            (head.physical_width,head.physical_height)==(w,h) &&
+            (u32::from(mode.width),u32::from(mode.height),mode.refresh_millihz)==(w,h,hz));
+        let left=expected(key.survivor,64,1280,800,74994).ok_or("unexpected shifted survivor")?;
+        expected(key.removed,1344,1024,768,60004).ok_or("unexpected shifted departing display")?;
+        if !equal_live_wayland_outputs(&[notice.output],&[*left]) {
+            return Err("shifted withdrawal notice does not preserve the old survivor route".into());
+        }
+        let active=state.verified_shm_outputs.as_ref().ok_or("missing current verified layout")?;
+        let projections:[ScanoutProjection;2]=active.layout.projections().try_into()
+            .map_err(|_|"missing exact two-head preview projections")?;
+        if active.legacy_physical_scale.is_some() || saved.outputs.legacy_physical_scale.is_some() ||
+            !saved.candidate.iter().all(|(head,_,rotation)|
+                ScanoutProjection::new(*head,*rotation).is_some_and(|p|projections.contains(&p))) ||
+            !self.base.iter().all(|(head,_,rotation)|
+                ScanoutProjection::new(*head,*rotation).is_some_and(|p|saved.outputs.layout.projections().contains(&p))) {
+            return Err("shifted withdrawal preview projection changed".into());
+        }
+        let shown=state.confirmed_multihead_pointer_layout.current()
+            .ok_or("shifted withdrawal has no confirmed pointer scene")?;
+        let mut roles=Vec::new();
+        if saved.roles.len()!=2 || saved.scene.bottom_to_top().count()!=2 ||
+            !shown.bottom_to_top().eq(state.direct_gpu_layout.bottom_to_top()) ||
+            !shown.bottom_to_top().eq(saved.scene.bottom_to_top()) ||
+            shown.viewport().size()!=(2368,768) || state.direct_gpu_layout.viewport()!=shown.viewport() {
+            return Err("shifted withdrawal original ordered geometry is unsettled".into());
+        }
+        for ((slot,rect),original) in shown.bottom_to_top().zip(&saved.roles) {
+            if state.known_window_surfaces.get(slot)!=Some(original) || !original.is_alive() ||
+                shown.is_visible(slot)!=Some(true) || saved.scene.is_visible(slot)!=Some(true) ||
+                state.direct_gpu_layout.is_visible(slot)!=Some(true) {
+                return Err("shifted withdrawal replaced or hid an original role".into());
+            }
+            roles.push((slot,original.clone(),rect));
+        }
+        let roles:[(u64,WlSurface,GpuRect);2]=roles.try_into().map_err(|_|"missing original role pair")?;
+        let pointer=(state.pointer_position.x,state.pointer_position.y);
+        if roles[0].0==roles[1].0 || roles[0].1==roles[1].1 ||
+            shown.hit_test(pointer.0,pointer.1)!=Some(roles[0].0) ||
+            !projections.iter().any(|p|p.native_head().id==key.survivor &&
+                p.desktop_to_scanout(pointer.0,pointer.1).is_some()) {
+            return Err("shifted withdrawal pointer/role anchor is unverified".into());
+        }
+        Ok(ShiftedWithdrawalBridgeSnapshot{before:notice.before,key,accepted,
+            projection_revision:active.layout.logical().revision(),projections,roles,pointer})
+    }
+}
+
 impl LiveMultiModeBridge {
     fn apply_withdrawal(&mut self,state:&mut BridgeState,
         notice:&melania_native::native_gbm_scanout::QemuLiveWithdrawalNotice,
