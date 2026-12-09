@@ -9,8 +9,8 @@ use melania_native::native_gbm_scanout::{OrdinaryDualHead,qemu_ordinary_dual_opt
 
 fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant,
     verify:&dyn Fn()->Result<(),Box<dyn Error>>)->Result<[u8;16],Box<dyn Error>> {
-    verify()?;
-    let channel=EchoChannel::open_private()?;
+    verify().map_err(|e|format!("{phase} exact KMS fence before QMP: {e}"))?;
+    let channel=EchoChannel::open_private().map_err(|e|format!("{phase} private optical channel open: {e}"))?;
     for head in pair {
         println!("MELANIA_NATIVE_ORDINARY_DUAL_HEAD phase={phase} index={} connector={} encoder={} crtc={} old_fb={} fb={} size={}x{}",
             head.head,head.connector,head.encoder,head.crtc,head.previous_fb,head.fb,head.mode.size().0,head.mode.size().1);
@@ -18,9 +18,10 @@ fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant
     let tag=nonce.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
     println!("MELANIA_NATIVE_ORDINARY_DUAL_AWAITING phase={phase} nonce={tag}");
     std::io::stdout().flush()?;
-    let ack=channel.receive(nonce,deadline)?.into_nonce();
-    verify()?;
-    if ack!=nonce || Instant::now()>=deadline {return Err("invalid dual echo or deadline".into());}
+    let ack=channel.receive(nonce,deadline).map_err(|e|format!("{phase} private optical echo: {e}"))?.into_nonce();
+    verify().map_err(|e|format!("{phase} exact KMS fence after QMP: {e}"))?;
+    if ack!=nonce {return Err(format!("{phase} foreign dual optical echo").into());}
+    if Instant::now()>=deadline {return Err(format!("{phase} optical echo arrived after deadline").into());}
     println!("MELANIA_NATIVE_ORDINARY_DUAL_RECEIVED={phase}");
     Ok(ack)
 }
@@ -103,9 +104,27 @@ pub(super) fn observe(
             if proof.is_some() {return Err("duplicate dual visible phase".into());}
             let nonce=fresh_nonce(&[])?;
             let cold=wire.is_none();
+            // Separate clocks: this disposable pre-lock picture must still
+            // complete within its original bounded preflight. The actual
+            // lock's eight seconds only begin after the expected wire request.
+            const DESKTOP_WITNESS_BUDGET:Duration=Duration::from_secs(8);
             let visible_by=wire.as_ref().map(|t|t.5)
-                .unwrap_or_else(||arranging+Duration::from_secs(8));
-            challenge("visible",heads,nonce,visible_by,verify)?;
+                .unwrap_or_else(||arranging+DESKTOP_WITNESS_BUDGET);
+            if cold {
+                let ready=Instant::now();
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_PRELOCK_FENCE_READY elapsed_ms={} remaining_ms={} primary_fb={} secondary_fb={}",
+                    ready.duration_since(arranging).as_millis(),visible_by.saturating_duration_since(ready).as_millis(),
+                    heads[0].fb,heads[1].fb);
+            }
+            if let Err(error)=challenge("visible",heads,nonce,visible_by,verify) {
+                if cold {
+                    let failed=Instant::now();
+                    eprintln!("MELANIA_NATIVE_ORDINARY_DUAL_PRELOCK_WITNESS_FAILED elapsed_ms={} remaining_ms={} expired={} reason={error}",
+                        failed.duration_since(arranging).as_millis(),visible_by.saturating_duration_since(failed).as_millis(),
+                        failed>=visible_by);
+                }
+                return Err(error);
+            }
             pump(state,display,events,Duration::ZERO,!cold,verify)?;
             if let Some(slots)=state.ordinary_dual_notes.as_mut() {
                 for (index,slot) in slots.iter_mut().enumerate() {

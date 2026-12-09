@@ -99,9 +99,14 @@ def capture(qmp,report,phase,pair,notes=False):
         dst=report/f"dual-{phase}-{head}.ppm"
         if dst.exists() or dst.is_symlink():
             raise RuntimeError("refusing stale dual PPM")
+        started=time.monotonic()
+        if phase=="visible" and notes:
+            print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_PRELOCK_QMP_START head={head}",flush=True)
         QMP.qmp(qmp,"screendump",{"filename":str(dst),"format":"ppm","device":"lockgpu","head":head})
         data=dst.read_bytes()
         if phase=="visible" and notes:
+            elapsed_ms=int((time.monotonic()-started)*1000)
+            print(f"MELANIA_LOCK_ROLE_VM_HOST_DUAL_PRELOCK_QMP_READ head={head} elapsed_ms={elapsed_ms} bytes={len(data)}",flush=True)
             require_notes_window(data,head)
         elif phase=="visible":
             w,h=SIZES[head]
