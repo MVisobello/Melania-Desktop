@@ -191,6 +191,30 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
 esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 observer_timeout="$vm_timeout"
+apt_cloud_config=''
+case "${MELANIA_QEMU_FOCUSED_APT_HTTPS:-}:$guest_arg" in
+  :*) ;;
+  YES_DISPOSABLE_QEMU:--native-xwayland-mixed)
+    # Same official Ubuntu origins, signed index policy and package graph.
+    # Bypass the stale HTTP index path in this reproducible diagnostic only.
+    apt_cloud_config="$(cat <<'APT_TRANSPORT'
+apt:
+  preserve_sources_list: false
+  primary:
+    - arches: [amd64]
+      uri: https://archive.ubuntu.com/ubuntu
+  security:
+    - arches: [amd64]
+      uri: https://security.ubuntu.com/ubuntu
+  conf: |
+    Acquire::Languages "none";
+    Acquire::Retries "2";
+    APT::Update::Error-Mode "any";
+APT_TRANSPORT
+)"
+    ;;
+  *) echo 'Unapproved focused QEMU APT transport' >&2; exit 78 ;;
+esac
 phase_budget="${MELANIA_QEMU_FOCUSED_PHASE_BUDGET:-}"
 phase_marker=''
 case "$phase_budget:$guest_arg" in
@@ -281,6 +305,7 @@ growpart:
 resize_rootfs: true
 ssh_pwauth: false
 disable_root: false
+$apt_cloud_config
 packages:
   - seatd
   - libseat1

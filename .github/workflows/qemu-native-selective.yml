@@ -74,6 +74,7 @@ jobs:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-native-selective
           MELANIA_QEMU_FOCUSED_MODE: ${{ steps.picker.outputs.mode }}
+          MELANIA_QEMU_FOCUSED_APT_HTTPS: ${{ github.ref_name == 'probe/native/native-xwayland-mixed/e1b0fb61' && 'YES_DISPOSABLE_QEMU' || '' }}
         run: |
           set -euo pipefail
           mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
