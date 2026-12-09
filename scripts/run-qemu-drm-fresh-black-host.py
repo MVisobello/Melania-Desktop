@@ -11,6 +11,7 @@ import time
 BASE = Path(__file__).parent
 CUSTODY = runpy.run_path(str(BASE / "check-qemu-drm-driver-rebind.py"))
 BLACK = runpy.run_path(str(BASE / "check-qemu-drm-rebind-black.py"))
+ALT = runpy.run_path(str(BASE / "check-qemu-noble-alt-renderer-loader.py"))
 YS = "MELANIA_FRESH_BLACK_PRIVATE_SEAT_AND_VT_RESTORED=true"
 PRIMARY = (r"MELANIA_FRESH_BLACK_PRIMARY card=(card(?:0|[1-9][0-9]?)) "
            r"node_inode=([1-9][0-9]*) sysfs_inode=([1-9][0-9]*) vt=8")
@@ -98,7 +99,13 @@ def renderer_enabled(report):
     profile = report / "renderer-profile.txt"
     if not profile.exists():
         return False
-    if profile.read_bytes() != RENDER_MODE or not (report / "direct-boot.sha256").is_file():
+    mode=profile.read_bytes()
+    if mode==ALT["REPORT"]:
+        if not (report/"direct-boot.sha256").is_file() or (
+                report/"noble-alt-loader-prerequisite.txt").read_bytes()!=ALT["ADMITTED"]:
+            raise ValueError("alternate renderer requires the exact actual positive .5 loader prerequisite")
+        return True
+    if mode != RENDER_MODE or not (report / "direct-boot.sha256").is_file():
         raise ValueError("renderer mode requires exact independently pinned clean boot")
     expected = f"{MESA_SHA}  mesa-additions.tar\n{MESA_PLAN_SHA}  mesa-plan.json\n"
     if (report / "mesa-payload.sha256").read_text() != expected or not (
@@ -108,14 +115,32 @@ def renderer_enabled(report):
     return True
 
 
-def verify_renderer_payload_guest(rows):
-    witness, _ = CUSTODY["one"](rows, re.escape(MESA_GUEST))
+def verify_renderer_payload_guest(rows,report=None):
+    alt=report is not None and (report/"renderer-profile.txt").read_bytes()==ALT["REPORT"]
+    required=(MESA_GUEST if not alt else "MELANIA_QEMU_DRM_REBIND_MESA_PAYLOAD_SHA256="+ALT["BUNDLE"])
+    witness, _ = CUSTODY["one"](rows, re.escape(required))
     armed, _ = CUSTODY["one"](rows, re.escape(CUSTODY["ARM"]))
     prior, _ = CUSTODY["one"](rows, r"MELANIA_QEMU_DRM_REBIND_PARENT phase=before dev=[1-9][0-9]* inode=[1-9][0-9]*")
     if not armed < witness < prior:
         raise ValueError("Mesa payload not verified before driver custody")
+    if alt:
+        check, _=CUSTODY["one"](rows,re.escape(ALT["GUEST_MARKER"]))
+        if not armed < check < witness or sum(x.startswith("MELANIA_NOBLE_ALT_RENDERER_GUEST_LOADER_POLICY=") for x in rows)!=1:
+            raise ValueError("alternate guest loader was not proved pre-custody")
     if sum(line.startswith("MELANIA_QEMU_DRM_REBIND_MESA_PAYLOAD_SHA256=") for line in rows) != 1:
         raise ValueError("ambiguous Mesa payload guest witness")
+
+
+def verify_alt_console(rows):
+    prefix="MELANIA_NOBLE_ALT_RENDERER_OUTER_CONSOLE"
+    before,(old,)=CUSTODY["one"](rows,rf"{prefix} phase=before vt=([1-9][0-9]?)")
+    after,(new,)=CUSTODY["one"](rows,rf"{prefix} phase=after vt=([1-9][0-9]?) primary_owners=0 seat_socket=absent")
+    arm,_=CUSTODY["one"](rows,re.escape(CUSTODY["ARM"]))
+    restored,_=CUSTODY["one"](rows,re.escape(YS))
+    exitpos,_=CUSTODY["one"](rows,r"MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=0")
+    if not (before<arm<restored<after<exitpos and old==new and 1<=int(old)<64 and old!="8"
+            and sum(x.startswith(prefix) for x in rows)==2):
+        raise ValueError("independent original console restoration was not proved")
 
 
 def renderer_receipt(report, rows, end=False):
@@ -208,7 +233,7 @@ def live(report, qmp, barrier, max_seconds):
                     raise ValueError("invalid fresh capture transaction")
                 width, height = raster_receipt(report, rows)
                 if renderer:
-                    verify_renderer_payload_guest(rows)
+                    verify_renderer_payload_guest(rows,report)
                 screendump(qmp, capture)
                 data = capture.read_bytes()
                 BLACK["verify_ppm"](data, width, height)
@@ -243,7 +268,7 @@ def verify(report):
         raw = (report / name).read_bytes()
         for row in raw.splitlines(keepends=True):
             if row.startswith((b"MELANIA_FRESH_BLACK_", b"MELANIA_HOST_FRESH_BLACK_",
-                               RENDER_PREFIX.encode(), RENDER_HOST_PREFIX.encode())):
+                               RENDER_PREFIX.encode(), RENDER_HOST_PREFIX.encode(),b"MELANIA_NOBLE_ALT_RENDERER_")):
                 if not row.endswith(b"\n") or any(c < 32 or c > 126 for c in row.rstrip(b"\r\n")):
                     raise ValueError("invalid fresh seat marker framing")
     raster_hash = raster_receipt(report, list(CUSTODY["lines"](report / "serial.log")), end=True)
@@ -256,7 +281,9 @@ def verify(report):
     guest = list(CUSTODY["lines"](report / "serial.log"))
     renderer_path = report / "fresh-renderer.ppm"
     if renderer_enabled(report):
-        verify_renderer_payload_guest(guest)
+        verify_renderer_payload_guest(guest,report)
+        if (report/"renderer-profile.txt").read_bytes()==ALT["REPORT"]:
+            verify_alt_console(guest)
         wh = renderer_receipt(report, guest, end=True)
         raster = renderer_path.read_bytes()
         BLACK["verify_ppm"](raster, *wh)

@@ -34,6 +34,16 @@ MESA_PLAN_SHA = "54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb
 MESA_BUNDLE_SHA = "93dfc20b421e207df641426444503fcd20e56019ae6cde5c600608fd45e276ca"
 
 
+ALT_MODE = "NOBLE_SIGNED_MESA_05"
+ALT_ROOT = Path("/opt/melania-loader-only")
+ALT_POLICY_SHA = "5fb3a5aa38e48c3b04e1865dcf747fd24a4cf88a5555143776d30b6e619b9de8"
+ALT_BUNDLE_SHA = "bd9541d461cd625c5f3ab150d7c7370f2fda994c2744057d4080aa0974859358"
+
+def alt_enabled():
+    profile=os.getenv("MELANIA_QEMU_FRESH_RENDERER_PROFILE","")
+    need(profile in ("",ALT_MODE),"unknown authorization for .5 renderer")
+    return profile==ALT_MODE
+
 def need(test, why):
     if not test:
         raise RuntimeError(why)
@@ -54,9 +64,9 @@ def verify_boot(phase):
     print(f"{BOOT_MARKER} phase={phase} kernel={KERNEL} fbdev=N framebuffers=0", flush=True)
 
 
-def mesa_env(prefix):
+def mesa_env(prefix,seat=EXTRACTED):
     return {
-        "LD_LIBRARY_PATH": str(prefix / MESA_TRIPLE) + ":" + str(EXTRACTED / MESA_TRIPLE),
+        "LD_LIBRARY_PATH": str(prefix / MESA_TRIPLE) + ":" + str(seat / MESA_TRIPLE),
         "__EGL_VENDOR_LIBRARY_FILENAMES": str(prefix / "usr/share/glvnd/egl_vendor.d/50_mesa.json"),
         "LIBGL_DRIVERS_PATH": str(prefix / MESA_TRIPLE / "dri"),
         "GBM_BACKENDS_PATH": str(prefix / MESA_TRIPLE / "gbm"),
@@ -129,6 +139,25 @@ for path, sym in rows.items():
     print(f"MELANIA_QEMU_DRM_REBIND_MESA_PAYLOAD_SHA256={MESA_BUNDLE_SHA}", flush=True)
 
 
+def alt_renderer_preflight():
+    # The existing guard separately proved the rebind DMI, PCI route and
+    # arm. Retain the distinct loader-only CLI guard; reuse probe functions.
+    need({p.name for p in Path("/sys/class/net").iterdir()}=={"lo"},"alternate renderer requires offline guest")
+    verifier=runpy.run_path(str(ALT_ROOT/"guest.py"))
+    path=ALT_ROOT/"policy.json"
+    need(verifier["sha"](path,256*1024)==ALT_POLICY_SHA,"wrong .5 measured loader policy")
+    policy=json.loads(path.read_text())
+    need(policy["bundle_sha256"]==ALT_BUNDLE_SHA,"wrong .5 signed bundle policy")
+    size=os.environ["MELANIA_NOBLE_ALT_BUNDLE_BYTES"]
+    need(re.fullmatch(r"[1-9][0-9]{2,7}",size),"invalid exact .5 bundle length")
+    verifier["stage_bundle"](ALT_ROOT,int(size),ALT_BUNDLE_SHA)
+    verifier["extract"](ALT_ROOT,policy,ALT_BUNDLE_SHA)
+    result=verifier["probe"](policy)
+    need(len(result)==11 and len({n for v in result.values() for n in v})==47,"wrong actual .5 loader closure")
+    print(f"MELANIA_NOBLE_ALT_RENDERER_GUEST_LOADER_POLICY={ALT_POLICY_SHA}",flush=True)
+    print(f"MELANIA_QEMU_DRM_REBIND_MESA_PAYLOAD_SHA256={ALT_BUNDLE_SHA}",flush=True)
+
+
 def active_vt(tty):
     data = bytearray(6)
     fcntl.ioctl(tty, VT_GETSTATE, data)
@@ -172,7 +201,7 @@ def helper(parent, cardfd, port, card_name, env):
                       for fd in (port, parent.fd, cardfd)]
             for source, target in zip(copies, (0, 3, 4), strict=True):
                 os.dup2(source, target, inheritable=True)
-            executable = str(PAYLOAD / "fresh-black")
+            executable = str((ALT_ROOT if alt_enabled() else PAYLOAD) / "fresh-black")
             os.execve(executable, [executable, "--isolated-fresh-black", card_name], env)
         except BaseException as error:
             print(f"MELANIA_FRESH_BLACK_EXEC_REFUSED={error}", file=sys.stderr, flush=True)
@@ -207,12 +236,14 @@ def after_custody(parent, cards):
     try:
         same_generation(parent, cardfd, sys_path, char_path, expected, char_stat)
         RUNTIME.mkdir(mode=0o700)
-        EXTRACTED.mkdir(mode=0o700)
-        for name, digest in PIN.items():
-            package = PAYLOAD / name
-            need(hashlib.sha256(package.read_bytes()).hexdigest() == digest, "wrong guest package bytes")
-            subprocess.run(["dpkg-deb", "-x", str(package), str(EXTRACTED)],
-                           check=True, timeout=3)
+        seat_prefix=ALT_ROOT/"seat" if alt_enabled() else EXTRACTED
+        if not alt_enabled():
+            EXTRACTED.mkdir(mode=0o700)
+            for name, digest in PIN.items():
+                package = PAYLOAD / name
+                need(hashlib.sha256(package.read_bytes()).hexdigest() == digest, "wrong guest package bytes")
+                subprocess.run(["dpkg-deb", "-x", str(package), str(EXTRACTED)],
+                               check=True, timeout=3)
         tty = os.open("/dev/tty0", os.O_RDWR | os.O_NOCTTY | os.O_NOFOLLOW | os.O_CLOEXEC)
         need(stat.S_ISCHR(os.fstat(tty).st_mode) and os.fstat(tty).st_rdev == os.makedev(4, 0),
              "fixture lacks exact Linux tty0")
@@ -230,7 +261,7 @@ def after_custody(parent, cards):
         if os.getenv("MELANIA_QEMU_FRESH_RENDERER") == "YES_DISPOSABLE_QEMU":
             env["MELANIA_QEMU_FRESH_RENDERER"] = "YES_DISPOSABLE_QEMU"
             env["MELANIA_QEMU_FRESH_BLACK_BOOT"] = BOOT_MODE
-            env.update(mesa_env(MESA_PREFIX))
+            env.update(mesa_env(ALT_ROOT/"mesa" if alt_enabled() else MESA_PREFIX,seat_prefix))
         # Noble seatd 0.8 has a compiled /run/seatd.sock, not a -s
         # option. Bind only the new private directory over /run in
         # seatd's own mount namespace so it cannot see any ambient socket.
@@ -246,7 +277,7 @@ def after_custody(parent, cards):
                 "/usr/bin/unshare", "--mount", "--propagation", "private",
                 "/bin/sh", "-ec",
                 'mount --bind /run/melania-fresh-black /run; exec "$1" -l info',
-                "melania-seatd", str(EXTRACTED / "usr/sbin/seatd"),
+                "melania-seatd", str(seat_prefix / "usr/sbin/seatd"),
             ], env=env, stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd)
         finally:
             os.close(log_fd)
@@ -305,10 +336,12 @@ if __name__ == "__main__":
         need(renderer in ("", "YES_DISPOSABLE_QEMU") and (not renderer or mode == BOOT_MODE),
              "fresh renderer requires exact opt-in clean-boot profile")
 
+        need(not alt_enabled() or renderer=="YES_DISPOSABLE_QEMU","separate .5 renderer opt-in required")
+
         def admit_before():
             verify_boot("before")
             if renderer:
-                renderer_preflight()
+                (alt_renderer_preflight if alt_enabled() else renderer_preflight)()
 
         before = admit_before if mode == BOOT_MODE else None
         runpy.run_path(str(PAYLOAD / "qemu-drm-driver-rebind-guest.py"))["main"](after_custody, before)
