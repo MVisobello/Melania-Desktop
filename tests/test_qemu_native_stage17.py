@@ -45,6 +45,23 @@ class NativeGuestEndToEnd(unittest.TestCase):
         self.assertIn('MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=', HOST)
         self.assertIn('MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=', GUEST)
 
+    def test_guest_seed_skips_only_optional_appstream_indexes_before_packages(self):
+        seed = HOST.split("cat > user-data <<EOF\n", 1)[1].split("\nEOF", 1)[0]
+        self.assertIn("packages:\n  - seatd\n", seed)
+        extra = seed.split("write_files:\n", 1)[1].split(
+            "  - path: /usr/local/sbin/melania-qemu-native-guest.sh", 1)[0]
+        self.assertIn("  - path: /etc/apt/apt.conf.d/99-melania-qemu-no-dep11\n", extra)
+        self.assertNotIn("defer:", extra)
+        settings = extra.split("    content: |\n", 1)[1].splitlines()
+        self.assertEqual(settings, [
+            f'      Acquire::IndexTargets::deb::{target}::DefaultEnabled "false";'
+            for target in ("DEP-11", "DEP-11-icons-small", "DEP-11-icons",
+                           "DEP-11-icons-hidpi", "DEP-11-icons-large", "DEP-11-icons-large-hidpi")
+        ])
+        self.assertNotIn("No-Cache", seed)
+        self.assertNotIn("apt.conf.d/99-melania-qemu-no-dep11", HOST.split("cat > user-data", 1)[0])
+        self.assertIn("cloud-localds seed.iso user-data meta-data", HOST)
+
     def test_guest_requires_dedicated_vm_tty_and_seatd(self):
         for needle in ("QEMU_DMI_required", "/dev/tty1", "/dev/dri/card0",
                        "LIBSEAT_BACKEND=seatd", "systemctl start seatd",

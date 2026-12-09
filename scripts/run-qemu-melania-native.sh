@@ -174,6 +174,18 @@ packages:
   - libgtk-4-1
   - gsettings-desktop-schemas
 write_files:
+  # NoCloud guest only: cloud-init writes this during init, before the final
+  # package module. Skip the optional AppStream catalogue and icons, never
+  # apt's Packages/InRelease metadata, hash checks, or Ubuntu security suites.
+  - path: /etc/apt/apt.conf.d/99-melania-qemu-no-dep11
+    permissions: '0644'
+    content: |
+      Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons-small::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons-hidpi::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons-large::DefaultEnabled "false";
+      Acquire::IndexTargets::deb::DEP-11-icons-large-hidpi::DefaultEnabled "false";
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
     permissions: '0700'
     encoding: b64
