@@ -2966,24 +2966,46 @@ run_dual_output_probe() (
     fatal 'dual_output_guest_expected_one_head_baseline_missing'
   log="$(mktemp -t melania-dual-output-XXXXXX)"
   trap 'if ((restored==0)); then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
-  printf '%s\n' on > "$second/status" || fatal 'dual_output_virtual_connect_failed'
-  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
-      "$(cat "$second/enabled")" == disabled ]] ||
-    fatal 'dual_output_guest_connected_inactive_baseline_missing'
+  local edid="${MELANIA_QEMU_DUAL_REFRESH_EDID:-}"
+  if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]] ||
+      fatal 'dual_refresh_EDID_fence_requires_exact_inventory'
+    # Keep Virtual-2 unavailable to fbdev during QEMU's display notification.
+    printf '%s\n' off > "$second/status" || fatal 'dual_refresh_right_force_off_failed'
+  elif [[ -z "$edid" ]]; then
+    printf '%s\n' on > "$second/status" || fatal 'dual_output_virtual_connect_failed'
+    [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
+       "$(cat "$second/enabled")" == disabled ]] ||
+      fatal 'dual_output_guest_connected_inactive_baseline_missing'
+  else
+    fatal 'invalid_explicit_dual_refresh_EDID_scope'
+  fi
   if [[ "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]]; then
-    local edid="${MELANIA_QEMU_DUAL_REFRESH_EDID:-}" left_hash='' right_hash=''
+    local left_hash='' right_hash=''
     if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then
+      local before after reopened
+      edid_ownership() {
+        MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+          MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
+          python3 /mnt/melania-native/qemu-native-refresh-probe.py --edid-ownership-boundary "$1"
+      }
+      before="$(edid_ownership closed)" || fatal 'dual_refresh_unowned_baseline_not_proven'
       left_hash="$(sha256sum < "$first/edid" | cut -d' ' -f1)"
       right_hash="$(sha256sum < "$second/edid" | cut -d' ' -f1)"
-      report 'MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true'
+      report "MELANIA_QEMU_VIRTUAL_EDID_BEFORE_OWNERSHIP=$before"
       MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
         MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 12s \
         python3 /mnt/melania-native/qemu-native-refresh-probe.py --wait-secondary-edid "$left_hash" "$right_hash" ||
           fatal 'dual_refresh_right_raw_edid_not_verified_before_worker'
-      [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
-        fatal 'right_EDID_change_did_not_preserve_unowned_secondary_startup'
-    elif [[ -n "$edid" ]]; then
-      fatal 'invalid_explicit_dual_refresh_EDID_scope'
+      after="$(edid_ownership closed)" || fatal 'dual_refresh_right_not_unowned_after_hotplug'
+      report "MELANIA_QEMU_VIRTUAL_EDID_AFTER_OWNERSHIP=$after"
+      [[ "$after" == "$before" ]] || fatal 'dual_refresh_primary_scanout_changed_during_notification'
+      printf '%s\n' on > "$second/status" || fatal 'dual_refresh_right_force_on_failed'
+      reopened="$(edid_ownership open)" || fatal 'dual_refresh_right_not_unowned_before_worker'
+      report "MELANIA_QEMU_VIRTUAL_EDID_REOPENED_OWNERSHIP=$reopened"
+      [[ "$reopened" == "$before" &&
+         "$(sha256sum < "$first/edid" | cut -d' ' -f1)" == "$left_hash" ]] ||
+        fatal 'dual_refresh_primary_scanout_changed_at_worker_handoff'
     fi
     run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
     printf '%s\n' detect > "$second/status" || fatal 'dual_refresh_inventory_disconnect_restore_failed'

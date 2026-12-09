@@ -1,7 +1,7 @@
-name: Isolated dual refresh capability with private Virtual-2 EDID
+name: Isolated dual refresh capability with fenced Virtual-2 EDID
 on:
   push:
-    branches: ['probe/monitor/dual-refresh-edid-inventory/1953']
+    branches: ['probe/monitor/dual-refresh-edid-inventory/2034']
     paths: ['.github/workflows/qemu-dual-refresh-edid-inventory.yml']
 permissions:
   contents: read
@@ -15,15 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '1f452bbb329df24439c6fac56f2ea9a4cde7dfb3'
-          diff -u <(printf 'A\t.github/workflows/qemu-dual-refresh-edid-inventory.yml\nM\tscripts/melania-qemu-native-guest.sh\nA\tscripts/qemu-native-dual-edid-host.py\nM\tscripts/qemu-native-refresh-probe.py\nM\tscripts/run-qemu-direct-gpu-focused.sh\nA\ttests/test_qemu_native_dual_edid.py\nM\ttests/test_qemu_native_refresh_probe.py\n') <(git diff --name-status HEAD^ HEAD)
+          test "$(git rev-parse HEAD^)" = '68c99baa8f5bc7914a34a7afb08c0c4a1f8df6fd'
+          test "$(git rev-parse HEAD^^)" = '1f452bbb329df24439c6fac56f2ea9a4cde7dfb3'
+          diff -u <(printf 'M\t.github/workflows/qemu-dual-refresh-edid-inventory.yml\nM\tscripts/melania-qemu-native-guest.sh\nM\tscripts/qemu-native-refresh-probe.py\nM\tscripts/run-qemu-direct-gpu-focused.sh\nM\ttests/test_qemu_native_dual_edid.py\n') <(git diff --name-status HEAD^ HEAD)
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_focused_signed_apt.py
