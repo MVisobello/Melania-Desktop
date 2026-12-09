@@ -45,6 +45,21 @@ class NativeGuestEndToEnd(unittest.TestCase):
         self.assertIn('MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=', HOST)
         self.assertIn('MELANIA_QEMU_FULL_GUEST_STORAGE_READY_KIB=', GUEST)
 
+    def test_guest_seed_uses_stock_apt_template_with_only_official_https_mirrors(self):
+        seed = HOST.split("cat > user-data <<EOF\n", 1)[1].split("\nEOF", 1)[0]
+        self.assertEqual(seed.split("\napt:\n", 1)[1].split("\npackages:\n", 1)[0], (
+            "  preserve_sources_list: false\n"
+            "  primary:\n"
+            "    - arches: [amd64]\n"
+            "      uri: https://archive.ubuntu.com/ubuntu/\n"
+            "  security:\n"
+            "    - arches: [amd64]\n"
+            "      uri: https://security.ubuntu.com/ubuntu/"
+        ))
+        self.assertNotIn("sources_list:", seed.replace("preserve_sources_list:", ""))
+        self.assertNotIn("Verify-Peer", seed)
+        self.assertNotIn("Verify-Host", seed)
+
     def test_guest_seed_skips_only_optional_appstream_indexes_before_packages(self):
         seed = HOST.split("cat > user-data <<EOF\n", 1)[1].split("\nEOF", 1)[0]
         self.assertIn("packages:\n  - seatd\n", seed)

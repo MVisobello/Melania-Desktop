@@ -158,6 +158,17 @@ growpart:
 resize_rootfs: true
 ssh_pwauth: false
 disable_root: false
+# The disposable Noble guest keeps cloud-init's stock signed repository
+# template and package list. Use HTTPS on the same hosts; the apt_configure
+# stage runs before the separate final-stage package installation.
+apt:
+  preserve_sources_list: false
+  primary:
+    - arches: [amd64]
+      uri: https://archive.ubuntu.com/ubuntu/
+  security:
+    - arches: [amd64]
+      uri: https://security.ubuntu.com/ubuntu/
 packages:
   - seatd
   - libseat1
