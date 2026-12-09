@@ -1,7 +1,7 @@
 name: Ordinary native lock (QEMU diagnostics)
 on:
   push:
-    branches: ['review/lock/ordinary/**', 'probe/lock/ordinary-dual-vm/**', 'probe/lock/ordinary-prewarm-vm/**', 'probe/lock/ordinary-integrated-vm/**', 'probe/lock/ordinary-dual-owned-vm/**', 'probe/lock/ordinary-dual-pam-vm/**', 'probe/lock/ordinary-dual-replay-vm/**', 'probe/lock/ordinary-dual-replay-fault-vm/**', 'probe/lock/ordinary-dual-replay-input-vm/**', 'probe/lock/ordinary-dual-replay-combined-vm/**']
+    branches: ['review/lock/ordinary/**', 'probe/lock/ordinary-dual-vm/**', 'probe/lock/ordinary-prewarm-vm/**', 'probe/lock/ordinary-integrated-vm/**', 'probe/lock/ordinary-dual-owned-vm/**', 'probe/lock/ordinary-dual-pam-vm/**', 'probe/lock/ordinary-dual-replay-vm/**', 'probe/lock/ordinary-dual-replay-fault-vm/**', 'probe/lock/ordinary-dual-replay-input-vm/**', 'probe/lock/ordinary-dual-replay-combined-vm/**', 'probe/lock/ordinary-dual-preprompt-vm/**']
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -78,7 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-dual-replay-combined-vm/') && fromJSON('["dual-pam-replay-fault", "dual-pam-replay-input"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-replay-input-vm/') && fromJSON('["dual-pam-replay-input"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-replay-fault-vm/') && fromJSON('["dual-pam-replay-fault"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-replay-vm/') && fromJSON('["dual-pam-replay"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-pam-vm/') && fromJSON('["dual-pam"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-owned-vm/') && fromJSON('["dual-owned"]') || startsWith(github.ref_name, 'probe/lock/ordinary-integrated-vm/') && fromJSON('["dual-held", "restore"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-vm/') && fromJSON('["dual-held"]') || startsWith(github.ref_name, 'probe/lock/ordinary-prewarm-vm/') && fromJSON('["restore"]') || fromJSON('["refusal", "auth", "restore", "restore-input"]') }}
+        plan: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/probe/lock/ordinary-dual-preprompt-vm/') && fromJSON('["dual-held-preprompt"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-replay-combined-vm/') && fromJSON('["dual-pam-replay-fault", "dual-pam-replay-input"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-replay-input-vm/') && fromJSON('["dual-pam-replay-input"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-replay-fault-vm/') && fromJSON('["dual-pam-replay-fault"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-replay-vm/') && fromJSON('["dual-pam-replay"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-pam-vm/') && fromJSON('["dual-pam"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-owned-vm/') && fromJSON('["dual-owned"]') || startsWith(github.ref_name, 'probe/lock/ordinary-integrated-vm/') && fromJSON('["dual-held", "restore"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-vm/') && fromJSON('["dual-held"]') || startsWith(github.ref_name, 'probe/lock/ordinary-prewarm-vm/') && fromJSON('["restore"]') || fromJSON('["refusal", "auth", "restore", "restore-input"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     steps:

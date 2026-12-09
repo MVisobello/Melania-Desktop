@@ -3,7 +3,14 @@
 # Refusal is the default; held is a distinct disposable VM with no unlock.
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
-plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
+requested_plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
+plan="$requested_plan"
+unset MELANIA_QEMU_NATIVE_PREPROMPT_PROOF
+preprompt_env=()
+if [[ "$requested_plan" == dual-held-preprompt ]]; then
+  plan=dual-held
+  preprompt_env=(MELANIA_QEMU_NATIVE_PREPROMPT_PROOF=YES_DISPOSABLE_QEMU)
+fi
 [[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]] || exit 78
 guest="$(realpath "$1")"
 locker="$(realpath "$2")"
@@ -34,6 +41,11 @@ cat > guest.sh <<'GUEST'
 #!/bin/bash
 set -euo pipefail
 plan="$(cat /mnt/lock-proof/plan)"
+unset MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPROMPT_PROOF
+if [[ "$plan" == dual-held-preprompt ]]; then
+  plan=dual-held
+  export MELANIA_NATIVE_QEMU_ORDINARY_LOCK_PREPROMPT_PROOF=YES_DISPOSABLE_QEMU
+fi
 [[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]
 exec > /dev/ttyS0 2>&1
 code=1
@@ -281,7 +293,7 @@ grep -Fxq 'MELANIA_NATIVE_ORDINARY_LOCK_OPTICS_REFUSES_LOCKED=true' "$log"
 echo 'MELANIA_LOCK_ROLE_VM_GUEST_EXIT=0'
 code=0
 GUEST
-printf '%s\n' "$plan" > plan
+printf '%s\n' "$requested_plan" > plan
 payload=(melania-native lock-wire-client guest.sh plan)
 if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   protocol="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
@@ -370,7 +382,7 @@ timeout --signal=TERM --kill-after=5s 900s qemu-system-x86_64 \
   -chardev "socket,id=lockproof,path=$work/lock.sock,server=on,wait=off" \
   -device virtserialport,bus=lockbus.0,chardev=lockproof,name=org.melania.qemu.ordinary-lock-proof &
 vm=$!
-if ! MELANIA_LOCK_ROLE_VM_PLAN="$plan" python3 "$observer" "$work/optics.qmp" "$work/lock.sock" "$report/serial.log" "$report" > "$report/host.log" 2>&1; then
+if ! env MELANIA_LOCK_ROLE_VM_PLAN="$plan" "${preprompt_env[@]}" python3 "$observer" "$work/optics.qmp" "$work/lock.sock" "$report/serial.log" "$report" > "$report/host.log" 2>&1; then
   cat "$report/host.log"
   tail -n 150 "$report/serial.log"
   exit 1
@@ -378,3 +390,6 @@ fi
 wait "$vm"
 vm=''
 cat "$report/host.log"
+if [[ "$requested_plan" == dual-held-preprompt ]]; then
+  printf '%s\n' 'MELANIA_LOCK_ROLE_VM_HOST_PREPROMPT_QEMU_EXIT=0' | tee -a "$report/host.log"
+fi
