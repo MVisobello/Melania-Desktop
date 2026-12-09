@@ -1455,6 +1455,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        [flag] if flag=="--experimental-physical-atomic-preflight" =>{
+            assert_dedicated_console();
+            if let Err(error)=melania_native::physical_atomic_preflight::run() {
+                eprintln!("Melania physical atomic TEST_ONLY: {error}");
+                std::process::exit(1);
+            }
+        }
         [flag] if flag=="--experimental-wayland-seat" =>{
             assert_dedicated_console();
             assert_qemu_test_guest();
