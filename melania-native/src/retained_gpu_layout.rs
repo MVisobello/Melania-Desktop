@@ -111,6 +111,11 @@ pub(crate) fn stage_horizontal_mode_layout(
 
 type ProjectedMode=(u32,crate::outputs::ExactModeKey,crate::output_scale::ScanoutProjection);
 
+/// The translated case only stages bounded diagnostic geometry. It
+/// grants no DRM authority and does not activate a live fixture.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum HorizontalPreviewAnchor { Origin, Translated64 }
+
 /// Stage a two-head desktop in upright logical coordinates independently
 /// of each connector's actual scanout coordinates. Hand the raw timing
 /// label and its projection back together; transposed desktop dimensions
@@ -121,12 +126,42 @@ pub(crate) fn stage_horizontal_oriented_mode_layout(
     current:&crate::output_scale::ScaledDesktopLayout,
     modes:&[(u32,crate::outputs::ExactModeKey,crate::native_mode_preview::OutputOrientation)],
 )->Result<(Vec<ProjectedMode>,crate::output_scale::ScaledDesktopLayout,GpuViewport),&'static str> {
+    stage_horizontal_oriented_mode_layout_anchored(current,modes,HorizontalPreviewAnchor::Origin)
+}
+
+pub(crate) fn stage_horizontal_oriented_mode_layout_anchored(
+    current:&crate::output_scale::ScaledDesktopLayout,
+    modes:&[(u32,crate::outputs::ExactModeKey,crate::native_mode_preview::OutputOrientation)],
+    anchor:HorizontalPreviewAnchor,
+)->Result<(Vec<ProjectedMode>,crate::output_scale::ScaledDesktopLayout,GpuViewport),&'static str> {
     use crate::output_scale::{ScaledDesktopLayout,ScanoutProjection};
+    use crate::native_mode_preview::OutputOrientation::{Normal,Degrees180};
     let mut previous=current.outputs().to_vec();
     if previous.len()!=2 || modes.len()!=previous.len() {return Err("mode plan requires both active heads");}
     previous.sort_unstable_by_key(|head|(head.logical_x,head.id));
-    let mut old_edge=0i32;
-    let mut new_edge=0i32;
+    let origin=match anchor {
+        HorizontalPreviewAnchor::Origin=>0,
+        HorizontalPreviewAnchor::Translated64=>{
+            let left=previous[0];
+            let right=previous[1];
+            let exact=|id,width,height,refresh,right:bool| modes.iter().any(|(connector,key,orientation)|
+                (*connector,key.width,key.height,key.refresh_millihz)==(id,width,height,refresh) &&
+                    (*orientation==Normal || (right && *orientation==Degrees180)));
+            if (left.logical_x,left.logical_y,left.physical_width,left.physical_height,left.scale.numerator())
+                    !=(64,0,1280,800,120) ||
+                (right.logical_x,right.logical_y,right.physical_width,right.physical_height,right.scale.numerator())
+                    !=(1344,0,1024,768,120) ||
+                !exact(left.id,1280,800,74994,false) || !exact(right.id,1024,768,60004,true) ||
+                current.projections().iter().any(|mapping|
+                    mapping.orientation()!=Normal &&
+                    (mapping.native_head().id!=right.id || mapping.orientation()!=Degrees180)) {
+                return Err("translated preview must retain the exact two-head timing and layout");
+            }
+            64
+        },
+    };
+    let mut old_edge=origin;
+    let mut new_edge=origin;
     let mut height=i32::MAX;
     let mut mappings=Vec::with_capacity(previous.len());
     for mut head in previous {
@@ -1410,4 +1445,39 @@ fn surviving_projection_keeps_physical_mode_separate_from_logical_window_and_poi
     assert_eq!(GpuViewport::for_single_origin_projection(rotated,36).unwrap().size(),(534,854));
     assert!(viewport(fractional,Normal,43).is_err());
     assert!(viewport(ScaledOutput{logical_x:-1200,..fractional},Normal,36).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn translated_diagnostic_keeps_raw_timings_and_rotates_only_the_right_projection() {
+    use crate::{native_mode_preview::OutputOrientation::{Normal,Degrees90,Degrees180},
+        output_scale::{OutputScale120,ScaledDesktopLayout,ScaledOutput},outputs::ExactModeKey};
+    let scale=OutputScale120::new(120).unwrap();
+    let left=ScaledOutput{id:36,logical_x:64,logical_y:0,physical_width:1280,physical_height:800,scale};
+    let right=ScaledOutput{id:43,logical_x:1344,physical_width:1024,physical_height:768,..left};
+    let a=ExactModeKey{width:1280,height:800,refresh_millihz:74994};
+    let b=ExactModeKey{width:1024,height:768,refresh_millihz:60004};
+    let modes=[(36,a,Normal),(43,b,Degrees180)];
+    let stage=|current:&ScaledDesktopLayout,modes:&[(u32,ExactModeKey,crate::native_mode_preview::OutputOrientation)]|
+        stage_horizontal_oriented_mode_layout_anchored(
+        current,modes,HorizontalPreviewAnchor::Translated64);
+    let mut current=ScaledDesktopLayout::default();
+    current.reconfigure(vec![right,left]).unwrap();
+    assert!(stage_horizontal_oriented_mode_layout(&current,&modes).is_err());
+    let (outputs,changed,viewport)=stage(&current,&modes).unwrap();
+    assert_eq!((outputs[0].0,outputs[0].1,outputs[0].2.native_head()),(36,a,left));
+    assert_eq!((outputs[1].0,outputs[1].1,outputs[1].2.native_head()),(43,b,right));
+    assert_eq!(outputs[0].2.orientation(),Normal);
+    assert_eq!(outputs[1].2.orientation(),Degrees180);
+    assert_eq!(viewport.size(),(2368,768));
+    assert_eq!(current.logical().outputs(),changed.logical().outputs());
+    assert_eq!(current.projections()[1].orientation(),Normal);
+    let (_,restored,_)=stage(&changed,&[(36,a,Normal),(43,b,Normal)]).unwrap();
+    assert_eq!(restored.projections(),current.projections());
+    for bad in [[(36,a,Degrees180),(43,b,Normal)],[(36,a,Normal),(43,b,Degrees90)],
+        [(36,a,Normal),(43,ExactModeKey{refresh_millihz:60000,..b},Degrees180)]] {
+        assert!(stage(&current,&bad).is_err());
+    }
+    current.reconfigure(vec![left,ScaledOutput{logical_x:1345,..right}]).unwrap();
+    assert!(stage(&current,&modes).is_err());
 }
