@@ -2050,6 +2050,8 @@ run_native_xdg_multihead_shm_probe() (
       elif [[ "$dense_survivor" == YES_DISPOSABLE_QEMU ]]; then
         server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE=YES_DISPOSABLE_QEMU)
         client_environment+=(MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE=YES_DISPOSABLE_QEMU)
+      elif [[ "$mixed" == 1 ]]; then
+        server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_MIXED_STARTUP=YES_DISPOSABLE_QEMU)
       fi
     fi
   fi
