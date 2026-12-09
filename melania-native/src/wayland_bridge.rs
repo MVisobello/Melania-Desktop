@@ -6769,6 +6769,15 @@ type VtRoute = (
 /// Borrow the registered FD without constructing a DrmDeviceFd wrapper,
 /// which can take/drop master. This route check never changes KMS state.
 fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
+    read_vt_route_with_shape(owner,true)
+}
+
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+fn read_vt_route_any(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
+    read_vt_route_with_shape(owner,false)
+}
+
+fn read_vt_route_with_shape(owner:&OwnedSeatCard, single:bool)->Result<VtRoute,Box<dyn Error>> {
     use std::os::fd::{AsFd,BorrowedFd};
     struct Readback<'a>(&'a OwnedFd);
     impl AsFd for Readback<'_> {
@@ -6779,7 +6788,7 @@ fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
     let fd=owner.live_fd()?;
     melania_native::native_drm_master::verify_drm_master(fd.as_fd())?;
     let route=melania_native::native_output_topology::inspect_stable_active_outputs_with_timings(&Readback(fd))?;
-    route.0.single_active()?;
+    if single {route.0.single_active()?;}
     melania_native::native_drm_master::verify_drm_master(fd.as_fd())?;
     Ok(route)
 }
@@ -7022,7 +7031,19 @@ fn stage_embedded_multi_shm(
         println!("MELANIA_NATIVE_QEMU_MIXED_SURVIVOR_STARTUP_BOUND_SECONDS={}",startup_budget.as_secs());
     }
     match ready_rx.recv_timeout(startup_budget) {
-        Ok(ready)=>{
+        Ok(notice)=>{
+            let ready=match notice.into_ordinary() {
+                Ok(ready)=>ready,
+                Err(error)=>{
+                    // Terminal has no stock Wayland publication. This
+                    // variant is currently constructible only in the
+                    // test backend. It cannot authorize root retirement.
+                    drop(gpu_tx);
+                    drop(worker);
+                    let _=presenter.join();
+                    return Err(error.into());
+                }
+            };
             if let Some(clock)=startup_clock {
                 println!("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_RECEIVED_MS={} budget_ms={}",clock.elapsed().as_millis(),startup_budget.as_millis());
             }
@@ -8021,7 +8042,68 @@ fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
     (!state.qemu_x11_sleep_replay || state.qemu_x11_sleep_painted)
 }
 
+/// Early bridge route, selected before calloop sources and before any
+/// ordinary startup payload can be exposed. A future root-pinned terminal
+/// caller must use the no-input route and a distinct lifetime loop; Greetd
+/// admission or a boot marker does not itself construct this route.
+#[derive(Clone,Copy)]
+enum EarlyBridgeRoute {
+    Ordinary,
+    TerminalNoInput(TerminalRouteSeal),
+}
+
+#[derive(Clone,Copy)]
+struct TerminalRouteSeal {
+    #[cfg(test)]
+    _private: (),
+    #[cfg(not(test))]
+    _uninhabited: std::convert::Infallible,
+}
+
+impl EarlyBridgeRoute {
+    fn install_input_source<E>(self, ordinary:impl FnOnce()->Result<(),E>)->Result<(),E>{
+        match self {
+            Self::Ordinary=>ordinary(),
+            Self::TerminalNoInput(_)=>Ok(()),
+        }
+    }
+
+    fn require_ordinary_publication(self)->Result<(),&'static str>{
+        match self {
+            Self::Ordinary=>Ok(()),
+            Self::TerminalNoInput(_)=>Err("terminal no-input route cannot publish an ordinary bridge"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod early_bridge_route_tests {
+    use super::{EarlyBridgeRoute, TerminalRouteSeal};
+    #[test]
+    fn terminal_route_never_registers_ordinary_libinput_or_allows_publication() {
+        let called=std::cell::Cell::new(0);
+        let source=||->Result<(),()> {called.set(called.get()+1);Ok(())};
+        let terminal=EarlyBridgeRoute::TerminalNoInput(TerminalRouteSeal {_private:()});
+        terminal.install_input_source(source).unwrap();
+        assert_eq!(called.get(),0);
+        assert!(terminal.require_ordinary_publication().is_err());
+        let ordinary=EarlyBridgeRoute::Ordinary;
+        ordinary.install_input_source(source).unwrap();
+        assert_eq!(called.get(),1);
+        assert!(ordinary.require_ordinary_publication().is_ok());
+    }
+}
+
+#[path="qemu_greetd_terminal_boot.rs"]
+mod qemu_greetd_terminal_boot;
+
 pub fn run() -> Result<(),Box<dyn Error>> {
+    if qemu_greetd_terminal_boot::run_if_selected()?.is_some() {
+        return Ok(());
+    }
+    // No installed root terminal profile/runtime producer yet. Keeping the
+    // normal choice explicit ensures no env or prior admission selects it.
+    let early_route=EarlyBridgeRoute::Ordinary;
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
     let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss,dual_idle_vt,gbm_shm_vt,direct_shm_vt)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
@@ -8342,7 +8424,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // must actually suspend it, not just ignore subsequent input events.
     let mut udev_input_context=context.clone();
     let mut resume_input_context=context.clone();
-    events.handle().insert_source(backend,|event,_,state|handle_input(state,event))?;
+    early_route.install_input_source(|| {
+        events.handle().insert_source(backend,|event,_,state|handle_input(state,event))?;
+        Ok::<(),Box<dyn Error>>(())
+    })?;
+    // libseat and udev registrations below are independent of this
+    // choice; retaining lifecycle observers never activates app input.
+
     events.handle().insert_source(notifier,move |event,_,state|{
         match event {
             SessionEvent::PauseSession=>{
@@ -9067,6 +9155,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         println!("MELANIA_NATIVE_LIBSEAT_DRM_ACQUIRED=true");
         println!("MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true");
     }
+    // A terminal request must enter its own bounded lifetime branch before
+    // this point. It cannot consume the desktop layout or reach frame/control/
+    // Wayland listener binds through ordinary fallthrough.
+    early_route.require_ordinary_publication()?;
     // Create the global only after its current/preferred mode is known.
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
     if let Some(ready)=multi_head_ready {

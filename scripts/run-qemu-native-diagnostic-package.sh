@@ -12,6 +12,11 @@ esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 admission=no
 dual_admission=no
+dual_terminal=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-terminal-boot ]]; then
+  dual_terminal=yes
+  login_load=greetd-dual-admission
+fi
 dual_prepare=no
 if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-prepare ]]; then
   dual_prepare=yes
@@ -110,6 +115,13 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
         printf '%s\n' greetd-dual-admission > payload/login-dual-profile
         chmod 0444 payload/login-dual-profile
         files+=(login-dual-profile)
+        if [[ "$dual_terminal" == yes ]]; then
+          printf '%s\n' greetd-terminal-boot-only > payload/login-terminal-admission-profile
+          chmod 0444 payload/login-terminal-admission-profile
+          install -m 0444 "$root/scripts/qemu-native-terminal-root-witness.py" payload/login-terminal-root-witness.py
+          install -m 0444 "$root/scripts/qemu-native-terminal-root-supervisor.py" payload/login-terminal-root-supervisor.py
+          files+=(login-terminal-admission-profile login-terminal-root-witness.py login-terminal-root-supervisor.py)
+        fi
         if [[ "$dual_prepare" == yes ]]; then
           printf '%s\n' greetd-dual-prepare > payload/login-dual-prepare-profile
           chmod 0444 payload/login-dual-prepare-profile
@@ -186,6 +198,25 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 0 ]] ||
       die 'No exact packaged startup refusal and fresh Labwc login observed'
+  elif [[ "$dual_terminal" == yes ]]; then
+    ! grep -Eq '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=|^MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_(SUBMIT|COMMIT|FLIP|SCANOUT)|^MELANIA_QEMU_DM_GREETD_DUAL_THEN_LABWC_PASS=true$' "$normalized" ||
+      die 'Ordinary compositor or tagged scanout evidence in the terminal-only run'
+    awk '
+      /^MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2$/ { boot=NR; b++ }
+      /^MELANIA_NATIVE_QEMU_GREETD_TERMINAL_BOOT_HELD_NO_WAYLAND=true$/ { blocked=NR; k++ }
+      /^MELANIA_NATIVE_QEMU_GREETD_TERMINAL_ORIGINAL_CONSOLE_RELEASED=true$/ { released=NR; v++ }
+      /^MELANIA_QEMU_DM_ROOT_NATIVE_SESSION_PINNED=/ { pin=NR; p++; pin_id=$0; sub(/^.*PINNED=/,"",pin_id); sub(/ .*/,"",pin_id) }
+      /^MELANIA_QEMU_DM_TERMINAL_ROOT_STARTUP_NO_LISTENER=/ { held=NR; h++; first=$0; sub(/^.*NO_LISTENER=/,"",first) }
+      /^MELANIA_QEMU_DM_TERMINAL_ROOT_STOP_ISSUED=/ { stop=NR; s++; handoff=$0; sub(/^.*STOP_ISSUED=/,"",handoff) }
+      /^MELANIA_QEMU_DM_TERMINAL_ROOT_PROCESS_REAPED=/ { reaped=NR; r++; last=$0; sub(/^.*PROCESS_REAPED=/,"",last) }
+      /^MELANIA_QEMU_DM_ROOT_NATIVE_SESSION_GONE=/ { gone=NR; g++; gone_id=$0; sub(/^.*GONE=/,"",gone_id) }
+      /^MELANIA_QEMU_DM_TERMINAL_ROOT_OUTER_CONSOLE_ONE=/ { console=NR; c++; console_id=$0; sub(/^.*ONE=/,"",console_id) }
+      /^MELANIA_QEMU_DM_GREETD_TERMINAL_THEN_LABWC_PASS=true$/ { labwc=NR; l++ }
+      END { split(first,parts," "); exit !(b==1 && k==1 && v==1 && boot<blocked && blocked<released &&
+                  p==1 && h==1 && s==1 && r==1 && g==1 && c==1 && l==1 &&
+                  first==handoff && first==last && parts[1]==pin_id && pin_id==gone_id && gone_id==console_id &&
+                  pin<held && held<stop && stop<reaped && reaped<gone && gone<console && console<labwc) }
+    ' "$normalized" || die 'Wrong terminal root process/retirement proof order'
   elif [[ "$dual_admission" == yes ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_GREETD_DUAL_THEN_LABWC_PASS=true' "$normalized")" == 1 &&
        "$(grep -Fxc 'MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2' "$normalized")" == 1 &&
@@ -200,7 +231,7 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'No authenticated native and Labwc sequence observed'
   fi
-  if [[ "$admission" == yes ]]; then
+  if [[ "$admission" == yes && "$dual_terminal" == no ]]; then
     awk -v dual="$dual_admission" '
       /^MELANIA_QEMU_DM_GREETD_DUAL_ROOT_SHUTDOWN=/ { shutdown=NR; h++ }
       /^MELANIA_QEMU_DM_ROOT_RUNTIME_PINNED=/ { pinned=NR; p++ }

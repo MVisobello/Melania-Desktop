@@ -32,6 +32,7 @@ made_greeter=0
 registry=$(mktemp)
 forced_second=
 dual_admission=no
+dual_terminal=no
 cleanup() {
   local code=$?
   set +e
@@ -116,6 +117,21 @@ if [[ -e "$payload/login-dual-profile" || -L "$payload/login-dual-profile" ]]; t
      "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
      "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
     die dual_admission_requires_dormant_virtio_secondary
+  if [[ -e "$payload/login-terminal-admission-profile" || -L "$payload/login-terminal-admission-profile" ]]; then
+    [[ ! -e "$payload/login-dual-prepare-profile" &&
+       -f "$payload/login-terminal-admission-profile" && ! -L "$payload/login-terminal-admission-profile" &&
+       "$(stat -c '%u:%a:%s' "$payload/login-terminal-admission-profile")" == 0:444:26 &&
+       "$(cat "$payload/login-terminal-admission-profile")" == greetd-terminal-boot-only &&
+       -f "$payload/login-terminal-root-supervisor.py" && ! -L "$payload/login-terminal-root-supervisor.py" &&
+       -f "$payload/login-terminal-root-witness.py" && ! -L "$payload/login-terminal-root-witness.py" ]] ||
+      die invalid_separate_terminal_boot_profile
+    terminal_initial_card="$(cat /sys/class/drm/card0/dev)"
+    terminal_initial_primary="$(readlink -f "$first")"
+    terminal_initial_modes="$(cat "$first/modes")"
+    [[ -n "$terminal_initial_modes" && "$terminal_initial_card" =~ ^[0-9]+:[0-9]+$ ]] ||
+      die terminal_initial_primary_not_pinned
+    dual_terminal=yes
+  fi
   forced_second="$second/status"
   printf '%s\n' on > "$forced_second"
   [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
@@ -160,8 +176,13 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
   publish_root_observation "$old_id" native-observed
   if [[ "$workload" == runtime-incomplete ]]; then
     cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die cannot_query_native_scope
-    /usr/bin/python3 "$payload/login-runtime-witness.py" "$uid" "$old_id" "$cgroup" ||
-      die native_runtime_not_independently_retired
+    if [[ "$dual_terminal" == yes ]]; then
+      /usr/bin/python3 "$payload/login-terminal-root-supervisor.py" "$uid" "$old_id" "$cgroup" ||
+        die terminal_runtime_not_independently_retired
+    else
+      /usr/bin/python3 "$payload/login-runtime-witness.py" "$uid" "$old_id" "$cgroup" ||
+        die native_runtime_not_independently_retired
+    fi
   fi
   retirement_deadline=$((SECONDS+25))
   while :; do
@@ -177,14 +198,31 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
   done
   printf 'MELANIA_QEMU_DM_ROOT_NATIVE_SESSION_GONE=%s\n' "$old_id"
   if [[ "$dual_admission" == yes ]]; then
+    clean="MELANIA_QEMU_DM_GREETD_DUAL_NATIVE_CLEAN=true id=$old_id"
+    if [[ "$dual_terminal" == yes ]]; then
+      clean="MELANIA_QEMU_DM_GREETD_TERMINAL_NATIVE_CLEAN=true id=$old_id"
+    fi
     [[ -f "$base/user/native.log" && ! -L "$base/user/native.log" &&
-       "$(grep -Fxc "MELANIA_QEMU_DM_GREETD_DUAL_NATIVE_CLEAN=true id=$old_id" "$base/user/native.log")" == 1 &&
+       "$(grep -Fxc "$clean" "$base/user/native.log")" == 1 &&
        "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
        "$(cat "$second/enabled")" == disabled ]] || die installed_dual_console_not_restored
     printf '%s\n' detect > "$forced_second"
     [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
       die installed_dual_secondary_not_retired
     forced_second=
+    if [[ "$dual_terminal" == yes ]]; then
+      # Real KMS restoration is proved by the installed worker; this
+      # independent root gate verifies historical connector/device and
+      # mode catalogue, not a sysfs claim about exact active timings.
+      [[ "$cgroup" == "/user.slice/user-$uid.slice/session-$old_id.scope" &&
+         ! -e "/sys/fs/cgroup$cgroup" &&
+         "$(cat /sys/class/drm/card0/dev)" == "$terminal_initial_card" &&
+         "$(readlink -f "$first")" == "$terminal_initial_primary" &&
+         "$(cat "$first/modes")" == "$terminal_initial_modes" &&
+         "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled ]] ||
+        die terminal_scope_or_outer_console_changed
+      printf 'MELANIA_QEMU_DM_TERMINAL_ROOT_OUTER_CONSOLE_ONE=%s\n' "$old_id"
+    fi
   elif [[ "$workload" == runtime-incomplete ]]; then
     [[ -f "$base/user/native.log" && ! -L "$base/user/native.log" &&
        "$(grep -Fxc "MELANIA_QEMU_DM_NATIVE_RUNTIME_INCOMPLETE=1 id=$old_id frames=12/24" "$base/user/native.log")" == 1 ]] ||
@@ -250,6 +288,8 @@ done
 printf 'MELANIA_QEMU_DM_DISTINCT_LOGIND_SESSIONS=%s %s\n' "$native_id" "$labwc_id"
 if [[ "$workload" == startup-refusal ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true'
+elif [[ "$dual_terminal" == yes ]]; then
+  printf '%s\n' 'MELANIA_QEMU_DM_GREETD_TERMINAL_THEN_LABWC_PASS=true'
 elif [[ "$dual_admission" == yes ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_GREETD_DUAL_THEN_LABWC_PASS=true'
 elif [[ "$workload" == runtime-incomplete ]]; then

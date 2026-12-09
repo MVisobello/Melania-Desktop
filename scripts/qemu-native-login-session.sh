@@ -56,12 +56,62 @@ if [[ -e "$prepare_profile" || -L "$prepare_profile" ]]; then
   dual_prepare=yes
 fi
 unset MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_PREPARE
+dual_terminal=no
+terminal_profile="$payload/login-terminal-admission-profile"
+if [[ -e "$terminal_profile" || -L "$terminal_profile" ]]; then
+  [[ "$dual_admission" == yes && "$dual_prepare" == no && -f "$terminal_profile" &&
+     ! -L "$terminal_profile" && "$(stat -c '%u:%a:%s' "$terminal_profile")" == 0:444:26 &&
+     "$(cat "$terminal_profile")" == greetd-terminal-boot-only &&
+     "$(findmnt -no FSTYPE,OPTIONS --target "$terminal_profile")" =~ ^iso9660[[:space:]]ro(,|$) ]] ||
+    fail invalid_terminal_boot_profile
+  dual_terminal=yes
+fi
 child=''
 cleanup() {
   if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi
 }
 trap cleanup EXIT
-if [[ "$mode:$refusal" == native:yes ]]; then
+if [[ "$mode:$dual_terminal" == native:yes ]]; then
+  for ((i=0;i<100;i++)); do
+    [[ -f "$base/native-observed" ]] && break
+    sleep .2
+  done
+  [[ "$(cat "$base/native-observed")" == "$XDG_SESSION_ID" ]] || fail root_did_not_pin_terminal_session
+  exec {console_fd}<&0
+  env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    XDG_SESSION_ID="$XDG_SESSION_ID" XDG_SESSION_TYPE=wayland LIBSEAT_BACKEND=logind \
+    MELANIA_NATIVE_QEMU_GREETD_TERMINAL_ADMISSION=YES_DISPOSABLE_QEMU \
+    MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
+    MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+    MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
+    MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+    MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
+    MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU \
+    MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT=YES_DISPOSABLE_QEMU \
+    MELANIA_NATIVE_QEMU_GREETD_DUAL_READBACK=YES_DISPOSABLE_QEMU \
+    /usr/bin/melania-native-diagnostic --experimental-wayland-seat <&"$console_fd" >"$work/render.log" 2>&1 &
+  child=$!
+  for ((i=0;i<320;i++)); do
+    grep -Fxq 'MELANIA_NATIVE_QEMU_GREETD_TERMINAL_BOOT_HELD_NO_WAYLAND=true' "$work/render.log" && break
+    kill -0 "$child" 2>/dev/null || fail terminal_worker_exited_before_nomination
+    sleep .1
+  done
+  [[ "$(grep -Fxc 'MELANIA_NATIVE_QEMU_GREETD_TERMINAL_BOOT_HELD_NO_WAYLAND=true' "$work/render.log")" == 1 &&
+     "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native ]] ||
+    fail terminal_worker_no_live_boot_receipt
+  # The root observer independently validates this PID. Never create
+  # runtime-ready or provide a made-up Wayland socket.
+  printf '%s\n' "$child" > "$work/terminal-ready.pending"
+  mv -T -- "$work/terminal-ready.pending" "$work/terminal-ready"
+  wait "$child" || fail terminal_runtime_shutdown_failed
+  child=''
+  [[ "$(grep -Fxc 'MELANIA_NATIVE_QEMU_GREETD_TERMINAL_ORIGINAL_CONSOLE_RELEASED=true' "$work/render.log")" == 1 ]] ||
+    fail terminal_original_console_not_released
+  ! grep -Fq 'MELANIA_NATIVE_WAYLAND_SOCKET_READY=' "$work/render.log" ||
+    fail terminal_unexpected_wayland_socket
+  printf 'MELANIA_QEMU_DM_GREETD_TERMINAL_NATIVE_CLEAN=true id=%s\n' "$XDG_SESSION_ID"
+  exit 0
+elif [[ "$mode:$refusal" == native:yes ]]; then
   # Root must first pin our actual live PAM/logind session. The installed
   # executable then takes its real pre-Wayland gate; nothing fakes its exit.
   for ((i=0;i<100;i++)); do

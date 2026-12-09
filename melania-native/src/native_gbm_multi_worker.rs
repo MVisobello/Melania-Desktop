@@ -49,6 +49,83 @@ pub struct QemuMultiShmReady {
     pub viewport:GpuViewport,
     pub live_half_turn_connector:Option<u32>,
     pub live_portrait_connector:Option<u32>,
+    greetd_boot:Option<GreetdBootReadback<control::Mode>>,
+}
+
+/// Sealed facts from the same existing worker's completed two boot flips.
+/// Does not authorize a listener, tagged submit, root attestation or
+/// console release. Layout and ordinary startup handles are not carried.
+pub struct GreetdBootReadback<M> {
+    routes:[crate::native_output_topology::ActiveOutputRoute;2],
+    timings:[crate::native_output_topology::ActiveOutputTiming<M>;2],
+    flips:[crate::native_output_dispatch::MultiOutputFlipReceipt;2],
+}
+
+impl<M:Eq> GreetdBootReadback<M> {
+    fn new(
+        topology:crate::native_output_topology::NativeOutputTopology,
+        timings:Vec<crate::native_output_topology::ActiveOutputTiming<M>>,
+        flips:[crate::native_output_dispatch::MultiOutputFlipReceipt;2],
+    )->Option<Self> {
+        if !match_greetd_boot_fronts(&topology,&flips) {return None;}
+        let mut routes:[_;2]=topology.active.try_into().ok()?;
+        let mut timings:[_;2]=timings.try_into().ok()?;
+        routes.sort_unstable_by_key(|head|u32::from(head.crtc));
+        timings.sort_unstable_by_key(|timing|u32::from(timing.crtc));
+        if routes[0].original_encoder==routes[1].original_encoder ||
+            routes[0].connector==routes[1].connector ||
+            routes.iter().zip(&timings).any(|(head,timing)|head.crtc!=timing.crtc) {
+            return None;
+        }
+        let mut flips=flips;
+        flips.sort_unstable_by_key(|event|u32::from(event.crtc));
+        Some(Self {routes,timings,flips})
+    }
+
+    /// Nonmutating local recheck only; the future bridge must first drain
+    /// libseat/udev and revalidate the original OwnedSeatCard in its domain.
+    pub fn matches_current(
+        &self, topology:&crate::native_output_topology::NativeOutputTopology,
+        timings:&[crate::native_output_topology::ActiveOutputTiming<M>],
+    )->bool {
+        match_greetd_boot_fronts(topology,&self.flips) &&
+            timings.len()==2 && self.routes.iter().all(|head|topology.active.contains(head)) &&
+            self.timings.iter().all(|timing|timings.contains(timing))
+    }
+}
+
+impl QemuMultiShmReady {
+    /// Consumes the regular layout payload: a future terminal receiver
+    /// cannot keep this value and accidentally publish ordinary globals.
+    pub fn into_greetd_boot_readback(self)->Option<GreetdBootReadback<control::Mode>> {
+        self.greetd_boot
+    }
+}
+
+/// Existing integrated startup mailbox, now explicit about whether an
+/// ordinary downstream Wayland payload exists. No runtime terminal producer
+/// until the independent no-listener root observer and owned teardown exist.
+pub enum QemuMultiShmStartup {
+    Ordinary(QemuMultiShmReady),
+    TerminalNoListener(TerminalNoListenerNotice),
+}
+
+/// Terminal startup never carries layout, globals, or submission worker
+/// handles to the ordinary bridge; no public construction by default.
+pub struct TerminalNoListenerNotice {
+    #[cfg(test)]
+    _private: (),
+    #[cfg(not(test))]
+    _uninhabited: std::convert::Infallible,
+}
+
+impl QemuMultiShmStartup {
+    pub fn into_ordinary(self)->Result<QemuMultiShmReady,&'static str>{
+        match self {
+            Self::Ordinary(ready)=>Ok(ready),
+            Self::TerminalNoListener(_)=>Err("terminal startup has no ordinary Wayland route"),
+        }
+    }
 }
 
 /// One verified change to the same two Wayland globals. The worker does
@@ -1567,7 +1644,7 @@ fn alternate_black_slots(
 pub fn run_qemu_multi_shm_worker(
     stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
-    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmStartup>,
     mode_lane:QemuLiveModeLane,
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
@@ -1657,7 +1734,7 @@ fn same_lease_retry_rejects_non_context_errors_and_string_lookalikes() {
 fn run_active_multi_shm(
     mut stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
-    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmStartup>,
     mode_lane:QemuLiveModeLane,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
@@ -2079,6 +2156,7 @@ fn run_active_multi_shm(
             return Err("initial native multihead scanout did not settle".into());
         }
         guard()?;
+        let mut greetd_boot=None;
         if black_boot_probe {
             let completed=black_fronts.finish()?;
             if greetd_scope {
@@ -2137,6 +2215,9 @@ fn run_active_multi_shm(
                     guard()?;
                     println!("MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_SPARES_PREPARED_OFFSCREEN=2");
                 }
+                greetd_boot=Some(GreetdBootReadback::new(actual,timings,completed)
+                    .ok_or("Greetd startup lacks two exact completed boot readbacks")?);
+
 
             }
             for receipt in completed {
@@ -2177,10 +2258,10 @@ fn run_active_multi_shm(
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_READY_SEND_MS={}",clock.elapsed().as_millis());
         }
-        ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
+        ready.send(QemuMultiShmStartup::Ordinary(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
             absolute_output_names,modes,viewport,live_half_turn_connector:half.map(|head|u32::from(head.connector)),
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
-                .map(|head|u32::from(head.connector))})
+                .map(|head|u32::from(head.connector)),greetd_boot}))
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
@@ -2766,6 +2847,34 @@ mod installed_greetd_dual_readback_tests {
     use crate::{native_output_dispatch::MultiOutputFlipReceipt,
         native_output_topology::{ActiveOutputRoute,NativeOutputTopology}};
     use drm::control::from_u32;
+
+    #[test]
+    fn exact_boot_readback_is_typed_and_rejects_nonmatching_live_timings() {
+        use crate::native_output_topology::ActiveOutputTiming;
+        let [a,b]=[route(1),route(2)];
+        let actual=NativeOutputTopology {active:vec![b,a]};
+        let mode=|r:ActiveOutputRoute|ActiveOutputTiming {crtc:r.crtc,mode:60_000,position:(0,0)};
+        let proof=GreetdBootReadback::new(actual.clone(),vec![mode(a),mode(b)],[receipt(b),receipt(a)]).unwrap();
+        assert!(proof.matches_current(&actual,&[mode(b),mode(a)]));
+        assert!(!proof.matches_current(&actual,&[mode(a),ActiveOutputTiming {mode:60_001,..mode(b)}]));
+        assert!(GreetdBootReadback::new(actual.clone(),vec![mode(a),mode(a)],[receipt(b),receipt(a)]).is_none());
+        assert!(!proof.matches_current(&NativeOutputTopology {active:vec![a]},&[mode(a)]));
+    }
+
+    #[test]
+    fn actual_startup_mailbox_terminal_envelope_has_no_listener_payload_or_retirement() {
+        let (startup,bridge)=std::sync::mpsc::sync_channel::<QemuMultiShmStartup>(1);
+        let (worker_finished,external_lifetime)=std::sync::mpsc::sync_channel(1);
+        startup.try_send(QemuMultiShmStartup::TerminalNoListener(
+            TerminalNoListenerNotice {_private:()})).unwrap();
+        assert_eq!(bridge.try_recv().unwrap().into_ordinary().err(),
+            Some("terminal startup has no ordinary Wayland route"));
+        // Reading startup is not process/seat retirement. Only the
+        // separately-observed lifetime can signal teardown.
+        assert_eq!(external_lifetime.try_recv().unwrap_err(),std::sync::mpsc::TryRecvError::Empty);
+        worker_finished.try_send(()).unwrap();
+        assert_eq!(external_lifetime.try_recv(),Ok(()));
+    }
 
     #[test]
     fn exact_opt_in_requires_logind_and_original_console_rollback() {
