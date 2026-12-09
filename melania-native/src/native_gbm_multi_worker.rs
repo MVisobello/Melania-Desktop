@@ -1543,6 +1543,11 @@ pub fn run_qemu_multi_shm_worker(
         std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
+    match std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0").as_deref() {
+        Err(std::env::VarError::NotPresent)=>{},
+        Ok("YES_DISPOSABLE_QEMU") if std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>{},
+        _=>return Err("right rate R0 requires isolated exact right startup".into()),
+    }
     match std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref() {
         Err(std::env::VarError::NotPresent)=>{},
         Ok("YES_DISPOSABLE_QEMU") if bootstrap.as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
@@ -2031,6 +2036,9 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+            crate::native_atomic_output_test::qemu_exact_right_rate_test_only(&card,&mut guard)?;
+        }
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());
         }

@@ -241,6 +241,18 @@ class KernelOffers(unittest.TestCase):
         def check(new):
             guest.validate_kernel_offers_serial(records[:7]+new+records[7:],exact_active=True)
         check(inserted)
+        label="MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=left:36:37:35:481 right:43:44:42:482 from:60004 trial:74993 test_only:1"
+        def r0(new):
+            guest.validate_kernel_offers_serial(records[:7]+new+records[7:],exact_active=True,test_only=True)
+        r0(inserted[:3]+[label]+inserted[3:])
+        for bad in (inserted,inserted[:2]+[label]+inserted[2:],
+                    inserted[:3]+[label,label]+inserted[3:],
+                    inserted[:3]+[label.replace("36:37:35:481","36:37:35:483")]+inserted[3:],
+                    inserted[:3]+[label.replace("test_only:1","test_only:0")]+inserted[3:],
+                    inserted[:3]+[label,"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=candidate viewport=2304x768"]+inserted[3:]):
+            with self.assertRaises(ValueError):
+                r0(bad)
+
         for wrong in (dict(right,framebuffer=481),dict(right,refresh_millihz=74993),dict(right,crtc=35)):
             with self.assertRaises(ValueError):
                 check(inserted[:1]+[prefix+json.dumps(dict(live,right=wrong))]+inserted[2:])
@@ -248,3 +260,16 @@ class KernelOffers(unittest.TestCase):
             check([line for line in inserted if "outputs=2 verified=2" not in line])
         with self.assertRaises(ValueError):
             check(inserted[:-1])
+
+    def test_r0_is_only_one_selected_test_only_atomic_operation(self):
+        rust=(ROOT/"melania-native/src/native_atomic_output_test.rs").read_text()
+        body=rust.split("fn qemu_exact_right_rate_test_only(",1)[1].split("fn selected_mode_id_r0_request(",1)[0]
+        expected="card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,req)?;"
+        self.assertEqual(body.count("atomic_commit("),1)
+        self.assertIn(expected,body)
+        self.assertNotIn("PAGE_FLIP_EVENT",body)
+        self.assertLess(body.index("verify(&mut guard)?;"),body.index(expected))
+        self.assertEqual(body.count("verify(&mut guard)?;"),3)
+        shape=rust.split("fn selected_mode_id_r0_request(",1)[1].split("fn guardless_exact_r0_pair(",1)[0]
+        self.assertEqual(shape.count("add_property("),1)
+        self.assertIn("result.add_property(crtc,property,property::Value::Blob(value));",shape)

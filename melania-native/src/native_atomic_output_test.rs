@@ -1452,6 +1452,105 @@ fn exact_virtual_startup_selects_only_unique_dmt_and_full_alternate() {
     assert!(select_exact_virtual_dmt(&[origin,alternate,origin]).is_err());
 }
 
+// An R0 disposable smoke is intentionally not a preview or an event writer.
+// Existing caller owns the borrowed seat FD and holds its dispatcher quiescent.
+pub(crate) fn qemu_exact_right_rate_test_only(
+    card:&DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
+        verify_unchanged_scanout_epoch};
+    use crate::native_mode_preview::OutputOrientation;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let (before,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    if before.active.len()!=2 || modes.len()!=2 {
+        return Err("selected-only TEST_ONLY requires two confirmed active virtual heads".into());
+    }
+    let mut left=None;
+    let mut right=None;
+    for route in &before.active {
+        guard()?;
+        let info=card.get_connector(route.connector,false)?;
+        if info.interface()!=connector::Interface::Virtual || info.state()!=connector::State::Connected ||
+            info.current_encoder()!=Some(route.original_encoder) || read_orientation(card,*route)?!=OutputOrientation::Normal {
+            return Err("selected-only TEST_ONLY lost the virtual acquired cohort".into());
+        }
+        match info.interface_id() {
+            1 if left.is_none()=>left=Some(*route),
+            2 if right.is_none()=>right=Some(*route),
+            _=>return Err("selected-only TEST_ONLY saw a foreign virtual head".into()),
+        }
+    }
+    let (left,right)=(left.ok_or("missing original left")?,right.ok_or("missing selected right")?);
+    let mode_for=|crtc|modes.iter().find(|mode|mode.crtc==crtc)
+        .filter(|mode|mode.position==(0,0)).map(|mode|mode.mode).ok_or("missing original mode");
+    let left_mode=mode_for(left.crtc)?;
+    let right_mode=mode_for(right.crtc)?;
+    if crate::outputs::exact_mode_key(&left_mode).is_none_or(|key|
+        (key.width,key.height,key.refresh_millihz)!=(1280,800,74994)) ||
+        left.original_fb==right.original_fb {
+        return Err("selected-only TEST_ONLY lost original left mode or distinct active FBs".into());
+    }
+    let exact_pair=||->Result<Mode,Box<dyn Error>> {
+        guardless_exact_r0_pair(card,right,right_mode)
+    };
+    let alternate=exact_pair()?;
+    let (mode_prop,incumbent)=get_property(card,right.crtc,b"MODE_ID")?;
+    let meta=card.get_property(mode_prop)?;
+    if incumbent==0 || meta.value_type()!=property::ValueType::Blob || !meta.mutable() {
+        return Err("selected-only TEST_ONLY lacks active right MODE_ID".into());
+    }
+    let incumbent_bytes=card.get_property_blob(incumbent)?;
+    let mut blobs=TrialModeBlobs{card,ids:Vec::new()};
+    let target_blob=blobs.create(&alternate)?;
+    let expected_blob_len=std::mem::size_of::<drm_ffi::drm_mode_modeinfo>();
+    if target_blob==incumbent || incumbent_bytes.len()!=expected_blob_len ||
+        card.get_property_blob(target_blob)?.len()!=expected_blob_len {
+        return Err("selected-only TEST_ONLY lost the independent mode blobs".into());
+    }
+    let verify=|guard:&mut dyn FnMut()->Result<(),String>|->Result<(),Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let after=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&before,&modes,&after.0,&after.1)?;
+        if get_property(card,right.crtc,b"MODE_ID")?!=(mode_prop,incumbent) ||
+            card.get_property_blob(incumbent)?!=incumbent_bytes || exact_pair()?!=alternate ||
+            [left,right].into_iter().any(|route|read_orientation(card,route).ok()!=Some(OutputOrientation::Normal)) {
+            return Err("selected-only TEST_ONLY mutated the pinned cohort".into());
+        }
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        guard()?;
+        Ok(())
+    };
+    let req=selected_mode_id_r0_request(right.crtc,mode_prop,target_blob);
+    verify(&mut guard)?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,req)?;
+    verify(&mut guard)?;
+    blobs.close()?;
+    verify(&mut guard)?;
+    println!("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=left:{}:{}:{}:{} right:{}:{}:{}:{} from:60004 trial:74993 test_only:1",
+        u32::from(left.connector),u32::from(left.original_encoder),u32::from(left.crtc),u32::from(left.original_fb),
+        u32::from(right.connector),u32::from(right.original_encoder),u32::from(right.crtc),u32::from(right.original_fb));
+    Ok(())
+}
+
+fn selected_mode_id_r0_request(crtc:crtc::Handle,property:property::Handle,value:u64)->AtomicModeReq {
+    let mut result=AtomicModeReq::new();
+    result.add_property(crtc,property,property::Value::Blob(value));
+    result
+}
+
+fn guardless_exact_r0_pair(card:&DrmDeviceFd,right:ActiveOutputRoute,baseline:Mode)->Result<Mode,Box<dyn Error>> {
+    let info=card.get_connector(right.connector,false)?;
+    if info.interface()!=connector::Interface::Virtual || info.interface_id()!=2 ||
+        info.current_encoder()!=Some(right.original_encoder) || info.state()!=connector::State::Connected ||
+        info.modes().len()>512 || select_exact_virtual_dmt(info.modes())?!=baseline {
+        return Err("selected-only TEST_ONLY lost the exact live DMT origin".into());
+    }
+    info.modes().iter().copied().find(|mode|ExactVirtualTiming::from(*mode)==VIRTUAL_QEMU_74993)
+        .ok_or_else(||"selected-only TEST_ONLY lost the alternate rate".into())
+}
+
 pub fn with_qemu_secondary_output(
     card:&DrmDeviceFd,
     guard:&mut dyn FnMut()->Result<(),String>,
