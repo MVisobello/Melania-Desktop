@@ -70,6 +70,17 @@ pub fn clock_ns()->Result<u64,io::Error> {
         .ok_or_else(||io::Error::other("invalid guest monotonic clock"))
 }
 
+#[derive(Debug,PartialEq,Eq)]
+enum Dispatch { Wait(u64), Ready, Missed(u64) }
+
+fn dispatch(target:u64,now:u64)->Dispatch {
+    match now.checked_sub(target) {
+        None=>Dispatch::Wait(target-now),
+        Some(late) if late<=MAX_DISPATCH_SKEW=>Dispatch::Ready,
+        Some(late)=>Dispatch::Missed(late),
+    }
+}
+
 impl Schedule {
     fn parse(mode:Workload,line:&str,now:u64)->Result<Self,&'static str> {
         if line.len()>128 || !line.ends_with('\n') || line.lines().count()!=1 || !line.is_ascii() {
@@ -145,13 +156,19 @@ impl Schedule {
     pub fn wait_frame(&self,index:u32)->Result<(),io::Error> {
         if index==self.mode.last_frame() {return self.wait_measurement_end();}
         let target=self.target(index).ok_or_else(||io::Error::other("invalid timed workload frame"))?;
+        let mut slept=false;
         loop {
-            let now=clock_ns()?;
-            if now>=target {
-                return if now-target<=MAX_DISPATCH_SKEW {Ok(())}
-                    else {Err(io::Error::other("guest workload missed a fixed submission instead of bursting to catch up"))};
+            match dispatch(target,clock_ns()?) {
+                Dispatch::Wait(ns)=>{
+                    thread::sleep(Duration::from_nanos(ns));
+                    slept=true;
+                }
+                Dispatch::Ready=>return Ok(()),
+                Dispatch::Missed(late)=>return Err(io::Error::other(format!(
+                    "guest workload missed a fixed submission instead of bursting to catch up: workload={} frame={index} late_ns={late} bound_ns={MAX_DISPATCH_SKEW} phase={}",
+                    self.mode.label(), if slept {"wakeup"} else {"entry"},
+                ))),
             }
-            thread::sleep(Duration::from_nanos(target-now));
         }
     }
 }
@@ -159,6 +176,15 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dispatch_rejects_late_frames_without_moving_the_grid() {
+        let target=18_000*MS;
+        assert_eq!(dispatch(target,target-17),Dispatch::Wait(17));
+        assert_eq!(dispatch(target,target),Dispatch::Ready);
+        assert_eq!(dispatch(target,target+MAX_DISPATCH_SKEW),Dispatch::Ready);
+        assert_eq!(dispatch(target,target+MAX_DISPATCH_SKEW+1),Dispatch::Missed(MAX_DISPATCH_SKEW+1));
+    }
+
     #[test]
     fn workload_keeps_distinct_brackets_and_exact_interval_grid() {
         let start=18_000*MS;
