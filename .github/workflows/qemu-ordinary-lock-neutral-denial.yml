@@ -21,8 +21,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = '7036d7fc570e08e7303deead23138a7b97062cc4'
-          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qemu-ordinary-lock-neutral-denial.yml')"
+          test "$(git rev-parse HEAD^)" = 'a734479690a88828df45b4d65cab765eded1b16e'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'M\t.github/workflows/qemu-ordinary-lock-neutral-denial.yml')"
           cat <<'HASHES' | sha256sum --strict -c
           62c0f12fbf154f0b2ab55e34a53c2c01f717892da57db892f701d024da2ba79d  melania-native/src/qemu_ordinary_dual_bridge.rs
           0332ccaa9199a7f5a24209d8d6b91d10d2597e0908e423cc3bf39c4bb4ea4184  scripts/observe-qemu-native-lock-dual.py
@@ -31,6 +31,7 @@ jobs:
           52a747f5fb14c2d329daa908ded32f555760c5b33ddf8be87dbc98e300a7f28f  scripts/qemu-ordinary-lock-pam-rejection.c
           7d7ddb3a6298b098651223e2744b8ad257d53412f9fe0beb0c1aea8c01e16b90  scripts/run-qemu-native-lock-role-optics.sh
           cfae155e9dadbad85e6c4a2d250a2e49a7346706a61712b712710c73451291fe  tests/test_native_ordinary_dual_lock_optics.py
+          4391a67f196504d781cc7df1084f9672cdc45b47bc067dba0a2beeac1e943753  melania-native/src/native_gbm_ordinary_prompt.rs
           HASHES
           for module in qemu_ordinary_lock_echo; do
             printf '#[path="%s/melania-native/src/%s.rs"]\nmod proof;\n' "$PWD" "$module" > "$RUNNER_TEMP/$module.rs"
@@ -55,6 +56,8 @@ jobs:
           cargo test -p melania-native --bin melania-native qemu_ordinary_lock_pam::tests::
           cargo test -p melania-native --bin melania-native qemu_ordinary_notes_input::tests::
           cargo test -p melania-native --bin melania-native qemu_ordinary_dual_bridge::tests::
+          cargo test -p melania-native --lib prompt_prepare::tests:: 2>&1 | tee "$RUNNER_TEMP/neutral-bulk-tests.txt"
+          grep -Eq '4 passed; 0 failed' "$RUNNER_TEMP/neutral-bulk-tests.txt"
           build="$RUNNER_TEMP/ordinary-lock-build"
           mkdir -p "$build"
           install -m 0555 target/debug/{melania-native,qemu-lock-wire-client} "$build/"
