@@ -6,6 +6,8 @@
 //! seat/udev/logind invalidation and signed-off lock UI and rendering ownership.
 #[path = "ordinary_lock_launch_snapshot.rs"]
 mod launch_snapshot;
+#[path = "ordinary_lock_verifier_binding.rs"]
+mod verifier_binding;
 
 use crate::seat_drm_lease::OwnedSeatCard;
 use drm::control::{connector, framebuffer, Device as ControlDevice};

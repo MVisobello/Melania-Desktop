@@ -53,11 +53,16 @@ impl Drop for Claim {
 pub(super) struct Admission<'a> {
     pin: SessionPin,
     claim: &'a Claim,
+    sampled: Instant,
+    by: Instant,
 }
 
 impl Admission<'_> {
     pub(super) fn identity(&self) -> &SessionPin {
         &self.pin
+    }
+    pub(super) fn fresh_at(&self, now: Instant) -> bool {
+        self.sampled <= now && now < self.by
     }
     pub(super) fn generation(&self) -> NonZeroU64 {
         self.claim.generation
@@ -110,6 +115,8 @@ impl PinState {
         Ok(Admission {
             pin: observed,
             claim: &self.claim,
+            sampled: now,
+            by: deadline,
         })
     }
 
@@ -182,6 +189,23 @@ fn probe_deadline() -> Result<Instant> {
     Instant::now()
         .checked_add(LIMIT)
         .ok_or_else(|| "launch deadline overflow".into())
+}
+
+#[cfg(test)]
+pub(super) struct LaunchFixture(PinState);
+#[cfg(test)]
+impl LaunchFixture {
+    pub(super) fn claim(seat: &str) -> Self {
+        Self(PinState {
+            claim: Claim::acquire(seat.into()).unwrap(),
+            pin: None,
+            revoked: false,
+        })
+    }
+    pub(super) fn seal(&mut self, pin: SessionPin, now: Instant) -> Admission<'_> {
+        let name = pin.seat.clone();
+        self.0.seal(pin, Some(&name), now, now + LIMIT).unwrap()
+    }
 }
 
 #[cfg(test)]
