@@ -664,3 +664,7 @@ mod tests {
         assert_eq!(gate.begin(&live, t), Err(Fault::Context));
     }
 }
+
+#[cfg(test)]
+#[path = "ordinary_lock_prompt_render.rs"]
+mod ordinary_lock_prompt_render;
