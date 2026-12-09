@@ -466,10 +466,14 @@ def validate_kernel_offers_serial(lines, *, exact_active=False, exact_preview=Fa
             live_boundary=route
         marker("MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true")
         marker("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2")
-        marker("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=1024x768 outputs=2 test_only=1 fronts_preserved=1")
         marker("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2")
         marker("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2")
         marker("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2")
+        # The ioctl runs before the candidate; the worker emits this aggregate
+        # summary only when the synchronous roundtrip returns, before repaint.
+        preflight="MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT="
+        if only(lambda line:line.startswith(preflight))!=preflight+"1024x768 outputs=2 test_only=1 fronts_preserved=1":
+            raise ValueError("unexpected exact-rate TEST_ONLY outcome")
         marker("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2")
         marker("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true")
         # Source logs are appended in groups. Check each group independently

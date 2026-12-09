@@ -264,10 +264,10 @@ class KernelOffers(unittest.TestCase):
             readback("BASELINE",60004), readback("CANDIDATE",74993), readback("RESTORED",60004),
             "MELANIA_QEMU_XDG_LIVE_MODE_MANUAL_REVERT_PASS=true",
             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2",
-            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=1024x768 outputs=2 test_only=1 fronts_preserved=1",
             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2",
             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2",
             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_RESTORED_CRTCS=2",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=1024x768 outputs=2 test_only=1 fronts_preserved=1",
             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2",
             "MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true",
             "MELANIA_QEMU_XDG_EXACT_RIGHT_RATE_SAME_PROXIES=74993 before_frame=3 left=7 right=8",
@@ -282,10 +282,27 @@ class KernelOffers(unittest.TestCase):
         for failure in (
             inserted[:1]+[readback("CANDIDATE",60004)]+inserted[2:],
             inserted[:2]+[readback("RESTORED",60004,crtc=58)]+inserted[3:],
-            inserted[:5]+inserted[6:],
+            inserted[:8]+inserted[9:],  # missing TEST_ONLY outcome
+            inserted[:5]+[inserted[8]]+inserted[5:8]+inserted[9:],  # premature summary
+            inserted[:7]+[inserted[8],inserted[7]]+inserted[9:],  # before verified rollback
+            inserted[:8]+[inserted[9],inserted[8]]+inserted[10:],  # after restored repaint
+            inserted[:8]+[inserted[8]]+inserted[8:],  # duplicate
+            inserted[:8]+[inserted[8].replace("fronts_preserved=1","fronts_preserved=0")]+inserted[9:],
+            inserted[:8]+[inserted[8]+" bogus"]+inserted[8:],  # malformed plus otherwise valid
             inserted[:12]+[inserted[12].replace("right=8","right=12")]+inserted[13:],
             inserted[:13]+inserted[14:],
             inserted+["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_TIMEOUT_MS=50003"],
         ):
             with self.assertRaises(ValueError):
                 check(failure)
+
+    def test_exact_rate_preflight_summary_is_delayed_until_roundtrip_returns(self):
+        worker=(ROOT/"melania-native/src/native_gbm_multi_worker.rs").read_text()
+        preflight=worker.split("fn preflight_qemu_live_scene",1)[1]
+        self.assertLess(preflight.index("if test_proposed_modes(card,&targets,&desired,&mut guard)?!=2"),
+                        preflight.index("::qemu_live_scene_roundtrip("))
+        caller=worker.split("let (expired,(trial_width,trial_height))=preflight_qemu_live_scene(",1)[1]
+        self.assertLess(caller.index("continue_survivor,&mut guard)?;"),
+                        caller.index("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT="))
+        self.assertLess(caller.index("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT="),
+                        caller.index("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SCENE_REPAINTED_CRTCS=2"))

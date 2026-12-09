@@ -1,7 +1,7 @@
-name: Isolated dual refresh capability with exact dual same-size rate revert
+name: Isolated dual refresh capability with exact dual same-size rate revert and proof ordering
 on:
   push:
-    branches: ['probe/monitor/dual-refresh-exact-rate-revert/2149']
+    branches: ['probe/monitor/dual-refresh-exact-rate-revert/2217']
     paths: ['.github/workflows/qemu-dual-refresh-exact-rate-revert.yml']
 permissions:
   contents: read
@@ -22,9 +22,9 @@ jobs:
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 'ea2a60a694e3a84f804c055cf3fadd2aa601df0c'
-          test "$(git rev-parse HEAD^^)" = '9e80a0379af6596230bcde23ad5fce5fa9a57ab1'
-          diff -u <(printf 'A\t.github/workflows/qemu-dual-refresh-exact-rate-revert.yml\nM\tmelania-native/src/bin/qemu-continuous-two-windows.rs\nM\tmelania-native/src/native_atomic_output_test.rs\nM\tmelania-native/src/native_gbm_multi_worker.rs\nM\tscripts/melania-qemu-native-guest.sh\nM\tscripts/qemu-native-refresh-probe.py\nM\tscripts/run-qemu-direct-gpu-focused.sh\nM\ttests/test_qemu_native_dual_edid.py\n') <(git diff --name-status HEAD^ HEAD)
+          test "$(git rev-parse HEAD^)" = '4ea7211b9e13a43133f526ebf7fb4a55cfbbb6e7'
+          test "$(git rev-parse HEAD^^)" = 'ea2a60a694e3a84f804c055cf3fadd2aa601df0c'
+          diff -u <(printf 'M\t.github/workflows/qemu-dual-refresh-exact-rate-revert.yml\nM\tscripts/qemu-native-refresh-probe.py\nM\ttests/test_qemu_native_dual_edid.py\n') <(git diff --name-status HEAD^ HEAD)
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_focused_signed_apt.py
