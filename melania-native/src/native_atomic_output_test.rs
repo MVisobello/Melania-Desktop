@@ -426,6 +426,18 @@ mod live_mode_cohort_tests {
     }
 
     #[test]
+    fn connector_loss_keeps_the_resolution_and_software_rotation_policies_distinct() {
+        let timing:LiveScanoutChange<u32,u32>=LiveScanoutChange::Timing;
+        let half=LiveScanoutChange::SoftwareOrientation{painted_connector:43,painted_front:55};
+        assert!(timing.permits_survivor_restore(43,false));
+        assert!(!timing.permits_survivor_restore(43,true));
+        assert!(half.permits_survivor_restore(43,true));
+        assert!(!half.permits_survivor_restore(36,true));
+        assert!(!half.permits_survivor_restore(43,false));
+        assert!(!half.permits_survivor_restore(36,false));
+    }
+
+    #[test]
     fn exact_crtc_event_join_refuses_missing_and_duplicate_events() {
         assert_eq!(event_sequence(&[(43,3),(36,0)],36),Some(0));
         assert_eq!(event_sequence(&[(43,3),(36,0)],43),Some(3));
@@ -563,6 +575,15 @@ impl<C: Copy + Eq, F: Copy + Eq> LiveScanoutChange<C, F> {
             }
         }
     }
+
+    fn permits_survivor_restore(self, removed:C, unchanged_timing:bool)->bool {
+        match self {
+            Self::Timing=>!unchanged_timing,
+            Self::SoftwareOrientation{painted_connector,..}=>{
+                painted_connector==removed && unchanged_timing
+            }
+        }
+    }
 }
 
 /// One exact KMS-side termination of a two-head preview. This is not
@@ -649,6 +670,7 @@ fn observe_preview_connector_loss(
     card:&DrmDeviceFd,pinned:&QemuPairedModeBaseline,
     expected:&native_output_topology::NativeOutputTopology,
     timings:&[native_output_topology::ActiveOutputTiming<Mode>],
+    change:LiveScanoutChange<connector::Handle,framebuffer::Handle>,
 )->Result<Option<LivePreviewWithdrawal>,Box<dyn Error>> {
     use native_output_topology::{inspect_stable_active_outputs_with_timings,verify_single_preview_survivor};
     let read=||->Result<_,Box<dyn Error>> {
@@ -711,6 +733,27 @@ fn observe_preview_connector_loss(
         u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
         u32::from(gone.connector),if *retained {"retained"} else {"detached"});
     if !*retained {return Ok(None);}
+    // Validate the rollback shape before either atomic request. A timing
+    // preview has a distinct mode on the survivor. For a software half-turn
+    // on the lost output, restore the pinned survivor FB at the same mode.
+    let stable=pinned.topology.active.iter().find(|r|r.connector==survivor.connector &&
+        r.crtc==survivor.crtc && r.original_encoder==survivor.original_encoder)
+        .ok_or("no previous survivor route in the pinned preview baseline")?;
+    let old=pinned.timings.iter().find(|t|t.crtc==stable.crtc)
+        .ok_or("no previous survivor mode in the pinned preview baseline")?;
+    let candidate_timing=timings.iter().find(|t|t.crtc==survivor.crtc)
+        .ok_or("no current survivor preview timing")?;
+    let verify_restore_target=||->Result<(),Box<dyn Error>> {
+        if stable.original_fb==survivor.original_fb ||
+            !change.permits_survivor_restore(gone.connector,old.mode==candidate_timing.mode) ||
+            old.position!=(0,0) || old.mode.size()!=(stable.width,stable.height) ||
+            read_orientation(card,*survivor)?!=crate::native_mode_preview::OutputOrientation::Normal ||
+            !card.get_connector(stable.connector,false)?.modes().contains(&old.mode) {
+            return Err("preview survivor has no authorized restorable previous front and timing".into());
+        }
+        Ok(())
+    };
+    verify_restore_target()?;
     let [plane]=attached.as_slice() else {return Err("lost head lacks its pinned primary plane".into());};
     // Prepare recovery without touching the still-visible scanout.
     // The QEMU trial covers only the proved, disconnected cohort.
@@ -752,22 +795,6 @@ fn observe_preview_connector_loss(
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REAL_DETACH survivor={} crtc={} fb={} removed={}",
         u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
         u32::from(gone.connector));
-    // Only the surviving route may change from the candidate to its
-    // previously confirmed exact mode. The pair-wide baseline still
-    // cannot be restored, and this is not a Wayland handoff.
-    let stable=pinned.topology.active.iter().find(|r|r.connector==survivor.connector &&
-        r.crtc==survivor.crtc && r.original_encoder==survivor.original_encoder)
-        .ok_or("no previous survivor route in the pinned preview baseline")?;
-    let old=pinned.timings.iter().find(|t|t.crtc==stable.crtc)
-        .ok_or("no previous survivor mode in the pinned preview baseline")?;
-    let candidate_timing=timings.iter().find(|t|t.crtc==survivor.crtc)
-        .ok_or("no current survivor preview timing")?;
-    if stable.original_fb==survivor.original_fb || old.mode==candidate_timing.mode ||
-        old.position!=(0,0) || old.mode.size()!=(stable.width,stable.height) ||
-        read_orientation(card,*survivor)?!=crate::native_mode_preview::OutputOrientation::Normal ||
-        !card.get_connector(stable.connector,false)?.modes().contains(&old.mode) {
-        return Err("preview survivor has no distinct restorable previous timing".into());
-    }
     let guard_loss=||->Result<(),String> {
         crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|e|e.to_string())?;
         pinned.check_inventory(card).map_err(|e|e.to_string())?;
@@ -785,6 +812,7 @@ fn observe_preview_connector_loss(
         Ok(())
     };
     if read()?!=settled {return Err("preview survivor changed before rollback".into());}
+    verify_restore_target()?;
     let vblank=apply_qemu_mode(card,ActiveTarget{route:*survivor,owned_framebuffer:stable.original_fb},
         old.mode,guard_loss)?;
     guard_loss()?;
@@ -885,7 +913,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
                         Ok((native_output_topology::NativeOutputTopology{active:routes},timings))
                     })();
                     match expected.and_then(|(routes,timings)|
-                        observe_preview_connector_loss(card,&pinned,&routes,&timings)) {
+                        observe_preview_connector_loss(card,&pinned,&routes,&timings,change)) {
                         Ok(Some(receipt))=>{withdrawn.replace(Some(receipt));},
                         Ok(None)=>{},
                         Err(error)=>println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_UNCLASSIFIED={error}"),

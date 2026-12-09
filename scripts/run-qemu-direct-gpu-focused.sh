@@ -158,6 +158,16 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_CONTINUED_PASS=true
     focused=$proof ;;
+  preview-rotate-removed)
+    guest_arg=--preview-rotate-removed-only
+    vm_timeout=1200
+    proof=MELANIA_QEMU_PREVIEW_ROTATE_REMOVED_SURVIVOR_PASS=true
+    focused=$proof ;;
+  preview-survivor-left-150)
+    guest_arg=--preview-survivor-left-150-only
+    vm_timeout=1200
+    proof=MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE_PASS=true
+    focused=$proof ;;
   preview-survivor-mixed)
     guest_arg=--preview-survivor-mixed-only
     vm_timeout=1200
@@ -180,6 +190,23 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   *) echo 'Unknown focused GPU mode' >&2; exit 78 ;;
 esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$root/scripts/qemu-focused-signed-apt.sh"
+# Preserve the existing workflow opt-in convention; all accepted focused
+# VM modes now require signed provisioning before the workload may start.
+phase_budget="${MELANIA_QEMU_FOCUSED_PHASE_BUDGET:-}"
+case "$phase_budget:$guest_arg" in
+  :*|YES_DISPOSABLE_QEMU:--direct-gpu-only|YES_DISPOSABLE_QEMU:--native-xwayland-multihead|\
+  YES_DISPOSABLE_QEMU:--gtk-display-rearm-only|YES_DISPOSABLE_QEMU:--gtk-display-half-turn-only) ;;
+  *) echo 'Unapproved focused QEMU provisioning budget' >&2; exit 78 ;;
+esac
+limits="$(focused_qemu_phase_budget "$guest_arg")" ||
+  { echo 'No bounded provisioning policy for focused QEMU mode' >&2; exit 78; }
+read -r provision_seconds workload_seconds <<< "$limits"
+(( workload_seconds <= vm_timeout )) ||
+  { echo 'Focused QEMU workload would exceed its previous outer ceiling' >&2; exit 78; }
+observer_timeout=$((provision_seconds+workload_seconds))
+phase_marker='echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; '
+
 native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
@@ -187,7 +214,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
+if [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -197,18 +224,29 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   [[ -x "$resize_client" ]] || { echo 'Build authenticated resize client first' >&2; exit 78; }
   payload+=("melania-auth-resize-client=$resize_client")
 fi
-extra_packages=''
+bootstrap_packages=(seatd libseat1 libinput10 libudev1 libdrm2 libgbm1 libegl1 libgles2
+  libxkbcommon0 libwayland-client0 libwayland-server0 libdisplay-info1)
+# Only these two focused guest dispatches reach the GDB-backed probe
+# functions. Provisioning it everywhere can pull libc debug/dev packages
+# and regenerate an initramfs before the graphics test even starts.
+gdb_gate=''
+case "$guest_arg" in
+  --direct-gpu-only|--retained-gpu-only)
+    bootstrap_packages+=(gdb)
+    gdb_gate='MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM '
+    ;;
+esac
 if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
   [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
   payload+=("melania-clipboard-gtk=$gtk_clipboard")
-  extra_packages=$'  - xwayland\n  - libgtk-4-1'
+  bootstrap_packages+=(xwayland libgtk-4-1)
 fi
 if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   gtk_display="$root/target/debug/melania-gtk-display-fixture"
   [[ -x "$gtk_display" ]] || { echo 'Build the real GTK Settings test harness first' >&2; exit 78; }
   payload+=("melania-gtk-display-fixture=$gtk_display")
-  extra_packages=$'  - libgtk-4-1\n  - xvfb\n  - xauth'
+  bootstrap_packages+=(libgtk-4-1 xvfb xauth)
 fi
 report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-direct-gpu}"
 mkdir -p "$report"
@@ -229,6 +267,12 @@ genisoimage -quiet -R -J -V MELANIA_BIN -o payload.iso -graft-points \
   "${payload[@]}"
 printf '%s\n' 'instance-id: melania-direct-gpu-focused' 'local-hostname: melania-native-qemu' > meta-data
 encoded="$(base64 -w0 "$root/scripts/melania-qemu-native-guest.sh")"
+# Only package names from the original per-mode inventory are embedded.
+for pkg in "${bootstrap_packages[@]}"; do
+  [[ "$pkg" =~ ^[a-z0-9][a-z0-9+.-]*$ ]] || { echo 'Invalid disposable package token' >&2; exit 78; }
+done
+apt_encoded="$(base64 -w0 "$root/scripts/qemu-focused-signed-apt.sh")"
+strict_command="MELANIA_QEMU_FOCUSED_SIGNED_APT=YES_DISPOSABLE_QEMU bash /usr/local/sbin/melania-qemu-focused-apt.sh $guest_arg ${bootstrap_packages[*]} > /dev/ttyS0 2>&1 || { code=\$?; echo MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f; exit \$code; }; "
 cat > user-data <<EOF
 #cloud-config
 growpart:
@@ -237,28 +281,19 @@ growpart:
 resize_rootfs: true
 ssh_pwauth: false
 disable_root: false
-packages:
-  - seatd
-  - libseat1
-  - libinput10
-  - libudev1
-  - libdrm2
-  - libgbm1
-  - libegl1
-  - libgles2
-  - libxkbcommon0
-  - libwayland-client0
-  - libwayland-server0
-  - libdisplay-info1
-  - gdb
-$extra_packages
+package_update: false
+package_upgrade: false
 write_files:
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
     permissions: '0700'
     encoding: b64
     content: $encoded
+  - path: /usr/local/sbin/melania-qemu-focused-apt.sh
+    permissions: '0700'
+    encoding: b64
+    content: $apt_encoded
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${strict_command}${phase_marker}${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
@@ -266,14 +301,14 @@ serial="$report/serial.log"
 drag_pid=''
 observer_log="$report/qmp-retained-drag.log"
 if [[ "$guest_arg" == --retained-gpu-only ]]; then
-  python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+  python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persistent-dma-resize-only ]]; then
   transport=shm
   [[ "$guest_arg" != --persistent-dma-resize-only ]] || transport=dmabuf
   observer_log="$report/qmp-persistent-${transport}-resize.log"
   python3 "$root/scripts/inject-qemu-authenticated-resize.py" \
-    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" \
     --output "$report/persistent-${transport}-resize.ppm" --persistent-transport "$transport" \
     --ready-marker 'MELANIA_NATIVE_AUTH_RESIZE_FRAME1_ACK=true' \
     --grant-marker 'MELANIA_NATIVE_GPU_XDG_RESIZE_GRANTED=1' \
@@ -283,41 +318,43 @@ elif [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persis
 elif [[ "$guest_arg" == --bound-absolute-only ]]; then
   observer_log="$report/qmp-native-bound-absolute.log"
   python3 "$root/scripts/inject-qemu-native-bound-absolute.py" \
-    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --direct-shm-fractional ]]; then
   observer_log="$report/qmp-fractional-pointer.log"
   python3 "$root/scripts/inject-qemu-fractional-pointer.py" \
-    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --dual-output-only ]]; then
   observer_log="$report/qmp-native-multihead-pointer.log"
   python3 "$root/scripts/inject-qemu-native-multihead-pointer.py" \
-    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" > "$observer_log" 2>&1 &
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   observer_log="$report/qmp-native-xwayland-multihead.log"
   observer_flags=()
   if [[ "$guest_arg" == --native-xwayland-mixed ]]; then observer_flags+=(--mixed-scale); fi
   python3 "$root/scripts/inject-qemu-native-xwayland-multihead.py" \
-    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" \
     --output "$report/native-xwayland-multihead.ppm" "${observer_flags[@]}" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
   observer_log="$report/qmp-native-xwayland-clipboard.log"
   python3 "$root/scripts/inject-qemu-native-xwayland.py" \
-    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" \
     --output "$report/native-xwayland-both.ppm" > "$observer_log" 2>&1 &
   drag_pid=$!
 fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
+elif [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
+qemu_bound=(python3 "$root/scripts/qemu-disposable-phase-deadline.py"
+  --serial "$serial" --boot "$provision_seconds" --workload "$workload_seconds" --)
 set +e
-timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \
+"${qemu_bound[@]}" \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -display none "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
@@ -330,8 +367,16 @@ timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \
   -drive if=none,file=payload.iso,id=payload,format=raw,media=cdrom -device scsi-cd,drive=payload \
   -netdev user,id=net0 -device virtio-net-pci,netdev=net0
 status=$?
+# Once the VM is gone no observer can obtain a fresh QMP receipt. Do not
+# make a failed provisioning run wait out the old readiness observer.
 drag_status=0
-if [[ -n "$drag_pid" ]]; then wait "$drag_pid"; drag_status=$?; fi
+if [[ -n "$drag_pid" ]]; then
+  if (( status != 0 )) || { ! grep -qFx $'MELANIA_QEMU_NATIVE_GUEST_EXIT=0\r' "$serial" &&
+     ! grep -qFx 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$serial"; }; then
+    kill -TERM "$drag_pid" 2>/dev/null || true
+  fi
+  wait "$drag_pid"; drag_status=$?
+fi
 set -e
 if [[ "$drag_status" != 0 ]]; then cat "$observer_log" "$serial"; exit 1; fi
 if [[ "$guest_arg" == --dual-output-only ]]; then

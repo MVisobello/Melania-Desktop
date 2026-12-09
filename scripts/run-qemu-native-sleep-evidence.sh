@@ -333,6 +333,8 @@ if [[ "$source_mode" == bridge ]]; then
         export MELANIA_QEMU_DUAL_WAKE_REDRAW=YES_DISPOSABLE_QEMU
         if [[ "$fresh_import" == enabled ]]; then
           export MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT=YES_DISPOSABLE_QEMU
+        else
+          export MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=retained-dual-redraw
         fi
       else
         export MELANIA_QEMU_DUAL_WAKE_INPUT_ONLY=YES_DISPOSABLE_QEMU

@@ -19,6 +19,20 @@ QMP_REQUIRED = (
 )
 
 
+def evidence_lines(path):
+    """Preserve raw serial noise; only complete ASCII records are receipts."""
+    # Console producers can interleave in the middle of a UTF-8 glyph. Never
+    # delete a bad byte or let a Unicode line separator create a new record.
+    pieces = path.read_bytes().split(b"\n")
+    for index, chunk in enumerate(pieces):
+        terminated = index < len(pieces) - 1
+        line = chunk.removesuffix(b"\r") if terminated else chunk
+        if line.startswith(b"MELANIA_") and (
+                not terminated or any(c < 32 or c > 126 for c in line)):
+            raise ValueError(f"{path.name}:{index + 1}: malformed evidence marker")
+        yield line.decode("utf-8", errors="surrogateescape")
+
+
 def verify_qmp(lines):
     last = -1
     for expected in QMP_REQUIRED:
@@ -70,14 +84,14 @@ def verify_gtk_identity(serial):
 def verify_report(report, revision):
     if (report / "checkout-sha.txt").read_text().strip() != revision:
         raise ValueError("artifact was not produced from the expected checkout")
-    serial = (report / "serial.normalized.log").read_text().splitlines()
+    serial = list(evidence_lines(report / "serial.normalized.log"))
     if not WAKE["guest_receipt_complete"](
             serial, require_dual_retained=True, require_dual_pam=True,
             require_dual_replay=True, require_dual_x11_identity=True,
             require_dual_x11_replay=True, require_dual_x11_redraw=True):
         raise ValueError("missing protected original-client S3/F9 guest receipt")
     verify_gtk_identity(serial)
-    verify_qmp((report / "qmp-wake.log").read_text().splitlines())
+    verify_qmp(list(evidence_lines(report / "qmp-wake.log")))
     return verify_captures(report)
 
 

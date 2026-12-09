@@ -13,6 +13,29 @@ sys.modules[SPEC.name] = PROOF
 SPEC.loader.exec_module(PROOF)
 
 class X11SleepContinuity(unittest.TestCase):
+    def test_receipt_framing_keeps_invalid_boot_noise_without_repair(self):
+        with tempfile.TemporaryDirectory() as work:
+            evidence = Path(work) / "serial"
+            bad_noise = b"kernel interrupted glyph: \xe2\x8f"
+            raw = bad_noise + b"\nMELANIA_OK=true\r\n"
+            evidence.write_bytes(raw)
+            rows = list(PROOF.evidence_lines(evidence))
+            self.assertEqual(rows[0].encode("utf-8", errors="surrogateescape"), bad_noise)
+            self.assertEqual(rows[1], "MELANIA_OK=true")
+            self.assertEqual(evidence.read_bytes(), raw)
+
+    def test_receipt_framing_rejects_malformed_and_non_lf_markers(self):
+        with tempfile.TemporaryDirectory() as work:
+            evidence = Path(work) / "serial"
+            for receipt in (b"MELANIA_OK=true", b"MELANIA_OK=tr\x00ue\n",
+                            b"MELANIA_OK=true\xe2\n", b"MELANIA_OK=true\r\r\n"):
+                with self.subTest(receipt=receipt):
+                    evidence.write_bytes(receipt)
+                    with self.assertRaisesRegex(ValueError, "malformed evidence marker"):
+                        list(PROOF.evidence_lines(evidence))
+            evidence.write_bytes(b"boot\vMELANIA_OK=true\n")
+            self.assertNotIn("MELANIA_OK=true", list(PROOF.evidence_lines(evidence)))
+
     def test_qmp_requires_each_marker_once_and_in_order(self):
         qmp = list(PROOF.QMP_REQUIRED)
         PROOF.verify_qmp(qmp)

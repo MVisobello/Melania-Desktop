@@ -1690,7 +1690,7 @@ from pathlib import Path
 
 log = Path(sys.argv[1])
 kind = sys.argv[2]
-if kind not in {"live", "live-unplug", "live-revert", "live-keep", "console"}:
+if kind not in {"live", "live-unplug", "live-rotated-unplug", "live-revert", "live-keep", "console"}:
     raise RuntimeError("invalid test probe scope")
 is_live = kind != "console"
 
@@ -1751,25 +1751,48 @@ def read_mode(connector, index):
 
 
 primary = None
+secondary = None
+rotate_removed = kind == "live-rotated-unplug"
 for index in range(2):
     row = request(f"DISP HEAD {revision} {index}\n").split()
     if len(row) != 7 or row[:2] != ["DISP", "HEAD"] or int(row[2]) != revision:
         raise RuntimeError("catalog changed while reading an output")
     connector, current, count, orientations = map(int, row[3:])
-    if not 0 <= current < count <= 128 or orientations != 1:
+    if not 0 <= current < count <= 128:
         raise RuntimeError("invalid active display catalog")
-    if read_mode(connector, current)[:2] == (1280, 800):
-        if primary is not None:
+    timing = read_mode(connector, current)
+    if timing[:2] == (1280, 800):
+        if primary is not None or orientations != 1 or (rotate_removed and timing[2] != 74994):
             raise RuntimeError("primary output was ambiguous")
-        primary = connector, count
+        primary = connector, current, count
+    elif rotate_removed:
+        if secondary is not None or orientations != 5 or timing != (1024, 768, 60004):
+            raise RuntimeError("right output did not advertise only its known 0 and 180 degree modes")
+        secondary = connector, current
+    elif orientations != 1:
+        raise RuntimeError("unexpected orientation-capable display in ordinary fixture")
 if primary is None:
     raise RuntimeError("catalog did not report the actual primary timing")
-connector, count = primary
-labels = [(index, read_mode(connector, index)) for index in range(count)]
-candidate = min((rate, index) for index, (width, height, rate) in labels if (width, height) == (1024, 768))[1]
-if request(f"DISP TRY {revision+1} {connector} {candidate} 0\n") != "DISP REJECTED":
+if rotate_removed:
+    if secondary is None:
+        raise RuntimeError("display catalog did not offer the exact independent half-turn cohort")
+    if request(f"DISP ORIENTATION {revision} {secondary[0]}\n") != f"DISP ORIENTATION {revision} {secondary[0]} 0":
+        raise RuntimeError("secondary output was not initially normal")
+    if request(f"DISP TRY {revision} {primary[0]} {primary[1]} 180\n") != "DISP REJECTED":
+        raise RuntimeError("left output unexpectedly admitted rotation")
+    if request(f"DISP TRY {revision} {secondary[0]} {secondary[1]} 0\n") != "DISP REJECTED":
+        raise RuntimeError("no-op rotation unexpectedly admitted")
+    wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=4 window=B$", Path(sys.argv[3]))
+    connector, candidate = secondary
+    angle = 180
+else:
+    connector, _, count = primary
+    labels = [(index, read_mode(connector, index)) for index in range(count)]
+    candidate = min((rate, index) for index, (width, height, rate) in labels if (width, height) == (1024, 768))[1]
+    angle = 0
+if request(f"DISP TRY {revision+1} {connector} {candidate} {angle}\n") != "DISP REJECTED":
     raise RuntimeError("stale revision accepted")
-if request(f"DISP TRY {revision} {connector} {candidate} 0\n") != "DISP QUEUED":
+if request(f"DISP TRY {revision} {connector} {candidate} {angle}\n") != "DISP QUEUED":
     raise RuntimeError("verified user choice was not queued")
 wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_CANDIDATE_CRTCS=2$" if is_live
          else r"^MELANIA_NATIVE_QEMU_TWO_OUTPUT_PREVIEW_VISIBLE outputs=2 timeout_seconds=50$")
@@ -1785,7 +1808,7 @@ def status():
 generation, first = status()
 if request("DISP LIST\n") != "DISP REJECTED":
     raise RuntimeError("an unsettled preview must not advertise its stale catalog")
-if request(f"DISP TRY {revision} {connector} {candidate} 0\n") != "DISP REJECTED":
+if request(f"DISP TRY {revision} {connector} {candidate} {angle}\n") != "DISP REJECTED":
     raise RuntimeError("a second modeset cannot share a live preview")
 if request(f"MODE KEEP {generation+1}\n") != "MODE REJECTED":
     raise RuntimeError("unrelated preview generation accepted")
@@ -1793,9 +1816,26 @@ time.sleep(0.35)
 new_generation, second = status()
 if not (0 < second < first <= 50_000 and generation > 0 and generation == new_generation):
     raise RuntimeError("reconnected client did not see the same decreasing deadline")
-if kind == "live-unplug":
+if kind in {"live-unplug", "live-rotated-unplug"}:
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
     wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=10 window=B$", Path(sys.argv[3]))
+    if rotate_removed:
+        front = wait_for(fr"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_FRONT connector={connector} fb=([1-9][0-9]*) orientation=Degrees180$")
+        prior = wait_for(fr"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_KERNEL connector={connector} crtc=([1-9][0-9]*) fb={front[1]} plane=Normal$")
+        # Read the drawing, flip and cohort markers from one immutable
+        # snapshot. Do not satisfy frame 10 with an older use of its FB.
+        trace = log.read_text(errors="replace")
+        drawn = re.search(fr"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_HALF_TURN_FRAME sequence=10 connector={connector} fb=([1-9][0-9]*) orientation=Degrees180$", trace, re.MULTILINE)
+        if drawn is None or drawn.start() <= prior.end():
+            raise RuntimeError("no rotated B10 paint after the original live CRTC receipt")
+        cohort = trace[drawn.end():].split("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 ", 1)
+        if len(cohort) != 2 or not re.search(
+            fr"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_FRAME_FLIP connector={connector} crtc={prior[1]} fb={drawn[1]}$",
+            cohort[0], re.MULTILINE,
+        ):
+            raise RuntimeError("rotated B10 lacked its corresponding ordered right-head flip")
+        wait_for(r"^MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES=180 before_frame=5$", Path(sys.argv[3]))
+        print("MELANIA_QEMU_PREVIEW_ROTATED_RIGHT_PRESENT_BEFORE_LOSS=true", flush=True)
     live_gen, remaining = status()
     if live_gen != generation or not 0 < remaining <= 50_000:
         raise RuntimeError("no live preview when preparing virtual disconnect")
@@ -1933,7 +1973,16 @@ run_native_xdg_multihead_shm_probe() (
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
-  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no
+  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no rotate_removed=no dense_survivor=no
+  if [[ "$unplug" == ROTATE_REMOVED_DISPOSABLE_QEMU ]]; then
+    [[ "$mixed" == 0 ]] || fatal 'rotated_withdrawal_requires_unscaled_heads'
+    rotate_removed=YES_DISPOSABLE_QEMU
+    unplug=SURVIVOR_DISPOSABLE_QEMU
+  elif [[ "$unplug" == DENSE_SURVIVOR_DISPOSABLE_QEMU ]]; then
+    [[ "$mixed" == 1 ]] || fatal 'dense_survivor_requires_mixed_density_fixture'
+    dense_survivor=YES_DISPOSABLE_QEMU
+    unplug=SURVIVOR_DISPOSABLE_QEMU
+  fi
   if [[ "$unplug" == SURVIVOR_DISPOSABLE_QEMU ]]; then
     survivor=YES_DISPOSABLE_QEMU
     unplug=YES_DISPOSABLE_QEMU
@@ -1991,6 +2040,19 @@ run_native_xdg_multihead_shm_probe() (
     server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH=YES_DISPOSABLE_QEMU)
     if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
       server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR=YES_DISPOSABLE_QEMU)
+      if [[ "$rotate_removed" == YES_DISPOSABLE_QEMU ]]; then
+        server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_ROTATE_REMOVED=YES_DISPOSABLE_QEMU
+          MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW=YES_DISPOSABLE_QEMU
+          MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN=YES_DISPOSABLE_QEMU)
+        client_environment+=(MELANIA_QEMU_PREVIEW_HALF_TURN=YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_LATE_PREVIEW=HALF_TURN_WITHDRAWAL)
+        first_candidate=5
+      elif [[ "$dense_survivor" == YES_DISPOSABLE_QEMU ]]; then
+        server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE=YES_DISPOSABLE_QEMU)
+        client_environment+=(MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE=YES_DISPOSABLE_QEMU)
+      elif [[ "$mixed" == 1 ]]; then
+        server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_MIXED_STARTUP=YES_DISPOSABLE_QEMU)
+      fi
     fi
   fi
   if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
@@ -2011,6 +2073,9 @@ run_native_xdg_multihead_shm_probe() (
     client_environment+=(MELANIA_QEMU_LATE_PREVIEW="$late")
     if [[ ( "$late" == REPEAT_RESTORE_KEEP || "$late" == REPEAT_KEEP_RESTORE ) ]]; then
       server_environment+=(MELANIA_NATIVE_QEMU_REARM_AFTER_KEEP=YES_DISPOSABLE_QEMU)
+      if [[ "$late" == REPEAT_KEEP_RESTORE ]]; then
+        server_environment+=(MELANIA_NATIVE_QEMU_GTK_KEEP_FOLLOWUP_STARTUP=YES_DISPOSABLE_QEMU)
+      fi
     fi
   elif [[ "$idle" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$driver" == gtk && "$side" == primary && "$manual" == 0 && "$mixed" == 0 ]] ||
@@ -2020,6 +2085,7 @@ run_native_xdg_multihead_shm_probe() (
   fi
   if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
     mode_control=live-unplug
+    [[ "$rotate_removed" != YES_DISPOSABLE_QEMU ]] || mode_control=live-rotated-unplug
     if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
       client_environment+=(MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT=YES_DISPOSABLE_QEMU)
     else
@@ -2036,6 +2102,9 @@ run_native_xdg_multihead_shm_probe() (
     client_environment+=(MELANIA_QEMU_PACED_LIVE_MODE_KEEP=YES_DISPOSABLE_QEMU)
   fi
   if [[ "$side" == secondary ]]; then
+    if [[ "$late" == YES_DISPOSABLE_QEMU ]]; then
+      server_environment+=(MELANIA_NATIVE_QEMU_GTK_SECONDARY_STARTUP=YES_DISPOSABLE_QEMU)
+    fi
     client_environment+=(MELANIA_QEMU_PREVIEW_SECONDARY=YES_DISPOSABLE_QEMU)
   elif [[ "$side" == half-turn ]]; then
     if [[ "$portrait" == no ]]; then
@@ -2293,7 +2362,20 @@ run_native_xdg_multihead_shm_probe() (
                  staged!=1 || repainted!=1 || released!=1 || console!=1) exit 1}
       ' "$dir/server.log" || fatal 'preview_unplug_drm_detach_or_survivor_restore_missing'
       if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
-        if [[ "$mixed" == 1 ]]; then
+        if [[ "$rotate_removed" == YES_DISPOSABLE_QEMU ]]; then
+          grep -Fxq 'MELANIA_QEMU_PREVIEW_ROTATED_RIGHT_PRESENT_BEFORE_LOSS=true' "$dir/mode-control.log" &&
+            grep -Fxq 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=candidate viewport=2304x768' "$dir/server.log" ||
+            fatal 'preview_rotated_output_not_proved_before_withdrawal'
+          report 'MELANIA_QEMU_PREVIEW_ROTATE_REMOVED_SURVIVOR_PASS=true'
+        elif [[ "$dense_survivor" == YES_DISPOSABLE_QEMU ]]; then
+          grep -Fqx 'MELANIA_QEMU_PREVIEW_SURVIVOR_SCALE_CHANGED=180,120:180,180 before_frame=11' "$dir/client.log" &&
+            grep -Fqx 'MELANIA_QEMU_XDG_SHM_MULTIHEAD_WL_OUTPUT=candidate right_x=683 before_frame=3' "$dir/client.log" &&
+            grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_WAYLAND_MODE=candidate viewport=1707x512' "$dir/server.log" &&
+            grep -Fqx 'MELANIA_NATIVE_XDG_SHM_PREVIEW_DENSE_SURVIVOR_BUFFER sequence=11 role=1 source=540x336' "$dir/server.log" &&
+            grep -Fqx 'MELANIA_NATIVE_XDG_SHM_PREVIEW_DENSE_SURVIVOR_BUFFER sequence=12 role=2 source=540x336' "$dir/server.log" ||
+            fatal 'preview_survivor_150_percent_buffers_or_logical_layout_missing'
+          report 'MELANIA_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE_PASS=true'
+        elif [[ "$mixed" == 1 ]]; then
           grep -Fqx 'MELANIA_QEMU_PREVIEW_SURVIVOR_SCALE_CHANGED=120,180:120,120 before_frame=11' "$dir/client.log" ||
             fatal 'preview_survivor_original_role_did_not_rescale'
           report 'MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true'
@@ -3072,7 +3154,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --preview-rotate-removed-only || "${1:-}" == --preview-survivor-left-150-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -3097,11 +3179,15 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
   elif [[ "$1" == --preview-hot-unplug-only ]]; then
-    run_preview_hot_unplug_probe
+    MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=preview-hot-unplug run_preview_hot_unplug_probe
   elif [[ "$1" == --preview-survivor-only ]]; then
     run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU
   elif [[ "$1" == --preview-survivor-mixed-only ]]; then
     run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU 1
+  elif [[ "$1" == --preview-rotate-removed-only ]]; then
+    run_preview_hot_unplug_probe ROTATE_REMOVED_DISPOSABLE_QEMU
+  elif [[ "$1" == --preview-survivor-left-150-only ]]; then
+    run_preview_hot_unplug_probe DENSE_SURVIVOR_DISPOSABLE_QEMU 1
   elif [[ "$1" == --gtk-display-only ]]; then
     run_gtk_display_probe primary YES_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-secondary-only ]]; then
@@ -3121,7 +3207,8 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
   elif [[ "$1" == --gtk-display-half-turn-keep-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_KEEP
   elif [[ "$1" == --gtk-display-half-turn-mixed-keep-only ]]; then
-    run_gtk_display_probe half-turn HALF_TURN_KEEP no 1
+    MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=gtk-half-turn-mixed-keep \
+      run_gtk_display_probe half-turn HALF_TURN_KEEP no 1
   elif [[ "$1" == --gtk-display-half-turn-expiry-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES
   elif [[ "$1" == --gtk-display-half-turn-portrait-keep-only ]]; then

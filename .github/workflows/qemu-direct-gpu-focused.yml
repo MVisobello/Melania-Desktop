@@ -66,6 +66,7 @@ jobs:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-direct-gpu
           MELANIA_QEMU_FOCUSED_MODE: ${{ matrix.mode }}
+          MELANIA_QEMU_FOCUSED_PHASE_BUDGET: ${{ (matrix.mode == 'direct' || matrix.mode == 'native-xwayland-multihead') && 'YES_DISPOSABLE_QEMU' || '' }}
         run: bash scripts/run-qemu-direct-gpu-focused.sh
       - uses: actions/upload-artifact@v4
         if: always()

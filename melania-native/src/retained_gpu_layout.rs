@@ -22,6 +22,20 @@ impl GpuViewport {
         }
         Ok(Self{width,height})
     }
+    /// Workspace and input are in desktop coordinates; the DRM mode stays
+    /// in physical pixels. A single projected head must already be reanchored
+    /// to the desktop origin before a retained-scene transaction can use it.
+    pub fn for_single_origin_projection(
+        projection:crate::output_scale::ScanoutProjection,connector:u32,
+    )->Result<Self,&'static str> {
+        let desktop=projection.desktop_head();
+        if connector==0 || desktop.id!=connector || (desktop.logical_x,desktop.logical_y)!=(0,0) {
+            return Err("single-output desktop is foreign or not at the origin");
+        }
+        let rect=desktop.logical_rect().ok_or("invalid single-output desktop viewport")?;
+        Self::new(i32::try_from(rect.width).map_err(|_|"invalid projection width")?,
+            i32::try_from(rect.height).map_err(|_|"invalid projection height")?)
+    }
     pub fn size(self)->(i32,i32) {(self.width,self.height)}
     pub fn clamp_pointer(self,x:f64,y:f64)->(f64,f64) {
         (x.clamp(0.0,f64::from(self.width-1)),y.clamp(0.0,f64::from(self.height-1)))
@@ -1375,4 +1389,25 @@ mod confirmed_shm_tests {
         cache.sync_layout(&layout).unwrap();
         assert!(cache.unbacked().is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn surviving_projection_keeps_physical_mode_separate_from_logical_window_and_pointer_bounds() {
+    use crate::{native_mode_preview::OutputOrientation::{Normal,Degrees90},
+        output_scale::{OutputScale120,ScaledOutput,ScanoutProjection}};
+    let native=ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,
+        scale:OutputScale120::new(120).unwrap()};
+    let viewport=|head,orientation,connector|GpuViewport::for_single_origin_projection(
+        ScanoutProjection::new(head,orientation).unwrap(),connector);
+    assert_eq!(viewport(native,Normal,36).unwrap().size(),(1280,800));
+    let fractional=ScaledOutput{scale:OutputScale120::new(180).unwrap(),..native};
+    let upright=viewport(fractional,Normal,36).unwrap();
+    assert_eq!(upright.size(),(854,534));
+    assert_eq!(upright.clamp_pointer(1279.0,799.0),(853.0,533.0));
+    let rotated=ScanoutProjection::new(fractional,Degrees90).unwrap();
+    assert_eq!(rotated.native_head(),fractional);
+    assert_eq!(GpuViewport::for_single_origin_projection(rotated,36).unwrap().size(),(534,854));
+    assert!(viewport(fractional,Normal,43).is_err());
+    assert!(viewport(ScaledOutput{logical_x:-1200,..fractional},Normal,36).is_err());
 }

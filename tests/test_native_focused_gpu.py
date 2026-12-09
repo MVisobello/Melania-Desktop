@@ -8,6 +8,18 @@ HOST=(ROOT/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
 CI=(ROOT/".github/workflows/qemu-direct-gpu-focused.yml").read_text()
 
 class NativeFocusedGpu(unittest.TestCase):
+    def test_rotated_withdrawal_operator_checks_ordered_right_scanout_before_unplug(self):
+        guest=(ROOT/"scripts/melania-qemu-native-guest.sh").read_text()
+        probe=guest.split("<<'PY_DUAL_PREVIEW'\n",1)[1].split("\nPY_DUAL_PREVIEW",1)[0]
+        compile(probe, "sealed display operator", "exec")
+        self.assertIn("secondary[1]} 0",probe)
+        self.assertLess(probe.index("no rotated B10 paint"),probe.index('write_text("off'))
+        self.assertLess(probe.index("lacked its corresponding ordered right-head flip"),
+                        probe.index('write_text("off'))
+        self.assertIn("plane=Normal",probe)
+        self.assertIn("MELANIA_QEMU_XDG_LIVE_HALF_TURN_SAME_PROXIES=180 before_frame=5",probe)
+
+
     def test_shared_real_acceptance_case(self):
         case=GUEST.split("run_direct_gpu_probe() {",1)[1].split("\n}",1)[0]
         self.assertIn("MELANIA_NATIVE_DIRECT_CLIENT_GBM=YES_QEMU_VM",case)
