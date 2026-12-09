@@ -165,7 +165,9 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     focused=$proof ;;
   standalone-egl-recovery)
     guest_arg=--standalone-egl-recovery-only
-    vm_timeout=850
+    # Noble package configuration alone exceeded the original boot budget.
+    # This outer QEMU timeout does not change any in-guest KMS/capture deadline.
+    vm_timeout=1400
     proof=MELANIA_QEMU_STANDALONE_EGL_RECOVERY_KMS_AND_CALLBACKS_PASS=true
     focused=$proof ;;
   dual-output)
@@ -203,6 +205,8 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   payload+=("melania-auth-resize-client=$resize_client")
 fi
 extra_packages=''
+guest_gdb='  - gdb'
+if [[ "$guest_arg" == --standalone-egl-recovery-only ]]; then guest_gdb=''; fi
 if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   gtk_clipboard="$root/target/debug/melania-qemu-clipboard-gtk"
   [[ -x "$gtk_clipboard" ]] || { echo 'Build the real GTK clipboard client first' >&2; exit 78; }
@@ -255,7 +259,7 @@ packages:
   - libwayland-client0
   - libwayland-server0
   - libdisplay-info1
-  - gdb
+$guest_gdb
 $extra_packages
 write_files:
   - path: /usr/local/sbin/melania-qemu-native-guest.sh
