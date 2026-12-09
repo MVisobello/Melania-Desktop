@@ -857,13 +857,22 @@ fn sample_preview_survivor_roles(
         (head.logical_x,head.logical_y)!=(0,0) || scene.windows().len()!=2 {
         return Err("retained survivor samples require two roles on the unrotated 1x fixture".into());
     }
+    let mixed=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let mut samples=std::collections::BTreeSet::new();
     for window in scene.windows() {
         let r=window.rect;
         let source=window.pixels();
+        let source_scale=match (window.id,mixed) {
+            (1,_)|(2,false)=>120,
+            (2,true)=>180,
+            _=>return Err("retained survivor sample references a foreign role".into()),
+        };
+        let expected=crate::output_scale::OutputScale120::new(source_scale)
+            .map_err(|_|"invalid retained fixture scale")?;
         if !window.visible || source.alpha!=crate::owned_shm::AlphaType::Opaque ||
-            (i32::try_from(source.width)?,i32::try_from(source.height)?)!=(r.width,r.height) {
-            return Err("retained survivor role did not have original opaque 1x pixels".into());
+            expected.physical_extent(u32::try_from(r.width)?)!=Some(u32::try_from(source.width)?) ||
+            expected.physical_extent(u32::try_from(r.height)?)!=Some(u32::try_from(source.height)?) {
+            return Err("retained survivor role did not have original opaque pixels at the verified density".into());
         }
         let (x,y)=(r.x+r.width/2,r.y+r.height/2);
         if x<0 || y<0 || u32::try_from(x)?>=head.physical_width ||

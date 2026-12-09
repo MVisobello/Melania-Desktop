@@ -16,8 +16,16 @@ must commit another buffer and receive its callback only after real scanout.
 The guest also checks normal compositor shutdown and the original console.
 
 The `preview-hot-unplug` CI case asserts the safe failure path without opt-in
-continuation. The separate `preview-survivor` case asserts live continuation.
-The latter requires the verified, isolated two-head fixture, normal orientation,
-an unscaled surviving origin, and two quiescent original roles. An arbitrary
-physical hotplug, a seat change, rotated or mixed-scale withdrawal, reconnect,
+continuation. The separate `preview-survivor` case asserts live continuation
+at 100% on both monitors. The `preview-survivor-mixed` case withdraws the
+150% head from that same timing preview. It independently samples both roles
+at their original raster densities, then verifies that the relocated role
+receives a 100% preferred scale and that both original roles present new frames.
+
+All three cases require the isolated two-head fixture. Live continuation
+requires a normally oriented, 100% survivor at the logical origin and two
+quiescent original roles. The mixed test permits only the known mode change
+and preserves the departing head’s scale and timing until withdrawal. It
+does not enable general mixed-density mode switching. Arbitrary physical
+hotplug, seat changes, a rotated or high-density survivor, reconnect,
 and real-driver recovery are not certified by these tests.

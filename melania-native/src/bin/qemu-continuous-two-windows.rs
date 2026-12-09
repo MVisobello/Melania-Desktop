@@ -636,8 +636,8 @@ fn main()->Result<(),Box<dyn Error>> {
     };
     state.preview_withdrawal=match std::env::var("MELANIA_QEMU_PREVIEW_SURVIVOR_CLIENT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm && !state.multihead_mixed_scale=>true,
-        _=>return Err("preview survivor client requires the explicit plain two-head fixture".into()),
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm=>true,
+        _=>return Err("preview survivor client requires the explicit isolated two-head fixture".into()),
     };
     state.multihead_pointer_probe=match std::env::var("MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_POINTER").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -881,7 +881,8 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     if state.preview_withdrawal && (!paced_mode_preview || manual_mode_keep || manual_mode_revert ||
         preview_secondary || preview_half_turn || late_preview || state.wake_input_probe ||
-        dynamic || managed_role_pixels || state.tab_probe || state.alt_tab_probe) {
+        dynamic || managed_role_pixels || state.tab_probe || state.alt_tab_probe ||
+        state.multihead_pointer_probe || state.bound_absolute_probe || rotated_fixture.is_some()) {
         return Err("preview survivor client must not overlap another fixture".into());
     }
     let first_candidate=if late_preview {5} else {3};
@@ -988,11 +989,15 @@ fn main()->Result<(),Box<dyn Error>> {
                     return Err("preview withdrawal changed the original roles or completed a false frame".into());
                 }
                 if state.withdrawn_global.is_some() && state.relocated_membership==2 &&
+                    (!state.multihead_mixed_scale || state.fractions==[120,120]) &&
                     state.paired_done.iter().any(|(proxy,mode,origin,done)|
                         proxy==&heads[0].0 && *mode==(1280,800,74994) &&
                         *origin==(0,0) && *done>previous_done[0]) {
                     println!("MELANIA_QEMU_PREVIEW_SURVIVOR_SAME_ROLES role_a={} role_b={} removed_global={}",
                         a.id().protocol_id(),b.id().protocol_id(),state.withdrawn_global.unwrap());
+                    if state.multihead_mixed_scale {
+                        println!("MELANIA_QEMU_PREVIEW_SURVIVOR_SCALE_CHANGED=120,180:120,120 before_frame=11");
+                    }
                     std::io::stdout().flush()?;
                     break;
                 }
@@ -1138,7 +1143,8 @@ fn main()->Result<(),Box<dyn Error>> {
         }
         // Both clients replace their old wl_shm content with the requested
         // geometry and the CPU compositor clears the old pixels in QMP.
-        let (client_w,client_h)=if state.multihead_mixed_scale && index>=4 && index%2==0 {
+        let (client_w,client_h)=if state.multihead_mixed_scale && index>=4 && index%2==0 &&
+            (!state.preview_withdrawal || index<=10) {
             if state.fractions[1]!=180 {return Err("right XDG window did not receive the verified 150% preference".into());}
             (W*3/2,H*3/2)
         } else if managed_role_pixels {
@@ -1275,7 +1281,12 @@ fn main()->Result<(),Box<dyn Error>> {
             if state.withdrawal_wire_failed || (index>10 && state.relocated_membership!=2) {
                 return Err("preview survivor did not retain only the original role binding".into());
             }
-            if index==10 {state.withdrawal_armed=true;}
+            if index==10 {
+                if state.multihead_mixed_scale && state.fractions!=[120,180] {
+                    return Err("preview withdrawal did not start with the actual mixed preferences".into());
+                }
+                state.withdrawal_armed=true;
+            }
             if index>10 {
                 println!("MELANIA_QEMU_PREVIEW_SURVIVOR_FRESH_ORIGINAL_CALLBACK={index} role={}",
                     surface.id().protocol_id());
