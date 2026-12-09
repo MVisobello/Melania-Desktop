@@ -460,3 +460,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ordinary_lock_prompt_receipt.rs"]
+mod ordinary_lock_prompt_receipt;
