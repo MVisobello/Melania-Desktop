@@ -1,8 +1,9 @@
 name: Melania disposable standalone EGL recovery
 on:
   push:
-    branches: [probe/graphics-recovery/ec4172bf]
+    branches: [probe/graphics-terminal-fence/7b3e1cf1]
     paths:
+      - melania-native/src/wayland_bridge.rs
       - melania-native/src/native_gbm_multi_worker.rs
       - scripts/melania-qemu-native-guest.sh
       - scripts/run-qemu-direct-gpu-focused.sh
@@ -37,7 +38,9 @@ jobs:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_FOCUSED_MODE: standalone-egl-duplicate
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-native-egl-recovery
-        run: bash scripts/run-qemu-direct-gpu-focused.sh
+        run: |
+          bash scripts/run-qemu-direct-gpu-focused.sh
+          test "$(grep -Fxc MELANIA_NATIVE_TERMINAL_KMS_AUTHORITY_REVOKED=true "$MELANIA_QEMU_NATIVE_REPORT_DIR/serial.normalized.log")" = 1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
