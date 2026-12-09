@@ -54,12 +54,17 @@ trap 'kill "$a" "$b" 2>/dev/null || true; wait "$a" "$b" 2>/dev/null || true' EX
 notes_pids=("$a" "$b")
 notes_births=("$(notes_process_birth "$a")" "$(notes_process_birth "$b")")
 expected=MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true
+: > "$FIXTURE_NOTES/notes-0.err"
+: > "$FIXTURE_NOTES/notes-1.err"
 printf '%s\n' "$expected" > "$FIXTURE_NOTES/notes-0.log"
 : > "$FIXTURE_NOTES/notes-1.log"
 (sleep .12; printf '%s\n' "$expected" > "$FIXTURE_NOTES/notes-1.log") &
 writer=$!
 confirm_dual_notes_clients
 wait "$writer"
+printf x > "$FIXTURE_NOTES/notes-1.err"
+if confirm_dual_notes_clients; then exit 93; fi
+: > "$FIXTURE_NOTES/notes-1.err"
 printf '%s\n' "$expected" >> "$FIXTURE_NOTES/notes-1.log"
 if confirm_dual_notes_clients; then exit 91; fi
 printf '%s\n' "$expected" > "$FIXTURE_NOTES/notes-1.log"

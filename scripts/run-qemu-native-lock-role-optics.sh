@@ -60,7 +60,10 @@ dump_dual_notes_failure() {
     file="/run/melania-native-qemu/notes-$i.log"
     printf 'MELANIA_LOCK_ROLE_VM_DUAL_NOTES_CLIENT_DIAGNOSTIC=%d original_live=%s bytes=%s\n'       "$i" "$([[ -n "$birth" && "$birth" == "${notes_births[i]:-}" ]] && echo true || echo false)"       "$(if [[ -f "$file" && ! -L "$file" ]]; then wc -c < "$file"; else echo missing; fi)"
     if [[ -f "$file" && ! -L "$file" ]]; then
-      head -c 2048 "$file" | sed "s/^/DUAL_NOTES_CLIENT_$i: /"
+      head -c 2048 "$file" | sed "s/^/DUAL_NOTES_CLIENT_${i}_STDOUT: /"
+    fi
+    if [[ -f "${file%.log}.err" && ! -L "${file%.log}.err" ]]; then
+      head -c 2048 "${file%.log}.err" | sed "s/^/DUAL_NOTES_CLIENT_${i}_STDERR: /"
     fi
   done
 }
@@ -76,7 +79,8 @@ confirm_dual_notes_clients() {
       birth="$(notes_process_birth "${notes_pids[i]}")" || return 1
       [[ "$birth" == "${notes_births[i]}" ]] || return 1
       file="/run/melania-native-qemu/notes-$i.log"
-      [[ -f "$file" && ! -L "$file" ]] || return 1
+      [[ -f "$file" && ! -L "$file" &&
+         -f "${file%.log}.err" && ! -L "${file%.log}.err" && ! -s "${file%.log}.err" ]] || return 1
       if [[ ! -s "$file" ]]; then
         pending=true
       elif ! cmp -s -- "$file" <(printf '%s\n' "$exact"); then
@@ -182,7 +186,11 @@ if [[ "$plan" == dual-owned ]]; then
   for i in 0 1; do
     args=()
     [[ "$i" == 0 ]] || args+=(secondary-qemu-optics)
-    MELANIA_QEMU_ORDINARY_NOTES_APP=YES_DISPOSABLE_QEMU /mnt/lock-proof/notes       "$notes_target" "${args[@]}" > "$XDG_RUNTIME_DIR/notes-$i.log" 2>&1 &
+    cache="$XDG_RUNTIME_DIR/notes-cache-$i"
+    install -d -m 0700 "$cache"
+    XDG_CACHE_HOME="$cache" MELANIA_QEMU_ORDINARY_NOTES_APP=YES_DISPOSABLE_QEMU \
+      /mnt/lock-proof/notes "$notes_target" "${args[@]}" \
+      > "$XDG_RUNTIME_DIR/notes-$i.log" 2> "$XDG_RUNTIME_DIR/notes-$i.err" &
     notes_pids+=("$!")
     notes_births+=("$(notes_process_birth "${notes_pids[i]}")")
   done
