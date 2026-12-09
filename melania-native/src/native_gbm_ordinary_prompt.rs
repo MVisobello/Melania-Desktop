@@ -1,8 +1,8 @@
-//! Dormant prepare-only seam for the disposable two-head prompt optics probe.
+//! Offscreen-only seam for the disposable two-head prompt optics probe.
 //! It owns local dumb XRGB buffers, not client memory or DMA-BUFs. It never
 //! submits a flip/modeset, publishes a protocol event or grants ordinary input.
 //! The calling black loop must retain original black BOs and obtain a fresh
-//! host receipt for both heads before calling. No live caller exists yet.
+//! host receipt for both heads before calling. No production caller exists.
 //! The existing emergency commit_pair(None) is blocking readback, not a
 //! fresh per-head BlackReceipt; future code must not present it as such.
 use super::{verify_pair, OrdinaryDualHead, Timing, Topology};
@@ -116,9 +116,6 @@ impl Drop for Offscreen<'_> {
     }
 }
 
-struct PreparedPair<'a> {
-    _slots: [Offscreen<'a>; 2],
-}
 
 fn control_crtc(raw: u32) -> Result<crtc::Handle> {
     drm::control::from_u32(raw).ok_or_else(|| "invalid held blackout CRTC".into())
@@ -141,15 +138,15 @@ fn guest() -> bool {
         && std::env::var_os("WAYLAND_DISPLAY").is_none()
 }
 
-fn prepare<'a>(
-    card: &'a DrmDeviceFd,
+pub(super) fn prepare_and_discard(
+    card: &DrmDeviceFd,
     still_owned: &dyn Fn() -> Result<()>,
     baseline: &Topology,
     timings: &[Timing],
     black: [OrdinaryDualHead; 2],
     coverage: &BlackoutCoverage<crtc::Handle>,
     deadline: Instant,
-) -> Result<PreparedPair<'a>> {
+) -> Result<()> {
     if !guest()
         || baseline.active.len() != 2
         || timings.len() != 2
@@ -199,7 +196,13 @@ fn prepare<'a>(
             let mut mapped = card.map_dumb_buffer(bo)?;
             let pattern = Pattern::new(size, pitch, mapped.len())?;
             pattern.paint(mapped.as_mut())?;
-            guarded()?;
+        }
+        // Verify transparently through a new mapping of the same kernel BO,
+        // not through the painter's original mutable mapping.
+        guarded()?;
+        {
+            let mapped = card.map_dumb_buffer(bo)?;
+            let pattern = Pattern::new(size, pitch, mapped.len())?;
             pattern.verify(mapped.as_ref())?;
         }
         verify_pair(card, &guarded, baseline, timings, black)?;
@@ -214,10 +217,19 @@ fn prepare<'a>(
         created.push(slot);
     }
     verify_pair(card, &guarded, baseline, timings, black)?;
-    let slots = created
-        .try_into()
-        .map_err(|_| "missing exact two-slot protected-prompt pair")?;
-    Ok(PreparedPair { _slots: slots })
+    if created.len() != 2 {
+        return Err("missing exact two-slot protected-prompt pair".into());
+    }
+    // Prove both unsubmitted resources were actually released. On an error
+    // Drop still cleans any remaining private handles; no handle is exported.
+    for slot in &mut created {
+        let fb = slot.fb.ok_or("missing owned offscreen framebuffer")?;
+        card.destroy_framebuffer(fb)?;
+        slot.fb = None;
+        let bo = slot.bo.take().ok_or("missing owned offscreen BO")?;
+        card.destroy_dumb_buffer(bo)?;
+    }
+    verify_pair(card, &guarded, baseline, timings, black)
 }
 
 #[cfg(test)]

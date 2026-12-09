@@ -21,6 +21,20 @@ def stage(phase,front=(43,67),old=(41,66),routes=((36,37,35),(39,40,38))):
 
 
 class OrdinaryDualHost(unittest.TestCase):
+    def test_offscreen_requires_exactly_two_released_slots_after_nonce_and_in_time(self):
+        before=D.D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true"
+        check=D.D+"PREPROMPT_OFFSCREEN_READY_DISCARDED=2 elapsed_ms="
+        after=["MELANIA_NATIVE_SESSION_READY=false",D.D+"PASS=true"]
+        D.require_offscreen_result([before,check+"1999",*after],True)
+        D.require_offscreen_result([before,*after],False)
+        for lines, enabled in (([before,*after],True),
+                               ([before,check+"2000",*after],True),
+                               ([check+"0",before,*after],True),
+                               ([before,check+"0",check+"1",*after],True),
+                               ([before,check+"0",*after],False)):
+            with self.subTest(lines=lines,enabled=enabled), self.assertRaises(RuntimeError):
+                D.require_offscreen_result(lines,enabled)
+
     def test_post_locked_roundtrip_is_serviced_by_protected_pump(self):
         dual=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
         pump=dual.split("let pump=",1)[1].split("qemu_ordinary_dual_optics(fd",1)[0]
@@ -268,7 +282,12 @@ if confirm_dual_notes_clients; then exit 92; fi
         self.assertLess(branch.index("post_death_coverage_for"),branch.index('challenge("preprompt"'))
         self.assertGreater(branch.rindex("post_death_coverage_for"),branch.index('challenge("preprompt"'))
         self.assertNotIn("commit_pair",branch)
-        self.assertNotIn("prepare(",branch)
+        before, offscreen = branch.split("if offscreen_requested {",1)
+        self.assertNotIn("prepare(",before)
+        self.assertIn("challenge(\"preprompt\"",before)
+        self.assertIn("prepare(prepare_by)?;",offscreen)
+        self.assertIn("gate.post_death_coverage_for",offscreen)
+        self.assertNotIn("commit_pair(",branch)
         self.assertNotIn("locker.lock",branch)
 
     def test_preprompt_echo_occurs_only_after_two_exact_independent_qmp_requests(self):

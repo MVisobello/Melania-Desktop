@@ -45,9 +45,8 @@ impl ReplayMode {
     }
 }
 
-// Dormant in the standard runner: only a future explicitly paired disposable
-// host and guest may select this extra held-black turn. No preparation or
-// presentation is invoked, even with a valid host reply.
+// Only an explicitly paired disposable host and guest select this
+// held-black turn. The separate offscreen opt-in still cannot present.
 fn preprompt_selected(flag:Option<&str>,incompatible:bool)->Result<bool,&'static str>{
     match (flag,incompatible) {
         (None,_)=>Ok(false),
@@ -88,6 +87,12 @@ pub(super) fn observe(
     };
     let preprompt=preprompt_selected(flag.as_deref(),dual_pam||replay||
         replay_mode!=ReplayMode::Baseline||desktop_admission.is_some()||state.ordinary_dual_notes.is_some())?;
+    let offscreen_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_PROMPT_PREPARE") {
+        Ok(v)=>Some(v),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(_)=>return Err("invalid offscreen protected prompt opt-in".into()),
+    };
+    let offscreen_requested=preprompt_selected(offscreen_flag.as_deref(),!preprompt)?;
     let uid=unsafe{libc::getuid()};
     if dual_pam && (uid==0 || uid!=unsafe{libc::geteuid()} || desktop_admission.is_none()) {
         return Err("dual ordinary PAM requires its nonroot same-seat owner".into());
@@ -164,7 +169,7 @@ pub(super) fn observe(
         Ok(())
     };
     let notes_pixels=notes.as_ref().map(|pair|[pair[0].2.as_ref(),pair[1].2.as_ref()]);
-    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,replay,replay_mode == ReplayMode::Fault,&mut |phase,heads,verify|{
+    qemu_ordinary_dual_optics(fd,eligible,&published,notes_pixels,replay,replay_mode == ReplayMode::Fault,&mut |phase,heads,verify,offscreen|{
         if !matches!(phase,OrdinaryDualPhase::RolledBack) && !notes_live() {
             return Err("dual Notes original role vanished".into());
         }
@@ -411,6 +416,20 @@ pub(super) fn observe(
             }
             // Not a KMS or allocator grant. Both old black BOs remain owned.
             println!("MELANIA_NATIVE_ORDINARY_DUAL_PREPROMPT_HELD_BLACK_PREPARE_ONLY=true");
+            if offscreen_requested {
+                let started=Instant::now();
+                let prepare_by=started.checked_add(Duration::from_secs(2)).ok_or("offscreen deadline overflow")?;
+                let prepare=offscreen.ok_or("no current KMS owner for offscreen probe")?;
+                prepare(prepare_by)?;
+                pump(state,display,events,Duration::ZERO,true,verify)?;
+                if Instant::now()>=prepare_by || !gate.post_death_coverage_for(lease,peer,&fronts) ||
+                    !watched.load(Ordering::Acquire) || lock.is_alive() || !state.lock_input.input_blocked() ||
+                    state.blocked_keys!=2 || state.blocked_buttons!=2 {
+                    return Err("offscreen probe expired or lost held-black scope".into());
+                }
+                println!("MELANIA_NATIVE_ORDINARY_DUAL_PREPROMPT_OFFSCREEN_READY_DISCARDED=2 elapsed_ms={}",
+                    started.elapsed().as_millis());
+            }
         }
         if dual_pam {
             let sources=notes.as_ref().ok_or("dual PAM requires both original Notes surfaces")?;

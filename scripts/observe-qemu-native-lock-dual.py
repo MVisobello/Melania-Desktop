@@ -184,9 +184,25 @@ def observe_preprompt(qmp,barrier,serial,report,ready,lines,black,nonce_set):
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_CAPTURED=preprompt count=2",flush=True)
 
 
+def require_offscreen_result(lines,offscreen):
+    offscreen_result=re.compile(rf"{D}PREPROMPT_OFFSCREEN_READY_DISCARDED=2 elapsed_ms=(0|[1-9][0-9]{{0,3}})")
+    offscreen_reports=[line for line in lines if line.startswith(D+"PREPROMPT_OFFSCREEN_READY_DISCARDED=")]
+    if offscreen:
+        match=offscreen_result.fullmatch(offscreen_reports[0]) if len(offscreen_reports)==1 else None
+        if not match or int(match[1])>=2000:
+            raise RuntimeError("offscreen proof lacks two checked and released slots in time")
+        marker(lines,D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true",match[0],
+               "MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
+    elif offscreen_reports:
+        raise RuntimeError("unexpected offscreen allocation in existing plan")
+
+
 def run(qmp,barrier,serial,report):
     plan=os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN")
     preprompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_PROOF"))
+    offscreen=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN"))
+    if offscreen and not preprompt:
+        raise RuntimeError("offscreen diagnostic requires the independent black nonce")
     scoped=plan=="dual-pam-replay-input"
     fault=plan=="dual-pam-replay-fault"
     replay=plan in ("dual-pam-replay","dual-pam-replay-fault","dual-pam-replay-input")
@@ -391,6 +407,7 @@ def run(qmp,barrier,serial,report):
     if preprompt:
         marker(lines,D+"RECEIVED=input",D+"RECEIVED=preprompt",
                D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
+    require_offscreen_result(lines,offscreen)
     if fault:
         marker(lines,D+"RECEIVED=restored",D+"FAULT_STALE_ECHO_REJECTED=true",
                D+"RECEIVED=rollback",D+"FAULT_REPLAY_ROLLBACK_PASS=true",
@@ -412,6 +429,7 @@ def run(qmp,barrier,serial,report):
     capture(qmp,report,"final",black)
     QMP.qmp(qmp,"quit")
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
+    if offscreen:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OFFSCREEN_STAYED_BLACK=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
     if fault:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_POST_PRESENT_FAULT_ROLLBACK_PASS=true",flush=True)
     elif replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)

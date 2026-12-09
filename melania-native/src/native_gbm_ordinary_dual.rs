@@ -5,8 +5,7 @@ use crate::native_output_dispatch::NativeMultiOutputFlips;
 use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
 use std::cell::Cell;
 
-// Compiled but with no runtime caller or dispatch/entry path.
-#[allow(dead_code)]
+// Private offscreen-only renderer; no foreign or scanout capability.
 #[path = "native_gbm_ordinary_prompt.rs"]
 mod prompt_prepare;
 
@@ -39,8 +38,9 @@ impl std::fmt::Display for ObservedInjectedReplay {
 }
 impl Error for ObservedInjectedReplay {}
 
+type OffscreenOnly<'a> = dyn Fn(Instant)->Result<(),Box<dyn Error>>+'a;
 pub type OrdinaryDualObserver<'a> = dyn FnMut(OrdinaryDualPhase,[OrdinaryDualHead;2],
-    &dyn Fn()->Result<(),Box<dyn Error>>)->Result<Option<Instant>,Box<dyn Error>>+'a;
+    &dyn Fn()->Result<(),Box<dyn Error>>,Option<&OffscreenOnly<'_>>)->Result<Option<Instant>,Box<dyn Error>>+'a;
 
 pub fn qemu_ordinary_dual_optics(fd:OwnedFd,eligible:&dyn Fn()->bool,published:&Cell<bool>,
     notes:Option<[&crate::owned_shm::RetainedShmPixels;2]>,replay:bool,fault:bool,observe:&mut OrdinaryDualObserver<'_>)->Result<(),Box<dyn Error>> {
@@ -239,7 +239,19 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 master()
             };
             verify()?;
-            let response=observe(if black {OrdinaryDualPhase::Black} else {OrdinaryDualPhase::Visible},pair,&verify)?;
+            // The caller runs synchronously inside this same render owner.
+            // There is no fd/BO handoff, no executor and no writable shared
+            // route. Both old fronts stay in buffers/flips across the call.
+            let used=Cell::new(false);
+            let prepare=|deadline|{
+                if replay || notes.is_some() || !published.get() || used.replace(true) {
+                    return Err("offscreen request lacks its single held-black route".into());
+                }
+                prompt_prepare::prepare_and_discard(card,&verify,&front_set,&timings,pair,&blackout,deadline)?;
+                verify()
+            };
+            let offscreen=black.then_some(&prepare as &OffscreenOnly<'_>);
+            let response=observe(if black {OrdinaryDualPhase::Black} else {OrdinaryDualPhase::Visible},pair,&verify,offscreen)?;
             verify()?;
             if black && replay {
                 restored_by=response;
@@ -284,7 +296,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
             let restored=std::array::from_fn(|i|OrdinaryDualHead{previous_fb:black[i].fb,fb:u32::from(ids[i]),..black[i]});
             let fence_black=||verify_pair(card,master,&front_set,&timings,black);
             fence_black()?;
-            if observe(OrdinaryDualPhase::RestorePrepared(deadline),restored,&fence_black)?.is_some() {
+            if observe(OrdinaryDualPhase::RestorePrepared(deadline),restored,&fence_black,None)?.is_some() {
                 return Err("unexpected authority while preparing dual replay".into());
             }
             if Instant::now()>=deadline {return Err("dual replay grant expired before atomic submit".into());}
@@ -294,7 +306,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 let receipt=commit_pair(card,master,&front_set,&timings,black,restored,Some(deadline))?;
                 println!("MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ATOMIC_CRTC_EVENTS={},{}",receipt[0],receipt[1]);
                 let fence=||verify_pair(card,master,&front_set,&timings,restored);
-                if observe(OrdinaryDualPhase::Restored(deadline),restored,&fence)?.is_some() {
+                if observe(OrdinaryDualPhase::Restored(deadline),restored,&fence,None)?.is_some() {
                     return Err("unexpected authority after dual replay".into());
                 }
                 fence()?;
@@ -317,7 +329,7 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
             }
             let fence=||verify_pair(card,master,&front_set,&timings,black);
             fence()?;
-            if observe(OrdinaryDualPhase::RolledBack,black,&fence)?.is_some() {
+            if observe(OrdinaryDualPhase::RolledBack,black,&fence,None)?.is_some() {
                 return Err("unexpected authority after dual black rollback".into());
             }
             if fault {
