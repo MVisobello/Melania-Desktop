@@ -110,6 +110,10 @@ import re
 import sys
 from pathlib import Path
 server,client,trace=(Path(p).read_text(errors="replace").splitlines() for p in sys.argv[1:])
+# Retain syscall evidence even when a later acceptance assertion fails.
+for line in trace:
+    if "DRM_IOCTL" in line or "TERMINAL_KMS_AUTHORITY_REVOKED" in line or "REVOCATION_ACK_HELD" in line:
+        print("MELANIA_QEMU_PCI_DISAPPEARANCE_SYSCALL="+line)
 def marker(text):
     [i]=[i for i,line in enumerate(server) if line==text]
     return i
@@ -117,7 +121,15 @@ def marked(prefix):
     [i]=[i for i,line in enumerate(server) if line.startswith(prefix)]
     return i
 assert marker("MELANIA_RUST_KMS_SCANOUT_ROUTE_VERIFIED=1") < marker("MELANIA_RUST_KMS_REVOCATION_ACK_HELD=true")
-assert marker("MELANIA_NATIVE_PCI_LOSS_SCOPES_REVOKED=true") < marked("MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED=")
+origins={
+    "MELANIA_NATIVE_PCI_LOSS_SOURCE=live-node-identity": "live-node-identity",
+    "MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED=Removed": "udev-removed",
+    "MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED=Changed": "udev-changed",
+}
+[(origin,source)]=[(i,origins[line]) for i,line in enumerate(server) if line in origins]
+authority=marker("MELANIA_NATIVE_TERMINAL_KMS_AUTHORITY_REVOKED=true")
+assert origin < authority < marked("MELANIA_NATIVE_IN_PROCESS_KMS_ERROR=")
+print("MELANIA_QEMU_PCI_DISAPPEARANCE_FENCE_SOURCE="+source)
 assert marker("MELANIA_RUST_KMS_REVOCATION_ACK_CANCELED=true") < marked("MELANIA_NATIVE_IN_PROCESS_KMS_ERROR=")
 assert marked("MELANIA_NATIVE_IN_PROCESS_KMS_ERROR=") < marker("MELANIA_NATIVE_LIBSEAT_DRM_RELEASED_AFTER_ERROR=true")
 assert not any("CONTINUOUS_FRAME_ACKED=" in l or "CONTINUOUS_KMS_ACK=" in l or
@@ -132,9 +144,6 @@ assert any("ioctl(" in line and ("DRM_IOCTL_AUTH_MAGIC" in line or "DRM_IOCTL_MO
 # allowed as soon as the real KMS receipt has been parked by our worker.
 mutating=re.compile(r"DRM_IOCTL_MODE_(?:SET|PAGE_FLIP|ATOMIC|RMFB|CLOSEFB)|DRM_IOCTL_SET_MASTER")
 assert not any(("ioctl(" in line or "ioctl resumed" in line) and mutating.search(line) for line in trace[held:])
-for line in trace:
-    if "DRM_IOCTL" in line or "PCI_LOSS_SCOPES_REVOKED" in line or "REVOCATION_ACK_HELD" in line:
-        print("MELANIA_QEMU_PCI_DISAPPEARANCE_SYSCALL="+line)
 print("MELANIA_QEMU_PCI_DISAPPEARANCE_NO_STALE_KMS_WRITE=true")
 PY_EVIDENCE
 echo MELANIA_QEMU_PCI_DISAPPEARANCE_TERMINAL_PASS=true

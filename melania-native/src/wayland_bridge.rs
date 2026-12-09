@@ -6755,6 +6755,10 @@ fn verify_live_presentation(
             state.native_presentation_guard.revoke();
             revoke_wayland_input_for_lost_seat(state);
             revoke_client_dmabuf_gpu(state);
+            if std::env::var("MELANIA_QEMU_PCI_DISAPPEARANCE_PROBE").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+                std::env::var("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+                eprintln!("MELANIA_NATIVE_PCI_LOSS_SOURCE=live-node-identity");
+            }
             return Err(format!("native KMS DRM identity revoked: {error}").into());
         }
     }
@@ -8283,16 +8287,6 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             // shared libinput context actually closes the revoked seat's
             // input stream. No resume until a fresh DRM/GBM acquisition.
             udev_input_context.suspend();
-            if std::env::var("MELANIA_QEMU_PCI_DISAPPEARANCE_PROBE").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
-                std::env::var("MELANIA_QEMU_KMS_REVOKE_DRAIN_PROBE").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
-                state.native_presentation_guard.permanently_revoked() &&
-                !state.lifecycle.seat_active() && state.continuous_inflight.is_none() &&
-                state.continuous_presentation_token.is_none() && state.continuous_worker.is_none() &&
-                state.client_dmabuf_global.is_none() && state.client_dmabuf_imports.is_empty() &&
-                state.explicit_acquires.is_empty() && state.explicit_syncobj.is_none() &&
-                state.native_x11_clipboard_offer.is_none() && state.native_wayland_clipboard.is_none() {
-                eprintln!("MELANIA_NATIVE_PCI_LOSS_SCOPES_REVOKED=true");
-            }
             eprintln!("MELANIA_NATIVE_DRM_TOPOLOGY_REVOKED={reason:?}");
             if canceled_drain {
                 println!("MELANIA_NATIVE_DRM_CHANGE_CANCELED_DRAIN=true");
@@ -10257,9 +10251,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     ).into())
     })();
     if integrated_kms && run_result.is_err() {
-        // Release client DMA-BUF EGL images and imported textures before
-        // teardown of their libseat kernel GPU; never reuse the VT epoch.
+        // A terminal presenter/query error need not arrive via the udev or
+        // libseat callbacks. Revoke the same old authority before teardown
+        // even in that case, without dispatching or flushing a stale receipt.
+        if !state.native_presentation_guard.permanently_revoked() {
+            state.native_presentation_guard.revoke();
+        }
+        state.lifecycle.on_session(SessionEvent::PauseSession);
+        state.render_scheduler.set_seat_active(false);
+        state.continuous_redraw.set_seat_active(false);
+        startup_input_context.suspend();
+        revoke_wayland_input_for_lost_seat(&mut state);
         revoke_client_dmabuf_gpu(&mut state);
+        state.continuous_pending=None;
+        state.continuous_inflight.take();
+        state.continuous_presentation_token.take();
+        println!("MELANIA_NATIVE_TERMINAL_KMS_AUTHORITY_REVOKED=true");
         // Close the pending-job producer first, allowing the KMS receiver
         // to observe EOF. Its normal error/Drop path attempts CRTC rollback.
         // Never release the libseat descriptor before this thread ends.
