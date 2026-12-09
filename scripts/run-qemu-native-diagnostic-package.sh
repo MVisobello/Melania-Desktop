@@ -14,6 +14,11 @@ case "$login_mode:$login_load" in
   *:finite|YES_DISPOSABLE_QEMU:persistent) ;;
   *) die 'Persistent login workload requires the disposable display-manager probe' ;;
 esac
+readiness_profile="${MELANIA_QEMU_INSTALLED_NATIVE_READINESS:-off}"
+case "$login_mode:$login_load:$readiness_profile" in
+  *:off|YES_DISPOSABLE_QEMU:persistent:poll|YES_DISPOSABLE_QEMU:persistent:ready) ;;
+  *) die 'Readiness calibration requires the persistent disposable display-manager probe' ;;
+esac
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 deb="$(realpath -e "$1")"
@@ -55,6 +60,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' persistent > payload/login-workload
     install -m 0444 "$root/scripts/measure-native-resources.py" payload/login-measure.py
     files+=(login-workload login-measure.py)
+    if [[ "$readiness_profile" != off ]]; then
+      printf '%s\n' "$readiness_profile" > payload/login-readiness
+      files+=(login-readiness)
+    fi
   fi
 fi
 (cd payload && sha256sum "${files[@]}" > SHA256SUMS)
@@ -115,6 +124,12 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   if [[ "$login_load" == persistent ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true' "$normalized")" == 1 ]] ||
       die 'No authenticated persistent workload and quiet interval observed'
+    if [[ "$readiness_profile" != off ]]; then
+      [[ "$(grep -Fxc "MELANIA_QEMU_DM_IDLE_PROFILE=${readiness_profile}" "$normalized")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_IDLE_PRESENT_COUNT_UNCHANGED=49' "$normalized")" == 1 &&
+         "$(grep -Ec '^MELANIA_QEMU_DM_IDLE_BINARY_SHA256=[a-f0-9]{64}$' "$normalized")" == 1 ]] ||
+        die 'No matched readiness calibration and quiet presentation window observed'
+    fi
   fi
 fi
 for marker in "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" \

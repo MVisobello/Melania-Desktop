@@ -5,6 +5,7 @@ on:
       - 'probe/packaging/native-installed/**'
       - 'probe/packaging/native-greetd/**'
       - 'probe/packaging/native-greetd-persistent/**'
+      - 'probe/packaging/native-greetd-wake/**'
   pull_request:
     paths:
       - '.github/workflows/qemu-native-installed-package.yml'
@@ -39,6 +40,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
           python3 -m unittest discover -s tests -p test_native_display_manager.py -v
+          python3 -m unittest discover -s tests -p test_native_readiness_wake.py -v
           test -f Cargo.lock || cargo generate-lockfile
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client
           mkdir -p reports/installed-native-runtime
@@ -57,12 +59,18 @@ jobs:
           hash="$(awk -v wanted="$image" '$2==wanted || $2=="*"wanted {print $1; seen++} END {if (seen!=1) exit 1}' "$RUNNER_TEMP/SHA256SUMS")"
           login=no
           workload=finite
+          readiness=off
           if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
           elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-persistent/[0-9a-f]{7,40}$ ]]; then
             login=YES_DISPOSABLE_QEMU
             workload=persistent
+          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-wake/(poll|ready)/[0-9a-f]{7,40}$ ]]; then
+            readiness="${BASH_REMATCH[1]}"
+            login=YES_DISPOSABLE_QEMU
+            workload=persistent
           fi
+          MELANIA_QEMU_INSTALLED_NATIVE_READINESS="$readiness" \
           MELANIA_QEMU_INSTALLED_NATIVE_LOGIN="$login" MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD="$workload" \
             MELANIA_QEMU_NATIVE_VM=YES_DISPOSABLE_QEMU bash scripts/run-qemu-native-diagnostic-package.sh \
             reports/native-diagnostic-deb/melania-native-diagnostic_0.1~vm2_amd64.deb \

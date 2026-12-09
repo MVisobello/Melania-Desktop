@@ -8722,13 +8722,35 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     } else {None};
     let mut control_poller=NativeControlPoller::new();
     let listener=ListeningSocket::bind_auto("melania-native-seat",1..=8)?;
-    let idle_wake_probe=std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU").as_deref()
-        ==Ok("YES_DISPOSABLE_QEMU");
-    if std::env::var_os("MELANIA_NATIVE_READY_WAKE_QEMU").is_some() &&
-        (!idle_wake_probe || !persistent_kms || !direct_shm_only || prepared_vt_enabled ||
-            control_listener.is_some() || frame_listener.is_some()) {
-        return Err("readiness wake requires the isolated direct SHM session without VT or control IPC".into());
-    }
+    let readiness_profile=std::env::var("MELANIA_NATIVE_READY_WAKE_QEMU");
+    let authenticated_readiness_profile=readiness_profile.as_deref()==Ok("AUTHENTICATED_PERSISTENT_QEMU");
+    let idle_wake_probe=match readiness_profile.as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU")=>{
+            if !persistent_kms || !direct_shm_only || prepared_vt_enabled ||
+                control_listener.is_some() || frame_listener.is_some() {
+                return Err("readiness wake requires the isolated direct SHM session without VT or control IPC".into());
+            }
+            true
+        },
+        Ok("AUTHENTICATED_PERSISTENT_QEMU")=>{
+            if !persistent_kms || !integrated_kms || direct_gpu || client_dmabuf_probe ||
+                prepared_vt_enabled || qemu_system_sleep || state.multi_window_mode ||
+                !state.continuous_kms_mode || !state.frame_callbacks_probe ||
+                trusted_ime_pid.is_some() || trusted_lock_pid.is_some() ||
+                control_listener.is_some() || frame_listener.is_some() ||
+                std::env::var("LIBSEAT_BACKEND").as_deref()!=Ok("logind") ||
+                unsafe{libc::geteuid()}==0 ||
+                !std::env::var("XDG_SESSION_ID").is_ok_and(|id|!id.is_empty() &&
+                    id.len()<=16 && id.bytes().all(|c|c.is_ascii_alphanumeric())) ||
+                std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+                std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
+                return Err("authenticated readiness requires the isolated nonroot persistent QEMU package profile".into());
+            }
+            true
+        },
+        _=>return Err("unknown isolated QEMU readiness opt-in".into()),
+    };
     let readiness=std::rc::Rc::new(std::cell::Cell::new([0u64;2]));
     if idle_wake_probe {
         use calloop::{generic::Generic,Interest,Mode,PostAction};
@@ -8838,6 +8860,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // flight. At rest, real listening/Wayland FD readiness wakes us;
         // keep a bounded fallback for ownership checks and the signal latch.
         let idle_wait=idle_wake_probe && state.continuous_inflight.is_none() &&
+            (!authenticated_readiness_profile || (state.continuous_pending.is_none() &&
+                state.continuous_client_ledger.waiting_len()==0)) &&
             state.direct_gpu_pending.is_none() && state.direct_gpu_clients.is_idle() &&
             state.direct_gpu_removal_queue.is_empty() &&
             state.direct_gpu_removal_inflight.is_none() && state.explicit_acquires.is_empty();

@@ -46,6 +46,16 @@ if [[ "$mode" == native ]]; then
     frames=48 client_timeout=175s
     client_extra+=(MELANIA_QEMU_CONTINUOUS_CLIENT_IDLE_AFTER=24)
   fi
+  readiness_profile=off
+  if [[ -e "$payload/login-readiness" ]]; then
+    [[ "$persistent" == yes ]] || fail readiness_requires_persistent_login
+    readiness_profile="$(cat "$payload/login-readiness")"
+    case "$readiness_profile" in
+      ready) export MELANIA_NATIVE_READY_WAKE_QEMU=AUTHENTICATED_PERSISTENT_QEMU ;;
+      poll) unset MELANIA_NATIVE_READY_WAKE_QEMU ;;
+      *) fail unknown_readiness_sample ;;
+    esac
+  fi
   export MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
     MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
     MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
@@ -87,6 +97,20 @@ if [[ "$mode" == native ]]; then
       fail missing_real_idle_resume_or_frames
     [[ "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native &&
        -S "$XDG_RUNTIME_DIR/$socket" ]] || fail native_exited_before_idle_sample
+    if [[ "$readiness_profile" != off ]]; then
+      # Authenticate that the application teardown's last scanout has
+      # reached KMS before sampling an untouched compositor at rest.
+      for ((i=0;i<100;i++)); do
+        [[ "$(grep -Fxc 'MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=49' "$work/render.log")" == 1 ]] && break
+        kill -0 "$child" 2>/dev/null || fail compositor_stopped_before_idle_marker
+        sleep .1
+      done
+      [[ "$(grep -Fxc 'MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=49' "$work/render.log")" == 1 &&
+         "$(grep -c '^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=' "$work/render.log")" == 49 ]] ||
+        fail compositor_not_at_known_quiet_scanout
+      idle_binary="$(sha256sum "/proc/$child/exe" | cut -d' ' -f1)"
+      [[ "$idle_binary" =~ ^[0-9a-f]{64}$ ]] || fail missing_exact_idle_executable_digest
+    fi
     /usr/bin/python3 "$payload/login-measure.py" "$child" --seconds 12 --workload idle --memory-interval 3 \
       > "$work/idle-resources.json" || fail unavailable_authenticated_idle_sample
     /usr/bin/python3 - "$work/idle-resources.json" "$child" <<'PY_RESOURCES'
@@ -104,6 +128,14 @@ print("MELANIA_QEMU_DM_NATIVE_IDLE_SAMPLE="+json.dumps(doc,separators=(",",":"))
 PY_RESOURCES
     [[ "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native &&
        -S "$XDG_RUNTIME_DIR/$socket" ]] || fail native_exited_during_idle_sample
+    if [[ "$readiness_profile" != off ]]; then
+      [[ "$(grep -c '^MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=' "$work/render.log")" == 49 ]] ||
+        fail unsolicited_present_during_idle_sample
+      [[ "$(sha256sum "/proc/$child/exe" | cut -d' ' -f1)" == "$idle_binary" ]] ||
+        fail idle_executable_digest_changed
+      printf 'MELANIA_QEMU_DM_IDLE_BINARY_SHA256=%s\n' "$idle_binary"
+      printf '%s\n' 'MELANIA_QEMU_DM_IDLE_PRESENT_COUNT_UNCHANGED=49'
+    fi
     kill -TERM "$child" || fail persistent_native_did_not_accept_shutdown_signal
   fi
   wait "$child" || fail native_shutdown_failed
@@ -113,6 +145,17 @@ PY_RESOURCES
       grep -Fxq 'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' "$work/render.log" &&
       grep -Fxq 'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' "$work/render.log" ||
       fail persistent_native_shutdown_or_restore_missing
+    case "$readiness_profile" in
+      ready)
+        grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits=[1-9][0-9]* listener=[1-9][0-9]* client=[1-9][0-9]*$' "$work/render.log" ||
+          fail no_authenticated_socket_readiness
+        printf '%s\n' 'MELANIA_QEMU_DM_IDLE_PROFILE=ready'
+        ;;
+      poll)
+        ! grep -Eq '^MELANIA_NATIVE_READY_WAKE_SAMPLE ' "$work/render.log" || fail poll_control_used_readiness
+        printf '%s\n' 'MELANIA_QEMU_DM_IDLE_PROFILE=poll'
+        ;;
+    esac
   fi
   for ((i=1;i<=frames;i++)); do
 
