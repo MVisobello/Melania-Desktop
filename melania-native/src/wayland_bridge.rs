@@ -6861,6 +6861,82 @@ type LiveMultiModeNotice=melania_native::native_gbm_scanout::QemuLiveModeNotice;
 type LiveMultiModeEvent=melania_native::native_gbm_scanout::QemuLiveModeEvent;
 type LiveMultiModeReceiver=std::sync::mpsc::Receiver<LiveMultiModeEvent>;
 
+// A launcher label changes only the private QEMU mailbox budget, and
+// only when it matches the already admitted worker lane.
+fn exact_qemu_startup_diagnostic(
+    label:Option<&str>,protected_dual:bool,enabled:impl Fn(&str)->bool,
+)->bool {
+    let detach=enabled("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH");
+    let mixed=enabled("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE");
+    let preview=enabled("MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW");
+    match label {
+        Some("preview-hot-unplug")=>!protected_dual && detach && !preview && !mixed &&
+            !enabled("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR"),
+        Some("gtk-half-turn-mixed-keep")=>!protected_dual && !detach && mixed && preview &&
+            enabled("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN"),
+        Some("retained-dual-redraw")=>protected_dual &&
+            !enabled("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT") &&
+            ["MELANIA_NATIVE_QEMU_DUAL_RETAINED_PAM","MELANIA_NATIVE_QEMU_DUAL_REPLAY",
+             "MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT","MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW"]
+                .into_iter().all(enabled),
+        _=>false,
+    }
+}
+
+fn qemu_startup_budget(extended:bool,fresh:bool)->Duration {
+    Duration::from_secs(if fresh {32} else if extended {16} else {8})
+}
+
+fn finish_failed_qemu_startup<E:std::fmt::Display>(
+    wait_error:std::sync::mpsc::RecvTimeoutError,cleanup:std::thread::Result<Result<(),E>>,
+)->String {
+    match cleanup {
+        Ok(Err(failure))=>failure.to_string(),
+        Ok(Ok(()))=>format!("multihead compositor startup missed both scanout receipts: {wait_error}"),
+        Err(_)=>"multihead compositor worker panicked before its first presentation".into(),
+    }
+}
+
+#[cfg(test)]
+mod qemu_startup_mailbox_tests {
+    use super::*;
+    #[test]
+    fn exact_opt_in_and_fixed_bounds() {
+        let detach=|f:&str|f=="MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH";
+        assert!(!exact_qemu_startup_diagnostic(None,false,detach));
+        assert!(!exact_qemu_startup_diagnostic(Some("unknown"),false,detach));
+        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,|_|false));
+        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),true,detach));
+        let diagnostic=exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,detach);
+        assert!(diagnostic);
+        assert!(!exact_qemu_startup_diagnostic(Some("preview-hot-unplug"),false,
+            |f|detach(f)||f=="MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR"));
+        let gtk=|f:&str|matches!(f,"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE"|
+            "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW"|"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN");
+        assert!(exact_qemu_startup_diagnostic(Some("gtk-half-turn-mixed-keep"),false,gtk));
+        assert!(!exact_qemu_startup_diagnostic(Some("gtk-half-turn-mixed-keep"),false,
+            |f|gtk(f)&&f!="MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE"));
+        let redraw=|f:&str|matches!(f,"MELANIA_NATIVE_QEMU_DUAL_RETAINED_PAM"|
+            "MELANIA_NATIVE_QEMU_DUAL_REPLAY"|"MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT"|
+            "MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW");
+        assert!(exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),true,redraw));
+        assert!(!exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),false,redraw));
+        assert!(!exact_qemu_startup_diagnostic(Some("retained-dual-redraw"),true,
+            |f|redraw(f)||f=="MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT"));
+        assert_eq!(qemu_startup_budget(false,false),Duration::from_secs(8));
+        assert_eq!(qemu_startup_budget(diagnostic,false),Duration::from_secs(16));
+        assert_eq!(qemu_startup_budget(false,true),Duration::from_secs(32));
+    }
+    #[test]
+    fn late_ready_stays_terminal_and_cleanup_error_is_reported() {
+        let (sender,receiver)=std::sync::mpsc::sync_channel(1);
+        let expired=receiver.recv_timeout(Duration::ZERO).unwrap_err();
+        sender.send(()).unwrap();
+        assert!(finish_failed_qemu_startup(expired,Ok(Ok::<_,&str>(()))).contains("timed out"));
+        assert_eq!(finish_failed_qemu_startup(expired,Ok(Err("rollback failed"))),"rollback failed");
+    }
+}
+
 fn stage_embedded_multi_shm(
     owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_input_startup:bool,
     retirement:Option<QemuSleepRestoreProof>,
@@ -6914,10 +6990,16 @@ fn stage_embedded_multi_shm(
     let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
     let (mode_tx,mode_rx)=std::sync::mpsc::sync_channel(1);
+    let diagnostic=exact_qemu_startup_diagnostic(
+        std::env::var("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC").ok().as_deref(),
+        retirement.is_some() && retained_sleep.is_some(),
+        |flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"),
+    );
+    let startup_clock=(diagnostic || slower_qemu_fresh_import).then(Instant::now);
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,||
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,||
             melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|()))
             .map_err(EmbeddedKmsFailure::from_error)
@@ -6925,9 +7007,10 @@ fn stage_embedded_multi_shm(
     // TCG can spend more than eight seconds rendering the live portrait
     // startup spares. Only dedicated input/rotation diagnostics get extra time;
     // no outputs or input are exposed until both real DRM receipts arrive.
-    let startup_budget=Duration::from_secs(if slower_qemu_fresh_import {32}
-        else if disposable_input_startup || rotated_withdrawal_startup || gtk_keep_followup_startup || gtk_secondary_startup || mixed_survivor_startup {16}
-        else {8});
+    let startup_budget=qemu_startup_budget(
+        diagnostic || disposable_input_startup || rotated_withdrawal_startup || gtk_keep_followup_startup ||
+        gtk_secondary_startup || mixed_survivor_startup,slower_qemu_fresh_import,
+    );
     if slower_qemu_fresh_import {
         println!("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT_STARTUP_BUDGET_SECONDS={}",startup_budget.as_secs());
     }
@@ -6940,6 +7023,9 @@ fn stage_embedded_multi_shm(
     }
     match ready_rx.recv_timeout(startup_budget) {
         Ok(ready)=>{
+            if let Some(clock)=startup_clock {
+                println!("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_RECEIVED_MS={} budget_ms={}",clock.elapsed().as_millis(),startup_budget.as_millis());
+            }
             if mixed_survivor_startup {
                 println!("MELANIA_NATIVE_QEMU_MIXED_SURVIVOR_STARTUP_READY_MS={}",mailbox_started.elapsed().as_millis());
             }
@@ -6955,6 +7041,9 @@ fn stage_embedded_multi_shm(
             Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx))
         },
         Err(error)=>{
+            if let Some(clock)=startup_clock {
+                println!("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_TERMINAL_MS={} budget_ms={} reason={error:?}",clock.elapsed().as_millis(),startup_budget.as_millis());
+            }
             if mixed_survivor_startup {
                 println!("MELANIA_NATIVE_QEMU_MIXED_SURVIVOR_STARTUP_NO_READY_MS={}",mailbox_started.elapsed().as_millis());
             }
@@ -6963,11 +7052,11 @@ fn stage_embedded_multi_shm(
             }
             drop(gpu_tx);
             drop(worker);
-            match presenter.join() {
-                Ok(Err(failure))=>Err(failure.to_string().into()),
-                Ok(Ok(()))=>Err(format!("multihead compositor startup missed both scanout receipts: {error}").into()),
-                Err(_)=>Err("multihead compositor worker panicked before its first presentation".into()),
-            }
+            // A racing send can finish normally while console restore executes.
+            // There is no second receive and this branch cannot publish.
+            let cleanup=presenter.join();
+            drop(ready_rx);
+            Err(finish_failed_qemu_startup(error,cleanup).into())
         }
     }
 }

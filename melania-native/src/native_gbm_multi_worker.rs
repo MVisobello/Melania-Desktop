@@ -1523,6 +1523,7 @@ pub fn run_qemu_multi_shm_worker(
     mode_lane:QemuLiveModeLane,
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
+    startup_clock:Option<Instant>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -1543,10 +1544,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1595,6 +1596,7 @@ fn run_active_multi_shm(
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
+    startup_clock:Option<Instant>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -2014,6 +2016,9 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        if let Some(clock)=startup_clock {
+            println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());
+        }
         let mut admission=if asynchronous_preview {
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
             Some(LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,half,&mut guard)?)
@@ -2039,6 +2044,9 @@ fn run_active_multi_shm(
             }
             Some(crate::native_absolute_output::AbsoluteOutputNames::from_verified_connectors(names)?)
         } else {None};
+        if let Some(clock)=startup_clock {
+            println!("MELANIA_NATIVE_QEMU_STARTUP_READY_SEND_MS={}",clock.elapsed().as_millis());
+        }
         ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
             absolute_output_names,modes,viewport,live_half_turn_connector:half.map(|head|u32::from(head.connector)),
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
@@ -2485,6 +2493,11 @@ fn run_active_multi_shm(
         }
     }
     if retain_owned_buffers {std::mem::forget(buffers);}
+    if let Some(clock)=startup_clock {
+        if cleanup.is_none() {
+            println!("MELANIA_NATIVE_QEMU_STARTUP_CONSOLE_CLEANUP_MS={}",clock.elapsed().as_millis());
+        }
+    }
     match (work,cleanup) {
         (Ok(()),None)=>Ok(()),
         (Err(error),None)|(Ok(()),Some(error))=>Err(error),

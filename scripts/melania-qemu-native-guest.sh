@@ -3179,7 +3179,7 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
     run_prepared_vt_probe idle-loss
     report 'MELANIA_QEMU_FOCUSED_IDLE_VT_PASS=true'
   elif [[ "$1" == --preview-hot-unplug-only ]]; then
-    run_preview_hot_unplug_probe
+    MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=preview-hot-unplug run_preview_hot_unplug_probe
   elif [[ "$1" == --preview-survivor-only ]]; then
     run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU
   elif [[ "$1" == --preview-survivor-mixed-only ]]; then
@@ -3207,7 +3207,8 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
   elif [[ "$1" == --gtk-display-half-turn-keep-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_KEEP
   elif [[ "$1" == --gtk-display-half-turn-mixed-keep-only ]]; then
-    run_gtk_display_probe half-turn HALF_TURN_KEEP no 1
+    MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC=gtk-half-turn-mixed-keep \
+      run_gtk_display_probe half-turn HALF_TURN_KEEP no 1
   elif [[ "$1" == --gtk-display-half-turn-expiry-only ]]; then
     run_gtk_display_probe half-turn HALF_TURN_EXPIRES
   elif [[ "$1" == --gtk-display-half-turn-portrait-keep-only ]]; then
