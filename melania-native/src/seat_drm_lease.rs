@@ -71,6 +71,12 @@ impl OwnedSeatCard {
         self.fd.as_ref().ok_or_else(|| "libseat DRM descriptor already released".into())
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_seat_name(&self) -> Result<String, String> {
+        self.live_fd()?;
+        Ok(self.session.seat())
+    }
+
     pub(crate) fn duplicate_live_fd(&self) -> Result<OwnedFd, String> {
         self.live_fd()?
             .try_clone()
