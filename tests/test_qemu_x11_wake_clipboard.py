@@ -88,7 +88,7 @@ class ProtectedClipboardTests(unittest.TestCase):
         good = ["open", "MELANIA_NATIVE_X11_WAKE_CLIP_INPUT=real_usb"] + [
             f"{mark}{edge} sequence={i} slot={slot} evdev={key}"
             for i,(slot,key) in enumerate(PROOF["USB_STAGES"],1)
-            for edge in ("WAIT","DELIVERED")
+            for edge in ("WAIT","CLICK_FOCUS","DELIVERED")
         ] + ["revoked"]
         def audit(lines):
             PROOF["verify_usb"](lines,lines.index("open"),lines.index("revoked"))
@@ -96,6 +96,8 @@ class ProtectedClipboardTests(unittest.TestCase):
         for altered in (
             good[:1]+["MELANIA_NATIVE_X11_WAKE_CLIP_INPUT=fixture_control"]+good[2:],
             good[:3]+good[4:],
+            good[:3]+[good[4],good[3]]+good[5:],
+            good[:3]+[good[3]]+good[3:],
             good[:3]+[good[3].replace("slot=1","slot=2")]+good[4:],
             good[:-2]+[good[-1],good[-2]],
             good[:1]+[good[3]]+good[1:],
@@ -108,16 +110,32 @@ class ProtectedClipboardTests(unittest.TestCase):
         wake = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                   "scripts/wake-qemu-native-sleep.py"))
         probe = wake["probe_x11_clipboard_usb"]
-        serial = "\n".join(
-            f"MELANIA_NATIVE_X11_WAKE_CLIP_USB_{edge} sequence={i} slot={slot} evdev={code}"
-            for i,(slot,code,_) in enumerate(wake["X11_CLIP_USB_STAGES"],1)
-            for edge in ("WAIT","DELIVERED")
-        ) + "\n"
+        stages = wake["X11_CLIP_USB_STAGES"]
+        def marker(i,edge):
+            slot,code,_ = stages[i]
+            return f"MELANIA_NATIVE_X11_WAKE_CLIP_USB_{edge} sequence={i+1} slot={slot} evdev={code}"
+        serial = [marker(0,"WAIT")]
+        step = 0
         calls = []
         def record(_,verb,body):
+            nonlocal step
             self.assertEqual(verb,"input-send-event")
-            calls.append(body["events"])
-        with patch.object(Path,"read_text",return_value=serial), patch.dict(probe.__globals__,qmp=record):
+            events=body["events"]
+            calls.append(events)
+            item = events[0]
+            if item["type"]=="btn" and not item["data"]["down"]:
+                serial.append(marker(step,"CLICK_FOCUS"))
+            if item["type"]=="key":
+                self.assertIn(marker(step,"CLICK_FOCUS"),serial)
+                natural = stages[step][2]
+                last = "ctrl" if natural in ("c","v") else natural
+                if item["data"]["key"]["data"]==last and not item["data"]["down"]:
+                    serial.append(marker(step,"DELIVERED"))
+                    step+=1
+                    if step<len(stages):
+                        serial.append(marker(step,"WAIT"))
+        with patch.object(Path,"read_text",side_effect=lambda *a,**k:"\n".join(serial)+"\n"), \
+             patch.dict(probe.__globals__,qmp=record):
             probe(Path("qmp"),Path("serial"))
         self.assertEqual(sum(call[0]["type"]=="abs" for call in calls),7)
         self.assertEqual(sum(call[0]["type"]=="btn" for call in calls),14)
@@ -127,3 +145,34 @@ class ProtectedClipboardTests(unittest.TestCase):
         self.assertEqual(codes.count(("ctrl",False)),4)
         self.assertEqual(codes.count(("c",True)),2)
         self.assertEqual(codes.count(("v",True)),2)
+
+    def test_qmp_never_emits_a_key_until_fresh_click_focus_receipt(self):
+        from unittest.mock import patch
+        wake = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                  "scripts/wake-qemu-native-sleep.py"))
+        probe = wake["probe_x11_clipboard_usb"]
+        prefix = "MELANIA_NATIVE_X11_WAKE_CLIP_USB_"
+        phase = " sequence=1 slot=1 evdev=68"
+        for bad in ("preexisting", "duplicate", "absent", "deliver-before-focus"):
+            with self.subTest(bad=bad):
+                events = []
+                started = [prefix+"WAIT"+phase]
+                if bad == "preexisting":
+                    started.insert(0,prefix+"CLICK_FOCUS"+phase)
+
+                def qmp(_,verb,body):
+                    kind=body["events"][0]["type"]
+                    events.append(kind)
+                    if kind=="btn" and body["events"][0]["data"]["down"] is False:
+                        if bad=="duplicate":
+                            started.extend([prefix+"CLICK_FOCUS"+phase]*2)
+                        elif bad=="absent":
+                            started.append("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=clipboard_focus_not_reached")
+                        elif bad=="deliver-before-focus":
+                            started.extend([prefix+"DELIVERED"+phase,prefix+"CLICK_FOCUS"+phase])
+
+                with patch.object(Path,"read_text",side_effect=lambda *a,**k:"\n".join(started)+"\n"), \
+                     patch.dict(probe.__globals__,qmp=qmp):
+                    with self.assertRaises(RuntimeError):
+                        probe(Path("qmp"),Path("serial"))
+                self.assertNotIn("key",events)

@@ -112,3 +112,11 @@ checked while the expected original window has focus. Both logs require
 seven ordered scoped gestures between the existing post-PAM proof and
 revocation, with the same payload and end-to-end transfer checks as before.
 This is virtualized USB exercise, not physical hardware qualification.
+
+
+The host waits for a new guest click-focus receipt per stage before sending
+the first keyboard edge. The receipt is produced only after the actual
+tablet press/release and exact target keyboard focus, since QMP command
+completion alone cannot order events across two separate USB HID devices.
+Both logs enforce the monotonically ordered WAIT → CLICK_FOCUS → DELIVERED
+sequence and reject reused or out-of-order receipts.

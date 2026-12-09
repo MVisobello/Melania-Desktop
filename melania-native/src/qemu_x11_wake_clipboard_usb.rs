@@ -82,14 +82,25 @@ impl Usb {
                                 focus_target(state,target.clone(),offer)?;
                                 click=1;
                             }
-                            (1,DeviceButtonState::Released)=>click=2,
+                            (1,DeviceButtonState::Released)=>{
+                                let keyboard=state.seat.get_keyboard().ok_or("missing clipboard USB keyboard")?;
+                                if keyboard.current_focus().as_ref()!=Some(&target) {
+                                    return Err("scoped clipboard lost exact focus on physical click release".into());
+                                }
+                                click=2;
+                                // A QMP reply is not a guest input order barrier:
+                                // tablet and keyboard are separate HID devices.
+                                println!("MELANIA_NATIVE_X11_WAKE_CLIP_USB_CLICK_FOCUS sequence={} slot={slot} evdev={code}",self.stage);
+                                std::io::stdout().flush()?;
+                            },
                             _=>return Err("unexpected clipboard USB click or wrong physical hotspot".into()),
                         }
                     }
                     libinput::Event::Keyboard(LibinputKeyboard::Key(key))=>{
                         let keyboard=state.seat.get_keyboard().ok_or("missing clipboard USB keyboard")?;
-                        if click!=2 || keyboard.current_focus().as_ref()!=Some(&target) {
-                            return Err("clipboard USB key lacked the actual click and expected focus".into());
+                        if click!=2 {return Err("clipboard USB key arrived before verified click release".into());}
+                        if keyboard.current_focus().as_ref()!=Some(&target) {
+                            return Err("scoped clipboard keyboard focus changed after click release".into());
                         }
                         let transition=if chord && key.key()==29 {
                             match (control,keys,key.key_state()) {

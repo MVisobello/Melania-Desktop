@@ -39,7 +39,7 @@ def verify_usb(lines, open_index, revoke_index):
     wanted = [
         f"{USB_PREFIX}{edge} sequence={i} slot={slot} evdev={key}"
         for i,(slot,key) in enumerate(USB_STAGES,1)
-        for edge in ("WAIT","DELIVERED")
+        for edge in ("WAIT","CLICK_FOCUS","DELIVERED")
     ]
     got = [(i,line) for i,line in enumerate(lines) if line.startswith(USB_PREFIX)]
     if ([line for _,line in got] != wanted or not

@@ -417,17 +417,25 @@ X11_CLIP_USB_STAGES = ((1,68,"f10"), (1,46,"c"), (2,68,"f10"), (2,47,"v"),
 
 
 def probe_x11_clipboard_usb(qmp_path: Path, serial: Path) -> None:
-    def wait(marker: str) -> None:
+    prior = -1
+    def wait(marker: str, *, forbidden: tuple[str, ...] = ()) -> None:
+        nonlocal prior
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             text = serial.read_text(errors="replace")
             lines = text[:text.rfind("\n") + 1].splitlines()
-            if lines.count(marker) == 1:
+            if any(line in forbidden for line in lines):
+                raise RuntimeError("premature scoped clipboard USB receipt before " + marker)
+            matches = [i for i,line in enumerate(lines) if line == marker]
+            if len(matches) > 1 or (matches and matches[0] <= prior):
+                raise RuntimeError("replayed or out-of-order scoped clipboard USB receipt: " + marker)
+            if matches:
+                prior = matches[0]
                 return
-            if (lines.count(marker) > 1 or any(line.startswith(
+            if any(line.startswith(
                     ("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=", "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT="))
-                    for line in lines)):
-                raise RuntimeError("guest ended or repeated a scoped clipboard USB receipt")
+                    for line in lines):
+                raise RuntimeError("guest ended before scoped clipboard USB receipt: " + marker)
             time.sleep(.025)
         raise TimeoutError("missing scoped clipboard USB receipt: " + marker)
 
@@ -439,7 +447,9 @@ def probe_x11_clipboard_usb(qmp_path: Path, serial: Path) -> None:
 
     for index,(slot,evdev,qcode) in enumerate(X11_CLIP_USB_STAGES,1):
         receipt = f"sequence={index} slot={slot} evdev={evdev}"
-        wait("MELANIA_NATIVE_X11_WAKE_CLIP_USB_WAIT " + receipt)
+        click = "MELANIA_NATIVE_X11_WAKE_CLIP_USB_CLICK_FOCUS " + receipt
+        delivered = "MELANIA_NATIVE_X11_WAKE_CLIP_USB_DELIVERED " + receipt
+        wait("MELANIA_NATIVE_X11_WAKE_CLIP_USB_WAIT " + receipt, forbidden=(click,delivered))
         # Exact pre-existing 2304x768 dual-cohort geometry. Position must
         # hit the intended role in the guest; no hotkey fallback to focus.
         x_raw,y_raw = ((4266,8959) if slot==1 else (29439,11946))
@@ -452,13 +462,15 @@ def probe_x11_clipboard_usb(qmp_path: Path, serial: Path) -> None:
         ]})
         for down in (True,False):
             send("btn", {"down":down,"button":"left"})
+        wait(click, forbidden=(delivered,))
+        print("MELANIA_QEMU_X11_WAKE_CLIP_REAL_USB_CLICK_FOCUS " + receipt,flush=True)
         if qcode in ("c","v"):
             key("ctrl",True)
         key(qcode,True)
         key(qcode,False)
         if qcode in ("c","v"):
             key("ctrl",False)
-        wait("MELANIA_NATIVE_X11_WAKE_CLIP_USB_DELIVERED " + receipt)
+        wait(delivered)
         print("MELANIA_QEMU_X11_WAKE_CLIP_REAL_USB " + receipt,flush=True)
     print("MELANIA_QEMU_X11_WAKE_CLIP_REAL_USB_COMPLETE=true",flush=True)
 
