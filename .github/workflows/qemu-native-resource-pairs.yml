@@ -1,0 +1,96 @@
+name: Melania native paired idle polling comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-resource-polling-pairs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare-polling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native build and disposable guest dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+      - name: Build and verify the exact baseline and candidate binaries
+        run: |
+          set -euo pipefail
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          candidate_commit="$(git rev-parse HEAD)"
+          prior="$RUNNER_TEMP/melania-polling-before"
+          git worktree add --detach "$prior" "$candidate_commit"
+          # Derive the baseline from the exact selected checkout. Only this
+          # verified idle-path literal may change, never the active wait,
+          # source clocks, mode selection or safety gates.
+          python3 - "$prior" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1]) / "melania-native/src/wayland_bridge.rs"
+          candidate = path.read_text()
+          after = ("            idle_waits=idle_waits.saturating_add(1);\n"
+                   "            Duration::from_millis(250)\n"
+                   "        } else {Duration::from_millis(12)};\n")
+          before = after.replace("from_millis(250)", "from_millis(12)")
+          if candidate.count(after) != 1:
+              raise SystemExit("idle fallback interval is not the unique calibrated source")
+          path.write_text(candidate.replace(after, before, 1))
+          PY
+          (
+            cd "$prior"
+            test "$(git diff --name-only)" = melania-native/src/wayland_bridge.rs
+            git diff --check
+            git add melania-native/src/wayland_bridge.rs
+            GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z \
+              git -c user.name='Melania diagnostic' -c user.email='diagnostic@example.invalid' \
+              commit -m 'Local paired polling reference: only 250 ms idle becomes 12 ms'
+          )
+          BASELINE_COMMIT="$(git -C "$prior" rev-parse HEAD)"
+          test "$(git -C "$prior" rev-parse HEAD^)" = "$candidate_commit"
+          git -C "$prior" diff --binary HEAD^ HEAD -- melania-native/src/wayland_bridge.rs > "$RUNNER_TEMP/paired-baseline.patch"
+          # Reuse the same lock resolution and Rust toolchain for both arms.
+          cargo generate-lockfile
+          cp Cargo.lock "$prior/Cargo.lock"
+          cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+          candidate="$PWD/target/debug/melania-native"
+          candidate_hash="$(sha256sum -- "$candidate" | awk '{print $1}')"
+          # Cargo may reuse a workspace-local top-level executable when two
+          # same-named packages share one target directory. The baseline
+          # must build from its own working directory and target namespace.
+          before_target="$RUNNER_TEMP/melania-target-before"
+          test ! -e "$before_target"
+          (cd "$prior"; CARGO_TARGET_DIR="$before_target" cargo build --locked \
+            -p melania-native --bin melania-native)
+          install -m 0755 "$before_target/debug/melania-native" "$RUNNER_TEMP/melania-native-before"
+          baseline_hash="$(sha256sum -- "$RUNNER_TEMP/melania-native-before" | awk '{print $1}')"
+          test "$(sha256sum -- "$candidate" | awk '{print $1}')" = "$candidate_hash"
+          test "$candidate_hash" != "$baseline_hash"
+          printf 'MELANIA_QEMU_RESOURCE_BASELINE_BIN=%s\nMELANIA_QEMU_RESOURCE_BASELINE_SHA=%s\nMELANIA_QEMU_RESOURCE_BASELINE_SHA256=%s\nMELANIA_QEMU_RESOURCE_CANDIDATE_SHA256=%s\n' \
+            "$RUNNER_TEMP/melania-native-before" "$BASELINE_COMMIT" \
+            "$baseline_hash" "$candidate_hash" >> "$GITHUB_ENV"
+      - name: Compare both builds in one guest with counterbalanced idle and active pairs
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-resource-pairs
+          MELANIA_QEMU_FOCUSED_MODE: resource-pairs
+        run: |
+          set -euo pipefail
+          mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
+          cp "$RUNNER_TEMP/paired-baseline.patch" "$MELANIA_QEMU_NATIVE_REPORT_DIR/"
+          bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-native-resource-polling-pairs
+          path: reports/qemu-resource-pairs/
+          if-no-files-found: warn

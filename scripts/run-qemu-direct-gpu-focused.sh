@@ -163,6 +163,16 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true
     focused=$proof ;;
+  resource-windows)
+    guest_arg=--resource-windows-only
+    vm_timeout=1200
+    proof='MELANIA_QEMU_RESOURCE_WINDOW_VERIFIED mode=active scenes=24'
+    focused=MELANIA_QEMU_FOCUSED_RESOURCE_WINDOWS_PASS=true ;;
+  resource-pairs)
+    guest_arg=--resource-pairs-only
+    vm_timeout=1800
+    proof='MELANIA_QEMU_RESOURCE_PAIRED_WINDOW_VERIFIED capture=active_4_before scenes=24'
+    focused=MELANIA_QEMU_FOCUSED_RESOURCE_PAIRED_PASS=true ;;
   dual-output)
     guest_arg=--dual-output-only
     # Host budget includes cloud provisioning, three separate preview
@@ -184,10 +194,30 @@ native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
 payload=("melania-native=$native" "melania-continuous-client=$client")
+if [[ "$guest_arg" == --resource-pairs-only ]]; then
+  candidate_sha="$(git -C "$root" rev-parse HEAD)"
+  baseline_sha="${MELANIA_QEMU_RESOURCE_BASELINE_SHA:-}"
+  baseline="${MELANIA_QEMU_RESOURCE_BASELINE_BIN:-}"
+  baseline_hash="${MELANIA_QEMU_RESOURCE_BASELINE_SHA256:-}"
+  [[ "$baseline_sha" =~ ^[a-f0-9]{40}$ && "$baseline_sha" != "$candidate_sha" &&
+     "$baseline_hash" =~ ^[a-f0-9]{64}$ && -x "$baseline" ]] ||
+    { echo 'Set an executable baseline, its distinct exact source SHA and its binary SHA-256' >&2; exit 78; }
+  git -C "$root" cat-file -e "${baseline_sha}^{commit}"
+  baseline="$(realpath "$baseline")"
+  candidate_hash="${MELANIA_QEMU_RESOURCE_CANDIDATE_SHA256:-}"
+  [[ "$(sha256sum -- "$baseline" | awk '{print $1}')" == "$baseline_hash" ]] ||
+    { echo 'Paired benchmark baseline checksum is wrong' >&2; exit 78; }
+  actual_candidate_hash="$(sha256sum -- "$native" | awk '{print $1}')"
+  [[ -z "$candidate_hash" || "$actual_candidate_hash" == "$candidate_hash" ]] ||
+    { echo 'Paired benchmark candidate changed since compilation' >&2; exit 78; }
+  [[ "$actual_candidate_hash" != "$baseline_hash" ]] ||
+    { echo 'Paired benchmark refused two byte-identical binaries' >&2; exit 78; }
+  payload+=("melania-native-resource-before=$baseline")
+fi
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
+if [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --resource-*-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -196,6 +226,10 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
   resize_client="$root/target/debug/qemu-authenticated-resize-client"
   [[ -x "$resize_client" ]] || { echo 'Build authenticated resize client first' >&2; exit 78; }
   payload+=("melania-auth-resize-client=$resize_client")
+fi
+if [[ "$guest_arg" == --resource-*-only ]]; then
+  payload+=("measure-native-resources.py=$root/scripts/measure-native-resources.py"
+            "extract-native-receipt-window.py=$root/scripts/extract-native-receipt-window.py")
 fi
 extra_packages=''
 if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
@@ -313,7 +347,7 @@ fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
+elif [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --resource-*-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 set +e
@@ -355,6 +389,36 @@ if [[ "$guest_arg" == --dual-output-only ]]; then
   for angle in 90 270; do
     grep -Fxq "MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_PORTRAIT_${angle}_VISIBLE_PASS=true" "$normalized"
   done
+elif [[ "$guest_arg" == --resource-windows-only ]]; then
+  grep -Fxq 'MELANIA_QEMU_RESOURCE_WINDOW_VERIFIED mode=idle scenes=0' "$normalized"
+  python3 - "$normalized" "$report" <<'PY_NATIVE_RESOURCE_REPORTS'
+import base64, json, pathlib, re, sys
+serial, report = map(pathlib.Path, sys.argv[1:])
+text = serial.read_text(errors="replace")
+def decode(marker):
+    candidates = re.findall(r"^"+marker+r"=([A-Za-z0-9+/=]+)$",text,re.M)
+    if len(candidates) != 1:
+        sys.exit(f"missing or duplicate guest evidence: {marker}")
+    return base64.b64decode(candidates[0], validate=True)
+for mode in ("idle", "active"):
+    sample = decode(f"MELANIA_QEMU_RESOURCE_REPORT_{mode}")
+    if json.loads(sample)["workload"] != mode:
+        sys.exit("guest resource report workload does not match proof marker")
+    (report / f"{mode}-resources.json").write_bytes(sample)
+    (report / f"{mode}-receipts.log").write_bytes(decode(f"MELANIA_QEMU_RESOURCE_TRACE_{mode}"))
+PY_NATIVE_RESOURCE_REPORTS
+  for mode in idle active; do
+    python3 "$root/scripts/extract-native-receipt-window.py" "$report/$mode-receipts.log" "$report/$mode-resources.json" --fixed-workload "$mode" \
+      > "$report/$mode-present-ms.json"
+  done
+  git -C "$root" rev-parse HEAD > "$report/source-sha.txt"
+  (cd "$root/target/debug" && sha256sum melania-native qemu-continuous-two-windows) > "$report/binary-sha256.txt"
+elif [[ "$guest_arg" == --resource-pairs-only ]]; then
+  printf '%s  melania-native-resource-before\n' "$baseline_hash" > "$report/binary-sha256.txt"
+  (cd "$root/target/debug" && sha256sum melania-native qemu-continuous-two-windows) >> "$report/binary-sha256.txt"
+  python3 "$root/scripts/extract-native-qemu-resource-pairs.py" "$normalized" "$report" "$baseline_sha" "$candidate_sha"
+  python3 "$root/scripts/compare-native-resources.py" --verified-qemu-traces "$report/paired-manifest.json" \
+    > "$report/paired-comparison.json"
 fi
 if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   if [[ "$guest_arg" == --gtk-display-half-turn-portrait-keep-only ]]; then

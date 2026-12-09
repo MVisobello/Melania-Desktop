@@ -1,0 +1,42 @@
+name: Melania native QEMU resource windows
+on:
+  pull_request:
+    paths:
+      - melania-native/src/qemu_resource_workload.rs
+      - .github/workflows/qemu-native-resource-windows.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-resource-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  resource-windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build native worker and real two-window Wayland client
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl
+          cargo test -p melania-native --bin qemu-continuous-two-windows workload_
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+      - name: Collect two verified 30-second windows without mode previews
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-resource-windows
+          MELANIA_QEMU_FOCUSED_MODE: resource-windows
+        run: bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-native-resource-windows
+          path: reports/qemu-resource-windows/
+          if-no-files-found: warn

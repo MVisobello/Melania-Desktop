@@ -188,6 +188,16 @@ pub(super) fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
     Ok(flags.contains(PollFlags::IN))
 }
 
+/// Only a pixel-bearing client submit has a new painted client sample.
+/// A withdrawal can fall within the first twelve KMS generations (the
+/// short resource trial closes after four). It still needs its own real
+/// scanout receipt, but must not sample a role it has just removed.
+fn qemu_client_pixel_oracle(sequence:u64,role:u64,update:&DirectGpuUpdate)->Option<(u64,u64)> {
+    ((1..=12).contains(&sequence) && matches!(update,
+        DirectGpuUpdate::Shm(_)|DirectGpuUpdate::ShmLogical{..}|DirectGpuUpdate::ShmResize{..}))
+        .then_some((sequence,role))
+}
+
 /// Consume the authenticated direct control header. The payload travels on
 /// the separate bounded owned-SHM lane and must match all three identities.
 fn frame_identity(header:&[u8;32],previous:Option<FrameIdentity>)
@@ -267,6 +277,58 @@ fn acknowledge(stream:&mut UnixStream,identity:FrameIdentity)->io::Result<()> {
     ack[20..28].copy_from_slice(&identity.generation.to_le_bytes());
     stream.write_all(&ack)?;
     stream.flush()
+}
+
+/// Optional observer clock at a verified ordinary scene barrier. This
+/// measures when the worker *observed* its last required kernel receipt,
+/// not the precise scanout edge and not a client request timestamp.
+struct QemuPresentationClock {
+    previous:Option<(FrameIdentity,u64)>,
+}
+
+impl QemuPresentationClock {
+    fn open()->Result<Self,Box<dyn Error>> {
+        let boot=std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let stat=std::fs::read_to_string("/proc/self/stat")?;
+        let time=std::fs::read_link("/proc/self/ns/time")?;
+        let (boot,ticks,namespace)=parse_qemu_clock_domain(&boot,&stat,
+            time.to_str().ok_or("invalid guest time namespace path")?)?;
+        println!("MELANIA_NATIVE_QEMU_CLOCK_DOMAIN boot={boot} pid={} start_ticks={ticks} time_ns={namespace}",
+            std::process::id());
+        Ok(Self{previous:None})
+    }
+
+    fn stamp(&mut self,identity:FrameIdentity)->Result<u64,&'static str> {
+        let clock=rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let seconds=u64::try_from(clock.tv_sec).map_err(|_|"invalid kernel receipt seconds")?;
+        let fraction=u64::try_from(clock.tv_nsec).ok().filter(|ns|*ns<1_000_000_000)
+            .ok_or("invalid kernel receipt nanoseconds")?;
+        let stamp=seconds.checked_mul(1_000_000_000).and_then(|s|s.checked_add(fraction))
+            .ok_or("kernel receipt clock overflow")?;
+        if self.previous.is_some_and(|(previous,ns)|
+            !identity.accepted_after(Some(previous),true) || stamp<=ns) {
+            return Err("nonmonotonic worker presentation receipt");
+        }
+        self.previous=Some((identity,stamp));
+        Ok(stamp)
+    }
+}
+
+fn parse_qemu_clock_domain<'a>(boot:&'a str,stat:&str,time:&str)
+    ->Result<(&'a str,u64,u64),&'static str> {
+    let boot=boot.trim();
+    if boot.len()!=36 || boot.bytes().enumerate().any(|(i,b)|
+        if matches!(i,8|13|18|23) {b!=b'-'} else {!(b.is_ascii_digit() || (b'a'..=b'f').contains(&b))}) {
+        return Err("invalid guest boot identity");
+    }
+    // /proc/self/stat comm may contain spaces and closing parentheses.
+    let ticks=stat.rsplit_once(')').and_then(|(_,fields)|fields.split_whitespace().nth(19))
+        .and_then(|field|field.parse::<u64>().ok()).filter(|&v|v>0)
+        .ok_or("invalid guest compositor process identity")?;
+    let namespace=time.strip_prefix("time:[").and_then(|value|value.strip_suffix(']'))
+        .and_then(|value|value.parse::<u64>().ok()).filter(|&v|v>0)
+        .ok_or("invalid guest compositor time namespace")?;
+    Ok((boot,ticks,namespace))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1611,6 +1673,15 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if preview_preflight=>true,
         _=>return Err("live roundtrip requires the isolated multihead preflight".into()),
     };
+    let mut trace_presentations=match std::env::var("MELANIA_NATIVE_QEMU_PRESENTATION_CLOCK").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && !preview_preflight && retained_sleep.is_none() &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XWAYLAND").is_none()=>
+            Some(QemuPresentationClock::open()?),
+        _=>return Err("presentation clock requires ordinary isolated QEMU SHM without preview or XWayland".into()),
+    };
     let asynchronous_preview=match std::env::var("MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if preview_roundtrip=>true,
@@ -2199,8 +2270,12 @@ fn run_active_multi_shm(
                     }
                     egl_retry_head.set(Some(*head));
                 }
-                let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
-                    .then_some((identity.sequence,job.1));
+                let oracle=if trace_presentations.is_some() && proof_pixels {
+                    qemu_client_pixel_oracle(identity.sequence,job.1,&job.2)
+                } else {
+                    (proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
+                        .then_some((identity.sequence,job.1))
+                };
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false,false))?;
                 egl_retry_head.set(None);
@@ -2297,6 +2372,11 @@ fn run_active_multi_shm(
                     guard()?;
                     *cache.lock().map_err(|_|"retained dual SHM scene poisoned")?=
                         crate::retained_gpu_layout::ConfirmedShmRecovery::from_confirmed_multihead_shm(&scene);
+                }
+                if let Some(clock)=trace_presentations.as_mut() {
+                    let ns=clock.stamp(identity)?;
+                    println!("MELANIA_NATIVE_QEMU_SCENE_RECEIPT epoch={} sequence={} generation={} monotonic_ns={ns}",
+                        identity.epoch,identity.sequence,identity.generation);
                 }
                 println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={} generation={}",identity.sequence,identity.generation);
                 acknowledge(&mut stream,identity)?;
@@ -2466,6 +2546,24 @@ fn run_active_multi_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_qemu_resource_trial_retires_roles_without_sampling_removed_clients() {
+        use smithay::wayland::shm::BufferData;
+        use smithay::reexports::wayland_server::protocol::wl_shm;
+        use crate::owned_shm::copy_retained_gpu_client_shm;
+        let bytes=[23,51,127,0];
+        let source=copy_retained_gpu_client_shm(bytes.as_ptr(),bytes.len(),
+            BufferData{width:1,height:1,stride:4,offset:0,format:wl_shm::Format::Xrgb8888}).unwrap();
+        let commit=DirectGpuUpdate::Shm(source);
+        assert_eq!(qemu_client_pixel_oracle(4,2,&commit),Some((4,2)));
+        assert_eq!(qemu_client_pixel_oracle(5,1,&DirectGpuUpdate::Remove),None);
+        assert_eq!(qemu_client_pixel_oracle(6,2,&DirectGpuUpdate::Remove),None);
+        assert_eq!(qemu_client_pixel_oracle(6,2,&DirectGpuUpdate::Move{x:4,y:3}),None);
+        assert_eq!(qemu_client_pixel_oracle(0,2,&commit),None);
+        assert_eq!(qemu_client_pixel_oracle(13,2,&commit),None);
+    }
+
     #[test]
     fn preview_texture_reuse_is_per_pixel_allocation_not_head_or_geometry() {
         use crate::owned_shm::{AlphaType,OwnedClientPixels};
@@ -2562,6 +2660,26 @@ mod tests {
         assert!(verify_preview_geometry((542,335),Some(GpuRect{width:360,..rect}),rect,right).is_err());
         let invalid=GpuRect{width:0,..rect};
         assert!(verify_preview_geometry((0,223),Some(invalid),invalid,left).is_err());
+    }
+
+    #[test]
+    fn receipt_clock_domain_uses_exact_guest_pid_start_and_time_namespace() {
+        let boot="01234567-89ab-cdef-0123-456789abcdef";
+        let stat=format!("42 (a process ) name)) S {} 123456 21","0 ".repeat(18));
+        assert_eq!(parse_qemu_clock_domain(boot,&stat,"time:[251]"),Ok((boot,123456,251)));
+        assert!(parse_qemu_clock_domain(boot,"42 (short) S","time:[251]").is_err());
+        assert!(parse_qemu_clock_domain(boot,&stat,"pid:[251]").is_err());
+        assert!(parse_qemu_clock_domain("not-a-boot-id",&stat,"time:[251]").is_err());
+    }
+
+    #[test]
+    fn receipt_clock_rejects_repeated_identity_without_touching_last_receipt() {
+        let mut clock=QemuPresentationClock{previous:None};
+        let identity=FrameIdentity::new(1,1,1);
+        let before=clock.stamp(identity).unwrap();
+        assert!(clock.stamp(identity).is_err());
+        assert_eq!(clock.previous,Some((identity,before)));
+        assert!(clock.stamp(FrameIdentity::new(2,2,2)).is_err());
     }
 
     #[test]
