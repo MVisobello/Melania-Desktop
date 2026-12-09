@@ -31,6 +31,29 @@ work="$(mktemp -d)"
 observer=''
 trap 'if [[ -n "$observer" ]]; then kill -TERM "$observer" 2>/dev/null || true; fi; rm -rf -- "$work"' EXIT
 cd "$work"
+boot_mode="${MELANIA_QEMU_FRESH_BLACK_BOOT:-}"
+boot_args=()
+case "$boot_mode" in
+  '') ;;
+  PINNED_NOBLE_NO_FBDEV)
+    command -v guestfish >/dev/null
+    kernel=6.8.0-147-generic
+    cmdline='root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0 drm_kms_helper.fbdev_emulation=0'
+    # Extract the exact original pair from the hash-checked qcow2; read-only
+    # virtual appliance, no host block device, loop mount, or libvirt session.
+    LIBGUESTFS_BACKEND=direct LIBGUESTFS_BACKEND_SETTINGS=force_tcg \
+      timeout --signal=TERM --kill-after=5s 240s guestfish --ro --format=qcow2 -a "$image" -i <<BOOT
+is-file /boot/vmlinuz-$kernel
+download /boot/vmlinuz-$kernel direct-vmlinuz
+download /boot/initrd.img-$kernel direct-initrd
+BOOT
+    [[ -s direct-vmlinuz && -s direct-initrd ]]
+    sha256sum direct-vmlinuz direct-initrd > "$report/direct-boot.sha256"
+    printf '%s\n' "$cmdline" > "$report/direct-boot-cmdline.txt"
+    boot_args=(-kernel "$work/direct-vmlinuz" -initrd "$work/direct-initrd" -append "$cmdline")
+    ;;
+  *) echo 'Unreviewed fresh-primary boot mode' >&2; exit 78;;
+esac
 qemu-img create -f qcow2 -F qcow2 -b "$image" overlay.qcow2
 qemu-img resize -q overlay.qcow2 +4G
 printf 'instance-id: melania-drm-fresh-black\nlocal-hostname: melania-rebind-qemu\n' > meta-data
@@ -71,7 +94,7 @@ write_files:
     encoding: b64
     content: $library
 runcmd:
-  - [ bash, -c, 'code=0; MELANIA_QEMU_FRESH_BLACK=YES_DISPOSABLE_QEMU MELANIA_QEMU_DRM_PARENT_REBIND=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s 35s python3 /opt/melania-rebind/qemu-drm-fresh-black-guest.py --isolated-fresh-seat > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'code=0; MELANIA_QEMU_FRESH_BLACK=YES_DISPOSABLE_QEMU MELANIA_QEMU_FRESH_BLACK_BOOT=$boot_mode MELANIA_QEMU_DRM_PARENT_REBIND=YES_DISPOSABLE_QEMU timeout --signal=TERM --kill-after=3s 35s python3 /opt/melania-rebind/qemu-drm-fresh-black-guest.py --isolated-fresh-seat > /dev/ttyS0 2>&1 || code=\$?; echo MELANIA_QEMU_DRM_REBIND_GUEST_EXIT=\$code > /dev/ttyS0; sync; poweroff -f' ]
 CLOUD
 cloud-localds seed.iso user-data meta-data
 printf '%s\n' "$image_sha" > "$report/image.sha256"
@@ -85,7 +108,7 @@ python3 "$root/scripts/run-qemu-drm-fresh-black-host.py" --report "$report" \
 observer=$!
 code=0
 timeout --signal=TERM --kill-after=5s 1260s qemu-system-x86_64 \
-  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
+  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 "${boot_args[@]}" \
   -smbios type=1,manufacturer=QEMU,product=Melania-Rebind-QEMU-Disposable \
   -display none -vga none -device virtio-vga,id=melania-rebind-gpu,bus=pcie.0,addr=0x5,max_outputs=1 \
   -qmp "unix:$work/rebind-qmp.sock,server=on,wait=off" -monitor none -serial "file:$report/serial.log" -no-reboot \

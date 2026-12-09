@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import re
 import runpy
 import stat
 import struct
@@ -21,11 +22,30 @@ PIN = {
 }
 VT_ACTIVATE, VT_WAITACTIVE, VT_GETSTATE = 0x5606, 0x5607, 0x5603
 TEST_VT = 8
+BOOT_MODE = "PINNED_NOBLE_NO_FBDEV"
+KERNEL = "6.8.0-147-generic"
+BOOT_ARGS = b"root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0 drm_kms_helper.fbdev_emulation=0"
+BOOT_MARKER = "MELANIA_QEMU_DRM_REBIND_NO_FBDEV_BOOT"
 
 
 def need(test, why):
     if not test:
         raise RuntimeError(why)
+
+
+def check_no_fbdev(release, arguments, value, framebuffers):
+    need(release == KERNEL and arguments == BOOT_ARGS + b"\n",
+         "pinned direct Noble boot not independently proven")
+    need(value == b"N\n" and not any(re.fullmatch(r"fb[0-9]+", name) for name in framebuffers),
+         "fbdev is enabled or an existing framebuffer is present")
+
+
+def verify_boot(phase):
+    need(phase in ("before", "after"), "wrong direct boot witness phase")
+    check_no_fbdev(os.uname().release, Path("/proc/cmdline").read_bytes(),
+                   Path("/sys/module/drm_kms_helper/parameters/fbdev_emulation").read_bytes(),
+                   (entry.name for entry in Path("/sys/class/graphics").iterdir()))
+    print(f"{BOOT_MARKER} phase={phase} kernel={KERNEL} fbdev=N framebuffers=0", flush=True)
 
 
 def active_vt(tty):
@@ -93,6 +113,8 @@ def helper(parent, cardfd, port, card_name, env):
 
 
 def after_custody(parent, cards):
+    if os.getenv("MELANIA_QEMU_FRESH_BLACK_BOOT") == BOOT_MODE:
+        verify_boot("after")
     sys_path, char_path, expected = cards["primary"]
     char_stat = char_path.stat(follow_symlinks=False)
     need(stat.S_ISCHR(char_stat.st_mode) and not primary_owners(expected),
@@ -182,7 +204,10 @@ if __name__ == "__main__":
         # Existing guarded observer still performs DMI, inherited sysfs, port,
         # exact PCI/driver and one-shot R admission before driver writes.
         sys.argv[1:] = ["--isolated-driver-rebind"]
-        runpy.run_path(str(PAYLOAD / "qemu-drm-driver-rebind-guest.py"))["main"](after_custody)
+        mode = os.getenv("MELANIA_QEMU_FRESH_BLACK_BOOT", "")
+        need(mode in ("", BOOT_MODE), "unknown or unreviewed boot mode")
+        before = (lambda: verify_boot("before")) if mode == BOOT_MODE else None
+        runpy.run_path(str(PAYLOAD / "qemu-drm-driver-rebind-guest.py"))["main"](after_custody, before)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError) as error:
         print(f"MELANIA_FRESH_BLACK_REFUSED={error}", file=sys.stderr)
         sys.exit(1)

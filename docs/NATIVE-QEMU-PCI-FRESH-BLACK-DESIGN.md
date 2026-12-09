@@ -105,3 +105,40 @@ of an inherited enabled framebuffer/CRTC, even if fbcon owns no process
 FD. Whether the exact pinned image yields a disabled fresh primary after
 bind is not yet established; the runner deliberately does not change
 kernel parameters, detach fbcon or restore a foreign front to obtain a pass.
+
+## Do not write the runtime fbdev parameter when an old helper exists
+
+Linux v6.8 builds [drm_fb_helper into drm_kms_helper](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/Makefile#L89-L111).
+The [0600 Boolean setter](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/drm_fb_helper.c#L45-L48)
+does not itself unbind the live console, but it affects the already-existing
+helper: its [finalizer](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/drm_fb_helper.c#L544-L569)
+returns early if the flag became false, skipping normal async-work cancellation
+and fb-info cleanup. The driver's next probe calls
+[generic fbdev setup](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/virtio/virtgpu_drv.c#L92-L114),
+whose modeset is skipped by [initial_config](https://github.com/torvalds/linux/blob/v6.8/drivers/gpu/drm/drm_fb_helper.c#L1788-L1817)
+when the flag is false. It is not safe to treat a live toggle as “disable only
+the new generation” on the basis of writable permissions. Canonical lists
+the exact guest as [Noble 6.8.0-147.147](https://packages.ubuntu.com/noble/linux-source);
+a downstream source difference that made a runtime toggle safe was not
+established. Never write the sysfs parameter in this fixture.
+
+The local alternative is separately opt-in via
+`MELANIA_QEMU_FRESH_BLACK_BOOT=PINNED_NOBLE_NO_FBDEV`. The same hash-checked
+qcow2 is the only source for both original `/boot/vmlinuz-6.8.0-147-generic`
+and matching initrd. Host `guestfish --ro --format=qcow2 -a ... -i` runs in its
+direct TCG-backed inspection appliance, only downloads both files, and
+records their hashes and the exact fixed direct-QEMU command line.
+There is no kernel/initrd argument from the caller, no host block device,
+no writable host mount, no GRUB edit, and no new guest NIC. Stock boot
+remains unchanged when the second opt-in is absent.
+
+The explicitly armed guest must see exact kernel release and full command
+line, read-only canonical sysfs Boolean `N`, and no `fbN` entries both before
+custody mutation and after fresh bind. The host checks both ordered
+receipts and rejects any intervening framebuffer add. No partial
+readiness claim and no relaxation of the helper's disabled CRTC, empty
+front, exact active master, image, DMI, QMP, kernel custody or rollback gates.
+The source archive showed old-stock fb0 removal/recreation; this alternative
+does not try to undo it while live. It starts another disposable overlay
+pristine with no fbdev helper attached from boot. No runtime proof of
+the new profile was obtained in this local patch.

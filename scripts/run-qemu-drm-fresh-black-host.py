@@ -16,6 +16,9 @@ PRIMARY = (r"MELANIA_FRESH_BLACK_PRIMARY card=(card(?:0|[1-9][0-9]?)) "
            r"node_inode=([1-9][0-9]*) sysfs_inode=([1-9][0-9]*) vt=8")
 CAPTURE = r"MELANIA_HOST_FRESH_BLACK_QMP_HEAD=melania-rebind-gpu:0 SHA256=([0-9a-f]{64})"
 B = "MELANIA_HOST_FRESH_BLACK_PRIVATE_B_SENT=true"
+BOOT_PREFIX = "MELANIA_QEMU_DRM_REBIND_NO_FBDEV_BOOT"
+BOOT_CMDLINE = b"root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0 drm_kms_helper.fbdev_emulation=0\n"
+
 
 
 def selected(rows):
@@ -30,8 +33,34 @@ def selected(rows):
     return pos, card.encode(), int(ino)
 
 
+def verify_direct_boot(report, rows, before_primary):
+    if report is None:  # no runtime caller omits its report
+        return
+    context = report / "direct-boot.sha256"
+    options = report / "direct-boot-cmdline.txt"
+    markers = [row for row in rows if row.startswith(BOOT_PREFIX)]
+    if not (context.exists() or options.exists() or markers):
+        return  # original explicit stock profile
+    if options.read_bytes() != BOOT_CMDLINE or not re.fullmatch(
+            rb"[0-9a-f]{64}  direct-vmlinuz\n[0-9a-f]{64}  direct-initrd\n", context.read_bytes()):
+        raise ValueError("missing or unverified fixed direct boot provenance")
+    if len(markers) != 2:
+        raise ValueError("direct boot witness is missing, duplicate or malformed")
+    positions = [CUSTODY["one"](rows, rf"{BOOT_PREFIX} phase={phase} kernel=6\.8\.0-147-generic fbdev=N framebuffers=0")[0]
+                 for phase in ("before", "after")]
+    anchor, _ = CUSTODY["one"](rows, re.escape(CUSTODY["ARM"]))
+    stop, _ = CUSTODY["one"](rows, re.escape(CUSTODY["RESULT"]))
+    parent, _ = CUSTODY["one"](rows, r"MELANIA_QEMU_DRM_REBIND_PARENT phase=before dev=[1-9][0-9]* inode=[1-9][0-9]*")
+    if not anchor < positions[0] < parent < stop < positions[1] < before_primary:
+        raise ValueError("pre-/post-bind direct boot witnesses out of order")
+    if any(re.match(r"MELANIA_QEMU_DRM_REBIND_KERNEL .*subsystem=graphics action=add .*?/graphics/fb[0-9]+$", line)
+           for line in rows):
+        raise ValueError("kernel registered a new framebuffer despite the no-fbdev profile")
+
+
 def raster_receipt(report, rows, end=False):
     pos, card, ino = selected(rows)
+    verify_direct_boot(report, rows, pos)
     required = (BLACK["EARLY"].decode(), BLACK["CLOSED"].decode(), YS)
     early, _ = CUSTODY["one"](rows, re.escape(required[0]))
     held, _ = CUSTODY["one"](rows, r"MELANIA_FRESH_BLACK_HELD .+")

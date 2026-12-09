@@ -204,8 +204,10 @@ def write_phase(phase):
         os.close(fd)
 
 
-def main(after_custody=None):
+def main(after_custody=None, before_custody=None):
     guard()
+    if before_custody is not None:
+        before_custody()
     print(f"MELANIA_QEMU_DRM_REBIND_KERNEL_RELEASE={os.uname().release}", flush=True)
     tag = Path("/proc/sys/kernel/random/boot_id").read_text()
     helper = runpy.run_path(str(Path(__file__).with_name("qemu-drm-parent-witness.py")))
