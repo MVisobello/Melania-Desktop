@@ -1,0 +1,125 @@
+name: Ordinary native lock (QEMU diagnostics)
+on:
+  push:
+    branches: ['review/lock/ordinary/**', 'probe/lock/ordinary-dual-vm/**', 'probe/lock/ordinary-prewarm-vm/**', 'probe/lock/ordinary-integrated-vm/**']
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/qemu-ordinary-lock-gate.yml'
+      - 'melania-native/auth/**'
+      - 'melania-native/src/bin/qemu-lock-wire-client.rs'
+      - 'melania-native/src/native_gbm_scanout.rs'
+      - 'melania-native/src/qemu_ordinary_*.rs'
+      - 'melania-native/src/wayland_bridge.rs'
+      - 'scripts/*ordinary-lock*'
+      - 'scripts/*native-lock-role-optics*'
+      - 'tests/test_native*lock*.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts-and-build:
+    # An integration-branch push already runs the exact draft head.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify contracts and build the exact native programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          for module in qemu_ordinary_lock_echo; do
+            printf '#[path="%s/melania-native/src/%s.rs"]\nmod proof;\n' "$PWD" "$module" > "$RUNNER_TEMP/$module.rs"
+            rustc --test --edition=2021 -D warnings "$RUNNER_TEMP/$module.rs" -o "$RUNNER_TEMP/$module"
+            "$RUNNER_TEMP/$module"
+          done
+          for module in qemu_ordinary_lock_gate qemu_ordinary_dual_restore_evidence; do
+            printf '#[path="%s/melania-native/src/%s.rs"]\nmod %s;\n' "$PWD" "$module" "$module"
+          done > "$RUNNER_TEMP/qemu_dual_restore_evidence.rs"
+          rustc --test --edition=2021 -D warnings "$RUNNER_TEMP/qemu_dual_restore_evidence.rs" -o "$RUNNER_TEMP/qemu_dual_restore_evidence"
+          "$RUNNER_TEMP/qemu_dual_restore_evidence"
+          rustc --edition 2021 -D warnings --test melania-native/auth/supervisor.rs -o "$RUNNER_TEMP/native-supervisor"
+          "$RUNNER_TEMP/native-supervisor" --test-threads=1
+          python3 -m unittest discover -s tests -p 'test_native*lock*.py' -v
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            sudo sed -i -E 's#https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/apt-mirrors.txt
+          fi
+          sudo apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev
+          cargo build -p melania-native --bin melania-native --bin qemu-lock-wire-client
+          cargo test -p melania-native --bin melania-native qemu_ordinary_lock_pam::tests::
+          cargo test -p melania-native --bin melania-native qemu_ordinary_notes_input::tests::
+          build="$RUNNER_TEMP/ordinary-lock-build"
+          mkdir -p "$build"
+          install -m 0555 target/debug/{melania-native,qemu-lock-wire-client} "$build/"
+          git rev-parse HEAD > "$build/checkout-sha.txt"
+          git rev-parse 'HEAD^{tree}' > "$build/checkout-tree.txt"
+          rustc --version > "$build/rustc-version.txt"
+          (
+            cd "$build"
+            sha256sum melania-native qemu-lock-wire-client > binaries.sha256
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ordinary-lock-build-${{ github.sha }}
+          path: ${{ runner.temp }}/ordinary-lock-build/
+          retention-days: 2
+  role-optics:
+    needs: contracts-and-build
+    strategy:
+      fail-fast: false
+      matrix:
+        plan: ${{ startsWith(github.ref_name, 'probe/lock/ordinary-integrated-vm/') && fromJSON('["dual-held", "restore"]') || startsWith(github.ref_name, 'probe/lock/ordinary-dual-vm/') && fromJSON('["dual-held"]') || startsWith(github.ref_name, 'probe/lock/ordinary-prewarm-vm/') && fromJSON('["restore"]') || fromJSON('["refusal", "auth", "restore", "restore-input"]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ordinary-lock-build-${{ github.sha }}
+          path: ${{ runner.temp }}/ordinary-lock-build/
+      - name: Verify the build identity and install virtual test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/ordinary-lock-build"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(cat "$build/checkout-sha.txt")" = "$GITHUB_SHA"
+          test "$(cat "$build/checkout-tree.txt")" = "$(git rev-parse 'HEAD^{tree}')"
+          (cd "$build"; sha256sum --strict -c binaries.sha256)
+          chmod 0555 "$build"/{melania-native,qemu-lock-wire-client}
+          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+            sudo sed -i -E 's#https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' /etc/apt/apt-mirrors.txt
+          fi
+          sudo apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::Timeout=15 -o Acquire::Retries=2 install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils cloud-image-utils genisoimage ovmf \
+            pkg-config gcc libwayland-dev libcairo2-dev wayland-protocols
+      - name: Observe native Wayland/DRM/PAM evidence (${{ matrix.plan }})
+        shell: bash
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_LOCK_ROLE_VM_PLAN: ${{ matrix.plan }}
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/ordinary-lock-build"
+          report="reports/ordinary-lock-role"
+          mkdir -p "$report"
+          cp "$build"/{checkout-sha.txt,checkout-tree.txt,rustc-version.txt,binaries.sha256} "$report/"
+          qemu-system-x86_64 --version > "$report/qemu-version.txt"
+          bash scripts/run-qemu-native-lock-role-optics.sh "$build/melania-native" "$build/qemu-lock-wire-client" "$report"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ordinary-lock-role-optics-${{ matrix.plan }}
+          path: reports/ordinary-lock-role/

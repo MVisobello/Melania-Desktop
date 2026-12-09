@@ -20,7 +20,9 @@ jobs:
           test "$(id -u)" -ne 0
           export MELANIA_SUPERVISOR_TEST_BINARY="$RUNNER_TEMP/melania-supervisor-test"
           rustc --edition 2021 -D warnings --test melania-native/auth/supervisor.rs -o "$MELANIA_SUPERVISOR_TEST_BINARY"
-          "$MELANIA_SUPERVISOR_TEST_BINARY"
+          # Parallel shell-fixture creation and exec can transiently return
+          # ETXTBSY on Linux. Serialize these tests, not the verifier.
+          "$MELANIA_SUPERVISOR_TEST_BINARY" --test-threads=1
           python3 melania-native/auth/test-pam-verifier.py
   unix-account-fixture:
     runs-on: ubuntu-24.04

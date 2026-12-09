@@ -46,48 +46,52 @@ impl Drop for Password {
     }
 }
 
-struct Pending {
+struct Pending<S> {
     serial: u64,
-    scope: WakeScope,
+    scope: S,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
     worker: JoinHandle<bool>,
 }
 
 /// Deliberately non-cloneable and constructible only by the owning supervisor.
-pub struct Receipt {
+pub struct ScopedReceipt<S> {
     supervisor: Arc<()>,
-    scope: WakeScope,
+    scope: S,
     serial: u64,
 }
 
-pub enum AttemptStatus {
+pub enum ScopedAttemptStatus<S> {
     Idle,
     Waiting,
     Denied,
-    Verified(Receipt),
+    Verified(ScopedReceipt<S>),
 }
 
-pub struct WakeAuthSupervisor {
+pub struct ScopedAuthSupervisor<S> {
     owner: Arc<()>,
     serial: u64,
-    pending: Option<Pending>,
-    issued: Option<(WakeScope, u64, Instant)>,
+    pending: Option<Pending<S>>,
+    issued: Option<(S, u64, Instant)>,
 }
 
-impl Default for WakeAuthSupervisor {
+pub type WakeAuthSupervisor=ScopedAuthSupervisor<WakeScope>;
+pub type Receipt=ScopedReceipt<WakeScope>;
+pub type AttemptStatus=ScopedAttemptStatus<WakeScope>;
+
+impl<S> Default for ScopedAuthSupervisor<S> {
     fn default() -> Self {
         Self { owner: Arc::new(()), serial: 0, pending: None, issued: None }
     }
 }
 
-impl WakeAuthSupervisor {
-    pub fn begin(&mut self, scope: WakeScope, password: Password) -> io::Result<()> {
+impl<S:Copy+Eq> ScopedAuthSupervisor<S> {
+    pub fn begin(&mut self, scope: S, password: Password) -> io::Result<()> {
         self.start(scope, password, PathBuf::from(VERIFIER), DEADLINE, true)
     }
 
     fn start(
-        &mut self, scope: WakeScope, password: Password, path: PathBuf,
+        &mut self, scope: S, password: Password, path: PathBuf,
         timeout: Duration, require_installed: bool,
     ) -> io::Result<()> {
         if self.pending.is_some() {
@@ -109,38 +113,29 @@ impl WakeAuthSupervisor {
         Ok(())
     }
 
-    // Revocation never waits for the worker and never frees the attempt slot
-    // while an old child could still be running.
-    pub fn revoke(&mut self) {
-        self.issued = None;
-        if let Some(attempt) = &self.pending {
-            attempt.cancel.store(true, Ordering::Release);
-        }
-    }
-
-    pub fn poll(&mut self, scope: WakeScope) -> AttemptStatus {
-        let Some(attempt) = self.pending.as_ref() else { return AttemptStatus::Idle };
+    pub fn poll(&mut self, scope: S) -> ScopedAttemptStatus<S> {
+        let Some(attempt) = self.pending.as_ref() else { return ScopedAttemptStatus::Idle };
         if scope != attempt.scope || Instant::now() >= attempt.deadline {
             attempt.cancel.store(true, Ordering::Release);
         }
         if !attempt.worker.is_finished() {
-            return AttemptStatus::Waiting;
+            return ScopedAttemptStatus::Waiting;
         }
         let attempt = self.pending.take().expect("checked pending worker");
         let success = attempt.worker.join().unwrap_or(false);
         if !success || attempt.cancel.load(Ordering::Acquire) ||
             scope != attempt.scope || Instant::now() >= attempt.deadline {
-            return AttemptStatus::Denied;
+            return ScopedAttemptStatus::Denied;
         }
         self.issued = Some((scope, attempt.serial, attempt.deadline));
-        AttemptStatus::Verified(Receipt {
+        ScopedAttemptStatus::Verified(ScopedReceipt {
             supervisor: self.owner.clone(), scope, serial: attempt.serial,
         })
     }
 
     // This only permits starting authenticated scene replay. Ordinary input
     // must still wait for verified current-generation scanout on all heads.
-    pub fn consume(&mut self, receipt: Receipt, current: WakeScope) -> bool {
+    pub fn consume(&mut self, receipt: ScopedReceipt<S>, current: S) -> bool {
         if !Arc::ptr_eq(&receipt.supervisor, &self.owner) || receipt.scope != current {
             return false;
         }
@@ -153,6 +148,18 @@ impl WakeAuthSupervisor {
     }
 }
 
+impl<S> ScopedAuthSupervisor<S> {
+    // Revocation never waits for the worker and never frees the attempt slot
+    // while an old child could still be running.
+    pub fn revoke(&mut self) {
+        self.issued = None;
+        if let Some(attempt) = &self.pending {
+            attempt.cancel.store(true, Ordering::Release);
+        }
+    }
+
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn isolated_receipt_for_sleep_tests(
@@ -163,7 +170,7 @@ pub(crate) fn isolated_receipt_for_sleep_tests(
     Receipt{supervisor:supervisor.owner.clone(),scope,serial:supervisor.serial}
 }
 
-impl Drop for WakeAuthSupervisor {
+impl<S> Drop for ScopedAuthSupervisor<S> {
     fn drop(&mut self) { self.revoke(); }
 }
 
