@@ -1,7 +1,13 @@
 """Safety and exact raw EDID contracts for the isolated QEMU path."""
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
+import stat
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT=Path(__file__).resolve().parents[1]
 def script(name):
@@ -48,6 +54,42 @@ class DisposableEdid(unittest.TestCase):
                          (state,0,15,2,not opened),(state,0,14,2,opened)):
                 with self.assertRaisesRegex(ValueError,"must be unowned"):
                     guest.validate_unowned_right(*args)
+
+    def test_ownership_boundary_executes_stderr_and_checks_realistic_route(self):
+        for stage, status, connection, enabled, returned_id, error in (
+                ("closed","disconnected",2,"disabled",43,None),
+                ("open","connected",1,"disabled",43,None),
+                ("open","connected",1,"enabled",43,"sysfs disagrees"),
+                ("open","connected",1,"disabled",99,"connector identity changed")):
+            with self.subTest(stage=stage, enabled=enabled, returned_id=returned_id), tempfile.TemporaryDirectory() as tmp:
+                right=Path(tmp)/"card0-Virtual-2"
+                right.mkdir()
+                for name,value in (("connector_id","43"),("status",status),("enabled",enabled)):
+                    (right/name).write_text(value+"\n")
+                conn=guest.Connector(id=returned_id,encoder=0,kind=15,kind_id=2,connection=connection)
+                lib=mock.Mock()
+                lib.drmModeGetConnectorCurrent.return_value=guest.C.pointer(conn)
+                left=dict(connector=36,encoder=37,crtc=35,framebuffer=39,refresh_millihz=74994)
+                output=io.StringIO()
+                with mock.patch.dict(guest.os.environ,{guest.DUAL_OPT_IN:"YES_DISPOSABLE_QEMU"}), \
+                     mock.patch.object(guest,"Path",return_value=right), \
+                     mock.patch.object(guest,"guest_connector",return_value=(36,57856)), \
+                     mock.patch.object(guest,"read",return_value=left), \
+                     mock.patch.object(guest.C,"CDLL",return_value=lib), \
+                     mock.patch.object(guest.os,"open",return_value=11), \
+                     mock.patch.object(guest.os,"fstat",return_value=SimpleNamespace(st_mode=stat.S_IFCHR,st_rdev=57856)), \
+                     mock.patch.object(guest.os,"close") as close, contextlib.redirect_stderr(output):
+                    if error:
+                        with self.assertRaisesRegex(ValueError,error):
+                            guest.edid_ownership_boundary(stage)
+                    else:
+                        self.assertEqual(guest.edid_ownership_boundary(stage),dict(device=57856,right=43,left=left))
+                        self.assertEqual(lib.drmModeGetConnectorCurrent.call_count,2)
+                    close.assert_called_once_with(11)
+                lib.drmModeGetConnectorCurrent.assert_called_with(11,43)
+                self.assertIn(f"stage={stage} status={status} enabled={enabled}",output.getvalue())
+                self.assertIn(f"stage={stage} connector={returned_id} connection={connection} encoder=0",
+                              output.getvalue())
 
     def test_only_right_head_receives_a_request_or_reset(self):
         commands=[]

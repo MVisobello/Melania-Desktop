@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 
 U, H, I = C.c_uint32, C.c_uint16, C.c_int
 BASELINE, TRIAL = 74993, 60004

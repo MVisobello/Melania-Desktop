@@ -1,7 +1,7 @@
-name: Isolated dual refresh capability with fenced Virtual-2 EDID
+name: Isolated dual refresh capability with fenced Virtual-2 EDID boundary
 on:
   push:
-    branches: ['probe/monitor/dual-refresh-edid-inventory/2034']
+    branches: ['probe/monitor/dual-refresh-edid-inventory/2047']
     paths: ['.github/workflows/qemu-dual-refresh-edid-inventory.yml']
 permissions:
   contents: read
@@ -22,9 +22,9 @@ jobs:
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '68c99baa8f5bc7914a34a7afb08c0c4a1f8df6fd'
-          test "$(git rev-parse HEAD^^)" = '1f452bbb329df24439c6fac56f2ea9a4cde7dfb3'
-          diff -u <(printf 'M\t.github/workflows/qemu-dual-refresh-edid-inventory.yml\nM\tscripts/melania-qemu-native-guest.sh\nM\tscripts/qemu-native-refresh-probe.py\nM\tscripts/run-qemu-direct-gpu-focused.sh\nM\ttests/test_qemu_native_dual_edid.py\n') <(git diff --name-status HEAD^ HEAD)
+          test "$(git rev-parse HEAD^)" = '25be3af4eb85754cfbfdb400dd33dade19d5cec5'
+          test "$(git rev-parse HEAD^^)" = '68c99baa8f5bc7914a34a7afb08c0c4a1f8df6fd'
+          diff -u <(printf 'M\t.github/workflows/qemu-dual-refresh-edid-inventory.yml\nM\tscripts/qemu-native-refresh-probe.py\nM\ttests/test_qemu_native_dual_edid.py\n') <(git diff --name-status HEAD^ HEAD)
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_focused_signed_apt.py
