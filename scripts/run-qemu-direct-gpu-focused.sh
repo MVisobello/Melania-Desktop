@@ -190,6 +190,29 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   *) echo 'Unknown focused GPU mode' >&2; exit 78 ;;
 esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+observer_timeout="$vm_timeout"
+phase_budget="${MELANIA_QEMU_FOCUSED_PHASE_BUDGET:-}"
+phase_marker=''
+case "$phase_budget:$guest_arg" in
+  :*) ;;
+  YES_DISPOSABLE_QEMU:--direct-gpu-only|YES_DISPOSABLE_QEMU:--native-xwayland-multihead)
+    # This is solely host CI scheduling. Leave all in-guest deadlines on
+    # compositor startup, preview, sync, input and frame proof untouched.
+    provision_seconds=1400
+    workload_seconds=180
+    observer_timeout=$((provision_seconds+workload_seconds))
+    phase_marker='echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; '
+    ;;
+  YES_DISPOSABLE_QEMU:--gtk-display-rearm-only|YES_DISPOSABLE_QEMU:--gtk-display-half-turn-only)
+    # Only the host VM watchdog changes. Preserve the real in-guest preview and expiry checks.
+    provision_seconds=1400
+    workload_seconds=240
+    observer_timeout=$((provision_seconds+workload_seconds))
+    phase_marker='echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; '
+    ;;
+  *) echo 'Unapproved focused QEMU provisioning budget' >&2; exit 78 ;;
+esac
+
 native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
@@ -279,7 +302,7 @@ write_files:
     encoding: b64
     content: $encoded
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${phase_marker}${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
@@ -321,7 +344,7 @@ elif [[ "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-
   observer_flags=()
   if [[ "$guest_arg" == --native-xwayland-mixed ]]; then observer_flags+=(--mixed-scale); fi
   python3 "$root/scripts/inject-qemu-native-xwayland-multihead.py" \
-    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$vm_timeout" \
+    --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" \
     --output "$report/native-xwayland-multihead.ppm" "${observer_flags[@]}" > "$observer_log" 2>&1 &
   drag_pid=$!
 elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
@@ -337,8 +360,13 @@ if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
 elif [[ "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
+qemu_bound=(timeout --signal=TERM --kill-after=10s "${vm_timeout}s")
+if [[ -n "$phase_marker" ]]; then
+  qemu_bound=(python3 "$root/scripts/qemu-disposable-phase-deadline.py"
+    --serial "$serial" --boot "$provision_seconds" --workload "$workload_seconds" --)
+fi
 set +e
-timeout --signal=TERM --kill-after=10s "${vm_timeout}s" \
+"${qemu_bound[@]}" \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -display none "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
