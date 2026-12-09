@@ -1,6 +1,6 @@
-//! Dormant disposable dual-head blackout reset. This does not paint a prompt,
-//! admit input, send unlock events or create auth authority.
-use super::{commit_pair, prompt_prepare, verify_pair, BlackRoundtripObserver, BlackRoundtripPhase, OrdinaryDualHead, Timing, Topology};
+//! Disposable dual-head protected scanout and black return. Only fixed
+//! synthetic pixels; no input, unlock events, text, secrets or auth authority.
+use super::{commit_pair, prompt_prepare, verify_pair, BlackRoundtripObserver, BlackRoundtripPhase, ProtectedRoundtripContent, OrdinaryDualHead, Timing, Topology};
 use crate::session_lock::BlackoutCoverage;
 use drm::control::crtc;
 use smithay::backend::drm::DrmDeviceFd;
@@ -27,7 +27,7 @@ impl OriginalBlackRestored {
 /// Intended caller: the existing held-lock render owner after the exclusive
 /// preprompt nonce, with original GBM BO owners still live higher on this
 /// same stack. Pending flip events must already be drained before this call.
-/// No actual caller yet: never invoke this from a general renderer or worker.
+/// This is only called by the protected diagnostic render owner.
 pub(super) fn commit_black_roundtrip(
     card: &DrmDeviceFd,
     master: &dyn Fn() -> Result<()>,
@@ -37,6 +37,7 @@ pub(super) fn commit_black_roundtrip(
     coverage: &BlackoutCoverage<crtc::Handle>,
     // Must issue an independently verified fresh challenge and pump protected
     // events; it may not read the DRM completion queue or touch any framebuffer.
+    content: ProtectedRoundtripContent,
     observe: &mut BlackRoundtripObserver<'_>,
 ) -> Result<()> {
     if std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_BLACK_ROUNDTRIP").as_deref()
@@ -44,8 +45,13 @@ pub(super) fn commit_black_roundtrip(
         return Err("black roundtrip is not the selected disposable diagnostic".into());
     }
     let deadline = |now: Instant| now.checked_add(STAGE).ok_or("black roundtrip clock overflow");
-    let owned = prompt_prepare::prepare_black_replacement(card, master, baseline, timings,
-        original, coverage, deadline(Instant::now())?)?;
+    let forward_phase=match (content,std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS")) {
+        (ProtectedRoundtripContent::Black,Err(std::env::VarError::NotPresent))=>BlackRoundtripPhase::Replacement,
+        (ProtectedRoundtripContent::NeutralPrompt,Ok(v)) if v=="YES_DISPOSABLE_QEMU" => BlackRoundtripPhase::Prompt,
+        _=>return Err("protected roundtrip content is not the selected private diagnostic".into()),
+    };
+    let owned = prompt_prepare::prepare_protected_replacement(card, master, baseline, timings,
+        original, coverage, deadline(Instant::now())?, content)?;
     let candidate = owned.heads();
     let returned = std::array::from_fn(|i| OrdinaryDualHead {
         previous_fb: candidate[i].fb,
@@ -68,7 +74,7 @@ pub(super) fn commit_black_roundtrip(
         let candidate_by = deadline(Instant::now())?;
         let verify_candidate=|| verify_pair(card, master, baseline, timings, candidate);
         let independent = catch_unwind(AssertUnwindSafe(||
-            observe(BlackRoundtripPhase::Replacement, candidate, candidate_events, candidate_by, &verify_candidate)))
+            observe(forward_phase, candidate, candidate_events, candidate_by, &verify_candidate)))
             .map_err(|_| -> Box<dyn Error> { "independent replacement-black observation panicked".into() })
             .and_then(|result| result)
             .and_then(|_| if Instant::now() < candidate_by { Ok(()) }

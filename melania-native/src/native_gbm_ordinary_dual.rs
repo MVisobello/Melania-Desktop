@@ -42,10 +42,12 @@ impl Error for ObservedInjectedReplay {}
 
 type OffscreenOnly<'a> = dyn Fn(Instant)->Result<(),Box<dyn Error>>+'a;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BlackRoundtripPhase { Replacement, Original }
+pub enum BlackRoundtripPhase { Replacement, Prompt, Original }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProtectedRoundtripContent { Black, NeutralPrompt }
 type BlackRoundtripObserver<'a> = dyn FnMut(BlackRoundtripPhase,[OrdinaryDualHead;2],[u32;2],Instant,
     &dyn Fn()->Result<(),Box<dyn Error>>)->Result<(),Box<dyn Error>>+'a;
-type BlackRoundtripOnly<'a> = dyn Fn(&mut BlackRoundtripObserver<'_>)->Result<(),Box<dyn Error>>+'a;
+type BlackRoundtripOnly<'a> = dyn Fn(ProtectedRoundtripContent,&mut BlackRoundtripObserver<'_>)->Result<(),Box<dyn Error>>+'a;
 pub type OrdinaryDualObserver<'a> = dyn FnMut(OrdinaryDualPhase,[OrdinaryDualHead;2],
     &dyn Fn()->Result<(),Box<dyn Error>>,Option<&OffscreenOnly<'_>>,Option<&BlackRoundtripOnly<'_>>)->Result<Option<Instant>,Box<dyn Error>>+'a;
 
@@ -257,11 +259,11 @@ fn render_dual(card:&DrmDeviceFd,master:&dyn Fn()->Result<(),Box<dyn Error>>,
                 prompt_prepare::prepare_and_discard(card,&verify,&front_set,&timings,pair,&blackout,deadline)?;
                 verify()
             };
-            let roundtrip=|observe: &mut BlackRoundtripObserver<'_>|{
+            let roundtrip=|content: ProtectedRoundtripContent,observe: &mut BlackRoundtripObserver<'_>|{
                 if replay || notes.is_some() || !published.get() || used.replace(true) {
                     return Err("strict black roundtrip lacks its single held route".into());
                 }
-                black_rollback::commit_black_roundtrip(card,master,&front_set,&timings,pair,&blackout,observe)
+                black_rollback::commit_black_roundtrip(card,master,&front_set,&timings,pair,&blackout,content,observe)
             };
             let offscreen=black.then_some(&prepare as &OffscreenOnly<'_>);
             let roundtrip=black.then_some(&roundtrip as &BlackRoundtripOnly<'_>);

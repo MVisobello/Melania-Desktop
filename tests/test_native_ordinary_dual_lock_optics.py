@@ -21,6 +21,34 @@ def stage(phase,front=(43,67),old=(41,66),routes=((36,37,35),(39,40,38))):
 
 
 class OrdinaryDualHost(unittest.TestCase):
+    def test_neutral_prompt_full_pixels_and_no_cross_head_or_all_black_accept(self):
+        images=[]
+        for head,(w,h) in enumerate(D.SIZES):
+            header=f"P6\n{w} {h}\n255\n".encode()
+            pixels=bytearray(w*h*3)
+            for y in range((h-12)//2,(h+12)//2):
+                start=(y*w+(w-72)//2)*3
+                pixels[start:start+72*3]=bytes((96,96,96))*72
+            exact=header+pixels
+            D.require_neutral_prompt_ppm(exact,head)
+            for index in (0,((h//2)*w+w//2)*3+2,w*h*3-1):
+                corrupt=bytearray(exact)
+                corrupt[len(header)+index]^=1
+                with self.assertRaises(RuntimeError):
+                    D.require_neutral_prompt_ppm(corrupt,head)
+            with self.assertRaises(RuntimeError):
+                D.require_neutral_prompt_ppm(header+bytes(w*h*3),head)
+            images.append(exact)
+        with self.assertRaises(RuntimeError):
+            D.require_neutral_prompt_ppm(images[1],0)
+
+    def test_wrong_forward_phase_rejected_before_sampling_or_echo(self):
+        with patch.object(D,"capture") as capture, patch.object(D.socket,"socket") as sock:
+            with self.assertRaisesRegex(RuntimeError,"foreign protected roundtrip content"):
+                D.observe_roundtrip(None,None,None,None,"protected-prompt",None,None,None,None,set(),"replacement-black")
+            capture.assert_not_called()
+            sock.assert_not_called()
+
     def test_roundtrip_requires_exact_paired_original_routes_no_echo_on_route_change(self):
         black=stage("black")
         original=D.exact_pair(black,"black",black[-1])

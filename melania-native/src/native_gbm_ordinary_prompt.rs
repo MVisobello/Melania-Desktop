@@ -143,18 +143,18 @@ fn guest() -> bool {
 #[derive(Clone, Copy)]
 enum Content { Neutral, Black }
 
-pub(super) struct UnsubmittedBlackPair<'a> {
+pub(super) struct UnsubmittedProtectedPair<'a> {
     slots: Vec<Offscreen<'a>>,
     heads: [OrdinaryDualHead; 2],
 }
-impl UnsubmittedBlackPair<'_> {
+impl UnsubmittedProtectedPair<'_> {
     pub(super) fn heads(&self) -> [OrdinaryDualHead; 2] { self.heads }
     // Only the actual synchronous render owner calls this after strict
     // independent exact-original-front confirmation.
     pub(super) fn discard(self) -> Result<()> { discard_slots(self.slots) }
 }
 
-pub(super) fn prepare_black_replacement<'a>(
+pub(super) fn prepare_protected_replacement<'a>(
     card: &'a DrmDeviceFd,
     still_owned: &dyn Fn() -> Result<()>,
     baseline: &Topology,
@@ -162,9 +162,14 @@ pub(super) fn prepare_black_replacement<'a>(
     black: [OrdinaryDualHead; 2],
     coverage: &BlackoutCoverage<crtc::Handle>,
     deadline: Instant,
-) -> Result<UnsubmittedBlackPair<'a>> {
-    let (slots, heads) = prepare_pair(card, still_owned, baseline, timings, black, coverage, deadline, Content::Black)?;
-    Ok(UnsubmittedBlackPair { slots, heads })
+    content: super::ProtectedRoundtripContent,
+) -> Result<UnsubmittedProtectedPair<'a>> {
+    let content=match content {
+        super::ProtectedRoundtripContent::Black=>Content::Black,
+        super::ProtectedRoundtripContent::NeutralPrompt=>Content::Neutral,
+    };
+    let (slots, heads) = prepare_pair(card, still_owned, baseline, timings, black, coverage, deadline, content)?;
+    Ok(UnsubmittedProtectedPair { slots, heads })
 }
 
 pub(super) fn prepare_and_discard(

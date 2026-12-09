@@ -4618,7 +4618,7 @@ pub use dual_wake::{qemu_protect_dual_after_system_sleep,QemuDualWakeReplay};
 
 #[path="native_gbm_ordinary_dual.rs"]
 mod ordinary_dual;
-pub use ordinary_dual::{qemu_ordinary_dual_optics,OrdinaryDualHead,OrdinaryDualPhase,BlackRoundtripPhase,ObservedInjectedReplay};
+pub use ordinary_dual::{qemu_ordinary_dual_optics,OrdinaryDualHead,OrdinaryDualPhase,BlackRoundtripPhase,ProtectedRoundtripContent,ObservedInjectedReplay};
 /// Diagnostic-only private observer barrier; no device is opened by default.
 pub fn qemu_sleep_capture_barrier(expected:u8,stage:&str)->Result<(),Box<dyn Error>> {
     use std::io::{Read,Write};

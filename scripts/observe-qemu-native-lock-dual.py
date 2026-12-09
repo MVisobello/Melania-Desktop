@@ -96,6 +96,16 @@ def require_notes_window(data,head):
         raise RuntimeError("dual Notes framebuffer does not contain the original nonuniform application")
 
 
+def require_neutral_prompt_ppm(data,head):
+    w,h=SIZES[head]
+    header=f"P6\n{w} {h}\n255\n".encode()
+    left,top=(w-72)//2,(h-12)//2
+    black=bytes(w*3)
+    bar=bytes(left*3)+bytes([96])*(72*3)+bytes((w-left-72)*3)
+    if data!=header+black*top+bar*12+black*(h-top-12):
+        raise RuntimeError(f"protected prompt is not the exact neutral RGB rectangle on head {head}")
+
+
 def capture(qmp,report,phase,pair,notes=False):
     for head,*_ in pair:
         dst=report/f"dual-{phase}-{head}.ppm"
@@ -113,6 +123,8 @@ def capture(qmp,report,phase,pair,notes=False):
         elif phase in ("restored","post-present-canary","scoped-input"):
             if data!=(report/f"dual-visible-{head}.ppm").read_bytes():
                 raise RuntimeError(f"restored original Notes pixels differ on head {head}")
+        elif phase=="protected-prompt":
+            require_neutral_prompt_ppm(data,head)
         elif phase=="visible":
             w,h=SIZES[head]
             if data!=f"P6\n{w} {h}\n255\n".encode()+bytes(COLORS[head])*(w*h):
@@ -198,7 +210,7 @@ def require_offscreen_result(lines,offscreen):
 
 
 def roundtrip_receipt(lines,phase,challenge,prior,original=None):
-    if phase not in ("replacement-black","original-black"):
+    if phase not in ("replacement-black","protected-prompt","original-black"):
         raise RuntimeError("foreign black roundtrip phase")
     pair=exact_pair(lines,phase,challenge)
     if prior is None or any(h[:4]!=p[:4] or h[4]!=p[5] or h[5] in {x[5] for x in prior}
@@ -224,17 +236,20 @@ def roundtrip_receipt(lines,phase,challenge,prior,original=None):
     return pair,sequences
 
 
-def observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,prior,original,nonce_set):
+def observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,prior,original,nonce_set,forward="replacement-black"):
     end=time.monotonic()+1.5
+    if forward not in ("replacement-black","protected-prompt") or phase not in (forward,"original-black"):
+        raise RuntimeError("foreign protected roundtrip content")
     nonce=bytes.fromhex(ready[1])
     if nonce==bytes(16) or nonce in nonce_set:
         raise RuntimeError("roundtrip optical nonce was zero or reused")
     nonce_set.add(nonce)
     def validate(current):
         step=[line for line in current if line.startswith(D+f"AWAITING phase={phase} ")]
-        if step!=[ready[0]] or D+"RECEIVED="+phase in current or D+"ROUNDTRIP_RETURNED_EXACT=true" in current:
+        if step!=[ready[0]] or D+"RECEIVED="+phase in current or any(D+x in current for x in
+                ("ROUNDTRIP_RETURNED_EXACT=true","NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true")):
             raise RuntimeError("roundtrip readiness changed or was accepted before capture")
-        previous="preprompt" if phase=="replacement-black" else "replacement-black"
+        previous="preprompt" if phase==forward else forward
         marker(current,D+"RECEIVED=preprompt",D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true",ready[0])
         pair,seq=roundtrip_receipt(current,phase,ready[0],prior,original)
         first_event=next(line for line in current if line.startswith(D+f"ROUNDTRIP_EVENT phase={phase} index=0 "))
@@ -268,6 +283,9 @@ def run(qmp,barrier,serial,report):
     preprompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_PROOF"))
     offscreen=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_PREPROMPT_EXPECT_OFFSCREEN"))
     roundtrip=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_BLACK_ROUNDTRIP"))
+    prompt=preprompt_mode(plan,os.environ.get("MELANIA_QEMU_NATIVE_NEUTRAL_PROMPT_OPTICS"))
+    if prompt and not roundtrip:
+        raise RuntimeError("neutral prompt requires the held black roundtrip diagnostic")
     if ((offscreen or roundtrip) and not preprompt) or (offscreen and roundtrip):
         raise RuntimeError("selected private held-black diagnostic requires exclusive independent nonce")
     scoped=plan=="dual-pam-replay-input"
@@ -293,7 +311,8 @@ def run(qmp,barrier,serial,report):
     exited=W+"CLIENT_LOCKED_EXIT=true"
     phases=["visible","black","dead","input"]
     if preprompt:phases.append("preprompt")
-    if roundtrip:phases.extend(("replacement-black","original-black"))
+    forward="protected-prompt" if prompt else "replacement-black"
+    if roundtrip:phases.extend((forward,"original-black"))
     replacement=None
     auth_stages={
         "pam-denied":"PAM_DENIED_WITH_BOTH_BLACK=true",
@@ -320,11 +339,11 @@ def run(qmp,barrier,serial,report):
             observe_preprompt(qmp,barrier,serial,report,ready,lines,black,nonce_set)
             end=time.monotonic()+12
             continue
-        if phase=="replacement-black":
-            replacement,_=observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,black,black,nonce_set)
+        if phase==forward:
+            replacement,_=observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,black,black,nonce_set,forward)
             continue
         if phase=="original-black":
-            observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,replacement,black,nonce_set)
+            observe_roundtrip(qmp,barrier,serial,report,phase,ready,lines,replacement,black,nonce_set,forward)
             continue
 
         previous=visible if phase=="black" else restored_pair if phase in ("post-present-canary","scoped-input") else black
@@ -483,14 +502,19 @@ def run(qmp,barrier,serial,report):
         marker(lines,D+"RECEIVED=input",D+"RECEIVED=preprompt",
                D+"PREPROMPT_HELD_BLACK_PREPARE_ONLY=true","MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
     require_offscreen_result(lines,offscreen)
-    roundtrip_done=D+"ROUNDTRIP_RETURNED_EXACT=true"
+    black_done=D+"ROUNDTRIP_RETURNED_EXACT=true"
+    prompt_done=D+"NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true"
+    wrong_forward="replacement-black" if prompt else "protected-prompt"
     if roundtrip:
-        marker(lines,D+"RECEIVED=preprompt",D+"RECEIVED=replacement-black",D+"RECEIVED=original-black",
-               roundtrip_done,"MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
-    elif any(line==roundtrip_done or line.startswith(D+"ROUNDTRIP_EVENT ") or
-             line.startswith(D+"AWAITING phase=replacement-black ") or
-             line.startswith(D+"AWAITING phase=original-black ") for line in lines):
-        raise RuntimeError("unexpected black roundtrip in earlier diagnostic")
+        marker(lines,D+"RECEIVED=preprompt",D+"RECEIVED="+forward,D+"RECEIVED=original-black",
+               prompt_done if prompt else black_done,"MELANIA_NATIVE_SESSION_READY=false",D+"PASS=true")
+        if (black_done if prompt else prompt_done) in lines or any(
+                f"phase={wrong_forward} " in line or line==D+"RECEIVED="+wrong_forward for line in lines):
+            raise RuntimeError("alternate protected mode contaminated this diagnostic")
+    elif any(line in (black_done,prompt_done) or line.startswith(D+"ROUNDTRIP_EVENT ") or
+             any(line.startswith(D+f"AWAITING phase={step} ") for step in
+                 ("replacement-black","protected-prompt","original-black")) for line in lines):
+        raise RuntimeError("unexpected protected roundtrip in earlier diagnostic")
     if fault:
         marker(lines,D+"RECEIVED=restored",D+"FAULT_STALE_ECHO_REJECTED=true",
                D+"RECEIVED=rollback",D+"FAULT_REPLAY_ROLLBACK_PASS=true",
@@ -513,7 +537,8 @@ def run(qmp,barrier,serial,report):
     QMP.qmp(qmp,"quit")
     print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_PASS=true",flush=True)
     if offscreen:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OFFSCREEN_STAYED_BLACK=true",flush=True)
-    if roundtrip:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_BLACK_ROUNDTRIP_PASS=true",flush=True)
+    if prompt:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_NEUTRAL_PROMPT_EXACT_AND_BLACK_RESTORED=true",flush=True)
+    elif roundtrip:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_BLACK_ROUNDTRIP_PASS=true",flush=True)
     if notes:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_OWNED_PASS=true",flush=True)
     if fault:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_POST_PRESENT_FAULT_ROLLBACK_PASS=true",flush=True)
     elif replay:print("MELANIA_LOCK_ROLE_VM_HOST_DUAL_AUTH_REPLAY_UNMAP_ROLLBACK_PASS=true",flush=True)

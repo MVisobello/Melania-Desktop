@@ -10,7 +10,7 @@ use super::qemu_ordinary_lock_pam::{credentials,await_receipt};
 use melania_native::native_wake_auth::{Password,ScopedAuthSupervisor};
 use std::num::NonZeroU64;
 use super::qemu_ordinary_lock_role_optics::fresh_nonce;
-use melania_native::native_gbm_scanout::{OrdinaryDualHead,OrdinaryDualPhase,BlackRoundtripPhase,ObservedInjectedReplay,qemu_ordinary_dual_optics};
+use melania_native::native_gbm_scanout::{OrdinaryDualHead,OrdinaryDualPhase,BlackRoundtripPhase,ProtectedRoundtripContent,ObservedInjectedReplay,qemu_ordinary_dual_optics};
 
 fn challenge(phase:&str,pair:[OrdinaryDualHead;2],nonce:[u8;16],deadline:Instant,
     verify:&dyn Fn()->Result<(),Box<dyn Error>>)->Result<[u8;16],Box<dyn Error>> {
@@ -99,6 +99,12 @@ pub(super) fn observe(
         Err(_)=>return Err("invalid strict black roundtrip opt-in".into()),
     };
     let roundtrip_requested=preprompt_selected(roundtrip_flag.as_deref(),!preprompt||!offscreen_requested)?;
+    let prompt_flag=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NEUTRAL_PROMPT_OPTICS") {
+        Ok(v)=>Some(v),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(_)=>return Err("invalid protected prompt optics opt-in".into()),
+    };
+    let prompt_requested=preprompt_selected(prompt_flag.as_deref(),!roundtrip_requested)?;
     let uid=unsafe{libc::getuid()};
     if dual_pam && (uid==0 || uid!=unsafe{libc::geteuid()} || desktop_admission.is_none()) {
         return Err("dual ordinary PAM requires its nonroot same-seat owner".into());
@@ -425,9 +431,14 @@ pub(super) fn observe(
             if roundtrip_requested {
                 let execute=roundtrip.ok_or("no current KMS owner for strict black roundtrip")?;
                 let mut history=vec![prev,nonce,post,after,preprompt_nonce];
-                execute(&mut |phase,actual,sequences,deadline,verify_current| {
+                let content=if prompt_requested {ProtectedRoundtripContent::NeutralPrompt}
+                    else {ProtectedRoundtripContent::Black};
+                execute(content,&mut |phase,actual,sequences,deadline,verify_current| {
                     let step=match phase {
-                        BlackRoundtripPhase::Replacement=>"replacement-black",
+                        BlackRoundtripPhase::Replacement if !prompt_requested => "replacement-black",
+                        BlackRoundtripPhase::Prompt if prompt_requested => "protected-prompt",
+                        BlackRoundtripPhase::Replacement | BlackRoundtripPhase::Prompt =>
+                            return Err("foreign private protected content phase".into()),
                         BlackRoundtripPhase::Original=>"original-black",
                     };
                     pump(state,display,events,Duration::ZERO,true,verify_current)?;
@@ -450,7 +461,11 @@ pub(super) fn observe(
                     Ok(())
                 })?;
                 pump(state,display,events,Duration::ZERO,true,verify)?;
-                println!("MELANIA_NATIVE_ORDINARY_DUAL_ROUNDTRIP_RETURNED_EXACT=true");
+                if prompt_requested {
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_NEUTRAL_PROMPT_RETURNED_EXACT_BLACK=true");
+                } else {
+                    println!("MELANIA_NATIVE_ORDINARY_DUAL_ROUNDTRIP_RETURNED_EXACT=true");
+                }
             } else if offscreen_requested {
                 let started=Instant::now();
                 let prepare_by=started.checked_add(Duration::from_secs(2)).ok_or("offscreen deadline overflow")?;
