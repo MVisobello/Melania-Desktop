@@ -46,6 +46,25 @@ class HeldLock(unittest.TestCase):
         self.assertIn("shot.read_bytes()!=(report/",host)
         self.assertIn("current[3] in {row[3] for row in proof}",host)
 
+    def test_notes_input_gated_by_actual_optics_and_always_reclosed(self):
+        scoped=BRIDGE.split("fn probe_qemu_ordinary_restored_notes_input(",1)[1].split(
+            "fn probe_qemu_authenticated_wake_redraw",1)[0]
+        self.assertIn("!state.lock_input.input_blocked()",scoped)
+        self.assertIn("state.delivered_keys!=0 || state.delivered_buttons!=0",scoped)
+        self.assertIn("NativeKeyboardTarget::Wayland(role.clone())",scoped)
+        self.assertIn("state.ordinary_notes_input=None;",scoped)
+        self.assertIn("revoke_wayland_input_for_lost_seat(state);",scoped)
+        restored=BRIDGE.split("if front.restored_desktop {",1)[1].split("if !front.black",1)[0]
+        self.assertLess(restored.index("staged.verify_fresh_front"),restored.index('exchange(front,"restored"'))
+        self.assertLess(restored.index('exchange(front,"restored"'),restored.index("probe_qemu_ordinary_restored_notes_input("))
+        client=(ROOT/"scripts/qemu-ordinary-lock-notes.c").read_text()
+        self.assertIn("MELANIA_ORDINARY_NOTES_EXACT_FOCUS_CLICK_F9=1,2,2",client)
+        self.assertIn("surface!=app->surface",client)
+        self.assertIn("key!=67",client)
+        host=SCRIPT.read_text()
+        self.assertLess(host.index("inject_notes(512)"),host.index("inject_notes(16384)"))
+        self.assertIn("out-of-window events reached the original Notes client",host)
+
     def test_refusal_default_rejects_any_client_locked_marker(self):
         with tempfile.TemporaryDirectory() as work:
             serial=Path(work)/"serial"

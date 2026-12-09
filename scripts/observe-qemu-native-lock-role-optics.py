@@ -83,11 +83,12 @@ def run(qmp, barrier, serial, report):
     role_marker = "MELANIA_NATIVE_LOCK_WIRE_CONFIGURED_BUFFER=true"
     same_peer = "MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED=true"
     plan = os.environ.get("MELANIA_LOCK_ROLE_VM_PLAN", "refusal")
-    if plan not in ("refusal", "held", "auth", "restore"):
+    if plan not in ("refusal", "held", "auth", "restore", "restore-input"):
         raise RuntimeError("unknown lock fixture plan")
-    held = plan in ("held", "auth", "restore")
-    auth = plan in ("auth","restore")
-    restore = plan == "restore"
+    held = plan in ("held", "auth", "restore", "restore-input")
+    auth = plan in ("auth","restore","restore-input")
+    restore = plan in ("restore","restore-input")
+    scoped = plan == "restore-input"
     lock_published = "MELANIA_NATIVE_ORDINARY_LOCK_HELD_PUBLISHED=true"
     locker_disconnected = "MELANIA_NATIVE_ORDINARY_LOCK_HELD_EXACT_DISCONNECT=true"
     client_locked = "MELANIA_NATIVE_LOCK_WIRE_CLIENT_LOCKED_EXIT=true"
@@ -112,6 +113,24 @@ def run(qmp, barrier, serial, report):
         phases+=tuple(auth_markers)
     if restore:
         phases+=("restored",)
+    if scoped:
+        phases+=("notes-input",)
+    notes_input_ready="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_READY=true"
+    notes_input_outside="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_DROPPED=2,2"
+    notes_input_delivered="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_KMS_INPUT=2,2 original=true"
+    notes_input_revoked="MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_REVOKED=true"
+    notes_input_ack="MELANIA_ORDINARY_NOTES_EXACT_FOCUS_CLICK_F9=1,2,2"
+
+    def inject_notes(fixed):
+        QMP.qmp(qmp,"input-send-event",{"events":[
+            {"type":"abs","data":{"axis":"x","value":fixed}},
+            {"type":"abs","data":{"axis":"y","value":fixed}},
+        ]})
+        for d in (True,False):
+            QMP.qmp(qmp,"input-send-event",{"events":[{"type":"btn","data":{"down":d,"button":"left"}}]})
+        for d in (True,False):
+            QMP.qmp(qmp,"input-send-event",{"events":[{"type":"key","data":{"down":d,"key":{"type":"qcode","data":"f9"}}}]})
+
     for phase in phases:
         gate = re.compile(rf"{PREFIX}AWAITING phase={phase} connector=([1-9][0-9]*) "
                           r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*) nonce=([0-9a-f]{32})")
@@ -130,6 +149,13 @@ def run(qmp, barrier, serial, report):
             if len(observed)!=1:
                 raise RuntimeError("restored Notes front lacks real KMS routed flip")
             ordered(lines, PREFIX+"RECEIVED=pam-staged",observed[0],ready[0])
+        elif phase == "notes-input":
+            if current[:4]!=proof[-1][:4]:
+                raise RuntimeError("Notes scoped recipient lost its exact restored KMS front")
+            ordered(lines,PREFIX+"RECEIVED=restored",notes_input_ready,notes_input_outside,
+                    notes_input_delivered,notes_input_revoked,ready[0])
+            _, lines=await_line(serial,re.compile(re.escape(notes_input_ack)),deadline,held)
+            ordered(lines,notes_input_ready,notes_input_outside,notes_input_ack)
         elif phase in ("dead", "input", *auth_markers):
             if current[:4]!=proof[1][:4]:
                 raise RuntimeError("held black FB changed after LOCKED")
@@ -142,10 +168,10 @@ def run(qmp, barrier, serial, report):
         nonce = bytes.fromhex(current[4])
         if nonce == bytes(16) or any(row[4]==current[4] for row in proof):
             raise RuntimeError("zero or repeated optical challenge")
-        is_notes=restore and phase in ("visible","restored")
+        is_notes=restore and phase in ("visible","restored","notes-input")
         shot=report/f"role-optics-{phase}.ppm"
-        snap(qmp,shot,phase not in ("visible","restored"),notes=is_notes)
-        if phase=="restored" and shot.read_bytes()!=(report/"role-optics-visible.ppm").read_bytes():
+        snap(qmp,shot,phase not in ("visible","restored","notes-input"),notes=is_notes)
+        if phase in ("restored","notes-input") and shot.read_bytes()!=(report/"role-optics-visible.ppm").read_bytes():
             raise RuntimeError("restored KMS front does not contain the identical real Notes desktop")
         lines=read_lines(serial, held)
         if lines.count(ready[0])!=1 or PREFIX+f"RECEIVED={phase}" in lines or \
@@ -153,6 +179,9 @@ def run(qmp, barrier, serial, report):
             raise RuntimeError("optical watcher did not hold the current verified front")
         if phase in ("visible", "black") and any(k in lines for k in (lock_published, client_locked)):
             raise RuntimeError("LOCKED reported before independent black capture and echo")
+        if scoped and phase!="notes-input" and any(k in lines for k in
+                (notes_input_ready,notes_input_outside,notes_input_delivered,notes_input_ack)):
+            raise RuntimeError("Notes received ordinary input before independently verified restore")
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
             conn.settimeout(2)
             conn.connect(str(barrier))
@@ -160,6 +189,16 @@ def run(qmp, barrier, serial, report):
         proof.append(current)
         deadline=time.monotonic()+12
         print(f"MELANIA_LOCK_ROLE_VM_HOST_CAPTURED={phase}",flush=True)
+        if phase=="restored" and scoped:
+            _, lines=await_line(serial,re.compile(re.escape(notes_input_ready)),deadline,held)
+            ordered(lines,PREFIX+"RECEIVED=restored",notes_input_ready)
+            if any(k in lines for k in (notes_input_outside,notes_input_delivered,notes_input_ack)):
+                raise RuntimeError("premature scoped Notes receipt before host negative input")
+            inject_notes(512)
+            _, lines=await_line(serial,re.compile(re.escape(notes_input_outside)),deadline,held)
+            if any(k in lines for k in (notes_input_delivered,notes_input_ack)):
+                raise RuntimeError("out-of-window events reached the original Notes client")
+            inject_notes(16384)
         if phase == "dead":
             await_line(serial, re.compile(re.escape(client_reaped)), deadline, held)
             _, lines=await_line(serial, re.compile(re.escape(input_armed)), deadline, held)
@@ -187,6 +226,11 @@ def run(qmp, barrier, serial, report):
             raise RuntimeError("unexpected readiness or refusal after held-lock publication")
         final=report/"role-optics-final.ppm"
         if restore:
+            if scoped:
+                ordered(lines,PREFIX+"RECEIVED=restored",notes_input_ready,notes_input_outside,
+                        notes_input_delivered,notes_input_revoked,PREFIX+"RECEIVED=notes-input",
+                        "MELANIA_NATIVE_ORDINARY_NOTES_RESTORED_INPUT_CLOSED=true",passed)
+                ordered(lines,notes_input_ready,notes_input_ack,PREFIX+"RECEIVED=notes-input")
             ordered(lines,PREFIX+"RECEIVED=restored",
                     "MELANIA_NATIVE_ORDINARY_NOTES_RESTORED_INPUT_CLOSED=true",passed)
             snap(qmp,final,False,notes=True)
@@ -195,7 +239,8 @@ def run(qmp, barrier, serial, report):
         else:
             snap(qmp,final,True)
         QMP.qmp(qmp, "quit")
-        print("MELANIA_LOCK_ROLE_VM_HOST_NOTES_RESTORE_PASS=true" if restore else
+        print("MELANIA_LOCK_ROLE_VM_HOST_NOTES_INPUT_PASS=true" if scoped else
+              "MELANIA_LOCK_ROLE_VM_HOST_NOTES_RESTORE_PASS=true" if restore else
               "MELANIA_LOCK_ROLE_VM_HOST_AUTH_STAGED_PASS=true" if auth else
               "MELANIA_LOCK_ROLE_VM_HOST_HELD_PASS=true",flush=True)
         return

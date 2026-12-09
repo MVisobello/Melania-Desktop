@@ -90,6 +90,8 @@ mod qemu_ordinary_lock_role_optics;
 mod qemu_ordinary_lock_gate;
 #[path="qemu_ordinary_lock_pam.rs"]
 mod qemu_ordinary_lock_pam;
+#[path="qemu_ordinary_notes_input.rs"]
+mod qemu_ordinary_notes_input;
 use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
@@ -520,6 +522,9 @@ struct BridgeState {
     lock_input_probe:bool,
     lock_wire_manager:Option<SessionLockManagerState>,
     ordinary_notes:Option<OrdinaryNotes>,
+    // Present only between verified optical restore and the one-target
+    // input receipt. Normal locked routing never uses this private queue.
+    ordinary_notes_input:Option<Vec<(String,qemu_ordinary_notes_input::Sample)>>,
     lock_wire_pending:Option<SessionLocker>,
     lock_wire_optics:bool,
     lock_wire_optical_commit:bool,
@@ -5614,6 +5619,37 @@ fn bounded_v120(value:Option<f64>)->Option<i32> {
         .map(|v|v.round() as i32)
 }
 
+fn capture_ordinary_notes_input(state:&mut BridgeState,event:&InputEvent<LibinputInputBackend>)->bool {
+    use qemu_ordinary_notes_input::Sample;
+    let (device,sample)=match event{
+        InputEvent::PointerMotionAbsolute{event}=>{
+            let p:Point<f64,Logical>=event.position_transformed((1280,800).into());
+            (InputDevice::id(&event.device()),Sample::Absolute{x:p.x,y:p.y,time:event.time_msec()})
+        },
+        InputEvent::PointerButton{event}=>{
+            let sample=if event.button_code()==0x110 {
+                Sample::Left{down:event.state()==ButtonState::Pressed,time:event.time_msec()}
+            } else {Sample::Unexpected};
+            (InputDevice::id(&event.device()),sample)
+        },
+        InputEvent::Keyboard{event}=>{
+            let sample=if u32::from(event.key_code())==67+8 {
+                Sample::F9{down:event.state()==KeyState::Pressed,time:event.time_msec()}
+            } else {Sample::Unexpected};
+            (InputDevice::id(&event.device()),sample)
+        },
+        InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}=>return false,
+        _=>return true, // no relative movement, wheel, touch or gestures may reach the target
+    };
+    if state.lifecycle.input_registry_mut().event(&device).is_ok() {
+        if let Some(queue)=state.ordinary_notes_input.as_mut() {
+            if queue.len()>=12 {state.lock_wire_error=true;}
+            else {queue.push((device,sample));}
+        }
+    }
+    true
+}
+
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Continue dispatching seat/udev events during shutdown, not user input.
     // No new WM action or pixel request may race the final KMS receipt.
@@ -5651,6 +5687,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Do not process any application input or compositor shortcut while
     // isolated. Keep device registration events flowing for seat cleanup.
     if state.lock_input.input_blocked(){
+        if state.ordinary_notes_input.is_some() && capture_ordinary_notes_input(state,&event) {return;}
         match &event{
             InputEvent::Keyboard{event}=>{
                 if state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok(){
@@ -7259,6 +7296,108 @@ fn probe_qemu_authenticated_wake_input(
     result
 }
 
+// Opt-in ordinary-lock visual restore only. A precise optical echo and
+// KMS readback have already passed. Keep the general lock/input gate
+// closed. Read only the bounded current libinput samples, verify before each
+// delivery, use one retained surface, and remove both focus types on all exits.
+fn probe_qemu_ordinary_restored_notes_input(
+    state:&mut BridgeState,display:&mut Display<BridgeState>,events:&mut calloop::EventLoop<'_,BridgeState>,
+    role:&WlSurface,lease:PresentationToken,live:&dyn Fn()->bool,
+    verify:&dyn Fn()->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    use qemu_ordinary_notes_input::{Action,Sample,Scope};
+    let keyboard=state.seat.get_keyboard().ok_or("missing Notes scoped keyboard")?;
+    let pointer=state.seat.get_pointer().ok_or("missing Notes scoped pointer")?;
+    let require=|state:&BridgeState|->Result<(),Box<dyn Error>> {
+        verify()?;
+        if !live() || !role.is_alive() || state.lock_wire_error || !state.lock_input.input_blocked() ||
+            state.focused.as_ref().is_some_and(|target|target!=role) ||
+            state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+            state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+            return Err("scoped Notes input lost exact owner, focus or fresh KMS front".into());
+        }
+        Ok(())
+    };
+    require(state)?;
+    if state.ordinary_notes_input.is_some() || state.focused.is_some() {
+        return Err("scoped Notes input requires no preexisting focus or queue".into());
+    }
+    state.ordinary_notes_input=Some(Vec::new());
+    let result=(||->Result<(),Box<dyn Error>>{
+        let mut scope=Scope::new();
+        let mut pointer_device=None;
+        let mut keyboard_device=None;
+        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_READY=true");
+        std::io::stdout().flush()?;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        while Instant::now()<deadline {
+            events.dispatch(Some(Duration::from_millis(12)),state)?;
+            display.dispatch_clients(state)?;
+            require(state)?;
+            for (device,sample) in std::mem::take(state.ordinary_notes_input.as_mut().ok_or("lost scoped sample queue")?) {
+                require(state)?;
+                let expected=match sample{
+                    Sample::Absolute{..}|Sample::Left{..}=>&mut pointer_device,
+                    Sample::F9{..}=>&mut keyboard_device,
+                    Sample::Unexpected=>return Err("unexpected physical input in scoped Notes fixture".into()),
+                };
+                if expected.get_or_insert(device.clone())!=&device {
+                    return Err("scoped Notes input changed registered hardware source".into());
+                }
+                match scope.step(sample).ok_or("Notes scoped input rejected out-of-order or out-of-region event")? {
+                    Action::NoDelivery=>{},
+                    Action::NegativeComplete=>{
+                        if state.focused.is_some() {return Err("out-of-window Notes input established focus".into());}
+                        println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_OUTSIDE_DROPPED=2,2");
+                        std::io::stdout().flush()?;
+                    },
+                    Action::Point{x,y,time}=>{
+                        let point:Point<f64,Logical>=(x,y).into();
+                        let origin:Point<f64,Logical>=(328.0,208.0).into();
+                        pointer.motion(state,Some((role.clone(),origin)),&MotionEvent{
+                            location:point,serial:SERIAL_COUNTER.next_serial(),time,
+                        });
+                        pointer.frame(state);
+                    },
+                    Action::Left{down,time}=>{
+                        if down {
+                            keyboard.set_focus(state,Some(NativeKeyboardTarget::Wayland(role.clone())),
+                                SERIAL_COUNTER.next_serial());
+                            state.focused=Some(role.clone());
+                        }
+                        if state.focused.as_ref()!=Some(role) {return Err("Notes click lost exact focus".into());}
+                        pointer.button(state,&ButtonEvent{
+                            button:0x110,state:if down {ButtonState::Pressed} else {ButtonState::Released},
+                            serial:SERIAL_COUNTER.next_serial(),time,
+                        });
+                        pointer.frame(state);
+                    },
+                    Action::F9{down,time}=>{
+                        if state.focused.as_ref()!=Some(role) {return Err("Notes F9 lost exact focus".into());}
+                        keyboard.input::<(),_>(state,(67u32+8).into(),if down {KeyState::Pressed} else {KeyState::Released},
+                            SERIAL_COUNTER.next_serial(),time,|_,_,_|FilterResult::Forward);
+                    },
+                }
+                display.flush_clients()?;
+            }
+            if scope.done() {
+                require(state)?;
+                println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_KMS_INPUT=2,2 original=true");
+                return Ok(());
+            }
+        }
+        Err("no complete fresh virtual hardware input for original Notes window".into())
+    })();
+    state.ordinary_notes_input=None;
+    revoke_wayland_input_for_lost_seat(state);
+    display.flush_clients()?;
+    result?;
+    require(state)?;
+    if state.focused.is_some() {return Err("scoped Notes focus stayed open".into());}
+    println!("MELANIA_NATIVE_ORDINARY_NOTES_SCOPED_INPUT_REVOKED=true");
+    Ok(())
+}
+
 fn probe_qemu_authenticated_wake_redraw(
     state:&mut BridgeState,display:&mut Display<BridgeState>,role:WlSurface,
     retained:&[(u64,WlSurface)],eligible:impl Fn()->bool,
@@ -7405,6 +7544,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             Some(OrdinaryNotes{pid,role:None,pixels:None,frame:None})
         }
         _=>return Err("Notes restore requires the disposable ordinary PAM lane".into()),
+    };
+    let ordinary_notes_scoped_input=match std::env::var("MELANIA_NATIVE_QEMU_ORDINARY_NOTES_INPUT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if ordinary_notes.is_some() && lock_wire_pam=>true,
+        _=>return Err("scoped Notes input requires isolated PAM + original app restore".into()),
     };
     let lock_wire_manager=trusted_lock_pid.map(|pid|
         SessionLockManagerState::new::<BridgeState,_>(&handle,move|client|{
@@ -7617,7 +7761,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
         lock_input:Default::default(),blocked_keys:0,blocked_buttons:0,
-        lock_wire_manager,ordinary_notes,lock_wire_pending:None,lock_wire_surface:None,
+        lock_wire_manager,ordinary_notes,ordinary_notes_input:None,lock_wire_pending:None,lock_wire_surface:None,
         lock_wire_optics,lock_wire_optical_commit:false,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
@@ -9209,6 +9353,24 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 state.focused.is_some() || state.delivered_keys!=0 || state.delivered_buttons!=0 ||
                                 state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
                                 return Err("restored Notes lost original protected client after optical check".into());
+                            }
+                            if ordinary_notes_scoped_input {
+                                let target=notes_role.as_ref().ok_or("missing original Notes target")?.wl_surface();
+                                probe_qemu_ordinary_restored_notes_input(&mut state,&mut display,&mut events,
+                                    target,lease,&notes_live,verify)?;
+                                let mut seen=challenged;
+                                seen.push(stage_nonce);
+                                let input_nonce=fresh_nonce(&seen)?;
+                                exchange(front,"notes-input",input_nonce,Instant::now()+Duration::from_secs(5),verify)?;
+                                events.dispatch(Some(Duration::ZERO),&mut state)?;
+                                display.dispatch_clients(&mut state)?;
+                                verify()?;
+                                if !notes_live() || state.lock_wire_error || !state.lock_input.input_blocked() ||
+                                    state.ordinary_notes_input.is_some() || state.focused.is_some() ||
+                                    state.delivered_keys!=0 || state.delivered_buttons!=0 ||
+                                    state.native_presentation_guard.ticket(state.lifecycle.seat_active())!=Some(lease) {
+                                    return Err("scoped Notes proof reopened general input".into());
+                                }
                             }
                             println!("MELANIA_NATIVE_ORDINARY_NOTES_RESTORED_INPUT_CLOSED=true");
                             println!("MELANIA_NATIVE_SESSION_READY=false");

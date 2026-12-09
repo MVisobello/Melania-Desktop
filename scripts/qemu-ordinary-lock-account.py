@@ -45,7 +45,7 @@ def wait_for_socket(log):
 
 def verify_guest(card_name):
     if (os.getuid()!=0 or os.environ.get("MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST")!=OPT
-            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore")
+            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input")
             or Path("/sys/class/tty/tty0/active").read_text().strip()!="tty1"
             or not any(marker in (Path("/sys/class/dmi/id/sys_vendor").read_text()+
                                   Path("/sys/class/dmi/id/product_name").read_text())
@@ -64,7 +64,9 @@ def verify_guest(card_name):
 
 def run(card_name):
     card,port=verify_guest(card_name)
-    restore=(PAYLOAD/"plan").read_text().strip()=="restore"
+    plan=(PAYLOAD/"plan").read_text().strip()
+    restore=plan in ("restore","restore-input")
+    scoped=plan=="restore-input"
 
     if os.path.lexists(HELPER) or os.path.lexists(PROFILE):
         raise RuntimeError("not overwriting an existing PAM configuration")
@@ -103,9 +105,12 @@ def run(card_name):
         notes_target=RUNTIME/"notes-socket-name"
         notes=None
         if restore:
+            notes_env=dict(base,MELANIA_QEMU_ORDINARY_NOTES_APP=OPT)
+            if scoped:
+                notes_env["MELANIA_QEMU_ORDINARY_NOTES_APP_INPUT"]=OPT
             notes=sp.Popen([*launch,str(PAYLOAD/"notes"),str(notes_target)],
                            stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,bufsize=0,
-                           env=dict(base,MELANIA_QEMU_ORDINARY_NOTES_APP=OPT))
+                           env=notes_env)
             children.append(notes)
         client=sp.Popen([*launch,str(PAYLOAD/"lock-wire-client"),"kms-locker-exit",str(target)],
                         stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.STDOUT,env=base)
@@ -126,6 +131,8 @@ def run(card_name):
                             MELANIA_NATIVE_TRUSTED_LOCK_PID=str(client.pid))
             if notes is not None:
                 server_env["MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID"]=str(notes.pid)
+            if scoped:
+                server_env["MELANIA_NATIVE_QEMU_ORDINARY_NOTES_INPUT"]=OPT
             with open("/dev/tty1","rb",buffering=0) as tty:
                 server=sp.Popen([*launch,str(PAYLOAD/"melania-native"),"--experimental-wayland-seat"],
                                 stdin=tty,stdout=sp.PIPE,stderr=sp.STDOUT,env=server_env,pass_fds=(fd,))
@@ -158,30 +165,35 @@ def run(card_name):
             if client.returncode!=0 or data.splitlines().count(marker)!=1:
                 raise RuntimeError("ordinary PAM locker did not exit after LOCKED")
             print(marker.decode("ascii"),flush=True)
-        if notes is not None:
+        def wait_notes(ready,seconds):
             import select
-            import os as local_os
-            ready=b"MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true"
-            killed=b"MELANIA_ORDINARY_NOTES_DISPATCH_ERROR=true"
+            failures=(b"MELANIA_ORDINARY_NOTES_DISPATCH_ERROR=true",b"MELANIA_ORDINARY_NOTES_INPUT_FAULT=true")
             seen=b""
-            end=time.monotonic()+3
+            end=time.monotonic()+seconds
             while time.monotonic()<end and len(seen)<4096:
                 if not select.select([notes.stdout],[],[],max(0,end-time.monotonic()))[0]:
                     break
-                chunk=local_os.read(notes.stdout.fileno(),min(4096-len(seen),512))
+                chunk=os.read(notes.stdout.fileno(),min(4096-len(seen),512))
                 if not chunk:
                     break
                 seen+=chunk
-                if ready in seen.splitlines() or killed in seen.splitlines():
+                lines=seen.splitlines()
+                if ready in lines or any(k in lines for k in failures):
                     break
-            if ready not in seen.splitlines() or notes.poll() is not None:
-                # The document is synthetic for the demo; still log only
-                # fixed status tokens, never arbitrary client stdout.
+            lines=seen.splitlines()
+            failed=any(k in lines for k in failures)
+            if lines.count(ready)!=1 or notes.poll() is not None or failed:
+                # Log only fixed status tokens, never arbitrary client stdout.
                 print(f"MELANIA_ORDINARY_NOTES_CLIENT_CALLBACK_FAIL=alive:{notes.poll() is None}"
-                      f",dispatch:{killed in seen.splitlines()},bytes:{len(seen)}",flush=True)
-                raise RuntimeError("separate Notes client did not receive real initial KMS callback")
+                      f",dispatch:{failed},bytes:{len(seen)}",flush=True)
+                raise RuntimeError("separate Notes client did not produce exactly one expected receipt")
             print(ready.decode("ascii"),flush=True)
+
+        if notes is not None:
+            wait_notes(b"MELANIA_ORDINARY_NOTES_KMS_FRAME_CALLBACK=true",3)
         print("MELANIA_LOCK_ROLE_VM_EXACT_CLIENT_REAPED=true",flush=True)
+        if scoped:
+            wait_notes(b"MELANIA_ORDINARY_NOTES_EXACT_FOCUS_CLICK_F9=1,2,2",35)
         # The host QMP watchdog quits the disposable VM while black is
         # still held. Returning here is failure; never expose the console.
         server.wait(timeout=55)
