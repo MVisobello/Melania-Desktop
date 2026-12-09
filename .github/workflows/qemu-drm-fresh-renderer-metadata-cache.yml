@@ -44,7 +44,7 @@ jobs:
           222541431298a515c46353eb10c5fcedefb98778d34b7ebec2a1e4a674be6e94  scripts/qemu-drm-fresh-gles.c
           16069f824aa6a2a8b674267b0b19889a2c28b3aba14e08da2a565353148c1ef0  scripts/qemu-drm-fresh-gles.h
           845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
-          00993f5a67d2c1abd645c62ffff0c735a98567c6f9b09b4841f596912d7ecd2c  scripts/fetch-qemu-noble-mesa-inputs.py
+          ead4ca01947de260540e37954475d0c0f2e03c60ca8ca802af9b9fb0cb3344a4  scripts/fetch-qemu-noble-mesa-inputs.py
           54576f4bd25579bcd70e336bde3a11f35e76a76b8bdd4de816f235307b92ceb7  docs/NATIVE-QEMU-NOBLE-MESA-PAYLOAD.json
           baf34cd8be55898e0b702f497fd91440269a0e13f2a8a99e55a7df93a533d792  scripts/test-qemu-drm-fresh-renderer-receipt.py
           09d2513969287a124eb63384d1aa5ee5ca48c36dc6669717f5ef92df70f15d1c  scripts/test-qemu-noble-mesa-payload.py
@@ -54,6 +54,8 @@ jobs:
           9d4f4371a10ab9d6210c4cc1c2be3bce6f650aaabce43c654bf1b810adb0b915  tests/fixtures/qemu-noble-mesa-snapshot-20261017/noble-updates.InRelease
           48244416c2ef14cc7aff0da4cd845bfcdcc89173c817ae1fced363831098663b  tests/fixtures/qemu-noble-mesa-snapshot-20261017/noble-security.InRelease
           1548e6342e81d71e5c1cfe3859316ecc4769fd4440c8b1256600930696bbd662  scripts/test-qemu-noble-mesa-package-cache.py
+          84dfc6bb9d7b4980fd736d843514ca6f8b6cbf380bd40ad77ff55d182ebb579d  scripts/test-qemu-noble-mesa-security-index-fixture.py
+          b7be9a8de79bb585c392b22793d20c1e13eca0db3257c031823142c896d76228  tests/fixtures/qemu-noble-mesa-snapshot-20261017/noble-security.main.xz
           HASHES
           bash -n scripts/run-qemu-drm-fresh-black.sh
           python3 scripts/test-qemu-drm-rebind-black.py
@@ -62,6 +64,7 @@ jobs:
           python3 scripts/test-qemu-noble-mesa-payload.py
           python3 scripts/test-qemu-noble-mesa-transport.py
           python3 scripts/test-qemu-noble-mesa-release-cache.py
+          python3 scripts/test-qemu-noble-mesa-security-index-fixture.py
           python3 scripts/test-qemu-noble-mesa-package-cache.py
           python3 scripts/test-qemu-noble-mesa-launcher-pin.py
           for test in test_qemu_drm_driver_rebind_guest.py test_qemu_drm_driver_rebind_host.py test_qemu_drm_parent_witness.py; do
@@ -147,7 +150,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/exact-noble-mesa"
-          args=(--package-cache "$RUNNER_TEMP/exact-noble-mesa-package-cache")
+          args=(--security-index-fixture --package-cache "$RUNNER_TEMP/exact-noble-mesa-package-cache")
           if [[ "$PACKAGE_CACHE_RESTORE" != success ]]; then
             args+=(--cold-package-cache)
           fi

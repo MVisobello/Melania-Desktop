@@ -34,3 +34,21 @@ material, an additional trust root, compiled packages or index payloads.
   `b7be9a8de79bb585c392b22793d20c1e13eca0db3257c031823142c896d76228`.
   Noble release Main index continues through the stable archive URL, SHA
   `2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451`.
+
+## Compressed security index
+
+Only the exact historical **noble-security main/binary-amd64 Packages.xz**
+is carried by this disposable probe. The public Canonical dated snapshot
+`20261017T060000Z/dists/noble-security/main/binary-amd64/Packages.xz`
+provided the original **1,143,768 bytes**, SHA-256
+`b7be9a8de79bb585c392b22793d20c1e13eca0db3257c031823142c896d76228`.
+It matches the unique signed size/hash row of the neighbouring
+`noble-security.InRelease` (Suite noble-security, Codename noble; dated
+2026-10-16 21:47:36 UTC). No package or executable is included.
+
+Only the dedicated probe passes `--security-index-fixture`. The unmodified
+Canonical archive signer, signed Release-to-index binding, exact package
+lock/size checks and complete ABI/launch gates must still pass every run.
+Missing, nonregular, symlinked or nonmatching fixture inputs fail closed.
+Noble and Noble updates still use the existing transport. This does not
+change any deadline or trust policy or imply the guest ran.

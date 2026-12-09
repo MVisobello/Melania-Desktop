@@ -33,6 +33,10 @@ LOCKED_FILE_COUNT = 42
 LOCKED_PACKAGE_BYTES = 58_922_842
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 RELEASE_CACHE = Path(__file__).resolve().parents[1] / "tests/fixtures/qemu-noble-mesa-snapshot-20261017"
+SECURITY_INDEX = ("noble-security", 1_143_768,
+                  "b7be9a8de79bb585c392b22793d20c1e13eca0db3257c031823142c896d76228")
+SECURITY_INDEX_UPSTREAM = ("https://snapshot.ubuntu.com/ubuntu/20261017T060000Z/"
+                           "dists/noble-security/main/binary-amd64/Packages.xz")
 HISTORICAL_RELEASES = {
     "noble-updates": "https://snapshot.ubuntu.com/ubuntu/20261017T001000Z/dists/noble-updates/InRelease",
     "noble-security": "https://snapshot.ubuntu.com/ubuntu/20261017T060000Z/dists/noble-security/InRelease",
@@ -192,13 +196,46 @@ def acquire_release(out, pocket, routes, size, digest, *, budget, cache=RELEASE_
           flush=True)
 
 
-def acquire_signed_index(out, pocket, route, pins, *, budget, cache=RELEASE_CACHE):
+def acquire_security_index_fixture(out, pocket, size, digest, *, budget, cache):
+    # This is public compressed metadata, not trusted cache state. Both
+    # identities are checked before opening any candidate; the ordinary
+    # signed-index verifier below still authenticates the extracted bytes.
+    C["need"]((pocket, size, digest) == SECURITY_INDEX, "wrong pocket or pin for security index fixture")
+    budget.check()
+    try:
+        folder = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open("noble-security.main.xz", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=folder)
+        finally:
+            os.close(folder)
+        with os.fdopen(fd, "rb") as source:
+            st = os.fstat(source.fileno())
+            C["need"](stat.S_ISREG(st.st_mode) and st.st_size == size,
+                      "security index fixture is not a regular file of the exact signed size")
+            raw = source.read(size+1)
+    except OSError as exc:
+        raise ValueError("security index fixture missing, symlink, or unreadable") from exc
+    C["need"](len(raw) == size and hashlib.sha256(raw).hexdigest() == digest,
+              "security index fixture bytes differ from pinned SHA256 or signed size")
+    budget.check()
+    with out.open("xb") as target:
+        target.write(raw)
+    print(json.dumps({"file":out.name, "upstream":SECURITY_INDEX_UPSTREAM, "bytes":size,
+                      "status":"exact-security-index-fixture-pending-signature"}), flush=True)
+
+
+def acquire_signed_index(out, pocket, route, pins, *, budget, cache=RELEASE_CACHE,
+                         security_index_fixture=False):
     budget.check()
     acquire_release(out/(pocket + ".InRelease"), pocket, route["release"],
                     route["sizes"]["release"], pins["release_sha256"], budget=budget, cache=cache)
-    fetch(out/(pocket + ".main.xz"), route["index"],
-          route["sizes"]["index"], pins["index_sha256"], route["sizes"]["index"],
-          quick=True, budget=budget)
+    index = out/(pocket + ".main.xz")
+    if security_index_fixture:
+        acquire_security_index_fixture(index, pocket, route["sizes"]["index"],
+                                       pins["index_sha256"], budget=budget, cache=cache)
+    else:
+        fetch(index, route["index"], route["sizes"]["index"], pins["index_sha256"],
+              route["sizes"]["index"], quick=True, budget=budget)
     budget.check()
     rows = {}
     for r in C["signed_index"](out, pocket, out/"ubuntu-archive-2018.gpg", out/"gpg-home", pins):
@@ -383,6 +420,7 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--new-inputs", type=Path, required=True)
     parser.add_argument("--transport", type=Path, required=True)
+    parser.add_argument("--security-index-fixture", action="store_true")
     parser.add_argument("--package-cache", type=Path)
     parser.add_argument("--cold-package-cache", action="store_true")
     a = parser.parse_args()
@@ -415,7 +453,8 @@ def main():
     base = C["verify_cloud_manifest"](out, out/"ubuntu-cloud-image.gpg", out/"gpg-home")
     rows = {}
     for pocket, p in plan["metadata"].items():
-        rows[pocket] = acquire_signed_index(out, pocket, approved["metadata"][pocket], p, budget=budget)
+        rows[pocket] = acquire_signed_index(out, pocket, approved["metadata"][pocket], p, budget=budget,
+                                           security_index_fixture=a.security_index_fixture and pocket == SECURITY_INDEX[0])
     records = bind_packages(plan, approved, rows, base)
     cache = (PackageCache(a.package_cache, out, records, budget, restored_ok=not a.cold_package_cache)
              if a.package_cache is not None else None)
