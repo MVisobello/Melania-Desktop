@@ -205,6 +205,8 @@ struct QemuWakeFrameSlot {
     role:WlSurface,
     size:(i32,i32),
     x11:bool,
+    x11_callback:Option<WlCallback>,
+    x11_red_buffer_discarded:bool,
     frame:Option<QemuWakeFrame>,
     failed:bool,
 }
@@ -3787,15 +3789,71 @@ impl CompositorHandler for BridgeState {
                 (attrs.buffer.take(),std::mem::take(&mut attrs.frame_callbacks))
             });
             if assignment.is_none() && callbacks.is_empty() {return;}
+            if slot.x11 {
+                let rejection=if slot.failed || slot.frame.is_some() {
+                    "already_submitted"
+                } else if &slot.role!=surface {
+                    "foreign_surface"
+                } else if callbacks.len()+(slot.x11_callback.is_some() as usize)>1 {
+                    "multiple_callbacks"
+                } else {
+                    if let Some(callback)=callbacks.pop() {
+                        slot.x11_callback=Some(callback);
+                    }
+                    match assignment {
+                        None=>{
+                            // Xwayland may submit a frame request separately.
+                            // Keep the real object, but do not complete it
+                            // until a fresh matching KMS receipt and QMP.
+                            println!("MELANIA_NATIVE_X11_WAKE_SHM_CALLBACK_PARKED=true");
+                            return;
+                        },
+                        Some(BufferAssignment::Removed)=>"buffer_detached",
+                        Some(BufferAssignment::NewBuffer(ref buffer))=>{
+                            let image=with_buffer_contents(buffer,|ptr,len,meta|{
+                                if (meta.width,meta.height)!=slot.size {return None;}
+                                melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,meta).ok()
+                            }).ok().flatten();
+                            match image {
+                                Some(pixels) if qemu_x11_sleep_identity::original_gtk_wake_paint(&pixels)=>{
+                                    slot.frame=Some(QemuWakeFrame{buffer:buffer.clone(),
+                                        callback:slot.x11_callback.take(),pixels});
+                                    return;
+                                },
+                                Some(ref pixels) if slot.x11_callback.is_none() &&
+                                    !slot.x11_red_buffer_discarded &&
+                                    qemu_x11_sleep_identity::original_gtk_paint(pixels)=>{
+                                    // One unrequested repeat of the known red
+                                    // fixture may precede the green draw. Drop
+                                    // it without an ACK, callback, or flip.
+                                    slot.x11_red_buffer_discarded=true;
+                                    buffer.release();
+                                    println!("MELANIA_NATIVE_X11_WAKE_SHM_RED_DISCARDED=true");
+                                    return;
+                                },
+                                Some(pixels)=>{
+                                    let center=(90*280+140)*4;
+                                    let sample=pixels.bytes().get(center..center+4);
+                                    println!("MELANIA_NATIVE_X11_WAKE_SHM_REJECTED_SAMPLE={sample:?}");
+                                    "unexpected_pixels"
+                                },
+                                None=>"non_shm_or_wrong_geometry",
+                            }
+                        },
+                    }
+                };
+                if let Some(BufferAssignment::NewBuffer(buffer))=assignment {buffer.release();}
+                slot.failed=true;
+                println!("MELANIA_NATIVE_X11_WAKE_SHM_REJECTED={rejection}");
+                return;
+            }
             if let Some(BufferAssignment::NewBuffer(buffer))=assignment {
-                if !slot.failed && slot.frame.is_none() && &slot.role==surface &&
-                    (callbacks.len()==1 || slot.x11 && callbacks.is_empty()) {
+                if !slot.failed && slot.frame.is_none() && &slot.role==surface && callbacks.len()==1 {
                     let image=with_buffer_contents(&buffer,|ptr,len,meta|{
                         if (meta.width,meta.height)!=slot.size {return None;}
                         melania_native::owned_shm::copy_retained_gpu_client_shm(ptr,len,meta).ok()
                     }).ok().flatten();
-                    if let Some(pixels)=image.filter(|pixels|!slot.x11 ||
-                        qemu_x11_sleep_identity::original_gtk_wake_paint(pixels)) {
+                    if let Some(pixels)=image {
                         slot.frame=Some(QemuWakeFrame{buffer,callback:callbacks.pop(),pixels});
                         return;
                     }
@@ -7236,7 +7294,7 @@ fn probe_qemu_authenticated_wake_redraw(
         return Err("scoped wake redraw requires a fresh lease and exact retained roles".into());
     }
     state.qemu_wake_frame=Some(QemuWakeFrameSlot{role,size:(rect.width,rect.height),
-        x11:x11.is_some(),frame:None,failed:false});
+        x11:x11.is_some(),x11_callback:None,x11_red_buffer_discarded:false,frame:None,failed:false});
     let started=Instant::now();
     let result=(||->Result<(),Box<dyn Error>>{
         let mut completed=0u32;
