@@ -1,0 +1,50 @@
+name: Melania worker-first monitor order probe
+on:
+  push:
+    branches: ['probe/monitor/worker-first/**']
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [preview-worker-first, preview-udev-survivor]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify ordered authority and build exact bridge
+        run: |
+          set -euo pipefail
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          rustc --edition 2021 --test melania-native/src/qemu_preview_decision.rs -o "$RUNNER_TEMP/preview-decision"
+          "$RUNNER_TEMP/preview-decision"
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libwayland-dev libxkbcommon-dev \
+            libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev \
+            libdrm-dev libgbm-dev libinput-dev qemu-system-x86 \
+            qemu-utils cloud-image-utils genisoimage curl
+          cargo generate-lockfile
+          cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-authenticated-resize-client --bin qemu-continuous-two-windows
+          mkdir -p reports/qemu-direct-gpu
+          git rev-parse HEAD > reports/qemu-direct-gpu/checkout-sha.txt
+          sha256sum Cargo.lock > reports/qemu-direct-gpu/lock-sha.txt
+      - name: Run only the selected order
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-direct-gpu
+          MELANIA_QEMU_FOCUSED_MODE: ${{ matrix.mode }}
+        run: bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: worker-first-order-${{ matrix.mode }}
+          path: reports/qemu-direct-gpu/
+          if-no-files-found: warn

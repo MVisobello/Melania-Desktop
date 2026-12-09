@@ -1691,7 +1691,7 @@ from pathlib import Path
 
 log = Path(sys.argv[1])
 kind = sys.argv[2]
-if kind not in {"live", "live-unplug", "live-udev-unplug", "live-revert", "live-keep", "console"}:
+if kind not in {"live", "live-unplug", "live-udev-unplug", "live-worker-first-unplug", "live-revert", "live-keep", "console"}:
     raise RuntimeError("invalid test probe scope")
 is_live = kind != "console"
 
@@ -1794,7 +1794,7 @@ time.sleep(0.35)
 new_generation, second = status()
 if not (0 < second < first <= 50_000 and generation > 0 and generation == new_generation):
     raise RuntimeError("reconnected client did not see the same decreasing deadline")
-if kind in {"live-unplug", "live-udev-unplug"}:
+if kind in {"live-unplug", "live-udev-unplug", "live-worker-first-unplug"}:
     wait_for(r"^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_FRESH_FRAME=10 crtcs=2$")
     wait_for(r"^MELANIA_NATIVE_CONTINUOUS_TWO_WINDOW_ACKED=10 window=B$", Path(sys.argv[3]))
     live_gen, remaining = status()
@@ -1821,6 +1821,26 @@ if kind in {"live-unplug", "live-udev-unplug"}:
     (second / "status").write_text("off\n")
     if (second / "status").read_text().strip() != "disconnected" or (first / "status").read_text().strip() != "connected":
         raise RuntimeError("did not isolate the named virtual connector loss")
+    if kind == "live-worker-first-unplug":
+        wait_for(r"^MELANIA_NATIVE_XDG_SHM_PREVIEW_WORKER_FIRST_LOOP_FENCED revision=\d+$")
+        if (second / "enabled").read_text().strip() != "enabled":
+            raise RuntimeError("worker detached before receiving independent udev")
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(3)
+            peer.connect(str(path))
+            peer.sendall(f"MODE KEEP {generation}\n".encode("ascii"))
+            peer.shutdown(socket.SHUT_WR)
+            subprocess.run(["udevadm","trigger","--action=change","--subsystem-match=drm",
+                            "--sysname-match=card0"],check=True,timeout=3)
+            try:
+                decision=peer.recv(80)
+            except (ConnectionResetError, BrokenPipeError):
+                decision=b""
+            if decision not in (b"", b"MODE REJECTED\n"):
+                raise RuntimeError(f"worker-first stale Keep reopened old preview: {decision!r}")
+        print("MELANIA_QEMU_PREVIEW_WORKER_FIRST_OLD_KEEP_REFUSED=true",flush=True)
+        print("MELANIA_QEMU_PREVIEW_UNPLUG_DECISION=rejected",flush=True)
+        sys.exit(0)
     try:
         decision = request(f"MODE KEEP {generation}\n", allow_closed=True)
     except OSError as error:
@@ -1943,7 +1963,11 @@ run_native_xdg_multihead_shm_probe() (
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
-  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no udev_survivor=no
+  local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no udev_survivor=no worker_first=no
+  if [[ "$unplug" == WORKER_FIRST_DISPOSABLE_QEMU ]]; then
+    worker_first=YES_DISPOSABLE_QEMU
+    unplug=UDEV_SURVIVOR_DISPOSABLE_QEMU
+  fi
   if [[ "$unplug" == UDEV_SURVIVOR_DISPOSABLE_QEMU ]]; then
     udev_survivor=YES_DISPOSABLE_QEMU
     unplug=SURVIVOR_DISPOSABLE_QEMU
@@ -2007,6 +2031,9 @@ run_native_xdg_multihead_shm_probe() (
       server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR=YES_DISPOSABLE_QEMU)
       if [[ "$udev_survivor" == YES_DISPOSABLE_QEMU ]]; then
         server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_UDEV_RECOVER=YES_DISPOSABLE_QEMU)
+        if [[ "$worker_first" == YES_DISPOSABLE_QEMU ]]; then
+          server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_WORKER_FIRST=YES_DISPOSABLE_QEMU)
+        fi
       fi
     fi
   fi
@@ -2182,6 +2209,7 @@ run_native_xdg_multihead_shm_probe() (
       [[ "$driver" == ipc ]] || fatal 'native_xdg_multihead_invalid_fixture_driver'
       local control_mode="$mode_control"
       [[ "$udev_survivor" != YES_DISPOSABLE_QEMU ]] || control_mode=live-udev-unplug
+      [[ "$worker_first" != YES_DISPOSABLE_QEMU ]] || control_mode=live-worker-first-unplug
       probe_two_head_private_mode "$dir/server.log" "$control_mode" "$dir/client.log" >"$dir/mode-control.log" 2>&1 &
     fi
     control_pid=$!
@@ -2320,8 +2348,22 @@ run_native_xdg_multihead_shm_probe() (
           report 'MELANIA_QEMU_PREVIEW_SURVIVOR_CONTINUED_PASS=true'
         fi
         if [[ "$udev_survivor" == YES_DISPOSABLE_QEMU ]]; then
-          grep -Fxq 'MELANIA_QEMU_PREVIEW_UDEV_OLD_KEEP_REJECTED_BEFORE_LOSS=true' "$dir/mode-control.log" &&
-            grep -Fxq 'MELANIA_NATIVE_XDG_SHM_PREVIEW_UDEV_VERIFIED=true' "$dir/server.log" ||
+          if [[ "$worker_first" == YES_DISPOSABLE_QEMU ]]; then
+            grep -Fxq 'MELANIA_QEMU_PREVIEW_WORKER_FIRST_OLD_KEEP_REFUSED=true' "$dir/mode-control.log" &&
+              awk '
+                /^MELANIA_NATIVE_XDG_SHM_PREVIEW_WORKER_FIRST_LOOP_FENCED / { fence=NR; f++ }
+                /^MELANIA_NATIVE_XDG_SHM_PREVIEW_WORKER_FIRST_RAW_UDEV / { raw=NR; r++ }
+                /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_DETACH_TEST_ONLY / { test=NR; t++ }
+                /^MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_REAL_DETACH / { detach=NR; d++ }
+                /^MELANIA_NATIVE_XDG_SHM_PREVIEW_UDEV_VERIFIED=true$/ { verified=NR; v++ }
+                END {exit !(f==1 && r==1 && t==1 && d==1 && v==1 &&
+                    fence<raw && raw<test && test<detach && detach<verified)}
+              ' "$dir/server.log" || fatal 'worker_first_event_and_detach_out_of_order'
+            report 'MELANIA_QEMU_PREVIEW_WORKER_FIRST_SURVIVOR_PASS=true'
+          else
+            grep -Fxq 'MELANIA_QEMU_PREVIEW_UDEV_OLD_KEEP_REJECTED_BEFORE_LOSS=true' "$dir/mode-control.log" || fatal 'raw_first_missing_rejected_stale_keep'
+          fi
+          grep -Fxq 'MELANIA_NATIVE_XDG_SHM_PREVIEW_UDEV_VERIFIED=true' "$dir/server.log" ||
             fatal 'preview_udev_missing_independent_event_and_connector_receipts'
           report 'MELANIA_QEMU_PREVIEW_UDEV_SURVIVOR_PASS=true'
         fi
@@ -3097,7 +3139,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --preview-udev-survivor-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --preview-udev-survivor-only || "${1:-}" == --preview-worker-first-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -3127,6 +3169,8 @@ if [[ "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-on
     run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU
   elif [[ "$1" == --preview-survivor-mixed-only ]]; then
     run_preview_hot_unplug_probe SURVIVOR_DISPOSABLE_QEMU 1
+  elif [[ "$1" == --preview-worker-first-only ]]; then
+    run_preview_hot_unplug_probe WORKER_FIRST_DISPOSABLE_QEMU
   elif [[ "$1" == --preview-udev-survivor-only ]]; then
     run_preview_hot_unplug_probe UDEV_SURVIVOR_DISPOSABLE_QEMU
   elif [[ "$1" == --gtk-display-only ]]; then

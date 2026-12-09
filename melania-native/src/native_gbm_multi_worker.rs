@@ -63,6 +63,7 @@ pub struct QemuLiveModeNotice {
 }
 pub enum QemuLiveModeEvent {
     Preview(QemuLiveModeNotice),
+    WorkerFirst(crate::qemu_preview_decision::WorkerFirstTicket),
     Withdrawal(QemuLiveWithdrawalNotice),
 }
 pub type QemuLiveModeLane=(crate::native_presentation_guard::PresentationToken,
@@ -1248,10 +1249,38 @@ fn preflight_qemu_live_scene<'card>(
         // staging buffer if a hotplug interrupted its scanout or ACK.
         let mut last_scene=candidate.clone();
         let mut handoff=None;
+        let early_ticket=std::cell::Cell::new(None);
+        let worker_first=std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_WORKER_FIRST").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+        let before_detach=|survivor,departing,wait|->Result<(),Box<dyn Error>> {
+            if !worker_first {return Ok(());}
+            let gate=lane.2.as_deref().ok_or("worker-first probe has no shared decision")?;
+            let device=rustix::fs::fstat(card)?.st_rdev as u64;
+            let key=crate::qemu_preview_decision::PreviewFingerprint{device,catalog:generation,survivor,departing};
+            if wait {
+                let ticket=gate.begin_worker_first(key,Instant::now())
+                    .ok_or("worker-first loss arrived after decision or on another route")?;
+                early_ticket.set(Some(ticket));
+                lane.1.try_send(QemuLiveModeEvent::WorkerFirst(ticket))?;
+                while !gate.worker_first_may_test_exact_route(ticket,Instant::now()) {
+                    if Instant::now()>=ticket.deadline() {
+                        gate.close();
+                        return Err("worker-first loss did not receive raw udev and event-loop fence".into());
+                    }
+                    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+                    std::thread::park_timeout(Duration::from_millis(5));
+                }
+            } else {
+                let ticket=early_ticket.get().ok_or("worker-first detach has no early ticket")?;
+                if ticket.key()!=key || !gate.worker_first_may_test_exact_route(ticket,Instant::now()) {
+                    return Err("worker-first authorization expired or changed before KMS".into());
+                }
+            }
+            Ok(())
+        };
         if let Err(error)=crate::native_atomic_output_test::qemu_live_scene_roundtrip(
             card,&targets,&desired,&candidate_slots,
             scanout_change,
-            &mut guard,|lease,verify_fronts,deadline,receipt|{
+            &mut guard,before_detach,|lease,verify_fronts,deadline,receipt|{
                 lease()?;
                 publish_live_mode(lane,generation,receipt,&layout,&labels,viewport,&candidate,candidate_half,false,false,false,Some(deadline))?;
                 lease()?;

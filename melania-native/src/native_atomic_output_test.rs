@@ -649,6 +649,7 @@ fn observe_preview_connector_loss(
     card:&DrmDeviceFd,pinned:&QemuPairedModeBaseline,
     expected:&native_output_topology::NativeOutputTopology,
     timings:&[native_output_topology::ActiveOutputTiming<Mode>],
+    before_detach:&dyn Fn(u32,u32,bool)->Result<(),Box<dyn Error>>,
 )->Result<Option<LivePreviewWithdrawal>,Box<dyn Error>> {
     use native_output_topology::{inspect_stable_active_outputs_with_timings,verify_single_preview_survivor};
     let read=||->Result<_,Box<dyn Error>> {
@@ -711,6 +712,9 @@ fn observe_preview_connector_loss(
         u32::from(survivor.connector),u32::from(survivor.crtc),u32::from(survivor.original_fb),
         u32::from(gone.connector),if *retained {"retained"} else {"detached"});
     if !*retained {return Ok(None);}
+    let route=(u32::from(survivor.connector),u32::from(gone.connector));
+    before_detach(route.0,route.1,true)?;
+    if read()?!=first {return Err("preview connector changed during early handoff".into());}
     let [plane]=attached.as_slice() else {return Err("lost head lacks its pinned primary plane".into());};
     // Prepare recovery without touching the still-visible scanout.
     // The QEMU trial covers only the proved, disconnected cohort.
@@ -727,6 +731,7 @@ fn observe_preview_connector_loss(
     };
     let dry_run=request()?;
     if read()?!=first {return Err("preview loss changed before detach test".into());}
+    before_detach(route.0,route.1,false)?;
     card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,dry_run)?;
     if read()?!=first {return Err("preview loss changed during detach test".into());}
     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_DETACH_TEST_ONLY survivor={} fb={} removed={}",
@@ -742,6 +747,7 @@ fn observe_preview_connector_loss(
     // while the same surviving scanout is still owned by this process.
     let detach=request()?;
     if read()?!=first {return Err("preview loss changed before real detach".into());}
+    before_detach(route.0,route.1,false)?;
     card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,detach)?;
     let settled=read()?;
     if settled.0!=*survivor || settled.1!=*gone || settled.2 || settled.3!=0 ||
@@ -785,6 +791,7 @@ fn observe_preview_connector_loss(
         Ok(())
     };
     if read()?!=settled {return Err("preview survivor changed before rollback".into());}
+    before_detach(route.0,route.1,false)?;
     let vblank=apply_qemu_mode(card,ActiveTarget{route:*survivor,owned_framebuffer:stable.original_fb},
         old.mode,guard_loss)?;
     guard_loss()?;
@@ -814,6 +821,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
     candidate_slots:&[(connector::Handle,[framebuffer::Handle;2])],
     change:LiveScanoutChange<connector::Handle,framebuffer::Handle>,
     mut guard:impl FnMut()->Result<(),String>,
+    before_detach:impl Fn(u32,u32,bool)->Result<(),Box<dyn Error>>,
     mut present_live_frames:impl FnMut(
         &mut dyn FnMut()->Result<(),String>,
         &dyn Fn(&[framebuffer::Handle],bool)->Result<(),Box<dyn Error>>,
@@ -885,7 +893,7 @@ pub(crate) fn qemu_live_scene_roundtrip(
                         Ok((native_output_topology::NativeOutputTopology{active:routes},timings))
                     })();
                     match expected.and_then(|(routes,timings)|
-                        observe_preview_connector_loss(card,&pinned,&routes,&timings)) {
+                        observe_preview_connector_loss(card,&pinned,&routes,&timings,&before_detach)) {
                         Ok(Some(receipt))=>{withdrawn.replace(Some(receipt));},
                         Ok(None)=>{},
                         Err(error)=>println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_UNCLASSIFIED={error}"),
