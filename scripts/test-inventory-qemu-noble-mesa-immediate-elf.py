@@ -1,8 +1,12 @@
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import runpy
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +18,59 @@ T=V["TRIPLE"]
 
 
 class ImmediateElf(unittest.TestCase):
+    def test_cli_receipt_matches_exact_workflow_postcheck(self):
+        main=V["main"]
+        roles=V["locked_roles"]()
+        verifier=SRC.parent/".github/workflows/qemu-noble-mesa-base-immediate-elf.yml"
+        wrapper=verifier.read_text().split("<<'PY'\n          import json, os, sys\n")[-1]
+        postcheck="import json, os, sys\n"+"\n".join(line[10:] for line in
+                                                    wrapper.split("\n          PY\n",1)[0].splitlines())
+        contract=dict(installed_manifest_exact=True,installed_count=664,
+                      dpkg_status_sha256=roles["expected_dpkg_status_sha256"],
+                      image_before_sha256=V["C"]["IMAGE"],image_after_sha256=V["C"]["IMAGE"],
+                      appliance_kernel_release="fixture-kernel",appliance_kernel_sha256="a"*64,
+                      target_guest_ran=False,actual_image_abi_verified=False,
+                      read_only_observation=dict(
+                          immediate_base_providers=[dict(soname=k,owner=v["owner"],owner_version=v["version"],
+                                                        required_definitions=v["required_versions"],
+                                                        present_definitions=v["required_versions"])
+                                                    for k,v in roles["providers"].items()],
+                          pinned_additive_static_graph_sha256=roles["static_additive_graph_sha256"],
+                          pinned_inventory_receipt_sha256=roles["base_inventory_receipt_sha256"],
+                          immediate_version_definitions_only=True,no_elf_execution=True,
+                          transitive_provider_closure_verified=False,helper_or_seat_closure_verified=False))
+        argv=["probe","--image","/image","--metadata","/metadata","--cloud-keyring","/keys","--gpg-home","/gpg",
+              "--appliance-kernel","/kernel","--appliance-release","fixture-kernel","--appliance-sha256","a"*64]
+        captured=io.StringIO()
+        with patch.object(sys,"argv",argv), contextlib.redirect_stdout(captured), \
+                patch.dict(V["C"],verify_cloud_manifest=lambda *args:{"approved": "fixture"}), \
+                patch.dict(V["BASE"],inventory=lambda _image,base,**_:
+                           contract if base=={"approved": "fixture"} else self.fail("unsigned base passed")):
+            main()
+        receipt=json.loads(captured.getvalue())
+        with tempfile.TemporaryDirectory() as work:
+            output=Path(work)/"receipt.json"
+            env={**os.environ,"PINNED_IMAGE_SHA256":V["C"]["IMAGE"],
+                 "PINNED_MANIFEST_SHA256":"78d7da6ab1556daa6c0f685bf4e0e3da36395f170e8fad411d7ba032f14d08c2"}
+            def check(doc):
+                output.write_text(json.dumps(doc))
+                return subprocess.run([sys.executable,"-c",postcheck,str(output),"fixture-kernel","a"*64],
+                                      capture_output=True,text=True,cwd=SRC.parent,env=env,timeout=10)
+            valid=check(receipt)
+            self.assertEqual(valid.returncode,0,valid.stderr)
+            missing={k:v for k,v in receipt.items() if k!="signed_manifest_sha256"}
+            self.assertIn("KeyError: 'signed_manifest_sha256'",check(missing).stderr)
+            self.assertIn("AssertionError",check({**receipt,"signed_manifest_sha256":"0"*64}).stderr)
+        rejected=io.StringIO()
+        def bad_manifest(*_args):
+            raise ValueError("unverified signature")
+        with patch.object(sys,"argv",argv), contextlib.redirect_stdout(rejected), \
+                patch.dict(V["C"],verify_cloud_manifest=bad_manifest), \
+                patch.dict(V["BASE"],inventory=lambda *args,**kwargs:self.fail("unsigned path reached")):
+            with self.assertRaisesRegex(ValueError,"unverified signature"):
+                main()
+        self.assertEqual(rejected.getvalue(),"")
+
     def test_exact_loader_and_usrmerge_alias_policy(self):
         resolve=V["link_target"]
         self.assertEqual(resolve(f"/usr/lib64/{L}",f"../lib/x86_64-linux-gnu/{L}",L),f"{T}/{L}")

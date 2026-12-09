@@ -27,7 +27,7 @@ jobs:
           out="$RUNNER_TEMP/noble-base-immediate-elf-report"
           install -d -m 0700 "$out"
           [[ "$GITHUB_REF" == refs/heads/probe/noble-mesa-base-immediate-elf/26f394d9 ]]
-          [[ "$(git rev-parse HEAD^)" == 26f394d92b2508b77208b0afe0b0e746a80c8790 ]]
+          [[ "$(git rev-parse HEAD^)" == 275c24b10939ef020feb128c9ac938b2a71790cb ]]
           git rev-parse HEAD > "$out/checkout-sha.txt"
           git write-tree > "$out/source-tree.txt"
           cat <<'HASHES' | tee "$out/source.sha256" | sha256sum -c
@@ -35,8 +35,8 @@ jobs:
           6c0b9ad3f54f6637f948e7353098393002748aab4382df46290b85ba95f83621  scripts/test-inventory-qemu-noble-mesa-base.py
           845f389284fc333745e4d476b7804299730af9342d05e99b3e3d0927bd9b6a3f  scripts/check-qemu-noble-mesa-payload.py
           9f6353da5f60b37257788f0c527f009bbc99dc8acc81ff580e26f049e80213f8  tests/fixtures/qemu-noble-inventory/libguestfs-v1.52.0-lstatns.txt
-          7fca7814b7ec94e7c241f471f1a064df40e9d6f5d54dce00437d3a60dd7fd184  scripts/inventory-qemu-noble-mesa-immediate-elf.py
-          2934d3ce2dff9ed91a9f2124eab47b3fc63b85bbb298a6abd8d001fd2887d7d0  scripts/test-inventory-qemu-noble-mesa-immediate-elf.py
+          1c174675c70bb84fe18bfd8b6d671633bfe80bc13df559edcd02eb6250e429c6  scripts/inventory-qemu-noble-mesa-immediate-elf.py
+          bcf3631a44cdaf147ac636ec9bfadf5a1441e422c7bc619a3bbb5f0123f08d8c  scripts/test-inventory-qemu-noble-mesa-immediate-elf.py
           840a991b3805674405fc03f5d720ddb19809962b1f49c5d31b80194169f0cec2  docs/NATIVE-QEMU-NOBLE-MESA-BASE-IMMEDIATE-ELF.json
           HASHES
           python3 scripts/test-inventory-qemu-noble-mesa-base.py

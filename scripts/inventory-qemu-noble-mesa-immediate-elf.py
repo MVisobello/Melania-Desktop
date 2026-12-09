@@ -249,7 +249,7 @@ def main():
     report=BASE["inventory"](a.image,base,appliance=(a.appliance_kernel,a.appliance_release,a.appliance_sha256),
                              observe=lambda *args:observe(roles,*args))
     print(json.dumps({"scope":"exact Noble x86_64 sixteen immediate ELF providers only",
-                      "role_lock_sha256":ROLE_LOCK_SHA, **report},sort_keys=True))
+                      "role_lock_sha256":ROLE_LOCK_SHA, "signed_manifest_sha256":C["MANIFEST"], **report},sort_keys=True))
 
 
 if __name__=="__main__":
