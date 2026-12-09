@@ -172,6 +172,35 @@ if confirm_dual_notes_clients; then exit 92; fi
         pos=[native.index(x) for x in order]
         self.assertEqual(pos,sorted(set(pos)))
 
+    def test_primary_scoped_input_requires_paired_restored_optics_and_the_second_observer(self):
+        bridge=(ROOT/"melania-native/src/qemu_ordinary_dual_bridge.rs").read_text()
+        readback=bridge.index('challenge("restored",heads')
+        exact=bridge.index("plan.observe_pair(",readback)
+        target=bridge.index("let target=pair[0].0.wl_surface()",exact)
+        deliver=bridge.index("probe_qemu_ordinary_restored_notes_input(",target)
+        revoke=bridge.index("SCOPED_TARGET_FOCUS_REVOKED=true",deliver)
+        after=bridge.index('challenge("scoped-input",heads',revoke)
+        self.assertLess(readback,after)
+        self.assertNotIn("mark_unlocked",bridge[target:after])
+        guest=(ROOT/"scripts/qemu-ordinary-lock-account.py").read_text()
+        self.assertIn('read_exact(second[1],len(exact))!=exact',guest)
+        self.assertIn('if i==1:app_env["MELANIA_QEMU_ORDINARY_NOTES_APP_INPUT_OBSERVER"]',guest)
+        client=(ROOT/"scripts/qemu-ordinary-lock-notes.c").read_text()
+        self.assertIn("app->input_observer || !app->done",client)
+        host=(ROOT/"scripts/observe-qemu-native-lock-dual.py").read_text()
+        self.assertIn('phase in ("restored","post-present-canary","scoped-input")',host)
+
+    def test_combined_workflow_changes_only_explicit_dual_selection(self):
+        workflow=(ROOT/".github/workflows/qemu-ordinary-lock-gate.yml").read_text()
+        matrix=next(line for line in workflow.splitlines() if "plan:" in line and "fromJSON" in line)
+        self.assertIn("""'probe/lock/ordinary-dual-replay-combined-vm/') && fromJSON('["dual-pam-replay-fault", "dual-pam-replay-input"]')""",matrix)
+        self.assertTrue(matrix.endswith("""fromJSON('["refusal", "auth", "restore", "restore-input"]') }}"""))
+        runner=(ROOT/"scripts/run-qemu-native-lock-role-optics.sh").read_text()
+        self.assertIn('plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"',runner)
+        bridge=(ROOT/"melania-native/src/wayland_bridge.rs").read_text()
+        guard=bridge.index("let dual_replay_mode=qemu_ordinary_dual_bridge::ReplayMode::select")
+        self.assertIn("if lock_wire_dual_replay=>true",bridge[guard-512:guard])
+
     def test_needs_both_unique_complete_routes(self):
         visible=stage("visible")
         self.assertEqual(len(D.exact_pair(visible,"visible",visible[-1])),2)

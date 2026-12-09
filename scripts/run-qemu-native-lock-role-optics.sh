@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU && $# == 3 ]] || exit 78
 plan="${MELANIA_LOCK_ROLE_VM_PLAN:-refusal}"
-[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]] || exit 78
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]] || exit 78
 guest="$(realpath "$1")"
 locker="$(realpath "$2")"
 report="$(realpath "$3")"
@@ -25,7 +25,7 @@ printf '%s  %s/%s\n' "$digest" "$base" "$name" > "$report/image.digest"
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/base.qcow2" guest.qcow2
 # The ordinary PAM lane also installs GCC and development headers in its
 # throwaway guest. First-boot cloud-init grows root in this sparse overlay.
-if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   qemu-img resize guest.qcow2 +3G
 fi
 install -m 0555 "$guest" melania-native
@@ -34,7 +34,7 @@ cat > guest.sh <<'GUEST'
 #!/bin/bash
 set -euo pipefail
 plan="$(cat /mnt/lock-proof/plan)"
-[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]
+[[ "$plan" == refusal || "$plan" == held || "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]
 exec > /dev/ttyS0 2>&1
 code=1
 stage=runtime_dir
@@ -131,7 +131,7 @@ for node in /sys/class/drm/card*; do
 done
 printf 'MELANIA_LOCK_ROLE_VM_VIRTIO_CARDS=%s\n' "${cards[*]}"
 ((${#cards[@]}==1))
-if [[ "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+if [[ "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   stage=virtual_secondary
   grep -Eq '(QEMU|Bochs)' /sys/class/dmi/id/{sys_vendor,product_name}
   first="/sys/class/drm/${cards[0]}-Virtual-1"
@@ -159,9 +159,9 @@ chvt 1
 [[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]]
 export XDG_RUNTIME_DIR=/run/melania-native-qemu
 unset DISPLAY WAYLAND_DISPLAY
-if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   stage=ordinary_pam
-  if [[ "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+  if [[ "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
     env MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST=YES_DISPOSABLE_QEMU \
       python3 /mnt/lock-proof/qemu-ordinary-lock-account.py "${cards[0]}"
     exit 1
@@ -283,7 +283,7 @@ code=0
 GUEST
 printf '%s\n' "$plan" > plan
 payload=(melania-native lock-wire-client guest.sh plan)
-if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   protocol="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
   wayland-scanner client-header "$protocol" xdg-shell-client-protocol.h
   wayland-scanner private-code "$protocol" xdg-shell-protocol.c
@@ -292,7 +292,7 @@ if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned ||
     $(pkg-config --libs cairo wayland-client) -o notes
   payload+=(notes)
 fi
-if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   cp "$root/qemu-ordinary-lock-account.py" "$root/../melania-native/auth/pam-verifier.c" .
   payload+=(qemu-ordinary-lock-account.py pam-verifier.c)
 fi
@@ -313,7 +313,7 @@ packages:
   - libwayland-client0
   - libwayland-server0
 SEED
-if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   cat >> user-data <<'SEED'
   - acl
   - gcc
@@ -321,7 +321,7 @@ if [[ "$plan" == auth || "$plan" == restore || "$plan" == restore-input || "$pla
   - libpam0g-dev
 SEED
 fi
-if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+if [[ "$plan" == restore || "$plan" == restore-input || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   cat >> user-data <<'SEED'
   - libcairo2
   - fonts-dejavu-core
@@ -348,7 +348,7 @@ cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
 : > "$report/serial.log"
 gpu=(-device "virtio-vga,id=lockgpu")
 observer="$root/observe-qemu-native-lock-role-optics.py"
-if [[ "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault ]]; then
+if [[ "$plan" == dual-held || "$plan" == dual-owned || "$plan" == dual-pam || "$plan" == dual-pam-replay || "$plan" == dual-pam-replay-fault || "$plan" == dual-pam-replay-input ]]; then
   # Match the verified two-scanout S3 machine; do not add a legacy VGA wrapper.
   gpu=(-vga none -device "virtio-gpu-pci,id=lockgpu,max_outputs=2")
   printf '%s\n' 'MELANIA_LOCK_ROLE_VM_HOST_DUAL_GPU=virtio-gpu-pci,max_outputs=2,-vga-none'

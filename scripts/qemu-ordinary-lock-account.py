@@ -46,7 +46,7 @@ def wait_for_socket(log):
 
 def verify_guest(card_name):
     if (os.getuid()!=0 or os.environ.get("MELANIA_QEMU_ORDINARY_LOCK_AUTH_GUEST")!=OPT
-            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay","dual-pam-replay-fault")
+            or (PAYLOAD/"plan").read_text().strip() not in ("auth","restore","restore-input","dual-pam","dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault")
             or Path("/sys/class/tty/tty0/active").read_text().strip()!="tty1"
             or not any(marker in (Path("/sys/class/dmi/id/sys_vendor").read_text()+
                                   Path("/sys/class/dmi/id/product_name").read_text())
@@ -68,8 +68,9 @@ def run(card_name):
     plan=(PAYLOAD/"plan").read_text().strip()
     restore=plan in ("restore","restore-input")
     scoped=plan=="restore-input"
-    dual=plan in ("dual-pam","dual-pam-replay","dual-pam-replay-fault")
-    replay=plan=="dual-pam-replay"
+    dual=plan in ("dual-pam","dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault")
+    replay=plan in ("dual-pam-replay","dual-pam-replay-input","dual-pam-replay-fault")
+    dual_scoped=plan=="dual-pam-replay-input"
     fault=plan=="dual-pam-replay-fault"
 
     if os.path.lexists(HELPER) or os.path.lexists(PROFILE):
@@ -120,7 +121,10 @@ def run(card_name):
                 os.chown(cache,account.pw_uid,account.pw_gid)
                 stdout,stderr=(receipt_dir/f"dual-notes-{i}.stdout",receipt_dir/f"dual-notes-{i}.stderr")
                 app_env=dict(base,XDG_CACHE_HOME=str(cache),MELANIA_QEMU_ORDINARY_NOTES_APP=OPT)
-                if replay:app_env["MELANIA_QEMU_ORDINARY_NOTES_APP_REPLAY"]=OPT
+                if replay and not fault:app_env["MELANIA_QEMU_ORDINARY_NOTES_APP_REPLAY"]=OPT
+                if dual_scoped:
+                    app_env["MELANIA_QEMU_ORDINARY_NOTES_APP_INPUT"]=OPT
+                    if i==1:app_env["MELANIA_QEMU_ORDINARY_NOTES_APP_INPUT_OBSERVER"]=OPT
                 with stdout.open("xb") as out, stderr.open("xb") as err:
                     app=sp.Popen([*launch,str(PAYLOAD/"notes"),str(notes_target),
                                   *(["secondary-qemu-optics"] if i==1 else [])],
@@ -159,8 +163,9 @@ def run(card_name):
                 server_env.update(MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL=OPT,
                                   MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_PAM=OPT,
                                   MELANIA_NATIVE_QEMU_ORDINARY_DUAL_NOTES_PIDS=",".join(str(app.pid) for app,_,_ in dual_notes))
-                if replay or fault:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY"]=OPT
+                if replay:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY"]=OPT
                 if fault:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_REPLAY_FAULT"]=OPT
+                if dual_scoped:server_env["MELANIA_NATIVE_QEMU_ORDINARY_LOCK_DUAL_SCOPED_INPUT"]=OPT
             if notes is not None:
                 server_env["MELANIA_NATIVE_QEMU_ORDINARY_NOTES_PID"]=str(notes.pid)
             if scoped:
@@ -255,7 +260,32 @@ def run(card_name):
                 time.sleep(.025)
             else:
                 raise RuntimeError("dual PAM Notes callback deadline elapsed")
-        if replay:
+        if dual_scoped:
+            revoked="MELANIA_NATIVE_ORDINARY_DUAL_SCOPED_TARGET_FOCUS_REVOKED=true"
+            end=time.monotonic()+32
+            while revoked not in log.read_text().splitlines():
+                if server.poll() is not None or time.monotonic()>=end:
+                    raise RuntimeError("dual scoped primary input did not reclose")
+                time.sleep(.025)
+            intended=exact+b"MELANIA_ORDINARY_NOTES_EXACT_FOCUS_CLICK_F9=1,2,2\n"
+            first,second=dual_notes
+            end=time.monotonic()+2
+            def read_exact(path,limit):
+                with path.open("rb") as file:
+                    return file.read(limit+1)
+            while time.monotonic()<end:
+                outcome=read_exact(first[1],len(intended))
+                if (first[0].poll() is not None or second[0].poll() is not None or
+                    read_exact(first[2],0) or read_exact(second[2],0) or
+                    read_exact(second[1],len(exact))!=exact or not intended.startswith(outcome)):
+                    raise RuntimeError("dual scoped input reached an unexpected original client")
+                if outcome==intended:
+                    print("MELANIA_LOCK_ROLE_VM_DUAL_SCOPED_ORIGINAL_HEAD0_ONLY=1,2,2",flush=True)
+                    break
+                time.sleep(.025)
+            else:
+                raise RuntimeError("missing exact original head zero USB receipt")
+        if replay and not fault:
             allow="MELANIA_NATIVE_ORDINARY_DUAL_RESTORE_ALLOW_EXACT_UNMAP=true"
             t=time.monotonic()+28
             while allow not in log.read_text().splitlines():
