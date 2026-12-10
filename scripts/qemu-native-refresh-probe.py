@@ -679,10 +679,12 @@ def validate_active_kept_serial(lines):
     a,adopted=one("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_ADOPTED=")
     f,scanout=one("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 ")
     k,ack=one("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=3 ")
+    p,console=one("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_CONSOLE_PAIR_RESTORED=")
     s,shutdown=one("MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=")
     e,closed=one("MELANIA_QEMU_ACTIVE_SELECTED_CLIENT_EXIT_AFTER_CONSOLE=")
     o,_=one("MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER=")
-    if (not v<t<r<a<f<k<s<e<o or (verified,adopted,ack,shutdown,closed)!=("true","true","generation=3","true","true") or
+    if (not v<t<r<a<f<k<p<s<e<o or
+        (verified,adopted,ack,console,shutdown,closed)!=("true","true","generation=3","true","true","true") or
         not re.fullmatch(r"[0-9]{1,20}",cookie) or int(cookie)<=2**32 or int(cookie)&0xffffffff!=1 or
         not re.fullmatch(r"[0-9]+",early) or not 0<=int(early)<17000 or
         not 49999<=int(qmatch[1])+int(early)<=52000):

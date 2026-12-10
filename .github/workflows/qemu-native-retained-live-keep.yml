@@ -22,8 +22,8 @@ jobs:
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = '1dc8816d71b941a7aa0bbd30fed450ca9fed135f'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = '4ef6a67d0bb055da4780387f5a2da32a7e4e8279'
+          test "$(git rev-parse HEAD^1)" = '9c03207b95459b8da8c9da856b54a9b59f1f7de9'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 'f679ec6eda1a62e7951a1c702d39cfc37f2cb39f'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_active_selected.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py

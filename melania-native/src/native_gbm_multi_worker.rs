@@ -1896,7 +1896,7 @@ fn run_active_multi_shm(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     // A session that runs display previews must preserve its console
     // cohort independently from the per-preview rollback snapshot.
-    let pinned_console=if preview_roundtrip {
+    let pinned_console=if preview_roundtrip || active_retained.is_some() {
         Some(crate::native_atomic_output_test::QemuPairedModeBaseline::pin(&card)?)
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
@@ -2092,6 +2092,7 @@ fn run_active_multi_shm(
     // Declared after current GBM/FB/Restore/renderer owners: if the
     // retained writer panics while armed, this runs before they unwind.
     let _post_ready_unwind_cage=post_ready_owner.map(|cage|cage.before_worker_cleanup());
+    let mut retained_refresh_adopted=false;
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
@@ -2417,6 +2418,7 @@ fn run_active_multi_shm(
                     let kept=crate::native_atomic_output_test::exercise_retained(
                         &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu),|selected,routes,timings|{
                             flips.adopt_retained_refresh(selected,routes,timings)?;
+                            retained_refresh_adopted=true;
                             Ok(())
                         })?;
                     // The original dispatcher must verify either the exact
@@ -2772,9 +2774,13 @@ fn run_active_multi_shm(
     if let Some(cage)=post_ready_owner{cage.terminate_if_unsettled();}
     // On a clean exit from the isolated preview session, return
     // both heads to the independently pinned console atomically.
-    // The usual non-preview path retains its existing per-CRTC rollback.
+    // Retained refresh Keep deliberately changed the legacy rollback
+    // mode. Restore the independently pinned console only after fencing
+    // the adopted dispatcher; never teach legacy Restore to accept drift.
+    // Other non-preview paths keep their per-CRTC rollback.
     let atomic=withdrawn_session.is_none() && pinned_console.is_some() &&
-        (work.is_ok() || adopted_session.is_some());
+        ((preview_roundtrip && (work.is_ok() || adopted_session.is_some())) ||
+         retained_refresh_adopted);
     let mut cleanup=None;
     let mut retain_owned_buffers=tagged_quarantined.get();
     if atomic {
@@ -2790,6 +2796,9 @@ fn run_active_multi_shm(
             pinned_console.as_ref().expect("checked console pin")
                 .restore_owned_cohort(&card,owned,&mut guard)?;
             println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ATOMIC_CONSOLE_RESTORE_CRTCS=2");
+            if retained_refresh_adopted {
+                println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_CONSOLE_PAIR_RESTORED=true");
+            }
             Ok(())
         })();
         if let Err(error)=settled {

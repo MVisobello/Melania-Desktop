@@ -81,15 +81,19 @@ class ActiveSelectedEvidence(unittest.TestCase):
             "MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY_VERIFIED=true",old[2],
             "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_REQUEST_MS=1011",
             "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_ADOPTED=true",
-            old[6],old[7],old[8],old[9],old[11],old[12],old[13]]
+            old[6],old[7],"MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_CONSOLE_PAIR_RESTORED=true",
+            old[8],old[9],old[11],old[12],old[13]]
         guest.validate_active_kept_serial(rows)
-        for index,bad in ((3,"49999"),(4,json.dumps(candidate)),(8,"false"),(13,"surface:19 output:7")):
+        for index,bad in ((3,"49999"),(4,json.dumps(candidate)),(8,"false"),(10,"false"),(14,"surface:19 output:7")):
             with self.subTest(index=index),self.assertRaises(ValueError):
                 copy_rows=rows.copy()
                 copy_rows[index]=copy_rows[index].split("=",1)[0]+"="+bad
                 guest.validate_active_kept_serial(copy_rows)
         with self.assertRaises(ValueError):
             guest.validate_active_kept_serial(rows+[old[4]])
+        for bad in (rows[:10]+rows[11:],rows[:9]+[rows[10],rows[9]]+rows[11:]):
+            with self.assertRaises(ValueError):
+                guest.validate_active_kept_serial(bad)
 
     def test_candidate_sampler_requires_isolated_explicit_scope(self):
         with mock.patch.dict(os.environ,{guest.DUAL_OPT_IN:"YES_DISPOSABLE_QEMU"},clear=True),              mock.patch.object(guest,"guest_connector") as query:
