@@ -356,6 +356,83 @@ pub fn verify_unchanged_scanout_epoch<M:PartialEq>(
     Ok(())
 }
 
+/// Read-only plan for an in-place refresh change. Pin the entire current
+/// scanout cohort, but propose a new raw mode for only the selected CRTC.
+/// This is not a DRM submission, completion receipt or lease grant.
+#[derive(Debug)]
+pub struct SelectedRefreshPlan<M> {
+    routes:NativeOutputTopology,
+    before:Vec<ActiveOutputTiming<M>>,
+    selected:usize,
+    candidate:M,
+}
+
+impl<M:Copy+PartialEq> SelectedRefreshPlan<M> {
+    pub fn from_observation(
+        routes:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+        connector:connector::Handle,candidate:M,
+        key:impl Fn(M)->Option<crate::outputs::ExactModeKey>,
+    )->Result<Self,String> {
+        // Validate both sizes, uniqueness and complete CRTC coverage before
+        // allocating or searching the bounded canonical snapshots.
+        verify_unchanged_scanout_epoch(routes,timings,routes,timings)?;
+        let route=routes.active.iter().find(|r|r.connector==connector)
+            .ok_or("refresh candidate selected an inactive connector")?;
+        let mut before=timings.to_vec();
+        before.sort_unstable_by_key(|t|u32::from(t.crtc));
+        let selected=before.iter().position(|t|t.crtc==route.crtc)
+            .ok_or("refresh candidate lacks its active CRTC")?;
+        let original=before[selected].mode;
+        let old=key(original).ok_or("refresh baseline mode lacks exact timing")?;
+        let new=key(candidate).ok_or("refresh candidate mode lacks exact timing")?;
+        if original==candidate || (old.width,old.height)!=(route.width,route.height) ||
+            (new.width,new.height)!=(old.width,old.height) ||
+            old.refresh_millihz==0 || new.refresh_millihz==0 ||
+            old.refresh_millihz==new.refresh_millihz {
+            return Err("candidate is not an exact same-extent refresh change".into());
+        }
+        let mut routes=routes.clone();
+        routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+        Ok(Self{routes,before,selected,candidate})
+    }
+
+    pub fn original(&self)->ActiveOutputTiming<M> { self.before[self.selected] }
+
+    pub fn candidate(&self)->ActiveOutputTiming<M> {
+        ActiveOutputTiming{mode:self.candidate,..self.original()}
+    }
+
+    pub fn verify_baseline(
+        &self,live:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+    )->Result<(),String> {
+        self.verify_observation(&self.before,live,timings)
+    }
+
+    /// Any topology, route, FB_ID, viewport or spectator timing drift is
+    /// rejected, even when the new dimensions/rate labels look identical.
+    /// The caller still needs its independently matched DRM event and
+    /// valid seat ownership before adopting this observation.
+    pub fn verify(
+        &self,live:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+    )->Result<(),String> {
+        let mut expected=self.before.clone();
+        expected[self.selected]=self.candidate();
+        self.verify_observation(&expected,live,timings)
+    }
+
+    fn verify_observation(
+        &self,expected:&[ActiveOutputTiming<M>],
+        live:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+    )->Result<(),String> {
+        verify_unchanged_scanout_epoch(live,timings,live,timings)?;
+        let mut live=live.clone();
+        live.active.sort_unstable_by_key(|r|u32::from(r.connector));
+        let mut observed=timings.to_vec();
+        observed.sort_unstable_by_key(|t|u32::from(t.crtc));
+        verify_unchanged_scanout_epoch(&self.routes,expected,&live,&observed)
+    }
+}
+
 /// Verify readback after one named connector disappears during a preview.
 /// Other connectors must retain their exact route, framebuffer, full timing
 /// and source viewport. This checks only observations, not the physical
@@ -573,6 +650,62 @@ mod tests {
         assert!(verify_unchanged_scanout_epoch(&routes,&timings,&routes,&foreign).is_err());
         assert!(verify_unchanged_scanout_epoch(&routes,&timings,&routes,&timings[..1]).is_err());
     }
+    #[test]
+    fn selected_refresh_plan_preserves_exact_three_head_cohort() {
+        let a=route(11,21,31,1280,800);
+        let b=route(12,22,32,1024,768);
+        let c=route(13,23,33,1920,1080);
+        let routes=NativeOutputTopology{active:vec![b,c,a]};
+        let mode=|(width,height,refresh_millihz,_):(u16,u16,u32,u16)|
+            Some(crate::outputs::ExactModeKey{width,height,refresh_millihz});
+        let a0=ActiveOutputTiming{crtc:a.crtc,mode:(1280,800,74994,19),position:(13,0)};
+        let b0=ActiveOutputTiming{crtc:b.crtc,mode:(1024,768,60004,21),position:(0,0)};
+        let c0=ActiveOutputTiming{crtc:c.crtc,mode:(1920,1080,59940,33),position:(41,32)};
+        let initial=[a0,c0,b0];
+        let b1=ActiveOutputTiming{mode:(1024,768,74993,23),..b0};
+        let plan=SelectedRefreshPlan::from_observation(&routes,&initial,b.connector,b1.mode,mode).unwrap();
+        assert_eq!(plan.original(),b0);
+        assert_eq!(plan.candidate(),b1);
+        let reordered=NativeOutputTopology{active:vec![a,b,c]};
+        assert!(plan.verify_baseline(&reordered,&[b0,a0,c0]).is_ok());
+        assert!(plan.verify(&reordered,&[b1,c0,a0]).is_ok());
+        assert!(plan.verify_baseline(&reordered,&[b1,a0,c0]).is_err());
+        assert!(plan.verify(&routes,&initial).is_err());
+        for malformed in [[a0,b1,b1],[a0,b1,ActiveOutputTiming{mode:(1920,1080,59940,34),..c0}],
+            [a0,ActiveOutputTiming{mode:(1024,768,74993,26),..b1},c0],
+            [a0,ActiveOutputTiming{position:(1,0),..b1},c0]] {
+            assert!(plan.verify(&reordered,&malformed).is_err());
+        }
+        let mut drift=reordered.clone();
+        drift.active[0].original_fb=control::from_u32(47).unwrap();
+        assert!(plan.verify(&drift,&[a0,b1,c0]).is_err());
+        drift=reordered.clone();
+        drift.active[1].original_encoder=control::from_u32(54).unwrap();
+        assert!(plan.verify(&drift,&[a0,b1,c0]).is_err());
+        drift.active.pop();
+        assert!(plan.verify(&drift,&[a0,b1]).is_err());
+        let rollback=SelectedRefreshPlan::from_observation(&reordered,&[a0,b1,c0],b.connector,b0.mode,mode).unwrap();
+        assert!(rollback.verify(&routes,&initial).is_ok());
+    }
+
+    #[test]
+    fn selected_refresh_plan_rejects_missing_and_non_refresh_modes() {
+        let a=route(11,21,31,1024,768);
+        let routes=NativeOutputTopology{active:vec![a]};
+        let original=ActiveOutputTiming{crtc:a.crtc,mode:(1024,768,60004,21),position:(0,0)};
+        let key=|(width,height,refresh_millihz,_):(u16,u16,u32,u16)|
+            Some(crate::outputs::ExactModeKey{width,height,refresh_millihz});
+        for invalid in [(1024,768,60004,21),(1024,768,60004,22),(1024,768,0,22),(1280,800,74993,23)] {
+            assert!(SelectedRefreshPlan::from_observation(&routes,&[original],a.connector,invalid,key).is_err());
+        }
+        let legitimate=(1024,768,74993,23);
+        assert!(SelectedRefreshPlan::from_observation(&routes,&[original],a.connector,legitimate,key).is_ok());
+        assert!(SelectedRefreshPlan::from_observation(&routes,&[],a.connector,legitimate,key).is_err());
+        let inactive=control::from_u32(51).unwrap();
+        assert!(SelectedRefreshPlan::from_observation(&routes,&[original],inactive,legitimate,key).is_err());
+        assert!(SelectedRefreshPlan::from_observation(&routes,&[original],a.connector,legitimate,|_|None).is_err());
+    }
+
     #[test]
     fn preview_hot_unplug_requires_same_surviving_connector_crtc_fb_and_timing() {
         let first=route(11,21,31,1920,1080);

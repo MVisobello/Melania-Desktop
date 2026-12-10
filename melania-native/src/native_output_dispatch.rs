@@ -523,6 +523,13 @@ impl MultiOutputScanoutEpoch {
     }
 }
 
+/// Frozen refresh plan from the currently idle presenter. This does not
+/// authorize a DRM commit and cannot be carried across an acquisition.
+pub struct PreparedSelectedRefresh {
+    epoch:MultiOutputScanoutEpoch,
+    scanout:crate::native_output_topology::SelectedRefreshPlan<drm::control::Mode>,
+}
+
 /// Independent real DRM page flips, one per output, on one borrowed card.
 /// No modesets, allocation or Wayland releases occur here. Construct ONLY
 /// after the outer libseat owner has acquired the device and allocated
@@ -700,6 +707,43 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
                 Err(format!("multi-output topology changed: {error}"))
             },
         }
+    }
+
+    /// Prepare a same-extent mode change while every existing route, front
+    /// and flip ledger is still owned and idle; no KMS writes or allocations
+    /// of new scanout buffers. The caller retains lease/event ownership.
+    pub fn prepare_selected_refresh(
+        &mut self,connector:connector::Handle,candidate:drm::control::Mode,
+    )->Result<PreparedSelectedRefresh,String> {
+        use crate::native_output_topology::{NativeOutputTopology,SelectedRefreshPlan};
+        if self.revoked || !self.pending_damage.is_empty() || !self.dirty_outputs().is_empty() ||
+            self.outputs.iter().any(|o|o.pending.is_some() || !o.buffers.contains(&o.front) ||
+                !self.router.ready_for_first_wake_flip(o.route.crtc)) {
+            return Err("cannot prepare refresh on a busy or foreign scanout".into());
+        }
+        if !self.verify_quiescent_topology()? {
+            return Err("refresh plan lost its idle scanout".into());
+        }
+        let routes=NativeOutputTopology{active:self.outputs.iter().map(|output|{
+            let mut route=output.route;
+            route.original_fb=output.front;
+            route
+        }).collect()};
+        let timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+        let scanout=SelectedRefreshPlan::from_observation(
+            &routes,&timings,connector,candidate,|mode|crate::outputs::exact_mode_key(&mode))?;
+        Ok(PreparedSelectedRefresh{epoch:self.epoch,scanout})
+    }
+
+    /// Recover the frozen observation only for this presenter's live epoch.
+    /// This does not re-check the seat/DRM lease or any operating-system event.
+    pub fn selected_refresh_observation<'plan>(
+        &self,prepared:&'plan PreparedSelectedRefresh,
+    )->Result<&'plan crate::native_output_topology::SelectedRefreshPlan<drm::control::Mode>,String>{
+        if self.presentation_epoch()!=Some(prepared.epoch) {
+            return Err("prepared refresh belongs to an expired scanout acquisition".into());
+        }
+        Ok(&prepared.scanout)
     }
 
     /// The output IDs requiring a new render, including newer damage on
