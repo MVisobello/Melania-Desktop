@@ -2040,6 +2040,15 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'unknown_display_selection_fixture_head'
   fi
   local -a server_environment=() client_environment=()
+  local active_selected="${MELANIA_QEMU_DUAL_REFRESH_ACTIVE_SELECTED:-}"
+  if [[ -n "$active_selected" ]]; then
+    [[ "$active_selected" == YES_DISPOSABLE_QEMU && "$inventory" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" == YES_DISPOSABLE_QEMU &&
+       -z "${MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE:-}" && -z "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" ]] ||
+      fatal 'invalid_explicit_active_selected_scope'
+    server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_RETAINED_RATE=YES_DISPOSABLE_QEMU)
+  fi
   local late_queue="${MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE:-}"
   if [[ -n "$late_queue" ]]; then
     [[ "$late_queue" == YES_DISPOSABLE_QEMU && "$inventory" == YES_DISPOSABLE_QEMU &&
@@ -2239,7 +2248,71 @@ run_native_xdg_multihead_shm_probe() (
       MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
       python3 /mnt/melania-native/qemu-native-refresh-probe.py "$inspect_mode" ||
         fatal 'dual_refresh_inventory_observer_failed'
-    if [[ "$late_queue" == YES_DISPOSABLE_QEMU ]]; then
+    if [[ "$active_selected" == YES_DISPOSABLE_QEMU ]]; then
+      local capture_gate="$dir/active-selected-captured"
+      MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+      MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
+      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
+      MELANIA_QEMU_ACTIVE_SELECTED_RATE_WIRE=YES_DISPOSABLE_QEMU \
+      MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE_GATE="$capture_gate" \
+        timeout --signal=TERM --kill-after=2s 82s "$client" > "$dir/client.log" 2>&1 &
+      client_pid=$!
+      wait_active_selected() {
+        local file="$1" marker="$2" seconds="$3"
+        local until=$((SECONDS + seconds)) status
+        while ((SECONDS < until)); do
+          if grep -Eq "$marker" "$file"; then return 0; fi
+          if ! kill -0 "$server_pid" 2>/dev/null; then
+            status=0
+            wait "$server_pid" || status=$?
+            server_pid=''
+            if [[ "$status" == 74 ]]; then
+              report 'MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=true'
+              exit 74
+            fi
+            fatal "active_selected_server_exited_before_required_marker_status_$status"
+          fi
+          kill -0 "$client_pid" 2>/dev/null || fatal 'active_selected_original_client_exited'
+          sleep .05
+        done
+        fatal "active_selected_missing_$file marker=$marker"
+      }
+      capture_active_selected() {
+        local rate="$1" raw
+        raw="$(MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+          MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU \
+          MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE=YES_DISPOSABLE_QEMU timeout 5s \
+          python3 /mnt/melania-native/qemu-native-refresh-probe.py --dual-secondary-active-rate "$rate")" ||
+          fatal "active_selected_independent_readback_missing_$rate"
+        report "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_$rate=$raw"
+      }
+      wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=74993 ' 18
+      capture_active_selected 74993
+      wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=true$' 61
+      wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=60004 ' 3
+      capture_active_selected 60004
+      printf 'restored-observed\n' >"$capture_gate"
+      wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=' 8
+      kill -0 "$client_pid" || fatal 'active_selected_client_not_alive_at_close'
+      kill -TERM "$server_pid" || fatal 'active_selected_failed_to_request_console_close'
+      local status=0
+      wait "$server_pid" || status=$?
+      server_pid=''
+      if [[ "$status" == 74 ]]; then
+        report 'MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=true'
+        exit 74
+      fi
+      [[ "$status" == 0 ]] &&
+        grep -Fqx 'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' "$dir/server.log" &&
+        grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
+        ! grep -Eq '^MELANIA_NATIVE_(CONTINUOUS_FRAME_SUBMITTED=4|WINDOW_REMOVED=|PERSISTENT_KMS_DRAIN_PENDING=)' "$dir/server.log" ||
+        fatal 'active_selected_console_shutdown_did_not_preserve_both_original_roles'
+      printf 'console-restored\n' >"$capture_gate.shutdown-ok"
+      wait "$client_pid" || fatal 'active_selected_original_client_close_failed'
+      client_pid=''
+      grep -Fqx 'MELANIA_QEMU_ACTIVE_SELECTED_CLIENT_EXIT_AFTER_CONSOLE=true' "$dir/client.log" ||
+        fatal 'active_selected_actual_client_exit_order_missing'
+    elif [[ "$late_queue" == YES_DISPOSABLE_QEMU ]]; then
       local late_gate="$dir/late-queue-sampled"
       MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
       MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
@@ -3039,7 +3112,8 @@ run_dual_output_probe() (
       "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'dual_output_guest_expected_one_head_baseline_missing'
   log="$(mktemp -t melania-dual-output-XXXXXX)"
-  trap 'if ((restored==0)) && [[ "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" != YES_DISPOSABLE_QEMU ]]; then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
+  trap 'if ((restored==0)) && [[ "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" != YES_DISPOSABLE_QEMU &&
+        "${MELANIA_QEMU_DUAL_REFRESH_ACTIVE_SELECTED:-}" != YES_DISPOSABLE_QEMU ]]; then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
   local edid="${MELANIA_QEMU_DUAL_REFRESH_EDID:-}"
   local offers="${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}"
   if [[ -n "$offers" ]]; then

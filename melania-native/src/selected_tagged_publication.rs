@@ -302,3 +302,6 @@ fn publish_verified_candidate_and_arm_policy(
 #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
 #[path="selected_tagged_publication/active_wire.rs"]
 mod active_wire;
+
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+pub(super) use active_wire::exercise_active_wire;

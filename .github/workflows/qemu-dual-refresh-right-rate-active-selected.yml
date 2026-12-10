@@ -1,0 +1,62 @@
+name: Isolated dual refresh late read-only queue with retained Wayland roles
+on:
+  push:
+    branches: ['probe/monitor/dual-refresh-right-rate-active-selected/first']
+    paths: ['.github/workflows/qemu-dual-refresh-right-rate-active-selected.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  two-crtcs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile real native DRM probe
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^1^{tree}')" = '5beaae73579b78c21c133337e1117ddcd02d1dea'
+          diff -u <(printf 'A\t.github/workflows/qemu-dual-refresh-right-rate-active-selected.yml\nM\tmelania-native/src/bin/qemu-continuous-two-windows.rs\nM\tmelania-native/src/selected_tagged_publication.rs\nM\tmelania-native/src/wayland_bridge.rs\nM\tscripts/melania-qemu-native-guest.sh\nM\tscripts/qemu-native-refresh-probe.py\nM\tscripts/run-qemu-direct-gpu-focused.sh\nA\ttests/test_qemu_native_active_selected.py\n') <(git diff --name-status HEAD^ HEAD)
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_active_selected.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_focused_signed_apt.py
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-system-gui qemu-utils cloud-image-utils genisoimage curl dbus-daemon libglib2.0-bin
+          cargo test -p melania-native --lib exact_virtual_startup_selects_only_unique_dmt_and_full_alternate | tee "$RUNNER_TEMP/exact-dmt.test"
+          grep -Fq "1 passed; 0 failed" "$RUNNER_TEMP/exact-dmt.test"
+          cargo test -p melania-native --lib r1_empty_queue_probe_refuses_readable_failed_and_interrupted_without_drain | tee "$RUNNER_TEMP/r1-empty.test"
+          grep -Fq "1 passed; 0 failed" "$RUNNER_TEMP/r1-empty.test"
+          cargo test -p melania-native --bin melania-native active_retained_launcher
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+      - name: Verify held original Wayland roles, both scanout fronts and console restore
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-dual-refresh-right-rate-active-selected
+          MELANIA_QEMU_FOCUSED_MODE: dual-refresh-right-rate-active-selected
+        run: |
+          set -euo pipefail
+          mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
+          git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
+          git rev-parse 'HEAD^{tree}' > "$MELANIA_QEMU_NATIVE_REPORT_DIR/source-tree.txt"
+          qemu-system-x86_64 --version > "$MELANIA_QEMU_NATIVE_REPORT_DIR/qemu-version.txt"
+          bash scripts/run-qemu-direct-gpu-focused.sh
+          test -s "$MELANIA_QEMU_NATIVE_REPORT_DIR/base-image.sha256"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-dual-refresh-right-rate-active-selected-evidence
+          path: reports/qemu-dual-refresh-right-rate-active-selected/
+          if-no-files-found: warn

@@ -8103,6 +8103,50 @@ fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
     (!state.qemu_x11_sleep_replay || state.qemu_x11_sleep_painted)
 }
 
+const ACTIVE_RETAINED_FLAGS:[&str;7]=[
+    "MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT",
+    "MELANIA_NATIVE_QEMU_RIGHT_RATE_R0",
+    "MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE",
+    "MELANIA_NATIVE_DIRECT_SHM_ONLY",
+];
+const ACTIVE_RETAINED_CONFLICTS:[&str;8]=[
+    "MELANIA_NATIVE_QEMU_LATE_QUEUE_READ_ONLY",
+    "MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT",
+    "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+    "MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT",
+];
+fn active_retained_display_profile(
+    requested:Option<&str>,isolated:bool,mut enabled:impl FnMut(&str)->bool,
+    mut present:impl FnMut(&str)->bool,
+)->Result<bool,&'static str>{
+    match requested {
+        None=>Ok(false),
+        Some("YES_DISPOSABLE_QEMU") if isolated && ACTIVE_RETAINED_FLAGS.into_iter().all(&mut enabled) &&
+            !ACTIVE_RETAINED_CONFLICTS.into_iter().any(&mut present)=>Ok(true),
+        _=>Err("active retained rate requires exact unrotated isolated two-head ownership and cannot share read-only/tagged lanes"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn active_retained_launcher_cannot_start_on_read_only_or_shared_scope(){
+    let request=Some("YES_DISPOSABLE_QEMU");
+    assert_eq!(active_retained_display_profile(None,true,|_|true,|_|true),Ok(false));
+    assert_eq!(active_retained_display_profile(request,true,|_|true,|_|false),Ok(true));
+    assert!(active_retained_display_profile(request,false,|_|true,|_|false).is_err());
+    assert!(active_retained_display_profile(request,true,|f|f!="MELANIA_NATIVE_QEMU_RIGHT_RATE_R0",|_|false).is_err());
+    for name in ACTIVE_RETAINED_CONFLICTS {
+        assert!(active_retained_display_profile(request,true,|_|true,|f|f==name).is_err());
+    }
+}
+
 pub fn run() -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
@@ -9044,6 +9088,20 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if multihead_shm && !xwayland_multihead=>true,
         _=>return Err("bound absolute input requires the isolated direct two-head SHM backend".into()),
     };
+    let active_retained_opt=std::env::var("MELANIA_NATIVE_QEMU_ACTIVE_RETAINED_RATE");
+    let active_retained=active_retained_display_profile(
+        match active_retained_opt.as_ref(){
+            Ok(value)=>Some(value.as_str()),Err(std::env::VarError::NotPresent)=>None,
+            Err(_)=>return Err("invalid tagged guest profile value".into()),
+        },
+        integrated_kms && multihead_shm && persistent_kms && !qemu_system_sleep && !xwayland_multihead &&
+            !bound_absolute && cfg!(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little")),
+        |key|std::env::var(key).as_deref()==Ok("YES_DISPOSABLE_QEMU"),
+        |key|std::env::var_os(key).is_some(),
+    )?;
+    #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+    let mut active_retained_controller=None;
+    let mut active_retained_settled=false;
     let (late_bridge,late_worker)=match std::env::var("MELANIA_NATIVE_QEMU_LATE_QUEUE_READ_ONLY").as_deref() {
         Err(std::env::VarError::NotPresent)=>(None,None),
         Ok("YES_DISPOSABLE_QEMU") if integrated_kms && multihead_shm &&
@@ -9145,9 +9203,20 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 multi_retire_rx=Some((original.clone(),rx));
                 Some(QemuSleepRestoreProof{original,receipt})
             } else {None};
+            #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+            let (post_ready_owner,active_worker)=if active_retained {
+                // One retained inventory fixed by the independent two-head
+                // readback. Any event invalidation revokes the seat token.
+                let mode_epoch=melania_native::native_mode_preview::ModePreviewEpoch{presentation:epoch,routing_revision:1};
+                let (controller,worker,cage)=melania_native::native_atomic_output_test::RetainedBridgeControl::new(mode_epoch)?;
+                active_retained_controller=Some(controller);
+                (Some(cage),Some(worker))
+            } else {(None,None)};
+            #[cfg(not(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little")))]
+            let (post_ready_owner,active_worker)=(None,None);
             let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute || qemu_x11_sleep_redraw,retirement,
                 qemu_dual_retained_sleep.then(||recovery.clone()),late_worker,
-                late_bridge.as_ref().map(|lane|lane.live.clone()),None,None,||{
+                late_bridge.as_ref().map(|lane|lane.live.clone()),post_ready_owner,active_worker,||{
                     events.dispatch(Some(Duration::from_millis(5)),&mut state)?;
                     if state.continuous_worker.is_some() || state.continuous_inflight.is_some() ||
                         !state.native_presentation_guard.accepts(epoch,state.lifecycle.seat_active()) {
@@ -10234,6 +10303,25 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             state.poll_continuous_kms()?;
         }
         display.flush_clients()?;
+        #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+        if let Some(controller)=active_retained_controller.as_mut().filter(|_|!active_retained_settled) {
+            if state.continuous_frame_count>2 {return Err("active retained mode missed the original ACK2".into());}
+            if state.continuous_frame_count==2 {
+                let owner=integrated_drm.as_ref().ok_or("active retained mode lost original seat owner")?;
+                selected_tagged_publication::exercise_active_wire(&mut state,&handle,owner,controller,|state|{
+                    events.dispatch(Some(Duration::from_millis(5)),state)?;
+                    verify_live_presentation(state,Some(owner))?;
+                    if !session.is_active() || state.persistent_stop_pending() {
+                        return Err("active retained mode aborted by seat loss or shutdown".into());
+                    }
+                    display.dispatch_clients(state)?;
+                    display.flush_clients()?;
+                    Ok(())
+                })?;
+                active_retained_settled=true;
+                println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=true");
+            }
+        }
         if let Some(lane)=late_bridge.as_ref().filter(|_|!late_queue_settled) {
             if state.continuous_frame_count>=2 {
                 selected_tagged_publication::exercise_late_bridge(&mut state,lane,|state|{
@@ -10465,6 +10553,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
     }
     if persistent_kms && shutdown_flag.load(Ordering::Relaxed) {
+        if active_retained && !active_retained_settled {
+            return Err("active retained probe stopped before exact rollback and original peer return".into());
+        }
         if state.prepared_vt.blocks_input() {
             return Err("prepared VT aborted before fresh verified scanout".into());
         }

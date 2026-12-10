@@ -8,6 +8,7 @@ import argparse
 import ctypes as C
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import sys
@@ -192,9 +193,12 @@ def select_right(modes, current, expected):
         raise ValueError("Virtual-2 74993 mHz label is ambiguous or has different raw clock/blanking")
     return dict(result=result, offered=by_rate)
 
-def scan_dual(edid=False, *, exact_active=False):
+def scan_dual(edid=False, *, exact_active=False, active_rate=60004):
     if os.environ.get(DUAL_OPT_IN) != "YES_DISPOSABLE_QEMU":
         raise ValueError("explicit stock dual-head inventory opt-in required")
+    if active_rate not in (60004,74993) or (active_rate!=60004 and (not exact_active or
+        os.environ.get("MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE")!="YES_DISPOSABLE_QEMU")):
+        raise ValueError("nonbaseline active rate requires explicit selected-retained capture scope")
     if exact_active and os.environ.get(OFFERS_OPT_IN)!="YES_DISPOSABLE_QEMU":
         raise ValueError("explicit kernel-offers active scope required")
     left, dev = guest_connector(1)
@@ -212,14 +216,14 @@ def scan_dual(edid=False, *, exact_active=False):
             rows=select_right(modes,current,timing(current))
             if exact_active:
                 validate_kernel_offers(rows["offered"],True)
-                if timing(current)!=60004:
-                    raise ValueError("actual right KMS startup is not the exact DMT origin")
+                if timing(current)!=active_rate:
+                    raise ValueError("actual right KMS rate is not the requested full timing")
             if rows["result"]!="eligible_exact_pair":
                 raise ValueError("QEMU right EDID did not produce both actual offered kernel mode rows")
             return rows
 
         def right_row():
-            return read(fd, right, 60004, output_number=2, select_rows=edid_rows if edid or exact_active else select_right)
+            return read(fd, right, active_rate, output_number=2, select_rows=edid_rows if edid or exact_active else select_right)
 
         # Interleave two independent snapshots across the same device.
         first = (left_row(), right_row())
@@ -557,6 +561,71 @@ def validate_late_queue_serial(lines):
         raise ValueError("late read-only evidence unexpectedly includes a tagged write")
 
 
+def validate_active_selected_serial(lines):
+    order=[]
+    def unique(prefix):
+        matches=[(i,line[len(prefix):]) for i,line in enumerate(lines) if line.startswith(prefix)]
+        if len(matches)!=1:
+            raise ValueError(f"active selected evidence missing or duplicated: {prefix}")
+        order.append(matches[0][0])
+        return matches[0][1]
+    candidate=json.loads(unique("MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_74993="))
+    restored=json.loads(unique("MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_60004="))
+    left,right=candidate["left"],candidate["right"]
+    if (candidate["device"]<=0 or candidate["device"]!=restored["device"] or left!=restored["left"] or
+        left["refresh_millihz"]!=74994 or right["refresh_millihz"]!=74993 or
+        restored["right"]["refresh_millihz"]!=60004 or
+        any(min(left[k],right[k])<=0 or left[k]==right[k] for k in ("connector","encoder","crtc","framebuffer"))):
+        raise ValueError("active selected stable spectator or exact held two rates missing")
+    if dict((k,v) for k,v in right.items() if k!="refresh_millihz")!=dict(
+        (k,v) for k,v in restored["right"].items() if k!="refresh_millihz"):
+        raise ValueError("active selected reverse changed right route or held framebuffer")
+    for result in (candidate,restored):
+        validate_kernel_offers({int(k):v for k,v in result["right"]["rows"]["offered"].items()},True)
+    pair="right:"+":".join(str(right[k]) for k in ("connector","crtc","framebuffer"))+" left:"+":".join(
+        str(left[k]) for k in ("connector","crtc","framebuffer"))
+    def tag(phase):
+        value=unique(f"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE={phase} {pair} cookie:")
+        if len(value)>20 or not value.isascii() or not value.isdecimal():
+            raise ValueError("active selected tagged completion cookie missing")
+        return int(value)
+    trial=tag("candidate")
+    raw=unique("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS=")
+    if not raw.isascii() or not raw.isdecimal() or not 50000<=int(raw)<52000:
+        raise ValueError("active selected genuine 50-second confirmation did not expire")
+    reverse=tag("restored")
+    if trial<=2**32 or trial&0xffffffff!=1 or reverse!=trial+1:
+        raise ValueError("active selected lacks distinct real tagged reverse completion")
+    if unique("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=")!="true":
+        raise ValueError("active selected original bridge return missing")
+    line=unique("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 ")
+    fresh=re.fullmatch(r"generation=3 connector=(\d+) crtc=(\d+) fb=(\d+)",line)
+    if not fresh or tuple(map(int,fresh.groups()[:2]))!=(right["connector"],right["crtc"]) or (
+        int(fresh.group(3)) in (0,left["framebuffer"],right["framebuffer"])):
+        raise ValueError("active selected fresh frame was not on the original right CRTC")
+    if unique("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=3 ")!="generation=3" or (
+        unique("MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=")!="true"):
+        raise ValueError("active selected fresh frame or real console stop absent")
+    def observed(cookie,rate):
+        raw=unique(f"MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE cookie={cookie} mode=1024x768 refresh_millihz={rate} ")
+        fields=re.fullmatch(r"right_proxy=(\d+) right_surface=(\d+)",raw)
+        if not fields or min(map(int,fields.groups()))<=0:
+            raise ValueError("active selected client scope did not report original real proxy/surface")
+        return fields.groups()
+    proxy,surface=observed(trial,74993)
+    if observed(reverse,60004)!=(proxy,surface) or unique(
+        "MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=")!=f"surface:{surface} output:{proxy}":
+        raise ValueError("active selected same-client/surface/output did not survive rollback")
+    if unique("MELANIA_QEMU_ACTIVE_SELECTED_CLIENT_EXIT_AFTER_CONSOLE=")!="true":
+        raise ValueError("active selected client did not deliberately close after console")
+    unique("MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER=")
+    forbidden=("MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=4","MELANIA_NATIVE_WINDOW_REMOVED=",
+               "MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=","MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=",
+               "MELANIA_NATIVE_QEMU_SELECTED_TAGGED_TERMINAL_DISPOSABLE=")
+    if order!=sorted(set(order)) or any(line.startswith(forbidden) for line in lines):
+        raise ValueError("active selected evidence has partial/terminal/wrong-order settlement")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action=parser.add_mutually_exclusive_group(required=True)
@@ -575,7 +644,27 @@ def main():
     action.add_argument("--kernel-offers-r1-read-only-serial", type=Path)
     action.add_argument("--kernel-offers-tagged-serial", type=Path)
     action.add_argument("--kernel-offers-late-queue-serial", type=Path)
+    action.add_argument("--dual-secondary-active-rate",type=int,choices=(60004,74993))
+    action.add_argument("--kernel-offers-active-selected-serial",type=Path)
     args = parser.parse_args()
+    if args.kernel_offers_active_selected_serial:
+        try:
+            lines=args.kernel_offers_active_selected_serial.read_text().splitlines()
+            validate_kernel_offers_serial(lines,exact_active=True,test_only=True,r1_read_only=True)
+            validate_active_selected_serial(lines)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
+            parser.exit(1,f"QEMU retained active selected-rate proof refused: {err}\n")
+        print("MELANIA_QEMU_ACTIVE_SELECTED_50S_REAL_RESTORATION_PROVEN=true")
+        return
+    if args.dual_secondary_active_rate:
+        try:
+            if os.environ.get("MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE")!="YES_DISPOSABLE_QEMU":
+                raise ValueError("active selected capture requires explicit isolated scope")
+            proof=scan_dual(exact_active=True,active_rate=args.dual_secondary_active_rate)
+        except (OSError,ValueError) as err:
+            parser.exit(1,f"QEMU retained active DRM capture refused: {err}\n")
+        print(json.dumps(proof,sort_keys=True))
+        return
     if args.kernel_offers_late_queue_serial:
         try:
             lines=args.kernel_offers_late_queue_serial.read_text().splitlines()
