@@ -1,6 +1,12 @@
 //! Private destructive-to-the-disposable-VM fixture only. No UI, clients,
 //! arbitrary property lists, legacy event reader, or fallback modeset.
 use super::*;
+use crate::{
+    native_mode_preview::ModePreviewEpoch,
+    native_selected_refresh_event::{ArmedSelectedRefreshEvent, MatchedSelectedRefreshEvent,
+        SelectedRefreshEventScope, SelectedRefreshLeg},
+};
+use std::num::NonZeroU64;
 use std::{io, mem, os::fd::AsRawFd, time::{Duration, Instant}};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,13 +62,19 @@ impl VerifiedTaggedModeCompletion {
 fn selected_tagged_commit(
     card:&DrmDeviceFd,selected:crtc::Handle,key:property::Handle,blob:u64,cookie:u64,
     attempted:&AtomicBool,mut guard:impl FnMut()->Result<(),String>,
-)->Result<VerifiedTaggedModeCompletion,Box<dyn Error>>{
-    let nonzero_cookie=std::num::NonZeroU64::new(cookie).ok_or("missing tagged cookie")?;
+    scope:Option<SelectedRefreshEventScope>,
+)->Result<(VerifiedTaggedModeCompletion,Option<MatchedSelectedRefreshEvent>),Box<dyn Error>>{
     if blob==0 || !poll_flags(card,0)?.is_empty() {
         return Err("tagged fixture event queue was not empty at submit".into());
     }
     guard()?;
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let armed=scope.map(|scope|ArmedSelectedRefreshEvent::new(
+        scope,selected,Instant::now(),Duration::from_secs(2))).transpose()?;
+    let nonzero_cookie=match &armed {
+        Some(armed)=>armed.cookie(),
+        None=>NonZeroU64::new(cookie).ok_or("missing tagged cookie")?,
+    };
     let object=[u32::from(selected)];
     let properties=[u32::from(key)];
     let counts=[1u32];
@@ -71,7 +83,7 @@ fn selected_tagged_commit(
         flags:(AtomicCommitFlags::ALLOW_MODESET|AtomicCommitFlags::PAGE_FLIP_EVENT|AtomicCommitFlags::NONBLOCK).bits(),
         count_objs:1,objs_ptr:object.as_ptr() as usize as u64,count_props_ptr:counts.as_ptr() as usize as u64,
         props_ptr:properties.as_ptr() as usize as u64,prop_values_ptr:values.as_ptr() as usize as u64,
-        reserved:0,user_data:cookie,
+        reserved:0,user_data:nonzero_cookie.get(),
     };
     // These fixed-size request arrays outlive the syscall's copy. No buffer
     // or kernel data are accessed out of bounds, and no retry can duplicate it.
@@ -95,16 +107,23 @@ fn selected_tagged_commit(
         // the worker owns the only event reader during its loan.
         let len=unsafe{libc::read(card.as_fd().as_raw_fd(),bytes.as_mut_ptr().cast(),bytes.len())};
         if len<0 {return Err(io::Error::last_os_error().into());}
-        if !exact_event(&bytes[..len as usize],u32::from(selected),cookie) ||
-            !poll_flags(card,0)?.is_empty() {
+        if !poll_flags(card,0)?.is_empty() {
             return Err("foreign, stale, coalesced or trailing DRM event".into());
         }
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         let verified=Instant::now();
         if verified>=deadline {return Err("tagged completion exceeded submit-relative bound".into());}
-        return Ok(VerifiedTaggedModeCompletion{crtc:selected,cookie:nonzero_cookie,
-            submitted:deadline-Duration::from_secs(2),verified});
+        let matched=if let Some(armed)=armed {
+            Some(armed.match_event(scope,verified,&bytes[..len as usize])?)
+        } else {
+            if !exact_event(&bytes[..len as usize],u32::from(selected),nonzero_cookie.get()) {
+                return Err("unmatched legacy tagged DRM event".into());
+            }
+            None
+        };
+        return Ok((VerifiedTaggedModeCompletion{crtc:selected,cookie:nonzero_cookie,
+            submitted:deadline-Duration::from_secs(2),verified},matched));
     }
 }
 
@@ -159,7 +178,7 @@ pub(super) struct KeptRefresh {
 pub(super) fn exercise(
     card:&DrmDeviceFd,attempted:&AtomicBool,guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    exercise_classified(card,attempted,guard,None,None).map(|_|())
+    exercise_classified(card,attempted,guard,None,None,None).map(|_|())
 }
 
 /// The callback is entered only after real tagged completion and full
@@ -168,7 +187,8 @@ pub(super) fn exercise(
 /// there is deliberately no best-effort detach, reverse or blob cleanup.
 pub(super) fn exercise_classified(
     card:&DrmDeviceFd,attempted:&AtomicBool,mut guard:impl FnMut()->Result<(),String>,
-    presenter:Option<&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>>,
+    mut presenter:Option<&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>>,
+    transaction:Option<(ModePreviewEpoch,NonZeroU64)>,
     mut settle:Option<&mut dyn FnMut(TaggedFronts,&mut dyn FnMut()->Result<(),String>)->Result<CandidateDisposition,Box<dyn Error>>>,
 )->Result<Option<KeptRefresh>,Box<dyn Error>>{
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
@@ -196,10 +216,10 @@ pub(super) fn exercise_classified(
     if crate::outputs::exact_mode_key(&left_mode).is_none_or(|key|(key.width,key.height,key.refresh_millihz)!=(1280,800,74994))
         || left.original_fb==right.original_fb {return Err("tagged diagnostic lost spectator or unique fronts".into());}
     let after=guardless_exact_r0_pair(card,right,before)?;
-    if settle.is_some()!=presenter.is_some() {
+    if settle.is_some()!=presenter.is_some() || transaction.is_some()!=presenter.is_some() {
         return Err("retained diagnostic requires the original presenter before submission".into());
     }
-    if let Some(presenter)=presenter {
+    if let Some(presenter)=presenter.as_deref_mut() {
         let prepared=presenter.prepare_selected_refresh(right.connector,after)?;
         presenter.test_prepared_selected_refresh(&prepared,&mut guard)?;
         println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_TEST_ONLY=true");
@@ -240,9 +260,21 @@ pub(super) fn exercise_classified(
         card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,
             selected_mode_id_r0_request(right.crtc,key,target))?;
         verify(expected_source,source,&mut guard)?;
-        let event=selected_tagged_commit(card,right.crtc,key,target,cookie,attempted,&mut guard)?;
+        let leg=match phase {TaggedPhase::Candidate=>SelectedRefreshLeg::Apply,TaggedPhase::Restored=>SelectedRefreshLeg::Restore};
+        let current_scope=||->Result<Option<SelectedRefreshEventScope>,Box<dyn Error>>{
+            let Some((preview,operation))=transaction else {return Ok(None);};
+            let scanout=presenter.as_deref().and_then(|owner|owner.presentation_epoch())
+                .ok_or("selected refresh presenter lost its scanout acquisition")?;
+            Ok(Some(SelectedRefreshEventScope{preview,scanout,operation,leg}))
+        };
+        let (event,matched)=selected_tagged_commit(card,right.crtc,key,target,cookie,attempted,&mut guard,current_scope()?)?;
         verify(expected_result,target,&mut guard)?;
         let label=match phase {TaggedPhase::Candidate=>"candidate",TaggedPhase::Restored=>"restored"};
+        let (_,cookie,_,_)=event.identity();
+        if let Some(matched)=matched {
+            matched.finish(current_scope()?,right.crtc,Instant::now())?;
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT={label} cookie:{cookie}");
+        }
         println!("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE={label} right:{}:{}:{} left:{}:{}:{} cookie:{cookie}",
             u32::from(right.connector),u32::from(right.crtc),u32::from(right.original_fb),
             u32::from(left.connector),u32::from(left.crtc),u32::from(left.original_fb));

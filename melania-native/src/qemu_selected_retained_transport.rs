@@ -238,7 +238,7 @@ pub(crate) fn exercise_retained(
     let result=qemu_selected_rate_tagged::exercise_classified(card,&attempted,||{
         owner.verify_live()?;
         guard()
-    },Some(&mut *presenter),Some(&mut |fronts,guard|{
+    },Some(&mut *presenter),Some((lane.scope.epoch,lane.scope.queue)),Some(&mut |fronts,guard|{
         let (_crtc,cookie,submitted,event_time)=fronts.event.identity();
         let phase=fronts.phase;
         let leg=Leg{scope:lane.scope,cookie};

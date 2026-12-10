@@ -1,7 +1,7 @@
-name: GTK original presenter verifies refresh before submit
+name: GTK mode event belongs to the original presenter and phase
 on:
   push:
-    branches: ['probe/monitor/native-retained-gtk-owner/r1']
+    branches: ['probe/monitor/native-retained-gtk-scope/r1']
     paths: ['.github/workflows/qemu-native-retained-gtk-keep.yml']
 permissions:
   contents: read
@@ -23,20 +23,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD~4)" = 'ec7f77f4fd493ede35a0dcc82743b88b406e9b19'
-          test "$(git rev-parse 'HEAD~4^{tree}')" = 'b4476b3a2e177600fd5c05c8cf5c1ff5d715d23c'
-          test "$(git rev-parse HEAD~2)" = 'f1bb4bac497260eff04f6febdbb91f9cdc6c7ee6'
-          test "$(git rev-parse 'HEAD~2^{tree}')" = '21a5faf8621f6c1a35103c7abad7d9a55d1e73b0'
-          test "$(git rev-parse HEAD~3)" = '47c1da4edd07afa1a8a8d0d7858230befcdeda7a'
-          test "$(git rev-parse HEAD^1)" = 'd263032b4a32a89c021e1037c1571ab1b2ff0194'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = '38cfd171124c4d5dc788b2489103b890063a4ed9'
+          test "$(git rev-parse HEAD~5)" = 'ec7f77f4fd493ede35a0dcc82743b88b406e9b19'
+          test "$(git rev-parse 'HEAD~5^{tree}')" = 'b4476b3a2e177600fd5c05c8cf5c1ff5d715d23c'
+          test "$(git rev-parse HEAD~3)" = 'f1bb4bac497260eff04f6febdbb91f9cdc6c7ee6'
+          test "$(git rev-parse 'HEAD~3^{tree}')" = '21a5faf8621f6c1a35103c7abad7d9a55d1e73b0'
+          test "$(git rev-parse HEAD~4)" = '47c1da4edd07afa1a8a8d0d7858230befcdeda7a'
+          test "$(git rev-parse HEAD~2)" = 'd263032b4a32a89c021e1037c1571ab1b2ff0194'
+          test "$(git rev-parse 'HEAD~2^{tree}')" = '38cfd171124c4d5dc788b2489103b890063a4ed9'
+          test "$(git rev-parse HEAD^1)" = '1ddb73f6d52f59a2ff210b12bca202021f27c769'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = '908ddf63a8eedc48f8ca1b6950c83925329ac695'
+          cargo test -p melania-native --lib native_selected_refresh_event::tests
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_active_selected.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
@@ -84,6 +87,10 @@ jobs:
             /^MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=candidate / { presented=NR; m++ }
             END { exit !(n==1 && p==1 && m==1 && test_only<owner && owner<presented) }
           ' "$proof"
+          test "$(grep -Fxc 'MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT=candidate cookie:9223372036854775809' "$proof")" = 1
+          if [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
+            test "$(grep -Fxc 'MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT=restored cookie:9223372036854775810' "$proof")" = 1
+          fi
           if [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
             test "$(grep -Fxc 'MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_COHORT_ADOPTED=true' "$proof")" = 1
           elif grep -Fqx 'MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_COHORT_ADOPTED=true' "$proof"; then

@@ -21,6 +21,24 @@ def row(clock, hstart, hend, htotal, vstart, vend, vtotal):
     return result
 
 
+class ScopedRefreshEvent(unittest.TestCase):
+    def test_scoped_candidate_and_restore_require_their_exact_marker_order(self):
+        scoped = "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT="
+        tag = "MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE="
+        a, b = 2**63 + 1, 2**63 + 2
+        apply = scoped + f"candidate cookie:{a}"
+        restore = scoped + f"restored cookie:{b}"
+        lines = [apply, tag+"candidate right:1:2:3", restore, tag+"restored right:1:2:3"]
+        self.assertTrue(probe.validate_active_cookie(lines, "candidate", a))
+        self.assertTrue(probe.validate_active_cookie(lines, "restored", b))
+        self.assertFalse(probe.validate_active_cookie(lines, "restored", a))
+        for malformed in (lines[1:], [lines[1],apply,*lines[2:]], [apply,*lines],
+                          [*lines,scoped+f"other cookie:{b}"]):
+            self.assertFalse(probe.validate_active_cookie(malformed, "candidate", a))
+        self.assertFalse(probe.validate_active_cookie([lines[1]], "candidate", a))
+        self.assertTrue(probe.validate_active_cookie([lines[1]], "candidate", (45 << 32) + 1))
+
+
 class RefreshObservation(unittest.TestCase):
     def setUp(self):
         # QEMU preferred numerical timing and VESA established DMT timing.

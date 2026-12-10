@@ -612,7 +612,8 @@ def validate_active_selected_serial(lines,manual=False):
             any(line.startswith((early,request)) for line in lines)):
             raise ValueError("active selected genuine 50-second confirmation did not expire")
     reverse=tag("restored")
-    if trial<=2**32 or trial&0xffffffff!=1 or reverse!=trial+1:
+    if (not validate_active_cookie(lines,"candidate",trial) or
+        not validate_active_cookie(lines,"restored",reverse) or reverse!=trial+1):
         raise ValueError("active selected lacks distinct real tagged reverse completion")
     if unique("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=")!="true":
         raise ValueError("active selected original bridge return missing")
@@ -642,6 +643,25 @@ def validate_active_selected_serial(lines,manual=False):
                "MELANIA_NATIVE_QEMU_SELECTED_TAGGED_TERMINAL_DISPOSABLE=")
     if order!=sorted(set(order)) or any(line.startswith(forbidden) for line in lines):
         raise ValueError("active selected evidence has partial/terminal/wrong-order settlement")
+
+
+def validate_active_cookie(lines, phase, cookie):
+    """Retained scope uses a private high-bit tag; old evidence remains exact."""
+    scoped = "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT="
+    scoped_records = [line for line in lines if line.startswith(scoped)]
+    if not scoped_records:
+        first = cookie if phase == "candidate" else cookie - 1
+        return 2**32 < first < 2**63 and first & 0xffffffff == 1
+    expected = 2**63 + (1 if phase == "candidate" else 2)
+    prefix = scoped + phase + " "
+    marker = prefix + f"cookie:{cookie}"
+    actual = [i for i, line in enumerate(lines) if line.startswith(prefix)]
+    tagged = [i for i, line in enumerate(lines)
+              if line.startswith("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=" + phase + " ")]
+    allowed = {scoped + f"candidate cookie:{2**63+1}", scoped + f"restored cookie:{2**63+2}"}
+    return (len(scoped_records) == len(set(scoped_records)) and set(scoped_records) <= allowed and
+            cookie == expected and len(actual) == len(tagged) == 1 and
+            lines[actual[0]] == marker and actual[0] < tagged[0])
 
 
 def validate_active_kept_serial(lines):
@@ -685,7 +705,7 @@ def validate_active_kept_serial(lines):
     o,_=one("MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER=")
     if (not v<t<r<a<f<k<p<s<e<o or
         (verified,adopted,ack,console,shutdown,closed)!=("true","true","generation=3","true","true","true") or
-        not re.fullmatch(r"[0-9]{1,20}",cookie) or int(cookie)<=2**32 or int(cookie)&0xffffffff!=1 or
+        not re.fullmatch(r"[0-9]{1,20}",cookie) or not validate_active_cookie(lines,"candidate",int(cookie)) or
         not re.fullmatch(r"[0-9]+",early) or not 0<=int(early)<17000 or
         not 49999<=int(qmatch[1])+int(early)<=52000):
         raise ValueError("kept refresh did not adopt the exact published candidate before KMS paint")
@@ -701,7 +721,7 @@ def validate_active_kept_serial(lines):
         "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_MANUAL_RESTORE_MS=","MELANIA_NATIVE_WINDOW_REMOVED=",
         "MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=","MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=",
         "MELANIA_NATIVE_QEMU_SELECTED_TAGGED_TERMINAL_DISPOSABLE=","MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=4")
-    if any(line.startswith(forbidden) for line in lines):
+    if any(line.startswith(forbidden+("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT=restored ",)) for line in lines):
         raise ValueError("kept refresh reversed or entered an unverified terminal state")
 
 

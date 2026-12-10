@@ -77,6 +77,7 @@ pub(crate) mod native_display_catalog;
 pub mod native_atomic_output_test;
 pub mod native_kms_scanout;
 pub mod native_drm_flip;
+mod native_selected_refresh_event;
 pub mod native_output_topology;
 pub mod native_absolute_output;
 pub mod native_output_probe_plan;
