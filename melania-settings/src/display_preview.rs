@@ -73,14 +73,19 @@ pub fn append_mode_preview(page:&GtkBox) {
     append_mode_preview_with(page,path,true,display_mode::request);
 }
 
-/// Disposable-only fixture: share the real banner and wire client, but
-/// do not offer Keep on the isolated backend that cannot yet adopt it.
+/// Share the real banner and wire client with a disposable, exact-generation
+/// fixture. Never offer Keep on the isolated Revert-only backend.
 #[cfg(test)]
-pub(crate) fn append_revert_only_mode_preview_fixture(page:&GtkBox,path:PathBuf,
-    accepted:std::sync::Arc<std::sync::atomic::AtomicBool>){
-    append_mode_preview_with(page,path,false,move |path,command|{
+pub(crate) fn append_decision_mode_preview_fixture(page:&GtkBox,path:PathBuf,
+    expected:ModeCommand,accepted:std::sync::Arc<std::sync::atomic::AtomicBool>){
+    let can_keep=match expected {
+        ModeCommand::Keep(1)=>true,
+        ModeCommand::Revert(1)=>false,
+        _=>panic!("only the first exact retained decision may be observed"),
+    };
+    append_mode_preview_with(page,path,can_keep,move |path,command|{
         let reply=display_mode::request(path,command)?;
-        if command==ModeCommand::Revert(1) && reply==ModeReply::Accepted {
+        if command==expected && reply==ModeReply::Accepted {
             accepted.store(true,std::sync::atomic::Ordering::Release);
         }
         Ok(reply)

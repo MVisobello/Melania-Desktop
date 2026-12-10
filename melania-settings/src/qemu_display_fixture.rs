@@ -396,8 +396,8 @@ fn gtk_settings_keeps_live_native_display() {
     window.close();
 }
 
-/// Exercise the real picker, optionally using the real Revert banner once
-/// the host-independent DRM reader has verified the candidate.
+/// Exercise the real picker, optionally using a real confirmation button
+/// once an independent DRM reader has verified the candidate.
 #[test]
 #[ignore = "requires Xvfb and the retained refresh QEMU catalogue"]
 fn gtk_settings_requests_exact_same_size_refresh() {
@@ -418,9 +418,16 @@ fn gtk_settings_requests_exact_same_size_refresh() {
     window.set_child(Some(&page));
     super::display_catalog::append_native_modes(&page);
     let revert_gate=std::env::var_os("MELANIA_QEMU_GTK_RETAINED_REFRESH_REVERT_GATE").map(PathBuf::from);
+    let keep_gate=std::env::var_os("MELANIA_QEMU_GTK_RETAINED_REFRESH_KEEP_GATE").map(PathBuf::from);
+    let decision=match (revert_gate,keep_gate) {
+        (None,None)=>None,
+        (Some(gate),None)=>Some((gate,ModeCommand::Revert(1),"REVERT")),
+        (None,Some(gate))=>Some((gate,ModeCommand::Keep(1),"KEEP")),
+        (Some(_),Some(_))=>panic!("retained confirmation fixtures must be exclusive"),
+    };
     let accepted=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if revert_gate.is_some() {
-        super::display_preview::append_revert_only_mode_preview_fixture(&page,path.clone(),accepted.clone());
+    if let Some((_,command,_))=&decision {
+        super::display_preview::append_decision_mode_preview_fixture(&page,path.clone(),*command,accepted.clone());
     }
     window.present();
     let root=page.upcast::<Widget>();
@@ -454,23 +461,25 @@ fn gtk_settings_requests_exact_same_size_refresh() {
         label.text().as_str()=="Richiesta inviata. Attendi la conferma sullo schermo.").is_some());
     assert!(!apply.is_sensitive(),"a queued request must not be submitted twice");
     println!("MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true");
-    if let Some(gate)=revert_gate {
+    if let Some((gate,command,tag))=decision {
         let revert=find::<Button>(&root,&|b|b.label().as_deref()==Some("Ripristina")).unwrap();
         let keep=find::<Button>(&root,&|b|b.label().as_deref()==Some("Mantieni")).unwrap();
-        assert!(!keep.is_visible());
-        spin("the actual Revert banner and independent candidate sample are ready",||
-            revert.is_mapped() && revert.is_sensitive() &&
+        let keeping=command==ModeCommand::Keep(1);
+        assert_eq!(keep.is_visible(),keeping);
+        let button=if keeping {&keep} else {&revert};
+        spin("the actual confirmation banner and independent candidate sample are ready",||
+            button.is_mapped() && button.is_sensitive() &&
             std::fs::read(&gate).is_ok_and(|contents|contents==b"candidate-observed\n"));
         let ModeReply::Preview{generation:1,remaining_ms}=request(&path,ModeCommand::Status).unwrap()
             else {panic!("missing live retained confirmation generation");};
         assert!((35000..=50000).contains(&remaining_ms));
-        assert!(!keep.is_mapped() && !keep.is_sensitive());
-        println!("MELANIA_QEMU_GTK_RETAINED_REVERT_CLICK=true");
-        revert.emit_clicked();
-        spin("the compositor accepted the actual Revert widget request",||
-            accepted.load(std::sync::atomic::Ordering::Acquire) && !revert.is_mapped());
-        println!("MELANIA_QEMU_GTK_RETAINED_REVERT_ACK=true");
-        println!("MELANIA_QEMU_ACTIVE_SETTINGS_REVERT_QUEUED=generation:1 remaining_ms:{remaining_ms}");
+        if !keeping {assert!(!keep.is_mapped() && !keep.is_sensitive());}
+        println!("MELANIA_QEMU_GTK_RETAINED_{tag}_CLICK=true");
+        button.emit_clicked();
+        spin("the compositor accepted the actual widget request and closed the banner",||
+            accepted.load(std::sync::atomic::Ordering::Acquire) && !button.is_mapped());
+        println!("MELANIA_QEMU_GTK_RETAINED_{tag}_ACK=true");
+        println!("MELANIA_QEMU_ACTIVE_SETTINGS_{tag}_QUEUED=generation:1 remaining_ms:{remaining_ms}");
     }
     window.close();
 }

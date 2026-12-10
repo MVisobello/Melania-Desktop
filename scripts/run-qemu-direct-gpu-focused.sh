@@ -329,6 +329,7 @@ if [[ "$dual_refresh_inventory" == 1 ]]; then
               YES_DISPOSABLE_QEMU_REVERT) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_REVERT ' ;;
               YES_DISPOSABLE_QEMU_KEEP) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_KEEP ' ;;
               YES_DISPOSABLE_QEMU_GTK_REVERT) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_GTK_REVERT ' ;;
+              YES_DISPOSABLE_QEMU_GTK_KEEP) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_GTK_KEEP ' ;;
               *) exit 78 ;;
             esac
           fi
@@ -375,7 +376,7 @@ if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --nati
   bootstrap_packages+=(xwayland libgtk-4-1)
 fi
 if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only)
-      || ( "${dual_refresh_active_selected:-0}" == 1 && ( "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_REVERT ) ) ]]; then
+      || ( "${dual_refresh_active_selected:-0}" == 1 && ( "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_REVERT || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_KEEP ) ) ]]; then
   gtk_display="$root/target/debug/melania-gtk-display-fixture"
   [[ -x "$gtk_display" ]] || { echo 'Build the real GTK Settings test harness first' >&2; exit 78; }
   payload+=("melania-gtk-display-fixture=$gtk_display")
@@ -578,13 +579,14 @@ if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
     active_oracle=--kernel-offers-active-selected-serial
     if [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_REVERT || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
       active_oracle=--kernel-offers-active-manual-serial
-    elif [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+    elif [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_KEEP || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
       active_oracle=--kernel-offers-active-kept-serial
     fi
     python3 "$root/scripts/qemu-native-refresh-probe.py" "$active_oracle" "$normalized"
     if [[ -n "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" ]]; then
       if [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK ||
-            "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
+            "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_REVERT ||
+            "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
         awk '
           /^MELANIA_QEMU_GTK_RETAINED_REFRESH_READY=true$/ {ready=NR; n++}
           /^MELANIA_QEMU_GTK_RETAINED_REFRESH_CLICK width=1024 height=768 from=60004 to=74993$/ {click=NR; m++}
@@ -597,6 +599,15 @@ if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
             /^MELANIA_QEMU_GTK_RETAINED_REVERT_CLICK=true$/ {click=NR; m++}
             /^MELANIA_QEMU_GTK_RETAINED_REVERT_ACK=true$/ {ack=NR; q++}
             END {exit !(n==1 && m==1 && q==1 && apply<click && click<ack)}
+          ' "$normalized"
+        elif [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
+          awk '
+            /^MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_74993=/ {candidate=NR; n++}
+            /^MELANIA_QEMU_GTK_RETAINED_KEEP_CLICK=true$/ {click=NR; m++}
+            /^MELANIA_QEMU_GTK_RETAINED_KEEP_ACK=true$/ {ack=NR; q++}
+            /^MELANIA_QEMU_ACTIVE_SETTINGS_KEEP_QUEUED=generation:1 remaining_ms:[0-9]+$/ {queued=NR; r++}
+            /^MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_KEPT_HELD=/ {held=NR; s++}
+            END {exit !(n==1 && m==1 && q==1 && r==1 && s==1 && candidate<click && click<ack && ack<queued && queued<held)}
           ' "$normalized"
         fi
       else

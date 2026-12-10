@@ -2116,17 +2116,18 @@ run_native_xdg_multihead_shm_probe() (
       fatal 'invalid_explicit_active_selected_scope'
     server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_RETAINED_RATE=YES_DISPOSABLE_QEMU)
   fi
-  local settings_try="${MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY:-}"
+  local settings_try="${MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY:-}" keep_selected=0
   if [[ -n "$settings_try" ]]; then
     [[ ( "$settings_try" == YES_DISPOSABLE_QEMU || "$settings_try" == YES_DISPOSABLE_QEMU_GTK ||
          "$settings_try" == YES_DISPOSABLE_QEMU_REVERT || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ||
-         "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ) &&
+         "$settings_try" == YES_DISPOSABLE_QEMU_KEEP || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_KEEP ) &&
        "$active_selected" == YES_DISPOSABLE_QEMU ]] ||
       fatal 'retained_settings_requires_exact_active_selected_scope'
     server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY=YES_DISPOSABLE_QEMU)
     if [[ "$settings_try" == YES_DISPOSABLE_QEMU_REVERT || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
       server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_REVERT=YES_DISPOSABLE_QEMU)
-    elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+    elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
+      keep_selected=1
       server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_KEEP=YES_DISPOSABLE_QEMU)
     fi
   fi
@@ -2355,22 +2356,28 @@ run_native_xdg_multihead_shm_probe() (
         fatal 'active_selected_normal_spare_scope_missing'
       local capture_gate="$dir/active-selected-captured"
       local -a keep_client=()
-      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+      if [[ "$keep_selected" == 1 ]]; then
         keep_client+=(MELANIA_QEMU_ACTIVE_SELECTED_RATE_KEEP=YES_DISPOSABLE_QEMU)
       fi
-      local gtk_revert_gate=''
-      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
-        local -a revert_gui_env=()
+      local gtk_decision_gate='' gtk_decision_tag=''
+      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ||
+            "$settings_try" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
+        local -a decision_gui_env=()
         if [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
-          gtk_revert_gate="$dir/gtk-revert-candidate"
-          revert_gui_env+=(MELANIA_QEMU_GTK_RETAINED_REFRESH_REVERT_GATE="$gtk_revert_gate")
+          gtk_decision_tag=REVERT
+        elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
+          gtk_decision_tag=KEEP
+        fi
+        if [[ -n "$gtk_decision_tag" ]]; then
+          gtk_decision_gate="$dir/gtk-${gtk_decision_tag,,}-candidate"
+          decision_gui_env+=("MELANIA_QEMU_GTK_RETAINED_REFRESH_${gtk_decision_tag}_GATE=$gtk_decision_gate")
         fi
         local gtk_binary=/mnt/melania-native/melania-gtk-display-fixture
         local endpoint="$XDG_RUNTIME_DIR/melania-$server_pid-display-preview.sock"
         [[ -x "$gtk_binary" && ! -e "$endpoint" ]] || fatal 'retained_settings_gtk_startup_scope_invalid'
         MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_RETAINED_REFRESH=YES_DISPOSABLE_QEMU \
           GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
-          env "${revert_gui_env[@]}" timeout --signal=TERM --kill-after=3s 30s xvfb-run -a "$gtk_binary" \
+          env "${decision_gui_env[@]}" timeout --signal=TERM --kill-after=3s 30s xvfb-run -a "$gtk_binary" \
           --ignored --exact qemu_display_fixture::gtk_settings_requests_exact_same_size_refresh --nocapture \
           > "$dir/retained-settings-gtk.log" 2>&1 &
         control_pid=$!
@@ -2436,7 +2443,7 @@ run_native_xdg_multihead_shm_probe() (
         [[ "$gtk_rc" == 0 ]] &&
           [[ "$(grep -Fxc 'MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true' "$dir/retained-settings-gtk.log")" == 1 ]] ||
           fatal 'retained_settings_gtk_apply_failed'
-      elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
+      elif [[ -n "$gtk_decision_tag" ]]; then
         wait_active_selected "$dir/retained-settings-gtk.log" '^MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true$' 12
       fi
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=74993 ' 18
@@ -2453,20 +2460,20 @@ run_native_xdg_multihead_shm_probe() (
           python3 /mnt/melania-native/qemu-native-refresh-probe.py --retained-settings-refresh-keep "$settings_socket")" ||
           fatal 'retained_settings_keep_request_failed'
         report "$keep_receipt"
-      elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
+      elif [[ -n "$gtk_decision_tag" ]]; then
         local gtk_stage gtk_rc=0
-        gtk_stage="$(mktemp "$dir/.gtk-revert-candidate.XXXXXX")" || fatal 'gtk_revert_capture_stage_failed'
+        gtk_stage="$(mktemp "$dir/.gtk-decision-candidate.XXXXXX")" || fatal 'gtk_decision_capture_stage_failed'
         printf 'candidate-observed\n' >"$gtk_stage" &&
-          mv -T -- "$gtk_stage" "$gtk_revert_gate" || fatal 'gtk_revert_capture_receipt_failed'
+          mv -T -- "$gtk_stage" "$gtk_decision_gate" || fatal 'gtk_decision_capture_receipt_failed'
         wait "$control_pid" || gtk_rc=$?
         control_pid=''
         cat "$dir/retained-settings-gtk.log"
         [[ "$gtk_rc" == 0 ]] &&
-          [[ "$(grep -Fxc 'MELANIA_QEMU_GTK_RETAINED_REVERT_ACK=true' "$dir/retained-settings-gtk.log")" == 1 ]] ||
-          fatal 'retained_settings_gtk_revert_failed'
+          [[ "$(grep -Fxc "MELANIA_QEMU_GTK_RETAINED_${gtk_decision_tag}_ACK=true" "$dir/retained-settings-gtk.log")" == 1 ]] ||
+          fatal "retained_settings_gtk_${gtk_decision_tag,,}_failed"
       fi
       local held_proof='restored-observed'
-      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+      if [[ "$keep_selected" == 1 ]]; then
         wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_ADOPTED=true$' 12
         capture_active_selected 74993 KEPT_HELD
         held_proof='kept-observed'
@@ -2484,7 +2491,7 @@ run_native_xdg_multihead_shm_probe() (
         mv -T -- "$capture_stage" "$capture_gate" ||
         fatal 'active_selected_capture_receipt_publish_failed'
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=' 8
-      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+      if [[ "$keep_selected" == 1 ]]; then
         # The guest reader waits independently, after the candidate was
         # announced and accepted. It does not own the policy deadline.
         local held_ms
