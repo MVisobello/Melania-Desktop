@@ -234,7 +234,12 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
       parked_option=()
       [[ "$dual_parked" == no ]] || parked_option+=(--parked-readonly)
       if [[ "$private_wire" == yes ]]; then
-        parked_option+=(--private-lock-wire)
+        echo_profile="$payload/login-private-wire-optical-echo-profile"
+        if [[ -e "$echo_profile" || -L "$echo_profile" ]]; then
+          parked_option+=(--private-lock-wire-optical-echo)
+        else
+          parked_option+=(--private-lock-wire)
+        fi
       elif [[ "$dual_tagged" == yes ]]; then
         parked_option+=(--tagged-operation)
       fi

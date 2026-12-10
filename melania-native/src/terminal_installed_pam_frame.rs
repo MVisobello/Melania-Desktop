@@ -2,7 +2,7 @@
 //! profile. No path, argv, environment string, listener, or password log.
 #![allow(dead_code)]
 use crate::native_wake_auth::Password;
-use std::{fs::File,io::{self,Read},os::{fd::{AsRawFd,OwnedFd},unix::fs::FileTypeExt},time::Instant};
+use std::{fs::File,io::{self,Read},os::{fd::{AsRawFd,OwnedFd},unix::fs::FileTypeExt},time::Instant,num::NonZeroU64};
 
 const STORED_GREETD_TEST_SECRET_LEN:usize=48;
 
@@ -12,6 +12,27 @@ const STORED_GREETD_TEST_SECRET_LEN:usize=48;
 /// boundary. Neither stdout markers nor a delay may construct the permit.
 pub(crate) struct PostOpticalAuthPermit {
     _unissued:std::convert::Infallible,
+    request:Instant,
+    reader:NonZeroU64,
+    cookie:NonZeroU64,
+    expires:Instant,
+}
+
+impl PostOpticalAuthPermit {
+    pub(crate) fn expires(&self)->Instant { self.expires }
+
+    pub(crate) fn matches(&self,request:Instant,reader:NonZeroU64,cookie:NonZeroU64,
+        proof_deadline:Instant,now:Instant)->bool{
+        grant_matches((self.request,self.reader,self.cookie,self.expires),
+            (request,reader,cookie,proof_deadline),now)
+    }
+}
+
+/// Authorization metadata only; equality never constructs an authority token.
+fn grant_matches(grant:(Instant,NonZeroU64,NonZeroU64,Instant),
+    proof:(Instant,NonZeroU64,NonZeroU64,Instant),now:Instant)->bool{
+    grant.0==proof.0 && grant.1==proof.1 && grant.2==proof.2 &&
+        proof.0<=now && now<grant.3 && grant.3<=proof.3
 }
 
 pub(crate) struct InstalledTestPasswords {
@@ -51,8 +72,9 @@ fn anonymous_pipe_name(name:&std::ffi::OsStr)->bool {
         .is_some_and(|id|!id.is_empty() && id.iter().all(u8::is_ascii_digit))
 }
 
-pub(crate) fn read_scoped_inherited_pipe(fd:OwnedFd,_permit:PostOpticalAuthPermit,deadline:Instant)
+pub(crate) fn read_scoped_inherited_pipe(fd:OwnedFd,permit:PostOpticalAuthPermit)
     ->io::Result<InstalledTestPasswords>{
+    let deadline=permit.expires;
     if Instant::now()>=deadline {return Err(io::Error::other("private credential scope expired"));}
     let file=File::from(fd);
     let actual=std::fs::read_link(format!("/proc/self/fd/{}",file.as_raw_fd()))?;
@@ -87,4 +109,24 @@ fn exact_framing_has_no_suffix_truncation_or_ambiguous_canary(){
         let mut bad_frame=fake.clone();bad_frame[0]=bad;
         assert!(exact_stored(bad_frame.as_slice()).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_rejects_stale_foreign_future_or_extended_grant(){
+    use std::time::Duration;
+    let at=Instant::now();
+    let later=|ms|at+Duration::from_millis(ms);
+    let num=|n|NonZeroU64::new(n).unwrap();
+    let exact=(at,num(1),num(2),later(5));
+    let proof=(at,num(1),num(2),later(10));
+    assert!(grant_matches(exact,proof,later(4)));
+    for foreign in [(later(1),num(1),num(2),later(5)),
+        (at,num(3),num(2),later(5)),(at,num(1),num(3),later(5)),
+        (at,num(1),num(2),later(11))] {
+        assert!(!grant_matches(foreign,proof,later(4)));
+    }
+    assert!(!grant_matches(exact,proof,later(5)));
+    assert!(!grant_matches((later(1),num(1),num(2),later(5)),
+        (later(1),num(1),num(2),later(10)),at));
 }

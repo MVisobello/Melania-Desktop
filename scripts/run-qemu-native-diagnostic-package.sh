@@ -15,6 +15,11 @@ dual_admission=no
 dual_terminal=no
 dual_tagged=no
 private_wire=no
+optical_echo=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-private-lock-optical-echo ]]; then
+  optical_echo=yes
+  login_load=greetd-dual-private-lock-wire
+fi
 if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-private-lock-wire ]]; then
   private_wire=yes
   login_load=greetd-dual-terminal-tagged-operation
@@ -141,6 +146,12 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
               printf '%s\n' greetd-terminal-private-lock-wire-v1 > payload/login-terminal-private-lock-wire-profile
               chmod 0444 payload/login-terminal-private-lock-wire-profile
               files+=(login-terminal-private-lock-wire-profile)
+              if [[ "$optical_echo" == yes ]]; then
+                printf '%s\n' greetd-private-wire-optical-echo-v1 > payload/login-private-wire-optical-echo-profile
+                chmod 0444 payload/login-private-wire-optical-echo-profile
+                install -m 0444 "$root/scripts/melania_private_wire_echo.py" payload/melania_private_wire_echo.py
+                files+=(login-private-wire-optical-echo-profile melania_private_wire_echo.py)
+              fi
             fi
           elif [[ "$dual_parked" == yes ]]; then
             printf '%s\n' greetd-terminal-parked-readonly-v1 > payload/login-terminal-parked-profile
@@ -213,14 +224,22 @@ if [[ "$dual_admission" == yes ]]; then
   display_device=(-vga none -device virtio-gpu-pci,id=melania-dual-greetd,max_outputs=2)
 fi
 wire_qmp=()
+wire_echo=()
+watcher_echo=()
 if [[ "$private_wire" == yes ]]; then
   wire_qmp=(-qmp "unix:$work/private-wire.qmp,server=on,wait=off")
+  if [[ "$optical_echo" == yes ]]; then
+    wire_echo=(-device virtio-serial-pci,id=wireecho
+      -chardev "socket,id=wireecho,path=$work/private-wire.echo,server=on,wait=off"
+      -device virtserialport,bus=wireecho.0,chardev=wireecho,name=org.melania.private-wire-optics)
+    watcher_echo=(--optical-echo "$work/private-wire.echo")
+  fi
   watchdog=(python3 "$root/scripts/watch-qemu-installed-private-lock.py"
-    --serial "$report/serial.log" --qmp "$work/private-wire.qmp" --report "$report" --)
+    --serial "$report/serial.log" --qmp "$work/private-wire.qmp" --report "$report" "${watcher_echo[@]}" --)
 fi
 "${watchdog[@]}" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none "${display_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot "${wire_qmp[@]}" \
+  -display none "${display_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot "${wire_qmp[@]}" "${wire_echo[@]}" \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
@@ -236,6 +255,11 @@ if [[ "$private_wire" == yes ]]; then
      "$(grep -Fc "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" "$normalized")" == 1 &&
      "$(grep -Fc 'MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_BLACK_CAPTURE_READY=' "$normalized")" == 1 ]] ||
     die 'No independently authenticated live wire and optical termination receipt'
+  if [[ "$optical_echo" == yes ]]; then
+    [[ "$(grep -Fc 'MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_ECHO_ACCEPTED=' "$normalized")" == 1 ]] ||
+      die 'No exact same-run non-secret optical echo accepted'
+    printf '%s\n' 'MELANIA_QEMU_INSTALLED_PRIVATE_LOCK_OPTICAL_ECHO=true'
+  fi
   printf '%s\n' 'MELANIA_QEMU_INSTALLED_PRIVATE_LOCK_WIRE_QMP_HELD=true'
   exit 0
 fi

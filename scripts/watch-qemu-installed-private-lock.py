@@ -19,6 +19,33 @@ import time
 READY=re.compile(rb"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_BLACK_CAPTURE_READY=([A-Za-z0-9]{1,64}) pid=([1-9][0-9]{0,9}) reader=([0-9a-f]{16}) cookie=([0-9a-f]{16})")
 FORBIDDEN=re.compile(rb"^MELANIA_(?:NATIVE_WAYLAND_SOCKET_READY=|NATIVE_QEMU_GREETD_TAGGED_(?:RETURNED_BOOT|QUARANTINED|ORIGINAL_CONSOLE_RELEASED)=|QEMU_DM_TERMINAL_TAGGED_ROOT_(?:RETURN|RETIRE)=|QEMU_DM_FRESH_LABWC|QEMU_DM_GREETD_.*LABWC_PASS=|QEMU_DM_GUEST_FAIL=)",re.M)
 DIMS=((1280,800),(1024,768))
+OPTICAL = re.compile(rb"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_(CHALLENGE|ECHO_ACCEPTED)=([A-Za-z0-9]{1,64}) pid=([1-9][0-9]{0,9}) reader=([0-9a-f]{16}) cookie=([0-9a-f]{16}) nonce=([0-9a-f]{64})")
+
+
+def optical_phase(data, evidence):
+    """Only exact, ordered root phases for the *currently* pinned tuple."""
+    from melania_private_wire_echo import frame
+    stamps=[]
+    capture_ready=False
+    for line in data.split(b"\n")[:-1]:
+        line=line.removesuffix(b"\r")
+        if (ready:=READY.fullmatch(line)) is not None and ready.groups()==evidence:
+            capture_ready=True
+        if not line.startswith(b"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_"):
+            continue
+        match=OPTICAL.fullmatch(line)
+        if not capture_ready or match is None or match.groups()[1:5]!=evidence:
+            raise ValueError("foreign or malformed optical echo phase")
+        stamps.append((match[1],match[6]))
+        frame(match[6])
+    if not stamps: return None, False
+    if stamps[0][0]!=b"CHALLENGE" or len(stamps)>2:
+        raise ValueError("repeated or misordered optical challenge")
+    nonce=stamps[0][1]
+    if len(stamps)==2 and stamps[1]!=(b"ECHO_ACCEPTED",nonce):
+        raise ValueError("mismatched or misordered optical echo acceptance")
+    return nonce, len(stamps)==2
+
 
 
 def exact_marker(data):
@@ -82,8 +109,10 @@ def serial_bytes(serial):
     return data
 
 
-def run(serial,qmp,report,command):
+def run(serial,qmp,report,command,optical_echo=None):
     if qmp.exists() or qmp.is_symlink(): raise ValueError("QMP socket already present")
+    if optical_echo is not None and (optical_echo.exists() or optical_echo.is_symlink()):
+        raise ValueError("optical echo socket already present")
     child=subprocess.Popen(command,start_new_session=True)
     monitor=None
     try:
@@ -111,10 +140,46 @@ def run(serial,qmp,report,command):
             if attempt==0: time.sleep(.15)
         if exact_marker(serial_bytes(serial))!=evidence or time.monotonic()>=capture_deadline:
             raise ValueError("did not preserve until external VM termination")
+        if optical_echo is not None:
+            from melania_private_wire_echo import send_once
+            nonce=None
+            while time.monotonic()<capture_deadline:
+                data=serial_bytes(serial)
+                if child.poll() is not None or exact_marker(data)!=evidence:
+                    raise ValueError("live wire vanished before optical echo")
+                nonce,accepted=optical_phase(data,evidence)
+                if accepted: raise ValueError("optical echo already accepted before host operation")
+                if nonce: break
+                time.sleep(.025)
+            if nonce is None: raise ValueError("optical challenge was not issued")
+            send_once(optical_echo,nonce,capture_deadline)
+            while time.monotonic()<capture_deadline:
+                data=serial_bytes(serial)
+                if child.poll() is not None or exact_marker(data)!=evidence:
+                    raise ValueError("live wire vanished while waiting for optical echo")
+                if optical_phase(data,evidence)==(nonce,True): break
+                time.sleep(.025)
+            else: raise ValueError("optical echo was not accepted live")
+            for head,dims in enumerate(DIMS):
+                if time.monotonic()>=capture_deadline:
+                    raise ValueError("post-echo optical receipt expired")
+                path=report/f"private-wire-black-accepted-{head}.ppm"
+                if path.exists() or path.is_symlink(): raise ValueError("capture destination already exists")
+                monitor.command("screendump",{"device":"melania-dual-greetd","head":head,
+                    "filename":str(path.resolve()),"format":"ppm"})
+                hashes[path.name]=verify_black(path,dims)
+            data=serial_bytes(serial)
+            if (time.monotonic()>=capture_deadline or child.poll() is not None or
+                    exact_marker(data)!=evidence or optical_phase(data,evidence)!=(nonce,True)):
+                raise ValueError("post-echo live lock proof no longer current")
         monitor.command("quit")
         if child.wait(timeout=8)!=0 or exact_marker(serial_bytes(serial))!=evidence:
             raise ValueError("isolated QEMU termination/evidence not verified")
         receipt={"scope":[part.decode("ascii") for part in evidence],"ppm_sha256":hashes,"qmp_exit":0}
+        if optical_echo is not None:
+            if optical_phase(serial_bytes(serial),evidence)!=(nonce,True):
+                raise ValueError("optical phase changed before VM exit")
+            receipt["same_run_optical_echo"]=nonce.decode("ascii")
         (report/"private-wire-optical-receipt.json").write_text(json.dumps(receipt,sort_keys=True)+"\n")
         return 0
     finally:
@@ -130,10 +195,11 @@ def run(serial,qmp,report,command):
 def main():
     parser=argparse.ArgumentParser()
     for arg in ("serial","qmp","report"): parser.add_argument("--"+arg,type=Path,required=True)
+    parser.add_argument("--optical-echo",type=Path)
     parser.add_argument("command",nargs=argparse.REMAINDER)
     args=parser.parse_args()
     if len(args.command)<2 or args.command[0]!="--": parser.error("expected exact QEMU command")
-    return run(args.serial,args.qmp,args.report,args.command[1:])
+    return run(args.serial,args.qmp,args.report,args.command[1:],args.optical_echo)
 
 
 if __name__=="__main__":

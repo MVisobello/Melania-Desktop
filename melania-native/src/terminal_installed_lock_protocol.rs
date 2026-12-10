@@ -6,7 +6,9 @@ use smithay::reexports::wayland_server::{backend::ClientId,Client,Display,Resour
 use smithay::wayland::session_lock::{LockSurface,SessionLocker,SessionLockHandler,SessionLockManagerState};
 use smithay::reexports::wayland_server::protocol::{wl_output::WlOutput};
 use std::{io,num::NonZeroU64,os::unix::net::UnixStream,time::{Duration,Instant}};
-use crate::native_wake_auth::{Password,DiagnosticAttemptStatus,ScopedAuthSupervisor};
+use crate::native_wake_auth::{DiagnosticAttemptStatus,ScopedAuthSupervisor};
+use crate::terminal_installed_pam_frame::{PostOpticalAuthPermit,read_scoped_inherited_pipe};
+use std::os::fd::OwnedFd;
 use crate::terminal_tagged_worker::InstalledHeldBlack;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 
@@ -106,7 +108,7 @@ impl InstalledPrivateLock {
         Ok(())
     }
 
-    fn actual_auth_scope(&mut self,proof:InstalledHeldBlack)->Option<AuthScope>{
+    fn actual_auth_scope(&mut self,proof:&InstalledHeldBlack)->Option<AuthScope>{
         let (reader,cookie)=proof.scope();
         let same=self.held_auth.is_some_and(|s|s.request==proof.request() && s.reader==reader && s.cookie==cookie);
         if self.pump().is_err() || !same || Instant::now()>=proof.deadline() || !self.state.acknowledged ||
@@ -120,14 +122,25 @@ impl InstalledPrivateLock {
         self.held_auth
     }
 
-    pub(crate) fn begin_password(&mut self,proof:InstalledHeldBlack,password:Password)->io::Result<()>{
+    pub(crate) fn begin_stored_probe(&mut self,proof:InstalledHeldBlack,grant:Option<PostOpticalAuthPermit>,
+        take_pipe:impl FnOnce()->io::Result<OwnedFd>,wrong:bool)->io::Result<()>{
         if self.accepted {return Err(io::Error::other("installed diagnostic auth already consumed"));}
-        let scope=self.actual_auth_scope(proof).ok_or_else(||io::Error::other("missing current held lock scope"))?;
-        self.auth.begin(scope,password)
+        let (reader,cookie)=proof.scope();
+        let (passwords,expires)=with_post_optical_grant(grant,proof.request(),reader,cookie,proof.deadline(),|permit|{
+            // Revalidate the actual private Wayland role and held route before
+            // touching the credential descriptor. No fd/credential on refusal.
+            self.actual_auth_scope(&proof).ok_or_else(||io::Error::other("missing current held lock scope"))?;
+            let expires=permit.expires();
+            Ok((read_scoped_inherited_pipe(take_pipe()?,permit)?,expires))
+        })?;
+        // Pipe validation is bounded, but a peer can disappear mid-operation.
+        let scope=self.actual_auth_scope(&proof).ok_or_else(||io::Error::other("missing current held lock scope"))?;
+        if Instant::now()>=expires {return Err(io::Error::other("post-optical grant expired before authentication"));}
+        self.auth.begin(scope,if wrong {passwords.intentionally_wrong} else {passwords.stored_correct})
     }
 
     pub(crate) fn poll_password(&mut self,proof:InstalledHeldBlack)->InstalledAuthOutcome {
-        let Some(scope)=self.actual_auth_scope(proof) else {return InstalledAuthOutcome::Rejected;};
+        let Some(scope)=self.actual_auth_scope(&proof) else {return InstalledAuthOutcome::Rejected;};
         match self.auth.poll_diagnostic(scope) {
             DiagnosticAttemptStatus::Waiting=>InstalledAuthOutcome::Waiting,
             DiagnosticAttemptStatus::WrongPassword=>InstalledAuthOutcome::WrongPassword,
@@ -156,18 +169,30 @@ impl InstalledPrivateLock {
     }
 }
 
+fn with_post_optical_grant<T>(grant:Option<PostOpticalAuthPermit>,request:Instant,reader:NonZeroU64,
+    cookie:NonZeroU64,deadline:Instant,action:impl FnOnce(PostOpticalAuthPermit)->io::Result<T>)->io::Result<T>{
+    let permit=grant.filter(|permit|permit.matches(request,reader,cookie,deadline,Instant::now()))
+        .ok_or_else(||io::Error::other("missing live post-optical grant"))?;
+    action(permit)
+}
+
 mod local_client {
     use super::*;
-    use wayland_client::{Connection,Dispatch,QueueHandle,EventQueue,protocol::wl_registry};
+    use wayland_client::{Connection,Dispatch,QueueHandle,EventQueue,protocol::{wl_callback,wl_registry}};
     use wayland_protocols::ext::session_lock::v1::client::{ext_session_lock_manager_v1 as manager,ext_session_lock_v1 as lock};
     #[derive(Default)]
-    pub(super) struct ClientState{pub(super) globals:Vec<String>,pub(super) manager:Option<manager::ExtSessionLockManagerV1>,pub(super) locked:usize}
+    pub(super) struct ClientState{pub(super) globals:Vec<String>,pub(super) manager:Option<manager::ExtSessionLockManagerV1>,pub(super) locked:usize,pub(super) synced:usize}
     impl Dispatch<wl_registry::WlRegistry,()> for ClientState{
         fn event(s:&mut Self,r:&wl_registry::WlRegistry,e:wl_registry::Event,_:&(),_:&Connection,q:&QueueHandle<Self>) {
             if let wl_registry::Event::Global{name,interface,..}=e {
                 if interface=="ext_session_lock_manager_v1" {s.manager=Some(r.bind(name,1,q,()));}
                 s.globals.push(interface);
             }
+        }
+    }
+    impl Dispatch<wl_callback::WlCallback,()> for ClientState{
+        fn event(s:&mut Self,_:&wl_callback::WlCallback,e:wl_callback::Event,_:&(),_:&Connection,_:&QueueHandle<Self>){
+            if matches!(e,wl_callback::Event::Done{..}){s.synced+=1;}
         }
     }
     wayland_client::delegate_noop!(ClientState: ignore manager::ExtSessionLockManagerV1);
@@ -257,6 +282,36 @@ mod tests {
     use super::*;
     use local_client::{ClientState,pump};
     use wayland_client::Connection;
+    #[test]
+    fn absent_post_optical_grant_cannot_touch_credentials(){
+        let id=NonZeroU64::new(1).unwrap();
+        let now=Instant::now();
+        let error=with_post_optical_grant::<()>(None,now,id,id,now+Duration::from_secs(1),|_|{
+            panic!("credentials must not be accessed");
+        }).unwrap_err();
+        assert_eq!(error.to_string(),"missing live post-optical grant");
+    }
+
+    #[test]
+    fn second_real_wayland_peer_cannot_see_private_lock_global(){
+        let (a,b)=UnixStream::pair().unwrap();
+        let mut server=InstalledPrivateLock::new(AdmittedLockerPeer{fd:a}).unwrap();
+        let _authorized=Connection::from_socket(b).unwrap();
+        let (a,b)=UnixStream::pair().unwrap();
+        server.display.handle().insert_client(a,std::sync::Arc::new(())).unwrap();
+        let foreign=Connection::from_socket(b).unwrap();
+        let mut queue=foreign.new_event_queue();
+        let _registry=foreign.display().get_registry(&queue.handle(),());
+        let _fence=foreign.display().sync(&queue.handle(),());
+        let mut state=ClientState::default();
+        let until=Instant::now()+Duration::from_secs(1);
+        while state.synced==0 && Instant::now()<until {
+            pump(&mut server,&foreign,&mut queue,&mut state).unwrap();
+        }
+        assert_eq!(state.synced,1);
+        assert!(state.globals.is_empty() && state.manager.is_none());
+        assert!(server.pending_live_request().is_none());
+    }
     #[test]
     fn actual_private_wayland_lock_request_and_event_without_normal_globals(){
         let (a,b)=UnixStream::pair().unwrap();

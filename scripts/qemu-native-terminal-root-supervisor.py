@@ -46,9 +46,11 @@ TAGGED_RETURN="greetd-terminal-tagged-return"
 TAGGED_RETIRE="greetd-terminal-tagged-retire"
 PRIVATE_WIRE_PROFILE="login-terminal-private-lock-wire-profile"
 PRIVATE_WIRE_TEXT=b"greetd-terminal-private-lock-wire-v1\n"
+OPTICAL_ECHO_PROFILE="login-private-wire-optical-echo-profile"
+OPTICAL_ECHO_TEXT=b"greetd-private-wire-optical-echo-v1\n"
 
 
-def require_profile(payload,base,*,parked=False,tagged=False,wire=False):
+def require_profile(payload,base,*,parked=False,tagged=False,wire=False,optical_echo=False):
     if parked and tagged:
         raise ValueError("terminal supervisor refuses mixed profiles")
     side=TAGGED_PROFILE if tagged else PARKED_PROFILE if parked else SIDE
@@ -69,6 +71,15 @@ def require_profile(payload,base,*,parked=False,tagged=False,wire=False):
             raise ValueError("private wire immutable root profile missing")
     elif os.path.lexists(wire_side):
         raise ValueError("stock terminal observer rejects private lock wire profile")
+    echo=payload/OPTICAL_ECHO_PROFILE
+    transport=payload/"melania_private_wire_echo.py"
+    if optical_echo:
+        if (not wire or not root_regular(echo,mode=0o444) or
+                echo.stat().st_size!=len(OPTICAL_ECHO_TEXT) or echo.read_bytes()!=OPTICAL_ECHO_TEXT or
+                not root_regular(transport,mode=0o444)):
+            raise ValueError("private optical echo immutable root profile missing")
+    elif os.path.lexists(echo) or os.path.lexists(transport):
+        raise ValueError("existing profile rejects private optical echo transport")
     info=base.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
         raise ValueError("terminal root token directory is not exclusive")
@@ -261,8 +272,8 @@ def audit_reaped_no_native_paths(*, helper,pin,read,process_exists):
         raise ValueError("native pathname remains in independently observed namespace")
 
 
-def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False):
-    require_profile(PAYLOAD,BASE,parked=parked,tagged=tagged,wire=wire)
+def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False,optical_echo=False):
+    require_profile(PAYLOAD,BASE,parked=parked,tagged=tagged,wire=wire,optical_echo=optical_echo)
     if (uid<1000 or not re.fullmatch(r"[A-Za-z0-9]{1,64}",session) or
             cgroup!=f"/user.slice/user-{uid}.slice/session-{session}.scope"):
         raise ValueError("invalid root-pinned terminal Greetd scope")
@@ -336,6 +347,34 @@ def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False):
                     # terminates this whole disposable VM before deadline.
                     # Never create a guest return command or authorize fallback.
                     wait=time.monotonic()+8
+                    if optical_echo:
+                        echo=existing_module(PAYLOAD/"melania_private_wire_echo.py","terminal_wire_echo")
+                        challenge=secrets.token_hex(32).encode("ascii")
+                        conf=f"{s} pid={p} reader={reader:016x} cookie={forward:016x} nonce={challenge.decode('ascii')}"
+                        # Only root opens the exact named disposable character
+                        # port. Continued guest authorization is not issued.
+                        fd=os.open(echo.PORT,os.O_RDONLY|os.O_NONBLOCK|os.O_CLOEXEC)
+                        try:
+                            node=os.fstat(fd)
+                            sysname=Path(f"/sys/dev/char/{os.major(node.st_rdev)}:{os.minor(node.st_rdev)}/name")
+                            if (not stat.S_ISCHR(node.st_mode) or node.st_uid!=0 or node.st_gid!=0 or
+                                    node.st_mode&0o007 or sysname.read_text().strip()!="org.melania.private-wire-optics" or
+                                    confirm_root()!=pin or not still_held()):
+                                raise ValueError("private optical echo lacks exact live root scope")
+                            print(f"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_CHALLENGE={conf}",flush=True)
+                            echo.receive_once(fd,challenge,min(deadline,wait),lambda: alive() and still_held())
+                            def emit_accepted(s2,p2):
+                                if (s2,p2)!=(s,p) or confirm_root()!=pin or not still_held() or time.monotonic()>=min(deadline,wait):
+                                    raise ValueError("private optical echo outlived root scope")
+                                print(f"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_ECHO_ACCEPTED={conf}",flush=True)
+                            # Recheck real logind identity and proc/card/no-listener
+                            # on the same live pidfd; the old child line alone is
+                            # not a current authorization witness.
+                            verify_then_request_stop(helper=helper,pin=pin,read=read,confirm_root=confirm_root,
+                                alive=alive,now=time.monotonic,deadline=min(deadline,wait),
+                                verify_session=verify_session,publish=emit_accepted)
+                        finally:
+                            os.close(fd)
                     while alive() and time.monotonic()<wait:
                         if not still_held(): raise ValueError("private wire hold missing during optical verification")
                         time.sleep(.025)
@@ -441,12 +480,13 @@ if __name__=="__main__":
     try:
         args=sys.argv[1:]
         parked=args[:1]==["--parked-readonly"]
-        wire=args[:1]==["--private-lock-wire"]
+        optical_echo=args[:1]==["--private-lock-wire-optical-echo"]
+        wire=optical_echo or args[:1]==["--private-lock-wire"]
         tagged=wire or args[:1]==["--tagged-operation"]
         uid,session,cgroup=args[1:] if parked or tagged else args
         if not re.fullmatch(r"[1-9][0-9]{3,9}",uid):
             raise ValueError("invalid terminal UID")
-        run_observer(int(uid),session,cgroup,parked=parked,tagged=tagged,wire=wire)
+        run_observer(int(uid),session,cgroup,parked=parked,tagged=tagged,wire=wire,optical_echo=optical_echo)
     except (OSError,ValueError) as error:
         # Keep terminal observations secret-free; do not dump child data.
         print(f"QEMU terminal root observer: {error}",file=sys.stderr)
