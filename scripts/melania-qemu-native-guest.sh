@@ -2040,6 +2040,14 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'unknown_display_selection_fixture_head'
   fi
   local -a server_environment=() client_environment=()
+  local late_queue="${MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE:-}"
+  if [[ -n "$late_queue" ]]; then
+    [[ "$late_queue" == YES_DISPOSABLE_QEMU && "$inventory" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU &&
+       -z "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" ]] || fatal 'invalid_explicit_late_queue_scope'
+    server_environment+=(MELANIA_NATIVE_QEMU_LATE_QUEUE_READ_ONLY=YES_DISPOSABLE_QEMU)
+  fi
   if [[ "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU ]]; then
     [[ "$inventory" == YES_DISPOSABLE_QEMU && "${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}" == YES_DISPOSABLE_QEMU ]] ||
       fatal 'exact_right_startup_requires_kernel_offers_inventory'
@@ -2231,6 +2239,36 @@ run_native_xdg_multihead_shm_probe() (
       MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
       python3 /mnt/melania-native/qemu-native-refresh-probe.py "$inspect_mode" ||
         fatal 'dual_refresh_inventory_observer_failed'
+    if [[ "$late_queue" == YES_DISPOSABLE_QEMU ]]; then
+      local late_gate="$dir/late-queue-sampled"
+      MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+      MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
+      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
+      MELANIA_QEMU_LATE_QUEUE_CLIENT_GATE="$late_gate" \
+        timeout --signal=TERM --kill-after=2s 16s "$client" > "$dir/client.log" 2>&1 &
+      client_pid=$!
+      for _ in $(seq 1 200); do
+        if grep -Fqx 'MELANIA_NATIVE_QEMU_LATE_QUEUE_BRIDGE_READ_ONLY_RETURNED=true' "$dir/server.log" &&
+           grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_HELD=' "$dir/client.log"; then break; fi
+        kill -0 "$client_pid" && kill -0 "$server_pid" || fatal 'late_queue_original_client_or_bridge_died'
+        sleep .03
+      done
+      grep -Fqx 'MELANIA_NATIVE_QEMU_LATE_QUEUE_BRIDGE_READ_ONLY_RETURNED=true' "$dir/server.log" ||
+        fatal 'late_queue_worker_return_missing'
+      grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_HELD=' "$dir/client.log" ||
+        fatal 'late_queue_client_hold_missing'
+      local late_sample
+      late_sample="$(MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+        MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
+        python3 /mnt/melania-native/qemu-native-refresh-probe.py --dual-secondary-exact-active)" ||
+        fatal 'late_queue_independent_retained_fronts_missing'
+      report "MELANIA_QEMU_LATE_QUEUE_ACTIVE=${late_sample#*=}"
+      printf 'verified\n' >"$late_gate"
+      wait "$client_pid" || fatal 'late_queue_original_client_return_failed'
+      client_pid=''
+      grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=' "$dir/client.log" ||
+        fatal 'late_queue_original_client_return_missing'
+    fi
     kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
     server_pid=''
     if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_SELECTION|LIVE_MODE_REQUEST_ACCEPTED|LIVE_MODE_CANDIDATE_CRTCS)' "$dir/server.log"; then

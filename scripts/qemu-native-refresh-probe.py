@@ -518,6 +518,45 @@ def validate_kernel_offers_serial(lines, *, exact_active=False, test_only=False,
         raise ValueError("kernel-offers inventory has unexpected ordering or a forbidden action")
 
 
+def validate_late_queue_serial(lines):
+    def one(prefix):
+        matches=[(i,line[len(prefix):]) for i,line in enumerate(lines) if line.startswith(prefix)]
+        if len(matches)!=1:
+            raise ValueError(f"late queue evidence missing or duplicated: {prefix}")
+        return matches[0]
+    boot_at,boot_raw=one("MELANIA_QEMU_NATIVE_DUAL_REFRESH_CAPABILITY=")
+    sample_at,sample_raw=one("MELANIA_QEMU_LATE_QUEUE_ACTIVE=")
+    ack_at,ack=one("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 ")
+    worker_at,fronts_raw=one("MELANIA_NATIVE_QEMU_LATE_QUEUE_NO_WRITE_RETURN=front_ids:")
+    bridge_at,bridge=one("MELANIA_NATIVE_QEMU_LATE_QUEUE_BRIDGE_READ_ONLY_RETURNED=")
+    held_at,held=one("MELANIA_QEMU_LATE_QUEUE_CLIENT_HELD=")
+    returned_at,returned=one("MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=")
+    console_at,_=one("MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER=")
+    if not (boot_at<sample_at<ack_at<worker_at<bridge_at<held_at<returned_at<console_at) or bridge!="true":
+        raise ValueError("late queue evidence out of retained live/return order")
+    if len(held.split(":"))!=2 or len(set(held.split(":")))!=2 or not all(
+        role.isascii() and role.isdecimal() and int(role)>0 for role in held.split(":")
+    ) or returned!=held:
+        raise ValueError("late queue lost exact original protocol roles")
+    if not ack.startswith("generation=") or not ack.removeprefix("generation=").isdecimal():
+        raise ValueError("late queue missing real frame-2 acknowledgement")
+    boot,live=json.loads(boot_raw),json.loads(sample_raw)
+    if boot["device"]!=live["device"]:
+        raise ValueError("late queue DRM node changed")
+    for slot in ("left","right"):
+        original,current=boot[slot],live[slot]
+        if dict((k,v) for k,v in original.items() if k!="framebuffer")!=dict(
+            (k,v) for k,v in current.items() if k!="framebuffer"
+        ):
+            raise ValueError("late queue timing or route changed before independent live sample")
+    fronts=[live[slot]["framebuffer"] for slot in ("left","right")]
+    got=json.loads(fronts_raw)
+    if len(set(fronts))!=2 or min(fronts)<=0 or not isinstance(got,list) or sorted(got)!=sorted(fronts):
+        raise ValueError("late queue worker fronts do not match independently observed held scanout")
+    if any(line.startswith("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=") for line in lines):
+        raise ValueError("late read-only evidence unexpectedly includes a tagged write")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action=parser.add_mutually_exclusive_group(required=True)
@@ -535,7 +574,17 @@ def main():
     action.add_argument("--kernel-offers-r0-serial", type=Path)
     action.add_argument("--kernel-offers-r1-read-only-serial", type=Path)
     action.add_argument("--kernel-offers-tagged-serial", type=Path)
+    action.add_argument("--kernel-offers-late-queue-serial", type=Path)
     args = parser.parse_args()
+    if args.kernel_offers_late_queue_serial:
+        try:
+            lines=args.kernel_offers_late_queue_serial.read_text().splitlines()
+            validate_kernel_offers_serial(lines,exact_active=True,test_only=True,r1_read_only=True)
+            validate_late_queue_serial(lines)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
+            parser.exit(1,f"QEMU retained late read-only queue proof refused: {err}\n")
+        print("MELANIA_QEMU_LATE_QUEUE_RETAINED_ORIGINALS_AND_CONSOLE_PROVEN=true")
+        return
     if args.kernel_offers_serial or args.kernel_offers_active_serial or args.kernel_offers_r0_serial or args.kernel_offers_r1_read_only_serial or args.kernel_offers_tagged_serial:
         try:
             serial=args.kernel_offers_serial or args.kernel_offers_active_serial or args.kernel_offers_r0_serial or args.kernel_offers_r1_read_only_serial or args.kernel_offers_tagged_serial

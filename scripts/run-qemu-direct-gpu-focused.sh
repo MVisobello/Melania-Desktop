@@ -11,6 +11,7 @@ dual_refresh_exact_active=0
 dual_refresh_r0=0
 dual_refresh_r1_read_only=0
 dual_refresh_tagged=0
+dual_refresh_late_queue=0
 case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   direct)
     guest_arg=--direct-gpu-only
@@ -214,6 +215,17 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     dual_refresh_r1_read_only=1
     proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
     focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-right-rate-late-queue)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    dual_refresh_exact_active=1
+    dual_refresh_r0=1
+    dual_refresh_r1_read_only=1
+    dual_refresh_late_queue=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
   dual-refresh-right-rate-tagged)
     guest_arg=--dual-output-only
     vm_timeout=1200
@@ -290,6 +302,9 @@ if [[ "$dual_refresh_inventory" == 1 ]]; then
         dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_R0=YES_DISPOSABLE_QEMU '
         if [[ "$dual_refresh_r1_read_only" == 1 ]]; then
           dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY=YES_DISPOSABLE_QEMU '
+          if [[ "$dual_refresh_late_queue" == 1 ]]; then
+            dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE=YES_DISPOSABLE_QEMU '
+          fi
           if [[ "$dual_refresh_tagged" == 1 ]]; then
             dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_TAGGED=YES_DISPOSABLE_QEMU '
           fi
@@ -518,6 +533,9 @@ if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
   if [[ "$dual_refresh_r1_read_only" == 1 ]]; then oracle_flag=--kernel-offers-r1-read-only-serial; fi
   if [[ "$dual_refresh_tagged" == 1 ]]; then oracle_flag=--kernel-offers-tagged-serial; fi
   python3 "$root/scripts/qemu-native-refresh-probe.py" "$oracle_flag" "$normalized"
+  if [[ "$dual_refresh_late_queue" == 1 ]]; then
+    python3 "$root/scripts/qemu-native-refresh-probe.py" --kernel-offers-late-queue-serial "$normalized"
+  fi
   grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_REQUEST_ACK=true' "$observer_log"
   grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true' "$observer_log"
 elif [[ "$dual_refresh_inventory" == 1 ]]; then

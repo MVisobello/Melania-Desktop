@@ -683,6 +683,12 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if direct_shm_only && !state.alternate_output && !state.live_mode_client_shm=>true,
         _=>return Err("invalid fractional direct SHM client fixture".into()),
     };
+    let late_queue_gate=match std::env::var_os("MELANIA_QEMU_LATE_QUEUE_CLIENT_GATE") {
+        None=>None,
+        Some(path) if state.multihead_shm && !state.multihead_mixed_scale &&
+            !state.live_mode_client_shm && !state.preview_withdrawal=>Some(std::path::PathBuf::from(path)),
+        _=>return Err("late queue client requires the ordinary isolated two-head SHM scene".into()),
+    };
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     let wake_input_only=match std::env::var("MELANIA_QEMU_DUAL_WAKE_INPUT_ONLY").as_deref() {
@@ -1335,6 +1341,26 @@ fn main()->Result<(),Box<dyn Error>> {
         if let Some((candidate_pool,candidate_buffer))=live_candidate {
             candidate_buffer.destroy();
             candidate_pool.destroy();
+        }
+        if let Some(gate)=late_queue_gate.as_ref().filter(|_|index==2) {
+            let subjects=(first.id(),second.id(),state.original_membership_outputs.clone());
+            println!("MELANIA_QEMU_LATE_QUEUE_CLIENT_HELD={}:{}",subjects.0.protocol_id(),subjects.1.protocol_id());
+            std::io::stdout().flush()?;
+            connection.flush()?;
+            let limit=Instant::now()+Duration::from_secs(8);
+            while !gate.is_file() {
+                if Instant::now()>=limit {return Err("late queue guest never independently sampled held fronts".into());}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if std::fs::read(gate)?!=b"verified\n" {return Err("invalid late queue guest readback receipt".into());}
+            queue.roundtrip(&mut state)?;
+            if !first.is_alive() || !second.is_alive() || first.id()!=subjects.0 || second.id()!=subjects.1 ||
+                state.original_membership_outputs!=subjects.2 || state.output_enters!=[1,1] ||
+                state.output_enter_error || state.frame_done_count!=2 {
+                return Err("late queue did not return to exact original protocol identities".into());
+            }
+            println!("MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED={}:{}",subjects.0.protocol_id(),subjects.1.protocol_id());
+            return Ok(());
         }
         if state.wake_input_probe && index==2 {
             connection.flush()?;
