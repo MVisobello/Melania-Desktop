@@ -8140,6 +8140,46 @@ fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
     (!state.qemu_x11_sleep_replay || state.qemu_x11_sleep_painted)
 }
 
+// The joint diagnostic adds only the separately scoped native GPU
+// transport. It never admits the unrelated right-Wayland redraw/input lane.
+const JOINT_NATIVE_S3_FLAGS:[&str;4]=[
+    "MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT",
+    "MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL",
+    "MELANIA_NATIVE_QEMU_S3_PRE_DMA",
+    "MELANIA_NATIVE_QEMU_X11_SLEEP_REDRAW",
+];
+const OTHER_WAYLAND_WAKE_FLAGS:[&str;2]=[
+    "MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT",
+    "MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW",
+];
+
+fn joint_s3_native_lane(request:Option<&str>,isolated_x11_replay:bool,
+    mut enabled:impl FnMut(&str)->bool,mut present:impl FnMut(&str)->bool)->Result<bool,&'static str>{
+    match request {
+        None=>Ok(false),
+        Some("YES_DISPOSABLE_QEMU") if isolated_x11_replay &&
+            JOINT_NATIVE_S3_FLAGS.into_iter().all(&mut enabled) &&
+            !OTHER_WAYLAND_WAKE_FLAGS.into_iter().any(&mut present)=>Ok(true),
+        _=>Err("joint S3 native GPU lane requires the original X11-only replay and exact separate graphics opt-ins"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joint_s3_native_lane_never_mixes_the_wayland_input_fixture(){
+    let joint=Some("YES_DISPOSABLE_QEMU");
+    assert_eq!(joint_s3_native_lane(None,true,|_|true,|_|true),Ok(false));
+    assert_eq!(joint_s3_native_lane(joint,true,|_|true,|_|false),Ok(true));
+    assert!(joint_s3_native_lane(joint,false,|_|true,|_|false).is_err());
+    assert!(joint_s3_native_lane(Some("yes"),true,|_|true,|_|false).is_err());
+    for missing in JOINT_NATIVE_S3_FLAGS {
+        assert!(joint_s3_native_lane(joint,true,|key|key!=missing,|_|false).is_err());
+    }
+    for conflict in OTHER_WAYLAND_WAKE_FLAGS {
+        assert!(joint_s3_native_lane(joint,true,|_|true,|key|key==conflict).is_err());
+    }
+}
+
 pub fn run() -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
@@ -8740,14 +8780,21 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("X11 pixel replay requires the isolated original-client S3 fixture".into()),
     };
+    let joint_native_dma=joint_s3_native_lane(
+        std::env::var("MELANIA_NATIVE_QEMU_COMBINED_S3_CLIENTS").ok().as_deref(),
+        qemu_system_sleep && qemu_x11_sleep_replay,
+        |key|std::env::var(key).as_deref()==Ok("YES_DISPOSABLE_QEMU"),
+        |key|std::env::var_os(key).is_some())?;
     let qemu_x11_sleep_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if qemu_system_sleep &&
             std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
             std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM") &&
             (qemu_x11_sleep_replay || std::env::var_os("MELANIA_NATIVE_QEMU_DUAL_REPLAY").is_none()) &&
-            ["MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT","MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW","MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT","MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL",
-             "MELANIA_NATIVE_XWAYLAND_MIXED_QEMU","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+            (joint_native_dma || ["MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT","MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL"]
+                .iter().all(|key|std::env::var_os(*key).is_none())) &&
+            OTHER_WAYLAND_WAKE_FLAGS.into_iter().all(|key|std::env::var_os(key).is_none()) &&
+            ["MELANIA_NATIVE_XWAYLAND_MIXED_QEMU","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
              "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT"].iter().all(|key|std::env::var_os(*key).is_none())=>true,
         _=>return Err("X11 sleep identity requires a protected, plain dual-output guest without input or clipboard".into()),
     };
@@ -8803,7 +8850,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     };
     let qemu_dual_fresh_import=match std::env::var("MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_redraw=>true,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_redraw || (joint_native_dma && qemu_x11_sleep_redraw)=>true,
         _=>return Err("fresh dual-wake import requires the isolated authenticated redraw proof".into()),
     };
     let qemu_dual_client_protocol=match std::env::var("MELANIA_NATIVE_QEMU_S3_DMABUF_PROTOCOL").as_deref() {
@@ -8818,7 +8865,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     };
     let qemu_combined_sleep_clients=match std::env::var("MELANIA_NATIVE_QEMU_COMBINED_S3_CLIENTS").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_pre_dma && qemu_x11_sleep_redraw && qemu_dual_client_protocol=>true,
+        Ok("YES_DISPOSABLE_QEMU") if joint_native_dma && qemu_dual_pre_dma && qemu_x11_sleep_redraw && qemu_dual_client_protocol=>true,
         _=>return Err("joint S3 rendering requires both original-client disposable graphics profiles".into()),
     };
     state.qemu_combined_sleep_clients=qemu_combined_sleep_clients;

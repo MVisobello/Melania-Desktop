@@ -339,7 +339,11 @@ if [[ "$source_mode" == bridge ]]; then
     if [[ "$sleep_auth" == retained-dual-replay || "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
       export MELANIA_NATIVE_QEMU_DUAL_REPLAY=YES_DISPOSABLE_QEMU
     fi
-    if [[ "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
+    if [[ "$joint" == enabled ]]; then
+      # Keep the existing X11-specific input/redraw path. The native
+      # partner is driven by its scoped DMA-BUF transport, not by F9.
+      export MELANIA_NATIVE_QEMU_DUAL_FRESH_IMPORT=YES_DISPOSABLE_QEMU
+    elif [[ "$sleep_auth" == retained-dual-input || "$sleep_auth" == retained-dual-redraw ]]; then
       export MELANIA_NATIVE_QEMU_DUAL_REPLAY_INPUT=YES_DISPOSABLE_QEMU
       if [[ "$sleep_auth" == retained-dual-redraw ]]; then
         export MELANIA_NATIVE_QEMU_DUAL_REPLAY_REDRAW=YES_DISPOSABLE_QEMU
