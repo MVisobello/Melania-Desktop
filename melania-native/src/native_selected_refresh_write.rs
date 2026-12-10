@@ -44,6 +44,7 @@ fn mark_attempt(attempted: &AtomicBool) -> Result<(), &'static str> {
 /// A mode event plus the post-write kernel state. GTK publication must
 /// still validate the original compositor-facing transaction and client.
 pub(crate) struct WrittenSelectedRefresh {
+    pub(crate) scope: SelectedRefreshEventScope,
     pub crtc: drm::control::crtc::Handle,
     pub cookie: std::num::NonZeroU64,
     pub submitted: Instant,
@@ -246,6 +247,7 @@ pub(crate) fn write_selected_refresh_leg(
             guard()?;
             attempted.store(false, Ordering::Release);
             return Ok(WrittenSelectedRefresh {
+                scope: expected,
                 crtc,
                 cookie,
                 submitted: started,

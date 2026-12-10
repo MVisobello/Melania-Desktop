@@ -531,6 +531,24 @@ pub struct PreparedSelectedRefresh {
     scanout:crate::native_output_topology::SelectedRefreshPlan<drm::control::Mode>,
 }
 
+/// Frame-boundary handoff to the Wayland event loop. It is not a DRM
+/// lease: the original renderer retains that ownership while awaiting
+/// publication of this exact selected connector.
+pub struct SelectedRefreshPublication {
+    pub(crate) scope: crate::native_selected_refresh_event::SelectedRefreshEventScope,
+    pub(crate) cookie: std::num::NonZeroU64,
+    pub(crate) confirmed: std::time::Instant,
+    pub(crate) selected: u32,
+    pub(crate) old: crate::outputs::ExactModeKey,
+    pub(crate) next: crate::outputs::ExactModeKey,
+    pub(crate) spectators: Vec<(u32, crate::outputs::ExactModeKey)>,
+}
+
+pub struct SelectedRefreshPublished {
+    pub(crate) scope: crate::native_selected_refresh_event::SelectedRefreshEventScope,
+    pub(crate) cookie: std::num::NonZeroU64,
+}
+
 /// The same renderer keeps submitting ordinary frames between Apply
 /// and a decision. A restore receipt still needs shell publication before
 /// the outer transaction relinquishes its recovery responsibility.
@@ -1169,6 +1187,88 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
         Ok((prepared, receipt, confirmation))
     }
 
+    /// Hand off data for the already-completed exact modeset. This must
+    /// be called before resuming the frame producer; read back all current
+    /// routes without opening another DRM event reader.
+    #[allow(dead_code)]
+    pub(crate) fn catalog_refresh_notice(
+        &mut self,
+        prepared: &PreparedSelectedRefresh,
+        confirmation: &crate::native_refresh_confirmation::RefreshConfirmation,
+        receipt: &crate::native_atomic_output_test::native_selected_refresh_write::WrittenSelectedRefresh,
+        mut current: impl FnMut() -> Result<Option<crate::native_mode_preview::ModePreviewEpoch>, String>,
+    ) -> Result<SelectedRefreshPublication, String> {
+        use crate::native_atomic_output_test::get_property;
+        use crate::native_selected_refresh_event::SelectedRefreshLeg;
+        use std::{os::fd::AsFd, time::Instant};
+        let scope = confirmation.scope();
+        let leg = receipt.scope.leg;
+        let (old, next) = match leg {
+            SelectedRefreshLeg::Apply => (prepared.scanout.original(), prepared.scanout.candidate()),
+            SelectedRefreshLeg::Restore => (prepared.scanout.candidate(), prepared.scanout.original()),
+        };
+        let mut timely = || -> Result<bool, String> {
+            let active = current()?.map(|preview| (preview, scope.scanout));
+            let now = Instant::now();
+            Ok(match leg {
+                SelectedRefreshLeg::Apply => confirmation.can_publish_apply(active, receipt.cookie, now),
+                SelectedRefreshLeg::Restore => confirmation.can_publish_restore(active, receipt.cookie, now),
+            })
+        };
+        if receipt.scope != (crate::native_selected_refresh_event::SelectedRefreshEventScope { leg, ..scope }) ||
+            prepared.operation != Some(scope) || self.presentation_epoch() != Some(scope.scanout) ||
+            receipt.crtc != next.crtc || !self.ready_for_selected_refresh() || !timely()?
+        {
+            return Err("display publication lacks a current, settled modeset receipt".into());
+        }
+        crate::native_drm_master::verify_drm_master(self.card.as_fd())
+            .map_err(|error| error.to_string())?;
+        if !self.verify_quiescent_topology()? ||
+            get_property(self.card, receipt.crtc, b"MODE_ID").map_err(|e| e.to_string())?.1 != receipt.mode_blob
+        {
+            return Err("display publication lost the verified kernel mode".into());
+        }
+        let selected = self.outputs.iter().find(|output| output.timing == next)
+            .map(|output| u32::from(output.route.connector)).ok_or("lost selected connector")?;
+        let key = |timing| crate::outputs::exact_mode_key(&timing)
+            .ok_or("display publication requires exact millihertz");
+        let spectators = self.outputs.iter().filter(|o| u32::from(o.route.connector) != selected)
+            .map(|o| Ok((u32::from(o.route.connector), key(o.timing.mode)?)))
+            .collect::<Result<Vec<_>, &str>>()?;
+        if !timely()? {
+            return Err("display publication expired during kernel readback".into());
+        }
+        Ok(SelectedRefreshPublication {
+            scope: receipt.scope, cookie: receipt.cookie, confirmed: receipt.verified,
+            selected, old: key(old.mode)?, next: key(next.mode)?, spectators,
+        })
+    }
+
+    /// Start the 50-second confirmation only after the actual Wayland
+    /// event loop has published the one selected global.
+    #[allow(dead_code)]
+    pub(crate) fn finish_catalog_refresh_apply(
+        &mut self,
+        prepared: &PreparedSelectedRefresh,
+        confirmation: &mut crate::native_refresh_confirmation::RefreshConfirmation,
+        receipt: &crate::native_atomic_output_test::native_selected_refresh_write::WrittenSelectedRefresh,
+        published: SelectedRefreshPublished,
+        current: impl FnMut() -> Result<Option<crate::native_mode_preview::ModePreviewEpoch>, String>,
+    ) -> Result<(), String> {
+        if receipt.scope.leg != crate::native_selected_refresh_event::SelectedRefreshLeg::Apply ||
+            published.scope != receipt.scope || published.cookie != receipt.cookie
+        {
+            return Err("display publication acknowledged a different operation".into());
+        }
+        let rechecked = self.catalog_refresh_notice(prepared, confirmation, receipt, current)?;
+        if !confirmation.published(Some((rechecked.scope.preview, rechecked.scope.scanout)),
+            rechecked.cookie, std::time::Instant::now())
+        {
+            return Err("display publication expired before confirmation could start".into());
+        }
+        Ok(())
+    }
+
     /// Pump the compositor-owned decision at a frame boundary; neither a
     /// GTK button nor a timer can write on a stale seat. Dirty/in-flight
     /// output stays with the ordinary producer until its normal receipt.
@@ -1254,39 +1354,24 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
         prepared: &PreparedSelectedRefresh,
         confirmation: &mut crate::native_refresh_confirmation::RefreshConfirmation,
         receipt: &crate::native_atomic_output_test::native_selected_refresh_write::WrittenSelectedRefresh,
-        published_cookie: std::num::NonZeroU64,
+        published: SelectedRefreshPublished,
         owner_uncertainty: &std::sync::atomic::AtomicBool,
-        mut current: impl FnMut() -> Result<Option<crate::native_mode_preview::ModePreviewEpoch>, String>,
+        current: impl FnMut() -> Result<Option<crate::native_mode_preview::ModePreviewEpoch>, String>,
     ) -> Result<bool, String> {
-        use std::{os::fd::AsFd, sync::atomic::Ordering, time::Instant};
-        let scope = confirmation.scope();
-        let original = prepared.scanout.original();
-        let active = |preview| (preview, scope.scanout);
-        if self.presentation_epoch() != Some(scope.scanout) || prepared.operation != Some(scope) ||
-            !owner_uncertainty.load(Ordering::Acquire) || published_cookie != receipt.cookie ||
-            receipt.crtc != original.crtc ||
-            !confirmation.can_publish_restore(current()?.map(active), published_cookie, Instant::now())
+        use std::sync::atomic::Ordering;
+        if receipt.scope.leg != crate::native_selected_refresh_event::SelectedRefreshLeg::Restore ||
+            published.scope != receipt.scope || published.cookie != receipt.cookie ||
+            !owner_uncertainty.load(Ordering::Acquire)
         {
             return Err("restored display publication is not on the active transaction".into());
         }
         if !self.ready_for_selected_refresh() {
             return Ok(false);
         }
-        let checked: Result<(), String> = (|| {
-            crate::native_drm_master::verify_drm_master(self.card.as_fd())
-                .map_err(|error| error.to_string())?;
-            if !self.verify_quiescent_topology()? ||
-                !self.outputs.iter().any(|o| o.timing == original) ||
-                crate::native_atomic_output_test::get_property(self.card, receipt.crtc, b"MODE_ID")
-                    .map_err(|e| e.to_string())?.1 != receipt.mode_blob ||
-                !confirmation.can_publish_restore(current()?.map(active), published_cookie, Instant::now())
-            {
-                return Err("verified restored output no longer matches its publication".into());
-            }
-            Ok(())
-        })();
-        if checked.is_err() { self.revoke(); }
-        checked?;
+        if let Err(error) = self.catalog_refresh_notice(prepared, confirmation, receipt, current) {
+            self.revoke();
+            return Err(error);
+        }
         confirmation.restore_published();
         owner_uncertainty.store(false, Ordering::Release);
         Ok(true)

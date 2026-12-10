@@ -6,7 +6,7 @@ use crate::{native_mode_preview::{ModePreviewEpoch, MODE_CONFIRMATION_WINDOW},
     native_output_dispatch::MultiOutputScanoutEpoch,
     native_selected_refresh_event::{SelectedRefreshEventScope, SelectedRefreshLeg}};
 
-const MAX_PUBLICATION_DELAY: Duration = Duration::from_secs(8);
+pub(crate) const MAX_PUBLICATION_DELAY: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RefreshDecision { Keep, Restore, Reprobe }
@@ -81,15 +81,20 @@ impl RefreshConfirmation {
         active == Some((self.scope.preview, self.scope.scanout))
     }
 
+    pub(crate) fn can_publish_apply(
+        &self, active: Option<(ModePreviewEpoch, MultiOutputScanoutEpoch)>,
+        cookie: NonZeroU64, now: Instant,
+    ) -> bool {
+        self.current(active) && self.cookie == cookie && self.deadline.is_none() &&
+            self.decision.is_none() && now >= self.verified &&
+            now.saturating_duration_since(self.verified) < MAX_PUBLICATION_DELAY
+    }
+
     pub(crate) fn published(
         &mut self, active: Option<(ModePreviewEpoch, MultiOutputScanoutEpoch)>,
         cookie: NonZeroU64, now: Instant,
     ) -> bool {
-        if !self.current(active) || self.cookie != cookie || self.deadline.is_some() ||
-            self.decision.is_some() || now < self.verified ||
-            now.saturating_duration_since(self.verified) >= MAX_PUBLICATION_DELAY {
-            return false;
-        }
+        if !self.can_publish_apply(active, cookie, now) { return false; }
         self.deadline = now.checked_add(MODE_CONFIRMATION_WINDOW);
         self.deadline.is_some()
     }

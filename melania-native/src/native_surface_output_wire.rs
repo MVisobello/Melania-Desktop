@@ -83,6 +83,59 @@ impl NativeOutputMembership {
         self.outputs.get(&connector).cloned()
     }
 
+    /// Keep the existing connector global, coordinates, transform and
+    /// surface membership. Only the matching selected refresh is sent.
+    pub fn publish_selected_refresh(
+        &self,
+        notice: &crate::native_output_dispatch::SelectedRefreshPublication,
+        live: Option<crate::native_presentation_guard::PresentationToken>,
+        routing_revision: u64,
+    ) -> Result<crate::native_output_dispatch::SelectedRefreshPublished, &'static str> {
+        use crate::native_selected_refresh_event::SelectedRefreshLeg;
+        use crate::outputs::ExactModeKey;
+        use smithay::output::Mode;
+        use std::time::Instant;
+        let now = Instant::now();
+        if live != Some(notice.scope.preview.presentation) ||
+            routing_revision != notice.scope.preview.routing_revision ||
+            now < notice.confirmed || now.duration_since(notice.confirmed) >= crate::native_refresh_confirmation::MAX_PUBLICATION_DELAY ||
+            self.outputs.len() != notice.spectators.len().saturating_add(1)
+        {
+            return Err("refresh publication does not match the live Wayland output inventory");
+        }
+        let to_mode = |key: ExactModeKey| -> Result<Mode, &'static str> {
+            if key.width == 0 || key.height == 0 || key.refresh_millihz == 0 {
+                return Err("invalid mode label for selected refresh");
+            }
+            Ok(Mode {
+                size: (i32::from(key.width), i32::from(key.height)).into(),
+                refresh: i32::try_from(key.refresh_millihz).map_err(|_| "invalid refresh label")?,
+            })
+        };
+        let old = to_mode(notice.old)?;
+        let next = to_mode(notice.next)?;
+        let target = self.outputs.get(&notice.selected).ok_or("selected Wayland global vanished")?;
+        // The apply may have expired before the bridge published it. A
+        // proved restore may keep an already advertised original mode.
+        let current = target.current_mode();
+        let already_restored = notice.scope.leg == SelectedRefreshLeg::Restore && current == Some(next);
+        if (!already_restored && current != Some(old)) || old.size != next.size || old.refresh == next.refresh {
+            return Err("refresh would mutate geometry or does not match the selected global");
+        }
+        let mut seen = std::collections::BTreeSet::from([notice.selected]);
+        for &(id, key) in &notice.spectators {
+            let mode = to_mode(key)?;
+            if !seen.insert(id) || self.outputs.get(&id).and_then(Output::current_mode) != Some(mode) {
+                return Err("refresh publication spectator output changed");
+            }
+        }
+        if !already_restored {
+            target.change_current_state(Some(next), None, None, None);
+        }
+        if target.current_mode() != Some(next) { return Err("selected Wayland global did not accept refresh"); }
+        Ok(crate::native_output_dispatch::SelectedRefreshPublished { scope: notice.scope, cookie: notice.cookie })
+    }
+
     pub fn assignment(&self,surface:&WlSurface)->Option<&SurfaceOutputAssignment> {
         self.surfaces.iter().find(|(role,_)|role==surface).map(|(_,route)|&route.confirmed)
     }
@@ -888,5 +941,86 @@ mod probe {
         assert_eq!(client.releases,2);
         commands.send(Command::Stop).unwrap();
         start.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod selected_refresh_publication_tests {
+    use super::*;
+    use crate::{
+        native_mode_preview::ModePreviewEpoch,
+        native_output_dispatch::{MultiOutputScanoutEpoch, SelectedRefreshPublication},
+        native_presentation_guard::NativePresentationGuard,
+        native_selected_refresh_event::{SelectedRefreshEventScope, SelectedRefreshLeg},
+        outputs::ExactModeKey,
+    };
+    use smithay::output::{Mode, PhysicalProperties, Scale, Subpixel};
+    use smithay::utils::Transform;
+    use std::{num::NonZeroU64, time::{Duration, Instant}};
+
+    #[test]
+    fn selected_refresh_publication_preserves_the_original_spectator_and_transform() {
+        let make = |name: &str, x, rate, scale, transform| {
+            let output = Output::new(name.into(), PhysicalProperties {
+                size: (0, 0).into(), subpixel: Subpixel::Unknown,
+                make: "Melania".into(), model: "fixture".into(),
+            });
+            output.change_current_state(Some(Mode { size: (800, 600).into(), refresh: rate }),
+                Some(transform), Some(scale), Some((x, 0).into()));
+            output
+        };
+        let left = make("left", 0, 60_004, Scale::Integer(1), Transform::Normal);
+        let right = make("right", 800, 60_004, Scale::Fractional(1.5), Transform::_180);
+        let left_mode = left.current_mode();
+        let right_mode = right.current_mode();
+        let scale = right.current_scale();
+        let position = right.current_location();
+        let mut membership = NativeOutputMembership::default();
+        membership.register(36, left.clone()).unwrap();
+        membership.register(43, right.clone()).unwrap();
+        let mut owner = NativePresentationGuard::default();
+        owner.arm_initial(true).unwrap();
+        let epoch = owner.ticket(true).unwrap();
+        let scope = SelectedRefreshEventScope {
+            preview: ModePreviewEpoch { presentation: epoch, routing_revision: 9 },
+            scanout: MultiOutputScanoutEpoch::allocate().unwrap(),
+            operation: NonZeroU64::new(1).unwrap(), leg: SelectedRefreshLeg::Apply,
+        };
+        let key = |refresh_millihz| ExactModeKey { width: 800, height: 600, refresh_millihz };
+        let mut notice = SelectedRefreshPublication {
+            scope, cookie: NonZeroU64::new((1 << 63) | 2).unwrap(), confirmed: Instant::now(),
+            selected: 43, old: key(60_004), next: key(74_993), spectators: vec![(36, key(55_000))],
+        };
+        assert!(membership.publish_selected_refresh(&notice, Some(epoch), 9).is_err());
+        assert_eq!(right.current_mode(), right_mode);
+        notice.spectators[0].1 = key(60_004);
+        assert!(membership.publish_selected_refresh(&notice, Some(epoch), 10).is_err());
+        notice.confirmed -= Duration::from_secs(8);
+        assert!(membership.publish_selected_refresh(&notice, Some(epoch), 9).is_err());
+        notice.confirmed = Instant::now();
+        notice.next.width += 1;
+        assert!(membership.publish_selected_refresh(&notice, Some(epoch), 9).is_err());
+        assert_eq!(right.current_mode(), right_mode);
+        notice.next = key(74_993);
+        let ack = membership.publish_selected_refresh(&notice, Some(epoch), 9).unwrap();
+        assert_eq!(ack.scope, scope);
+        assert_eq!(ack.cookie, notice.cookie);
+        assert_eq!(left.current_mode(), left_mode);
+        assert_eq!(right.current_mode(), Some(Mode {size:(800,600).into(),refresh:74_993}));
+        assert_eq!(right.current_transform(), Transform::_180);
+        assert_eq!(right.current_scale().fractional_scale(), scale.fractional_scale());
+        assert_eq!(right.current_scale().integer_scale(), scale.integer_scale());
+        assert_eq!(right.current_location(), position);
+        assert!(membership.publish_selected_refresh(&notice, Some(epoch), 9).is_err());
+        let reverse = SelectedRefreshPublication {
+            scope: SelectedRefreshEventScope { leg: SelectedRefreshLeg::Restore, ..scope },
+            cookie: NonZeroU64::new((1 << 63) | 3).unwrap(), old: key(74_993), next: key(60_004),
+            ..notice
+        };
+        assert_eq!(membership.publish_selected_refresh(&reverse, Some(epoch), 9).unwrap().cookie,
+            reverse.cookie);
+        assert_eq!(right.current_mode(), right_mode);
+        assert!(membership.publish_selected_refresh(&reverse, Some(epoch), 9).is_ok());
+        assert_eq!(left.current_mode(), left_mode);
     }
 }
