@@ -34,6 +34,24 @@ fn unambiguous_modes<M:Copy+Eq>(
     Ok(modes)
 }
 
+/// Filter *after* deduplicating the full kernel catalogue. An unsupported
+/// timing must not leak into Settings, and a backend allowlist must not make
+/// one of two ambiguous kernel timings look unique. The current row is
+/// needed even when this presenter admits no timing change.
+fn keep_admitted_choices<M: Copy + Eq>(
+    candidates: Vec<Candidate<M>>,
+    current: M,
+    mut admits: impl FnMut(M) -> bool,
+) -> Result<(Vec<Candidate<M>>, u8), &'static str> {
+    let choices = candidates.into_iter()
+        .filter(|candidate| candidate.timing == current || admits(candidate.timing))
+        .collect::<Vec<_>>();
+    let index = choices.iter().position(|candidate| candidate.timing == current)
+        .ok_or("current timing is absent or ambiguous in display catalog")?;
+    let index = u8::try_from(index).map_err(|_| "current timing index is too large")?;
+    Ok((choices, index))
+}
+
 /// Rendered desktop orientation is distinct from the DRM primary plane
 /// rotation; the latter is independently verified Normal even for a
 /// software half-turn. Do not advertise a transform merely because the
@@ -128,7 +146,7 @@ impl NativeDisplayCatalog {
     pub(crate) fn inspect(
         card:&DrmDeviceFd,epoch:ModePreviewEpoch,guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
-        Self::inspect_with_rendered_orientation(card,epoch,None,guard)
+        Self::inspect_with_rendered_orientation(card,epoch,None,None,guard)
     }
 
     /// The caller must own the verified renderer and its current transform.
@@ -136,6 +154,7 @@ impl NativeDisplayCatalog {
     /// connector; a stale ID cannot silently fall back to another head.
     pub(crate) fn inspect_with_rendered_orientation(
         card:&DrmDeviceFd,epoch:ModePreviewEpoch,rotation:Option<(connector::Handle,RenderedOrientation)>,
+        supported:Option<&[(connector::Handle,Mode)]>,
         mut guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         guard()?;
@@ -163,13 +182,13 @@ impl NativeDisplayCatalog {
                 Some(Candidate{key,timing:*timing})
             }))?;
             let mode=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing current CRTC timing")?;
-            let current=candidates.iter().position(|candidate|candidate.timing==mode.mode)
-                .ok_or("current timing is absent or ambiguous in display catalog")?;
+            let (modes,current)=keep_admitted_choices(candidates,mode.mode,|timing|
+                supported.is_none_or(|supported|supported.contains(&(route.connector,timing))))?;
             let rendered=match rotation {
                 Some((id,rendered)) if id==route.connector => rendered,
                 _=>RenderedOrientation::UnrotatedOnly,
             };
-            heads.push(Head{id:route.connector,current:u8::try_from(current)?,modes:candidates,rendered});
+            heads.push(Head{id:route.connector,current,modes,rendered});
         }
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -327,6 +346,19 @@ mod tests {
         assert_eq!(portrait.classify(false,Degrees270),None);
         assert_eq!(portrait.classify(true,Degrees180),None);
         assert_eq!(portrait.classify(true,Degrees90),None);
+    }
+
+    #[test]
+    fn settings_only_lists_exact_admitted_timings_and_keeps_current_row() {
+        let c=|refresh_millihz,timing|Candidate{key:ExactModeKey{width:1280,height:800,refresh_millihz},timing};
+        let all=[c(59940,1),c(60000,2),c(74993,3),c(75000,4)];
+        let candidates=unambiguous_modes(all).unwrap();
+        assert_eq!(keep_admitted_choices(candidates.clone(),2,|timing|timing==3),Ok((vec![all[1],all[2]],0)));
+        assert_eq!(keep_admitted_choices(candidates.clone(),2,|timing|timing==1),Ok((vec![all[0],all[1]],1)));
+        assert_eq!(keep_admitted_choices(candidates,2,|_|false),Ok((vec![all[1]],0)));
+        let ambiguous=unambiguous_modes([all[1],all[2],c(74993,5)]).unwrap();
+        assert_eq!(keep_admitted_choices(ambiguous.clone(),2,|timing|timing==3),Ok((vec![all[1]],0)));
+        assert!(keep_admitted_choices(ambiguous,3,|_|true).is_err());
     }
 
     #[test]
