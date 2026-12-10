@@ -159,7 +159,7 @@ pub(super) struct KeptRefresh {
 pub(super) fn exercise(
     card:&DrmDeviceFd,attempted:&AtomicBool,guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    exercise_classified(card,attempted,guard,None).map(|_|())
+    exercise_classified(card,attempted,guard,None,None).map(|_|())
 }
 
 /// The callback is entered only after real tagged completion and full
@@ -168,6 +168,7 @@ pub(super) fn exercise(
 /// there is deliberately no best-effort detach, reverse or blob cleanup.
 pub(super) fn exercise_classified(
     card:&DrmDeviceFd,attempted:&AtomicBool,mut guard:impl FnMut()->Result<(),String>,
+    presenter:Option<&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>>,
     mut settle:Option<&mut dyn FnMut(TaggedFronts,&mut dyn FnMut()->Result<(),String>)->Result<CandidateDisposition,Box<dyn Error>>>,
 )->Result<Option<KeptRefresh>,Box<dyn Error>>{
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
@@ -195,11 +196,14 @@ pub(super) fn exercise_classified(
     if crate::outputs::exact_mode_key(&left_mode).is_none_or(|key|(key.width,key.height,key.refresh_millihz)!=(1280,800,74994))
         || left.original_fb==right.original_fb {return Err("tagged diagnostic lost spectator or unique fronts".into());}
     let after=guardless_exact_r0_pair(card,right,before)?;
-    if settle.is_some() {
-        let plan=crate::native_output_topology::SelectedRefreshPlan::from_observation(
-            &routes,&modes,right.connector,after,|mode|crate::outputs::exact_mode_key(&mode))?;
-        crate::native_atomic_output_test::test_selected_refresh(card,&plan,&mut guard)?;
+    if settle.is_some()!=presenter.is_some() {
+        return Err("retained diagnostic requires the original presenter before submission".into());
+    }
+    if let Some(presenter)=presenter {
+        let prepared=presenter.prepare_selected_refresh(right.connector,after)?;
+        presenter.test_prepared_selected_refresh(&prepared,&mut guard)?;
         println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_TEST_ONLY=true");
+        println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_PRESENTER_TEST_ONLY=true");
     }
     let (key,incumbent)=get_property(card,right.crtc,b"MODE_ID")?;
     let property=card.get_property(key)?;

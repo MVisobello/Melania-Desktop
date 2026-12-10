@@ -225,8 +225,7 @@ fn accepted_keep(leg:Leg,witnessed:Instant,deadline:Instant,now:Instant,request:
 pub(crate) fn exercise_retained(
     card:&DrmDeviceFd,owner:&crate::qemu_retained_terminal_owner::RetainedTerminalOwner,lane:&RetainedLane,
     mut guard:impl FnMut()->Result<(),String>,mut exclusive_inputs:impl FnMut()->Result<(),Box<dyn Error>>,
-    adopt:impl FnOnce(drm::control::connector::Handle,&crate::native_output_topology::NativeOutputTopology,
-        &[crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>])->Result<(),Box<dyn Error>>,
+    presenter:&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>,
 )->Result<bool,Box<dyn Error>>{
     if lane.scope.epoch.routing_revision==0 {return Err("selected retained scope lacks pinned routing".into());}
     let mut candidate_cookie=None;
@@ -239,7 +238,7 @@ pub(crate) fn exercise_retained(
     let result=qemu_selected_rate_tagged::exercise_classified(card,&attempted,||{
         owner.verify_live()?;
         guard()
-    },Some(&mut |fronts,guard|{
+    },Some(&mut *presenter),Some(&mut |fronts,guard|{
         let (_crtc,cookie,submitted,event_time)=fronts.event.identity();
         let phase=fronts.phase;
         let leg=Leg{scope:lane.scope,cookie};
@@ -290,7 +289,7 @@ pub(crate) fn exercise_retained(
         owner.verify_live()?;
         guard()?;
         exclusive_inputs()?;
-        adopt(proof.selected,&proof.routes,&proof.target)?;
+        presenter.adopt_retained_refresh(proof.selected,&proof.routes,&proof.target)?;
         guard()?;
     }
     // Both branches verify the final kernel timing after blob cleanup.

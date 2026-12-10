@@ -2416,11 +2416,8 @@ fn run_active_multi_shm(
                     let cage=post_ready_owner.ok_or("active retained grant lacks terminal ownership")?;
                     let lane=active_retained.as_ref().ok_or("active retained grant lacked its private queue")?;
                     let kept=crate::native_atomic_output_test::exercise_retained(
-                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu),|selected,routes,timings|{
-                            flips.adopt_retained_refresh(selected,routes,timings)?;
-                            retained_refresh_adopted=true;
-                            Ok(())
-                        })?;
+                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu),&mut flips)?;
+                    retained_refresh_adopted=kept;
                     // The original dispatcher must verify either the exact
                     // reverse or the same-extent in-place Keep adoption.
                     if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {

@@ -523,6 +523,13 @@ impl MultiOutputScanoutEpoch {
     }
 }
 
+/// Frozen refresh plan from the currently idle presenter. This does not
+/// authorize a DRM commit and cannot be carried across an acquisition.
+pub struct PreparedSelectedRefresh {
+    epoch:MultiOutputScanoutEpoch,
+    scanout:crate::native_output_topology::SelectedRefreshPlan<drm::control::Mode>,
+}
+
 /// Independent real DRM page flips, one per output, on one borrowed card.
 /// No modesets, allocation or Wayland releases occur here. Construct ONLY
 /// after the outer libseat owner has acquired the device and allocated
@@ -700,6 +707,48 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
                 Err(format!("multi-output topology changed: {error}"))
             },
         }
+    }
+
+    fn ready_for_selected_refresh(&self)->bool {
+        !self.revoked && self.pending_damage.is_empty() && self.dirty_outputs().is_empty() &&
+            !self.outputs.is_empty() && self.outputs.iter().all(|o|
+                o.pending.is_none() && o.buffers.contains(&o.front) &&
+                self.router.ready_for_first_wake_flip(o.route.crtc))
+    }
+
+    /// Prepare a same-extent mode change while every existing route, front
+    /// and flip ledger is still owned and idle; no KMS writes or allocations
+    /// of new scanout buffers. The caller retains lease/event ownership.
+    pub fn prepare_selected_refresh(
+        &mut self,connector:connector::Handle,candidate:drm::control::Mode,
+    )->Result<PreparedSelectedRefresh,String> {
+        use crate::native_output_topology::{NativeOutputTopology,SelectedRefreshPlan};
+        if !self.ready_for_selected_refresh() {
+            return Err("cannot prepare refresh on a busy or foreign scanout".into());
+        }
+        if !self.verify_quiescent_topology()? {
+            return Err("refresh plan lost its idle scanout".into());
+        }
+        let routes=NativeOutputTopology{active:self.outputs.iter().map(|output|{
+            let mut route=output.route;
+            route.original_fb=output.front;
+            route
+        }).collect()};
+        let timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
+        let scanout=SelectedRefreshPlan::from_observation(
+            &routes,&timings,connector,candidate,|mode|crate::outputs::exact_mode_key(&mode))?;
+        Ok(PreparedSelectedRefresh{epoch:self.epoch,scanout})
+    }
+
+    /// Recover the frozen observation only for this presenter's live epoch.
+    /// This does not re-check the seat/DRM lease or any operating-system event.
+    pub fn selected_refresh_observation<'plan>(
+        &self,prepared:&'plan PreparedSelectedRefresh,
+    )->Result<&'plan crate::native_output_topology::SelectedRefreshPlan<drm::control::Mode>,String>{
+        if self.presentation_epoch()!=Some(prepared.epoch) {
+            return Err("prepared refresh belongs to an expired scanout acquisition".into());
+        }
+        Ok(&prepared.scanout)
     }
 
     /// Adopt a freshly verified retained refresh without rebuilding the
@@ -1038,6 +1087,45 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
     }
 }
 
+
+impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
+    /// Check the mode without applying it, on the very descriptor/fronts
+    /// that own this presentation epoch. The owner still supplies the live
+    /// libseat/udev guard. In particular there is no transferable pass token:
+    /// applying would need a new current lease check and commit provenance.
+    pub(crate) fn test_prepared_selected_refresh(
+        &mut self,prepared:&PreparedSelectedRefresh,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(),String>{
+        if self.presentation_epoch()!=Some(prepared.epoch) || !self.ready_for_selected_refresh() {
+            return Err("cannot test refresh with an expired or busy presenter".into());
+        }
+        use std::os::fd::AsFd;
+        if let Err(error)=guard().and_then(|_|crate::native_drm_master::verify_drm_master(self.card.as_fd()).map_err(|error|error.to_string())) {
+            self.revoke();
+            return Err(error);
+        }
+        if !self.verify_quiescent_topology()? {
+            return Err("refresh test lost its idle scanout".into());
+        }
+        // The helper compares the frozen plan to freshly read fronts. A
+        // stale plan after a normal page flip is not itself a device failure.
+        let tested=crate::native_atomic_output_test::test_selected_refresh(
+            self.card,&prepared.scanout,&mut guard).map_err(|error|error.to_string());
+        // A rejected TEST_ONLY with unchanged independent ownership and
+        // scanout is safe. Loss or ambiguity revokes the existing presenter
+        // before any frame from this epoch can release a Wayland callback.
+        if let Err(error)=guard().and_then(|_|crate::native_drm_master::verify_drm_master(self.card.as_fd()).map_err(|error|error.to_string())) {
+            self.revoke();
+            return Err(error);
+        }
+        if !self.verify_quiescent_topology()? {
+            self.revoke();
+            return Err("refresh test could not revalidate the scanout".into());
+        }
+        tested
+    }
+}
 
 /// A scene receipt barrier for a retained client texture spanning multiple
 /// outputs. Only the dispatcher which has checked the actual kernel scanout
