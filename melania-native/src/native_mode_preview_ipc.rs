@@ -101,6 +101,21 @@ impl QemuPreviewSocket {
             })
     }
 
+    /// Reuse the existing same-user endpoint for the selected refresh
+    /// status and decisions. Catalog Try is closed while a preview owns
+    /// the device; the compositor timer must advance it independently.
+    #[allow(dead_code)]
+    pub(crate) fn pump_selected_refresh(
+        &mut self,
+        owner:&mut crate::native_refresh_confirmation::RefreshConfirmation,
+        active:Option<(ModePreviewEpoch,crate::native_output_dispatch::MultiOutputScanoutEpoch)>,
+    )->io::Result<()> {
+        self.pump_display(|request|match request {
+            DisplayRequest::Mode(command)=>owner.request(active,command,Instant::now()).wire(),
+            DisplayRequest::Catalog(_)=>CatalogReply::Rejected.wire(),
+        })
+    }
+
     /// Read exact modes and queue one explicitly selected request without
     /// blocking Wayland or letting a second request race this preview.
     pub(crate) fn pump_catalog(

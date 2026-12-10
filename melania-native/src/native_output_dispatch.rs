@@ -1122,6 +1122,78 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
         result
     }
 
+    /// Admit and apply one Settings refresh selection while this presenter
+    /// owns the event queue. Metadata publication, Keep/Restore and a
+    /// failed leg's console recovery are still owned by the caller.
+    #[allow(dead_code)]
+    pub(crate) fn apply_catalog_selected_refresh(
+        &mut self,
+        catalog: &crate::native_display_catalog::NativeDisplayCatalog,
+        choice: melania_control::display_catalog::DisplayChoice,
+        scope: crate::native_selected_refresh_event::SelectedRefreshEventScope,
+        attempted: &std::sync::atomic::AtomicBool,
+        owner_uncertainty: &std::sync::atomic::AtomicBool,
+        mut current: impl FnMut() -> Result<Option<crate::native_selected_refresh_event::SelectedRefreshEventScope>, String>,
+    ) -> Result<(
+        PreparedSelectedRefresh,
+        crate::native_atomic_output_test::native_selected_refresh_write::WrittenSelectedRefresh,
+        crate::native_refresh_confirmation::RefreshConfirmation,
+    ), String> {
+        use crate::native_selected_refresh_event::SelectedRefreshLeg;
+        if scope.leg != SelectedRefreshLeg::Apply ||
+            self.presentation_epoch() != Some(scope.scanout) || current()? != Some(scope) {
+            return Err("display selection has no current apply scope".into());
+        }
+        let prepared = self.prepare_catalog_selected_refresh(catalog, choice, scope.preview, || {
+            Ok(current()?.filter(|live| *live == scope).map(|live| live.preview))
+        })?;
+        let receipt = self.write_prepared_selected_refresh_leg(
+            &prepared, scope, attempted, owner_uncertainty, current,
+        )?;
+        let confirmation = crate::native_refresh_confirmation::RefreshConfirmation::new(
+            scope, receipt.cookie, receipt.verified,
+        ).ok_or("selected refresh completion was not eligible for publication")?;
+        Ok((prepared, receipt, confirmation))
+    }
+
+    /// Hand off a Settings choice directly to the live presenter. A
+    /// catalog is readable while clients animate, but admission requires
+    /// an owned frame boundary and a fresh exact connector observation.
+    /// This never teaches the geometry/rotation path to accept a rate.
+    #[allow(dead_code)] // Installed-session owner still has to call this.
+    pub(crate) fn prepare_catalog_selected_refresh(
+        &mut self,
+        catalog: &crate::native_display_catalog::NativeDisplayCatalog,
+        choice: melania_control::display_catalog::DisplayChoice,
+        epoch: crate::native_mode_preview::ModePreviewEpoch,
+        mut current: impl FnMut() -> Result<Option<crate::native_mode_preview::ModePreviewEpoch>, String>,
+    ) -> Result<PreparedSelectedRefresh, String> {
+        use crate::native_display_catalog::DisplayDelta;
+        let mut check = || {
+            if current()? == Some(epoch) {
+                Ok(())
+            } else {
+                Err("display selection is no longer on the current session or topology".into())
+            }
+        };
+        check()?;
+        let selection = catalog.select_rendered(Some(epoch), choice)
+            .filter(|target| target.delta == DisplayDelta::RefreshOnly)
+            .ok_or("selection is not a current same-geometry refresh change")?;
+        if !self.ready_for_selected_refresh() {
+            return Err("display selection is waiting for a settled frame boundary".into());
+        }
+        let verified = catalog.revalidate_rendered_choice(self.card, Some(epoch), choice, &mut check)
+            .map_err(|error| error.to_string())?;
+        if selection != verified {
+            return Err("display selection changed before requesting TEST_ONLY".into());
+        }
+        let prepared = self.prepare_selected_refresh(verified.connector, verified.timing)?;
+        self.test_prepared_selected_refresh(&prepared, &mut check)?;
+        check()?;
+        Ok(prepared)
+    }
+
     /// Check the mode without applying it, on the very descriptor/fronts
     /// that own this presentation epoch. The owner still supplies the live
     /// libseat/udev guard. In particular there is no transferable pass token:

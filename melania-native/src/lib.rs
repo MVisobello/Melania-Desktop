@@ -64,6 +64,7 @@ pub mod native_drm_node_identity;
 pub mod native_drm_master;
 pub mod native_gpu_watch;
 pub mod native_output_dispatch;
+mod native_refresh_confirmation;
 pub mod native_shm_output_scene;
 pub mod native_shm_multi_presenter;
 pub mod native_surface_output_wire;
