@@ -724,6 +724,9 @@ impl LiveModeAdmission {
 fn allowed_selection(supported:&[FixtureMode],target:SelectedDisplay)->bool {
     match target.delta {
         DisplayDelta::Timing=>supported.contains(&(target.connector,target.timing)),
+        // This worker stages replacement swapchains for geometry changes.
+        // Refresh-only choices belong to a same-extent transaction.
+        DisplayDelta::RefreshOnly=>false,
         DisplayDelta::SoftwareOrientation{..}=>true, // catalog and preflight both fence the renderer
     }
 }
@@ -1189,6 +1192,7 @@ fn preflight_qemu_live_scene<'card>(
     }
     let candidate_half=match target.delta {
         DisplayDelta::Timing=>half,
+        DisplayDelta::RefreshOnly=>return Err("refresh-only change reached the geometry preview worker".into()),
         DisplayDelta::SoftwareOrientation{from,to}=>{
             let mut active=half.filter(|head|head.connector==target.connector)
                 .ok_or("live half-turn target is not the renderer's verified connector")?;
