@@ -156,7 +156,19 @@ fn authenticated_park_roles(state:&BridgeState)->Result<Vec<(u64,WlSurface)>,Box
 }
 
 fn park_bridge_frame_producers(state:&mut BridgeState)->Result<ParkedBridgeProducers,Box<dyn Error>> {
-    if state.selected_frame_producers_parked || !qemu_sleep_idle_pair(state) ||
+    park_bridge_frame_producers_at(state,false)
+}
+
+fn park_bridge_frame_producers_at(state:&mut BridgeState,after_original_frame:bool)
+    ->Result<ParkedBridgeProducers,Box<dyn Error>> {
+    let settled=if after_original_frame {
+        state.selected_one_frame.as_ref().is_some_and(|(_,epoch,deadline,submitted)|*submitted &&
+            Instant::now()<*deadline && state.native_presentation_guard.accepts(*epoch,state.lifecycle.seat_active())) &&
+            state.continuous_frame_count==3 && state.frame_callback_count==3 && qemu_retained_pair_quiescent(state)
+    } else {
+        state.selected_one_frame.is_none() && qemu_sleep_idle_pair(state)
+    };
+    if state.selected_frame_producers_parked || !settled ||
         state.continuous_presentation_token.is_some() || !state.client_dmabuf_imports.is_empty() ||
         state.window_interaction.active_key().is_some() || !state.pointer_buttons_held.is_empty() {
         return Err("selected bridge park requires the two original idle KMS-confirmed SHM roles".into());

@@ -322,6 +322,13 @@ if [[ "$dual_refresh_inventory" == 1 ]]; then
           dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY=YES_DISPOSABLE_QEMU '
           if [[ "$dual_refresh_active_selected" == 1 ]]; then
             dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_ACTIVE_SELECTED=YES_DISPOSABLE_QEMU '
+            case "${MELANIA_QEMU_FOCUSED_FRESH_FRAME:-}" in
+              '') ;;
+              YES_DISPOSABLE_QEMU)
+                test "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" = YES_DISPOSABLE_QEMU_GTK
+                dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_FRESH_FRAME=YES_DISPOSABLE_QEMU ' ;;
+              *) exit 78 ;;
+            esac
             case "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" in
               '') ;;
               YES_DISPOSABLE_QEMU) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU ' ;;
@@ -577,7 +584,9 @@ if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
   fi
   if [[ "$dual_refresh_active_selected" == 1 ]]; then
     active_oracle=--kernel-offers-active-selected-serial
-    if [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_REVERT || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
+    if [[ "${MELANIA_QEMU_FOCUSED_FRESH_FRAME:-}" == YES_DISPOSABLE_QEMU ]]; then
+      active_oracle=--kernel-offers-active-client-frame-serial
+    elif [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_REVERT || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
       active_oracle=--kernel-offers-active-manual-serial
     elif [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_KEEP || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
       active_oracle=--kernel-offers-active-kept-serial

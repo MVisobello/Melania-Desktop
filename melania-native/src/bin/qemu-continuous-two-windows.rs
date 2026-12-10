@@ -1044,6 +1044,11 @@ fn main()->Result<(),Box<dyn Error>> {
         None if state.selected_wire.is_none()=>None,
         _=>return Err("active selected client requires its independent capture gate".into()),
     };
+    let active_preview_frame=match std::env::var("MELANIA_QEMU_ACTIVE_SELECTED_RATE_FRESH_FRAME").as_deref(){
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if active_capture.is_some() && !active_keep=>true,
+        _=>return Err("fresh preview test requires isolated timeout and exact original wire peer".into()),
+    };
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     let wake_input_only=match std::env::var("MELANIA_QEMU_DUAL_WAKE_INPUT_ONLY").as_deref() {
@@ -1480,7 +1485,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 println!("MELANIA_QEMU_XDG_SECONDARY_ONLY_KEEP_SAME_PROXIES=true");
             }
         }
-        let right_repaint=active_capture.is_some() && index==3;
+        let right_repaint=active_capture.is_some() && (index==3 || (active_preview_frame && index==4));
         let surface=if index%2==1 && !right_repaint {&first} else {&second};
         if managed_role_pixels && matches!(index,3|5|7|9) {
             // A real client request (not a state-model fixture) changes the
@@ -1726,13 +1731,19 @@ fn main()->Result<(),Box<dyn Error>> {
             candidate_buffer.destroy();
             candidate_pool.destroy();
         }
-        if index==2 && state.selected_wire.is_some() {
+        if (index==2 || (active_preview_frame && index==3)) && state.selected_wire.is_some() {
             let [Some(left),Some(right)]=state.original_membership_outputs.clone() else {
                 return Err("active selected wire lost original wl_output proxies".into());
             };
             let baseline=|proxy:&wl_output::WlOutput|state.paired_done.iter().find(|row|&row.0==proxy)
                 .map(|row|row.3).ok_or("active selected wire has no original wl_output.done");
-            state.selected_wire.as_mut().unwrap().done_baseline=[baseline(&left)?,baseline(&right)?];
+            if index==2 {
+                state.selected_wire.as_mut().unwrap().done_baseline=[baseline(&left)?,baseline(&right)?];
+            } else {
+                println!("MELANIA_QEMU_ACTIVE_SELECTED_PREVIEW_FRAME_CALLBACK=surface:{} output:{} sequence:3",
+                    second.id().protocol_id(),right.id().protocol_id());
+                std::io::stdout().flush()?;
+            }
             let limit=Instant::now()+Duration::from_secs(65);
             loop {
                 queue.roundtrip(&mut state)?;
@@ -1744,12 +1755,13 @@ fn main()->Result<(),Box<dyn Error>> {
                     proxy.attach(&first,&second,&right,&left);
                     wire.attached=true;
                 }
-                if wire.completed==if active_keep {1} else {2} {break;}
+                if wire.completed==if active_keep || (active_preview_frame && index==2) {1} else {2} {break;}
                 std::thread::sleep(Duration::from_millis(12));
             }
         }
         if let Some(gate)=active_capture.as_ref() {
-            if index==2 {
+            let last_before_restored=if active_preview_frame {3} else {2};
+            if index==last_before_restored {
                 let limit=Instant::now()+Duration::from_secs(8);
                 while !gate.is_file() {
                     if Instant::now()>=limit{return Err("active guest did not prove the held restored scanout".into());}
@@ -1759,7 +1771,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 if std::fs::read(gate)?!=expected {
                     return Err("active guest capture gate was not the actual restored readback".into());
                 }
-            } else if index==3 {
+            } else if index==last_before_restored+1 {
                 // Both original roles remain alive through compositor/KMS
                 // shutdown; do not generate a removal repaint on disconnect.
                 println!("MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=surface:{} output:{}",

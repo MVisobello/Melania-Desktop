@@ -24,12 +24,34 @@ struct Leg {
     cookie:NonZeroU64,
 }
 
+pub type PreviewFrameReceipt=crate::native_output_dispatch::MultiOutputFlipReceipt;
+
+/// A non-authorizing witness connecting exactly one ordinary frame to a live
+/// candidate. The bridge still has to verify its own role and output state.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct PreviewFrameWindow {
+    leg:Leg,
+    pub selected:drm::control::connector::Handle,
+    pub deadline:Instant,
+}
+
+#[derive(Default)]
+enum PreviewFramePhase {
+    #[default] Idle,
+    Offered(PreviewFrameWindow),
+    Admitted(PreviewFrameWindow),
+    Presented(PreviewFrameWindow),
+    Closed,
+}
+
 #[allow(dead_code)]
 pub(super) enum BridgeReceipt {
     /// Metadata publication is independently acknowledged; it is not proof
     /// that an original Wayland resource observed wl_output.done.
     MetadataPublished(Scope,NonZeroU64,Instant),
     OriginalClientObserved(Scope,NonZeroU64,Instant),
+    FrameAdmitted(PreviewFrameWindow),
+    FrameParked(PreviewFrameWindow),
     RestoreExpired(Scope,NonZeroU64),
     RestoreRequested(QemuSelectedManualRestore),
     KeepRequested(QemuSelectedKeep),
@@ -43,6 +65,8 @@ pub struct RetainedLane {
     pub(crate) start:Receiver<Scope>,
     pub(super) receipts:Receiver<BridgeReceipt>,
     pub(super) fronts:SyncSender<TaggedFronts>,
+    frame_offer:SyncSender<PreviewFrameWindow>,
+    frame_result:SyncSender<(PreviewFrameWindow,PreviewFrameReceipt)>,
     settled:SyncSender<(Scope,bool)>,
 }
 
@@ -58,6 +82,9 @@ pub struct RetainedBridgeControl {
     start:SyncSender<Scope>,
     receipts:SyncSender<BridgeReceipt>,
     fronts:Receiver<TaggedFronts>,
+    frame_offer:Receiver<PreviewFrameWindow>,
+    frame_result:Receiver<(PreviewFrameWindow,PreviewFrameReceipt)>,
+    frame_phase:PreviewFramePhase,
     settled:Receiver<(Scope,bool)>,
     owner:crate::qemu_retained_terminal_owner::RetainedTerminalOwner,
     stage:u8,
@@ -76,8 +103,12 @@ impl RetainedBridgeControl {
         let (receipts,worker_receipts)=std::sync::mpsc::sync_channel(1);
         let (worker_fronts,fronts)=std::sync::mpsc::sync_channel(1);
         let (worker_settled,settled)=std::sync::mpsc::sync_channel(1);
-        Ok((Self{scope,start,receipts,fronts,settled,owner:owner.clone(),stage:0},
-            RetainedLane{scope,start:worker_start,receipts:worker_receipts,fronts:worker_fronts,settled:worker_settled},
+        let (worker_offer,frame_offer)=std::sync::mpsc::sync_channel(1);
+        let (worker_result,frame_result)=std::sync::mpsc::sync_channel(1);
+        Ok((Self{scope,start,receipts,fronts,frame_offer,frame_result,frame_phase:PreviewFramePhase::Idle,
+                settled,owner:owner.clone(),stage:0},
+            RetainedLane{scope,start:worker_start,receipts:worker_receipts,fronts:worker_fronts,
+                frame_offer:worker_offer,frame_result:worker_result,settled:worker_settled},
             owner))
     }
 
@@ -122,19 +153,71 @@ impl RetainedBridgeControl {
     pub fn original_client_observed(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64,seen:Instant)->Result<(),&'static str>{
         self.send(3,current,BridgeReceipt::OriginalClientObserved(self.scope,cookie,seen))
     }
+    pub fn take_frame_offer(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64,
+        selected:drm::control::connector::Handle,deadline:Instant)->Result<Option<PreviewFrameWindow>,&'static str>{
+        use std::sync::mpsc::TryRecvError;
+        self.phase(4,current)?;
+        if !matches!(self.frame_phase,PreviewFramePhase::Idle) {return Err("duplicate preview frame offer");}
+        match self.frame_offer.try_recv(){
+            Ok(window) if window.leg==(Leg{scope:self.scope,cookie}) && window.selected==selected &&
+                window.deadline==deadline && Instant::now()<deadline=>{
+                self.frame_phase=PreviewFramePhase::Offered(window);
+                Ok(Some(window))
+            }
+            Err(TryRecvError::Empty)=>Ok(None),
+            _=>Err("preview frame offer was foreign, expired, or closed"),
+        }
+    }
+    pub fn admit_frame(&mut self,current:Option<ModePreviewEpoch>,window:PreviewFrameWindow)->Result<(),&'static str>{
+        self.phase(4,current)?;
+        if !matches!(self.frame_phase,PreviewFramePhase::Offered(expected) if expected==window) ||
+            Instant::now()>=window.deadline {return Err("preview frame admission did not match a live offer");}
+        self.receipts.try_send(BridgeReceipt::FrameAdmitted(window)).map_err(|_|"preview frame admission queue lost")?;
+        self.frame_phase=PreviewFramePhase::Admitted(window);
+        Ok(())
+    }
+    pub fn take_frame_receipt(&mut self,current:Option<ModePreviewEpoch>,window:PreviewFrameWindow)
+        ->Result<Option<PreviewFrameReceipt>,&'static str>{
+        use std::sync::mpsc::TryRecvError;
+        self.phase(4,current)?;
+        if !matches!(self.frame_phase,PreviewFramePhase::Admitted(expected) if expected==window) ||
+            Instant::now()>=window.deadline {return Err("preview frame receipt did not match a live admission");}
+        match self.frame_result.try_recv(){
+            Ok((actual,receipt)) if actual==window && receipt.connector==window.selected=>{
+                self.frame_phase=PreviewFramePhase::Presented(window);
+                Ok(Some(receipt))
+            }
+            Err(TryRecvError::Empty)=>Ok(None),
+            _=>Err("preview frame result was foreign or closed"),
+        }
+    }
+    pub fn confirm_frame_parked(&mut self,current:Option<ModePreviewEpoch>,window:PreviewFrameWindow)
+        ->Result<(),&'static str>{
+        self.phase(4,current)?;
+        if !matches!(self.frame_phase,PreviewFramePhase::Presented(expected) if expected==window) ||
+            Instant::now()>=window.deadline {return Err("preview frame producer park did not match settled frame");}
+        self.receipts.try_send(BridgeReceipt::FrameParked(window)).map_err(|_|"preview frame final park queue lost")?;
+        self.frame_phase=PreviewFramePhase::Closed;
+        Ok(())
+    }
     pub fn authorized_expiry(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64)->Result<(),&'static str>{
+        if !matches!(self.frame_phase,PreviewFramePhase::Idle|PreviewFramePhase::Closed) {
+            return Err("preview reverse before the ordinary frame producers were parked");
+        }
         self.send(4,current,BridgeReceipt::RestoreExpired(self.scope,cookie))
     }
     pub fn authorized_manual_restore(&mut self,current:Option<ModePreviewEpoch>,
         request:QemuSelectedManualRestore)->Result<(),&'static str>{
-        if request.epoch!=self.scope.epoch || request.queue!=self.scope.queue {
+        if !matches!(self.frame_phase,PreviewFramePhase::Idle) ||
+            request.epoch!=self.scope.epoch || request.queue!=self.scope.queue {
             return Err("retained manual reverse belongs to a different candidate queue");
         }
         self.send(4,current,BridgeReceipt::RestoreRequested(request))
     }
     pub fn authorized_keep(&mut self,current:Option<ModePreviewEpoch>,
         request:QemuSelectedKeep)->Result<(),&'static str>{
-        if request.epoch!=self.scope.epoch || request.queue!=self.scope.queue {
+        if !matches!(self.frame_phase,PreviewFramePhase::Idle) ||
+            request.epoch!=self.scope.epoch || request.queue!=self.scope.queue {
             return Err("retained Keep belongs to a different candidate queue");
         }
         self.send(4,current,BridgeReceipt::KeepRequested(request))
@@ -226,8 +309,10 @@ pub(crate) fn exercise_retained(
     card:&DrmDeviceFd,owner:&crate::qemu_retained_terminal_owner::RetainedTerminalOwner,lane:&RetainedLane,
     mut guard:impl FnMut()->Result<(),String>,mut exclusive_inputs:impl FnMut()->Result<(),Box<dyn Error>>,
     presenter:&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    fresh_client_frame:bool,
     mut paint_candidate:impl FnMut(&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>,
-        &mut dyn FnMut()->Result<(),String>,Instant)->Result<(),Box<dyn Error>>,
+        &mut dyn FnMut()->Result<(),String>,Instant,Option<PreviewFrameWindow>)
+        ->Result<Option<PreviewFrameReceipt>,Box<dyn Error>>,
 )->Result<bool,Box<dyn Error>>{
     if lane.scope.epoch.routing_revision==0 {return Err("selected retained scope lacks pinned routing".into());}
     let mut candidate_cookie=None;
@@ -243,6 +328,7 @@ pub(crate) fn exercise_retained(
     },Some(&mut *presenter),Some((lane.scope.epoch,lane.scope.queue)),Some(&mut |fronts,guard,presenter|{
         let (_crtc,cookie,submitted,event_time)=fronts.event.identity();
         let phase=fronts.phase;
+        let selected=fronts.selected;
         let leg=Leg{scope:lane.scope,cookie};
         let mut next=|until|read_until(&lane.receipts,until,||{guard()?;exclusive_inputs()});
         match phase {
@@ -268,20 +354,48 @@ pub(crate) fn exercise_retained(
                     std::thread::sleep(POLL);
                 }
                 if Instant::now()>=deadline {return Err("candidate repaint missed the real preview window".into());}
-                paint_candidate(presenter,guard,deadline)?;
+                let fresh=if fresh_client_frame {
+                    exclusive_inputs()?;
+                    let window=PreviewFrameWindow{leg,selected,deadline};
+                    lane.frame_offer.try_send(window)?;
+                    let limit=(Instant::now()+PUBLICATION_RECEIPT_BOUND).min(deadline);
+                    // The exact bridge can place the admitted buffer in the
+                    // ordinary stream just after sending FrameAdmitted.
+                    match read_until(&lane.receipts,limit,||{guard()?;Ok(())})? {
+                        BridgeReceipt::FrameAdmitted(actual) if actual==window=>{},
+                        _=>return Err("selected client frame lacked the exact admission".into()),
+                    }
+                    let receipt=paint_candidate(presenter,guard,limit,Some(window))?
+                        .ok_or("admitted client produced no real selected CRTC receipt")?;
+                    if receipt.connector!=selected {return Err("preview client reached a foreign output".into());}
+                    lane.frame_result.try_send((window,receipt))?;
+                    match read_until(&lane.receipts,limit,||{guard()?;exclusive_inputs()})? {
+                        BridgeReceipt::FrameParked(actual) if actual==window=>{},
+                        _=>return Err("preview client producer did not repark".into()),
+                    }
+                    Some(receipt)
+                } else {
+                    if paint_candidate(presenter,guard,deadline,None)?.is_some() {
+                        return Err("parked scene unexpectedly advanced a client front".into());
+                    }
+                    None
+                };
                 guard()?;
                 exclusive_inputs()?;
                 if Instant::now()>=deadline {return Err("candidate repaint ran past expiry".into());}
                 let decision=read_until(&lane.receipts,deadline+EXPIRED_CONTROL_MARGIN,||{guard()?;exclusive_inputs()})?;
                 let now=Instant::now();
                 match decision {
-                    BridgeReceipt::KeepRequested(request) if accepted_keep(leg,witnessed,deadline,now,&request)=>{
+                    BridgeReceipt::KeepRequested(request) if fresh.is_none() && accepted_keep(leg,witnessed,deadline,now,&request)=>{
                         if !matches!(lane.receipts.try_recv(),Err(std::sync::mpsc::TryRecvError::Empty)) {
                             return Err("retained Keep found a trailing or disconnected control queue".into());
                         }
                         return Ok(CandidateDisposition::Keep);
                     },
                     other=>authorized_reverse(leg,witnessed,deadline,now,other)?,
+                }
+                if let Some(receipt)=fresh {
+                    return Ok(CandidateDisposition::ReverseAfterFrame{generation:receipt.generation,receipt});
                 }
             }
             TaggedPhase::Restored=>{

@@ -2132,6 +2132,14 @@ run_native_xdg_multihead_shm_probe() (
     fi
   fi
 
+  local fresh_preview_frame="${MELANIA_QEMU_DUAL_REFRESH_FRESH_FRAME:-}" forbidden_frame=4
+  if [[ -n "$fresh_preview_frame" ]]; then
+    [[ "$fresh_preview_frame" == YES_DISPOSABLE_QEMU && "$settings_try" == YES_DISPOSABLE_QEMU_GTK ]] ||
+      fatal 'fresh_selected_frame_requires_isolated_gtk_timeout'
+    server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRAME=YES_DISPOSABLE_QEMU)
+    forbidden_frame=5
+  fi
+
   local late_queue="${MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE:-}"
   if [[ -n "$late_queue" ]]; then
     [[ "$late_queue" == YES_DISPOSABLE_QEMU && "$inventory" == YES_DISPOSABLE_QEMU &&
@@ -2359,6 +2367,9 @@ run_native_xdg_multihead_shm_probe() (
       if [[ "$keep_selected" == 1 ]]; then
         keep_client+=(MELANIA_QEMU_ACTIVE_SELECTED_RATE_KEEP=YES_DISPOSABLE_QEMU)
       fi
+      if [[ -n "$fresh_preview_frame" ]]; then
+        keep_client+=(MELANIA_QEMU_ACTIVE_SELECTED_RATE_FRESH_FRAME=YES_DISPOSABLE_QEMU)
+      fi
       local gtk_decision_gate='' gtk_decision_tag=''
       if [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ||
             "$settings_try" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
@@ -2448,6 +2459,11 @@ run_native_xdg_multihead_shm_probe() (
       fi
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=74993 ' 18
       capture_active_selected 74993 74993
+      if [[ -n "$fresh_preview_frame" ]]; then
+        wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRONT_VERIFIED=generation=3 ' 22
+        wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_PREVIEW_FRAME_CALLBACK=.+sequence:3$' 5
+        capture_active_selected 74993 AFTER_CLIENT
+      fi
       if [[ "$settings_try" == YES_DISPOSABLE_QEMU_REVERT ]]; then
         local revert_receipt
         revert_receipt="$(MELANIA_QEMU_ACTIVE_SETTINGS_REQUEST=YES_DISPOSABLE_QEMU timeout 7s \
@@ -2511,7 +2527,7 @@ run_native_xdg_multihead_shm_probe() (
       [[ "$status" == 0 ]] &&
         grep -Fqx 'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' "$dir/server.log" &&
         grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
-        ! grep -Eq '^MELANIA_NATIVE_(CONTINUOUS_FRAME_SUBMITTED=4|WINDOW_REMOVED=|PERSISTENT_KMS_DRAIN_PENDING=)' "$dir/server.log" ||
+        ! grep -Eq "^MELANIA_NATIVE_(CONTINUOUS_FRAME_SUBMITTED=${forbidden_frame}|WINDOW_REMOVED=|PERSISTENT_KMS_DRAIN_PENDING=)" "$dir/server.log" ||
         fatal 'active_selected_console_shutdown_did_not_preserve_both_original_roles'
       capture_stage="$(mktemp "$dir/.active-selected-console.XXXXXX")" ||
         fatal 'active_selected_console_receipt_stage_failed'

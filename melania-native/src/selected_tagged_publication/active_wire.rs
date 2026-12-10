@@ -64,6 +64,11 @@ pub(in super::super) fn exercise_active_wire(
         Ok("YES_DISPOSABLE_QEMU") if require_settings_try && !manual_revert=>true,
         _=>return Err("retained Keep requires its own isolated Settings request fixture".into()),
     };
+    let fresh_frame=match std::env::var("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRAME").as_deref(){
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if require_settings_try && !manual_revert && !allow_keep=>true,
+        _=>return Err("selected client frame needs isolated Settings timeout mode".into()),
+    };
     let epoch=controller.epoch();
     let mut held=Some(park_bridge_frame_producers(state)?);
     let result=(||->Result<(),Box<dyn Error>>{
@@ -128,9 +133,51 @@ pub(in super::super) fn exercise_active_wire(
         controller.original_client_observed(current(state,epoch),candidate_cookie,observed)?;
         // The Keep fixture uses the candidate observation as its sole
         // release. Hold it until the dispatcher actually adopts the mode.
-        if !allow_keep {wire_peer(state)?.acknowledge(candidate_cookie)?;}
+        if !allow_keep && !fresh_frame {wire_peer(state)?.acknowledge(candidate_cookie)?;}
         let deadline=ack.shown.checked_add(melania_native::native_mode_preview::MODE_CONFIRMATION_WINDOW)
             .ok_or("retained confirmation deadline overflow")?;
+        let mut reverse_fronts=candidate.routes().clone();
+        if fresh_frame {
+            let frame=wait(state,parked,epoch,Some(deadline),&mut verified_pulse,|state|
+                Ok(controller.take_frame_offer(current(state,epoch),candidate_cookie,right,deadline)?))?;
+            let frame_bound=(Instant::now()+RECEIPT_LIMIT).min(frame.deadline);
+            let original_roles=parked.roles.clone();
+            let original_right=original_roles[1].1.clone();
+            return_bridge_frame_producers(state,&mut held)?;
+            state.selected_one_frame=Some((original_right,epoch.presentation,frame_bound,false));
+            controller.admit_frame(current(state,epoch),frame)?;
+            wire_peer(state)?.acknowledge(candidate_cookie)?;
+            let mut shown=None;
+            let completion=loop {
+                verified_pulse(state)?;
+                state.continuous_submission_failure.check()?;
+                if current(state,epoch).is_none() || Instant::now()>=frame_bound ||
+                    !wire_peer(state)?.attached() || authenticated_park_roles(state)?!=original_roles ||
+                    !state.pointer_buttons_held.is_empty() || state.window_interaction.active_key().is_some() {
+                    return Err("selected preview lost the original client or active seat during frame".into());
+                }
+                if shown.is_none(){shown=controller.take_frame_receipt(current(state,epoch),frame)?;}
+                if let Some(receipt)=shown.filter(|_|state.continuous_frame_count==3 && state.frame_callback_count==3) {
+                    break receipt;
+                }
+            };
+            let (live,live_modes)=readback(fd)?;
+            let expected_generation=state.continuous_redraw.presented_generation().ok_or("no current presented client frame")?;
+            let original_front=candidate.routes().active.iter().find(|r|r.connector==right)
+                .ok_or("no original selected front before the fresh frame")?.original_fb;
+            reverse_fronts=melania_native::native_output_topology::advance_selected_preview_front(
+                candidate.routes(),new_modes,right,expected_generation,&completion,&live,&live_modes)?;
+            policy.record_verified_front(candidate_cookie,original_front,&completion,current(state,epoch),Instant::now())
+                .map_err(|why|format!("preview new front could not carry through reverse: {why:?}"))?;
+            held=Some(park_bridge_frame_producers_at(state,true)?);
+            state.selected_one_frame=None;
+            check(state,held.as_ref().unwrap(),epoch)?;
+            controller.confirm_frame_parked(current(state,epoch),frame)?;
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRONT_VERIFIED=generation={} connector={} crtc={} old_fb={} fb={}",
+                completion.generation,u32::from(right),u32::from(completion.crtc),
+                u32::from(original_front),u32::from(completion.framebuffer));
+        }
+        let parked=held.as_ref().ok_or("selected preview lost its reparked producers")?;
         use melania_native::native_mode_preview_ipc::QemuRetainedModeDecision;
         enum Disposition {
             Expired,
@@ -188,10 +235,10 @@ pub(in super::super) fn exercise_active_wire(
         let restored=wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
             Ok(controller.take_fronts(TaggedPhase::Restored,current(state,epoch))?))?;
         let (reverse_source,reverse_target)=restored.modes();
-        verify_unchanged_scanout_epoch(candidate.routes(),new_modes,restored.routes(),reverse_source)?;
-        verify_unchanged_scanout_epoch(&initial.0,&initial.1,restored.routes(),reverse_target)?;
+        verify_unchanged_scanout_epoch(&reverse_fronts,new_modes,restored.routes(),reverse_source)?;
+        verify_unchanged_scanout_epoch(&reverse_fronts,&initial.1,restored.routes(),reverse_target)?;
         let actual=readback(fd)?;
-        verify_unchanged_scanout_epoch(&initial.0,&initial.1,&actual.0,&actual.1)?;
+        verify_unchanged_scanout_epoch(&reverse_fronts,&initial.1,&actual.0,&actual.1)?;
         let (reverse_crtc,reverse_cookie,_,event_at)=restored.event().identity();
         let right_crtc=initial.0.active.iter().find(|r|r.connector==right).ok_or("old right CRTC disappeared")?.crtc;
         if restored.selected()!=right || reverse_crtc!=right_crtc || event_at>Instant::now() {

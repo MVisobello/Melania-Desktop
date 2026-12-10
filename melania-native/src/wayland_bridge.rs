@@ -425,6 +425,7 @@ struct BridgeState {
     persistent_shutdown_signal:Arc<AtomicBool>,
     continuous_worker:Option<ContinuousKmsWorker>,
     selected_frame_producers_parked:bool,
+    selected_one_frame:Option<(WlSurface,melania_native::native_presentation_guard::PresentationToken,Instant,bool)>,
     selected_wire_peer:Option<qemu_selected_wayland_peer::OriginalWirePeer>,
     // Keep one pending wl_shm buffer per real client surface, not globally.
     continuous_inflight:Option<ContinuousFlight>,
@@ -3912,6 +3913,15 @@ impl CompositorHandler for BridgeState {
         if self.selected_frame_producers_parked {
             self.continuous_submission_failure.record("client committed during selected-only queue park".into());
             return;
+        }
+        if let Some((original,epoch,deadline,submitted))=self.selected_one_frame.as_mut() {
+            if *submitted || *original!=*surface || !surface.is_alive() ||
+                !self.native_presentation_guard.accepts(*epoch,self.lifecycle.seat_active()) ||
+                Instant::now()>=*deadline {
+                self.continuous_submission_failure.record("foreign or duplicate commit during selected preview frame".into());
+                return;
+            }
+            *submitted=true;
         }
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.pre_epoch.is_some() && s.fresh.is_none()) {
             let assignment=with_states(surface,|states|{
@@ -8205,7 +8215,9 @@ fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
         };
         state.continuous_frame_count==frames && u64::from(state.frame_callback_count)==frames
     };
-    stable_frames &&
+    stable_frames && qemu_retained_pair_quiescent(state)
+}
+fn qemu_retained_pair_quiescent(state:&BridgeState)->bool {
     state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&
     state.continuous_client_ledger.waiting_len()==0 &&
     state.direct_gpu_clients.is_idle() && state.direct_gpu_pending.is_none() &&
@@ -8378,7 +8390,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
-        continuous_worker:None,selected_frame_producers_parked:false,selected_wire_peer:None,continuous_inflight:None,
+        continuous_worker:None,selected_frame_producers_parked:false,selected_one_frame:None,selected_wire_peer:None,continuous_inflight:None,
         continuous_presentation_token:None,
         continuous_submission_failure:Default::default(),
         prepared_vt:if prepared_vt_enabled {PreparedVt::Armed} else {PreparedVt::Off},
@@ -10441,6 +10453,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         return Err("active retained mode aborted by seat loss or shutdown".into());
                     }
                     display.dispatch_clients(state)?;
+                    if state.selected_one_frame.is_some() && state.continuous_worker.is_some() {
+                        state.poll_continuous_kms()?;
+                    }
                     display.flush_clients()?;
                     Ok(())
                 })?;

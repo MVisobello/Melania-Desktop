@@ -1941,7 +1941,7 @@ pub use qemu_selected_rate_tagged::{VerifiedTaggedModeCompletion,TaggedPhase,Tag
 mod qemu_selected_retained_transport;
 #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
 #[doc(hidden)]
-pub use qemu_selected_retained_transport::{RetainedLane,RetainedBridgeControl};
+pub use qemu_selected_retained_transport::{RetainedLane,RetainedBridgeControl,PreviewFrameWindow,PreviewFrameReceipt};
 #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
 pub(crate) use qemu_selected_retained_transport::exercise_retained;
 #[cfg(not(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little")))]

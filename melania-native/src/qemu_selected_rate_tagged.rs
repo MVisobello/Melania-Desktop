@@ -165,7 +165,17 @@ impl TaggedFronts {
         &[crate::native_output_topology::ActiveOutputTiming<Mode>]) {(&self.before,&self.target)}
 }
 
-pub(super) enum CandidateDisposition { Reverse, Keep }
+pub(super) enum CandidateDisposition {
+    Reverse,
+    Keep,
+    /// Only the scoped preview ordinary-frame pump may supply this, after
+    /// consuming the exact selected CRTC's real new client presentation.
+    #[allow(dead_code)]
+    ReverseAfterFrame {
+        generation:u64,
+        receipt:crate::native_output_dispatch::MultiOutputFlipReceipt,
+    },
+}
 
 /// A retained result exists only after the selected DRM state has been
 /// verified both before and after closing the temporary mode handles.
@@ -199,7 +209,7 @@ pub(super) fn exercise_classified(
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     let fd_flags=unsafe{libc::fcntl(card.as_fd().as_raw_fd(),libc::F_GETFL)};
     if fd_flags<0 || fd_flags&libc::O_NONBLOCK==0 {return Err("tagged diagnostic needs existing nonblocking seat FD".into());}
-    let (routes,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    let (mut routes,modes)=inspect_stable_active_outputs_with_timings(card)?;
     if routes.active.len()!=2 {return Err("tagged diagnostic requires exactly two acquired routes".into());}
     let mut virtual_heads=[None,None];
     for head in &routes.active {
@@ -244,11 +254,12 @@ pub(super) fn exercise_classified(
     } else {None};
     let mut candidate_modes=modes.clone();
     candidate_modes.iter_mut().find(|mode|mode.crtc==right.crtc).ok_or("lost selected mode")?.mode=after;
-    let verify=|expected:&[_],id:u64,guard:&mut dyn FnMut()->Result<(),String>|->Result<(),Box<dyn Error>>{
+    let verify=|routes:&crate::native_output_topology::NativeOutputTopology,expected:&[_],id:u64,
+        guard:&mut dyn FnMut()->Result<(),String>|->Result<(),Box<dyn Error>>{
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         let live=inspect_stable_active_outputs_with_timings(card)?;
-        verify_unchanged_scanout_epoch(&routes,expected,&live.0,&live.1)?;
+        verify_unchanged_scanout_epoch(routes,expected,&live.0,&live.1)?;
         if get_property(card,right.crtc,b"MODE_ID")?!=(key,id)
            || read_orientation(card,left)?!=OutputOrientation::Normal || read_orientation(card,right)?!=OutputOrientation::Normal
            || guardless_exact_r0_pair(card,right,before)?!=after {
@@ -264,7 +275,7 @@ pub(super) fn exercise_classified(
         (TaggedPhase::Candidate,modes.as_slice(),candidate_modes.as_slice(),pid|1),
         (TaggedPhase::Restored,candidate_modes.as_slice(),modes.as_slice(),pid|2),
     ] {
-        verify(expected_source,source,&mut guard)?;
+        verify(&routes,expected_source,source,&mut guard)?;
         let leg=match phase {TaggedPhase::Candidate=>SelectedRefreshLeg::Apply,TaggedPhase::Restored=>SelectedRefreshLeg::Restore};
         let current_scope=||->Result<Option<SelectedRefreshEventScope>,String>{
             let Some((preview,operation))=transaction else {return Ok(None);};
@@ -284,7 +295,7 @@ pub(super) fn exercise_classified(
                         }))
                     })?;
             println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_PRESENTER_LEG={label} cookie:{}",proof.cookie);
-            verify(expected_result,proof.mode_blob,&mut guard)?;
+            verify(&routes,expected_result,proof.mode_blob,&mut guard)?;
             println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT={label} cookie:{}",proof.cookie);
             println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_NATIVE_WRITER={label} cookie:{} crtc:{} sequence:{}",
                      proof.cookie,u32::from(proof.crtc),proof.sequence);
@@ -295,34 +306,47 @@ pub(super) fn exercise_classified(
             let target=match phase {TaggedPhase::Candidate=>candidate,TaggedPhase::Restored=>rollback};
             card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,
                 selected_mode_id_r0_request(right.crtc,key,target))?;
-            verify(expected_source,source,&mut guard)?;
+            verify(&routes,expected_source,source,&mut guard)?;
             let (event,_)=selected_tagged_commit(card,right.crtc,key,target,cookie,attempted,&mut guard,None)?;
-            verify(expected_result,target,&mut guard)?;
+            verify(&routes,expected_result,target,&mut guard)?;
             (event,target)
         };
         source=target;
         let (_,cookie,_,_)=event.identity();
+        let right_front=routes.active.iter().find(|r|r.connector==right.connector)
+            .ok_or("verified selected refresh lost its scanout front")?.original_fb;
         println!("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE={label} right:{}:{}:{} left:{}:{}:{} cookie:{cookie}",
-            u32::from(right.connector),u32::from(right.crtc),u32::from(right.original_fb),
+            u32::from(right.connector),u32::from(right.crtc),u32::from(right_front),
             u32::from(left.connector),u32::from(left.crtc),u32::from(left.original_fb));
         if let Some(callback)=settle.as_mut() {
             let disposition=callback(TaggedFronts{phase,event,selected:right.connector,routes:routes.clone(),
                 before:expected_source.to_vec(),target:expected_result.to_vec()},&mut guard,
                 presenter.as_deref_mut().ok_or("lost retained scene presenter")?)?;
+            if let CandidateDisposition::ReverseAfterFrame{generation,ref receipt}=disposition {
+                if phase!=TaggedPhase::Candidate ||
+                    !presenter.as_deref_mut().ok_or("lost selected ordinary-frame presenter")?
+                        .verify_quiescent_topology()? {
+                    return Err("only a settled candidate may change its selected client front".into());
+                }
+                guard()?;
+                let (live,live_modes)=inspect_stable_active_outputs_with_timings(card)?;
+                routes=crate::native_output_topology::advance_selected_preview_front(
+                    &routes,expected_result,right.connector,generation,receipt,&live,&live_modes)?;
+            }
             // A callback or a long wait cannot turn a changed peer/route/FB into
             // a valid source for reverse, or a stale restore into cleanup.
-            verify(expected_result,target,&mut guard)?;
+            verify(&routes,expected_result,target,&mut guard)?;
             if matches!(disposition,CandidateDisposition::Keep) {
                 if phase!=TaggedPhase::Candidate {return Err("only a live candidate can be kept".into());}
                 blobs.inner.close()?;
-                verify(expected_result,target,&mut guard)?;
+                verify(&routes,expected_result,target,&mut guard)?;
                 return Ok(Some(KeptRefresh{selected:right.connector,routes:routes.clone(),target:expected_result.to_vec()}));
             }
         }
     }
-    verify(&modes,source,&mut guard)?;
+    verify(&routes,&modes,source,&mut guard)?;
     blobs.inner.close()?;
-    verify(&modes,source,&mut guard)?;
+    verify(&routes,&modes,source,&mut guard)?;
     Ok(None)
 }
 

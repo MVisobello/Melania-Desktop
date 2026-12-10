@@ -246,6 +246,31 @@ pub(super) fn drm_readable(card:&DrmDeviceFd)->Result<bool,Box<dyn Error>> {
     Ok(flags.contains(PollFlags::IN))
 }
 
+/// Drain the same ordinary presentation path whether a stable output is in
+/// its saved mode or its temporary preview mode. This does not acknowledge the
+/// application: an optional mode-preview observer must first verify the live
+/// fronts against its own output contract.
+fn complete_direct_shm_frame(
+    card:&DrmDeviceFd,
+    presenter:&mut NativeShmMultiPresenter,
+    flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    scene:&mut RecoverableLogicalScene,
+    ticket:crate::continuous_redraw::PlannedSceneFrame,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    on_receipt:impl FnMut(&crate::native_output_dispatch::MultiOutputFlipReceipt)->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let mut on_receipt=on_receipt;
+    loop {
+        guard()?;
+        presenter.check_deadline(flips,Instant::now())?;
+        if !drm_readable(card)? {continue;}
+        if let Some(confirmed)=presenter.on_drm_readable_with(flips,scene,&mut *guard,&mut on_receipt)? {
+            if confirmed!=ticket {return Err("multihead presenter returned a foreign scheduler ticket".into());}
+            return Ok(());
+        }
+    }
+}
+
 /// Consume the authenticated direct control header. The payload travels on
 /// the separate bounded owned-SHM lane and must match all three identities.
 fn frame_identity(header:&[u8;32],previous:Option<FrameIdentity>)
@@ -553,6 +578,82 @@ fn inspect_fresh_preview_shm<'a>(
         return Err("preview did not receive new opaque client pixels");
     }
     Ok(pixels)
+}
+
+/// One ordinary original-client frame inside a selected-refresh preview.
+/// The bridge must already have reopened the exact producers for the selected
+/// surface only. No fallback loop, synthetic callback, or new acquisition.
+fn present_one_selected_preview_frame(
+    card:&DrmDeviceFd,
+    stream:&mut UnixStream,
+    gpu:&std::sync::mpsc::Receiver<DirectGpuFrame>,
+    presenter:&mut NativeShmMultiPresenter,
+    flips:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    scene:&mut RecoverableLogicalScene,
+    last:FrameIdentity,
+    selected:connector::Handle,
+    deadline:Instant,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    mut paint:impl FnMut(&RecoverableLogicalScene,ScanoutProjection,framebuffer::Handle,FrameIdentity)
+        ->Result<(),String>,
+)->Result<(FrameIdentity,crate::native_output_dispatch::MultiOutputFlipReceipt),Box<dyn Error>> {
+    use crate::native_output_topology::{advance_selected_preview_front,inspect_stable_active_outputs_with_timings};
+    let mut live=||{
+        guard()?;
+        if Instant::now()>=deadline {return Err("selected client frame reached preview expiry".into());}
+        Ok(())
+    };
+    live()?;
+    if presenter.pending().is_some() || !flips.verify_quiescent_topology()? ||
+        !flips.dirty_outputs().is_empty() || scene.windows().len()!=2 ||
+        scene.windows().iter().any(|w|!w.visible) {
+        return Err("selected client frame requires both settled original roles".into());
+    }
+    let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
+    if baseline.active.len()!=2 {return Err("selected client frame requires the original two heads".into());}
+    let route=baseline.active.iter().find(|r|r.connector==selected)
+        .ok_or("selected client frame lost its CRTC")?;
+    let Some((id,job))=read_next_frame(stream,gpu,Some(last),Some(deadline),
+        ||false,|_|live().map_err(io::Error::other))? else {
+        return Err("original selected client frame did not arrive in the preview".into());
+    };
+    let slot=2;
+    let role=scene.get(slot).ok_or("selected client lost its original role")?;
+    if last.sequence.checked_add(1)!=Some(id.sequence) || last.generation.checked_add(1)!=Some(id.generation) ||
+        job.1!=slot || !id.accepted_after(Some(last),false) {
+        return Err("preview received a foreign, reordered or retained client frame".into());
+    }
+    inspect_fresh_preview_shm(&job.2,role,flips.scaled_layout())?;
+    let rect=role.rect;
+    let output=flips.scaled_layout().surface_output_assignment(
+        rect.x,rect.y,u32::try_from(rect.width)?,u32::try_from(rect.height)?,None);
+    if output.entered.as_slice()!=[u32::from(selected)] {
+        return Err("selected preview client frame was not entirely on the selected head".into());
+    }
+    let ticket=job.0;
+    presenter.submit_projected(flips,scene,job,Some(rect),Duration::from_secs(3),&mut live,
+        |next,projection,fb,_|{
+            if projection.native_head().id!=u32::from(selected) || fb==route.original_fb {
+                return Err("selected preview client frame tried to paint another head or the front".into());
+            }
+            paint(next,projection,fb,id)
+        })?;
+    let mut presented=None;
+    complete_direct_shm_frame(card,presenter,flips,scene,ticket,&mut live,|receipt|{
+        if receipt.connector!=selected || receipt.crtc!=route.crtc || receipt.framebuffer==route.original_fb ||
+            receipt.generation!=id.generation || presented.replace(*receipt).is_some() {
+            return Err("selected preview client frame received a foreign DRM completion".into());
+        }
+        Ok(())
+    })?;
+    let receipt=presented.ok_or("selected preview client frame never reached scanout")?;
+    let (fronts,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    advance_selected_preview_front(&baseline,&timings,selected,id.generation,&receipt,&fronts,&modes)?;
+    live()?;
+    println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
+        id.sequence,id.generation,u32::from(selected),u32::from(receipt.crtc),u32::from(receipt.framebuffer));
+    acknowledge(stream,id)?;
+    Ok((id,receipt))
 }
 
 type QemuHeadSlots=Vec<(connector::Handle,[framebuffer::Handle;2])>;
@@ -2505,13 +2606,32 @@ fn run_active_multi_shm(
                     }
                     let cage=post_ready_owner.ok_or("active retained grant lacks terminal ownership")?;
                     let lane=active_retained.as_ref().ok_or("active retained grant lacked its private queue")?;
+                    let fresh=match std::env::var("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRAME").as_deref(){
+                        Err(std::env::VarError::NotPresent)=>false,
+                        Ok("YES_DISPOSABLE_QEMU")=>true,
+                        _=>return Err("invalid disposable selected client frame opt-in".into()),
+                    };
+                    let original=prior.ok_or("preview repaint lacks an original scene generation")?;
+                    let mut advanced=None;
+                    // Both closures run on this one worker. The borrow ends
+                    // before any further frame/control read or modeset.
+                    let original_stream=std::cell::RefCell::new(&mut stream);
                     let kept=crate::native_atomic_output_test::exercise_retained(
-                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu),&mut flips,
-                        |presenter,guard,end| {
-                            let original=prior.ok_or("preview repaint lacks an original scene generation")?;
-                            repaint_selected_preview_existing_roles(&card,presenter,&scene,original.generation,
-                                end,guard,|out,fb,role|draw(&scene,out,fb,Some((role,role)),false,false))
+                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&original_stream.borrow(),&card,&gpu),
+                        &mut flips,fresh,|flips,guard,end,window| {
+                            if let Some(window)=window {
+                                let (id,receipt)=present_one_selected_preview_frame(&card,&mut original_stream.borrow_mut(),
+                                    &gpu,&mut presenter,flips,&mut scene,original,window.selected,end,guard,
+                                    |candidate,out,fb,id|draw(candidate,out,fb,Some((id.sequence,2)),false,false))?;
+                                advanced=Some(id);
+                                Ok(Some(receipt))
+                            } else {
+                                repaint_selected_preview_existing_roles(&card,flips,&scene,original.generation,
+                                    end,guard,|out,fb,role|draw(&scene,out,fb,Some((role,role)),false,false))?;
+                                Ok(None)
+                            }
                         })?;
+                    if let Some(id)=advanced {prior=Some(id);}
                     retained_refresh_adopted=kept;
                     // The original dispatcher must verify either the exact
                     // reverse or the same-extent in-place Keep adoption.
@@ -2701,20 +2821,12 @@ fn run_active_multi_shm(
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
                     &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false,false))?;
                 egl_retry_head.set(None);
-                loop {
-                    guard()?;
-                    presenter.check_deadline(&mut flips,Instant::now())?;
-                    if !drm_readable(&card)? {continue;}
-                    if let Some(confirmed)=presenter.on_drm_readable_with(&mut flips,&mut scene,&mut guard,|receipt|{
-                        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
-                            identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
-                            u32::from(receipt.framebuffer));
-                        Ok(())
-                    })? {
-                        if confirmed!=ticket {return Err("multihead presenter returned a foreign scheduler ticket".into());}
-                        break;
-                    }
-                }
+                complete_direct_shm_frame(&card,&mut presenter,&mut flips,&mut scene,ticket,&mut guard,|receipt|{
+                    println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
+                        identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
+                        u32::from(receipt.framebuffer));
+                    Ok(())
+                })?;
             }
             guard()?;
             if boundary_only || (!asynchronous_preview && preview_preflight && identity.sequence==2) {

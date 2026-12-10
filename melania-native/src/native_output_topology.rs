@@ -356,6 +356,44 @@ pub fn verify_unchanged_scanout_epoch<M:PartialEq>(
     Ok(())
 }
 
+/// Verify one selected-head ordinary frame without accepting a new timing
+/// or route during an in-progress refresh preview. The receipt must already
+/// come from the same presenter/epoch; this comparison grants no ownership.
+#[doc(hidden)]
+pub fn advance_selected_preview_front<M: Copy + PartialEq>(
+    before: &NativeOutputTopology,
+    timings: &[ActiveOutputTiming<M>],
+    selected: connector::Handle,
+    generation: u64,
+    receipt: &crate::native_output_dispatch::MultiOutputFlipReceipt,
+    actual: &NativeOutputTopology,
+    actual_timings: &[ActiveOutputTiming<M>],
+) -> Result<NativeOutputTopology, String> {
+    verify_unchanged_scanout_epoch(before, timings, before, timings)?;
+    if generation == 0 || receipt.generation != generation || receipt.connector != selected {
+        return Err("preview front receipt belongs to a different generation or connector".into());
+    }
+    let mut expected = before.clone();
+    if expected.active.iter().any(|route| route.original_fb == receipt.framebuffer) {
+        return Err("preview front receipt did not present a distinct back buffer".into());
+    }
+    let route = expected.active.iter_mut().find(|route| route.connector == selected)
+        .ok_or("preview selected connector disappeared")?;
+    if route.crtc != receipt.crtc {
+        return Err("preview front receipt belongs to a different CRTC".into());
+    }
+    route.original_fb = receipt.framebuffer;
+    expected.active.sort_unstable_by_key(|r| u32::from(r.connector));
+    let mut actual = actual.clone();
+    actual.active.sort_unstable_by_key(|r| u32::from(r.connector));
+    let mut timings = timings.to_vec();
+    timings.sort_unstable_by_key(|r| u32::from(r.crtc));
+    let mut observed = actual_timings.to_vec();
+    observed.sort_unstable_by_key(|r| u32::from(r.crtc));
+    verify_unchanged_scanout_epoch(&expected, &timings, &actual, &observed)?;
+    Ok(expected)
+}
+
 /// Read-only plan for an in-place refresh change. Pin the entire current
 /// scanout cohort, but propose a new raw mode for only the selected CRTC.
 /// This is not a DRM submission, completion receipt or lease grant.
@@ -574,6 +612,43 @@ mod tests {
             width:w,height:hgt,
         }
     }
+    #[test]
+    fn selected_preview_front_can_advance_without_adopting_timing_or_peer_changes() {
+        use crate::native_output_dispatch::MultiOutputFlipReceipt;
+        let left = route(11, 21, 31, 1280, 800);
+        let right = route(12, 22, 32, 1024, 768);
+        let before = NativeOutputTopology { active: vec![left, right] };
+        let left_mode = ActiveOutputTiming { crtc: left.crtc, mode: (74994, 70), position: (0, 0) };
+        let right_mode = ActiveOutputTiming { crtc: right.crtc, mode: (74993, 18), position: (24, 0) };
+        let timings = [left_mode, right_mode];
+        let back = control::from_u32(33).unwrap();
+        let receipt = MultiOutputFlipReceipt {
+            connector: right.connector, crtc: right.crtc, framebuffer: back, generation: 3, vblank: 120,
+        };
+        let updated = ActiveOutputRoute { original_fb: back, ..right };
+        let actual = NativeOutputTopology { active: vec![updated, left] };
+        let check = |receipt: MultiOutputFlipReceipt, actual: &NativeOutputTopology, observed: &[_]| {
+            advance_selected_preview_front(&before, &timings, right.connector, 3, &receipt, actual, observed)
+        };
+        let advanced = check(receipt, &actual, &[right_mode, left_mode]).unwrap();
+        assert_eq!(advanced.active, vec![left, updated]);
+        assert!(check(receipt, &before, &timings).is_err());
+        assert!(check(MultiOutputFlipReceipt { generation: 2, ..receipt }, &actual, &timings).is_err());
+        assert!(check(MultiOutputFlipReceipt { connector: left.connector, ..receipt }, &actual, &timings).is_err());
+        assert!(check(MultiOutputFlipReceipt { crtc: left.crtc, ..receipt }, &actual, &timings).is_err());
+        assert!(check(MultiOutputFlipReceipt { framebuffer: left.original_fb, ..receipt }, &actual, &timings).is_err());
+        assert!(check(receipt, &actual, &[left_mode, ActiveOutputTiming { mode: (74993, 19), ..right_mode }]).is_err());
+        assert!(check(receipt, &actual, &[left_mode, ActiveOutputTiming { position: (0, 0), ..right_mode }]).is_err());
+        let lost = NativeOutputTopology { active: vec![updated] };
+        assert!(check(receipt, &lost, &[right_mode]).is_err());
+        let mut drift = actual.clone();
+        drift.active[0].original_encoder = control::from_u32(702).unwrap();
+        assert!(check(receipt, &drift, &timings).is_err());
+        drift = actual.clone();
+        drift.active[1].original_fb = control::from_u32(77).unwrap();
+        assert!(check(receipt, &drift, &timings).is_err());
+    }
+
     #[test]
     fn independent_real_crtcs_can_both_scan_out_at_framebuffer_origin_zero() {
         // On separate framebuffer IDs each CRTC's (0,0) means pixel zero

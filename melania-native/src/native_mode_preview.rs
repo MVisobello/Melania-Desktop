@@ -578,6 +578,7 @@ mod tests {
 pub struct QemuSelectedModePolicy<M> {
     inner:NativeModePreview<M>,
     event:TaggedModeIdentity,
+    advanced_front:bool,
 }
 
 /// Authority for one manual reverse in the retained diagnostic. Only the
@@ -615,7 +616,7 @@ impl<M:Eq> QemuSelectedModePolicy<M> {
         let event=TaggedModeIdentity{epoch,generation,queue,cookie,route};
         let mut inner=NativeModePreview::new(epoch,generation,before,target,submit_started)?;
         inner.verify_selected_before_publication(event,actual,Some(epoch),independently_verified)?;
-        Ok(Self{inner,event})
+        Ok(Self{inner,event,advanced_front:false})
     }
 
     #[doc(hidden)]
@@ -710,6 +711,35 @@ impl<M:Eq> QemuSelectedModePolicy<M> {
     #[doc(hidden)]
     pub fn tick(&mut self,current:Option<ModePreviewEpoch>,now:Instant)->PreviewState {
         self.inner.tick(current,now)
+    }
+}
+
+/// The diagnostic has an independent checked readback before calling this.
+/// A new ordinary client frame changes one framebuffer, not the mode or timer.
+impl QemuSelectedModePolicy<(drm::control::Mode,(u32,u32),drm::control::framebuffer::Handle,drm::control::encoder::Handle)> {
+    #[doc(hidden)]
+    pub fn record_verified_front(&mut self,cookie:std::num::NonZeroU64,
+        old:drm::control::framebuffer::Handle,receipt:&crate::native_output_dispatch::MultiOutputFlipReceipt,
+        current:Option<ModePreviewEpoch>,now:Instant)->Result<(),PreviewError>{
+        if self.advanced_front || current!=Some(self.event.epoch) || self.event.cookie!=cookie ||
+            self.event.route!=(u32::from(receipt.connector),u32::from(receipt.crtc)) ||
+            receipt.generation==0 || receipt.framebuffer==old ||
+            !matches!(self.inner.state,PreviewState::AwaitingConfirmation(deadline) if now<deadline) {
+            return Err(PreviewError::StaleRequest);
+        }
+        let route=self.event.route;
+        let lookup=|heads:&[_]|heads.iter().position(|head:&OutputMode<_>|
+            (head.connector,head.crtc)==route);
+        let before=lookup(&self.inner.before).ok_or(PreviewError::UnverifiedReadback)?;
+        let proposed=lookup(&self.inner.proposed).ok_or(PreviewError::UnverifiedReadback)?;
+        if self.inner.before[before].timing.2!=old || self.inner.proposed[proposed].timing.2!=old ||
+           self.inner.before.iter().chain(&self.inner.proposed).any(|head|head.timing.2==receipt.framebuffer) {
+            return Err(PreviewError::UnverifiedReadback);
+        }
+        self.inner.before[before].timing.2=receipt.framebuffer;
+        self.inner.proposed[proposed].timing.2=receipt.framebuffer;
+        self.advanced_front=true;
+        Ok(())
     }
 }
 

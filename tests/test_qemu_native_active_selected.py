@@ -39,6 +39,34 @@ class ActiveSelectedEvidence(unittest.TestCase):
     def test_exact_active_receipts(self):
         guest.validate_active_selected_serial(self.records())
 
+    def test_original_preview_frame_has_distinct_pixels_callback_and_survives_restore(self):
+        rows=self.records()
+        candidate=json.loads(rows[0].split("=",1)[1])
+        advanced=copy.deepcopy(candidate)
+        advanced["right"]["framebuffer"]=53
+        restored=copy.deepcopy(advanced)
+        restored["right"]["refresh_millihz"]=60004
+        rows[1]="MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_60004="+json.dumps(restored)
+        rows[4]=rows[4].replace("right:43:42:54","right:43:42:53")
+        rows[6]="MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=4 generation=4 connector=43 crtc=42 fb=54"
+        rows[7]="MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=4 generation=4"
+        rows.insert(10,"MELANIA_QEMU_ACTIVE_SELECTED_PREVIEW_FRAME_CALLBACK=surface:12 output:7 sequence:3")
+        rows[3:3]=[
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence=3 connector=43 fb=53",
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_SCANOUT=sequence=3 generation=3 connector=43 crtc=42 fb=53",
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRONT_VERIFIED=generation=3 connector=43 crtc=42 old_fb=54 fb=53",
+        ]
+        rows.insert(1,"MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_AFTER_CLIENT="+json.dumps(advanced))
+        guest.validate_active_selected_serial(rows,fresh_frame=True)
+        for before,after in [("sequence:3","sequence:2"),("surface:12 output:7 sequence:3","surface:13 output:7 sequence:3"),
+                             ("50007","49999"),("old_fb=54 fb=53","old_fb=52 fb=53"),("right:43:42:53","right:43:42:54")]:
+            with self.subTest(before=before),self.assertRaises(ValueError):
+                guest.validate_active_selected_serial([line.replace(before,after) for line in rows],fresh_frame=True)
+        with self.assertRaises(ValueError):
+            guest.validate_active_selected_serial([line for line in rows if "PIXELS sequence=3" not in line],fresh_frame=True)
+        with self.assertRaises(ValueError):
+            guest.validate_active_selected_serial(self.records(),fresh_frame=True)
+
     def test_refuses_early_reverse_stale_cookie_left_drift_wrong_peer_or_kms_head(self):
         for index,change in [
             (3,lambda line:line.replace("50007","49999")),

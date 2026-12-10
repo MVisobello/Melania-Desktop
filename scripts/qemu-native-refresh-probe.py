@@ -561,7 +561,9 @@ def validate_late_queue_serial(lines):
         raise ValueError("late read-only evidence unexpectedly includes a tagged write")
 
 
-def validate_active_selected_serial(lines,manual=False):
+def validate_active_selected_serial(lines,manual=False,fresh_frame=False):
+    if manual and fresh_frame:
+        raise ValueError("the fresh original-client test needs automatic restore")
     order=[]
     def unique(prefix):
         matches=[(i,line[len(prefix):]) for i,line in enumerate(lines) if line.startswith(prefix)]
@@ -570,6 +572,7 @@ def validate_active_selected_serial(lines,manual=False):
         order.append(matches[0][0])
         return matches[0][1]
     candidate=json.loads(unique("MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_74993="))
+    advanced=json.loads(unique("MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_AFTER_CLIENT=")) if fresh_frame else candidate
     restored=json.loads(unique("MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_60004="))
     left,right=candidate["left"],candidate["right"]
     if (candidate["device"]<=0 or candidate["device"]!=restored["device"] or left!=restored["left"] or
@@ -577,19 +580,33 @@ def validate_active_selected_serial(lines,manual=False):
         restored["right"]["refresh_millihz"]!=60004 or
         any(min(left[k],right[k])<=0 or left[k]==right[k] for k in ("connector","encoder","crtc","framebuffer"))):
         raise ValueError("active selected stable spectator or exact held two rates missing")
-    if dict((k,v) for k,v in right.items() if k!="refresh_millihz")!=dict(
+    advanced_right=advanced["right"]
+    if fresh_frame and (advanced["device"]!=candidate["device"] or advanced["left"]!=left or
+        {k:v for k,v in advanced_right.items() if k!="framebuffer"}!={k:v for k,v in right.items() if k!="framebuffer"} or
+        advanced_right["framebuffer"] in (0,left["framebuffer"],right["framebuffer"])):
+        raise ValueError("fresh selected client failed the independent in-preview framebuffer readback")
+    if dict((k,v) for k,v in advanced_right.items() if k!="refresh_millihz")!=dict(
         (k,v) for k,v in restored["right"].items() if k!="refresh_millihz"):
         raise ValueError("active selected reverse changed right route or held framebuffer")
     for result in (candidate,restored):
         validate_kernel_offers({int(k):v for k,v in result["right"]["rows"]["offered"].items()},True)
-    pair="right:"+":".join(str(right[k]) for k in ("connector","crtc","framebuffer"))+" left:"+":".join(
-        str(left[k]) for k in ("connector","crtc","framebuffer"))
-    def tag(phase):
+    def tag(phase,selected):
+        pair="right:"+":".join(str(selected[k]) for k in ("connector","crtc","framebuffer"))+" left:"+":".join(
+            str(left[k]) for k in ("connector","crtc","framebuffer"))
         value=unique(f"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE={phase} {pair} cookie:")
         if len(value)>20 or not value.isascii() or not value.isdecimal():
             raise ValueError("active selected tagged completion cookie missing")
         return int(value)
-    trial=tag("candidate")
+    trial=tag("candidate",right)
+    if fresh_frame:
+        coords=f'connector={right["connector"]} crtc={right["crtc"]}'
+        new_fb=advanced_right["framebuffer"]
+        if unique("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence=3 ")!=(
+            f'connector={right["connector"]} fb={new_fb}') or unique("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_SCANOUT=")!=(
+            f"sequence=3 generation=3 {coords} fb={new_fb}") or unique(
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRONT_VERIFIED=")!=(
+            f'generation=3 {coords} old_fb={right["framebuffer"]} fb={new_fb}'):
+            raise ValueError("fresh client did not present and settle on the original selected CRTC")
     expired="MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS="
     early="MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_MANUAL_RESTORE_MS="
     request="MELANIA_QEMU_ACTIVE_SETTINGS_REVERT_QUEUED="
@@ -611,18 +628,19 @@ def validate_active_selected_serial(lines,manual=False):
         if (not raw.isascii() or not raw.isdecimal() or not 50000<=int(raw)<52000 or
             any(line.startswith((early,request)) for line in lines)):
             raise ValueError("active selected genuine 50-second confirmation did not expire")
-    reverse=tag("restored")
+    reverse=tag("restored",advanced_right)
     if (not validate_active_cookie(lines,"candidate",trial) or
         not validate_active_cookie(lines,"restored",reverse) or reverse!=trial+1):
         raise ValueError("active selected lacks distinct real tagged reverse completion")
     if unique("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=")!="true":
         raise ValueError("active selected original bridge return missing")
-    line=unique("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 ")
-    fresh=re.fullmatch(r"generation=3 connector=(\d+) crtc=(\d+) fb=(\d+)",line)
+    seq=4 if fresh_frame else 3
+    line=unique(f"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={seq} ")
+    fresh=re.fullmatch(rf"generation={seq} connector=(\d+) crtc=(\d+) fb=(\d+)",line)
     if not fresh or tuple(map(int,fresh.groups()[:2]))!=(right["connector"],right["crtc"]) or (
-        int(fresh.group(3)) in (0,left["framebuffer"],right["framebuffer"])):
+        int(fresh.group(3)) in (0,left["framebuffer"],advanced_right["framebuffer"])):
         raise ValueError("active selected fresh frame was not on the original right CRTC")
-    if unique("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=3 ")!="generation=3" or (
+    if unique(f"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK={seq} ")!=f"generation={seq}" or (
         unique("MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=")!="true"):
         raise ValueError("active selected fresh frame or real console stop absent")
     def observed(cookie,rate):
@@ -632,13 +650,16 @@ def validate_active_selected_serial(lines,manual=False):
             raise ValueError("active selected client scope did not report original real proxy/surface")
         return fields.groups()
     proxy,surface=observed(trial,74993)
+    if fresh_frame and unique("MELANIA_QEMU_ACTIVE_SELECTED_PREVIEW_FRAME_CALLBACK=")!=(
+        f"surface:{surface} output:{proxy} sequence:3"):
+        raise ValueError("fresh preview frame callback came from a different client surface or output")
     if observed(reverse,60004)!=(proxy,surface) or unique(
         "MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=")!=f"surface:{surface} output:{proxy}":
         raise ValueError("active selected same-client/surface/output did not survive rollback")
     if unique("MELANIA_QEMU_ACTIVE_SELECTED_CLIENT_EXIT_AFTER_CONSOLE=")!="true":
         raise ValueError("active selected client did not deliberately close after console")
     unique("MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER=")
-    forbidden=("MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=4","MELANIA_NATIVE_WINDOW_REMOVED=",
+    forbidden=(f"MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED={seq+1}","MELANIA_NATIVE_WINDOW_REMOVED=",
                "MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=","MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=",
                "MELANIA_NATIVE_QEMU_SELECTED_TAGGED_TERMINAL_DISPOSABLE=")
     if order!=sorted(set(order)) or any(line.startswith(forbidden) for line in lines):
@@ -845,6 +866,7 @@ def main():
     action.add_argument("--kernel-offers-late-queue-serial", type=Path)
     action.add_argument("--dual-secondary-active-rate",type=int,choices=(60004,74993))
     action.add_argument("--kernel-offers-active-selected-serial",type=Path)
+    action.add_argument("--kernel-offers-active-client-frame-serial",type=Path)
     action.add_argument("--retained-settings-refresh-try",type=Path)
     action.add_argument("--retained-settings-refresh-revert",type=Path)
     action.add_argument("--retained-settings-refresh-keep",type=Path)
@@ -887,12 +909,14 @@ def main():
             parser.exit(1,f"QEMU retained Settings Revert refused: {err}\n")
         print(f"MELANIA_QEMU_ACTIVE_SETTINGS_REVERT_QUEUED=generation:1 remaining_ms:{remaining}")
         return
-    if args.kernel_offers_active_selected_serial or args.kernel_offers_active_manual_serial:
+    if args.kernel_offers_active_selected_serial or args.kernel_offers_active_manual_serial or args.kernel_offers_active_client_frame_serial:
         manual=args.kernel_offers_active_manual_serial is not None
+        fresh_frame=args.kernel_offers_active_client_frame_serial is not None
         try:
-            lines=(args.kernel_offers_active_manual_serial or args.kernel_offers_active_selected_serial).read_text().splitlines()
+            lines=(args.kernel_offers_active_manual_serial or args.kernel_offers_active_selected_serial or
+                   args.kernel_offers_active_client_frame_serial).read_text().splitlines()
             validate_kernel_offers_serial(lines,exact_active=True,test_only=True,r1_read_only=True)
-            validate_active_selected_serial(lines,manual=manual)
+            validate_active_selected_serial(lines,manual=manual,fresh_frame=fresh_frame)
         except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
             parser.exit(1,f"QEMU retained active selected-rate proof refused: {err}\n")
         print("MELANIA_QEMU_ACTIVE_SELECTED_MANUAL_REAL_RESTORATION_PROVEN=true" if manual
