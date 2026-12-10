@@ -1960,4 +1960,4 @@ pub(crate) fn qemu_selected_rate_tagged_roundtrip(
 
 #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
 #[path="native_selected_refresh_write.rs"]
-mod native_selected_refresh_write;
+pub(crate) mod native_selected_refresh_write;

@@ -110,6 +110,21 @@ impl NativeFlipLedger {
         self.complete_flip(frame)
     }
 
+    /// Re-anchor only after the presenter independently verified a matching
+    /// atomic modeset on this CRTC with an idle router and stable scanout.
+    /// This is not a frame receipt and cannot revive a disputed ledger.
+    pub(crate) fn anchor_verified_modeset(&mut self, frame: u32) -> Result<(), FlipLedgerError> {
+        if self.revoked {
+            return Err(FlipLedgerError::Revoked);
+        }
+        if self.pending {
+            self.revoke();
+            return Err(FlipLedgerError::AlreadyPending);
+        }
+        self.last_vblank = Some(frame);
+        Ok(())
+    }
+
     /// A VT pause, GPU hotplug, failed flip or disputed kernel receipt must
     /// create a FRESH ledger with a new device epoch after all resources are
     /// re-acquired. Never re-arm a ledger that has seen an unsafe event.

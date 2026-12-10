@@ -272,14 +272,16 @@ pub(super) fn exercise_classified(
         };
         let label=match phase {TaggedPhase::Candidate=>"candidate",TaggedPhase::Restored=>"restored"};
         let (event,target)=if let Some(prepared)=prepared.as_ref() {
-            let plan=presenter.as_deref().ok_or("lost original selected presenter")?
-                .selected_refresh_observation(prepared)?;
             let expected=current_scope()?.ok_or("lost selected phase scope")?;
-            let proof=super::native_selected_refresh_write::write_selected_refresh_leg(
-                card,plan,expected,&per_leg_uncertainty,attempted,||{
-                    guard()?;
-                    current_scope()
-                })?;
+            let proof=presenter.as_deref_mut().ok_or("lost original selected presenter")?
+                .write_prepared_selected_refresh_leg(
+                    prepared,expected,&per_leg_uncertainty,attempted,||{
+                        guard()?;
+                        Ok(transaction.map(|(preview,operation)|SelectedRefreshEventScope{
+                            preview,scanout:expected.scanout,operation,leg
+                        }))
+                    })?;
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_PRESENTER_LEG={label} cookie:{}",proof.cookie);
             verify(expected_result,proof.mode_blob,&mut guard)?;
             println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT={label} cookie:{}",proof.cookie);
             println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_NATIVE_WRITER={label} cookie:{} crtc:{} sequence:{}",

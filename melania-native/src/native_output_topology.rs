@@ -420,6 +420,37 @@ impl<M:Copy+PartialEq> SelectedRefreshPlan<M> {
         self.verify_observation(&expected,live,timings)
     }
 
+    /// Re-pin only fronts proven by the same live presenter's flip ledger.
+    /// Never adopt a route, mode, or viewport from the preview readback.
+    /// The caller must enforce the original lease and presentation epoch.
+    pub(crate) fn rebase_candidate_fronts(
+        &self,
+        live: &NativeOutputTopology,
+        timings: &[ActiveOutputTiming<M>],
+        confirmed_fronts: &[(connector::Handle, framebuffer::Handle)],
+    ) -> Result<Self, String> {
+        if confirmed_fronts.len() != self.routes.active.len() {
+            return Err("preview front ledger does not cover the original output cohort".into());
+        }
+        let mut routes = self.routes.clone();
+        for route in &mut routes.active {
+            let mut matching = confirmed_fronts.iter().filter(|(id, _)| *id == route.connector);
+            let (_, front) = matching.next().ok_or("preview front ledger lacks an output")?;
+            if matching.next().is_some() {
+                return Err("preview front ledger repeats an output".into());
+            }
+            route.original_fb = *front;
+        }
+        let rebased = Self {
+            routes,
+            before: self.before.clone(),
+            selected: self.selected,
+            candidate: self.candidate,
+        };
+        rebased.verify(live, timings)?;
+        Ok(rebased)
+    }
+
     fn verify_observation(
         &self,expected:&[ActiveOutputTiming<M>],
         live:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],

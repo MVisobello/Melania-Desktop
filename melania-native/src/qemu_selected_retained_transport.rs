@@ -289,7 +289,15 @@ pub(crate) fn exercise_retained(
         owner.verify_live()?;
         guard()?;
         exclusive_inputs()?;
-        presenter.adopt_retained_refresh(proof.selected,&proof.routes,&proof.target)?;
+        // The leg adapter already adopted only the target timing before
+        // publishing. Confirm the ledger and all actual fronts again on Keep.
+        let (live,modes)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        crate::native_output_topology::verify_unchanged_scanout_epoch(&proof.routes,&proof.target,&live,&modes)?;
+        if !presenter.verify_quiescent_topology()? ||
+            presenter.active_output_modes()?.get(u32::from(proof.selected)).is_none() {
+            return Err("retained Keep lost the presenter-adopted timing".into());
+        }
+        println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_COHORT_ADOPTED=true");
         guard()?;
     }
     // Both branches verify the final kernel timing after blob cleanup.
