@@ -260,9 +260,16 @@ pub(super) fn exercise_classified(
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         let live=inspect_stable_active_outputs_with_timings(card)?;
         verify_unchanged_scanout_epoch(routes,expected,&live.0,&live.1)?;
+        // Plane lookup is keyed by CRTC *and the current FB*. Scope-check
+        // the complete sample above, then use its front rather than the
+        // framebuffer that the selected app displayed before the preview.
+        let current=|original:ActiveOutputRoute|live.0.active.iter()
+            .find(|route|route.connector==original.connector && route.crtc==original.crtc)
+            .copied().ok_or("selected refresh lost the verified current primary plane route");
+        let (current_left,current_right)=(current(left)?,current(right)?);
         if get_property(card,right.crtc,b"MODE_ID")?!=(key,id)
-           || read_orientation(card,left)?!=OutputOrientation::Normal || read_orientation(card,right)?!=OutputOrientation::Normal
-           || guardless_exact_r0_pair(card,right,before)?!=after {
+           || read_orientation(card,current_left)?!=OutputOrientation::Normal || read_orientation(card,current_right)?!=OutputOrientation::Normal
+           || guardless_exact_r0_pair(card,current_right,before)?!=after {
             return Err("tagged diagnostic mode/route/projection changed or was not applied".into());
         }
         guard()?;

@@ -53,7 +53,7 @@ class ActiveSelectedEvidence(unittest.TestCase):
         rows.insert(10,"MELANIA_QEMU_ACTIVE_SELECTED_PREVIEW_FRAME_CALLBACK=surface:12 output:7 sequence:3")
         rows[3:3]=[
             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence=3 connector=43 fb=53",
-            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_SCANOUT=sequence=3 generation=3 connector=43 crtc=42 fb=53",
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_SCANOUT sequence=3 generation=3 connector=43 crtc=42 fb=53",
             "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRONT_VERIFIED=generation=3 connector=43 crtc=42 old_fb=54 fb=53",
         ]
         rows.insert(1,"MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_AFTER_CLIENT="+json.dumps(advanced))

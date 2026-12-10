@@ -602,7 +602,7 @@ def validate_active_selected_serial(lines,manual=False,fresh_frame=False):
         coords=f'connector={right["connector"]} crtc={right["crtc"]}'
         new_fb=advanced_right["framebuffer"]
         if unique("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_PIXELS sequence=3 ")!=(
-            f'connector={right["connector"]} fb={new_fb}') or unique("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_SCANOUT=")!=(
+            f'connector={right["connector"]} fb={new_fb}') or unique("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_SCANOUT ")!=(
             f"sequence=3 generation=3 {coords} fb={new_fb}") or unique(
             "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_CLIENT_FRONT_VERIFIED=")!=(
             f'generation=3 {coords} old_fb={right["framebuffer"]} fb={new_fb}'):

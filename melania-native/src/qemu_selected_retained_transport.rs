@@ -414,7 +414,12 @@ pub(crate) fn exercise_retained(
             }
         }
         Ok(CandidateDisposition::Reverse)
-    }))?;
+    })).map_err(|error|{
+        // Keep the terminal fence; expose only this disposable graphics
+        // operation's failure before the fence can retire the guest.
+        eprintln!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_WORKER_FAILED={error}");
+        error
+    })?;
     let kept=result.is_some();
     if let Some(proof)=result {
         owner.verify_live()?;
