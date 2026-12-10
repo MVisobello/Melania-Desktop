@@ -2,7 +2,7 @@
 //! its bridge supplies authenticated same-client wire observations and owns
 //! terminal process quarantine on every armed error path.
 use super::qemu_selected_rate_tagged::{self,TaggedFronts,TaggedPhase};
-use crate::native_mode_preview::{ModePreviewEpoch,MODE_CONFIRMATION_WINDOW};
+use crate::native_mode_preview::{ModePreviewEpoch,MODE_CONFIRMATION_WINDOW,QemuSelectedManualRestore};
 use smithay::backend::drm::DrmDeviceFd;
 use std::{error::Error,num::NonZeroU64,sync::mpsc::{Receiver,SyncSender,RecvTimeoutError},
     time::{Duration,Instant}};
@@ -31,6 +31,7 @@ pub(super) enum BridgeReceipt {
     MetadataPublished(Scope,NonZeroU64,Instant),
     OriginalClientObserved(Scope,NonZeroU64,Instant),
     RestoreExpired(Scope,NonZeroU64),
+    RestoreRequested(QemuSelectedManualRestore),
     RestoredMetadataPublished(Scope,NonZeroU64,Instant),
 }
 
@@ -123,6 +124,13 @@ impl RetainedBridgeControl {
     pub fn authorized_expiry(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64)->Result<(),&'static str>{
         self.send(4,current,BridgeReceipt::RestoreExpired(self.scope,cookie))
     }
+    pub fn authorized_manual_restore(&mut self,current:Option<ModePreviewEpoch>,
+        request:QemuSelectedManualRestore)->Result<(),&'static str>{
+        if request.epoch!=self.scope.epoch || request.queue!=self.scope.queue {
+            return Err("retained manual reverse belongs to a different candidate queue");
+        }
+        self.send(4,current,BridgeReceipt::RestoreRequested(request))
+    }
     pub fn restored_metadata(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64,shown:Instant)->Result<(),&'static str>{
         self.send(6,current,BridgeReceipt::RestoredMetadataPublished(self.scope,cookie,shown))
     }
@@ -177,10 +185,13 @@ fn metadata_deadline(leg:Leg,event_time:Instant,now:Instant,receipt:BridgeReceip
     }
 }
 
-fn authorized_reverse(leg:Leg,expiry:Instant,now:Instant,receipt:BridgeReceipt)
+fn authorized_reverse(leg:Leg,witnessed:Instant,expiry:Instant,now:Instant,receipt:BridgeReceipt)
     ->Result<(),&'static str>{
     match receipt {
         BridgeReceipt::RestoreExpired(scope,cookie) if Leg{scope,cookie}==leg && now>=expiry=>Ok(()),
+        BridgeReceipt::RestoreRequested(request) if request.epoch==leg.scope.epoch &&
+            request.queue==leg.scope.queue && request.cookie==leg.cookie &&
+            witnessed<=request.received && request.received<expiry && request.received<=now=>Ok(()),
         _=>Err("selected retained restore request is wrong or precedes confirmation expiry"),
     }
 }
@@ -217,14 +228,14 @@ pub(crate) fn exercise_retained(
                 lane.fronts.try_send(fronts).map_err(|_|"selected retained candidate observation not delivered")?;
                 let publication=next(submitted+PUBLICATION_RECEIPT_BOUND)?;
                 let deadline=metadata_deadline(leg,event_time,Instant::now(),publication)?;
-                match next(deadline)? {
+                let witnessed=match next(deadline)? {
                     BridgeReceipt::OriginalClientObserved(scope,observed,when)
                         if Leg{scope,cookie:observed}==leg &&
-                            deadline-MODE_CONFIRMATION_WINDOW<=when && when<=Instant::now()=>{},
+                            deadline-MODE_CONFIRMATION_WINDOW<=when && when<=Instant::now()=>when,
                     _=>return Err("selected retained original Wayland witness absent or mismatched".into()),
-                }
+                };
                 let reverse=next(deadline+EXPIRED_CONTROL_MARGIN)?;
-                authorized_reverse(leg,deadline,Instant::now(),reverse)?;
+                authorized_reverse(leg,witnessed,deadline,Instant::now(),reverse)?;
             }
             TaggedPhase::Restored=>{
                 if candidate_cookie.is_none_or(|old|cookie<=old) {
@@ -264,11 +275,11 @@ fn retained_transport_rejects_early_reverse_duplicate_publication_and_foreign_sc
     let shown=event+Duration::from_secs(1);
     assert!(metadata_deadline(leg,event,event,BridgeReceipt::MetadataPublished(scope,cookie,shown)).is_err());
     let expiry=metadata_deadline(leg,event,shown,BridgeReceipt::MetadataPublished(scope,cookie,shown)).unwrap();
-    assert!(authorized_reverse(leg,expiry,expiry-Duration::from_millis(1),BridgeReceipt::RestoreExpired(scope,cookie)).is_err());
-    assert!(authorized_reverse(leg,expiry,expiry,BridgeReceipt::MetadataPublished(scope,cookie,shown)).is_err());
+    assert!(authorized_reverse(leg,shown,expiry,expiry-Duration::from_millis(1),BridgeReceipt::RestoreExpired(scope,cookie)).is_err());
+    assert!(authorized_reverse(leg,shown,expiry,expiry,BridgeReceipt::MetadataPublished(scope,cookie,shown)).is_err());
     let foreign=Scope{queue:NonZeroU64::new(2).unwrap(),..scope};
-    assert!(authorized_reverse(leg,expiry,expiry,BridgeReceipt::RestoreExpired(foreign,cookie)).is_err());
-    assert!(authorized_reverse(leg,expiry,expiry,BridgeReceipt::RestoreExpired(scope,cookie)).is_ok());
+    assert!(authorized_reverse(leg,shown,expiry,expiry,BridgeReceipt::RestoreExpired(foreign,cookie)).is_err());
+    assert!(authorized_reverse(leg,shown,expiry,expiry,BridgeReceipt::RestoreExpired(scope,cookie)).is_ok());
 }
 
 #[cfg(test)]
@@ -291,4 +302,54 @@ fn retained_transport_controller_grant_is_single_and_refuses_foreign_epoch(){
     assert!(bridge.start(Some(epoch)).is_err());
     drop(bridge);
     assert!(owner.verify_live().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn retained_manual_restore_requires_published_exact_live_choice_and_original_witness(){
+    use crate::native_mode_preview::{OutputMode, OutputOrientation, PreviewState, QemuSelectedModePolicy};
+    let mut owner=crate::native_presentation_guard::NativePresentationGuard::default();
+    owner.arm_initial(true).unwrap();
+    let scope=Scope{epoch:ModePreviewEpoch{presentation:owner.ticket(true).unwrap(),routing_revision:1},
+        queue:NonZeroU64::MIN};
+    let cookie=NonZeroU64::new(77).unwrap();
+    let leg=Leg{scope,cookie};
+    let submit=Instant::now();
+    let shown=submit+Duration::from_secs(2);
+    let expiry=shown+MODE_CONFIRMATION_WINDOW;
+    let witnessed=shown+Duration::from_millis(100);
+    let picked=shown+Duration::from_secs(3);
+    let modes=|timing|vec![OutputMode{connector:43,crtc:42,timing,orientation:OutputOrientation::Normal}];
+    let make=||QemuSelectedModePolicy::from_verified_candidate(scope.epoch,1,scope.queue,cookie,(43,42),
+        modes(60004),modes(74993),modes(74993),submit,submit+Duration::from_millis(1)).unwrap();
+    let publish=||{
+        let mut policy=make();
+        assert_eq!(policy.accept_publication(scope.queue,cookie,Some(scope.epoch),shown),
+            Ok(PreviewState::AwaitingConfirmation(expiry)));
+        policy
+    };
+    assert!(make().begin_manual_restore(1,2,Some(scope.epoch),picked,picked).is_err());
+    let mut policy=publish();
+    assert!(policy.begin_manual_restore(2,3,Some(scope.epoch),picked,picked).is_err());
+    assert!(policy.begin_manual_restore(1,3,Some(scope.epoch),picked,picked).is_err());
+    assert!(policy.begin_manual_restore(1,2,Some(scope.epoch),submit,picked).is_err());
+    assert!(policy.begin_manual_restore(1,2,Some(scope.epoch),picked,shown).is_err());
+
+    let request=policy.begin_manual_restore(1,2,Some(scope.epoch),picked,picked).unwrap();
+    assert!(authorized_reverse(leg,witnessed,expiry,picked,BridgeReceipt::RestoreRequested(request)).is_ok());
+    assert!(policy.begin_manual_restore(1,2,Some(scope.epoch),picked,picked).is_err());
+    assert!(policy.verify_restored(2,NonZeroU64::new(78).unwrap(),(43,42),
+        modes(60004),Some(scope.epoch),picked+Duration::from_millis(8)).is_ok());
+
+    let mut after=publish();
+    assert!(after.begin_manual_restore(1,2,Some(scope.epoch),picked,expiry).is_err());
+    assert_eq!(after.begin_expired_restore(2,Some(scope.epoch),expiry),Ok(true));
+    assert!(publish().begin_manual_restore(1,2,None,picked,picked).is_err());
+
+    let receipt=|received|BridgeReceipt::RestoreRequested(
+        publish().begin_manual_restore(1,2,Some(scope.epoch),received,received).unwrap());
+    assert!(authorized_reverse(leg,witnessed,expiry,picked,receipt(shown)).is_err());
+    assert!(authorized_reverse(leg,witnessed,expiry,shown,receipt(picked)).is_err());
+    let wrong=Leg{cookie:NonZeroU64::new(78).unwrap(),..leg};
+    assert!(authorized_reverse(wrong,witnessed,expiry,picked,receipt(picked)).is_err());
 }

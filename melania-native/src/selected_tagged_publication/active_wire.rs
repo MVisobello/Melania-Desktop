@@ -54,6 +54,11 @@ pub(in super::super) fn exercise_active_wire(
     require_settings_try:bool,
     mut pulse:impl FnMut(&mut BridgeState)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>>{
+    let manual_revert=match std::env::var("MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_REVERT").as_deref(){
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if require_settings_try=>true,
+        _=>return Err("retained Revert requires the isolated Settings request fixture".into()),
+    };
     let epoch=controller.epoch();
     let mut held=Some(park_bridge_frame_producers(state)?);
     let result=(||->Result<(),Box<dyn Error>>{
@@ -86,6 +91,7 @@ pub(in super::super) fn exercise_active_wire(
         let global=OriginalWirePeer::register(state,handle,[first.clone(),second.clone()],&spectator,&selected)?;
         wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
             Ok(wire_peer(state)?.attached().then_some(())))?;
+        let mut revert_endpoint=None;
         if require_settings_try {
             // No modeset before an exact catalogue choice from the normal
             // bounded Settings IPC. A revoked epoch still aborts the fixture.
@@ -97,6 +103,7 @@ pub(in super::super) fn exercise_active_wire(
             wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
                 Ok(choice.poll(&card,current(state,epoch),||owner.verify_identity().map(|_|()))?.then_some(())))?;
             println!("MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY_VERIFIED=true");
+            if manual_revert {revert_endpoint=Some(choice);}
         }
         controller.start(current(state,epoch))?;
         let candidate=wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
@@ -115,13 +122,38 @@ pub(in super::super) fn exercise_active_wire(
             wire_peer(state)?.take_receipt(candidate_cookie))?;
         controller.original_client_observed(current(state,epoch),candidate_cookie,observed)?;
         wire_peer(state)?.acknowledge(candidate_cookie)?;
-        wait(state,parked,epoch,None,&mut verified_pulse,|state|{
+        let deadline=ack.shown.checked_add(melania_native::native_mode_preview::MODE_CONFIRMATION_WINDOW)
+            .ok_or("retained confirmation deadline overflow")?;
+        enum Restore {
+            Expired,
+            Manual(melania_native::native_mode_preview::QemuSelectedManualRestore),
+        }
+        let restore=wait(state,parked,epoch,None,&mut verified_pulse,|state|{
             if !wire_peer(state)?.attached(){return Err("original wire peer retired before expiry".into());}
-            Ok(policy.begin_expired_restore(2,current(state,epoch),Instant::now())
-                .map_err(|why|format!("retained expiry refused: {why:?}"))?.then_some(()))
+            let current=current(state,epoch);
+            if let Some(endpoint)=revert_endpoint.as_mut() {
+                if let Some(received)=endpoint.poll_revert(current,1,deadline)? {
+                    let now=Instant::now();
+                    if now<deadline {
+                        let authorization=policy.begin_manual_restore(1,2,current,received,now)
+                            .map_err(|why|format!("retained manual Revert refused: {why:?}"))?;
+                        return Ok(Some(Restore::Manual(authorization)));
+                    }
+                }
+            }
+            Ok(policy.begin_expired_restore(2,current,Instant::now())
+                .map_err(|why|format!("retained expiry refused: {why:?}"))?.then_some(Restore::Expired))
         })?;
-        controller.authorized_expiry(current(state,epoch),candidate_cookie)?;
-        println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS={}",ack.shown.elapsed().as_millis());
+        match restore {
+            Restore::Expired=>{
+                controller.authorized_expiry(current(state,epoch),candidate_cookie)?;
+                println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS={}",ack.shown.elapsed().as_millis());
+            }
+            Restore::Manual(authorization)=>{
+                controller.authorized_manual_restore(current(state,epoch),authorization)?;
+                println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_MANUAL_RESTORE_MS={}",ack.shown.elapsed().as_millis());
+            }
+        }
 
         let restored=wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
             Ok(controller.take_fronts(TaggedPhase::Restored,current(state,epoch))?))?;

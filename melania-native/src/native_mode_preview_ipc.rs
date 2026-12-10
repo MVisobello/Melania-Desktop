@@ -206,6 +206,21 @@ impl QemuRetainedRefreshSelection {
         self.consumed=true;
         Ok(true)
     }
+
+    /// Retained-refresh diagnostic only: a same-generation Revert may be
+    /// requested, but Keep cannot be advertised while adoption is absent.
+    pub fn poll_revert(&mut self,epoch:Option<ModePreviewEpoch>,generation:u64,deadline:Instant)
+        ->io::Result<Option<Instant>>{
+        if !self.consumed || epoch!=Some(self.epoch) || generation==0 {
+            return Err(io::Error::other("retained Revert is outside the published preview"));
+        }
+        let choice=std::cell::Cell::new(None);
+        self.socket.pump_live_status(generation,deadline,false,&choice)?;
+        Ok(match choice.get() {
+            Some(LiveModeChoice::Revert(time))=>Some(time),
+            _=>None,
+        })
+    }
 }
 
 #[cfg(test)]

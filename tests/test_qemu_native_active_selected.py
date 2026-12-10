@@ -55,6 +55,20 @@ class ActiveSelectedEvidence(unittest.TestCase):
             guest.validate_active_selected_serial(self.records()+
                 ["MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=true"])
 
+    def test_manual_restore_requires_distinct_receipt_and_keeps_default_expiry_separate(self):
+        rows=self.records()
+        rows[3]="MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_MANUAL_RESTORE_MS=1011"
+        request="MELANIA_QEMU_ACTIVE_SETTINGS_REVERT_QUEUED=generation:1 remaining_ms:49001"
+        rows.insert(1,request)
+        guest.validate_active_selected_serial(rows,manual=True)
+        for bad in (self.records(),rows[1:]+rows[:1],
+                    [row.replace("generation:1 remaining_ms","generation:2 remaining_ms") for row in rows],
+                    [row.replace("=1011","=50011") for row in rows]):
+            with self.assertRaises(ValueError):
+                guest.validate_active_selected_serial(bad,manual=True)
+        with self.assertRaises(ValueError):
+            guest.validate_active_selected_serial(rows)
+
     def test_candidate_sampler_requires_isolated_explicit_scope(self):
         with mock.patch.dict(os.environ,{guest.DUAL_OPT_IN:"YES_DISPOSABLE_QEMU"},clear=True),              mock.patch.object(guest,"guest_connector") as query:
             with self.assertRaisesRegex(ValueError,"explicit selected-retained"):
@@ -256,3 +270,12 @@ class SettingsRefreshWire(unittest.TestCase):
             peer.makefile.side_effect=lambda *args: io.BytesIO(b"DISP CATALOG 3 2\nTRAIL\n")
             with self.assertRaisesRegex(ValueError,"invalid bounded display response"):
                 guest.request_exact_settings_refresh(path)
+
+    def test_revert_uses_only_the_live_exact_preview_generation(self):
+        replies={"MODE STATUS":"MODE PREVIEW 1 48999","MODE KEEP 1":"MODE REJECTED",
+            "MODE REVERT 2":"MODE REJECTED","MODE REVERT 1":"MODE OK"}
+        self.assertEqual(guest.request_exact_settings_revert(None,replies.__getitem__),48999)
+        for key,bad in (("MODE STATUS","MODE PREVIEW 2 48999"),("MODE STATUS","MODE PREVIEW 1 1000"),
+                        ("MODE REVERT 2","MODE OK"),("MODE KEEP 1","MODE OK"),("MODE REVERT 1","MODE IDLE")):
+            with self.subTest(key=key,bad=bad),self.assertRaises(ValueError):
+                guest.request_exact_settings_revert(None,dict(replies,**{key:bad}).__getitem__)

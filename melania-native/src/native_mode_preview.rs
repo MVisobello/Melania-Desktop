@@ -580,6 +580,17 @@ pub struct QemuSelectedModePolicy<M> {
     event:TaggedModeIdentity,
 }
 
+/// Authority for one manual reverse in the retained diagnostic. Only the
+/// published preview policy can mint it; the worker checks its own exact
+/// candidate and independently captured confirmation deadline.
+#[doc(hidden)]
+pub struct QemuSelectedManualRestore {
+    pub(crate) epoch:ModePreviewEpoch,
+    pub(crate) queue:std::num::NonZeroU64,
+    pub(crate) cookie:std::num::NonZeroU64,
+    pub(crate) received:Instant,
+}
+
 impl<M:Eq> QemuSelectedModePolicy<M> {
     #[doc(hidden)]
     pub fn from_verified_candidate(
@@ -612,6 +623,34 @@ impl<M:Eq> QemuSelectedModePolicy<M> {
     )->Result<PreviewState,PreviewError>{
         self.inner.acknowledge_selected_publication(
             TaggedModeIdentity{queue,cookie,..self.event},current,shown)
+    }
+
+    /// Accept only a live, already published candidate before its deadline.
+    /// The caller still needs a fresh verified rollback receipt.
+    #[doc(hidden)]
+    pub fn begin_manual_restore(&mut self,preview_generation:u64,restore_generation:u64,
+        current:Option<ModePreviewEpoch>,received:Instant,now:Instant)
+        ->Result<QemuSelectedManualRestore,PreviewError>{
+        if current!=Some(self.event.epoch) {
+            self.inner.tick(current,now);
+            return Err(PreviewError::StaleRequest);
+        }
+        if preview_generation!=self.event.generation ||
+            self.event.generation.checked_add(1)!=Some(restore_generation) {
+            return Err(PreviewError::StaleRequest);
+        }
+        let PreviewState::AwaitingConfirmation(deadline)=self.inner.state
+            else {return Err(PreviewError::InvalidState);};
+        let shown=deadline.checked_sub(MODE_CONFIRMATION_WINDOW).ok_or(PreviewError::InvalidState)?;
+        // Leave an expired request to the existing automatic path, without
+        // consuming that path's AwaitingConfirmation transition.
+        if received<shown || received>now || now>=deadline {
+            return Err(PreviewError::InvalidState);
+        }
+        self.inner.request_revert(preview_generation,current,now)?;
+        self.inner.begin_restore(restore_generation,current,now)?;
+        Ok(QemuSelectedManualRestore{epoch:self.event.epoch,queue:self.event.queue,
+            cookie:self.event.cookie,received})
     }
 
     #[doc(hidden)]

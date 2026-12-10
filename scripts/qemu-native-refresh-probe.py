@@ -561,7 +561,7 @@ def validate_late_queue_serial(lines):
         raise ValueError("late read-only evidence unexpectedly includes a tagged write")
 
 
-def validate_active_selected_serial(lines):
+def validate_active_selected_serial(lines,manual=False):
     order=[]
     def unique(prefix):
         matches=[(i,line[len(prefix):]) for i,line in enumerate(lines) if line.startswith(prefix)]
@@ -590,9 +590,27 @@ def validate_active_selected_serial(lines):
             raise ValueError("active selected tagged completion cookie missing")
         return int(value)
     trial=tag("candidate")
-    raw=unique("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS=")
-    if not raw.isascii() or not raw.isdecimal() or not 50000<=int(raw)<52000:
-        raise ValueError("active selected genuine 50-second confirmation did not expire")
+    expired="MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS="
+    early="MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_MANUAL_RESTORE_MS="
+    request="MELANIA_QEMU_ACTIVE_SETTINGS_REVERT_QUEUED="
+    if manual:
+        match=re.fullmatch(r"generation:1 remaining_ms:([0-9]+)",unique(request))
+        elapsed=unique(early)
+        if (not match or not re.fullmatch(r"[0-9]+",elapsed) or
+            not 35000<=int(match[1])<=50000 or not 0<=int(elapsed)<17000 or
+            not 49999<=int(match[1])+int(elapsed)<=52000 or
+            any(line.startswith(expired) for line in lines)):
+            raise ValueError("manual restore did not respond early to the current preview")
+        # Guest tools stream directly; internal server receipts are copied
+        # only at guest teardown. Check both causal subsequences separately.
+        requested_at=order.pop(-2)
+        if not order[0]<requested_at<order[1]:
+            raise ValueError("manual request must follow the independent candidate capture")
+    else:
+        raw=unique(expired)
+        if (not raw.isascii() or not raw.isdecimal() or not 50000<=int(raw)<52000 or
+            any(line.startswith((early,request)) for line in lines)):
+            raise ValueError("active selected genuine 50-second confirmation did not expire")
     reverse=tag("restored")
     if trial<=2**32 or trial&0xffffffff!=1 or reverse!=trial+1:
         raise ValueError("active selected lacks distinct real tagged reverse completion")
@@ -626,28 +644,33 @@ def validate_active_selected_serial(lines):
         raise ValueError("active selected evidence has partial/terminal/wrong-order settlement")
 
 
+def settings_wire_sender(path):
+    import socket
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    info = path.lstat()
+    if (not path.is_absolute() or path.parent != runtime or not stat.S_ISSOCK(info.st_mode)
+            or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+        raise ValueError("unexpected retained refresh catalogue socket")
+    def send(command):
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(2)
+            sock.connect(str(path))
+            sock.sendall((command+"\n").encode("ascii"))
+            # The production client frames each request with a write-half
+            # close. Match that protocol, not an alternate parser.
+            sock.shutdown(socket.SHUT_WR)
+            with sock.makefile("rb") as reader:
+                wire=reader.read(129)
+            if len(wire)>128 or wire.count(b"\n")!=1 or not wire.endswith(b"\n"):
+                raise ValueError(f"invalid bounded display response to {command}")
+            return wire[:-1].decode("ascii")
+    return send
+
+
 def request_exact_settings_refresh(path, send=None):
     """Drive the same catalogue wire protocol as Settings; not a GUI test."""
     if send is None:
-        import socket
-        runtime = Path(os.environ["XDG_RUNTIME_DIR"])
-        info = path.lstat()
-        if (not path.is_absolute() or path.parent != runtime or not stat.S_ISSOCK(info.st_mode)
-                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
-            raise ValueError("unexpected retained refresh catalogue socket")
-        def send(command):
-            with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(2)
-                sock.connect(str(path))
-                sock.sendall((command+"\n").encode("ascii"))
-                # The production client frames each request with a write-half
-                # close. Match that protocol, not an alternate parser.
-                sock.shutdown(socket.SHUT_WR)
-                with sock.makefile("rb") as reader:
-                    wire=reader.read(129)
-                if len(wire)>128 or wire.count(b"\n")!=1 or not wire.endswith(b"\n"):
-                    raise ValueError(f"invalid bounded display response to {command}")
-                return wire[:-1].decode("ascii")
+        send=settings_wire_sender(path)
     match=re.fullmatch(r"DISP CATALOG ([1-9][0-9]*) 2",send("DISP LIST"))
     if not match:
         raise ValueError("expected exactly two live catalogue heads")
@@ -683,6 +706,20 @@ def request_exact_settings_refresh(path, send=None):
     return revision,connector,index
 
 
+def request_exact_settings_revert(path, send=None):
+    if send is None:
+        send=settings_wire_sender(path)
+    state=re.fullmatch(r"MODE PREVIEW 1 ([1-9][0-9]*)",send("MODE STATUS"))
+    if not state or not 35000<=int(state[1])<=50000:
+        raise ValueError("published retained confirmation not live for early revert")
+    for unsupported in ("MODE KEEP 1","MODE REVERT 2"):
+        if send(unsupported)!="MODE REJECTED":
+            raise ValueError("retained Revert preview accepted an unsupported decision")
+    if send("MODE REVERT 1")!="MODE OK":
+        raise ValueError("retained Revert was not accepted")
+    return int(state[1])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action=parser.add_mutually_exclusive_group(required=True)
@@ -704,6 +741,8 @@ def main():
     action.add_argument("--dual-secondary-active-rate",type=int,choices=(60004,74993))
     action.add_argument("--kernel-offers-active-selected-serial",type=Path)
     action.add_argument("--retained-settings-refresh-try",type=Path)
+    action.add_argument("--retained-settings-refresh-revert",type=Path)
+    action.add_argument("--kernel-offers-active-manual-serial",type=Path)
     args = parser.parse_args()
     if args.retained_settings_refresh_try:
         try:
@@ -714,14 +753,25 @@ def main():
             parser.exit(1,f"QEMU retained Settings request refused: {err}\\n")
         print(f"MELANIA_QEMU_ACTIVE_SETTINGS_CATALOG_QUEUED revision={revision} connector={connector} mode={index}")
         return
-    if args.kernel_offers_active_selected_serial:
+    if args.retained_settings_refresh_revert:
         try:
-            lines=args.kernel_offers_active_selected_serial.read_text().splitlines()
+            if os.environ.get("MELANIA_QEMU_ACTIVE_SETTINGS_REQUEST")!="YES_DISPOSABLE_QEMU":
+                raise ValueError("retained Settings Revert requires explicit isolated scope")
+            remaining=request_exact_settings_revert(args.retained_settings_refresh_revert)
+        except (OSError,ValueError,TypeError,KeyError) as err:
+            parser.exit(1,f"QEMU retained Settings Revert refused: {err}\n")
+        print(f"MELANIA_QEMU_ACTIVE_SETTINGS_REVERT_QUEUED=generation:1 remaining_ms:{remaining}")
+        return
+    if args.kernel_offers_active_selected_serial or args.kernel_offers_active_manual_serial:
+        manual=args.kernel_offers_active_manual_serial is not None
+        try:
+            lines=(args.kernel_offers_active_manual_serial or args.kernel_offers_active_selected_serial).read_text().splitlines()
             validate_kernel_offers_serial(lines,exact_active=True,test_only=True,r1_read_only=True)
-            validate_active_selected_serial(lines)
+            validate_active_selected_serial(lines,manual=manual)
         except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
             parser.exit(1,f"QEMU retained active selected-rate proof refused: {err}\n")
-        print("MELANIA_QEMU_ACTIVE_SELECTED_50S_REAL_RESTORATION_PROVEN=true")
+        print("MELANIA_QEMU_ACTIVE_SELECTED_MANUAL_REAL_RESTORATION_PROVEN=true" if manual
+            else "MELANIA_QEMU_ACTIVE_SELECTED_50S_REAL_RESTORATION_PROVEN=true")
         return
     if args.dual_secondary_active_rate:
         try:
