@@ -22,7 +22,7 @@ pub struct LateQueueWorker {
     pub receipts:SyncSender<LateQueueReceipt>,
 }
 
-fn check_inputs(stream:&UnixStream,card:&DrmDeviceFd,gpu:&Receiver<DirectGpuFrame>)
+pub(super) fn check_inputs(stream:&UnixStream,card:&DrmDeviceFd,gpu:&Receiver<DirectGpuFrame>)
     ->Result<(),Box<dyn Error>>{
     let mut fds=[PollFd::new(stream,PollFlags::IN),PollFd::new(card,PollFlags::IN)];
     poll(&mut fds,0).map_err(io::Error::from)?;

@@ -3,6 +3,8 @@
 //! own KMS receipts.
 use std::{error::Error,fs::OpenOptions,io::{Read,Write},net::Shutdown,
     os::{fd::AsFd,unix::net::UnixStream},thread,time::{Duration,Instant}};
+use melania_native::qemu_selected_wayland_wire::{join as wire_cookie,
+    client::melania_qemu_retained_observer_v1::{MelaniaQemuRetainedObserverV1 as RateObserver,Event as RateEvent}};
 use wayland_client::{
     Connection,Dispatch,Proxy,QueueHandle,
     protocol::{wl_registry,wl_compositor,wl_surface,wl_shm,wl_shm_pool,wl_buffer,wl_output,wl_callback,wl_seat,wl_keyboard,wl_pointer},
@@ -79,6 +81,7 @@ struct Client {
     paired_origins:Vec<(wl_output::WlOutput,(i32,i32))>,
     paired_transforms:Vec<(wl_output::WlOutput,wl_output::Transform)>,
     paired_done:Vec<(wl_output::WlOutput,(i32,i32,i32),(i32,i32),u32)>,
+    selected_wire:Option<SelectedWireClient>,
     output_enters:[u32;2],
     output_enter_error:bool,
     preview_withdrawal:bool,
@@ -105,6 +108,64 @@ struct Client {
     resize_requested_b:Option<(usize,usize)>,
     resize_acked_a:bool,
     resize_acked_b:bool,
+}
+
+#[derive(Default)]
+struct SelectedWireClient {
+    proxy:Option<RateObserver>,
+    attached:bool,
+    ready:bool,
+    failed:bool,
+    done_baseline:[u32;2],
+    pending:Option<u64>,
+    last_cookie:u64,
+    completed:u8,
+}
+
+impl Dispatch<RateObserver,()> for Client {
+    fn event(state:&mut Self,proxy:&RateObserver,event:RateEvent,_:&(),_:&Connection,_:&QueueHandle<Self>) {
+        let Some(wire)=state.selected_wire.as_mut() else {return;};
+        let result=(||->Option<()>{
+            if wire.proxy.as_ref()!=Some(proxy) || !wire.attached || state.frame_done_count!=2 ||
+                state.output_enters!=[1,1] || state.output_enter_error ||
+                !state.first_surface.as_ref().is_some_and(Proxy::is_alive) ||
+                !state.second_surface.as_ref().is_some_and(Proxy::is_alive) {
+                return None;
+            }
+            match event {
+                RateEvent::Ready if !wire.ready=>wire.ready=true,
+                RateEvent::Observe{cookie_high,cookie_low,refresh} if wire.ready && wire.pending.is_none()=>{
+                    let cookie=wire_cookie(cookie_high,cookie_low);
+                    let wanted=match wire.completed {0=>74993,1=>60004,_=>return None};
+                    if cookie<=wire.last_cookie || refresh!=wanted || state.paired_done.len()!=2 {return None;}
+                    for (slot,proxy) in state.original_membership_outputs.iter().enumerate(){
+                        let proxy=proxy.as_ref().filter(|output|output.is_alive())?;
+                        let (_,mode,origin,done)=state.paired_done.iter().find(|row|&row.0==proxy)?;
+                        let expected=if slot==0 {((1280,800,74994),(0,0))} else {((1024,768,wanted),(1280,0))};
+                        if (*mode,*origin)!=expected || (if slot==0 {*done!=wire.done_baseline[0]}
+                            else {*done<=wire.done_baseline[1]}) {return None;}
+                        if slot==1 {
+                            wire.done_baseline[1]=*done;
+                        }
+                    }
+                    let right=state.original_membership_outputs[1].as_ref()?;
+                    proxy.observed(cookie_high,cookie_low,right,wire.done_baseline[1],refresh);
+                    wire.pending=Some(cookie);
+                    println!("MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE cookie={cookie} mode=1024x768 refresh_millihz={refresh} right_proxy={}",right.id().protocol_id());
+                }
+                RateEvent::Accepted{cookie_high,cookie_low}=>{
+                    let cookie=wire_cookie(cookie_high,cookie_low);
+                    if !wire.ready || wire.pending!=Some(cookie) || wire.completed>=2 {return None;}
+                    wire.pending=None;
+                    wire.last_cookie=cookie;
+                    wire.completed+=1;
+                }
+                _=>return None,
+            }
+            Some(())
+        })();
+        if result.is_none(){wire.failed=true;}
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry,()> for Client {
@@ -143,6 +204,11 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                     state.output=Some(output);
                 },
                 "wl_seat"=>state.seat=Some(registry.bind(name,version.min(7),qh,())),
+                "melania_qemu_retained_observer_v1" if state.selected_wire.is_some()=>{
+                    let wire=state.selected_wire.as_mut().unwrap();
+                    if wire.proxy.is_some() || version!=1 {wire.failed=true;}
+                    else {wire.proxy=Some(registry.bind(name,1,qh,()));}
+                }
                 "zwp_linux_dmabuf_v1" if state.wake_s3_protocol=>{
                     if version<3 || state.s3_globals.len()>=2 || state.s3_globals.iter().any(|(id,_)|*id==name) {
                         state.s3_error=true;
@@ -688,6 +754,13 @@ fn main()->Result<(),Box<dyn Error>> {
         Some(path) if state.multihead_shm && !state.multihead_mixed_scale &&
             !state.live_mode_client_shm && !state.preview_withdrawal=>Some(std::path::PathBuf::from(path)),
         _=>return Err("late queue client requires the ordinary isolated two-head SHM scene".into()),
+    };
+    state.selected_wire=match std::env::var("MELANIA_QEMU_ACTIVE_SELECTED_RATE_WIRE").as_deref(){
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm && !state.multihead_mixed_scale &&
+            !state.live_mode_client_shm && !state.preview_withdrawal && late_queue_gate.is_none()=>
+            Some(SelectedWireClient::default()),
+        _=>return Err("active selected wire requires its independent exact two-head fixture".into()),
     };
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
@@ -1341,6 +1414,28 @@ fn main()->Result<(),Box<dyn Error>> {
         if let Some((candidate_pool,candidate_buffer))=live_candidate {
             candidate_buffer.destroy();
             candidate_pool.destroy();
+        }
+        if index==2 && state.selected_wire.is_some() {
+            let [Some(left),Some(right)]=state.original_membership_outputs.clone() else {
+                return Err("active selected wire lost original wl_output proxies".into());
+            };
+            let baseline=|proxy:&wl_output::WlOutput|state.paired_done.iter().find(|row|&row.0==proxy)
+                .map(|row|row.3).ok_or("active selected wire has no original wl_output.done");
+            state.selected_wire.as_mut().unwrap().done_baseline=[baseline(&left)?,baseline(&right)?];
+            let limit=Instant::now()+Duration::from_secs(65);
+            loop {
+                queue.roundtrip(&mut state)?;
+                let wire=state.selected_wire.as_mut().unwrap();
+                if wire.failed || Instant::now()>=limit {
+                    return Err("active selected wire refused the exact original peer/rate or receipt deadline".into());
+                }
+                if let Some(proxy)=wire.proxy.as_ref().filter(|_|!wire.attached) {
+                    proxy.attach(&first,&second,&right,&left);
+                    wire.attached=true;
+                }
+                if wire.completed==2 {break;}
+                std::thread::sleep(Duration::from_millis(12));
+            }
         }
         if let Some(gate)=late_queue_gate.as_ref().filter(|_|index==2) {
             let subjects=(first.id(),second.id(),state.original_membership_outputs.clone());

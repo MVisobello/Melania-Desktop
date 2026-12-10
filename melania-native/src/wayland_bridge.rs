@@ -425,6 +425,7 @@ struct BridgeState {
     persistent_shutdown_signal:Arc<AtomicBool>,
     continuous_worker:Option<ContinuousKmsWorker>,
     selected_frame_producers_parked:bool,
+    selected_wire_peer:Option<qemu_selected_wayland_peer::OriginalWirePeer>,
     // Keep one pending wl_shm buffer per real client surface, not globally.
     continuous_inflight:Option<ContinuousFlight>,
     // Stage89: the token is minted at worker enqueue time. A frame ACK
@@ -6944,11 +6945,13 @@ mod qemu_startup_mailbox_tests {
 }
 
 fn stage_embedded_multi_shm(
-    owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_input_startup:bool,
+    owner:&mut OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_input_startup:bool,
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<melania_native::retained_gpu_layout::SharedShmRecovery>,
     late_worker:Option<melania_native::native_gbm_scanout::LateQueueWorker>,
     late_live:Option<Arc<AtomicBool>>,
+    post_ready_owner:Option<melania_native::qemu_retained_terminal_owner::RetainedTerminalOwner>,
+    active_retained:Option<melania_native::native_atomic_output_test::RetainedLane>,
     mut lifecycle_pulse:impl FnMut()->Result<(),Box<dyn Error>>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
     // Only the disposable protected fresh-import lane gets more TCG
@@ -6994,7 +6997,15 @@ fn stage_embedded_multi_shm(
     let tagged_uncertainty=(read_only_escrow &&
         std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED").as_deref()==Ok("YES_DISPOSABLE_QEMU"))
         .then(||std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    let worker_uncertainty=tagged_uncertainty.clone();
+    if post_ready_owner.is_some()!=active_retained.is_some() {return Err("active retained start lacks terminal ownership or queue".into());}
+    if let Some(cage)=post_ready_owner.as_ref() {
+        if !read_only_escrow || late_worker.is_some() || tagged_uncertainty.is_some() ||
+            retirement.is_some() || retained_sleep.is_some() {
+            return Err("retained terminal owner cannot share a boot/read-only/sleep diagnostic lane".into());
+        }
+        owner.install_retained_terminal_owner(cage.clone())?;
+    }
+    let worker_uncertainty=tagged_uncertainty.clone().or_else(||post_ready_owner.as_ref().map(|cage|cage.uncertainty()));
     let worker_lease=std::sync::Arc::clone(&lease_live);
     let (main_escrow,worker_escrow)=if read_only_escrow {
         let (request,requests)=std::sync::mpsc::sync_channel(1);
@@ -7025,7 +7036,7 @@ fn stage_embedded_multi_shm(
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,worker_escrow,diagnostic_identity,worker_uncertainty,late_worker,|| {
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,worker_escrow,diagnostic_identity,worker_uncertainty,late_worker,post_ready_owner,active_retained,|| {
             if !worker_lease.load(std::sync::atomic::Ordering::Acquire) ||
                 late_live.as_ref().is_some_and(|live|!live.load(Ordering::Acquire)) {
                 return Err("bridge revoked the R1 worker lifecycle".into());
@@ -8208,7 +8219,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
-        continuous_worker:None,selected_frame_producers_parked:false,continuous_inflight:None,
+        continuous_worker:None,selected_frame_producers_parked:false,selected_wire_peer:None,continuous_inflight:None,
         continuous_presentation_token:None,
         continuous_submission_failure:Default::default(),
         prepared_vt:if prepared_vt_enabled {PreparedVt::Armed} else {PreparedVt::Off},
@@ -9060,7 +9071,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         let card_path=selected_kms_card.as_deref()
             .ok_or("integrated KMS requires a seat-discovered DRM primary device")?;
         integrated_drm=Some(OwnedSeatCard::acquire(&mut session,card_path,None)?);
-        let owner=integrated_drm.as_ref().ok_or("missing integrated KMS lease")?;
+        let owner=integrated_drm.as_mut().ok_or("missing integrated KMS lease")?;
         let mut mode_receipts=None;
         let mut sleep_restore=None;
         if !multihead_shm && (prepared_vt_enabled || direct_shm_only) {
@@ -9136,7 +9147,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             } else {None};
             let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute || qemu_x11_sleep_redraw,retirement,
                 qemu_dual_retained_sleep.then(||recovery.clone()),late_worker,
-                late_bridge.as_ref().map(|lane|lane.live.clone()),||{
+                late_bridge.as_ref().map(|lane|lane.live.clone()),None,None,||{
                     events.dispatch(Some(Duration::from_millis(5)),&mut state)?;
                     if state.continuous_worker.is_some() || state.continuous_inflight.is_some() ||
                         !state.native_presentation_guard.accepts(epoch,state.lifecycle.seat_active()) {
@@ -10574,6 +10585,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     ).into())
     })();
     if integrated_kms && run_result.is_err() {
+        // For the separate active retained scope, revoke before teardown.
+        // If a submit was in flight, do not release EGL/front/libseat
+        // resources or claim ordinary console restoration.
+        if let Some(owner)=integrated_drm.as_ref(){owner.begin_retained_failure();}
         // Release client DMA-BUF EGL images and imported textures before
         // teardown of their libseat kernel GPU; never reuse the VT epoch.
         revoke_client_dmabuf_gpu(&mut state);
@@ -11163,3 +11178,7 @@ mod native_x11_clipboard_tests {
 #[allow(dead_code)] // Private selected-tagged publication seam; no caller or flag yet.
 #[path="selected_tagged_publication.rs"]
 mod selected_tagged_publication;
+
+#[allow(dead_code)]
+#[path="qemu_selected_wayland_peer.rs"]
+mod qemu_selected_wayland_peer;

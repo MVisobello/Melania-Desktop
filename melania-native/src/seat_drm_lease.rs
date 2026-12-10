@@ -19,6 +19,7 @@ pub(crate) struct OwnedSeatCard {
     path: PathBuf,
     identity: DrmNodeIdentity,
     diagnostic_reader_lent: Cell<bool>,
+    retained_terminal_owner:Option<melania_native::qemu_retained_terminal_owner::RetainedTerminalOwner>,
 }
 
 impl OwnedSeatCard {
@@ -52,6 +53,7 @@ impl OwnedSeatCard {
             path: path.to_path_buf(),
             identity,
             diagnostic_reader_lent: Cell::new(false),
+            retained_terminal_owner:None,
         })
     }
 
@@ -96,7 +98,28 @@ impl OwnedSeatCard {
         Ok((presenter,loan))
     }
 
+    pub(crate) fn install_retained_terminal_owner(&mut self,
+        owner:melania_native::qemu_retained_terminal_owner::RetainedTerminalOwner)->Result<(),String>{
+        if self.fd.is_none() || self.retained_terminal_owner.is_some() {
+            return Err("retained terminal owner requires the one original live seat".into());
+        }
+        self.retained_terminal_owner=Some(owner);
+        Ok(())
+    }
+
+    pub(crate) fn check_retained_terminal_owner(&self) {
+        if let Some(cage)=self.retained_terminal_owner.as_ref(){cage.terminate_if_unsettled();}
+    }
+
+    pub(crate) fn begin_retained_failure(&self){
+        if let Some(cage)=self.retained_terminal_owner.as_ref(){
+            cage.revoke();
+            cage.terminate_if_unsettled();
+        }
+    }
+
     pub(crate) fn release(&mut self) -> Result<(), String> {
+        self.check_retained_terminal_owner();
         if let Some(fd) = self.fd.take() {
             self.session.close(fd)
                 .map_err(|error| format!("libseat failed to release DRM card: {error}"))

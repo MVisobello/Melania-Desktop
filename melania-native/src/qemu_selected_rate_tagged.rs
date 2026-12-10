@@ -39,11 +39,28 @@ fn submit_with_attempt_boundary(
     Ok(deadline)
 }
 
+/// Minted only after a raw exact cookie/CRTC event on the exclusive worker
+/// queue. This is not a route/front readback or a permission to submit.
+#[doc(hidden)]
+pub struct VerifiedTaggedModeCompletion {
+    crtc:crtc::Handle,
+    cookie:std::num::NonZeroU64,
+    submitted:Instant,
+    verified:Instant,
+}
+
+impl VerifiedTaggedModeCompletion {
+    pub fn identity(&self)->(crtc::Handle,std::num::NonZeroU64,Instant,Instant) {
+        (self.crtc,self.cookie,self.submitted,self.verified)
+    }
+}
+
 fn selected_tagged_commit(
     card:&DrmDeviceFd,selected:crtc::Handle,key:property::Handle,blob:u64,cookie:u64,
     attempted:&AtomicBool,mut guard:impl FnMut()->Result<(),String>,
-)->Result<(),Box<dyn Error>>{
-    if blob==0 || cookie==0 || !poll_flags(card,0)?.is_empty() {
+)->Result<VerifiedTaggedModeCompletion,Box<dyn Error>>{
+    let nonzero_cookie=std::num::NonZeroU64::new(cookie).ok_or("missing tagged cookie")?;
+    if blob==0 || !poll_flags(card,0)?.is_empty() {
         return Err("tagged fixture event queue was not empty at submit".into());
     }
     guard()?;
@@ -86,8 +103,10 @@ fn selected_tagged_commit(
         }
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
-        if Instant::now()>=deadline {return Err("tagged completion exceeded submit-relative bound".into());}
-        return Ok(());
+        let verified=Instant::now();
+        if verified>=deadline {return Err("tagged completion exceeded submit-relative bound".into());}
+        return Ok(VerifiedTaggedModeCompletion{crtc:selected,cookie:nonzero_cookie,
+            submitted:deadline-Duration::from_secs(2),verified});
     }
 }
 
@@ -105,8 +124,43 @@ impl Drop for HeldModeBlobs<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum TaggedPhase { Candidate, Restored }
+
+/// Owned observations, not the rollback blob or any operational descriptor.
+#[doc(hidden)]
+pub struct TaggedFronts {
+    pub(super) phase:TaggedPhase,
+    pub(super) event:VerifiedTaggedModeCompletion,
+    pub(super) selected:connector::Handle,
+    pub(super) routes:crate::native_output_topology::NativeOutputTopology,
+    pub(super) before:Vec<crate::native_output_topology::ActiveOutputTiming<Mode>>,
+    pub(super) target:Vec<crate::native_output_topology::ActiveOutputTiming<Mode>>,
+}
+
+impl TaggedFronts {
+    pub fn phase(&self)->TaggedPhase {self.phase}
+    pub fn event(&self)->&VerifiedTaggedModeCompletion {&self.event}
+    pub fn selected(&self)->connector::Handle {self.selected}
+    pub fn routes(&self)->&crate::native_output_topology::NativeOutputTopology {&self.routes}
+    pub fn modes(&self)->(&[crate::native_output_topology::ActiveOutputTiming<Mode>],
+        &[crate::native_output_topology::ActiveOutputTiming<Mode>]) {(&self.before,&self.target)}
+}
+
 pub(super) fn exercise(
+    card:&DrmDeviceFd,attempted:&AtomicBool,guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    exercise_classified(card,attempted,guard,None)
+}
+
+/// The callback is entered only after real tagged completion and full
+/// verified scanout. Both explicit mode blobs stay live across it. Errors
+/// leave the armed ambiguity flag for the enclosing *terminal* VM owner:
+/// there is deliberately no best-effort detach, reverse or blob cleanup.
+pub(super) fn exercise_classified(
     card:&DrmDeviceFd,attempted:&AtomicBool,mut guard:impl FnMut()->Result<(),String>,
+    mut settle:Option<&mut dyn FnMut(TaggedFronts,&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>>,
 )->Result<(),Box<dyn Error>>{
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
     use crate::native_mode_preview::OutputOrientation;
@@ -161,18 +215,26 @@ pub(super) fn exercise(
     };
     let pid=u64::from(std::process::id())<<32;
     for (phase,source,target,expected_source,expected_result,cookie) in [
-        ("candidate",incumbent,candidate_blob,modes.as_slice(),candidate_modes.as_slice(),pid|1),
-        ("restored",candidate_blob,rollback_blob,candidate_modes.as_slice(),modes.as_slice(),pid|2),
+        (TaggedPhase::Candidate,incumbent,candidate_blob,modes.as_slice(),candidate_modes.as_slice(),pid|1),
+        (TaggedPhase::Restored,candidate_blob,rollback_blob,candidate_modes.as_slice(),modes.as_slice(),pid|2),
     ] {
         verify(expected_source,source,&mut guard)?;
         card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,
             selected_mode_id_r0_request(right.crtc,key,target))?;
         verify(expected_source,source,&mut guard)?;
-        selected_tagged_commit(card,right.crtc,key,target,cookie,attempted,&mut guard)?;
+        let event=selected_tagged_commit(card,right.crtc,key,target,cookie,attempted,&mut guard)?;
         verify(expected_result,target,&mut guard)?;
-        println!("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE={phase} right:{}:{}:{} left:{}:{}:{} cookie:{cookie}",
+        let label=match phase {TaggedPhase::Candidate=>"candidate",TaggedPhase::Restored=>"restored"};
+        println!("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE={label} right:{}:{}:{} left:{}:{}:{} cookie:{cookie}",
             u32::from(right.connector),u32::from(right.crtc),u32::from(right.original_fb),
             u32::from(left.connector),u32::from(left.crtc),u32::from(left.original_fb));
+        if let Some(callback)=settle.as_mut() {
+            callback(TaggedFronts{phase,event,selected:right.connector,routes:routes.clone(),
+                before:expected_source.to_vec(),target:expected_result.to_vec()},&mut guard)?;
+            // A callback or a long wait cannot turn a changed peer/route/FB into
+            // a valid source for reverse, or a stale restore into cleanup.
+            verify(expected_result,target,&mut guard)?;
+        }
     }
     verify(&modes,rollback_blob,&mut guard)?;
     blobs.inner.close()?;

@@ -61,6 +61,10 @@ pub mod native_sleep_dispatch;
 pub mod native_frame_budget;
 pub mod native_resource_recovery;
 pub mod native_drm_node_identity;
+#[doc(hidden)]
+pub mod qemu_selected_wayland_wire;
+#[doc(hidden)]
+pub mod qemu_retained_terminal_owner;
 pub mod native_drm_master;
 pub mod native_gpu_watch;
 pub mod native_output_dispatch;

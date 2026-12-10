@@ -1577,7 +1577,11 @@ fn preflight_qemu_live_scene<'card>(
 #[path="qemu_late_queue.rs"]
 mod late_queue;
 pub use late_queue::{LateQueueWorker,LateQueueCommand,LateQueueKey,LateQueueReceipt};
-enum WorkerBoundary { Mode(ModeChoice), Late(LateQueueKey) }
+enum WorkerBoundary {
+    Mode(ModeChoice), Late(LateQueueKey),
+    #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+    ActiveRetained,
+}
 
 pub fn run_qemu_multi_shm_worker(
     stream:UnixStream,card:DrmDeviceFd,
@@ -1591,6 +1595,8 @@ pub fn run_qemu_multi_shm_worker(
     diagnostic_identity:Option<(std::path::PathBuf,crate::native_drm_node_identity::DrmNodeIdentity)>,
     tagged_uncertainty:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     late:Option<LateQueueWorker>,
+    post_ready_owner:Option<crate::qemu_retained_terminal_owner::RetainedTerminalOwner>,
+    active_retained:Option<crate::native_atomic_output_test::RetainedLane>,
     mut lifecycle_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     // This alias stays inside the same worker / open file description.
@@ -1599,6 +1605,7 @@ pub fn run_qemu_multi_shm_worker(
     let mut seat_guard=||{
         if tagged_quarantined.get(){return Err("uncertain tagged diagnostic; refuse scanout rollback on this lease".into());}
         lifecycle_guard()?;
+        if let Some(cage)=post_ready_owner.as_ref(){cage.verify_live()?;}
         if let Some((path,node))=diagnostic_identity.as_ref(){
             crate::native_drm_node_identity::verify_borrowed_diagnostic_primary(path,identity_card.as_fd(),*node)?;
         }
@@ -1643,6 +1650,17 @@ pub fn run_qemu_multi_shm_worker(
         Ok("YES_DISPOSABLE_QEMU") if std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>{},
         _=>return Err("right rate R0 requires isolated exact right startup".into()),
     }
+    if post_ready_owner.is_some()!=active_retained.is_some() {
+        return Err("active retained transport and terminal ownership must be installed together".into());
+    }
+    if let Some(cage)=post_ready_owner.as_ref() {
+        if late.is_some() || escrow.is_none() ||
+            std::env::var_os("MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED").is_some() ||
+            !tagged_uncertainty.as_ref().is_some_and(|flag|std::sync::Arc::ptr_eq(flag,&cage.uncertainty())) ||
+            std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
+            return Err("post-READY terminal owner has a foreign scope or uncertainty flag".into());
+        }
+    }
     if late.is_some() && (escrow.is_none() || tagged_uncertainty.is_some() ||
         std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("late queue requires the exact isolated R1 read-only fixture".into());
@@ -1658,16 +1676,16 @@ pub fn run_qemu_multi_shm_worker(
                 .iter().all(|key|std::env::var_os(key).is_none())=>{
             return crate::native_atomic_output_test::with_qemu_exact_right_dmt_startup(
                 &card,&mut seat_guard,tagged_uncertainty.as_deref(),|guard|run_active_multi_shm(
-                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,escrow,late,
+                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,escrow,late,post_ready_owner.as_ref(),active_retained,
                     &tagged_quarantined,tagged_uncertainty.as_deref(),guard));
         },
         _=>return Err("exact right DMT startup requires isolated non-preview QEMU bootstrap".into()),
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,None,None,&tagged_quarantined,None,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,None,None,None,None,&tagged_quarantined,None,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,None,None,&tagged_quarantined,None,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,None,None,None,None,&tagged_quarantined,None,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1719,6 +1737,8 @@ fn run_active_multi_shm(
     startup_clock:Option<Instant>,
     escrow:Option<(std::sync::mpsc::SyncSender<()>,std::sync::mpsc::Receiver<()>)>,
     late:Option<LateQueueWorker>,
+    post_ready_owner:Option<&crate::qemu_retained_terminal_owner::RetainedTerminalOwner>,
+    active_retained:Option<crate::native_atomic_output_test::RetainedLane>,
     tagged_quarantined:&std::cell::Cell<bool>,
     tagged_uncertainty:Option<&std::sync::atomic::AtomicBool>,
     mut seat_guard:impl FnMut()->Result<(),String>,
@@ -1940,6 +1960,9 @@ fn run_active_multi_shm(
     let egl_retry_head=std::cell::Cell::new(None::<u32>);
     let mut adopted_session=None;
     let mut withdrawn_session=None;
+    // Declared after current GBM/FB/Restore/renderer owners: if the
+    // retained writer panics while armed, this runs before they unwind.
+    let _post_ready_unwind_cage=post_ready_owner.map(|cage|cage.before_worker_cleanup());
     let work=(||->Result<(),Box<dyn Error>>{
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
@@ -2208,6 +2231,8 @@ fn run_active_multi_shm(
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
         let mut late_used=false;
+        #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+        let mut retained_used=false;
         loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
@@ -2218,6 +2243,18 @@ fn run_active_multi_shm(
                 }
                 Ok(())
             },|| {
+                #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+                if let Some(lane)=active_retained.as_ref() {
+                    use std::sync::mpsc::TryRecvError;
+                    match lane.start.try_recv() {
+                        Ok(scope) if !retained_used && eligible && admission.is_none() &&
+                            prior.is_some_and(|frame|frame.sequence==2) && scope==lane.scope &&
+                            scope.epoch.presentation==mode_lane.0=>return Ok(Some(WorkerBoundary::ActiveRetained)),
+                        Ok(_)=>return Err(io::Error::other("active retained grant does not match exact original frame boundary")),
+                        Err(TryRecvError::Disconnected)=>return Err(io::Error::other("active retained start owner disconnected")),
+                        Err(TryRecvError::Empty)=>{},
+                    }
+                }
                 if let Some(lane)=late.as_ref() {
                     use std::sync::mpsc::TryRecvError;
                     match lane.commands.try_recv() {
@@ -2236,6 +2273,24 @@ fn run_active_multi_shm(
             let (identity,job,admitted)=match event {
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
+                #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+                ReadEvent::Control(WorkerBoundary::ActiveRetained)=>{
+                    if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
+                        return Err("active retained grant refused unsettled original dispatcher".into());
+                    }
+                    let cage=post_ready_owner.ok_or("active retained grant lacks terminal ownership")?;
+                    let lane=active_retained.as_ref().ok_or("active retained grant lacked its private queue")?;
+                    crate::native_atomic_output_test::exercise_retained(
+                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu))?;
+                    // Do not run baseline dispatcher checks while candidate
+                    // timing is live. Rejoin it only after the actual reverse.
+                    if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
+                        return Err("active retained proof cannot rejoin original dispatcher".into());
+                    }
+                    lane.report_dispatcher_rejoined()?;
+                    retained_used=true;
+                    continue;
+                }
                 ReadEvent::Control(WorkerBoundary::Late(key))=>{
                     if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
                         return Err("late queue grant has unfinished multihead scanout".into());
@@ -2577,6 +2632,7 @@ fn run_active_multi_shm(
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2");
         Ok(())
     });
+    if let Some(cage)=post_ready_owner{cage.terminate_if_unsettled();}
     // On a clean exit from the isolated preview session, return
     // both heads to the independently pinned console atomically.
     // The usual non-preview path retains its existing per-CRTC rollback.

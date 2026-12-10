@@ -77,6 +77,7 @@ impl drm::control::Device for ReadOnlyKmsFd<'_> {}
 /// No extra FD, event read, output registration, layout or input changes.
 fn publish_existing_selected_global(
     state:&BridgeState,parked:&ParkedBridgeProducers,request:&SelectedPublication<'_>,fd:std::os::fd::BorrowedFd<'_>,
+    mut may_publish:impl FnMut()->bool,
 )->Result<PublicationAck,Box<dyn Error>>{
     if request.epoch!=parked.epoch || authenticated_park_roles(state)?!=parked.roles {
         return Err("selected publication lost original parked roles or seat".into());
@@ -102,7 +103,7 @@ fn publish_existing_selected_global(
         Ok((id,output))
     }).collect::<Result<Vec<_>,_>>()?;
     publish_exact_single_timing(request,&globals,
-        ||state.native_presentation_guard.ticket(state.lifecycle.seat_active()),
+        ||may_publish().then(||state.native_presentation_guard.ticket(state.lifecycle.seat_active())).flatten(),
         ||{
             melania_native::native_drm_master::verify_drm_master(fd)?;
             let cohort=melania_native::native_output_topology::inspect_stable_active_outputs_with_timings(&ReadOnlyKmsFd(fd))?;
@@ -238,3 +239,66 @@ pub(super) fn exercise_late_bridge(
     }
     attempt
 }
+
+use melania_native::native_mode_preview::{ModePreviewEpoch,OutputMode,OutputOrientation,
+    PreviewState,QemuSelectedModePolicy};
+
+/// Include full kernel front identity + CRTC origin in same-geometry policy
+/// comparison; timing-only evidence cannot lock the spectator scanout.
+type PolicyHead=(control::Mode,(u32,u32),control::framebuffer::Handle,control::encoder::Handle);
+
+fn cohort_policy_heads(routes:&NativeOutputTopology,timings:&[ActiveOutputTiming<control::Mode>])
+    ->Result<Vec<OutputMode<PolicyHead>>,Box<dyn Error>> {
+    verify_unchanged_scanout_epoch(routes,timings,routes,timings)?;
+    routes.active.iter().map(|route|{
+        let timing=timings.iter().find(|row|row.crtc==route.crtc).ok_or("missing policy CRTC")?;
+        Ok(OutputMode{connector:u32::from(route.connector),crtc:u32::from(route.crtc),
+            timing:(timing.mode,timing.position,route.original_fb,route.original_encoder),
+            orientation:OutputOrientation::Normal})
+    }).collect()
+}
+
+/// Code seam only: dispatch caller must prove a real tagged event produced
+/// by the exclusive parked worker and supply its original submit Instant.
+/// The read-only LateQueueReceipt never qualifies as this evidence.
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+fn publish_verified_candidate_and_arm_policy(
+    state:&BridgeState,parked:&ParkedBridgeProducers,request:&SelectedPublication<'_>,
+    fd:std::os::fd::BorrowedFd<'_>, routing_revision:u64,generation:u64,
+    proven:&melania_native::native_atomic_output_test::VerifiedTaggedModeCompletion,
+)->Result<(QemuSelectedModePolicy<PolicyHead>,PublicationAck),Box<dyn Error>>{
+    // Do a genuine borrowed readback before granting policy authority.
+    let epoch=ModePreviewEpoch{presentation:request.epoch,routing_revision};
+    let active=||state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+        .filter(|&token|token==parked.epoch).map(|presentation|ModePreviewEpoch{presentation,routing_revision});
+    if active()!=Some(epoch) || request.epoch!=parked.epoch || authenticated_park_roles(state)?!=parked.roles {
+        return Err("candidate arrived on a stale or replaced parked lease".into());
+    }
+    melania_native::native_drm_master::verify_drm_master(fd)?;
+    let actual=melania_native::native_output_topology::inspect_stable_active_outputs_with_timings(&ReadOnlyKmsFd(fd))?;
+    verify_unchanged_scanout_epoch(request.routes,request.target,&actual.0,&actual.1)?;
+    let selected=request.routes.active.iter().find(|r|r.connector==request.selected)
+        .ok_or("missing exact selected route")?;
+    let (crtc,cookie,submit_started,exact_tagged_event_at)=proven.identity();
+    let independently_verified=Instant::now();
+    if crtc!=selected.crtc || cookie!=request.cookie || exact_tagged_event_at>independently_verified {
+        return Err("selected candidate completion did not match the authorized route/cookie".into());
+    }
+    let mut policy=QemuSelectedModePolicy::from_verified_candidate(epoch,generation,request.queue,request.cookie,
+        (u32::from(selected.connector),u32::from(selected.crtc)),
+        cohort_policy_heads(request.routes,request.before)?,cohort_policy_heads(request.routes,request.target)?,
+        cohort_policy_heads(&actual.0,&actual.1)?,submit_started,independently_verified)
+        .map_err(|error|format!("selected candidate policy refused: {error:?}"))?;
+    let ack=publish_existing_selected_global(state,parked,request,fd,||policy.may_publish(active(),Instant::now()))?;
+    if ack.epoch!=epoch.presentation || !matches!(policy.accept_publication(ack.queue,ack.cookie,active(),ack.shown),
+        Ok(PreviewState::AwaitingConfirmation(_))) {
+        // Caller still owns the original front/blob; no publication failure
+        // issues a restore or authorizes reuse of an uncertain lease.
+        return Err("selected candidate publication did not arm exact confirmation".into());
+    }
+    Ok((policy,ack))
+}
+
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[path="selected_tagged_publication/active_wire.rs"]
+mod active_wire;

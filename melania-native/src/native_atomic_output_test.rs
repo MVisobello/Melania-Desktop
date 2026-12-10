@@ -1880,6 +1880,21 @@ fn with_qemu_secondary_output_inner(
 #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
 #[path="qemu_selected_rate_tagged.rs"]
 mod qemu_selected_rate_tagged;
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[doc(hidden)]
+pub use qemu_selected_rate_tagged::{VerifiedTaggedModeCompletion,TaggedPhase,TaggedFronts};
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[path="qemu_selected_retained_transport.rs"]
+mod qemu_selected_retained_transport;
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[doc(hidden)]
+pub use qemu_selected_retained_transport::{RetainedLane,RetainedBridgeControl};
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+pub(crate) use qemu_selected_retained_transport::exercise_retained;
+#[cfg(not(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little")))]
+#[doc(hidden)]
+pub enum RetainedLane {}
+
 
 pub(crate) fn qemu_selected_rate_tagged_roundtrip(
     card:&DrmDeviceFd, attempted:&std::sync::atomic::AtomicBool, guard:impl FnMut()->Result<(),String>,

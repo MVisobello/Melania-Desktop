@@ -570,3 +570,128 @@ mod tests {
         assert_eq!(p.tick(Some(lease),expiry),PreviewState::ReprobeRequired);
     }
 }
+
+/// Diagnostic-only consumer of externally verified raw tagged completion.
+/// This adapter binds publication to the existing state machine; it cannot
+/// mint a kernel event, authorize writes, or certify an unconfirmed readback.
+#[doc(hidden)]
+pub struct QemuSelectedModePolicy<M> {
+    inner:NativeModePreview<M>,
+    event:TaggedModeIdentity,
+}
+
+impl<M:Eq> QemuSelectedModePolicy<M> {
+    #[doc(hidden)]
+    pub fn from_verified_candidate(
+        epoch:ModePreviewEpoch, generation:u64, queue:std::num::NonZeroU64,
+        cookie:std::num::NonZeroU64, route:(u32,u32), before:Vec<OutputMode<M>>,
+        target:Vec<OutputMode<M>>, actual:Vec<OutputMode<M>>,
+        submit_started:Instant, independently_verified:Instant,
+    )->Result<Self,PreviewError>{
+        if epoch.routing_revision==0 || independently_verified<submit_started {
+            return Err(PreviewError::StaleRequest);
+        }
+        let event=TaggedModeIdentity{epoch,generation,queue,cookie,route};
+        let mut inner=NativeModePreview::new(epoch,generation,before,target,submit_started)?;
+        inner.verify_selected_before_publication(event,actual,Some(epoch),independently_verified)?;
+        Ok(Self{inner,event})
+    }
+
+    #[doc(hidden)]
+    pub fn may_publish(&self,current:Option<ModePreviewEpoch>,now:Instant)->bool {
+        current==Some(self.event.epoch) && self.inner.state==PreviewState::Applying &&
+            self.inner.tagged.is_some_and(|(event,observed)|event==self.event && observed<=now) &&
+            now<self.inner.watchdog
+    }
+
+    /// The bridge must revalidate the real seat before applying this ack.
+    #[doc(hidden)]
+    pub fn accept_publication(
+        &mut self, queue:std::num::NonZeroU64, cookie:std::num::NonZeroU64,
+        current:Option<ModePreviewEpoch>, shown:Instant,
+    )->Result<PreviewState,PreviewError>{
+        self.inner.acknowledge_selected_publication(
+            TaggedModeIdentity{queue,cookie,..self.event},current,shown)
+    }
+
+    #[doc(hidden)]
+    pub fn begin_expired_restore(&mut self,generation:u64,current:Option<ModePreviewEpoch>,now:Instant)
+        ->Result<bool,PreviewError>{
+        if current!=Some(self.event.epoch) {
+            self.inner.tick(current,now);
+            return Err(PreviewError::StaleRequest);
+        }
+        match self.inner.state {
+            PreviewState::AwaitingConfirmation(deadline) if now<deadline=>Ok(false),
+            PreviewState::AwaitingConfirmation(_)=>{
+                self.inner.begin_restore(generation,current,now)?;
+                Ok(true)
+            }
+            _=>Err(PreviewError::InvalidState),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn verify_restored(&mut self,generation:u64,cookie:std::num::NonZeroU64,route:(u32,u32),
+        actual:Vec<OutputMode<M>>,current:Option<ModePreviewEpoch>,now:Instant)->Result<(),PreviewError>{
+        self.inner.verify_selected_restore(TaggedModeIdentity{generation,cookie,route,..self.event},actual,current,now)?;
+        Ok(())
+    }
+
+    /// No fallback: a revoked epoch must be reported as ReprobeRequired,
+    /// never as a request to restore on an unrelated queue or seat.
+    #[doc(hidden)]
+    pub fn tick(&mut self,current:Option<ModePreviewEpoch>,now:Instant)->PreviewState {
+        self.inner.tick(current,now)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_qemu_adapter_does_not_arm_before_matching_publication_ack() {
+    use crate::native_presentation_guard::NativePresentationGuard;
+    use std::num::NonZeroU64;
+    let mut seat=NativePresentationGuard::default();
+    seat.arm_initial(true).unwrap();
+    let epoch=ModePreviewEpoch{presentation:seat.ticket(true).unwrap(),routing_revision:1};
+    let now=Instant::now();
+    let queue=NonZeroU64::new(1).unwrap();
+    let cookie=NonZeroU64::new(15).unwrap();
+    let mode=|timing|OutputMode{connector:1,crtc:2,timing,orientation:OutputOrientation::Normal};
+    let mut preview=QemuSelectedModePolicy::from_verified_candidate(epoch,1,queue,cookie,(1,2),
+        vec![mode(60004)],vec![mode(74993)],vec![mode(74993)],now,now+Duration::from_secs(1)).unwrap();
+    let shown=now+Duration::from_secs(2);
+    assert_eq!(preview.tick(Some(epoch),shown),PreviewState::Applying);
+    assert!(!preview.may_publish(Some(epoch),now+APPLY_WATCHDOG));
+    assert_eq!(preview.accept_publication(queue,queue,Some(epoch),shown),Err(PreviewError::StaleRequest));
+    assert!(preview.may_publish(Some(epoch),shown));
+    let expires=shown+MODE_CONFIRMATION_WINDOW;
+    assert_eq!(preview.accept_publication(queue,cookie,Some(epoch),shown),Ok(PreviewState::AwaitingConfirmation(expires)));
+    assert_eq!(preview.tick(Some(epoch),expires-Duration::from_millis(1)),PreviewState::AwaitingConfirmation(expires));
+    assert_eq!(preview.tick(None,expires),PreviewState::ReprobeRequired);
+}
+
+#[cfg(test)]
+#[test]
+fn retained_controller_uses_existing_accepted_publication_deadline_and_one_reverse(){
+    use crate::native_presentation_guard::NativePresentationGuard;
+    use std::num::NonZeroU64;
+    let mut seat=NativePresentationGuard::default();
+    seat.arm_initial(true).unwrap();
+    let epoch=ModePreviewEpoch{presentation:seat.ticket(true).unwrap(),routing_revision:1};
+    let now=Instant::now();
+    let queue=NonZeroU64::MIN;
+    let cookie=NonZeroU64::new(95).unwrap();
+    let restore=NonZeroU64::new(96).unwrap();
+    let mode=|timing|OutputMode{connector:1,crtc:2,timing,orientation:OutputOrientation::Normal};
+    let mut preview=QemuSelectedModePolicy::from_verified_candidate(epoch,1,queue,cookie,(1,2),
+        vec![mode(60004)],vec![mode(74993)],vec![mode(74993)],now,now).unwrap();
+    assert_eq!(preview.begin_expired_restore(2,Some(epoch),now),Err(PreviewError::InvalidState));
+    let shown=now+Duration::from_secs(2);
+    preview.accept_publication(queue,cookie,Some(epoch),shown).unwrap();
+    let end=shown+MODE_CONFIRMATION_WINDOW;
+    assert_eq!(preview.begin_expired_restore(2,Some(epoch),end-Duration::from_millis(1)),Ok(false));
+    assert_eq!(preview.begin_expired_restore(2,Some(epoch),end),Ok(true));
+    assert_eq!(preview.begin_expired_restore(3,Some(epoch),end),Err(PreviewError::InvalidState));
+    preview.verify_restored(2,restore,(1,2),vec![mode(60004)],Some(epoch),end+Duration::from_millis(1)).unwrap();
+}
