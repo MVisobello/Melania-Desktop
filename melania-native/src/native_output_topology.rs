@@ -356,31 +356,50 @@ pub fn verify_unchanged_scanout_epoch<M:PartialEq>(
     Ok(())
 }
 
-/// Readback evidence for exactly one named connector loss during a two-head
-/// preview. Only the still-active route is compared here. The caller must
-/// independently prove physical disconnect, lease ownership, and that the
-/// removed CRTC/plane is detached or still references its own exact buffer.
+/// Verify readback after one named connector disappears during a preview.
+/// Other connectors must retain their exact route, framebuffer, full timing
+/// and source viewport. This checks only observations, not the physical
+/// detach, lease, or safe retirement of the removed CRTC/plane.
+pub(crate) fn verify_preview_survivors<M:PartialEq>(
+    preview:&NativeOutputTopology,preview_timings:&[ActiveOutputTiming<M>],
+    removed:connector::Handle,observed:&NativeOutputTopology,
+    observed_timings:&[ActiveOutputTiming<M>],
+)->Result<(),String> {
+    verify_unchanged_scanout_epoch(preview,preview_timings,preview,preview_timings)?;
+    verify_unchanged_scanout_epoch(observed,observed_timings,observed,observed_timings)?;
+    // A total loss needs the separate no-display recovery path. It must
+    // never look like an ordinary survivor result by vacuous comparison.
+    if observed.active.is_empty() || preview.active.len()!=observed.active.len()+1 ||
+       !preview.active.iter().any(|r|r.connector==removed) {
+        return Err("display preview did not lose exactly the named connector".into());
+    }
+    for (pinned,live) in preview.active.iter().filter(|r|r.connector!=removed)
+        .zip(&observed.active) {
+        if pinned!=live {
+            return Err("surviving display preview connector/encoder/CRTC/FB_ID changed".into());
+        }
+    }
+    // Once each snapshot is shown internally consistent, compare its
+    // canonical timing vector after filtering out the named removed route.
+    let dropped=preview.active.iter().find(|r|r.connector==removed)
+        .ok_or("no pinned removed connector in display preview")?.crtc;
+    if !preview_timings.iter().filter(|t|t.crtc!=dropped).eq(observed_timings.iter()) {
+        return Err("surviving display preview full timing or viewport changed".into());
+    }
+    Ok(())
+}
+
+/// The two-head diagnostic still has a one-survivor runtime lifecycle.
 pub fn verify_single_preview_survivor<M:PartialEq>(
     preview:&NativeOutputTopology,preview_timings:&[ActiveOutputTiming<M>],
     removed:connector::Handle,observed:&NativeOutputTopology,
     observed_timings:&[ActiveOutputTiming<M>],
 )->Result<ActiveOutputRoute,String> {
-    verify_unchanged_scanout_epoch(preview,preview_timings,preview,preview_timings)?;
-    if preview.active.len()!=2 || !preview.active.iter().any(|r|r.connector==removed) {
+    if preview.active.len()!=2 {
         return Err("display preview did not establish the affected connector pair".into());
     }
-    let survivor=observed.single_active()?;
-    if survivor.connector==removed {
-        return Err("lost display preview connector still appears active".into());
-    }
-    let pinned=preview.active.iter().find(|r|r.connector!=removed)
-        .ok_or("no pinned survivor in display preview")?;
-    let timing=preview_timings.iter().find(|t|t.crtc==pinned.crtc)
-        .ok_or("no pinned survivor timing in display preview")?;
-    let expected=NativeOutputTopology{active:vec![*pinned]};
-    verify_unchanged_scanout_epoch(
-        &expected,std::slice::from_ref(timing),observed,observed_timings)?;
-    Ok(survivor)
+    verify_preview_survivors(preview,preview_timings,removed,observed,observed_timings)?;
+    observed.single_active()
 }
 
 /// Inspect every active route and the full kernel CRTC scanout timing in the
@@ -588,6 +607,43 @@ mod tests {
         }
         assert!(verify_single_preview_survivor(&preview,&[timing_first,timing_first],
             second.connector,&current,&[timing_first]).is_err());
+    }
+    #[test]
+    fn preview_hot_unplug_middle_of_three_keeps_both_exact_survivors() {
+        let first=route(11,21,31,1920,1080);
+        let middle=route(12,22,32,1280,720);
+        let third=route(13,23,33,2560,1440);
+        let mut baseline=[first,middle,third].map(|r|ActiveOutputTiming{
+            crtc:r.crtc,mode:60_000u32,position:(0,0),
+        });
+        baseline[2].mode=74_994;
+        baseline[2].position=(32,8);
+        let preview=NativeOutputTopology{active:vec![first,middle,third]};
+        let observed=NativeOutputTopology{active:vec![first,third]};
+        let timings=[baseline[0],baseline[2]];
+        let verify=|removed,live:&NativeOutputTopology,readbacks:&[ActiveOutputTiming<u32>]| {
+            verify_preview_survivors(&preview,&baseline,removed,live,readbacks)
+        };
+        assert_eq!(verify(middle.connector,&observed,&timings),Ok(()));
+        assert!(verify(first.connector,&observed,&timings).is_err());
+        assert!(verify_preview_survivors(&NativeOutputTopology{active:vec![middle]},
+            &baseline[1..2],middle.connector,&NativeOutputTopology{active:vec![]},&[]).is_err());
+        assert!(verify(middle.connector,&NativeOutputTopology{active:vec![first,
+            ActiveOutputRoute{connector:control::from_u32(99).unwrap(),..third}]},&timings).is_err());
+        assert!(verify(control::from_u32(99).unwrap(),&observed,&timings).is_err());
+        assert!(verify(middle.connector,&NativeOutputTopology{active:vec![first]},&timings[..1]).is_err());
+        assert!(verify(middle.connector,&NativeOutputTopology{active:vec![third,first]},&timings).is_err());
+        assert!(verify(middle.connector,&NativeOutputTopology{active:vec![first,third]},
+            &[timings[1],timings[0]]).is_err());
+        assert!(verify(middle.connector,&NativeOutputTopology{active:vec![first,
+            ActiveOutputRoute{original_fb:control::from_u32(99).unwrap(),..third}]},&timings).is_err());
+        assert!(verify(middle.connector,&observed,
+            &[timings[0],ActiveOutputTiming{mode:60_000,..timings[1]}]).is_err());
+        assert!(verify(middle.connector,&observed,
+            &[timings[0],ActiveOutputTiming{position:(0,0),..timings[1]}]).is_err());
+        assert!(verify(middle.connector,&observed,&[timings[0],timings[0]]).is_err());
+        assert!(verify_single_preview_survivor(&preview,&baseline,middle.connector,
+            &observed,&timings).is_err());
     }
     #[test]
     fn active_crtc_readbacks_reject_same_size_mode_timing_position_and_fb_changes() {
