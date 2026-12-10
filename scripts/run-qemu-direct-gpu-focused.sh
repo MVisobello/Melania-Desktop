@@ -327,6 +327,7 @@ if [[ "$dual_refresh_inventory" == 1 ]]; then
               YES_DISPOSABLE_QEMU) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU ' ;;
               YES_DISPOSABLE_QEMU_GTK) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_GTK ' ;;
               YES_DISPOSABLE_QEMU_REVERT) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_REVERT ' ;;
+              YES_DISPOSABLE_QEMU_GTK_REVERT) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_GTK_REVERT ' ;;
               *) exit 78 ;;
             esac
           fi
@@ -373,7 +374,7 @@ if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --nati
   bootstrap_packages+=(xwayland libgtk-4-1)
 fi
 if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only)
-      || ( "${dual_refresh_active_selected:-0}" == 1 && "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK ) ]]; then
+      || ( "${dual_refresh_active_selected:-0}" == 1 && ( "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_REVERT ) ) ]]; then
   gtk_display="$root/target/debug/melania-gtk-display-fixture"
   [[ -x "$gtk_display" ]] || { echo 'Build the real GTK Settings test harness first' >&2; exit 78; }
   payload+=("melania-gtk-display-fixture=$gtk_display")
@@ -574,18 +575,27 @@ if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
   fi
   if [[ "$dual_refresh_active_selected" == 1 ]]; then
     active_oracle=--kernel-offers-active-selected-serial
-    if [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_REVERT ]]; then
+    if [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_REVERT || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
       active_oracle=--kernel-offers-active-manual-serial
     fi
     python3 "$root/scripts/qemu-native-refresh-probe.py" "$active_oracle" "$normalized"
     if [[ -n "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" ]]; then
-      if [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK ]]; then
+      if [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK ||
+            "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
         awk '
           /^MELANIA_QEMU_GTK_RETAINED_REFRESH_READY=true$/ {ready=NR; n++}
           /^MELANIA_QEMU_GTK_RETAINED_REFRESH_CLICK width=1024 height=768 from=60004 to=74993$/ {click=NR; m++}
           /^MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true$/ {queued=NR; q++}
           END {exit !(n==1 && m==1 && q==1 && ready<click && click<queued)}
         ' "$normalized"
+        if [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
+          awk '
+            /^MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true$/ {apply=NR; n++}
+            /^MELANIA_QEMU_GTK_RETAINED_REVERT_CLICK=true$/ {click=NR; m++}
+            /^MELANIA_QEMU_GTK_RETAINED_REVERT_ACK=true$/ {ack=NR; q++}
+            END {exit !(n==1 && m==1 && q==1 && apply<click && click<ack)}
+          ' "$normalized"
+        fi
       else
         grep -Exq 'MELANIA_QEMU_ACTIVE_SETTINGS_CATALOG_QUEUED revision=[1-9][0-9]* connector=43 mode=[01]' "$normalized"
       fi

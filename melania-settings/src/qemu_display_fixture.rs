@@ -396,8 +396,8 @@ fn gtk_settings_keeps_live_native_display() {
     window.close();
 }
 
-/// Exercise the real mode picker, not the confirmation card. The paired
-/// DRM fixture independently proves the automatic 50-second rollback.
+/// Exercise the real picker, optionally using the real Revert banner once
+/// the host-independent DRM reader has verified the candidate.
 #[test]
 #[ignore = "requires Xvfb and the retained refresh QEMU catalogue"]
 fn gtk_settings_requests_exact_same_size_refresh() {
@@ -417,6 +417,11 @@ fn gtk_settings_requests_exact_same_size_refresh() {
     let page=GtkBox::new(Orientation::Vertical,8);
     window.set_child(Some(&page));
     super::display_catalog::append_native_modes(&page);
+    let revert_gate=std::env::var_os("MELANIA_QEMU_GTK_RETAINED_REFRESH_REVERT_GATE").map(PathBuf::from);
+    let accepted=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if revert_gate.is_some() {
+        super::display_preview::append_revert_only_mode_preview_fixture(&page,path.clone(),accepted.clone());
+    }
     window.present();
     let root=page.upcast::<Widget>();
     let dropdown=|tip| find::<DropDown>(&root,&|d|d.tooltip_text().as_deref()==Some(tip)).unwrap();
@@ -449,5 +454,23 @@ fn gtk_settings_requests_exact_same_size_refresh() {
         label.text().as_str()=="Richiesta inviata. Attendi la conferma sullo schermo.").is_some());
     assert!(!apply.is_sensitive(),"a queued request must not be submitted twice");
     println!("MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true");
+    if let Some(gate)=revert_gate {
+        let revert=find::<Button>(&root,&|b|b.label().as_deref()==Some("Ripristina")).unwrap();
+        let keep=find::<Button>(&root,&|b|b.label().as_deref()==Some("Mantieni")).unwrap();
+        assert!(!keep.is_visible());
+        spin("the actual Revert banner and independent candidate sample are ready",||
+            revert.is_mapped() && revert.is_sensitive() &&
+            std::fs::read(&gate).is_ok_and(|contents|contents==b"candidate-observed\n"));
+        let ModeReply::Preview{generation:1,remaining_ms}=request(&path,ModeCommand::Status).unwrap()
+            else {panic!("missing live retained confirmation generation");};
+        assert!((35000..=50000).contains(&remaining_ms));
+        assert!(!keep.is_mapped() && !keep.is_sensitive());
+        println!("MELANIA_QEMU_GTK_RETAINED_REVERT_CLICK=true");
+        revert.emit_clicked();
+        spin("the compositor accepted the actual Revert widget request",||
+            accepted.load(std::sync::atomic::Ordering::Acquire) && !revert.is_mapped());
+        println!("MELANIA_QEMU_GTK_RETAINED_REVERT_ACK=true");
+        println!("MELANIA_QEMU_ACTIVE_SETTINGS_REVERT_QUEUED=generation:1 remaining_ms:{remaining_ms}");
+    }
     window.close();
 }

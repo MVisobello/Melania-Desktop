@@ -70,11 +70,25 @@ pub fn append_mode_preview(page:&GtkBox) {
     // No experimental endpoint is guessed or installed on the user's host.
     let Some(path)=std::env::var_os(MODE_SOCKET_ENV).map(PathBuf::from) else {return;};
     if !path.is_absolute() {return;}
-    append_mode_preview_with(page,path,display_mode::request);
+    append_mode_preview_with(page,path,true,display_mode::request);
+}
+
+/// Disposable-only fixture: share the real banner and wire client, but
+/// do not offer Keep on the isolated backend that cannot yet adopt it.
+#[cfg(test)]
+pub(crate) fn append_revert_only_mode_preview_fixture(page:&GtkBox,path:PathBuf,
+    accepted:std::sync::Arc<std::sync::atomic::AtomicBool>){
+    append_mode_preview_with(page,path,false,move |path,command|{
+        let reply=display_mode::request(path,command)?;
+        if command==ModeCommand::Revert(1) && reply==ModeReply::Accepted {
+            accepted.store(true,std::sync::atomic::Ordering::Release);
+        }
+        Ok(reply)
+    });
 }
 
 fn append_mode_preview_with(
-    page:&GtkBox,path:PathBuf,
+    page:&GtkBox,path:PathBuf,can_keep:bool,
     mut request:impl FnMut(&std::path::Path,ModeCommand)->std::io::Result<ModeReply>+Send+'static,
 ) {
     let banner=GtkBox::new(Orientation::Vertical,8);
@@ -94,6 +108,7 @@ fn append_mode_preview_with(
     keep.add_css_class("suggested-action");
     row.append(&revert);
     row.append(&keep);
+    keep.set_visible(can_keep);
     banner.append(&title);
     banner.append(&countdown);
     banner.append(&row);
@@ -116,6 +131,7 @@ fn append_mode_preview_with(
         let keep=keep.downgrade();
         let revert=revert.downgrade();
         button.connect_clicked(move |_|{
+            if !can_keep && matches!(choice(1),ModeCommand::Keep(_)) {return;}
             let now=Instant::now();
             let mut state=state.borrow_mut();
             if state.choose(choice,now) {
@@ -155,7 +171,8 @@ fn append_mode_preview_with(
         let visible=state.active.filter(|(_,end)|*end>now);
         if let Some((_,end))=visible {
             let seconds=end.saturating_duration_since(now).as_nanos().div_ceil(1_000_000_000);
-            title.set_text("Mantenere le nuove impostazioni dello schermo?");
+            title.set_text(if can_keep {"Mantenere le nuove impostazioni dello schermo?"}
+                else {"Anteprima della frequenza dello schermo"});
             countdown.set_text(&format!("Ripristino automatico tra {seconds} s"));
             row.set_visible(true);
             banner.set_visible(true);
@@ -172,7 +189,7 @@ fn append_mode_preview_with(
         if let Some(command)=state.decision_for_current_generation(now) {
             enqueue(&tx,&mut state,command,now);
         }
-        keep.set_sensitive(state.can_decide(now));
+        keep.set_sensitive(can_keep && state.can_decide(now));
         revert.set_sensitive(state.can_decide(now));
         if state.next_poll.is_none() ||
             (page.is_mapped() && state.next_poll.is_some_and(|next|now>=next)) {
@@ -267,7 +284,7 @@ mod tests {
         let page=GtkBox::new(Orientation::Vertical,0);
         page.append(&Label::new(Some("Schermo")));
         window.set_child(Some(&page));
-        append_mode_preview_with(&page,PathBuf::from("/placeholder"),move |_,cmd|{
+        append_mode_preview_with(&page,PathBuf::from("/placeholder"),true,move |_,cmd|{
             let generation=backend.load(SeqCst);
             Ok(match cmd {
                 ModeCommand::Status if generation!=0=>ModeReply::Preview{generation,remaining_ms:50000},
