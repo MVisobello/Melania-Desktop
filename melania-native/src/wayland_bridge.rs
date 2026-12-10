@@ -9222,6 +9222,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
     let mut active_retained_controller=None;
     let mut active_retained_settled=false;
+    let active_settings_try=match std::env::var("MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if active_retained=>true,
+        _=>return Err("Settings request requires the isolated retained refresh profile".into()),
+    };
+
     let (late_bridge,late_worker)=match std::env::var("MELANIA_NATIVE_QEMU_LATE_QUEUE_READ_ONLY").as_deref() {
         Err(std::env::VarError::NotPresent)=>(None,None),
         Ok("YES_DISPOSABLE_QEMU") if integrated_kms && multihead_shm &&
@@ -10428,7 +10434,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if state.continuous_frame_count>2 {return Err("active retained mode missed the original ACK2".into());}
             if state.continuous_frame_count==2 {
                 let owner=integrated_drm.as_ref().ok_or("active retained mode lost original seat owner")?;
-                selected_tagged_publication::exercise_active_wire(&mut state,&handle,owner,controller,|state|{
+                selected_tagged_publication::exercise_active_wire(&mut state,&handle,owner,controller,active_settings_try,|state|{
                     events.dispatch(Some(Duration::from_millis(5)),state)?;
                     verify_live_presentation(state,Some(owner))?;
                     if !session.is_active() || state.persistent_stop_pending() {

@@ -8,8 +8,7 @@ use crate::{
 };
 use drm::control::{connector,Device as ControlDevice,Mode};
 use melania_control::display_catalog::{CatalogCommand,CatalogReply,DisplayChoice,Orientation,MAX_HEADS,MAX_MODES};
-use smithay::backend::drm::DrmDeviceFd;
-use std::{collections::BTreeMap,error::Error,os::fd::AsFd,sync::atomic::{AtomicU64,Ordering}};
+use std::{collections::BTreeMap,error::Error,sync::atomic::{AtomicU64,Ordering}};
 
 const MAX_DRM_MODES:usize=512;
 static REVISION:AtomicU64=AtomicU64::new(1);
@@ -32,6 +31,15 @@ fn unambiguous_modes<M:Copy+Eq>(
         return Err("unsupported display mode catalog size");
     }
     Ok(modes)
+}
+
+fn admitted_rows<M:Copy+Eq>(
+    modes:Vec<Candidate<M>>,current:M,mut admits:impl FnMut(M)->bool,
+)->Result<(Vec<Candidate<M>>,u8),&'static str>{
+    let modes=modes.into_iter().filter(|row|row.timing==current || admits(row.timing)).collect::<Vec<_>>();
+    let index=modes.iter().position(|row|row.timing==current)
+        .ok_or("current timing is absent or ambiguous in display catalog")?;
+    Ok((modes,u8::try_from(index).map_err(|_|"current timing index is excessive")?))
 }
 
 /// Rendered desktop orientation is distinct from the DRM primary plane
@@ -126,7 +134,7 @@ fn same_catalog_routes(before:&[ActiveOutputRoute],after:&[ActiveOutputRoute])->
 
 impl NativeDisplayCatalog {
     pub(crate) fn inspect(
-        card:&DrmDeviceFd,epoch:ModePreviewEpoch,guard:impl FnMut()->Result<(),String>,
+        card:&impl ControlDevice,epoch:ModePreviewEpoch,guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         Self::inspect_with_rendered_orientation(card,epoch,None,guard)
     }
@@ -135,7 +143,15 @@ impl NativeDisplayCatalog {
     /// Keep the optional software orientation bound to a single exact
     /// connector; a stale ID cannot silently fall back to another head.
     pub(crate) fn inspect_with_rendered_orientation(
-        card:&DrmDeviceFd,epoch:ModePreviewEpoch,rotation:Option<(connector::Handle,RenderedOrientation)>,
+        card:&impl ControlDevice,epoch:ModePreviewEpoch,rotation:Option<(connector::Handle,RenderedOrientation)>,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn Error>> {
+        Self::inspect_admitted(card,epoch,rotation,|_,_|true,guard)
+    }
+
+    pub(crate) fn inspect_admitted(
+        card:&impl ControlDevice,epoch:ModePreviewEpoch,rotation:Option<(connector::Handle,RenderedOrientation)>,
+        mut admits:impl FnMut(connector::Handle,Mode)->bool,
         mut guard:impl FnMut()->Result<(),String>,
     )->Result<Self,Box<dyn Error>> {
         guard()?;
@@ -163,13 +179,12 @@ impl NativeDisplayCatalog {
                 Some(Candidate{key,timing:*timing})
             }))?;
             let mode=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing current CRTC timing")?;
-            let current=candidates.iter().position(|candidate|candidate.timing==mode.mode)
-                .ok_or("current timing is absent or ambiguous in display catalog")?;
+            let (modes,current)=admitted_rows(candidates,mode.mode,|timing|admits(route.connector,timing))?;
             let rendered=match rotation {
                 Some((id,rendered)) if id==route.connector => rendered,
                 _=>RenderedOrientation::UnrotatedOnly,
             };
-            heads.push(Head{id:route.connector,current:u8::try_from(current)?,modes:candidates,rendered});
+            heads.push(Head{id:route.connector,current,modes,rendered});
         }
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -207,14 +222,14 @@ impl NativeDisplayCatalog {
     /// catalog may outlive ordinary page flips, but not a route/mode
     /// change, lease change, rotation or removal of the exact timing.
     /// This readback is not a substitute for the later atomic TEST_ONLY.
-    pub(crate) fn revalidate_choice(&self,card:&DrmDeviceFd,active:Option<ModePreviewEpoch>,
+    pub(crate) fn revalidate_choice(&self,card:&impl ControlDevice,active:Option<ModePreviewEpoch>,
         choice:DisplayChoice,guard:impl FnMut()->Result<(),String>,
     )->Result<(connector::Handle,Mode),Box<dyn Error>> {
         self.revalidate_rendered_choice(card,active,choice,guard)?.timing_only()
             .ok_or_else(||"timing-only caller cannot apply a software orientation".into())
     }
 
-    pub(crate) fn revalidate_rendered_choice(&self,card:&DrmDeviceFd,active:Option<ModePreviewEpoch>,
+    pub(crate) fn revalidate_rendered_choice(&self,card:&impl ControlDevice,active:Option<ModePreviewEpoch>,
         choice:DisplayChoice,mut guard:impl FnMut()->Result<(),String>,
     )->Result<SelectedDisplay,Box<dyn Error>> {
         let selection=self.select_rendered(active,choice).ok_or("display choice is no longer current")?;

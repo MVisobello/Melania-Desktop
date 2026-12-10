@@ -174,3 +174,24 @@ class MultiheadScopeIsolation(unittest.TestCase):
                     capture_output=True,text=True)
                 self.assertEqual(r.returncode,78,r.stderr)
         self.assertIn("run_native_xdg_multihead_shm_probe "+" ".join(shifted),script)
+
+class SettingsRefreshWire(unittest.TestCase):
+    def test_only_exact_catalogue_row_can_queue(self):
+        rows={
+            "DISP LIST":"DISP CATALOG 3 2",
+            "DISP HEAD 3 0":"DISP HEAD 3 36 0 1 1",
+            "DISP HEAD 3 1":"DISP HEAD 3 43 0 2 1",
+            "DISP MODE 3 36 0":"DISP MODE 3 36 0 1280 800 74994",
+            "DISP MODE 3 43 0":"DISP MODE 3 43 0 1024 768 60004",
+            "DISP MODE 3 43 1":"DISP MODE 3 43 1 1024 768 74993",
+            "DISP TRY 4 43 1 0":"DISP REJECTED",
+            "DISP TRY 3 36 0 0":"DISP REJECTED",
+            "DISP TRY 3 43 1 180":"DISP REJECTED",
+            "DISP TRY 3 43 1 0":"DISP QUEUED",
+        }
+        self.assertEqual(guest.request_exact_settings_refresh(None,rows.__getitem__),(3,43,1))
+        for request,reply in (("DISP MODE 3 43 1","DISP MODE 3 43 1 1024 768 75000"),
+                              ("DISP TRY 3 36 0 0","DISP QUEUED"),
+                              ("DISP HEAD 3 1","DISP HEAD 3 36 0 2 1")):
+            with self.subTest(request=request),self.assertRaises(ValueError):
+                guest.request_exact_settings_refresh(None,dict(rows,**{request:reply}).__getitem__)

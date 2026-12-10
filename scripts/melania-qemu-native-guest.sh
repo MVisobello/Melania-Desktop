@@ -2116,6 +2116,13 @@ run_native_xdg_multihead_shm_probe() (
       fatal 'invalid_explicit_active_selected_scope'
     server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_RETAINED_RATE=YES_DISPOSABLE_QEMU)
   fi
+  local settings_try="${MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY:-}"
+  if [[ -n "$settings_try" ]]; then
+    [[ "$settings_try" == YES_DISPOSABLE_QEMU && "$active_selected" == YES_DISPOSABLE_QEMU ]] ||
+      fatal 'retained_settings_requires_exact_active_selected_scope'
+    server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY=YES_DISPOSABLE_QEMU)
+  fi
+
   local late_queue="${MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE:-}"
   if [[ -n "$late_queue" ]]; then
     [[ "$late_queue" == YES_DISPOSABLE_QEMU && "$inventory" == YES_DISPOSABLE_QEMU &&
@@ -2375,6 +2382,16 @@ run_native_xdg_multihead_shm_probe() (
           fatal "active_selected_independent_readback_missing_$rate"
         report "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_$rate=$raw"
       }
+      if [[ "$settings_try" == YES_DISPOSABLE_QEMU ]]; then
+        local settings_socket settings_receipt
+        wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_SOCKET=' 12
+        settings_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_SOCKET=//p' "$dir/server.log")"
+        [[ -S "$settings_socket" ]] || fatal 'retained_settings_catalog_socket_missing'
+        settings_receipt="$(MELANIA_QEMU_ACTIVE_SETTINGS_REQUEST=YES_DISPOSABLE_QEMU timeout 7s \
+          python3 /mnt/melania-native/qemu-native-refresh-probe.py --retained-settings-refresh-try "$settings_socket")" ||
+          fatal 'retained_settings_catalog_request_failed'
+        report "$settings_receipt"
+      fi
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=74993 ' 18
       capture_active_selected 74993
       wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=true$' 61

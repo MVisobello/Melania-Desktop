@@ -51,6 +51,7 @@ fn wire_peer(state:&mut BridgeState)->Result<&mut OriginalWirePeer,Box<dyn Error
 pub(in super::super) fn exercise_active_wire(
     state:&mut BridgeState,handle:&DisplayHandle,owner:&OwnedSeatCard,
     controller:&mut RetainedBridgeControl,
+    require_settings_try:bool,
     mut pulse:impl FnMut(&mut BridgeState)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>>{
     let epoch=controller.epoch();
@@ -85,6 +86,18 @@ pub(in super::super) fn exercise_active_wire(
         let global=OriginalWirePeer::register(state,handle,[first.clone(),second.clone()],&spectator,&selected)?;
         wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
             Ok(wire_peer(state)?.attached().then_some(())))?;
+        if require_settings_try {
+            // No modeset before an exact catalogue choice from the normal
+            // bounded Settings IPC. A revoked epoch still aborts the fixture.
+            let card=ReadOnlyKmsFd(fd);
+            let mut choice=melania_native::native_mode_preview_ipc::QemuRetainedRefreshSelection::open(
+                &card,epoch,right,||owner.verify_identity().map(|_|()))?;
+            choice.announce();
+            std::io::stdout().flush()?;
+            wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
+                Ok(choice.poll(&card,current(state,epoch),||owner.verify_identity().map(|_|()))?.then_some(())))?;
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY_VERIFIED=true");
+        }
         controller.start(current(state,epoch))?;
         let candidate=wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
            Ok(controller.take_fronts(TaggedPhase::Candidate,current(state,epoch))?))?;

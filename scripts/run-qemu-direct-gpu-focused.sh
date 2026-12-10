@@ -322,6 +322,11 @@ if [[ "$dual_refresh_inventory" == 1 ]]; then
           dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY=YES_DISPOSABLE_QEMU '
           if [[ "$dual_refresh_active_selected" == 1 ]]; then
             dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_ACTIVE_SELECTED=YES_DISPOSABLE_QEMU '
+            case "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" in
+              '') ;;
+              YES_DISPOSABLE_QEMU) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU ' ;;
+              *) exit 78 ;;
+            esac
           fi
           if [[ "$dual_refresh_late_queue" == 1 ]]; then
             dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE=YES_DISPOSABLE_QEMU '
@@ -566,6 +571,14 @@ if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
   fi
   if [[ "$dual_refresh_active_selected" == 1 ]]; then
     python3 "$root/scripts/qemu-native-refresh-probe.py" --kernel-offers-active-selected-serial "$normalized"
+    if [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU ]]; then
+      grep -Exq 'MELANIA_QEMU_ACTIVE_SETTINGS_CATALOG_QUEUED revision=[1-9][0-9]* connector=43 mode=[01]' "$normalized"
+      awk '
+        /^MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY_VERIFIED=true$/ {request=NR; n++}
+        /^MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=candidate / {commit=NR; m++}
+        END {exit !(n==1 && m==1 && request<commit)}
+      ' "$normalized"
+    fi
   fi
   grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_REQUEST_ACK=true' "$observer_log"
   grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true' "$observer_log"

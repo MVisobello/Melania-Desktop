@@ -151,6 +151,63 @@ impl QemuPreviewSocket {
     }
 }
 
+/// Single request adapter for the already isolated retained-refresh fixture.
+pub struct QemuRetainedRefreshSelection {
+    socket:QemuPreviewSocket,
+    catalog:crate::native_display_catalog::NativeDisplayCatalog,
+    epoch:ModePreviewEpoch,
+    selected:drm::control::connector::Handle,
+    target:drm::control::Mode,
+    queued:Option<melania_control::display_catalog::DisplayChoice>,
+    consumed:bool,
+}
+
+impl QemuRetainedRefreshSelection {
+    pub fn open(
+        card:&impl drm::control::Device,epoch:ModePreviewEpoch,selected:drm::control::connector::Handle,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<Self,Box<dyn std::error::Error>> {
+        use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let (base,timings)=inspect_stable_active_outputs_with_timings(card)?;
+        if base.active.len()!=2 {return Err("retained refresh catalogue requires two active outputs".into());}
+        let route=*base.active.iter().find(|r|r.connector==selected)
+            .ok_or("selected refresh connector absent from live catalogue")?;
+        let current=timings.iter().find(|row|row.crtc==route.crtc)
+            .ok_or("selected refresh timing absent from live catalogue")?.mode;
+        let target=crate::native_atomic_output_test::guardless_exact_r0_pair(card,route,current)?;
+        let catalogue=crate::native_display_catalog::NativeDisplayCatalog::inspect_admitted(
+            card,epoch,None,|id,mode|id==selected && mode==target,&mut guard)?;
+        guard()?;
+        let (after,after_timings)=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&base,&timings,&after,&after_timings)?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let socket=QemuPreviewSocket::open()?;
+        Ok(Self{socket,catalog:catalogue,epoch,selected,target,queued:None,consumed:false})
+    }
+
+    pub fn announce(&self) {
+        println!("MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_SOCKET={}",self.socket.cleanup.0.display());
+    }
+
+    pub fn poll(
+        &mut self,card:&impl drm::control::Device,epoch:Option<ModePreviewEpoch>,
+        guard:impl FnMut()->Result<(),String>,
+    )->Result<bool,Box<dyn std::error::Error>> {
+        if self.consumed || epoch!=Some(self.epoch) {return Err("retained refresh request outside the original catalogue epoch".into());}
+        let (catalog,selected,target)=(&self.catalog,self.selected,self.target);
+        self.socket.pump_catalog(catalog,epoch,&mut self.queued,|choice|
+            catalog.select(epoch,choice)==Some((selected,target)))?;
+        let Some(choice)=self.queued.take() else {return Ok(false);};
+        if catalog.revalidate_choice(card,epoch,choice,guard)?!=(selected,target) {
+            return Err("retained refresh catalogue no longer matches the original timing".into());
+        }
+        self.consumed=true;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

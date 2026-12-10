@@ -626,6 +626,63 @@ def validate_active_selected_serial(lines):
         raise ValueError("active selected evidence has partial/terminal/wrong-order settlement")
 
 
+def request_exact_settings_refresh(path, send=None):
+    """Drive the same catalogue wire protocol as Settings; not a GUI test."""
+    if send is None:
+        import socket
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+        info = path.lstat()
+        if (not path.is_absolute() or path.parent != runtime or not stat.S_ISSOCK(info.st_mode)
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unexpected retained refresh catalogue socket")
+        def send(command):
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(2)
+                sock.connect(str(path))
+                sock.sendall((command+"\\n").encode("ascii"))
+                # The production client frames each request with a write-half
+                # close. Match that protocol, not an alternate parser.
+                sock.shutdown(socket.SHUT_WR)
+                with sock.makefile("rb") as reader:
+                    wire=reader.readline(129)
+                if len(wire)>128 or not wire.endswith(b"\\n"):
+                    raise ValueError("invalid bounded display response")
+                return wire.decode("ascii").strip()
+    match=re.fullmatch(r"DISP CATALOG ([1-9][0-9]*) 2",send("DISP LIST"))
+    if not match:
+        raise ValueError("expected exactly two live catalogue heads")
+    revision=int(match[1])
+    heads={}
+    for i in range(2):
+        info=re.fullmatch(rf"DISP HEAD {revision} ([1-9][0-9]*) ([01]) ([12]) 1",send(f"DISP HEAD {revision} {i}"))
+        if not info:
+            raise ValueError("unexpected retained refresh head")
+        connector,current,count=map(int,info.groups())
+        if connector in heads or current>=count:
+            raise ValueError("invalid retained refresh catalogue identity")
+        rows=[]
+        for j in range(count):
+            row=re.fullmatch(rf"DISP MODE {revision} {connector} {j} ([1-9][0-9]*) ([1-9][0-9]*) ([1-9][0-9]*)",
+                send(f"DISP MODE {revision} {connector} {j}"))
+            if not row:
+                raise ValueError("missing exact retained refresh row")
+            rows.append(tuple(map(int,row.groups())))
+        heads[connector]=(current,rows)
+    spectator=[c for c,(i,rows) in heads.items() if i==0 and rows==[(1280,800,74994)]]
+    selected=[(c,1-i) for c,(i,rows) in heads.items()
+        if len(rows)==2 and rows[i]==(1024,768,60004) and rows[1-i]==(1024,768,74993)]
+    if len(spectator)!=1 or len(selected)!=1:
+        raise ValueError("catalogue did not isolate the selected same-size rate")
+    connector,index=selected[0]
+    for wrong in (f"DISP TRY {revision+1} {connector} {index} 0",
+        f"DISP TRY {revision} {spectator[0]} 0 0",f"DISP TRY {revision} {connector} {index} 180"):
+        if send(wrong)!="DISP REJECTED":
+            raise ValueError("retained refresh catalogue accepted a foreign choice")
+    if send(f"DISP TRY {revision} {connector} {index} 0")!="DISP QUEUED":
+        raise ValueError("retained refresh catalogue did not queue the selected choice")
+    return revision,connector,index
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action=parser.add_mutually_exclusive_group(required=True)
@@ -646,7 +703,17 @@ def main():
     action.add_argument("--kernel-offers-late-queue-serial", type=Path)
     action.add_argument("--dual-secondary-active-rate",type=int,choices=(60004,74993))
     action.add_argument("--kernel-offers-active-selected-serial",type=Path)
+    action.add_argument("--retained-settings-refresh-try",type=Path)
     args = parser.parse_args()
+    if args.retained_settings_refresh_try:
+        try:
+            if os.environ.get("MELANIA_QEMU_ACTIVE_SETTINGS_REQUEST")!="YES_DISPOSABLE_QEMU":
+                raise ValueError("retained Settings request requires explicit isolated scope")
+            revision,connector,index=request_exact_settings_refresh(args.retained_settings_refresh_try)
+        except (OSError,ValueError,TypeError,KeyError) as err:
+            parser.exit(1,f"QEMU retained Settings request refused: {err}\\n")
+        print(f"MELANIA_QEMU_ACTIVE_SETTINGS_CATALOG_QUEUED revision={revision} connector={connector} mode={index}")
+        return
     if args.kernel_offers_active_selected_serial:
         try:
             lines=args.kernel_offers_active_selected_serial.read_text().splitlines()

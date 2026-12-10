@@ -1540,7 +1540,7 @@ fn selected_mode_id_r0_request(crtc:crtc::Handle,property:property::Handle,value
     result
 }
 
-fn guardless_exact_r0_pair(card:&DrmDeviceFd,right:ActiveOutputRoute,baseline:Mode)->Result<Mode,Box<dyn Error>> {
+pub(crate) fn guardless_exact_r0_pair(card:&impl ControlDevice,right:ActiveOutputRoute,baseline:Mode)->Result<Mode,Box<dyn Error>> {
     let info=card.get_connector(right.connector,false)?;
     if info.interface()!=connector::Interface::Virtual || info.interface_id()!=2 ||
         info.current_encoder()!=Some(right.original_encoder) || info.state()!=connector::State::Connected ||
