@@ -17,6 +17,26 @@ static REVISION:AtomicU64=AtomicU64::new(1);
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct Candidate<M>{key:ExactModeKey,timing:M}
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum TimingDelta {
+    Unchanged,
+    Geometry,
+    RefreshOnly,
+}
+
+/// Separate an ordinary geometry change from a refresh-only change on the
+/// same framebuffer extent. A changed raw mode with identical public
+/// metadata is ambiguous, not a no-op or a selectable frequency.
+fn timing_delta<M:Eq>(current:Candidate<M>,chosen:Candidate<M>)->Option<TimingDelta>{
+    if current.timing==chosen.timing {
+        return (current.key==chosen.key).then_some(TimingDelta::Unchanged);
+    }
+    if (current.key.width,current.key.height)!=(chosen.key.width,chosen.key.height) {
+        return Some(TimingDelta::Geometry);
+    }
+    (current.key.refresh_millihz!=chosen.key.refresh_millihz).then_some(TimingDelta::RefreshOnly)
+}
+
 fn unambiguous_modes<M:Copy+Eq>(
     advertised:impl IntoIterator<Item=Candidate<M>>,
 )->Result<Vec<Candidate<M>>,&'static str> {
@@ -83,13 +103,14 @@ impl RenderedOrientation {
         }
     }
 
-    fn classify(self, same_timing: bool, requested: Orientation) -> Option<DisplayDelta> {
+    fn classify(self, timing: TimingDelta, requested: Orientation) -> Option<DisplayDelta> {
         if self.mask() & requested.bit() == 0 {
             return None;
         }
-        match (same_timing, requested == self.current()) {
-            (false, true) => Some(DisplayDelta::Timing),
-            (true, false) => Some(DisplayDelta::SoftwareOrientation {
+        match (timing, requested == self.current()) {
+            (TimingDelta::Geometry, true) => Some(DisplayDelta::Timing),
+            (TimingDelta::RefreshOnly, true) => Some(DisplayDelta::RefreshOnly),
+            (TimingDelta::Unchanged, false) => Some(DisplayDelta::SoftwareOrientation {
                 from: self.current(),
                 to: requested,
             }),
@@ -103,6 +124,7 @@ impl RenderedOrientation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DisplayDelta {
     Timing,
+    RefreshOnly,
     SoftwareOrientation { from: Orientation, to: Orientation },
 }
 
@@ -115,7 +137,7 @@ pub(crate) struct SelectedDisplay {
 
 impl SelectedDisplay {
     fn timing_only(self) -> Option<(connector::Handle, Mode)> {
-        (self.delta == DisplayDelta::Timing).then_some((self.connector, self.timing))
+        matches!(self.delta,DisplayDelta::Timing|DisplayDelta::RefreshOnly).then_some((self.connector,self.timing))
     }
 }
 
@@ -282,10 +304,10 @@ impl NativeDisplayCatalog {
             return None;
         }
         let head=self.heads.iter().find(|head|u32::from(head.id)==choice.connector)?;
-        let current=head.modes.get(usize::from(head.current))?.timing;
-        let timing=head.modes.get(usize::from(choice.mode))?.timing;
-        let delta=head.rendered.classify(current==timing,choice.orientation)?;
-        Some(SelectedDisplay{connector:head.id,timing,delta})
+        let current=*head.modes.get(usize::from(head.current))?;
+        let chosen=*head.modes.get(usize::from(choice.mode))?;
+        let delta=head.rendered.classify(timing_delta(current,chosen)?,choice.orientation)?;
+        Some(SelectedDisplay{connector:head.id,timing:chosen.timing,delta})
     }
 }
 
@@ -313,25 +335,25 @@ mod tests {
         use Orientation::*;
         let ordinary=RenderedOrientation::UnrotatedOnly;
         assert_eq!(ordinary.mask(),Normal.bit());
-        assert_eq!(ordinary.classify(false,Normal),Some(DisplayDelta::Timing));
-        assert_eq!(ordinary.classify(true,Degrees180),None);
+        assert_eq!(ordinary.classify(TimingDelta::Geometry,Normal),Some(DisplayDelta::Timing));
+        assert_eq!(ordinary.classify(TimingDelta::Unchanged,Degrees180),None);
         let upright=RenderedOrientation::HalfTurnCapable{inverted:false};
         let inverted=RenderedOrientation::HalfTurnCapable{inverted:true};
         assert_eq!(upright.mask(),Normal.bit()|Degrees180.bit());
         assert_eq!(inverted.current(),Degrees180);
-        assert_eq!(upright.classify(true,Degrees180),
+        assert_eq!(upright.classify(TimingDelta::Unchanged,Degrees180),
             Some(DisplayDelta::SoftwareOrientation{from:Normal,to:Degrees180}));
-        assert_eq!(inverted.classify(true,Normal),
+        assert_eq!(inverted.classify(TimingDelta::Unchanged,Normal),
             Some(DisplayDelta::SoftwareOrientation{from:Degrees180,to:Normal}));
-        assert_eq!(inverted.classify(false,Degrees180),Some(DisplayDelta::Timing));
-        assert_eq!(upright.classify(false,Degrees180),None);
-        assert_eq!(inverted.classify(false,Normal),None);
+        assert_eq!(inverted.classify(TimingDelta::Geometry,Degrees180),Some(DisplayDelta::Timing));
+        assert_eq!(upright.classify(TimingDelta::Geometry,Degrees180),None);
+        assert_eq!(inverted.classify(TimingDelta::Geometry,Normal),None);
         for orientation in [Degrees90,Degrees270] {
-            assert_eq!(upright.classify(true,orientation),None);
-            assert_eq!(inverted.classify(true,orientation),None);
+            assert_eq!(upright.classify(TimingDelta::Unchanged,orientation),None);
+            assert_eq!(inverted.classify(TimingDelta::Unchanged,orientation),None);
         }
-        assert_eq!(upright.classify(true,Normal),None);
-        assert_eq!(inverted.classify(true,Degrees180),None);
+        assert_eq!(upright.classify(TimingDelta::Unchanged,Normal),None);
+        assert_eq!(inverted.classify(TimingDelta::Unchanged,Degrees180),None);
     }
 
     #[test]
@@ -340,12 +362,30 @@ mod tests {
         let upright=RenderedOrientation::PortraitCapable{current:Normal};
         let portrait=RenderedOrientation::PortraitCapable{current:Degrees90};
         assert_eq!(upright.mask(),Normal.bit()|Degrees90.bit()|Degrees270.bit());
-        assert_eq!(upright.classify(true,Degrees90),Some(DisplayDelta::SoftwareOrientation{from:Normal,to:Degrees90}));
-        assert_eq!(portrait.classify(true,Degrees270),Some(DisplayDelta::SoftwareOrientation{from:Degrees90,to:Degrees270}));
-        assert_eq!(portrait.classify(true,Normal),Some(DisplayDelta::SoftwareOrientation{from:Degrees90,to:Normal}));
-        assert_eq!(portrait.classify(false,Degrees270),None);
-        assert_eq!(portrait.classify(true,Degrees180),None);
-        assert_eq!(portrait.classify(true,Degrees90),None);
+        assert_eq!(upright.classify(TimingDelta::Unchanged,Degrees90),Some(DisplayDelta::SoftwareOrientation{from:Normal,to:Degrees90}));
+        assert_eq!(portrait.classify(TimingDelta::Unchanged,Degrees270),Some(DisplayDelta::SoftwareOrientation{from:Degrees90,to:Degrees270}));
+        assert_eq!(portrait.classify(TimingDelta::Unchanged,Normal),Some(DisplayDelta::SoftwareOrientation{from:Degrees90,to:Normal}));
+        assert_eq!(portrait.classify(TimingDelta::Geometry,Degrees270),None);
+        assert_eq!(portrait.classify(TimingDelta::Unchanged,Degrees180),None);
+        assert_eq!(portrait.classify(TimingDelta::Unchanged,Degrees90),None);
+    }
+
+    #[test]
+    fn exact_refresh_change_is_distinct_from_geometry_rotation_and_ambiguous_timing() {
+        let mode=|width,height,refresh_millihz,timing|
+            Candidate{key:ExactModeKey{width,height,refresh_millihz},timing};
+        let current=mode(1024,768,60004,1);
+        let faster=mode(1024,768,74993,2);
+        let resized=mode(1280,800,60004,3);
+        assert_eq!(timing_delta(current,current),Some(TimingDelta::Unchanged));
+        assert_eq!(timing_delta(current,resized),Some(TimingDelta::Geometry));
+        assert_eq!(timing_delta(current,faster),Some(TimingDelta::RefreshOnly));
+        assert_eq!(timing_delta(current,mode(1024,768,60004,4)),None);
+        assert_eq!(timing_delta(current,mode(1024,768,74993,1)),None);
+        let renderer=RenderedOrientation::HalfTurnCapable{inverted:false};
+        assert_eq!(renderer.classify(TimingDelta::RefreshOnly,Orientation::Normal),
+            Some(DisplayDelta::RefreshOnly));
+        assert_eq!(renderer.classify(TimingDelta::RefreshOnly,Orientation::Degrees180),None);
     }
 
     #[test]
