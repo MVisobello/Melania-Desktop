@@ -2038,8 +2038,11 @@ run_native_xdg_multihead_shm_probe() (
   local rotated="${7:-no}" rotation_degrees=0
   local half_settlement=no portrait="${8:-no}" preview_angle=180 restored_viewport=2304x768
   local bound_absolute="${9:-no}" black_boot="${10:-no}" unplug="${11:-no}" survivor=no rotate_removed=no dense_survivor=no
-  local translated="${12:-no}"
-  [[ "$translated" == no || ( "$translated" == YES_DISPOSABLE_QEMU &&
+  # Slot 12 is reserved for inventory. Translated preview has its own opt-in.
+  local translated="${13:-no}"
+  [[ "$#" -le 13 && ( "$#" -ne 13 || "$translated" == YES_DISPOSABLE_QEMU ) ]] ||
+    fatal 'unexpected_native_multihead_fixture_arguments'
+  [[ "$translated" == no || ( "$translated" == YES_DISPOSABLE_QEMU && "$inventory" == no &&
     "$mixed:$manual:$driver:$side:$late:$idle:$rotated:$portrait:$bound_absolute:$black_boot:$unplug" == 0:1:ipc:primary:no:no:no:no:no:no:no ) ]] ||
     fatal 'translated_preview_requires_exact_no_detach_fixture'
   if [[ "$unplug" == ROTATE_REMOVED_DISPOSABLE_QEMU ]]; then
@@ -3208,7 +3211,7 @@ run_translated_preview_revert_probe() (
   done
   [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'translated_preview_spare_not_connected_unused'
-  run_native_xdg_multihead_shm_probe 0 1 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+  run_native_xdg_multihead_shm_probe 0 1 ipc primary no no no no no no no no YES_DISPOSABLE_QEMU
   [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
      "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'translated_preview_console_or_connected_spare_not_restored'

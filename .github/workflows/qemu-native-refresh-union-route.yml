@@ -1,0 +1,75 @@
+name: Isolated native refresh and layout coexistence
+on:
+  push:
+    branches: ['probe/monitor/native-refresh-union/r2']
+    paths: ['.github/workflows/qemu-native-refresh-union-route.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  two-crtcs:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [dual-refresh-right-rate-active-selected, translated-preview-revert, preview-survivor-mixed]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile real native DRM probe
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = 'e98c8a97de801bdb7dc3251d6e36058f2db3b12c'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = '4a2e0480942ada68554f8fc33507cc1a07c724d6'
+          test "$(git rev-parse HEAD^^1)" = 'a11b32e140c2142d7ca92770e2b2df6f83db5ce2'
+          test "$(git rev-parse 'HEAD^^1^{tree}')" = 'e458467a784b535afd58c9be9c835bdc77204ddf'
+          test "$(git rev-parse HEAD^^2)" = 'a92cb47744975e7836369b486ca48ff1b84ae825'
+          test "$(git rev-parse 'HEAD^^2^{tree}')" = '8240d472e9997675488ac9398e9c4ee1f9f98c2c'
+          git diff --check HEAD^^1 HEAD
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_active_selected.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_focused_signed_apt.py
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-system-gui qemu-utils cloud-image-utils genisoimage curl dbus-daemon libglib2.0-bin
+          cargo test -p melania-native --lib active_selected_normal_spare_remains_scoped | tee "$RUNNER_TEMP/active-spare.test"
+          grep -Fq "1 passed; 0 failed" "$RUNNER_TEMP/active-spare.test"
+          cargo test -p melania-native --lib exact_virtual_startup_selects_only_unique_dmt_and_full_alternate | tee "$RUNNER_TEMP/exact-dmt.test"
+          grep -Fq "1 passed; 0 failed" "$RUNNER_TEMP/exact-dmt.test"
+          cargo test -p melania-native --lib r1_empty_queue_probe_refuses_readable_failed_and_interrupted_without_drain | tee "$RUNNER_TEMP/r1-empty.test"
+          grep -Fq "1 passed; 0 failed" "$RUNNER_TEMP/r1-empty.test"
+          cargo test -p melania-native --bin melania-native active_retained_launcher
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+      - name: Verify held original Wayland roles, both scanout fronts and console restore
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/native-refresh-union-${{ matrix.mode }}
+          MELANIA_QEMU_FOCUSED_MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
+          git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
+          git rev-parse 'HEAD^{tree}' > "$MELANIA_QEMU_NATIVE_REPORT_DIR/source-tree.txt"
+          qemu-system-x86_64 --version > "$MELANIA_QEMU_NATIVE_REPORT_DIR/qemu-version.txt"
+          bash scripts/run-qemu-direct-gpu-focused.sh
+          if [[ "$MELANIA_QEMU_FOCUSED_MODE" == dual-refresh-right-rate-active-selected ]]; then
+            test -s "$MELANIA_QEMU_NATIVE_REPORT_DIR/base-image.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-refresh-union-${{ matrix.mode }}-evidence
+          path: reports/native-refresh-union-${{ matrix.mode }}/
+          if-no-files-found: warn

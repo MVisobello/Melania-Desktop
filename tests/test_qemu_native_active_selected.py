@@ -148,3 +148,29 @@ mv(){
                     self.assertEqual(result.returncode,0,result.stderr)
                     self.assertEqual(final.read_bytes(),b"restored-observed\n")
                     self.assertFalse(list(Path(d).glob(".active-selected-captured.*")))
+
+
+class MultiheadScopeIsolation(unittest.TestCase):
+    def test_inventory_and_translated_dispatch_cannot_alias(self):
+        from subprocess import run
+        script=(Path(__file__).resolve().parents[1]/"scripts/melania-qemu-native-guest.sh").read_text()
+        start=script.index("run_native_xdg_multihead_shm_probe() (")
+        end=script.index('  if [[ "$unplug" == ROTATE_REMOVED_DISPOSABLE_QEMU ]]; then',start)
+        preamble="fatal(){ exit 78; }\n"
+        tail='printf "%s:%s\\n" "$inventory" "$translated"\n)\nrun_native_xdg_multihead_shm_probe "$@"'
+        exact="YES_DISPOSABLE_QEMU"
+        base="0 {manual} ipc primary no no no no no no no"
+        active=(base.format(manual=0)+" "+exact).split()
+        shifted=(base.format(manual=1)+" no "+exact).split()
+        for args,expected in ((active,exact+":no"),(shifted,"no:"+exact),([], "no:no")):
+            with self.subTest(args=args):
+                r=run(["bash","-eu","-c",preamble+script[start:end]+tail,"scope",*args],
+                    capture_output=True,text=True)
+                self.assertEqual((r.returncode,r.stdout.strip()),(0,expected),r.stderr)
+        for args in (active+[exact],shifted+["no"],shifted[:-1]+["bogus"],
+                     (base.format(manual=0)+" no "+exact).split()):
+            with self.subTest(args=args):
+                r=run(["bash","-eu","-c",preamble+script[start:end]+tail,"scope",*args],
+                    capture_output=True,text=True)
+                self.assertEqual(r.returncode,78,r.stderr)
+        self.assertIn("run_native_xdg_multihead_shm_probe "+" ".join(shifted),script)
