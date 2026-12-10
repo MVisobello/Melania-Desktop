@@ -1,0 +1,285 @@
+//! Real Linux transaction backend, deliberately not yet reachable from any
+//! fixture profile. The existing read-only worker cannot construct the
+//! externally audited start + sole-reader scope below.
+#![allow(dead_code)]
+use std::{num::NonZeroU64,os::fd::{AsRawFd},time::Instant};
+use drm::control::Device;
+use crate::{
+    native_atomic_output_test::TerminalFbOnlyBaseline,
+    tagged_atomic_uapi::SubmitKind,
+    tagged_drm_pair::{OwnedFlipRoute,PairBackend,PairError,PinnedPair,TaggedPairReceipt},
+    tagged_drm_reader::LinuxReader,
+    terminal_teardown_hold::TerminalTeardownHold,
+    terminal_tagged_root_records::{TagReturn,TaggedRecords},
+};
+
+/// The renderer's actual ordinary event ledger is escrowed for the entire
+/// forward / held / return lifetime. Cleanup does not get this authority.
+struct ExclusiveRootStartedQueue<'ledger,'card,'guard,C:Device> {
+    escrow:crate::native_output_dispatch::TerminalDrmQueueEscrow<'ledger,'card,C>,
+    guard:&'guard mut dyn FnMut()->Result<(),String>,
+    reader:NonZeroU64,
+}
+
+struct TerminalBackend<'a,'ledger,'card,'guard,C:Device> {
+    card:&'card C,
+    baseline:&'a TerminalFbOnlyBaseline,
+    hold:&'a TerminalTeardownHold,
+    queue:ExclusiveRootStartedQueue<'ledger,'card,'guard,C>,
+    deadline:Instant,
+    expected:[OwnedFlipRoute;2],
+    returning:bool,
+}
+
+impl<C:Device> TerminalBackend<'_,'_,'_,'_,C> {
+    fn live(&mut self)->Option<NonZeroU64> {
+        use rustix::fs::{fcntl_getfl,OFlags};
+        let fd=self.card.as_fd();
+        (Instant::now()<self.deadline &&
+          std::ptr::eq(self.queue.escrow.same_card(),self.card) &&
+          fcntl_getfl(fd).ok()?.contains(OFlags::NONBLOCK) &&
+          (self.queue.guard)().is_ok() &&
+          crate::native_drm_master::verify_drm_master(fd).is_ok())
+            .then_some(self.queue.reader)
+    }
+}
+
+fn contain_then_submit<T>(hold:&TerminalTeardownHold,op:impl FnOnce()->T)->T {
+    hold.contain_before_possible_submit();
+    op()
+}
+
+impl<C:Device> PairBackend for TerminalBackend<'_,'_,'_,'_,C> {
+    fn exclusive_generation(&mut self)->Option<NonZeroU64> {self.live()}
+    fn now(&mut self)->Instant {Instant::now()}
+    fn submit(&mut self,cookie:NonZeroU64,routes:[OwnedFlipRoute;2])->Result<(),()> {
+        if routes!=self.expected || self.live().is_none() ||
+            !matches!(self.baseline.matches_terminal_phase(self.card,self.returning),Ok(true)) {
+            return Err(());
+        }
+        let fd=self.card.as_fd();
+        let rows=if self.returning {&self.baseline.alternate_to_boot} else {&self.baseline.boot_to_alternate};
+        rows.submit_linux(fd,SubmitKind::TestOnly).map_err(|_|())?;
+        if self.live().is_none() ||
+            !matches!(self.baseline.matches_terminal_phase(self.card,self.returning),Ok(true)) ||
+            self.quiet()!=Ok(true) || self.live().is_none() {return Err(());}
+        // Any actual submit outcome is terminal until a separately
+        // authorized and verified paired return exists. Even success keeps
+        // both layers closed.
+        contain_then_submit(self.hold,||
+            rows.submit_linux(fd,SubmitKind::Present(cookie)).map_err(|_|()))
+    }
+
+    fn read_batch(&mut self,deadline:Instant,storage:&mut [u8;64])->Result<usize,()> {
+        let card=self.card;
+        let fd=card.as_fd();
+        let raw=fd.as_raw_fd();
+        let generation=self.queue.reader;
+        if deadline!=self.deadline {return Err(());}
+        let mut reader=LinuxReader::new(|observed:std::os::fd::BorrowedFd<'_>|{
+            if observed.as_raw_fd()!=raw {return None;}
+            self.live()
+        });
+        reader.read_batch(fd,generation,deadline,storage).map_err(|_|())
+    }
+    fn quiet(&mut self)->Result<bool,()> {
+        let card=self.card;
+        let fd=card.as_fd();
+        let raw=fd.as_raw_fd();
+        let generation=self.queue.reader;
+        let deadline=self.deadline;
+        let mut reader=LinuxReader::new(|observed:std::os::fd::BorrowedFd<'_>|{
+            if observed.as_raw_fd()!=raw {return None;}
+            self.live()
+        });
+        reader.quiet(fd,generation,deadline).map_err(|_|())
+    }
+    fn verify_readback(&mut self,routes:[OwnedFlipRoute;2])->Result<bool,()> {
+        if routes!=self.expected || self.live().is_none() {return Err(());}
+        let exact=self.baseline.matches_terminal_phase(self.card,!self.returning).map_err(|_|())?;
+        Ok(exact && self.live().is_some())
+    }
+}
+
+/// Only emitted by a complete genuine forward. Owns the sole-reader permit
+/// while the bridge continues pumping the same seat; neither token nor buffer
+/// cohort can be substituted by a later unrelated fixture/connector.
+struct HeldExactAlternate<'a,'ledger,'card,'guard,C:Device> {
+    backend:TerminalBackend<'a,'ledger,'card,'guard,C>,
+    observed:TaggedPairReceipt,
+    absolute_deadline:Instant,
+}
+
+/// A later trusted root audit must bind startup's immutable scope and the
+/// actual observed forward cookie. No runtime constructor in this patch.
+
+struct ExactReturnToWorkerBoot<'a,'ledger,'card,'guard,C:Device> {
+    backend:TerminalBackend<'a,'ledger,'card,'guard,C>,
+    forward:TaggedPairReceipt,
+    returned:TaggedPairReceipt,
+    // These are receipts about the *worker's* old black pair only. A
+    // separate owner must prove inner and outer console teardown. No latch
+    // is cleared and no implicit restoration or fresh login is permitted.
+}
+
+fn attempt_forward<'a,'ledger,'card,'guard,C:Device>(
+    ledger:&'ledger mut crate::native_output_dispatch::NativeMultiOutputFlips<'card,C>,
+    baseline:&'a TerminalFbOnlyBaseline,hold:&'a TerminalTeardownHold,
+    guard:&'guard mut dyn FnMut()->Result<(),String>,records:&TaggedRecords)
+    ->Result<HeldExactAlternate<'a,'ledger,'card,'guard,C>,PairError> {
+    let start=records.read_start().map_err(|_|PairError::Reader)?.ok_or(PairError::Reader)?;
+    let expected=baseline.terminal_flip_routes().ok_or(PairError::Foreign)?;
+    if Instant::now()>=start.deadline {return Err(PairError::Deadline);}
+    let escrow=ledger.surrender_for_terminal_queue(&mut *guard).map_err(|_|PairError::Reader)?;
+    let card=escrow.same_card();
+    let queue=ExclusiveRootStartedQueue{escrow,guard,reader:start.reader};
+    let mut backend=TerminalBackend{card,baseline,hold,queue,deadline:start.deadline,expected,returning:false};
+    let observed=PinnedPair::new(()).execute(&mut backend,start.reader,start.cookie,expected,start.deadline)?;
+    Ok(HeldExactAlternate{backend,observed,absolute_deadline:start.deadline})
+}
+
+fn checked_reverse(authorization:&TagReturn,forward:&TaggedPairReceipt,now:Instant,
+    absolute_deadline:Instant,routes:[OwnedFlipRoute;2])->Result<[OwnedFlipRoute;2],PairError> {
+    if authorization.forward!=forward.submission ||
+        authorization.reader!=forward.reader_generation ||
+        authorization.cookie==forward.submission {
+        return Err(PairError::Foreign);
+    }
+    if authorization.deadline>absolute_deadline || now>=authorization.deadline {
+        return Err(PairError::Deadline);
+    }
+    Ok(routes.map(|route|OwnedFlipRoute{crtc:route.crtc,before:route.to,to:route.before}))
+}
+
+impl<'a,'ledger,'card,'guard,C:Device> HeldExactAlternate<'a,'ledger,'card,'guard,C> {
+    fn attempt_return(mut self,records:&TaggedRecords)->Result<ExactReturnToWorkerBoot<'a,'ledger,'card,'guard,C>,PairError> {
+        let authorization=records.read_return(self.observed.reader_generation,self.observed.submission)
+            .map_err(|_|PairError::Reader)?.ok_or(PairError::Reader)?;
+        let routes=checked_reverse(&authorization,&self.observed,Instant::now(),
+            self.absolute_deadline,self.backend.expected)?;
+        self.backend.returning=true;
+        self.backend.expected=routes;
+        self.backend.deadline=authorization.deadline;
+        let returned=PinnedPair::new(()).execute(&mut self.backend,authorization.reader,
+            authorization.cookie,routes,authorization.deadline)?;
+        Ok(ExactReturnToWorkerBoot{backend:self.backend,forward:self.observed,returned})
+    }
+}
+
+/// Sealed completion of *real* inner bootstrap rollback, not Labwc.
+pub(crate) struct RestoredTerminalInner(Instant,NonZeroU64);
+impl RestoredTerminalInner {
+    pub(crate) fn absolute_deadline(&self)->Instant { self.0 }
+    pub(crate) fn generation(&self)->NonZeroU64 { self.1 }
+}
+
+impl ExactReturnToWorkerBoot<'_,'_,'_,'_,smithay::backend::drm::DrmDeviceFd> {
+    fn restore_inner_console(mut self,root:&TaggedRecords,
+        inner:&crate::native_atomic_output_test::QemuPairedModeBaseline)
+        ->Result<(),Box<dyn std::error::Error>> {
+        let reader=self.returned.reader_generation;
+        let forward=self.forward.submission;
+        let returned=self.returned.submission;
+        if !root.read_retirement(reader,forward,returned)? || self.backend.live()!=Some(reader) {
+            return Err("terminal historical console restore requires separate live root retirement".into());
+        }
+        let card=self.backend.card;
+        let baseline=self.backend.baseline;
+        // Exact returned boot pair is rechecked in the real blocking
+        // FB-only inner restore while the ordinary event ledger is escrowed.
+        inner.restore_terminal_worker_boot(card,baseline,||{
+            if self.backend.live()!=Some(reader) || !root.read_retirement(reader,forward,returned)? {
+                return Err("terminal retirement lease or phase lost".into());
+            }
+            Ok(())
+        })?;
+        self.backend.hold.note_verified_inner(RestoredTerminalInner(self.backend.deadline,reader))?;
+        Ok(())
+    }
+}
+
+pub(crate) fn drive_parked_tagged(
+    ledger:&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd>,
+    baseline:&TerminalFbOnlyBaseline,hold:&TerminalTeardownHold,
+    guard:&mut dyn FnMut()->Result<(),String>,root:&TaggedRecords,
+    console:&crate::native_atomic_output_test::QemuPairedModeBaseline,
+)->Result<(),Box<dyn std::error::Error>> {
+    use std::{io::Write,time::Duration};
+    let (session,pid)=root.process_identity();
+    loop {
+        guard()?;
+        if root.read_start()?.is_some() {break;}
+        if Instant::now()>=root.deadline() {return Err("tagged root start deadline".into());}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut held=attempt_forward(ledger,baseline,hold,guard,root)
+        .map_err(|e|format!("terminal actual forward refused: {e:?}"))?;
+    let reader=held.observed.reader_generation;
+    let forward=held.observed.submission;
+    println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_FORWARD_CRTCS={:x} {:x}",
+        held.observed.events[0].crtc,held.observed.events[1].crtc);
+    println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_FORWARD_HELD={session} pid={pid} reader={reader:016x} cookie={forward:016x}");
+    std::io::stdout().flush()?;
+    loop {
+        if held.backend.live()!=Some(reader) {return Err("lost exact tagged alternate lease".into());}
+        if root.read_return(reader,forward)?.is_some() {break;}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut boot=held.attempt_return(root).map_err(|e|format!("terminal actual return refused: {e:?}"))?;
+    let returned=boot.returned.submission;
+    println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_RETURN_CRTCS={:x} {:x}",
+        boot.returned.events[0].crtc,boot.returned.events[1].crtc);
+    println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_RETURNED_BOOT={session} pid={pid} reader={reader:016x} forward={forward:016x} returned={returned:016x}");
+    std::io::stdout().flush()?;
+    loop {
+        if boot.backend.live()!=Some(reader) {return Err("lost exact tagged returned-boot lease".into());}
+        if root.read_retirement(reader,forward,returned)? {break;}
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    boot.restore_inner_console(root,console)
+}
+
+#[cfg(test)]
+#[test]
+fn actual_forward_boundary_contains_before_syscall_and_never_relaxes_on_either_result() {
+    for syscall in [Ok(()),Err(())] {
+        let hold=TerminalTeardownHold::before_tagged();
+        assert_eq!(TerminalTeardownHold::require_cleanup_allowed(Some(&hold)),Ok(()));
+        assert_eq!(contain_then_submit(&hold,||{
+            assert!(TerminalTeardownHold::require_cleanup_allowed(Some(&hold)).is_err());
+            syscall
+        }),syscall);
+        assert!(TerminalTeardownHold::require_cleanup_allowed(Some(&hold)).is_err());
+    }
+    let hold=TerminalTeardownHold::before_tagged();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        contain_then_submit(&hold,||panic!("mock submit unwind"));
+    })).is_err());
+    assert!(TerminalTeardownHold::require_cleanup_allowed(Some(&hold)).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn reverse_permit_refuses_wrong_scope_duplicate_cookie_and_time() {
+    use crate::tagged_drm_pair::Flip;
+    let id=|n|NonZeroU64::new(n).unwrap();
+    let raw=|n|std::num::NonZeroU32::new(n).unwrap();
+    let now=Instant::now();
+    let deadline=now+std::time::Duration::from_secs(2);
+    let forward=TaggedPairReceipt{submission:id(2),reader_generation:id(4),
+        events:[Flip{crtc:raw(1),sequence:7},Flip{crtc:raw(2),sequence:9}]};
+    let routes=[OwnedFlipRoute{crtc:raw(1),before:raw(10),to:raw(14)},
+        OwnedFlipRoute{crtc:raw(2),before:raw(20),to:raw(24)}];
+    let mut permit=TagReturn{forward:id(2),reader:id(4),cookie:id(8),deadline};
+    assert_eq!(checked_reverse(&permit,&forward,now,deadline,routes).unwrap(),
+        routes.map(|r|OwnedFlipRoute{crtc:r.crtc,before:r.to,to:r.before}));
+    permit.cookie=forward.submission;
+    assert_eq!(checked_reverse(&permit,&forward,now,deadline,routes),Err(PairError::Foreign));
+    permit.cookie=id(8); permit.reader=id(5);
+    assert_eq!(checked_reverse(&permit,&forward,now,deadline,routes),Err(PairError::Foreign));
+    permit.reader=id(4);permit.forward=id(3);
+    assert_eq!(checked_reverse(&permit,&forward,now,deadline,routes),Err(PairError::Foreign));
+    permit.forward=forward.submission;
+    assert_eq!(checked_reverse(&permit,&forward,deadline,deadline,routes),Err(PairError::Deadline));
+    assert_eq!(checked_reverse(&permit,&forward,now,now,routes),Err(PairError::Deadline));
+}

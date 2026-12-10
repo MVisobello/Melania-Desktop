@@ -1653,7 +1653,7 @@ pub fn run_qemu_multi_shm_worker(
     startup_clock:Option<Instant>,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    run_qemu_multi_shm_worker_with_hold(stream,card,gpu,ready,mode_lane,retirement,retained_sleep,startup_clock,None,None,seat_guard)
+    run_qemu_multi_shm_worker_with_hold(stream,card,gpu,ready,mode_lane,retirement,retained_sleep,startup_clock,None,None,None,seat_guard)
 }
 
 #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
@@ -1669,9 +1669,32 @@ pub fn run_qemu_multi_shm_worker_parked_readonly(
     parked:crate::terminal_parked_mailbox::ParkedWorkerLease,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    run_qemu_multi_shm_worker_with_hold(stream,card,gpu,ready,mode_lane,retirement,retained_sleep,startup_clock,None,Some(parked),seat_guard)
+    run_qemu_multi_shm_worker_with_hold(stream,card,gpu,ready,mode_lane,retirement,retained_sleep,startup_clock,None,Some(parked),None,seat_guard)
 }
 
+
+struct TaggedWorkerOptions {
+    #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+    records:crate::terminal_tagged_root_records::TaggedRecords,
+    #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+    lifecycle:crate::terminal_parked_mailbox::ParkedWorkerLease,
+}
+
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+pub fn run_qemu_multi_shm_worker_tagged(card:DrmDeviceFd,ready:std::sync::mpsc::SyncSender<QemuMultiShmStartup>,
+    session:&str,deadline:Instant,epoch:crate::native_presentation_guard::PresentationToken,
+    lifecycle:crate::terminal_parked_mailbox::ParkedWorkerLease,
+    guard:impl FnMut()->Result<(),String>,
+)->Result<crate::terminal_teardown_hold::TerminalHistoricalRestore,Box<dyn Error>> {
+    let records=crate::terminal_tagged_root_records::TaggedRecords::checked_disposable(session,deadline)?;
+    let (_tx,stream)=UnixStream::pair()?;
+    let (_gpu_tx,gpu)=std::sync::mpsc::sync_channel(1);
+    let (mode,_unused_mode)=std::sync::mpsc::sync_channel(1);
+    let hold=crate::terminal_teardown_hold::TerminalTeardownHold::before_tagged();
+    run_qemu_multi_shm_worker_with_hold(stream,card,gpu,ready,(epoch,mode),None,None,None,
+        Some(&hold),None,Some(TaggedWorkerOptions{records,lifecycle}),guard)?;
+    Ok(hold.take_verified_outer_history()?)
+}
 fn run_qemu_multi_shm_worker_with_hold(
     stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
@@ -1682,6 +1705,7 @@ fn run_qemu_multi_shm_worker_with_hold(
     startup_clock:Option<Instant>,
     hold:Option<&crate::terminal_teardown_hold::TerminalTeardownHold>,
     parked:Option<crate::terminal_parked_mailbox::ParkedWorkerLease>,
+    tagged:Option<TaggedWorkerOptions>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -1702,7 +1726,7 @@ fn run_qemu_multi_shm_worker_with_hold(
     let greetd_scope=greetd_dual_readback_selected(greetd_flag.as_deref().ok(),backend.as_deref().ok(),
         bootstrap.as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU"),
-        retirement.is_some(),retained_sleep.is_some() || [
+        retirement.is_some() || tagged.is_some(),retained_sleep.is_some() || [
             "MELANIA_NATIVE_QEMU_SLEEP_QUIESCE","MELANIA_NATIVE_TRUSTED_LOCK_PID",
             "MELANIA_NATIVE_QEMU_ORDINARY_LOCK","MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
@@ -1717,17 +1741,17 @@ fn run_qemu_multi_shm_worker_with_hold(
         std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
-    if hold.is_some() && (!greetd_scope || retirement.is_some() || retained_sleep.is_some()) {
+    if hold.is_some() != tagged.is_some() || hold.is_some() && (!greetd_scope || retirement.is_some() || retained_sleep.is_some()) {
         return Err("terminal cleanup containment needs the isolated Greetd worker".into());
     }
     if parked.is_some() && (!greetd_scope || retirement.is_none() || retained_sleep.is_some() || hold.is_some()) {
         return Err("read-only parking requires the dedicated admitted Greetd worker and console retirement".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent) if hold.is_none() && parked.is_none()=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,greetd_scope,None,None,seat_guard),
+        Err(std::env::VarError::NotPresent) if hold.is_none() && parked.is_none()=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,greetd_scope,None,None,None,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output_hold(
-                &card,&mut seat_guard,false,false,hold,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,greetd_scope,hold,parked,guard))?;
+                &card,&mut seat_guard,false,false,hold,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,greetd_scope,hold,parked,tagged,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1780,6 +1804,7 @@ fn run_active_multi_shm(
     greetd_scope:bool,
     hold:Option<&crate::terminal_teardown_hold::TerminalTeardownHold>,
     parked:Option<crate::terminal_parked_mailbox::ParkedWorkerLease>,
+    tagged:Option<TaggedWorkerOptions>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -1848,7 +1873,7 @@ fn run_active_multi_shm(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     // A session that runs display previews must preserve its console
     // cohort independently from the per-preview rollback snapshot.
-    let pinned_console=if preview_roundtrip {
+    let pinned_console=if preview_roundtrip || tagged.is_some() {
         Some(crate::native_atomic_output_test::QemuPairedModeBaseline::pin(&card)?)
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
@@ -2212,7 +2237,7 @@ fn run_active_multi_shm(
                     return Err("installed Greetd dual boot readback did not match both live fronts".into());
                 }
                 println!("MELANIA_NATIVE_QEMU_GREETD_DUAL_BOOT_READBACK=2");
-                if prepare_greetd_spares {
+                if prepare_greetd_spares || tagged.is_some() {
                     // Same renderer and both already-owned secondary swapchain
                     // BOs. Draw/read every ARGB pixel offscreen without queuing
                     // even one flip. The ordinary route does not exist yet.
@@ -2255,7 +2280,11 @@ fn run_active_multi_shm(
                     }
                     check()?;
                     guard()?;
-                    println!("MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_SPARES_PREPARED_OFFSCREEN=2");
+                    if tagged.is_some() {
+                        println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_OWNED_SPARES_BLACK=2");
+                    } else {
+                        println!("MELANIA_NATIVE_QEMU_GREETD_DUAL_TAGGED_SPARES_PREPARED_OFFSCREEN=2");
+                    }
                 }
                 greetd_boot=Some(GreetdBootReadback::new(actual,timings,completed)
                     .ok_or("Greetd startup lacks two exact completed boot readbacks")?);
@@ -2299,6 +2328,24 @@ fn run_active_multi_shm(
         } else {None};
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_READY_SEND_MS={}",clock.elapsed().as_millis());
+        }
+        #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+        if let Some(tagged)=tagged.as_ref() {
+            let proof=greetd_boot.ok_or("tagged worker has no exact two-head startup proof")?;
+            let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
+            if !proof.matches_current(&topology,&timings) {return Err("tagged boot route changed before readback".into());}
+            let slots=alternate_black_slots(&topology,&swapchains).ok_or("tagged spares not worker owned")?;
+            let targets=slots.map(|(connector,spare)|topology.active.iter().find(|r|r.connector==connector).copied()
+                .map(|route|crate::native_atomic_output_test::ActiveTarget{route,owned_framebuffer:spare}));
+            let [Some(a),Some(b)]=targets else {return Err("tagged candidate route absent".into());};
+            let baseline=crate::native_atomic_output_test::capture_terminal_fb_only_baseline(&card,&proof,[a,b],&mut guard)?;
+            ready.send(QemuMultiShmStartup::ParkedReadbackOnly(proof))
+                .map_err(|_|"disconnected tagged boot-only mailbox")?;
+            return crate::terminal_tagged_worker::drive_parked_tagged(&mut flips,&baseline,
+                hold.ok_or("tagged owner containment absent")?,&mut||{
+                    tagged.lifecycle.tagged_live()?;
+                    guard()
+                },&tagged.records,pinned_console.as_ref().ok_or("tagged historical inner console not pinned")?);
         }
         if let Some(parked)=parked.as_ref() {
             let proof=greetd_boot.ok_or("parked worker has no exact two-head startup proof")?;
@@ -2669,6 +2716,15 @@ fn run_active_multi_shm(
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KEEP_TEARDOWN_CRTCS=2");
         Ok(())
     });
+    if hold.is_some_and(TerminalTeardownHold::verified_inner_ready) {
+        // Genuine tagged return then independent blocking inner retirement
+        // has already restored both lower console fronts. The ordinary
+        // event ledger is revoked; do not invoke legacy Restore (including
+        // its Drop), do not touch the live queue or drop retained owners.
+        // TerminalOwner drops retain them until the disposable process
+        // ends; the outer restoration remains independently gated.
+        return work;
+    }
     TerminalTeardownHold::require_cleanup_allowed(hold)?;
     // On a clean exit from the isolated preview session, return
     // both heads to the independently pinned console atomically.

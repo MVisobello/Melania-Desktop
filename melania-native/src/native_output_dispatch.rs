@@ -540,7 +540,42 @@ pub struct NativeMultiOutputFlips<'card,C:ControlDevice> {
     revoked: bool,
 }
 
+/// Borrows the one active worker ledger for the entire tagged transaction.
+/// No ordinary poll or flip may be called through it, and revocation is
+/// irreversible. A tagged return requires a different exact cleanup path.
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+pub(crate) struct TerminalDrmQueueEscrow<'ledger,'card,C:ControlDevice> {
+    ledger:&'ledger mut NativeMultiOutputFlips<'card,C>,
+}
+
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+impl<'card,C:ControlDevice> TerminalDrmQueueEscrow<'_,'card,C> {
+    pub(crate) fn same_card(&self)->&'card C {self.ledger.card}
+}
+
 impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
+    #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+    pub(crate) fn surrender_for_terminal_queue(&mut self,mut guard:impl FnMut()->Result<(),String>)
+        ->Result<TerminalDrmQueueEscrow<'_,'card,C>,String> {
+        use rustix::event::{poll,PollFd,PollFlags};
+        use rustix::fs::{fcntl_getfl,OFlags};
+        fn quiet(card:&impl ControlDevice)->Result<(),String>{
+            let fd=card.as_fd();
+            if !fcntl_getfl(fd).map_err(|e|e.to_string())?.contains(OFlags::NONBLOCK) {
+                return Err("terminal queue requires the unchanged nonblocking DRM OFD".into());
+            }
+            let mut fds=[PollFd::new(&fd,PollFlags::IN)];
+            if poll(&mut fds,0).map_err(|e|e.to_string())?!=0 || !fds[0].revents().is_empty() {
+                return Err("terminal queue is not idle; no event was consumed".into());
+            }
+            Ok(())
+        }
+        let card=self.card;
+        escrow_boundary(&mut guard,||quiet(card),||self.verify_quiescent_topology())?;
+        self.revoke();
+        Ok(TerminalDrmQueueEscrow{ledger:self})
+    }
+
     /// Capture the live mode, encoder and original framebuffer once,
     /// not a new baseline each time a frame is acknowledged.
     pub fn capture(
@@ -1059,4 +1094,32 @@ mod multi_output_scene_tests {
         assert!(MultiOutputSceneBarrier::new(1,[1,1]).is_err());
         assert!(MultiOutputSceneBarrier::new(1,[]).is_err());
     }
+}
+
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+fn escrow_boundary(mut live:impl FnMut()->Result<(),String>,mut quiet:impl FnMut()->Result<(),String>,
+    topology:impl FnOnce()->Result<bool,String>)->Result<(),String> {
+    live()?;
+    quiet()?;
+    if !topology()? {return Err("terminal queue has outstanding ordinary flip".into());}
+    quiet()?;
+    live()
+}
+
+#[cfg(all(test,feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+#[test]
+fn terminal_escrow_checks_pending_and_guard_on_both_sides_without_draining() {
+    use std::cell::RefCell;
+    for failed in 0..=5 {
+        let steps=RefCell::new(Vec::new());
+        let tick=|step:&str| {
+            let count={let mut log=steps.borrow_mut();log.push(step.to_owned());log.len()};
+            if count==failed {Err("injected stale or non-quiet state".to_owned())} else {Ok(())}
+        };
+        let observed=escrow_boundary(||tick("live"),||tick("quiet"),||tick("owned").map(|_|true));
+        assert_eq!(observed.is_ok(),failed==0);
+        let all=["live","quiet","owned","quiet","live"];
+        assert_eq!(&*steps.borrow(),&all[..if failed==0 {5}else{failed}]);
+    }
+    assert!(escrow_boundary(||Ok(()),||Ok(()),||Ok(false)).is_err());
 }

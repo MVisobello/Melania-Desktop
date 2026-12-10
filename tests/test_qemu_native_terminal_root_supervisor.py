@@ -72,3 +72,46 @@ class TerminalSupervisor(unittest.TestCase):
             p.chmod(0o600)
             with self.assertRaises(ValueError):
                 adapter.read_nomination(p,UID,w)
+
+class TaggedPublication(unittest.TestCase):
+    def test_scoped_start_and_return_require_distinct_live_pin(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import os
+        pin=SimpleNamespace(session="s3",pid=27,uid=1001,primary_node="/dev/dri/card0")
+        with tempfile.TemporaryDirectory() as loc:
+            base=Path(loc)
+            supervisor=adapter
+            pub=supervisor.publish_tagged_phase
+            with self.assertRaises((ValueError,FileNotFoundError)):
+                pub(base,supervisor.TAGGED_RETURN,pin,1,2,3,current_pin=lambda:pin)
+            with self.assertRaises(ValueError):
+                pub(base,supervisor.TAGGED_START,pin,1,2,current_pin=lambda:None)
+            pub(base,supervisor.TAGGED_START,pin,1,2,current_pin=lambda:pin)
+            with self.assertRaises(FileExistsError):
+                pub(base,supervisor.TAGGED_START,pin,1,2,current_pin=lambda:pin)
+            with patch.object(supervisor,"root_regular",lambda path,mode: path.is_file()):
+                with self.assertRaises(ValueError):
+                    pub(base,supervisor.TAGGED_RETURN,pin,1,4,3,current_pin=lambda:pin)
+                with self.assertRaises(ValueError):
+                    pub(base,supervisor.TAGGED_RETURN,pin,1,2,2,current_pin=lambda:pin)
+                alive=iter([pin,None])
+                with self.assertRaises(ValueError):
+                    pub(base,supervisor.TAGGED_RETURN,pin,1,2,3,current_pin=lambda:next(alive))
+                with self.assertRaises((ValueError,FileNotFoundError)):
+                    pub(base,supervisor.TAGGED_RETIRE,pin,1,2,3,current_pin=lambda:pin)
+                pub(base,supervisor.TAGGED_RETURN,pin,1,2,3,current_pin=lambda:pin)
+                with self.assertRaises(ValueError):
+                    pub(base,supervisor.TAGGED_RETIRE,pin,1,2,4,current_pin=lambda:pin)
+                pub(base,supervisor.TAGGED_RETIRE,pin,1,2,3,current_pin=lambda:pin)
+                with self.assertRaises(FileExistsError):
+                    pub(base,supervisor.TAGGED_RETIRE,pin,1,2,3,current_pin=lambda:pin)
+            self.assertEqual((base/supervisor.TAGGED_RETIRE).read_bytes(),
+                b"tagged-retire-v1 s3 27 1001 card0 0000000000000001 0000000000000002 0000000000000003\n")
+            self.assertEqual((base/supervisor.TAGGED_RETURN).read_bytes(),
+                b"tagged-return-v1 s3 27 1001 card0 0000000000000001 0000000000000002 0000000000000003\n")
+            log=base/"render.log"
+            log.write_text("MELANIA_NATIVE_QEMU_GREETD_TAGGED_FORWARD_HELD=s3 pid=27 reader=0000000000000001 cookie=0000000000000002\n")
+            self.assertTrue(supervisor.tagged_forward_nomination(log,os.getuid(),pin,1,2))
+            with self.assertRaises(ValueError):
+                supervisor.tagged_forward_nomination(log,os.getuid(),pin,1,3)

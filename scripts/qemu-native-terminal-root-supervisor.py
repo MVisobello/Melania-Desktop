@@ -38,13 +38,23 @@ def root_regular(path, *, mode=None):
             (mode is None or stat.S_IMODE(info.st_mode)==mode))
 
 
-def require_profile(payload,base,*,parked=False):
-    side="login-terminal-parked-profile" if parked else SIDE
-    text=b"greetd-terminal-parked-readonly-v1\n" if parked else TEXT
-    other=SIDE if parked else "login-terminal-parked-profile"
+TAGGED_PROFILE="login-terminal-tagged-operation-profile"
+TAGGED_TEXT=b"greetd-terminal-tagged-operation-v1\n"
+PARKED_PROFILE="login-terminal-parked-profile"
+TAGGED_START="greetd-terminal-tagged-start"
+TAGGED_RETURN="greetd-terminal-tagged-return"
+TAGGED_RETIRE="greetd-terminal-tagged-retire"
+
+
+def require_profile(payload,base,*,parked=False,tagged=False):
+    if parked and tagged:
+        raise ValueError("terminal supervisor refuses mixed profiles")
+    side=TAGGED_PROFILE if tagged else PARKED_PROFILE if parked else SIDE
+    text=TAGGED_TEXT if tagged else b"greetd-terminal-parked-readonly-v1\n" if parked else TEXT
+    others={SIDE,PARKED_PROFILE,TAGGED_PROFILE,"login-dual-prepare-profile"}-{side}
     if (os.geteuid()!=0 or not (os.statvfs(payload).f_flag & os.ST_RDONLY) or
             not root_regular(base/"DISPOSABLE") or
-            os.path.lexists(payload/other) or not root_regular(payload/side,mode=0o444) or
+            any(os.path.lexists(payload/other) for other in others) or not root_regular(payload/side,mode=0o444) or
             (payload/side).stat().st_size!=len(text) or (payload/side).read_bytes()!=text or
             (parked and not root_regular(payload/"login-terminal-parked-plan.py",mode=0o444)) or
             not root_regular(payload/"login-terminal-root-witness.py",mode=0o444) or
@@ -123,6 +133,71 @@ def read_parked_marker(path,uid,start):
     return rows==[expected]
 
 
+def tagged_payload(pin,reader,forward,returning=None,*,retirement=False):
+    if (not re.fullmatch(r"[A-Za-z0-9]{1,64}",pin.session) or not 1<pin.pid<2**31 or
+            not 1000<=pin.uid<2**32 or pin.primary_node!=CARD):
+        raise ValueError("tagged token lacks exact root pin and primary device")
+    words=[reader,forward] if returning is None else [reader,forward,returning]
+    if len(set(words))!=len(words) or any(type(word) is not int or not 0<word<2**64 for word in words):
+        raise ValueError("tagged phase ids must be fresh, nonzero and distinct")
+    if retirement and returning is None:
+        raise ValueError("tagged retirement requires both paired kernel cookies")
+    phase="tagged-start-v1" if returning is None else "tagged-retire-v1" if retirement else "tagged-return-v1"
+    return (f"{phase} {pin.session} {pin.pid} {pin.uid} card0 "+" ".join(f"{word:016x}" for word in words)+"\n").encode("ascii")
+
+
+def publish_tagged_phase(base,phase,pin,reader,forward,returning=None,*,current_pin):
+    if current_pin()!=pin or any(os.path.lexists(base/name) for name in (
+            "greetd-terminal-stop","greetd-terminal-parked-start","greetd-terminal-parked-return","greetd-terminal-parked-stop")):
+        raise ValueError("tagged token no longer has the independent exact root scope")
+    if phase in {TAGGED_RETURN,TAGGED_RETIRE} and returning is not None:
+        previous=base/TAGGED_START
+        if not root_regular(previous,mode=0o444) or previous.stat().st_size>192 or previous.read_bytes()!=tagged_payload(pin,reader,forward):
+            raise ValueError("return or retirement does not match exclusive previous root phase")
+        if phase==TAGGED_RETIRE:
+            turn=base/TAGGED_RETURN
+            if (not root_regular(turn,mode=0o444) or turn.stat().st_size>192 or
+                    turn.read_bytes()!=tagged_payload(pin,reader,forward,returning)):
+                raise ValueError("retirement does not match the earlier authorized return")
+        elif os.path.lexists(base/TAGGED_RETIRE):
+            raise ValueError("retirement occurred before root return")
+    elif phase!=TAGGED_START or returning is not None or any(
+            os.path.lexists(base/name) for name in (TAGGED_RETURN,TAGGED_RETIRE)):
+        raise ValueError("unknown or unordered tagged root phase")
+    temp=base/(phase+".pending")
+    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o444)
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            os.fchmod(stream.fileno(),0o444)
+            stream.write(tagged_payload(pin,reader,forward,returning,retirement=phase==TAGGED_RETIRE))
+        if current_pin()!=pin:
+            raise ValueError("tagged pin changed at publication boundary")
+        os.link(temp,base/phase,follow_symlinks=False)
+    finally:
+        temp.unlink()
+
+
+def tagged_forward_nomination(path,uid,pin,reader,forward,returned=None):
+    # Marker is *only* a notification to begin a second independent root
+    # audit. It never proves a real kernel event or allows fallback/cleanup.
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        m=os.fstat(stream.fileno())
+        if not stat.S_ISREG(m.st_mode) or m.st_uid!=uid or m.st_mode&0o022:
+            raise ValueError("unexpected tagged nomination source")
+        data=stream.read(65537)
+    if len(data)>65536: raise ValueError("oversized tagged nomination")
+    if returned is None:
+        prefix=b"MELANIA_NATIVE_QEMU_GREETD_TAGGED_FORWARD_HELD="
+        expected=prefix+f"{pin.session} pid={pin.pid} reader={reader:016x} cookie={forward:016x}\n".encode("ascii")
+    else:
+        prefix=b"MELANIA_NATIVE_QEMU_GREETD_TAGGED_RETURNED_BOOT="
+        expected=prefix+f"{pin.session} pid={pin.pid} reader={reader:016x} forward={forward:016x} returned={returned:016x}\n".encode("ascii")
+    rows=[line for line in data.splitlines(keepends=True) if line.startswith(prefix) and line.endswith(b"\n")]
+    if rows and rows!=[expected]: raise ValueError("tagged forward nomination repeated or belongs to foreign scope")
+    return rows==[expected]
+
+
 def verify_then_request_stop(*, helper,pin,read,confirm_root,alive,now,deadline,verify_session,publish):
     """Separate evidence from any privileged file writer for tests/review."""
     def sample():
@@ -149,8 +224,8 @@ def audit_reaped_no_native_paths(*, helper,pin,read,process_exists):
         raise ValueError("native pathname remains in independently observed namespace")
 
 
-def run_observer(uid,session,cgroup,*,parked=False):
-    require_profile(PAYLOAD,BASE,parked=parked)
+def run_observer(uid,session,cgroup,*,parked=False,tagged=False):
+    require_profile(PAYLOAD,BASE,parked=parked,tagged=tagged)
     if (uid<1000 or not re.fullmatch(r"[A-Za-z0-9]{1,64}",session) or
             cgroup!=f"/user.slice/user-{uid}.slice/session-{session}.scope"):
         raise ValueError("invalid root-pinned terminal Greetd scope")
@@ -195,6 +270,47 @@ def run_observer(uid,session,cgroup,*,parked=False):
         # proof independently around each rendered-namespace sample.
         verify_session(pid,uid,session)
         def nominate_stop(s,p):
+            if tagged:
+                ids=set()
+                while len(ids)<3:
+                    value=secrets.randbits(64)
+                    if value: ids.add(value)
+                reader,forward,returning=ids
+                print(f"MELANIA_QEMU_DM_TERMINAL_ROOT_STARTUP_NO_LISTENER={s} pid={p}",flush=True)
+                publish_tagged_phase(BASE,TAGGED_START,pin,reader,forward,current_pin=confirm_root)
+                print(f"MELANIA_QEMU_DM_TERMINAL_TAGGED_ROOT_START={s} pid={p} reader={reader:016x} cookie={forward:016x}",flush=True)
+                while confirm_root()==pin:
+                    if tagged_forward_nomination(BASE/"user/render.log",uid,pin,reader,forward):
+                        break
+                    time.sleep(.025)
+                else:
+                    raise ValueError("tagged forward nomination lost root scope")
+                def separately_verify_return(s2,p2):
+                    if (s2,p2)!=(s,p) or not tagged_forward_nomination(BASE/"user/render.log",uid,pin,reader,forward):
+                        raise ValueError("root re-audit no longer agrees with tagged forward nomination")
+                    publish_tagged_phase(BASE,TAGGED_RETURN,pin,reader,forward,returning,current_pin=confirm_root)
+                    print(f"MELANIA_QEMU_DM_TERMINAL_TAGGED_ROOT_RETURN={s} pid={p} reader={reader:016x} forward={forward:016x} returned={returning:016x}",flush=True)
+                verify_then_request_stop(helper=helper,pin=pin,read=read,confirm_root=confirm_root,
+                    alive=alive,now=time.monotonic,deadline=deadline,verify_session=verify_session,publish=separately_verify_return)
+                while confirm_root()==pin:
+                    if tagged_forward_nomination(BASE/"user/render.log",uid,pin,reader,forward,returning):
+                        break
+                    time.sleep(.025)
+                else:
+                    raise ValueError("tagged exact boot return nomination lost root scope")
+                def separately_verify_retire(s3,p3):
+                    if (s3,p3)!=(s,p) or not tagged_forward_nomination(BASE/"user/render.log",
+                            uid,pin,reader,forward,returning):
+                        raise ValueError("third root re-audit no longer agrees with tagged return nomination")
+                    publish_tagged_phase(BASE,TAGGED_RETIRE,pin,reader,forward,returning,current_pin=confirm_root)
+                    print(f"MELANIA_QEMU_DM_TERMINAL_TAGGED_ROOT_RETIRE={s} pid={p} reader={reader:016x} forward={forward:016x} returned={returning:016x}",flush=True)
+                    print(f"MELANIA_QEMU_DM_TERMINAL_ROOT_STOP_ISSUED={s} pid={p}",flush=True)
+                verify_then_request_stop(helper=helper,pin=pin,read=read,confirm_root=confirm_root,
+                    alive=alive,now=time.monotonic,deadline=deadline,verify_session=verify_session,publish=separately_verify_retire)
+                # No release grant: wait for actual worker exit; the
+                # explicit historical close marker is additional evidence,
+                # not a substitute for reaping and root console checks.
+                return
             if parked:
                 plan=existing_module(PAYLOAD/"login-terminal-parked-plan.py","terminal_parked_readonly_plan")
                 start=plan.preflight(profile=plan.PROFILE_BYTES,root_readonly=True,
@@ -240,6 +356,18 @@ def run_observer(uid,session,cgroup,*,parked=False):
         while proc.exists() and time.monotonic()<cutoff:
             time.sleep(.05)
         audit_reaped_no_native_paths(helper=helper,pin=pin,read=read,process_exists=proc.exists)
+        if tagged:
+            render=BASE/"user/render.log"
+            fd=os.open(render,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+            with os.fdopen(fd,"rb") as stream:
+                stat_result=os.fstat(stream.fileno())
+                if not stat.S_ISREG(stat_result.st_mode) or stat_result.st_uid!=uid or stat_result.st_mode&0o022:
+                    raise ValueError("untrusted tagged close marker source")
+                data=stream.read(65537)
+            lines=data.splitlines()
+            if (len(data)>65536 or lines.count(b"MELANIA_NATIVE_QEMU_GREETD_TAGGED_ORIGINAL_CONSOLE_RELEASED=true")!=1 or
+                b"MELANIA_NATIVE_QEMU_GREETD_TAGGED_QUARANTINED=true" in lines):
+                raise ValueError("absent or quarantined exact tagged process-level console close")
         # No matching process means its held DRM descriptors gone; no claim
         # about console, session/scope retirement or fresh Labwc here.
         print(f"MELANIA_QEMU_DM_TERMINAL_ROOT_PROCESS_REAPED={session} pid={pid}",flush=True)
@@ -251,10 +379,11 @@ if __name__=="__main__":
     try:
         args=sys.argv[1:]
         parked=args[:1]==["--parked-readonly"]
-        uid,session,cgroup=args[1:] if parked else args
+        tagged=args[:1]==["--tagged-operation"]
+        uid,session,cgroup=args[1:] if parked or tagged else args
         if not re.fullmatch(r"[1-9][0-9]{3,9}",uid):
             raise ValueError("invalid terminal UID")
-        run_observer(int(uid),session,cgroup,parked=parked)
+        run_observer(int(uid),session,cgroup,parked=parked,tagged=tagged)
     except (OSError,ValueError) as error:
         # Keep terminal observations secret-free; do not dump child data.
         print(f"QEMU terminal root observer: {error}",file=sys.stderr)

@@ -533,6 +533,65 @@ impl QemuPairedModeBaseline {
         Ok(())
     }
 
+    /// No legacy event reader or modeset: restore only the pre-pinned
+    /// lower boot-console FB rows while the terminal worker owns its lease.
+    #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+    pub(crate) fn restore_terminal_worker_boot(
+        &self,card:&DrmDeviceFd,boot:&TerminalFbOnlyBaseline,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<(),Box<dyn Error>> {
+        let verify_boot=|guard:&mut dyn FnMut()->Result<(),String>|->Result<_,Box<dyn Error>> {
+            guard()?;
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            self.check_inventory(card)?;
+            if !boot.matches_terminal_phase(card,false)? {
+                return Err("inner retirement did not start at exact authenticated worker boot".into());
+            }
+            guard()?;
+            Ok(())
+        };
+        verify_boot(&mut guard)?;
+        let pinned=boot.scanout.as_ref().ok_or("missing exact terminal worker boot")?;
+        if pinned.timings!=self.timings || self.topology.active.len()!=2 {
+            return Err("terminal inner console would require unrelated mode change".into());
+        }
+        let targets=pinned.by_target.map(|route|{
+            self.topology.active.iter().find(|old|
+                old.connector==route.connector && old.crtc==route.crtc &&
+                old.original_encoder==route.original_encoder && old.width==route.width &&
+                old.height==route.height).map(|old|old.original_fb)
+        });
+        let [Some(a),Some(b)]=targets else {return Err("terminal console route or geometry changed".into());};
+        let targets=[a,b];
+        if a==b || targets.iter().any(|id|pinned.before.active.iter().chain(&pinned.after.active)
+              .any(|old|old.original_fb==*id)) {
+            return Err("inner console aliases worker-owned or duplicate fronts".into());
+        }
+        let mut request=AtomicModeReq::new();
+        let mut rows=boot.before.props.clone();
+        let mut routes=pinned.by_target;
+        for (((object,property),target),route) in boot.before.flips.into_iter().zip(targets).zip(&mut routes) {
+            let value=u64::from(u32::from(target));
+            request.add_raw_property(object,property.into(),value);
+            rows.set(object,property.into(),value);
+            route.original_fb=target;
+        }
+        card.atomic_commit(AtomicCommitFlags::TEST_ONLY,request.clone())?;
+        verify_boot(&mut guard)?;
+        // Blocking without PAGE_FLIP_EVENT; never hand the revoked normal
+        // ledger a cleanup operation, and leave all owners in containment.
+        card.atomic_commit(AtomicCommitFlags::empty(),request)?;
+        for _ in 0..2 {
+            guard()?;
+            self.verify(card)?;
+            if terminal_primary_rows(card,&routes)?.props!=rows {
+                return Err("inner historical console properties did not verify".into());
+            }
+            guard()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify(&self,card:&DrmDeviceFd)->Result<(),Box<dyn Error>> {
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         self.check_inventory(card)?;
@@ -1632,7 +1691,10 @@ pub(crate) fn with_qemu_secondary_output_hold(
         if mode_timeout {qemu_two_output_mode_timeout(card,guard)?;}
         run(guard)
     })();
-    TerminalTeardownHold::require_cleanup_allowed(hold)?;
+    if work.is_err() && hold.is_some_and(TerminalTeardownHold::verified_inner_ready) {
+        return work;
+    }
+    let terminal_outer=TerminalTeardownHold::enter_outer_restore(hold)?;
     let restored=(||->Result<(),Box<dyn Error>> {
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -1642,7 +1704,7 @@ pub(crate) fn with_qemu_secondary_output_hold(
         // Confirm the original single console and every owned atomic binding,
         // twice under the live seat. This is cleanup only: the inner result
         // still governs whether the protocol/worker succeeded.
-        if std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+        if !terminal_outer && std::env::var("MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::args_os().nth(1).is_some_and(|a|a=="--experimental-wayland-seat") &&
             card.get_connector(secondary,false)?.state()==connector::State::Disconnected {
             let detached_console=||->Result<(),Box<dyn Error>> {
@@ -1675,10 +1737,24 @@ pub(crate) fn with_qemu_secondary_output_hold(
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         verify_lower(true)?;
+        if let Some(h)=hold.filter(|_|terminal_outer) {h.check_outer_deadline()?;}
         card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET,detach)?;
         guard()?;
         verify_lower(false)?;
-        blobs.close()?;
+        if let Some(h)=hold.filter(|_|terminal_outer) {
+            guard()?;
+            crate::native_drm_master::verify_drm_master(card.as_fd())?;
+            verify_lower(false)?;
+            guard()?;
+            blobs.close()?;
+            guard()?;
+            #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+            h.record_verified_outer_history(original.clone(),original_modes.clone())?;
+            #[cfg(not(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64")))]
+            h.verify_outer_restore()?;
+        } else {
+            blobs.close()?;
+        }
         println!("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true");
         Ok(())
     })();
@@ -1698,6 +1774,55 @@ pub(crate) fn with_qemu_secondary_output_hold(
 pub(crate) struct TerminalFbOnlyBaseline {
     pub(crate) boot_to_alternate:crate::tagged_atomic_uapi::CheckedBlackRows,
     pub(crate) alternate_to_boot:crate::tagged_atomic_uapi::CheckedBlackRows,
+    before:TerminalPrimaryRows,
+    after:TerminalPrimaryRows,
+    scanout:Option<TerminalScanoutPair>,
+
+}
+
+struct TerminalScanoutPair {
+    before:native_output_topology::NativeOutputTopology,
+    after:native_output_topology::NativeOutputTopology,
+    timings:Vec<native_output_topology::ActiveOutputTiming<Mode>>,
+    by_target:[ActiveOutputRoute;2],
+}
+
+impl TerminalFbOnlyBaseline {
+    /// Called only with the same worker's card and separate live guard.
+    /// Both pre- and post-submit verification reuse complete stable routes
+    /// and exact properties, not just CRTC FB_ID or event cookies.
+    pub(crate) fn matches_terminal_phase(&self,card:&impl ControlDevice,alternate:bool)
+        ->Result<bool,Box<dyn Error>> {
+        let pinned=self.scanout.as_ref().ok_or("missing actual terminal topology")?;
+        let expected=if alternate {&pinned.after} else {&pinned.before};
+        let props=if alternate {&self.after} else {&self.before};
+        let snapshot=||->Result<bool,Box<dyn Error>> {
+            let (now,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+            if native_output_topology::verify_unchanged_scanout_epoch(expected,&pinned.timings,&now,&timings).is_err(){
+                return Ok(false);
+            }
+            let mut observed=pinned.by_target;
+            for route in &mut observed {
+                *route=*now.active.iter().find(|head|head.connector==route.connector)
+                    .ok_or("terminal readback head absent")?;
+            }
+            Ok(&terminal_primary_rows(card,&observed)?==props)
+        };
+        Ok(snapshot()? && snapshot()?)
+    }
+
+    pub(crate) fn terminal_flip_routes(&self)->Option<[crate::tagged_drm_pair::OwnedFlipRoute;2]>{
+        let pinned=self.scanout.as_ref()?;
+        let make=|a:ActiveOutputRoute|{
+            let b=pinned.after.active.iter().find(|b|b.connector==a.connector)?;
+            Some(crate::tagged_drm_pair::OwnedFlipRoute {
+                crtc:u32::from(a.crtc).try_into().ok()?,
+                before:u32::from(a.original_fb).try_into().ok()?,
+                to:u32::from(b.original_fb).try_into().ok()?,
+            })
+        };
+        Some([make(pinned.by_target[0])?,make(pinned.by_target[1])?])
+    }
 }
 
 #[derive(PartialEq,Eq)]
@@ -1779,7 +1904,7 @@ fn prepare_terminal_pair_rows(
         .map_err(|_|"invalid terminal boot-to-alternate FB-only properties")?;
     let alternate_to_boot=CheckedBlackRows::prepare(&mirrored.props,&before.props,before.flips)
         .map_err(|_|"invalid terminal alternate-to-boot FB-only properties")?;
-    Ok(TerminalFbOnlyBaseline{boot_to_alternate,alternate_to_boot})
+    Ok(TerminalFbOnlyBaseline{boot_to_alternate,alternate_to_boot,before,after:mirrored,scanout:None})
 }
 
 /// Read the actual paired boot and property snapshot twice on the same
@@ -1821,11 +1946,22 @@ pub(crate) fn capture_terminal_fb_only_baseline(
         let rows=terminal_primary_rows(card,&routes)?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
         guard()?;
-        Ok(rows)
+        Ok((rows,active,timings))
     };
-    let before=capture(&mut guard)?;
-    let mirrored=capture(&mut guard)?;
-    prepare_terminal_pair_rows(before,mirrored,targets.map(|target|u64::from(u32::from(target.owned_framebuffer))))
+    let (before,before_topology,before_timings)=capture(&mut guard)?;
+    let (mirrored,after_topology,after_timings)=capture(&mut guard)?;
+    native_output_topology::verify_unchanged_scanout_epoch(
+        &before_topology,&before_timings,&after_topology,&after_timings)?;
+    let mut baseline=prepare_terminal_pair_rows(before,mirrored,
+        targets.map(|target|u64::from(u32::from(target.owned_framebuffer))))?;
+    let mut after=before_topology.clone();
+    for route in &mut after.active {
+        route.original_fb=targets.iter().find(|t|t.route.connector==route.connector)
+            .ok_or("terminal route missing from exact target pair")?.owned_framebuffer;
+    }
+    baseline.scanout=Some(TerminalScanoutPair{before:before_topology,after,timings:before_timings,
+        by_target:targets.map(|target|target.route)});
+    Ok(baseline)
 }
 
 #[cfg(test)]

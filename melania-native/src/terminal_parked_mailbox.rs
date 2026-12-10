@@ -201,7 +201,21 @@ impl Drop for ParkedLeaseObserver {
     fn drop(&mut self) { self.0.store(REVOKED,Ordering::Release); }
 }
 
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+pub fn open_disposable_tagged_observer(session:&str,deadline:Instant)
+    ->Result<(ParkedLeaseObserver,ParkedWorkerLease,impl Fn()->Result<Option<NonZeroU64>,String>),String>{
+    // Tagged never borrows the scope of the existing read-only ISO profile.
+    let records=crate::terminal_tagged_root_records::TaggedRecords::checked_disposable(session,deadline)?;
+    let (a,b)=lease_channel();
+    Ok((a,b,move||records.observe_generation()))
+}
+
 impl ParkedWorkerLease {
+    pub(crate) fn tagged_live(&self)->Result<(),String> {
+        if self.0.load(Ordering::Acquire)==LIVE {Ok(())}
+        else {Err("tagged bridge seat dispatch lease is not live".into())}
+    }
+
     pub(crate) fn park_read_only(&self,deadline:Instant,mut check:impl FnMut()->Result<(),String>,
         mut exact_boot:impl FnMut()->Result<bool,Box<dyn std::error::Error>>)
         ->Result<(),Box<dyn std::error::Error>> {

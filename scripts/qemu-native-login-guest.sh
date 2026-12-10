@@ -34,9 +34,18 @@ forced_second=
 dual_admission=no
 dual_terminal=no
 dual_parked=no
+dual_tagged=no
 cleanup() {
   local code=$?
   set +e
+  if [[ "$dual_tagged" == yes && "$code" != 0 ]]; then
+    # If terminal authority is ambiguous, never stop the service, detach a
+    # connector, delete scope, or offer Labwc as ordinary fallback. Keep its
+    # original owner while the external disposable VM watchdog terminates.
+    if [[ -f "$base/user/render.log" && ! -L "$base/user/render.log" ]]; then cat "$base/user/render.log"; fi
+    printf '%s\n' 'MELANIA_QEMU_DM_TAGGED_EXTERNAL_DISPOSAL_REQUIRED=true'
+    return "$code"
+  fi
   systemctl stop "$session_unit" >/dev/null 2>&1
   [[ -z "$forced_second" ]] || printf "%s\n" detect > "$forced_second"
   if [[ "$code" != 0 ]]; then
@@ -150,6 +159,23 @@ if [[ -e "$payload/login-dual-profile" || -L "$payload/login-dual-profile" ]]; t
     dual_terminal=yes
     dual_parked=yes
   fi
+  tagged_profile="$payload/login-terminal-tagged-operation-profile"
+  if [[ -e "$tagged_profile" || -L "$tagged_profile" ]]; then
+    [[ "$dual_terminal" == no && ! -e "$payload/login-dual-prepare-profile" && ! -L "$payload/login-dual-prepare-profile" &&
+       -f "$tagged_profile" && ! -L "$tagged_profile" &&
+       "$(stat -c '%u:%a:%s' "$tagged_profile")" == 0:444:36 &&
+       "$(cat "$tagged_profile")" == greetd-terminal-tagged-operation-v1 &&
+       "$(findmnt -no FSTYPE,OPTIONS --target "$tagged_profile")" =~ ^iso9660[[:space:]]ro(,|$) &&
+       -f "$payload/login-terminal-root-supervisor.py" &&
+       -f "$payload/login-terminal-root-witness.py" ]] || die invalid_terminal_tagged_profile
+    terminal_initial_card="$(cat /sys/class/drm/card0/dev)"
+    terminal_initial_primary="$(readlink -f "$first")"
+    terminal_initial_modes="$(cat "$first/modes")"
+    [[ -n "$terminal_initial_modes" && "$terminal_initial_card" =~ ^[0-9]+:[0-9]+$ ]] ||
+      die terminal_initial_primary_not_pinned
+    dual_terminal=yes
+    dual_tagged=yes
+  fi
   forced_second="$second/status"
   printf '%s\n' on > "$forced_second"
   [[ "$(cat "$second/status")" == connected && "$(cat "$second/enabled")" == disabled ]] ||
@@ -197,6 +223,7 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
     if [[ "$dual_terminal" == yes ]]; then
       parked_option=()
       [[ "$dual_parked" == no ]] || parked_option+=(--parked-readonly)
+      [[ "$dual_tagged" == no ]] || parked_option+=(--tagged-operation)
       /usr/bin/python3 "$payload/login-terminal-root-supervisor.py" "${parked_option[@]}" "$uid" "$old_id" "$cgroup" ||
         die terminal_runtime_not_independently_retired
     else
@@ -310,6 +337,9 @@ if [[ "$workload" == startup-refusal ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true'
 elif [[ "$dual_terminal" == yes ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_GREETD_TERMINAL_THEN_LABWC_PASS=true'
+  if [[ "$dual_tagged" == yes ]]; then
+    printf '%s\n' 'MELANIA_QEMU_DM_GREETD_TAGGED_THEN_LABWC_PASS=true'
+  fi
 elif [[ "$dual_admission" == yes ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_GREETD_DUAL_THEN_LABWC_PASS=true'
 elif [[ "$workload" == runtime-incomplete ]]; then

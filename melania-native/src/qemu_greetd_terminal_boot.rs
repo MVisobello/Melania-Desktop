@@ -278,6 +278,78 @@ mod isolated {
         joined.map_err(Into::into)
     }
 
+    const TAGGED_PROFILE:&str="/mnt/melania-native-package/login-terminal-tagged-operation-profile";
+    const TAGGED_PROFILE_BYTES:&[u8]=b"greetd-terminal-tagged-operation-v1\n";
+
+    fn run_tagged(owner:OwnedSeatCard,path:&Path,ticket:PresentationToken,id:&str,
+        session:&LibSeatSession,events:&mut calloop::EventLoop<'_,(NativeGpuWatch,bool)>,
+        life:&mut (NativeGpuWatch,bool))->Result<(),Box<dyn Error>>{
+        use crate::seat_drm_lease::terminal_quarantine::TerminalSeatOwner;
+        use melania_native::native_gbm_scanout::{open_disposable_tagged_observer,
+            run_qemu_multi_shm_worker_tagged,QemuMultiShmStartup};
+        let mut holder=TerminalSeatOwner::hold_before_auth(owner);
+        let deadline=Instant::now()+Duration::from_secs(25);
+        let (observer,lifecycle,generation)=open_disposable_tagged_observer(id,deadline)?;
+        let owner=holder.held().ok_or("missing original tagged diagnostic owner")?;
+        let fd=owner.duplicate_live_fd()?;
+        let identity_fd=owner.duplicate_live_fd()?;
+        let identity=owner.identity();
+        let card_path=path.to_owned();
+        let worker_session=id.to_owned();
+        let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
+        dispatch_terminal_lifecycle(events,life,Duration::ZERO,session,Some(&observer))?;
+        let worker=std::thread::Builder::new().name("melania-kms-tagged-operation".into()).spawn(move||{
+            let card=DrmDeviceFd::new(DeviceFd::from(fd));
+            run_qemu_multi_shm_worker_tagged(card,ready_tx,&worker_session,deadline,ticket,lifecycle,||
+                melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                    &card_path,&identity_fd,Some(identity)).map(|_|())).map_err(|e|e.to_string())
+        })?;
+        let mut saw_ready=false;
+        while !worker.is_finished() {
+            if Instant::now()>=deadline {return Err("tagged bridge transaction deadline".into());}
+            dispatch_terminal_lifecycle(events,life,Duration::from_millis(15),session,Some(&observer))?;
+            if !session.is_active() || life.1 || life.0.revoked() {
+                return Err("tagged bridge lease revoked".into());
+            }
+            if !saw_ready {
+                match ready_rx.try_recv() {
+                    Ok(QemuMultiShmStartup::ParkedReadbackOnly(boot))=>{
+                        let (topology,timings)=read_vt_route_any(holder.held().ok_or("missing tagged seat")?)?;
+                        if !boot.matches_current(&topology,&timings) {
+                            return Err("tagged live output scope not independently retained".into());
+                        }
+                        println!("MELANIA_NATIVE_QEMU_GREETD_TERMINAL_BOOT_HELD_NO_WAYLAND=true");
+                        std::io::stdout().flush()?;
+                        saw_ready=true;
+                    },
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>{},
+                    _=>return Err("tagged no-listener independent worker proof unavailable".into()),
+                }
+            } else if let Some(reader)=generation()? {
+                holder.bind_root_generation(reader)?;
+            }
+        }
+        dispatch_terminal_lifecycle(events,life,Duration::ZERO,session,Some(&observer))?;
+        if !saw_ready || !session.is_active() || life.1 || life.0.revoked(){
+            return Err("tagged diagnostic cannot certify historical original console".into());
+        }
+        if let Some(reader)=generation()? {holder.bind_root_generation(reader)?;}
+        match holder.close_after_verified_history(worker) {
+            std::ops::ControlFlow::Continue(Ok(()))=>Ok(()),
+            _=>Err("tagged original console or controlled libseat close not verified".into()),
+        }
+    }
+
+    fn quarantine_tagged_guest(events:&mut calloop::EventLoop<'_,(NativeGpuWatch,bool)>,
+        life:&mut (NativeGpuWatch,bool),session:&LibSeatSession)->!{
+        // Intentionally no normal fallback, renderer calls, safety-token
+        // rewrites, or self-exit. Dispose of the isolated VM externally.
+        loop {
+            let _=dispatch_terminal_lifecycle(events,life,Duration::from_millis(50),session,None);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub(super) fn run() -> Result<(), Box<dyn Error>> {
         let vars = std::env::vars_os().collect::<Vec<_>>();
         let names = vars
@@ -289,9 +361,11 @@ mod isolated {
         let id = std::env::var("XDG_SESSION_ID")?;
         let parked_profile=root_record(PARKED_PROFILE,64,true)?;
         let boot_profile=root_record(FIXTURE,64,true)?;
-        let parked=match (parked_profile.as_deref(),boot_profile.as_deref()) {
-            (Some(PARKED_PROFILE_BYTES),None)=>true,
-            (None,Some(b"greetd-terminal-boot-only\n"))=>false,
+        let tagged_profile=root_record(TAGGED_PROFILE,64,true)?;
+        let (parked,tagged)=match (parked_profile.as_deref(),boot_profile.as_deref(),tagged_profile.as_deref()) {
+            (Some(PARKED_PROFILE_BYTES),None,None)=>(true,false),
+            (None,Some(b"greetd-terminal-boot-only\n"),None)=>(false,false),
+            (None,None,Some(TAGGED_PROFILE_BYTES))=>(false,true),
             _=>return Err("requires precisely one immutable terminal profile".into()),
         };
         // SAFETY: this reads the current effective UID, with no side effect.
@@ -363,6 +437,18 @@ mod isolated {
             .ok_or("missing initial terminal epoch")?;
         let mut owner = OwnedSeatCard::acquire(&mut session, &selected, None)?;
         let original = read_vt_route(&owner)?;
+        if tagged {
+            if let Err(e)=run_tagged(owner,&selected,ticket,&id,&session,&mut events,&mut life) {
+                println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_QUARANTINED=true");
+                eprintln!("tagged diagnostic contained: {e}");
+                let _=std::io::stdout().flush();
+                quarantine_tagged_guest(&mut events,&mut life,&session);
+            }
+            println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_ORIGINAL_CONSOLE_RELEASED=true");
+            println!("MELANIA_NATIVE_QEMU_GREETD_TERMINAL_ORIGINAL_CONSOLE_RELEASED=true");
+            println!("NATIVE_SESSION_READY=false");
+            return Ok(());
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let retirement = QemuSleepRestoreProof {
             original: original.clone(),

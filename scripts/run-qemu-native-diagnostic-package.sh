@@ -13,6 +13,12 @@ login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 admission=no
 dual_admission=no
 dual_terminal=no
+dual_tagged=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-terminal-tagged-operation ]]; then
+  dual_terminal=yes
+  dual_tagged=yes
+  login_load=greetd-dual-admission
+fi
 dual_parked=no
 if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-terminal-parked-readonly ]]; then
   dual_terminal=yes
@@ -122,7 +128,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
         chmod 0444 payload/login-dual-profile
         files+=(login-dual-profile)
         if [[ "$dual_terminal" == yes ]]; then
-          if [[ "$dual_parked" == yes ]]; then
+          if [[ "$dual_tagged" == yes ]]; then
+            printf '%s\n' greetd-terminal-tagged-operation-v1 > payload/login-terminal-tagged-operation-profile
+            chmod 0444 payload/login-terminal-tagged-operation-profile
+            files+=(login-terminal-tagged-operation-profile)
+          elif [[ "$dual_parked" == yes ]]; then
             printf '%s\n' greetd-terminal-parked-readonly-v1 > payload/login-terminal-parked-profile
             chmod 0444 payload/login-terminal-parked-profile
             install -m 0444 "$root/scripts/qemu-native-terminal-parked-plan.py" payload/login-terminal-parked-plan.py
@@ -231,6 +241,35 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
                   first==handoff && first==last && parts[1]==pin_id && pin_id==gone_id && gone_id==console_id &&
                   pin<held && held<stop && stop<reaped && reaped<gone && gone<console && console<labwc) }
     ' "$normalized" || die 'Wrong terminal root process/retirement proof order'
+    if [[ "$dual_tagged" == yes ]]; then
+      ! grep -Eq '^MELANIA_NATIVE_QEMU_GREETD_TAGGED_QUARANTINED=true$|^MELANIA_NATIVE_QEMU_GREETD_PARKED_READBACK_AND_RETURN_DENIED=' "$normalized" ||
+        die 'Tagged terminal attempted a read-only or quarantined path'
+      awk '
+        /^MELANIA_QEMU_DM_TERMINAL_TAGGED_ROOT_START=/ { a=NR; ac++; start=$0; sub(/^.*START=/,"",start) }
+        /^MELANIA_QEMU_DM_TERMINAL_TAGGED_ROOT_RETURN=/ { b=NR; bc++; turn=$0; sub(/^.*RETURN=/,"",turn) }
+        /^MELANIA_QEMU_DM_TERMINAL_TAGGED_ROOT_RETIRE=/ { c=NR; cc++; retire=$0; sub(/^.*RETIRE=/,"",retire) }
+        /^MELANIA_QEMU_DM_TERMINAL_ROOT_PROCESS_REAPED=/ { reaped=NR; pr=$0; sub(/^.*REAPED=/,"",pr) }
+        /^MELANIA_NATIVE_QEMU_GREETD_TAGGED_OWNED_SPARES_BLACK=2$/ { spares=NR; sc++ }
+        /^MELANIA_NATIVE_QEMU_GREETD_TAGGED_FORWARD_CRTCS=/ { cf=NR; fc++; fs=$0; sub(/^.*CRTCS=/,"",fs) }
+        /^MELANIA_NATIVE_QEMU_GREETD_TAGGED_RETURN_CRTCS=/ { cr=NR; rc++; cs=$0; sub(/^.*CRTCS=/,"",cs) }
+        /^MELANIA_NATIVE_QEMU_GREETD_TAGGED_FORWARD_HELD=/ { f=NR; fh++; forward=$0; sub(/^.*HELD=/,"",forward) }
+        /^MELANIA_NATIVE_QEMU_GREETD_TAGGED_RETURNED_BOOT=/ { g=NR; gh++; returned=$0; sub(/^.*BOOT=/,"",returned) }
+        /^MELANIA_NATIVE_QEMU_GREETD_TAGGED_ORIGINAL_CONSOLE_RELEASED=true$/ { close_at=NR; cl++ }
+        /^MELANIA_QEMU_DM_GREETD_TERMINAL_THEN_LABWC_PASS=true$/ { stock=NR }
+        /^MELANIA_QEMU_DM_GREETD_TAGGED_THEN_LABWC_PASS=true$/ { complete=NR; cp++ }
+        END {
+          ns=split(start,st," "); nt=split(turn,tr," "); nh=split(fs,h," ");
+          x=st[4]; sub(/^cookie=/,"",x); y=tr[5]; sub(/^returned=/,"",y);
+          exit !(ac==1 && bc==1 && cc==1 && fc==1 && rc==1 && fh==1 && gh==1 && cl==1 && cp==1 && sc==1 &&
+            a<b && b<c && c<reaped && spares<cf && cf<f && f<cr && cr<g && g<close_at && stock<complete &&
+            ns==4 && nt==5 && nh==2 && h[1]!=h[2] && h[1] ~ /^[0-9a-f]+$/ && h[2] ~ /^[0-9a-f]+$/ &&
+            h[1] !~ /^0+$/ && h[2] !~ /^0+$/ && fs==cs && start==forward && turn==retire && turn==returned &&
+            st[1]==tr[1] && st[2]==tr[2] && st[3]==tr[3] && pr==st[1] " " st[2] &&
+            length(x)==16 && length(y)==16 && x ~ /^[a-f0-9]+$/ && y ~ /^[a-f0-9]+$/ &&
+            x!=y && tr[4]=="forward=" x)
+        }
+      ' "$normalized" || die 'Missing strict tagged forward/return and same-console cold retirement evidence'
+    fi
     if [[ "$dual_parked" == yes ]]; then
       awk '
         /^MELANIA_QEMU_DM_TERMINAL_PARKED_START_ISSUED=/ { a=NR; ac++; start=$0; sub(/^.*ISSUED=/,"",start) }

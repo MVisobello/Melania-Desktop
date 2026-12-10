@@ -4458,3 +4458,11 @@ pub fn qemu_sleep_capture_barrier(expected:u8,stage:&str)->Result<(),Box<dyn Err
 pub use multi_worker::run_qemu_multi_shm_worker_parked_readonly;
 #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
 pub use crate::terminal_parked_mailbox::{open_disposable_read_only_lease,ParkedLeaseObserver,ParkedWorkerLease};
+
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+pub use crate::terminal_teardown_hold::TerminalHistoricalRestore;
+
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+pub use multi_worker::run_qemu_multi_shm_worker_tagged;
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+pub use crate::terminal_parked_mailbox::open_disposable_tagged_observer;

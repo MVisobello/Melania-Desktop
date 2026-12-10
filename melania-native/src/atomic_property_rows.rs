@@ -5,7 +5,7 @@ use std::collections::{btree_map::Entry, BTreeMap};
 
 pub(crate) type RowKey = (RawResourceHandle, RawResourceHandle);
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct AtomicPropertyRows(BTreeMap<RowKey, u64>);
 
 #[derive(Debug, PartialEq, Eq)]
