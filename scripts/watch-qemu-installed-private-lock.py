@@ -31,6 +31,8 @@ def optical_phase(data, evidence):
         line=line.removesuffix(b"\r")
         if (ready:=READY.fullmatch(line)) is not None and ready.groups()==evidence:
             capture_ready=True
+        if line.startswith(b"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_WORKER_CONSUMED="):
+            continue
         if not line.startswith(b"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_"):
             continue
         match=OPTICAL.fullmatch(line)
@@ -46,6 +48,19 @@ def optical_phase(data, evidence):
         raise ValueError("mismatched or misordered optical echo acceptance")
     return nonce, len(stamps)==2
 
+
+
+def worker_consumed(data,evidence,nonce):
+    prefix=b"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_WORKER_CONSUMED="
+    lines=[line.removesuffix(b"\r") for line in data.split(b"\n")[:-1]]
+    markers=[line for line in lines if line.startswith(prefix)]
+    if not markers: return False
+    session,pid,reader,cookie=evidence
+    exact=prefix+session+b" pid="+pid+b" reader="+reader+b" cookie="+cookie+b" nonce="+nonce
+    accepted=exact.replace(b"_WORKER_CONSUMED=",b"_ECHO_ACCEPTED=",1)
+    if markers!=[exact] or accepted not in lines or lines.index(accepted)>=lines.index(exact):
+        raise ValueError("foreign, duplicate or unsequenced optical worker consumption")
+    return True
 
 
 def exact_marker(data):
@@ -157,9 +172,9 @@ def run(serial,qmp,report,command,optical_echo=None):
                 data=serial_bytes(serial)
                 if child.poll() is not None or exact_marker(data)!=evidence:
                     raise ValueError("live wire vanished while waiting for optical echo")
-                if optical_phase(data,evidence)==(nonce,True): break
+                if optical_phase(data,evidence)==(nonce,True) and worker_consumed(data,evidence,nonce): break
                 time.sleep(.025)
-            else: raise ValueError("optical echo was not accepted live")
+            else: raise ValueError("optical echo was not accepted and consumed by the live worker")
             for head,dims in enumerate(DIMS):
                 if time.monotonic()>=capture_deadline:
                     raise ValueError("post-echo optical receipt expired")
@@ -170,16 +185,19 @@ def run(serial,qmp,report,command,optical_echo=None):
                 hashes[path.name]=verify_black(path,dims)
             data=serial_bytes(serial)
             if (time.monotonic()>=capture_deadline or child.poll() is not None or
-                    exact_marker(data)!=evidence or optical_phase(data,evidence)!=(nonce,True)):
+                    exact_marker(data)!=evidence or optical_phase(data,evidence)!=(nonce,True) or
+                    not worker_consumed(data,evidence,nonce)):
                 raise ValueError("post-echo live lock proof no longer current")
         monitor.command("quit")
         if child.wait(timeout=8)!=0 or exact_marker(serial_bytes(serial))!=evidence:
             raise ValueError("isolated QEMU termination/evidence not verified")
         receipt={"scope":[part.decode("ascii") for part in evidence],"ppm_sha256":hashes,"qmp_exit":0}
         if optical_echo is not None:
-            if optical_phase(serial_bytes(serial),evidence)!=(nonce,True):
+            data=serial_bytes(serial)
+            if optical_phase(data,evidence)!=(nonce,True) or not worker_consumed(data,evidence,nonce):
                 raise ValueError("optical phase changed before VM exit")
             receipt["same_run_optical_echo"]=nonce.decode("ascii")
+            receipt["same_run_worker_witness"]=True
         (report/"private-wire-optical-receipt.json").write_text(json.dumps(receipt,sort_keys=True)+"\n")
         return 0
     finally:

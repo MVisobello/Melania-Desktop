@@ -268,6 +268,7 @@ pub(crate) fn drive_parked_tagged(
         // console. Disposable host termination is the only finish path.
         let wire_ack_at=Instant::now();
         let mut verified_hold=false;
+        let mut consumed_optical=None;
         while held.backend.live()==Some(reader) {
             root.check_wire_held()?;
             wire.verify_still_locked()?;
@@ -278,6 +279,32 @@ pub(crate) fn drive_parked_tagged(
                 println!("MELANIA_NATIVE_QEMU_GREETD_PRIVATE_WIRE_LIVE_BLACK_HELD=true");
                 std::io::stdout().flush()?;
                 verified_hold=true;
+            }
+            if root.waits_for_optical_witness() {
+                let current=root.read_current_optical_witness(reader,forward)?;
+                match (&consumed_optical,current) {
+                    (None,Some(nonce)) if verified_hold => {
+                        // This second actual current KMS proof is strictly
+                        // after the exact authenticated root record read.
+                        let proof=held.prove_installed_opaque_lock(request)
+                            .map_err(|e|format!("optics witness lost held black: {e:?}"))?;
+                        if proof.scope()!=(reader,forward) {
+                            return Err("optics witness does not match actual held black".into());
+                        }
+                        wire.verify_still_locked()?;
+                        if root.read_current_optical_witness(reader,forward)?.as_deref()!=Some(&nonce) ||
+                            Instant::now()>=proof.deadline() {
+                            return Err("optics witness changed or expired during current scanout verification".into());
+                        }
+                        println!("MELANIA_NATIVE_QEMU_GREETD_PRIVATE_WIRE_OPTICAL_WITNESS_CONSUMED={session} pid={pid} reader={reader:016x} cookie={forward:016x} nonce={nonce}");
+                        std::io::stdout().flush()?;
+                        consumed_optical=Some(nonce);
+                    },
+                    (None,Some(_))=>return Err("optics witness before independent held interval".into()),
+                    (Some(expected),Some(ref actual)) if expected==actual=>{},
+                    (None,None)=>{},
+                    _=>return Err("private optical witness changed or disappeared after consumption".into()),
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }

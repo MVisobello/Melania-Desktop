@@ -19,6 +19,7 @@ ID=b"17 pid=123 reader=0000000000000001 cookie=0000000000000002 nonce="
 NONCE=b"a"*64
 CHALLENGE=b"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_CHALLENGE="+ID+NONCE+b"\n"
 ACCEPTED=b"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_ECHO_ACCEPTED="+ID+NONCE+b"\n"
+CONSUMED=ACCEPTED.replace(b"_ECHO_ACCEPTED=",b"_WORKER_CONSUMED=",1)
 
 
 class OpticalEcho(unittest.TestCase):
@@ -61,6 +62,39 @@ class OpticalEcho(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 watch.optical_phase(READY+bad,EVIDENCE)
 
+    def test_root_witness_writes_once_and_never_uses_stale_start(self):
+        from types import SimpleNamespace
+        root=base.root
+        pin=SimpleNamespace(session="17",uid=1001,pid=123,primary_node="/dev/dri/card0")
+        with tempfile.TemporaryDirectory() as loc, mock.patch.object(root,"root_regular",return_value=True):
+            loc=Path(loc)
+            start=loc/root.TAGGED_START
+            start.write_bytes(root.tagged_payload(pin,1,2))
+            with self.assertRaises(ValueError):
+                root.publish_optical_witness(loc,pin,1,2,NONCE.decode(),current_pin=lambda:None)
+            with self.assertRaises(ValueError):
+                root.publish_optical_witness(loc,pin,1,3,NONCE.decode(),current_pin=lambda:pin)
+            dst=loc/root.OPTICAL_WITNESS
+            self.assertFalse(dst.exists())
+            root.publish_optical_witness(loc,pin,1,2,NONCE.decode(),current_pin=lambda:pin)
+            exact=b"wire-optical-witness-v1 17 123 1001 card0 0000000000000001 0000000000000002 "+NONCE+b"\n"
+            self.assertEqual(dst.read_bytes(),exact)
+            self.assertEqual(dst.stat().st_mode&0o777,0o444)
+            with self.assertRaises(FileExistsError):
+                root.publish_optical_witness(loc,pin,1,2,"c"*64,current_pin=lambda:pin)
+            self.assertEqual(dst.read_bytes(),exact)
+            self.assertFalse((loc/(root.OPTICAL_WITNESS+".pending")).exists())
+            self.assertFalse((loc/root.TAGGED_RETURN).exists())
+            self.assertFalse((loc/root.TAGGED_RETIRE).exists())
+
+    def test_worker_consumption_requires_same_root_order_and_tuple(self):
+        self.assertFalse(watch.worker_consumed(READY+CHALLENGE+ACCEPTED,EVIDENCE,NONCE))
+        self.assertTrue(watch.worker_consumed(READY+CHALLENGE+ACCEPTED+CONSUMED,EVIDENCE,NONCE))
+        for bad in [CONSUMED+ACCEPTED,ACCEPTED+CONSUMED+CONSUMED,
+                ACCEPTED+CONSUMED.replace(b"123",b"999")]:
+            with self.assertRaises(ValueError):
+                watch.worker_consumed(READY+CHALLENGE+bad,EVIDENCE,NONCE)
+
     def run_watcher(self, corrupt):
         with tempfile.TemporaryDirectory() as work:
             root=Path(work)
@@ -86,7 +120,7 @@ class OpticalEcho(unittest.TestCase):
                 self.assertEqual(path,root/"echo")
                 self.assertEqual(nonce,NONCE)
                 events.append("echo")
-                serial.write_bytes(READY+CHALLENGE+ACCEPTED)
+                serial.write_bytes(READY+CHALLENGE+ACCEPTED+CONSUMED)
             with mock.patch.object(watch.subprocess,"Popen",return_value=proc), \
                     mock.patch.object(watch.os,"killpg"), \
                     mock.patch.object(watch,"Qmp",return_value=mock.Mock(command=command)), \

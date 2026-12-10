@@ -197,6 +197,47 @@ def publish_tagged_phase(base,phase,pin,reader,forward,returning=None,*,current_
         temp.unlink()
 
 
+OPTICAL_WITNESS="greetd-terminal-wire-optics-consumed-witness"
+
+def publish_optical_witness(base,pin,reader,cookie,nonce,*,current_pin):
+    if (re.fullmatch(r"[a-f0-9]{64}",nonce) is None or nonce=="0"*64 or current_pin()!=pin or
+            any(os.path.lexists(base/name) for name in (TAGGED_RETURN,TAGGED_RETIRE,
+                "greetd-terminal-stop","greetd-terminal-parked-stop"))):
+        raise ValueError("private optical witness no longer has current root scope")
+    start=base/TAGGED_START
+    earlier=tagged_payload(pin,reader,cookie)
+    if not root_regular(start,mode=0o444) or start.stat().st_size!=len(earlier) or start.read_bytes()!=earlier:
+        raise ValueError("optical witness does not match exclusive current root start")
+    exact=earlier.removesuffix(b"\n").replace(b"tagged-start-v1 ",b"wire-optical-witness-v1 ",1)+b" "+nonce.encode()+b"\n"
+    pending=base/(OPTICAL_WITNESS+".pending")
+    fd=os.open(pending,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o444)
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            os.fchmod(stream.fileno(),0o444)
+            stream.write(exact)
+        if current_pin()!=pin: raise ValueError("private optics pin changed before publication")
+        os.link(pending,base/OPTICAL_WITNESS,follow_symlinks=False)
+    finally:
+        pending.unlink()
+
+
+def optical_worker_consumed(path,uid,conf):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        m=os.fstat(stream.fileno())
+        if not stat.S_ISREG(m.st_mode) or m.st_uid!=uid or m.st_mode&0o022:
+            raise ValueError("unexpected optical worker witness source")
+        data=stream.read(65537)
+    if len(data)>65536: raise ValueError("oversized optical worker witness")
+    prefix=b"MELANIA_NATIVE_QEMU_GREETD_PRIVATE_WIRE_OPTICAL_WITNESS_CONSUMED="
+    lines=data.split(b"\n")[:-1]
+    matches=[line for line in lines if line.startswith(prefix)]
+    if not matches: return False
+    if matches!=[prefix+conf.encode("ascii")]:
+        raise ValueError("foreign or duplicate optical worker witness")
+    return True
+
+
 def tagged_forward_nomination(path,uid,pin,reader,forward,returned=None):
     # Marker is *only* a notification to begin a second independent root
     # audit. It never proves a real kernel event or allows fallback/cleanup.
@@ -366,6 +407,8 @@ def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False,optic
                             def emit_accepted(s2,p2):
                                 if (s2,p2)!=(s,p) or confirm_root()!=pin or not still_held() or time.monotonic()>=min(deadline,wait):
                                     raise ValueError("private optical echo outlived root scope")
+                                publish_optical_witness(BASE,pin,reader,forward,challenge.decode("ascii"),
+                                    current_pin=confirm_root)
                                 print(f"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_ECHO_ACCEPTED={conf}",flush=True)
                             # Recheck real logind identity and proc/card/no-listener
                             # on the same live pidfd; the old child line alone is
@@ -375,6 +418,13 @@ def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False,optic
                                 verify_session=verify_session,publish=emit_accepted)
                         finally:
                             os.close(fd)
+                        while time.monotonic()<min(wait,deadline) and confirm_root()==pin and still_held():
+                            if optical_worker_consumed(BASE/"user/render.log",uid,conf):
+                                print(f"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_WORKER_CONSUMED={conf}",flush=True)
+                                break
+                            time.sleep(.025)
+                        else:
+                            raise ValueError("live worker did not consume current private optical witness")
                     while alive() and time.monotonic()<wait:
                         if not still_held(): raise ValueError("private wire hold missing during optical verification")
                         time.sleep(.025)

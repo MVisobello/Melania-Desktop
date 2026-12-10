@@ -10,6 +10,9 @@ const PROFILE:&str="login-terminal-tagged-operation-profile";
 const PROFILE_BYTES:&[u8]=b"greetd-terminal-tagged-operation-v1\n";
 const WIRE_PROFILE:&str="login-terminal-private-lock-wire-profile";
 const WIRE_PROFILE_BYTES:&[u8]=b"greetd-terminal-private-lock-wire-v1\n";
+const OPTICAL_PROFILE:&str="login-private-wire-optical-echo-profile";
+const OPTICAL_PROFILE_BYTES:&[u8]=b"greetd-private-wire-optical-echo-v1\n";
+const OPTICAL:&str="greetd-terminal-wire-optics-consumed-witness";
 const BASE:&str="/run/melania-native-login";
 const START:&str="greetd-terminal-tagged-start";
 const RETURN:&str="greetd-terminal-tagged-return";
@@ -36,6 +39,7 @@ pub(crate) struct TaggedRecords {
     uid:u32,
     deadline:Instant,
     private_wire:bool,
+    optical_witness:bool,
 }
 
 fn trusted_record(parent:&str,name:&str,immutable:bool)->Result<Option<Vec<u8>>,String> {
@@ -81,9 +85,14 @@ impl TaggedRecords {
             None=>false, Some(WIRE_PROFILE_BYTES)=>true,
             _=>return Err("unexpected private lock wire immutable scope".into()),
         };
-        let this=Self{session:session.into(),pid,uid,deadline,private_wire};
+        let optical_witness=match trusted_record(ISO,OPTICAL_PROFILE,true)?.as_deref(){
+            None=>false, Some(OPTICAL_PROFILE_BYTES) if private_wire=>true,
+            _=>return Err("unexpected private optics immutable scope".into()),
+        };
+        let this=Self{session:session.into(),pid,uid,deadline,private_wire,optical_witness};
         this.ensure_scope()?;
-        if trusted_record(BASE,START,false)?.is_some() || trusted_record(BASE,RETURN,false)?.is_some() || trusted_record(BASE,RETIRE,false)?.is_some() {
+        if trusted_record(BASE,START,false)?.is_some() || trusted_record(BASE,RETURN,false)?.is_some() || trusted_record(BASE,RETIRE,false)?.is_some() ||
+            trusted_record(BASE,OPTICAL,false)?.is_some() {
             return Err("stale root phase file existed before nomination".into());
         }
         Ok(this)
@@ -103,6 +112,11 @@ impl TaggedRecords {
         if wire.as_deref()!=(if self.private_wire {Some(WIRE_PROFILE_BYTES)} else {None}) {
             return Err("immutable private wire scope changed".into());
         }
+        if trusted_record(ISO,OPTICAL_PROFILE,true)?.as_deref()!=
+            (if self.optical_witness {Some(OPTICAL_PROFILE_BYTES)} else {None}) ||
+            (!self.optical_witness && trusted_record(BASE,OPTICAL,false)?.is_some()) {
+            return Err("immutable optics witness scope changed or unexpected root witness".into());
+        }
         for file in WRONG_PROFILES {
             if trusted_record(ISO,file,true)?.is_some() {return Err("mixed-tagged profiles forbidden".into());}
         }
@@ -119,6 +133,37 @@ impl TaggedRecords {
             return Err("private lock wire cannot admit return or retirement".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn waits_for_optical_witness(&self)->bool { self.optical_witness }
+
+    fn parse_wire_optics<'a>(&self,bytes:&'a [u8],reader:NonZeroU64,cookie:NonZeroU64)
+        ->Result<&'a str,String>{
+        let cols=self.fields(bytes,"wire-optical-witness-v1",8)?;
+        let nonce=cols[7];
+        if hex(cols[5])?!=reader || hex(cols[6])?!=cookie || reader==cookie ||
+            nonce.len()!=64 || nonce.bytes().all(|b|b==b'0') ||
+            !nonce.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("optical witness does not match exact live paired route".into());
+        }
+        Ok(nonce)
+    }
+
+    /// Does not mint an authentication permit. The held worker consumes this
+    /// sealed root witness only once after revalidating its actual KMS fronts.
+    pub(crate) fn read_current_optical_witness(&self,reader:NonZeroU64,cookie:NonZeroU64)
+        ->Result<Option<String>,String>{
+        self.check_wire_held()?;
+        if !self.optical_witness { return Err("optics witness not enabled".into()); }
+        let start=trusted_record(BASE,START,false)?.ok_or("lost root start before optical witness")?;
+        let original=self.parse_start(&start)?;
+        if original.reader!=reader || original.cookie!=cookie {
+            return Err("root start no longer matches held optical pair".into());
+        }
+        let result=trusted_record(BASE,OPTICAL,false)?.as_deref()
+            .map(|value|self.parse_wire_optics(value,reader,cookie).map(str::to_owned)).transpose()?;
+        self.check_wire_held()?;
+        Ok(result)
     }
 
     fn fields<'a>(&self,bytes:&'a [u8],phase:&str,count:usize)->Result<Vec<&'a str>,String> {
@@ -218,7 +263,7 @@ fn hex(field:&str)->Result<NonZeroU64,String> {
 #[cfg(test)]
 #[test]
 fn profiles_never_exchange_ordinary_stop_or_static_return_for_a_pass() {
-    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now(),private_wire:false};
+    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now(),private_wire:false,optical_witness:false};
     let forward=b"tagged-start-v1 s3 27 1001 card0 0000000000000001 0000000000000002\n";
     let good=b"tagged-return-v1 s3 27 1001 card0 0000000000000001 0000000000000002 0000000000000003\n";
     let start=scope.parse_start(forward).unwrap();
@@ -240,11 +285,29 @@ fn profiles_never_exchange_ordinary_stop_or_static_return_for_a_pass() {
 #[cfg(test)]
 #[test]
 fn terminal_retirement_requires_third_distinct_phase_and_both_kernel_cookies() {
-    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now(),private_wire:false};
+    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now(),private_wire:false,optical_witness:false};
     let id=|n|NonZeroU64::new(n).unwrap();
     let valid=b"tagged-retire-v1 s3 27 1001 card0 0000000000000001 0000000000000002 0000000000000003\n";
     assert!(scope.parse_retirement(valid,id(1),id(2),id(3)).is_ok());
     assert!(scope.parse_retirement(valid,id(1),id(2),id(4)).is_err());
     let return_not_cleanup=b"tagged-return-v1 s3 27 1001 card0 0000000000000001 0000000000000002 0000000000000003\n";
     assert!(scope.parse_retirement(return_not_cleanup,id(1),id(2),id(3)).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn optical_witness_is_distinct_and_exact_for_current_pair(){
+    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now(),
+        private_wire:true,optical_witness:true};
+    let reader=NonZeroU64::MIN;
+    let cookie=NonZeroU64::new(2).unwrap();
+    let nonce="abcd".repeat(16);
+    let valid=format!("wire-optical-witness-v1 s3 27 1001 card0 0000000000000001 0000000000000002 {nonce}\n");
+    assert_eq!(scope.parse_wire_optics(valid.as_bytes(),reader,cookie).unwrap(),nonce);
+    for bad in [valid.replace("s3 27","s3 28"),valid.replace("1001","1002"),valid.replace("card0","card1"),
+        valid.replace("0000000000000002","0000000000000003"),valid.replace(&nonce,&"0".repeat(64)),
+        valid.replace(&nonce,&nonce.to_uppercase()),valid.replace("witness","return"),
+        format!("{valid}trailing"),valid.trim_end().to_owned()]{
+        assert!(scope.parse_wire_optics(bad.as_bytes(),reader,cookie).is_err());
+    }
 }
