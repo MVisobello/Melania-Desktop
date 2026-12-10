@@ -19,13 +19,62 @@ pub(crate) struct RefreshConfirmation {
     verified: Instant,
     deadline: Option<Instant>,
     decision: Option<RefreshDecision>,
+    submitted: bool,
+    restore_publication: Option<(NonZeroU64, Instant, Instant)>,
 }
 
 impl RefreshConfirmation {
     pub(crate) fn new(scope: SelectedRefreshEventScope, cookie: NonZeroU64, verified: Instant) -> Option<Self> {
         (scope.leg == SelectedRefreshLeg::Apply && cookie.get() >> 63 == 1).then_some(Self {
-            scope, cookie, verified, deadline: None, decision: None,
+            scope, cookie, verified, deadline: None, decision: None, submitted: false, restore_publication: None,
         })
+    }
+
+    pub(crate) fn scope(&self) -> SelectedRefreshEventScope {
+        self.scope
+    }
+
+    /// A frame boundary can settle each decision only once. The caller
+    /// still owns publication/recovery after a verified reverse write.
+    pub(crate) fn reverse_verified(&mut self, cookie: NonZeroU64, verified: Instant) -> bool {
+        if self.submitted || self.decision != Some(RefreshDecision::Restore)
+            || cookie == self.cookie || cookie.get() >> 63 != 1 {
+            return false;
+        }
+        let Some(deadline) = verified.checked_add(MAX_PUBLICATION_DELAY) else { return false; };
+        self.restore_publication = Some((cookie, verified, deadline));
+        self.submitted = true;
+        true
+    }
+
+    pub(crate) fn can_publish_restore(
+        &self, active: Option<(ModePreviewEpoch, MultiOutputScanoutEpoch)>,
+        cookie: NonZeroU64, now: Instant,
+    ) -> bool {
+        self.current(active) && self.decision == Some(RefreshDecision::Restore) &&
+            self.restore_publication.is_some_and(|(expected, verified, deadline)|
+                expected == cookie && now < deadline && now >= verified)
+    }
+
+    pub(crate) fn restore_published(&mut self) {
+        self.restore_publication = None;
+    }
+
+    pub(crate) fn keep_verified(&mut self) {
+        debug_assert_eq!(self.decision, Some(RefreshDecision::Keep));
+        self.submitted = true;
+    }
+
+    /// The renderer arms this deadline itself. Waiting for another UI
+    /// request would leave an unattended expired preview on screen.
+    pub(crate) fn next_wake(&self) -> Option<Instant> {
+        if self.decision == Some(RefreshDecision::Reprobe) {
+            return None;
+        }
+        if self.decision.is_some() {
+            return self.restore_publication.map(|(_, _, deadline)| deadline);
+        }
+        self.deadline.or_else(|| self.verified.checked_add(MAX_PUBLICATION_DELAY))
     }
 
     fn current(&self, active: Option<(ModePreviewEpoch, MultiOutputScanoutEpoch)>) -> bool {
@@ -50,7 +99,8 @@ impl RefreshConfirmation {
     pub(crate) fn advance(
         &mut self, active: Option<(ModePreviewEpoch, MultiOutputScanoutEpoch)>, now: Instant,
     ) -> Option<RefreshDecision> {
-        if !self.current(active) {
+        if !self.current(active) ||
+            self.restore_publication.is_some_and(|(_, _, deadline)| now >= deadline) {
             self.decision = Some(RefreshDecision::Reprobe);
         } else if self.decision.is_none() &&
             self.deadline.map_or_else(
@@ -60,14 +110,15 @@ impl RefreshConfirmation {
         {
             self.decision = Some(RefreshDecision::Restore);
         }
-        self.decision
+        self.decision.filter(|decision| !self.submitted || *decision == RefreshDecision::Reprobe)
     }
 
     pub(crate) fn request(
         &mut self, active: Option<(ModePreviewEpoch, MultiOutputScanoutEpoch)>,
         request: ModeCommand, now: Instant,
     ) -> ModeReply {
-        if self.advance(active, now).is_some() {
+        self.advance(active, now);
+        if self.decision.is_some() {
             return match request { ModeCommand::Status => ModeReply::Idle, _ => ModeReply::Rejected };
         }
         let Some(deadline) = self.deadline else {
@@ -111,15 +162,18 @@ mod tests {
         let (mut owner, live, now) = fixture();
         let active = Some(live);
         assert_eq!(owner.request(active, ModeCommand::Status, now), ModeReply::Pending);
+        assert_eq!(owner.next_wake(), Some(now + MAX_PUBLICATION_DELAY));
         assert_eq!(owner.request(active, ModeCommand::Keep(9), now), ModeReply::Rejected);
         assert!(!owner.published(active, NonZeroU64::new(1).unwrap(), now));
         assert!(owner.published(active, owner.cookie, now));
+        assert_eq!(owner.next_wake(), Some(now + MODE_CONFIRMATION_WINDOW));
         assert!(!owner.published(active, owner.cookie, now + Duration::from_secs(10)));
         assert_eq!(owner.request(active, ModeCommand::Status, now + Duration::from_secs(49)),
             ModeReply::Preview { generation: 9, remaining_ms: 1000 });
         assert_eq!(owner.request(active, ModeCommand::Keep(9), now + MODE_CONFIRMATION_WINDOW),
             ModeReply::Rejected);
         assert_eq!(owner.advance(active, now + MODE_CONFIRMATION_WINDOW), Some(RefreshDecision::Restore));
+        assert_eq!(owner.next_wake(), None);
     }
 
     #[test]
@@ -144,5 +198,17 @@ mod tests {
         assert_eq!(owner.request(Some(live), ModeCommand::Revert(9), now), ModeReply::Accepted);
         assert_eq!(owner.advance(Some(live), now), Some(RefreshDecision::Restore));
         assert_eq!(owner.request(Some(live), ModeCommand::Keep(9), now), ModeReply::Rejected);
+        let restore = NonZeroU64::new((1 << 63) | 3).unwrap();
+        assert!(!owner.reverse_verified(owner.cookie, now));
+        assert!(owner.reverse_verified(restore, now));
+        assert!(!owner.reverse_verified(restore, now));
+        assert_eq!(owner.advance(Some(live), now), None);
+        assert!(owner.can_publish_restore(Some(live), restore, now));
+        assert!(!owner.can_publish_restore(Some(live), owner.cookie, now));
+        assert!(!owner.can_publish_restore(None, restore, now));
+        assert_eq!(owner.request(Some(live), ModeCommand::Status, now), ModeReply::Idle);
+        assert_eq!(owner.next_wake(), Some(now + MAX_PUBLICATION_DELAY));
+        assert_eq!(owner.advance(Some(live), now + MAX_PUBLICATION_DELAY), Some(RefreshDecision::Reprobe));
+        assert!(!owner.can_publish_restore(Some(live), restore, now + MAX_PUBLICATION_DELAY));
     }
 }

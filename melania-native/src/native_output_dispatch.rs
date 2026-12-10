@@ -527,7 +527,19 @@ impl MultiOutputScanoutEpoch {
 /// authorize a DRM commit and cannot be carried across an acquisition.
 pub struct PreparedSelectedRefresh {
     epoch:MultiOutputScanoutEpoch,
+    operation:Option<crate::native_selected_refresh_event::SelectedRefreshEventScope>,
     scanout:crate::native_output_topology::SelectedRefreshPlan<drm::control::Mode>,
+}
+
+/// The same renderer keeps submitting ordinary frames between Apply
+/// and a decision. A restore receipt still needs shell publication before
+/// the outer transaction relinquishes its recovery responsibility.
+#[allow(dead_code)]
+pub(crate) enum SelectedRefreshSettlement {
+    Pending,
+    Kept,
+    Restored(crate::native_atomic_output_test::native_selected_refresh_write::WrittenSelectedRefresh),
+    Reprobe,
 }
 
 /// Independent real DRM page flips, one per output, on one borrowed card.
@@ -737,7 +749,7 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         let timings=self.outputs.iter().map(|output|output.timing).collect::<Vec<_>>();
         let scanout=SelectedRefreshPlan::from_observation(
             &routes,&timings,connector,candidate,|mode|crate::outputs::exact_mode_key(&mode))?;
-        Ok(PreparedSelectedRefresh{epoch:self.epoch,scanout})
+        Ok(PreparedSelectedRefresh{epoch:self.epoch,operation:None,scanout})
     }
 
     /// Recover the frozen observation only for this presenter's live epoch.
@@ -1144,7 +1156,7 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
             self.presentation_epoch() != Some(scope.scanout) || current()? != Some(scope) {
             return Err("display selection has no current apply scope".into());
         }
-        let prepared = self.prepare_catalog_selected_refresh(catalog, choice, scope.preview, || {
+        let mut prepared = self.prepare_catalog_selected_refresh(catalog, choice, scope.preview, || {
             Ok(current()?.filter(|live| *live == scope).map(|live| live.preview))
         })?;
         let receipt = self.write_prepared_selected_refresh_leg(
@@ -1153,7 +1165,131 @@ impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
         let confirmation = crate::native_refresh_confirmation::RefreshConfirmation::new(
             scope, receipt.cookie, receipt.verified,
         ).ok_or("selected refresh completion was not eligible for publication")?;
+        prepared.operation = Some(scope);
         Ok((prepared, receipt, confirmation))
+    }
+
+    /// Pump the compositor-owned decision at a frame boundary; neither a
+    /// GTK button nor a timer can write on a stale seat. Dirty/in-flight
+    /// output stays with the ordinary producer until its normal receipt.
+    /// The caller must stop requesting new work once a decision is queued,
+    /// drain the admitted frame and independently re-publish Restore.
+    #[allow(dead_code)]
+    pub(crate) fn settle_catalog_selected_refresh(
+        &mut self,
+        prepared: &PreparedSelectedRefresh,
+        confirmation: &mut crate::native_refresh_confirmation::RefreshConfirmation,
+        attempted: &std::sync::atomic::AtomicBool,
+        owner_uncertainty: &std::sync::atomic::AtomicBool,
+        now: std::time::Instant,
+        mut current: impl FnMut() -> Result<Option<crate::native_mode_preview::ModePreviewEpoch>, String>,
+    ) -> Result<SelectedRefreshSettlement, String> {
+        use crate::native_refresh_confirmation::RefreshDecision;
+        use crate::native_selected_refresh_event::SelectedRefreshLeg;
+        use std::{os::fd::AsFd, sync::atomic::Ordering};
+        let scope = confirmation.scope();
+        let same_scanout = self.presentation_epoch() == Some(scope.scanout)
+            && prepared.epoch == scope.scanout && prepared.operation == Some(scope);
+        let active = current()?.filter(|_| same_scanout).map(|preview| (preview, scope.scanout));
+        let Some(decision) = confirmation.advance(active, now) else {
+            return Ok(SelectedRefreshSettlement::Pending);
+        };
+        if decision == RefreshDecision::Reprobe {
+            // Never restore using a withdrawn connector or DRM master.
+            self.revoke();
+            return Ok(SelectedRefreshSettlement::Reprobe);
+        }
+        if attempted.load(Ordering::Acquire) || !owner_uncertainty.load(Ordering::Acquire) {
+            return Err("display decision has no unsettled live transaction".into());
+        }
+        if !self.ready_for_selected_refresh() {
+            return Ok(SelectedRefreshSettlement::Pending);
+        }
+        if decision == RefreshDecision::Restore {
+            let reverse = crate::native_selected_refresh_event::SelectedRefreshEventScope {
+                leg: SelectedRefreshLeg::Restore, ..scope
+            };
+            let receipt = self.write_prepared_selected_refresh_leg(
+                prepared, reverse, attempted, owner_uncertainty, || {
+                    Ok(current()?.filter(|epoch| *epoch == scope.preview).map(|_| reverse))
+                },
+            )?;
+            if !confirmation.reverse_verified(receipt.cookie, receipt.verified) {
+                self.revoke();
+                return Err("restored refresh could not arm its exact publication witness".into());
+            }
+            return Ok(SelectedRefreshSettlement::Restored(receipt));
+        }
+
+        let verified: Result<(), String> = (|| {
+            use crate::native_output_topology::inspect_stable_active_outputs_with_timings;
+            crate::native_drm_master::verify_drm_master(self.card.as_fd())
+                .map_err(|error| error.to_string())?;
+            if !self.verify_quiescent_topology()? {
+                return Err("cannot keep a preview with a pending presentation".into());
+            }
+            let (live, timings) = inspect_stable_active_outputs_with_timings(self.card)?;
+            let fronts = self.outputs.iter().map(|o| (o.route.connector, o.front)).collect::<Vec<_>>();
+            prepared.scanout.rebase_candidate_fronts(&live, &timings, &fronts)?;
+            if current()? != Some(scope.preview) {
+                return Err("keep lost its selected refresh topology".into());
+            }
+            Ok(())
+        })();
+        if verified.is_err() {
+            self.revoke();
+        }
+        verified?;
+        owner_uncertainty.store(false, Ordering::Release);
+        confirmation.keep_verified();
+        Ok(SelectedRefreshSettlement::Kept)
+    }
+
+    /// Complete a reverse only after the shell verified publication of
+    /// that very receipt. The mode and all current fronts must still be
+    /// owned; delayed or foreign notices never clear console recovery.
+    #[allow(dead_code)]
+    pub(crate) fn finish_catalog_refresh_restore(
+        &mut self,
+        prepared: &PreparedSelectedRefresh,
+        confirmation: &mut crate::native_refresh_confirmation::RefreshConfirmation,
+        receipt: &crate::native_atomic_output_test::native_selected_refresh_write::WrittenSelectedRefresh,
+        published_cookie: std::num::NonZeroU64,
+        owner_uncertainty: &std::sync::atomic::AtomicBool,
+        mut current: impl FnMut() -> Result<Option<crate::native_mode_preview::ModePreviewEpoch>, String>,
+    ) -> Result<bool, String> {
+        use std::{os::fd::AsFd, sync::atomic::Ordering, time::Instant};
+        let scope = confirmation.scope();
+        let original = prepared.scanout.original();
+        let active = |preview| (preview, scope.scanout);
+        if self.presentation_epoch() != Some(scope.scanout) || prepared.operation != Some(scope) ||
+            !owner_uncertainty.load(Ordering::Acquire) || published_cookie != receipt.cookie ||
+            receipt.crtc != original.crtc ||
+            !confirmation.can_publish_restore(current()?.map(active), published_cookie, Instant::now())
+        {
+            return Err("restored display publication is not on the active transaction".into());
+        }
+        if !self.ready_for_selected_refresh() {
+            return Ok(false);
+        }
+        let checked: Result<(), String> = (|| {
+            crate::native_drm_master::verify_drm_master(self.card.as_fd())
+                .map_err(|error| error.to_string())?;
+            if !self.verify_quiescent_topology()? ||
+                !self.outputs.iter().any(|o| o.timing == original) ||
+                crate::native_atomic_output_test::get_property(self.card, receipt.crtc, b"MODE_ID")
+                    .map_err(|e| e.to_string())?.1 != receipt.mode_blob ||
+                !confirmation.can_publish_restore(current()?.map(active), published_cookie, Instant::now())
+            {
+                return Err("verified restored output no longer matches its publication".into());
+            }
+            Ok(())
+        })();
+        if checked.is_err() { self.revoke(); }
+        checked?;
+        confirmation.restore_published();
+        owner_uncertainty.store(false, Ordering::Release);
+        Ok(true)
     }
 
     /// Hand off a Settings choice directly to the live presenter. A
