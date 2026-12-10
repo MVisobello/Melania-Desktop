@@ -689,7 +689,7 @@ impl TerminalProtectedBridge {
                     .try_send(worker).map_err(|_|std::io::Error::other("protected keyboard worker lost arm"))?;
                 use std::io::Write;
                 let scope=current.port.auth_scope;
-                println!("{}",protected_armed_record(scope.reader,scope.cookie));
+                println!("{}",protected_armed_record(scope.reader.get(),scope.cookie.get()));
                 std::io::stdout().flush()?;
                 self.current=Some(current);
             },
