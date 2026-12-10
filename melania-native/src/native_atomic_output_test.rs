@@ -93,6 +93,59 @@ pub fn test_proposed_modes(
     Ok(test_targets(card,targets,desired,Commit::TestOnly,guard)?.0)
 }
 
+/// Ask DRM about the selected same-extent mode on the current owned fronts.
+/// Unlike the general trial-buffer preflight, this changes only the selected
+/// CRTC's MODE_ID property in TEST_ONLY. No KMS mutation or lease authority
+/// follows from success. The caller must own the epoch and idle event queue.
+pub(crate) fn test_selected_refresh(
+    card:&DrmDeviceFd,
+    plan:&native_output_topology::SelectedRefreshPlan<Mode>,
+    mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let candidate=plan.candidate();
+    let (topology,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    plan.verify_baseline(&topology,&timings)?;
+    let route=topology.active.iter().find(|r|r.crtc==candidate.crtc)
+        .ok_or("selected refresh CRTC vanished before TEST_ONLY")?;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let connector_info=card.get_connector(route.connector,false)?;
+    let label=crate::outputs::exact_mode_key(&candidate.mode)
+        .ok_or("selected candidate has no exact timing label")?;
+    let mut offers=connector_info.modes().iter().filter(|mode|
+        crate::outputs::exact_mode_key(mode)==Some(label));
+    if connector_info.state()!=connector::State::Connected ||
+        offers.next()!=Some(&candidate.mode) || offers.next().is_some() {
+        return Err("selected refresh is no longer uniquely advertised".into());
+    }
+    let (key, current)=get_property(card,candidate.crtc,b"MODE_ID")?;
+    let info=card.get_property(key)?;
+    if current==0 || !info.mutable() || info.value_type()!=property::ValueType::Blob ||
+        get_property(card,candidate.crtc,b"ACTIVE")?.1!=1 {
+        return Err("selected CRTC no longer has an active mode".into());
+    }
+    let mut blobs=TrialModeBlobs{card,ids:Vec::new()};
+    let blob=blobs.create(&candidate.mode)?;
+    let mut request=AtomicModeReq::new();
+    request.add_raw_property(candidate.crtc.into(),key,blob);
+    let (topology,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    plan.verify_baseline(&topology,&timings)?;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let tested=card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,request);
+    // Inspect even on kernel refusal; never conflate refusal with confirmed
+    // preservation of both the selected and the spectator outputs.
+    let (topology,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    plan.verify_baseline(&topology,&timings)?;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    blobs.close()?;
+    tested?;
+    Ok(())
+}
+
 /// Used only by libseat/udev-gated disposable QEMU transactions.
 /// TEST_ONLY and the commit share the same request and owned
 /// mode blob. The event proves presentation only after live readback.
