@@ -1,0 +1,124 @@
+name: Melania original native and XWayland clients across one S3
+on:
+  push:
+    branches:
+      - 'probe/s3/original-native-and-x11/r1'
+    paths:
+      - '.github/workflows/qemu-native-joint-s3.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  gtk-guest-payload:
+    # Preserve the already verified Forky TCG CPU (AVX2 disabled). The
+    # Ubuntu 26.04 C startup objects require an incompatible newer ISA.
+    runs-on: ubuntu-24.04
+    # Only host dependency installation and payload compilation use this budget.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the exact GTK/X11 payload for the guest CPU
+        run: |
+          set -euxo pipefail
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libx11-dev xvfb xauth xdotool x11-apps imagemagick
+          mkdir -p guest-payload
+          cc -O2 -Wall -Wextra -Werror -std=c11 -DMELANIA_QEMU_X11_SLEEP_TEST \
+            scripts/melania-qemu-clipboard-gtk.c -o guest-payload/melania-qemu-x11-sleep-gtk \
+            $(pkg-config --cflags --libs gtk4 x11)
+          git rev-parse HEAD > guest-payload/checkout-sha.txt
+          readelf -n guest-payload/melania-qemu-x11-sleep-gtk | tee guest-payload/elf-notes.txt
+          ! grep -Eq 'x86-64-v[34]' guest-payload/elf-notes.txt
+          (cd guest-payload && sha256sum melania-qemu-x11-sleep-gtk checkout-sha.txt elf-notes.txt > SHA256SUMS)
+      - name: Validate normal GTK build and test-only original round-trip in Xvfb
+        run: |
+          set -euxo pipefail
+          mkdir -p x11-xvfb-evidence
+          cc -O2 -Wall -Wextra -Werror -std=c11 scripts/melania-qemu-clipboard-gtk.c \
+            -o /tmp/melania-gtk-normal $(pkg-config --cflags --libs gtk4)
+          xvfb-run -a bash scripts/test-qemu-x11-sleep-gtk-xvfb.sh \
+            /tmp/melania-gtk-normal "$PWD/guest-payload/melania-qemu-x11-sleep-gtk" \
+            "$PWD/x11-xvfb-evidence" 2>&1 | tee x11-xvfb-evidence/xvfb.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isolated-x11-xvfb-fixture
+          path: x11-xvfb-evidence/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isolated-x11-gtk-guest-payload
+          path: guest-payload/
+          if-no-files-found: error
+  protected-original-client-s3:
+    needs: gtk-guest-payload
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: isolated-x11-gtk-guest-payload
+          path: gtk-guest-payload/
+      - name: Build exact compositor and verify both original-client payloads
+        run: |
+          set -euxo pipefail
+          mkdir -p reports/x11-sleep-continuity target/debug
+          git rev-parse HEAD | tee reports/x11-sleep-continuity/checkout-sha.txt
+          git rev-parse 'HEAD^{tree}' > reports/x11-sleep-continuity/source-tree.txt
+          test "$(git rev-parse HEAD^1)" = '6fe720ceb9ae850e7a92e016d115d42e6ca2bd72'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 'b9fcfe99c72fcb5932821e7de3fff669caf0e402'
+          sudo apt-get -o Acquire::http::No-Cache=true update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-utils ovmf-generic cloud-image-utils genisoimage curl
+          bash -n scripts/run-qemu-native-sleep-evidence.sh
+          python3 -m unittest discover -s tests -p test_qemu_native_sleep.py
+          python3 -m unittest discover -s tests -p test_qemu_merged_sleep_capture.py
+          python3 -m unittest discover -s tests -p test_qemu_x11_sleep_continuity.py
+          python3 -m unittest discover -s tests -p test_qemu_s3_dmabuf_before_after.py
+          test -f Cargo.lock || cargo generate-lockfile
+          sha256sum Cargo.lock | tee reports/x11-sleep-continuity/cargo-lock.sha256
+          cargo test --locked -p melania-native --lib native_system_sleep::tests
+          cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-two-windows
+          sha256sum -c reports/x11-sleep-continuity/cargo-lock.sha256
+          (cd gtk-guest-payload && sha256sum -c --strict SHA256SUMS)
+          cmp reports/x11-sleep-continuity/checkout-sha.txt gtk-guest-payload/checkout-sha.txt
+          install -m 0555 gtk-guest-payload/melania-qemu-x11-sleep-gtk target/debug/melania-qemu-x11-sleep-gtk
+          cp gtk-guest-payload/{SHA256SUMS,elf-notes.txt} reports/x11-sleep-continuity/
+      - name: Prove both original clients around one hardware S3 in the guest
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/x11-sleep-continuity
+          MELANIA_QEMU_SLEEP_SOURCE: bridge
+          MELANIA_QEMU_SLEEP_IMAGE: forky
+          MELANIA_QEMU_SLEEP_AUTH: retained-dual-redraw
+          MELANIA_QEMU_SLEEP_FRESH_IMPORT: enabled
+          MELANIA_QEMU_SLEEP_CLIENT_PROTOCOL: enabled
+          MELANIA_QEMU_SLEEP_PRE_DMA: enabled
+          MELANIA_QEMU_SLEEP_JOINT_ORIGINAL_CLIENTS: enabled
+          MELANIA_QEMU_SLEEP_X11_IDENTITY: enabled
+          MELANIA_QEMU_SLEEP_X11_REPLAY: redraw
+        run: bash scripts/run-qemu-native-sleep-evidence.sh
+      - name: Reverify archived evidence against the exact built checkout
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-qemu-s3-dmabuf-before-after.py --joint reports/x11-sleep-continuity
+          cmp <(git rev-parse HEAD) reports/x11-sleep-continuity/checkout-sha.txt
+          (cd reports/x11-sleep-continuity && sha256sum *.ppm > scanouts.sha256)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-joint-s3-original-clients
+          path: reports/x11-sleep-continuity/
+          if-no-files-found: warn

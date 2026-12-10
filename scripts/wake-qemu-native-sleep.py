@@ -479,15 +479,46 @@ def require_x11_fresh_right(previous: bytes, current: bytes) -> None:
             raise ValueError(f"fresh X11 right pixels or surrounding background differ at row {y}")
 
 
+def require_joint_native_left_ppm(data: bytes, rgb: tuple[int, int, int],
+                                  previous: bytes | None = None) -> None:
+    """Check the complete original 360x224 native window on the 1280x800 left head."""
+    header = b"P6\n1280 800\n255\n"
+    if not data.startswith(header) or len(data) != len(header) + 1280 * 800 * 3:
+        raise ValueError("joint native capture lost the exact left scanout geometry")
+    if previous is not None and (not previous.startswith(header) or len(previous) != len(data)):
+        raise ValueError("joint native capture lost the original left framebuffer")
+    for y in range(800):
+        row = len(header) + 3 * 1280 * y
+        end = row + 1280 * 3
+        if not 120 <= y < 344:
+            if previous is not None and data[row:end] != previous[row:end]:
+                raise ValueError("joint redraw changed a left pixel outside the native window")
+            continue
+        lo, hi = row + 160 * 3, row + 520 * 3
+        if previous is not None and (data[row:lo] != previous[row:lo] or data[hi:end] != previous[hi:end]):
+            raise ValueError("joint redraw changed the surrounding left desktop")
+        if any(abs(data[n] - rgb[(n - lo) % 3]) > 4 for n in range(lo, hi)):
+            raise ValueError("joint redraw did not fill its original native window")
+
+
 def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: Path,
                            *, second: Path | None = None, replay: bool = False,
                            unchanged_left: Path | None = None,
                            x11_presleep: bool = False,
                            x11_reference: tuple[Path, Path] | None = None,
                            x11_unchanged_right: Path | None = None,
-                           pre_dma: bool = False, wait_seconds: float = 16) -> None:
-    redraw = unchanged_left is not None
+                           pre_dma: bool = False, wait_seconds: float = 16,
+                           joint_pre_dma: bool = False,
+                           joint_post_reference: tuple[Path, Path] | None = None) -> None:
+    joint_post = joint_post_reference is not None
+    redraw = unchanged_left is not None or joint_post
     x11_fresh = x11_unchanged_right is not None
+    if joint_pre_dma and (not pre_dma or joint_post):
+        raise ValueError("joint pre-S3 sample must use the exact pre-DMA stage")
+    if joint_post and (not replay or pre_dma or x11_fresh or x11_presleep or x11_reference is not None or
+                       unchanged_left is not None or second is None or
+                       len({*joint_post_reference,output,second}) != 4):
+        raise ValueError("joint post-S3 capture must preserve both independent X11-redraw references")
     if pre_dma and (not replay or redraw or second is None or
             x11_presleep or x11_reference is not None or x11_fresh):
         raise ValueError("pre-S3 DMA-BUF capture must use only the independent two-head replay fixture")
@@ -548,6 +579,16 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
                             raise ValueError("X11 redraw disturbed the unaffected left scanout")
                     else:
                         require_x11_fresh_right(x11_unchanged_right.read_bytes(), data)
+                elif joint_pre_dma:
+                    if index == 0:
+                        require_joint_native_left_ppm(data, (222,143,45))
+                    else:
+                        require_x11_original_ppm(data, index)
+                elif joint_post:
+                    if index == 0:
+                        require_joint_native_left_ppm(data, (211,93,167), joint_post_reference[0].read_bytes())
+                    elif data != joint_post_reference[1].read_bytes():
+                        raise ValueError("native DMA-BUF redraw changed the already verified X11 scanout")
                 elif replay:
                     require_dual_replay_ppm(data, index, redraw=redraw, pre_dma=pre_dma)
                     if redraw and index == 0 and data != unchanged_left.read_bytes():
@@ -577,6 +618,8 @@ def capture_protected_crtc(qmp_path: Path, serial: Path, barrier: Path, output: 
         print("MELANIA_QEMU_X11_PRESLEEP_QMP_CAPTURE_CONFIRMED=true", flush=True)
     elif x11_fresh:
         print("MELANIA_QEMU_X11_FRESH_RIGHT_AND_UNCHANGED_LEFT=true", flush=True)
+    elif joint_post:
+        print("MELANIA_QEMU_JOINT_S3_NATIVE_LEFT_AND_X11_RIGHT_VERIFIED=true", flush=True)
     elif replay:
         if x11_reference is not None:
             print("MELANIA_QEMU_X11_RETAINED_PIXELS_BOTH_HEADS_UNCHANGED=true", flush=True)
@@ -605,6 +648,7 @@ def main() -> None:
     parser.add_argument("--require-dual-x11-replay", action="store_true")
     parser.add_argument("--require-dual-x11-redraw", action="store_true")
     parser.add_argument("--require-pre-dma", action="store_true")
+    parser.add_argument("--require-joint-native-x11", action="store_true")
     parser.add_argument("--require-input", action="store_true")
     parser.add_argument("--screen-socket", type=Path)
     parser.add_argument("--screen-report", type=Path)
@@ -629,7 +673,9 @@ def main() -> None:
                                               args.require_dual_replay == args.require_dual_x11_replay and
                                               not args.require_dual_input and not args.require_dual_redraw):
         parser.error("X11 identity/replay requires a protected dual-PAM guest without input")
-    if args.require_pre_dma and not args.require_dual_redraw:
+    if args.require_joint_native_x11 and not (args.require_dual_x11_redraw and args.require_pre_dma):
+        parser.error("joint S3 requires the original X11 F9 and native pre-S3 DMA-BUF checks")
+    if args.require_pre_dma and not (args.require_dual_redraw or args.require_joint_native_x11):
         parser.error("pre-S3 DMA-BUF belongs only to the scoped dual redraw")
     needs_screens = args.require_bridge or args.require_dual_retained
     if ((args.screen_socket is not None) != needs_screens or
@@ -655,6 +701,14 @@ def main() -> None:
         return value["status"]
 
     x11_reference = None
+    if args.require_joint_native_x11:
+        report = args.screen_report.resolve()
+        # The native buffer is briefly visible, then backed by its
+        # retained SHM so the full original image can be replayed.
+        capture_protected_crtc(args.qmp,args.serial,args.screen_socket,
+                               report / "pre-dma-0.ppm",second=report / "pre-dma-1.ppm",
+                               replay=True,pre_dma=True,joint_pre_dma=True,
+                               wait_seconds=max(0.1,deadline-time.monotonic()))
     if args.require_dual_x11_replay:
         report = args.screen_report.resolve()
         x11_reference = (report / "x11-presleep-0.ppm", report / "x11-presleep-1.ppm")
@@ -663,7 +717,9 @@ def main() -> None:
                                wait_seconds=max(0.1, deadline-time.monotonic()))
     # Wait for the guest's opt-in and for the hypervisor to observe
     # actual hardware suspend. Never substitute QMP stop/cont for that.
-    saw_pre_dma = False
+    saw_pre_dma = args.require_joint_native_x11
+    if saw_pre_dma and (report / "pre-dma-1.ppm").read_bytes() != x11_reference[1].read_bytes():
+        raise ValueError("pre-S3 native DMA-BUF disturbed the exact X11 right front")
     while time.monotonic() < deadline:
         lines = args.serial.read_text(errors="replace").splitlines()
         if any(line.startswith(("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=", "MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT="))
@@ -724,6 +780,11 @@ def main() -> None:
                                report / "x11-redraw-wake-0.ppm", second=report / "x11-redraw-wake-1.ppm",
                                replay=True, unchanged_left=report / "dual-scene-wake-0.ppm",
                                x11_unchanged_right=report / "dual-scene-wake-1.ppm")
+    if args.require_joint_native_x11:
+        capture_protected_crtc(args.qmp,args.serial,args.screen_socket,
+                               report / "dual-redraw-wake-0.ppm",second=report / "dual-redraw-wake-1.ppm",
+                               replay=True,joint_post_reference=(report / "x11-redraw-wake-0.ppm",
+                                                                 report / "x11-redraw-wake-1.ppm"))
     if args.require_dual_redraw:
         report = args.screen_report.resolve()
         capture_protected_crtc(args.qmp, args.serial, args.screen_socket,

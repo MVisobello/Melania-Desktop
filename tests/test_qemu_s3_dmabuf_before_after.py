@@ -39,6 +39,29 @@ class BeforeAfterProof(unittest.TestCase):
     def test_valid_proof_accepts_recycled_wire_buffer_id(self):
         PROOF.verify_logs(self.serial, self.qmp)
 
+    def test_joint_proof_pins_native_left_after_original_x11_redraw(self):
+        rows=[line.replace("connector=49 crtc=48 old_fb=60 fb=59",
+                            "connector=36 crtc=35 old_fb=52 fb=51") for line in self.serial]
+        wake=next(i for i,line in enumerate(rows) if "NATIVE_S3_PROTOCOL_FRESH_EXPORTED" in line)
+        rows[wake:wake]=[
+            "MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=1 connector=36 crtc=35 old_fb=51 fb=52",
+            "MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=2 connector=49 crtc=48 old_fb=59 fb=60",
+            "MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true protocol_callback=false",
+        ]
+        rows+=["MELANIA_QEMU_JOINT_ORIGINAL_NATIVE_AND_X11_CLIENTS_VERIFIED=true"]
+        qmp=self.qmp[:-1]+["MELANIA_QEMU_X11_FRESH_RIGHT_AND_UNCHANGED_LEFT=true",
+                           "MELANIA_QEMU_JOINT_S3_NATIVE_LEFT_AND_X11_RIGHT_VERIFIED=true"]
+        PROOF.verify_logs(rows,qmp,joint=True)
+        for before,after in [
+            ("connector=36 crtc=35 old_fb=52 fb=51","connector=49 crtc=48 old_fb=60 fb=59"),
+            ("MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true","MELANIA_NATIVE_X11_FRESH_KMS_FRAME=false"),
+            ("MELANIA_QEMU_JOINT_ORIGINAL_NATIVE_AND_X11_CLIENTS_VERIFIED=true","wrong"),
+        ]:
+            with self.subTest(before=before),self.assertRaises(ValueError):
+                PROOF.verify_logs([line.replace(before,after) for line in rows],qmp,joint=True)
+        with self.assertRaises(ValueError):
+            PROOF.verify_logs(rows,self.qmp,joint=True)
+
     def test_pre_ack_before_capture_is_not_presentation(self):
         a = self.index("NATIVE_S3_PRE_DMA_ACK")
         b = self.index("NATIVE_SLEEP_PRE_DMA_QMP_CAPTURE_CONFIRMED")

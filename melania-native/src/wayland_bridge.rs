@@ -205,6 +205,7 @@ mod qemu_s3_scoped_peer;
 // A one-use protocol probe. This slot is never the ordinary DMA-BUF
 // epoch. Only the exact retained right surface can attach to this local presenter.
 struct QemuS3DmaProtocol {
+    slot:u64,
     peer:qemu_s3_scoped_peer::RetainedPeer,
     role:WlSurface,
     old:DmabufGlobal,
@@ -327,6 +328,7 @@ struct BridgeState {
     vt_pending_shm:Option<(WlSurface,wl_buffer::WlBuffer)>,
     compositor: CompositorState,
     qemu_x11_sleep_identity:bool,
+    qemu_combined_sleep_clients:bool,
     qemu_x11_sleep_replay:bool,
     qemu_x11_sleep_painted:bool,
     native_xwayland_shell:Option<smithay::wayland::xwayland_shell::XWaylandShellState>,
@@ -1204,6 +1206,7 @@ impl BridgeState {
                 scope.pre_buffer.as_ref()==Some(&completed.resource));
             if let Some(scope)=scoped_pre {
                 if !is_gpu_client || scope.role!=completed.key || self.continuous_frame_count!=3 ||
+                    self.known_window_surfaces.get(scope.slot)!=Some(&scope.role) ||
                     self.frame_callback_count!=2 || !is_live || newer_gpu_update ||
                     !completed.notify_frame || !completed.resource.is_alive() ||
                     self.native_presentation_guard.ticket(self.lifecycle.seat_active())!=scope.pre_epoch {
@@ -7992,9 +7995,20 @@ fn qemu_s3_start_old_protocol_global(
         state.client_dmabuf_renderer.is_some() {
         return Err("scoped sleep protocol must be separate from ordinary DMA-BUF".into());
     }
-    let (_,role)=vt_live_shm_roles(state,2,true)?.into_iter().find(|(slot,_)|*slot==2)
-        .ok_or("scoped sleep protocol requires the original right role")?;
-    let peer=qemu_s3_scoped_peer::RetainedPeer::pin(&role).ok_or("right role lost its exact Wayland peer")?;
+    let combined=state.qemu_combined_sleep_clients;
+    let slot=if combined {1}else{2};
+    let mapped=retained_sleep_or_vt_roles(state,2,true,combined)?;
+    let role=mapped.iter().find(|(id,_)|*id==slot).map(|(_,role)|role.clone())
+        .ok_or("scoped sleep protocol requires the original native Wayland role")?;
+    if combined {
+        let x11=mapped.iter().find(|(id,_)|*id==2).map(|(_,role)|role)
+            .ok_or("combined S3 requires its independent X11 window")?;
+        if pre_import.is_none() || qemu_x11_sleep_identity::mapped_role(state,2,x11).is_none() ||
+            role.client().zip(x11.client()).is_none_or(|(a,b)|a.id()==b.id()) {
+            return Err("combined S3 did not pin distinct native and X11 original clients".into());
+        }
+    }
+    let peer=qemu_s3_scoped_peer::RetainedPeer::pin(&role).ok_or("native role lost its exact Wayland peer")?;
     let old=state.dmabuf.create_global_with_filter::<BridgeState,_>(
         &state.display_handle,qemu_s3_scoped_peer::fixture_formats(),peer.filter());
     println!("MELANIA_NATIVE_S3_PROTOCOL_OLD_EXPORTED surface={}",role.id().protocol_id());
@@ -8003,7 +8017,7 @@ fn qemu_s3_start_old_protocol_global(
             .ok_or("pre-S3 GPU scope requires the live original seat")?)
     } else {None};
     state.qemu_s3_dma_protocol=Some(QemuS3DmaProtocol{
-        peer,role,old,fresh:None,renderer:pre_import,imported:None,pending:None,
+        slot,peer,role,old,fresh:None,renderer:pre_import,imported:None,pending:None,
         pre_epoch,pre_buffer:None,pre_presented:false,presented:false,old_failed:false,returned:false,failed:false,
     });
     Ok(())
@@ -8017,7 +8031,7 @@ fn qemu_s3_probe_fresh_protocol(
     let ready=|state:&BridgeState| eligible() && !state.gpu_watch.revoked() &&
         !state.lifecycle.seat_active() && state.native_presentation_guard.permanently_revoked() &&
         state.client_dmabuf_global.is_none() && state.client_dmabuf_renderer.is_none() &&
-        vt_live_shm_roles(state,2,true).is_ok_and(|roles|roles==retained);
+        retained_sleep_or_vt_roles(state,2,true,state.qemu_combined_sleep_clients).is_ok_and(|roles|roles==retained);
     if !ready(state) || state.qemu_wake_frame.is_some() || state.explicit_syncobj.is_some() {
         return Err("fresh protocol scope requires protected replay on the exact retained roles".into());
     }
@@ -8031,8 +8045,9 @@ fn qemu_s3_probe_fresh_protocol(
     }
     let scope=state.qemu_s3_dma_protocol.as_mut().ok_or("pre-sleep exact peer scope missing")?;
     if &scope.role!=role || !role.client().is_some_and(|client|scope.peer.accepts_commit(&client,role)) ||
+        !retained.iter().any(|(slot,surface)|*slot==scope.slot && surface==role) ||
         scope.fresh.is_some() || scope.failed {
-        return Err("scoped protocol right surface/peer differs from pre-sleep".into());
+        return Err("scoped native Wayland surface/peer differs from pre-sleep".into());
     }
     let fresh=state.dmabuf.create_global_with_filter::<BridgeState,_>(
         &state.display_handle,formats,scope.peer.filter());
@@ -8057,8 +8072,8 @@ fn qemu_s3_probe_fresh_protocol(
                 }
                 let buffer=buffer.clone();
                 let dmabuf=dmabuf.clone();
-                let slot=retained.iter().find(|(slot,surface)|*slot==2 && surface==role)
-                    .map(|(slot,_)|*slot).ok_or("scoped DMA-BUF lost retained right slot")?;
+                let slot=retained.iter().find(|(slot,surface)|*slot==current.slot && surface==role)
+                    .map(|(slot,_)|*slot).ok_or("scoped DMA-BUF lost its retained native Wayland slot")?;
                 redraw(slot,melania_native::native_gbm_scanout::QemuWakeImage::Dmabuf(dmabuf),
                     &mut ||wait_for_qemu_wake_capture(b'T',"DUAL_REDRAW_1"))?;
                 if !ready(state) || !buffer.is_alive() || !callback.is_alive() {
@@ -8099,7 +8114,7 @@ fn qemu_s3_probe_fresh_protocol(
 /// ordinary input and frames remain suspended after wake; only a separate
 /// fresh, protected scanout may run.
 fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
-    let stable_frames=if state.qemu_x11_sleep_identity {
+    let stable_frames=if state.qemu_x11_sleep_identity && !state.qemu_combined_sleep_clients {
         state.qemu_s3_dma_protocol.is_none() && state.continuous_frame_count>=2
     } else {
         let frames=match state.qemu_s3_dma_protocol.as_ref() {
@@ -8189,7 +8204,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         qemu_wake_frame:None,
         qemu_s3_dma_protocol:None,
         compositor:CompositorState::new::<BridgeState>(&handle),
-        qemu_x11_sleep_identity:false,qemu_x11_sleep_replay:false,qemu_x11_sleep_painted:false,native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
+        qemu_x11_sleep_identity:false,qemu_combined_sleep_clients:false,qemu_x11_sleep_replay:false,qemu_x11_sleep_painted:false,native_xwayland_shell:None,native_xwm:None,native_x11_clipboard_loop:None,
         native_x11_clipboard_revision:0,native_x11_clipboard_offer:None,
         native_wayland_clipboard:None,native_x11_roles:Vec::new(),
         native_x11_initial_buffers:Vec::new(),native_x11_resize:None,
@@ -8801,6 +8816,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if qemu_dual_client_protocol=>true,
         _=>return Err("pre-S3 DMA-BUF requires the isolated same-client GPU lane".into()),
     };
+    let qemu_combined_sleep_clients=match std::env::var("MELANIA_NATIVE_QEMU_COMBINED_S3_CLIENTS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if qemu_dual_pre_dma && qemu_x11_sleep_redraw && qemu_dual_client_protocol=>true,
+        _=>return Err("joint S3 rendering requires both original-client disposable graphics profiles".into()),
+    };
+    state.qemu_combined_sleep_clients=qemu_combined_sleep_clients;
     let multihead_xwayland_prereqs=direct_shm_only && integrated_kms && persistent_kms &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         std::env::var("MELANIA_NATIVE_XWAYLAND").as_deref()==Ok("YES_QEMU_VM") &&
@@ -9595,6 +9616,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                 } else {Ok(None)},
                                 qemu_dual_replay.then(||melania_native::native_gbm_scanout::QemuDualWakeReplay{
                                     retain_live_background:qemu_x11_sleep_replay,
+                                    frames:if qemu_combined_sleep_clients {
+                                        melania_native::native_gbm_scanout::QemuDualReplayFrames::X11RightThenNativeLeft
+                                    } else {melania_native::native_gbm_scanout::QemuDualReplayFrames::RightOnly},
                                     scene:plan,cache:&recovery,live:&live,
                                     observe:Box::new(|eligible,redraw|{
                                         if qemu_x11_sleep_replay &&
@@ -9614,7 +9638,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                             probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target,
                                                 &roles,eligible,redraw,1,b'F',"X11_REDRAW",Some(pinned))?;
                                         }
-                                        if qemu_dual_input {
+                                        if qemu_combined_sleep_clients {
+                                            let target=roles.iter().find(|(slot,_)|*slot==1)
+                                                .map(|(_,surface)|surface.clone()).ok_or("joint S3 lost its native Wayland window")?;
+                                            qemu_s3_probe_fresh_protocol(&mut state,&mut display,&target,
+                                                &roles,eligible,&owner,path,redraw)?;
+                                        } else if qemu_dual_input {
                                             let target=probe_qemu_authenticated_wake_input(
                                                 resume_input_context.clone(),&mut state,&mut display,
                                                 &roles,eligible,Some(2),None)?;
@@ -9630,22 +9659,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                                                 probe_qemu_authenticated_wake_redraw(&mut state,&mut display,target.clone(),
                                                     &roles,eligible,redraw,1,b'T',"DUAL_REDRAW",None)?;
                                             }
-                                            if qemu_dual_fresh_import {
-                                                // Exercise a new local texture after the authenticated
-                                                // redraw, with both fronts still owned and verified.
-                                                // This must not publish the protocol or retain a renderer.
-                                                if !eligible() || state.client_dmabuf_global.is_some() ||
-                                                    state.client_dmabuf_renderer.is_some() {
-                                                    return Err("fresh dual-wake import requires an unpublished verified scene".into());
-                                                }
-                                                let (importer,formats)=stage_wayland_dmabuf_importer(&owner,path,true,true)?;
-                                                drop(importer);
-                                                if !eligible() || state.client_dmabuf_global.is_some() ||
-                                                    state.client_dmabuf_renderer.is_some() {
-                                                    return Err("fresh dual-wake import disturbed the verified replay scope".into());
-                                                }
-                                                println!("MELANIA_NATIVE_DUAL_WAKE_LOCAL_DMABUF_IMPORT=true formats={}",formats.len());
+                                        }
+                                        if qemu_dual_fresh_import {
+                                            // Exercise a new local texture after the authenticated
+                                            // redraw, with both fronts still owned and verified.
+                                            // This must not publish the protocol or retain a renderer.
+                                            if !eligible() || state.client_dmabuf_global.is_some() ||
+                                                state.client_dmabuf_renderer.is_some() {
+                                                return Err("fresh dual-wake import requires an unpublished verified scene".into());
                                             }
+                                            let (importer,formats)=stage_wayland_dmabuf_importer(&owner,path,true,true)?;
+                                            drop(importer);
+                                            if !eligible() || state.client_dmabuf_global.is_some() ||
+                                                state.client_dmabuf_renderer.is_some() {
+                                                return Err("fresh dual-wake import disturbed the verified replay scope".into());
+                                            }
+                                            println!("MELANIA_NATIVE_DUAL_WAKE_LOCAL_DMABUF_IMPORT=true formats={}",formats.len());
                                         }
                                         Ok(())
                                     }),

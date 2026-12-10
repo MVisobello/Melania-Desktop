@@ -9,13 +9,64 @@ use crate::{
 };
 use std::num::NonZeroU64;
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum QemuDualReplayFrames {
+    /// Historical test may run no redraw, or one redraw on the right.
+    RightOnly,
+    /// Separate simulated displays, with distinct original client roles.
+    X11RightThenNativeLeft,
+}
+impl QemuDualReplayFrames {
+    fn accepts(self,slot:u64,dma:bool,confirmed:[bool;2])->bool{
+        match (self,slot,dma,confirmed) {
+            (Self::RightOnly,2,_,[false,false])=>true,
+            (Self::X11RightThenNativeLeft,2,false,[false,false])=>true,
+            (Self::X11RightThenNativeLeft,1,true,[false,true])=>true,
+            _=>false,
+        }
+    }
+}
+
 pub struct QemuDualWakeReplay<'a> {
     pub retain_live_background:bool,
+    pub frames:QemuDualReplayFrames,
     pub scene:crate::retained_gpu_layout::ConfirmedShmReplay,
     pub cache:&'a crate::retained_gpu_layout::SharedShmRecovery,
     pub live:&'a crate::retained_gpu_layout::RetainedGpuLayout,
     pub observe: Box<dyn FnOnce(&dyn Fn()->bool,&mut QemuWakeRedraw<'_>)
         ->Result<(),Box<dyn Error>>+'a>,
+}
+
+// Resolve the pre-assigned retained role on the original dual layout.
+// The scene must fit wholly on its own output. A window, connector label,
+// or an overlapping damage rectangle cannot select the other scanout.
+pub(super) fn confined_retained_output(
+    outputs: &[crate::output_scale::ScaledOutput],
+    slot: u64,
+    rect: crate::retained_gpu_layout::GpuRect,
+) -> Result<crate::output_scale::ScaledOutput, &'static str> {
+    let [a, b] = outputs else { return Err("retained replay needs exactly two owned outputs"); };
+    if a.id == b.id || a.logical_x == b.logical_x {
+        return Err("retained replay output roles are ambiguous");
+    }
+    let (left, right) = if a.logical_x < b.logical_x { (*a, *b) } else { (*b, *a) };
+    let (target, peer) = match slot {
+        1 => (left, right),
+        2 => (right, left),
+        _ => return Err("retained replay found an unknown role"),
+    };
+    let width = u32::try_from(rect.width).map_err(|_| "invalid retained window width")?;
+    let height = u32::try_from(rect.height).map_err(|_| "invalid retained window height")?;
+    let mapping = target.logical_rect().ok_or("retained output has no valid geometry")?;
+    if width == 0 || height == 0 || peer.logical_rect().is_none()
+        || !mapping.contains(rect.x.into(), rect.y.into())
+        || !mapping.contains(f64::from(rect.x) + f64::from(width) - 1.0,
+                             f64::from(rect.y) + f64::from(height) - 1.0)
+        || peer.physical_damage(rect.x, rect.y, width, height).is_some()
+    {
+        return Err("retained redraw must only touch its assigned output");
+    }
+    Ok(target)
 }
 
 pub fn qemu_protect_dual_after_system_sleep(
@@ -362,12 +413,12 @@ fn render_black_cohort(
                         i+1,u32::from(route.connector),u32::from(route.crtc),
                         u32::from(route.original_fb),u32::from(pending));
                 }
-                let redrawn=std::cell::Cell::new(None::<(connector::Handle,framebuffer::Handle)>);
+                let redrawn=std::cell::Cell::new([None::<(connector::Handle,framebuffer::Handle)>;2]);
                 let verify_replay=||->Result<(),Box<dyn Error>> {
                     guard.borrow_mut()()?;
                     let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
                     let mut fronts=expected.clone();
-                    if let Some((connector,front))=redrawn.get() {
+                    for (connector,front) in redrawn.get().into_iter().flatten() {
                         fronts.active.iter_mut().find(|r|r.connector==connector)
                             .ok_or("lost authenticated redraw route")?.original_fb=front;
                     }
@@ -397,26 +448,16 @@ fn render_black_cohort(
                                 capture:&mut dyn FnMut()->Result<(),Box<dyn Error>>|
                     ->Result<(),Box<dyn Error>> {
                     use rustix::event::{poll,PollFd,PollFlags};
-                    if redrawn.get().is_some() || slot!=2 || !eligible() {
-                        return Err("dual wake permits only one scoped right-role frame".into());
+                    let client_dma=matches!(&image,QemuWakeImage::Dmabuf(_));
+                    if !replay.frames.accepts(slot,client_dma,redrawn.get().map(|front|front.is_some())) || !eligible() {
+                        return Err("dual wake frame is not the next original scoped role or transport".into());
                     }
-                    let right=*outputs.iter().max_by_key(|head|head.logical_x)
-                        .ok_or("dual redraw requires the right output")?;
                     let previous=snapshot.get(slot).filter(|window|window.visible)
-                        .ok_or("dual redraw lost its retained right window")?;
+                        .ok_or("dual redraw lost its retained window")?;
                     let rect=previous.rect;
-                    let width=u32::try_from(rect.width)?;
-                    let height=u32::try_from(rect.height)?;
-                    let mapping=right.logical_rect().ok_or("right output has no valid geometry")?;
-                    if !mapping.contains(rect.x.into(),rect.y.into()) ||
-                        !mapping.contains(f64::from(rect.x)+f64::from(width)-1.0,
-                            f64::from(rect.y)+f64::from(height)-1.0) ||
-                        outputs.iter().any(|head|head.id!=right.id &&
-                            head.physical_damage(rect.x,rect.y,width,height).is_some()) {
-                        return Err("dual redraw must fit only within the right retained scanout".into());
-                    }
-                    let route=expected.active.iter().find(|r|u32::from(r.connector)==right.id)
-                        .ok_or("right output lost its verified DRM route")?;
+                    let output=confined_retained_output(&outputs,slot,rect)?;
+                    let route=expected.active.iter().find(|r|u32::from(r.connector)==output.id)
+                        .ok_or("retained output lost its verified DRM route")?;
                     let (_,slots)=swapchains.iter().find(|(id,_)|*id==route.connector)
                         .ok_or("right redraw has no owned swapchain")?;
                     if !slots.contains(&route.original_fb) ||
@@ -427,7 +468,6 @@ fn render_black_cohort(
                         .ok_or("right redraw lacks an owned inactive buffer")?;
                     let (_,buffer,_)=buffers.iter_mut().find(|(fb,_,_)|*fb==pending)
                         .ok_or("missing owned redraw DMA buffer")?;
-                    let client_dma=matches!(&image,QemuWakeImage::Dmabuf(_));
                     let replacement=match image {
                         QemuWakeImage::Shm(pixels)=>{
                             let update=pixels.into_owned_pixels();
@@ -465,7 +505,7 @@ fn render_black_cohort(
                         let mut draw=renderer.render(&mut target,size.into(),Transform::Normal)?;
                         draw.clear(background,
                             &[Rectangle::from_size(size.into())])?;
-                        draw_logical_output_scene(&mut draw,right,&scene)?;
+                        draw_logical_output_scene(&mut draw,output,&scene)?;
                         draw.finish()?.wait()?;
                     }
                     if !eligible() || poll(&mut [PollFd::new(card,PollFlags::IN)],0)?!=0 {
@@ -475,7 +515,12 @@ fn render_black_cohort(
                     router.arm_flip(route.crtc)?;
                     let vblank=crate::native_drm_flip::wait_for_kms_page_flip_routed(
                         card,route.crtc,Duration::from_secs(2),&mut router)?;
-                    redrawn.set(Some((route.connector,pending)));
+                    let mut fronts=redrawn.get();
+                    let index=usize::try_from(slot.checked_sub(1).ok_or("lost redraw role index")?)?;
+                    let target=fronts.get_mut(index).ok_or("foreign redraw index")?;
+                    if target.is_some() {return Err("duplicate verified retained redraw".into());}
+                    *target=Some((route.connector,pending));
+                    redrawn.set(fronts);
                     verify_replay()?;
                     println!("MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector={} crtc={} old_fb={} fb={} vblank={vblank}",
                         u32::from(route.connector),u32::from(route.crtc),
@@ -490,6 +535,10 @@ fn render_black_cohort(
                 };
                 (replay.observe)(&eligible,&mut redraw)?;
                 verify_replay()?;
+                if replay.frames==QemuDualReplayFrames::X11RightThenNativeLeft &&
+                    redrawn.get().iter().any(Option::is_none) {
+                    return Err("combined protected wake did not visibly present both original client roles".into());
+                }
                 let gate=scoped_gate.into_inner();
                 gate.fail_closed();
                 if gate.permits_replayed_input(&local,true,generation) || gate.allows_ordinary_input() {
@@ -526,5 +575,55 @@ fn render_black_cohort(
         (Ok(()),Ok(()))=>Ok(()),
         (Err(error),Ok(()))|(Ok(()),Err(error))=>Err(error),
         (Err(error),Err(restore))=>Err(format!("{error}; dual black wake rollback: {restore}").into()),
+    }
+}
+
+#[cfg(test)]
+mod dual_wake_slot_tests {
+    use super::*;
+    use crate::{output_scale::{OutputScale120, ScaledOutput}, retained_gpu_layout::GpuRect};
+
+    #[test]
+    fn retained_roles_choose_distinct_outputs_independently_of_enumeration() {
+        let left = ScaledOutput { id: 36, logical_x: 0, logical_y: 0,
+            physical_width: 1280, physical_height: 800, scale: OutputScale120::new(120).unwrap() };
+        let right = ScaledOutput { id: 43, logical_x: 1280, logical_y: 0,
+            physical_width: 1536, physical_height: 1152, scale: OutputScale120::new(180).unwrap() };
+        let a = GpuRect { x: 70, y: 90, width: 280, height: 180 };
+        let b = GpuRect { x: 1350, y: 90, width: 280, height: 180 };
+        let outputs = [right, left];
+        assert_eq!(confined_retained_output(&outputs, 1, a).unwrap(), left);
+        assert_eq!(confined_retained_output(&outputs, 2, b).unwrap(), right);
+        assert!(confined_retained_output(&outputs, 1, b).is_err());
+        assert!(confined_retained_output(&outputs, 2, a).is_err());
+        let crossing = GpuRect { x: 1279, width: 2, ..a };
+        assert!(confined_retained_output(&outputs, 1, crossing).is_err());
+        assert!(confined_retained_output(&outputs, 2, crossing).is_err());
+        assert!(confined_retained_output(&outputs, 0, a).is_err());
+        assert!(confined_retained_output(&outputs, 1, GpuRect { width: 0, ..a }).is_err());
+        assert!(confined_retained_output(&[left], 1, a).is_err());
+        assert!(confined_retained_output(&[left, ScaledOutput { id: left.id, ..right }], 1, a).is_err());
+        assert!(confined_retained_output(&[left, ScaledOutput { logical_x: 1279, ..right }],
+            1, GpuRect { x: 1279, width: 1, ..a }).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn combined_replay_routes_distinct_original_client_transports() {
+    use QemuDualReplayFrames::{RightOnly,X11RightThenNativeLeft as Both};
+    assert!(RightOnly.accepts(2,false,[false,false]));
+    assert!(RightOnly.accepts(2,true,[false,false]));
+    assert!(!RightOnly.accepts(1,true,[false,true]));
+    assert!(!Both.accepts(1,true,[false,false]));
+    assert!(!Both.accepts(2,true,[false,false]));
+    assert!(Both.accepts(2,false,[false,false]));
+    assert!(!Both.accepts(2,false,[false,true]));
+    assert!(!Both.accepts(1,false,[false,true]));
+    assert!(Both.accepts(1,true,[false,true]));
+    for slot in 0..=3 {
+        for dma in [false,true] {
+            assert!(!Both.accepts(slot,dma,[true,true]));
+        }
     }
 }

@@ -64,10 +64,16 @@ def ordered(lines, source, sequence):
     return result
 
 
-def verify_logs(serial, qmp):
+def verify_logs(serial, qmp, joint=False):
     n = ordered(serial, "NATIVE", SERVER)
     c = ordered(serial, "CLIENT", CLIENT)
-    ordered(qmp, "QEMU", QMP)
+    qmp_expected = QMP
+    if joint:
+        steps = [(key, key + "=true") for key in (
+            "X11_FRESH_RIGHT_AND_UNCHANGED_LEFT", "JOINT_S3_NATIVE_LEFT_AND_X11_RIGHT_VERIFIED",
+        )]
+        qmp_expected = QMP[:-1] + steps
+    ordered(qmp, "QEMU", qmp_expected)
     surface, = n["old"]
     if n["fresh"] != (surface,) or n["stale"] != (surface,):
         raise ValueError("different surface in the pre/post exports")
@@ -82,7 +88,18 @@ def verify_logs(serial, qmp):
         if old == new:
             raise ValueError(f"{phase} has no distinct framebuffer")
     if n["pre_flip"][:2] != n["post_flip"][:2]:
-        raise ValueError("different right display routes")
+        raise ValueError("native DMA-BUF changed display routes across suspend")
+    if joint:
+        left = ordered(serial, "NATIVE", [("left", "DUAL_SLEEP_REPLAY_ACK=1" + ROUTE)])["left"]
+        right = ordered(serial, "NATIVE", [("right", "DUAL_SLEEP_REPLAY_ACK=2" + ROUTE)])["right"]
+        x11_done = [i for i,line in enumerate(serial) if re.fullmatch(
+            r"MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true protocol_callback=(?:true|false)",line)]
+        fresh = [i for i,line in enumerate(serial) if line.startswith("MELANIA_NATIVE_S3_PROTOCOL_FRESH_EXPORTED ")]
+        if (len(x11_done) != 1 or len(fresh) != 1 or x11_done[0] >= fresh[0] or
+            n["post_flip"][:4] != (*left[:2],left[3],left[2]) or
+            any(a==b for a,b in zip(left,right)) or len(set((*left[2:],*right[2:]))) != 4 or
+            serial.count("MELANIA_QEMU_JOINT_ORIGINAL_NATIVE_AND_X11_CLIENTS_VERIFIED=true") != 1):
+            raise ValueError("the two original applications did not present on independent S3 routes in order")
     if (c["old"] != c["stale"] or c["old"][0] != surface or c["fresh"][0] != surface
             or c["fresh"][2] != n["post"][1] or c["fresh"][:2] != c["retired"]
             or c["old"][1] == c["fresh"][1]):
@@ -104,7 +121,7 @@ def count_rgb(pixels, rgb):
     return sum(p == rgb for p in zip(pixels[::3], pixels[1::3], pixels[2::3]))
 
 
-def verify_pixels(report):
+def verify_pixels(report, joint=False):
     sizes = ((1280, 800), (1024, 768))
     pre, black, restored, post = (
         tuple(read_pixels(report / f"{stem}-{i}.ppm", size) for i, size in enumerate(sizes))
@@ -112,6 +129,15 @@ def verify_pixels(report):
     )
     if any(any(head) for head in black):
         raise ValueError("protected scanout not entirely black")
+    if joint:
+        x11 = tuple(read_pixels(report / f"x11-redraw-wake-{i}.ppm",size) for i,size in enumerate(sizes))
+        if pre[1] != restored[1] or x11[0] != restored[0] or x11[1] != post[1] or x11[1] == restored[1]:
+            raise ValueError("joint S3 changed the wrong display or missed the X11 redraw")
+        colors = ((222,143,45), (31,135,204), (211,93,167))
+        for head, expected in zip((pre[0], restored[0], post[0]),colors):
+            if count_rgb(head,expected)!=360*224 or any(count_rgb(head,c) for c in colors if c!=expected):
+                raise ValueError("joint native DMA-BUF colors were missing or mixed on the left")
+        return
     if restored[0] != post[0] or count_rgb(pre[0], (47, 71, 68)) != 360 * 224:
         raise ValueError("left retained scene changed")
     colors = ((222, 143, 45), (64, 102, 111), (211, 93, 167))
@@ -124,11 +150,12 @@ def verify_pixels(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--joint", action="store_true")
     args = parser.parse_args()
     try:
         verify_logs((args.report / "serial.normalized.log").read_text().splitlines(),
-                    (args.report / "qmp-wake.log").read_text().splitlines())
-        verify_pixels(args.report)
+                    (args.report / "qmp-wake.log").read_text().splitlines(),joint=args.joint)
+        verify_pixels(args.report,joint=args.joint)
     except (OSError, ValueError) as error:
         parser.exit(1, f"same-client before/after DMA-BUF evidence: {error}\n")
 

@@ -870,9 +870,218 @@ fn await_presented_frame(frame:u32)->Result<(),Box<dyn Error>>{
     Ok(())
 }
 
+type OriginalS3Buffers=(u32,qemu_s3_transport::FixtureImage,s3_params::ZwpLinuxBufferParamsV1);
+
+fn stage_original_s3_peer(
+    connection:&Connection,queue:&mut wayland_client::EventQueue<Client>,
+    qh:&QueueHandle<Client>,state:&mut Client,surface:&wl_surface::WlSurface,baseline:u32,
+)->Result<OriginalS3Buffers,Box<dyn Error>> {
+    while state.s3_globals.is_empty() && !state.s3_error {
+        queue.blocking_dispatch(state)?;
+    }
+    let [(name,old_global)]=state.s3_globals.as_slice() else {
+        return Err("scoped DMA-BUF original global inventory is ambiguous".into());
+    };
+    if state.s3_error || !state.s3_removed.is_empty() {
+        return Err("scoped original DMA-BUF export retired too early".into());
+    }
+    let name=*name;
+    let old_global=old_global.clone();
+    if std::env::var("MELANIA_QEMU_S3_DMABUF_PRE_CLIENT").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+        let pre=qemu_s3_transport::FixtureImage::for_pre_sleep_presentation()?;
+        let params=pre.stage_params(&old_global,qh)?;
+        state.buffer_released=false;
+        qemu_s3_transport::FixtureImage::create(&params);
+        connection.flush()?;
+        while state.s3_events.is_empty() && !state.s3_error {
+            queue.blocking_dispatch(state)?;
+        }
+        let Some((created,Some(buffer)))=state.s3_events.pop() else {
+            return Err("pre-S3 GPU client buffer creation was refused".into());
+        };
+        if state.s3_error || created!=params || state.frame_done_count!=baseline || state.buffer_released {
+            return Err("pre-S3 DMA-BUF got unexpected Wayland events before attach".into());
+        }
+        state.s3_expected_buffer=Some(buffer.clone());
+        let _callback=surface.frame(qh,PreSleepGpuCallback);
+        surface.attach(Some(&buffer),0,0);
+        surface.damage_buffer(0,0,W as i32,H as i32);
+        surface.commit();
+        let object=buffer.id().protocol_id();
+        println!("MELANIA_CLIENT_S3_PRE_DMA_COMMIT surface={} buffer={object}",surface.id().protocol_id());
+        connection.flush()?;
+        while (state.s3_pre_callbacks==0 || state.s3_releases==0) && !state.s3_error {
+            queue.blocking_dispatch(state)?;
+        }
+        if state.s3_error || state.frame_done_count!=baseline || state.s3_pre_callbacks!=1 || state.s3_releases!=1 {
+            return Err("pre-S3 DMA-BUF missing its exact callback or release".into());
+        }
+        println!("MELANIA_CLIENT_S3_PRE_DMA_ACK surface={} buffer={object}",surface.id().protocol_id());
+        state.s3_expected_buffer=None;
+        state.s3_releases=0;
+        buffer.destroy();
+        params.destroy();
+        connection.flush()?;
+    }
+    let image=qemu_s3_transport::FixtureImage::for_pre_sleep_stale_params()?;
+    let params=image.stage_params(&old_global,qh)?;
+    queue.roundtrip(state)?;
+    println!("MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface={} registry={name}",
+        surface.id().protocol_id());
+    std::io::stdout().flush()?;
+    Ok((name,image,params))
+}
+
+fn finish_original_s3_peer(
+    connection:&Connection,queue:&mut wayland_client::EventQueue<Client>,
+    qh:&QueueHandle<Client>,state:&mut Client,surface:&wl_surface::WlSurface,
+    baseline:u32,native_left:bool,old:OriginalS3Buffers,
+)->Result<(),Box<dyn Error>> {
+    let (old_name,_old_image,old_params)=old;
+    let exact_surface=|state:&Client| {
+        (if native_left {state.first_surface.as_ref()}else{state.second_surface.as_ref()})==Some(surface)
+    };
+    while state.s3_globals.len()<2 && !state.s3_error {
+        queue.blocking_dispatch(state)?;
+    }
+    let [(original,old_global),(name,fresh_global)]=state.s3_globals.as_slice() else {
+        return Err("scoped DMA-BUF fresh registry inventory is ambiguous".into());
+    };
+    if *original!=old_name || *name==old_name || state.s3_removed.as_slice()!=[old_name]
+        || state.s3_error || !exact_surface(state)
+    {
+        return Err("scoped DMA-BUF lost the original surface/registry retirement".into());
+    }
+    let name=*name;
+    let old_global=old_global.clone();
+    let fresh_global=fresh_global.clone();
+    qemu_s3_transport::FixtureImage::create(&old_params);
+    connection.flush()?;
+    while state.s3_events.is_empty() && !state.s3_error {
+        queue.blocking_dispatch(state)?;
+    }
+    if state.s3_error || state.s3_events.pop()!=Some((old_params.clone(),None)) {
+        return Err("old params were not refused nonfatally on the same connection".into());
+    }
+    old_params.destroy();
+    old_global.destroy();
+    println!("MELANIA_CLIENT_S3_PROTOCOL_STALE_REFUSED surface={} registry={old_name}",
+        surface.id().protocol_id());
+    let image=qemu_s3_transport::FixtureImage::for_authenticated_right_redraw()?;
+    let fresh_params=image.stage_params(&fresh_global,qh)?;
+    state.buffer_released=false;
+    qemu_s3_transport::FixtureImage::create(&fresh_params);
+    connection.flush()?;
+    while state.s3_events.is_empty() && !state.s3_error {
+        queue.blocking_dispatch(state)?;
+    }
+    let Some((params,Some(new_buffer)))=state.s3_events.pop() else {
+        return Err("fresh GPU buffer was not accepted as a protocol object".into());
+    };
+    if state.s3_error || params!=fresh_params || state.frame_done_count!=baseline ||
+        state.buffer_released || !exact_surface(state)
+    {
+        return Err("unattached DMA-BUF got an unexpected frame callback or release".into());
+    }
+    println!("MELANIA_CLIENT_S3_PROTOCOL_FRESH_CREATED surface={} registry={name} buffer={}",
+        surface.id().protocol_id(),new_buffer.id().protocol_id());
+    let buffer=new_buffer.id().protocol_id();
+    state.s3_expected_buffer=Some(new_buffer.clone());
+    state.s3_expected_callback=Some(surface.frame(qh,()));
+    surface.attach(Some(&new_buffer),0,0);
+    surface.damage_buffer(0,0,W as i32,H as i32);
+    surface.commit();
+    println!("MELANIA_CLIENT_S3_DMA_COMMIT surface={} buffer={buffer}",surface.id().protocol_id());
+    connection.flush()?;
+    while (state.s3_callbacks==0 || state.s3_releases==0) && !state.s3_error {
+        queue.blocking_dispatch(state)?;
+    }
+    if state.s3_error || state.wake_wrong_target || state.frame_done_count!=baseline+1 ||
+        state.s3_callbacks!=1 || state.s3_releases!=1 {
+        return Err("scoped DMA-BUF did not receive exactly its own frame done and release".into());
+    }
+    println!("MELANIA_CLIENT_S3_DMA_ACK surface={} buffer={buffer}",surface.id().protocol_id());
+    println!("MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=1");
+    std::io::stdout().flush()?;
+    new_buffer.destroy();
+    fresh_params.destroy();
+    fresh_global.destroy();
+    connection.flush()?;
+    // Do not race disconnection against the compositor on
+    // the same dispatch as the fresh buffer destruction.
+    while !state.s3_removed.contains(&name) && !state.s3_error {
+        queue.blocking_dispatch(state)?;
+    }
+    if state.s3_error || state.s3_removed.as_slice()!=[old_name,name] ||
+        state.frame_done_count!=baseline+1 || state.s3_callbacks!=1 || state.s3_releases!=1
+    {
+        return Err("scoped protocol teardown observed an unexpected frame done or release".into());
+    }
+    println!("MELANIA_CLIENT_S3_PROTOCOL_SCOPE_RETIRED surface={} registry={name}",
+        surface.id().protocol_id());
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
+fn run_joint_native_s3_client()->Result<(),Box<dyn Error>> {
+    let disposable=["sys_vendor","product_name"].iter().any(|field|
+        std::fs::read_to_string(format!("/sys/class/dmi/id/{field}")).is_ok_and(|value|
+            ["QEMU","Bochs","KVM"].iter().any(|name|value.contains(name))));
+    if !disposable ||
+        std::env::var("MELANIA_QEMU_EXPECT_SHM_ONLY_GPU").as_deref()!=Ok("YES_QEMU_VM") ||
+        std::env::var("MELANIA_QEMU_S3_DMABUF_CLIENT").as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+        std::env::var("MELANIA_QEMU_S3_DMABUF_PRE_CLIENT").as_deref()!=Ok("YES_DISPOSABLE_QEMU") {
+        return Err("joint wake window requires the isolated original-client GPU guest".into());
+    }
+    let connection=Connection::connect_to_env()?;
+    let mut queue=connection.new_event_queue::<Client>();
+    let qh=queue.handle();
+    let _registry=connection.display().get_registry(&qh,());
+    let mut state=Client{wake_s3_protocol:true,..Client::default()};
+    queue.roundtrip(&mut state)?;
+    let compositor=state.compositor.clone().ok_or("joint wake needs wl_compositor")?;
+    let wm=state.wm.clone().ok_or("joint wake needs xdg shell")?;
+    let shm=state.shm.clone().ok_or("joint wake needs wl_shm")?;
+    let surface=compositor.create_surface(&qh,());
+    state.first_surface=Some(surface.clone());
+    let xdg=wm.get_xdg_surface(&surface,&qh,1u8);
+    let top=xdg.get_toplevel(&qh,1u8);
+    top.set_title("Melania original native joint wake window".into());
+    surface.commit();
+    connection.flush()?;
+    while !state.xdg_acked {queue.blocking_dispatch(&mut state)?;}
+    let fd=rustix::fs::memfd_create("melania-joint-wake-original-shm",rustix::fs::MemfdFlags::CLOEXEC)?;
+    let mut file=std::fs::File::from(fd);
+    let original=[204,135,31,0].repeat(W*H);
+    file.write_all(&original)?;
+    let pool=shm.create_pool(file.as_fd(),original.len() as i32,&qh,());
+    let buffer=pool.create_buffer(0,W as i32,H as i32,(W*4) as i32,wl_shm::Format::Xrgb8888,&qh,());
+    let _callback=surface.frame(&qh,());
+    surface.attach(Some(&buffer),0,0);
+    surface.damage_buffer(0,0,W as i32,H as i32);
+    surface.commit();
+    connection.flush()?;
+    while state.frame_done_count<1 || !state.buffer_released {queue.blocking_dispatch(&mut state)?;}
+    if state.frame_done_count!=1 || state.s3_error {return Err("joint wake original SHM was not verified".into());}
+    println!("MELANIA_QEMU_JOINT_S3_NATIVE_WAYLAND_READY surface={}",surface.id().protocol_id());
+    std::io::stdout().flush()?;
+    buffer.destroy();
+    pool.destroy();
+    // The other original process (XWayland) owns the right window and
+    // receives the existing protected redraw probe. This native connection
+    // responds only to its own fresh global, not to that window's input.
+    let old=stage_original_s3_peer(&connection,&mut queue,&qh,&mut state,&surface,1)?;
+    finish_original_s3_peer(&connection,&mut queue,&qh,&mut state,&surface,1,true,old)
+}
+
 fn main()->Result<(),Box<dyn Error>> {
     if std::env::var("MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS").as_deref()!=Ok("YES_QEMU_VM") {
         return Err("two-window continuous Wayland probe requires explicit disposable VM opt-in".into());
+    }
+    match std::env::var("MELANIA_QEMU_COMBINED_S3_NATIVE_CLIENT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>{},
+        Ok("YES_DISPOSABLE_QEMU")=>return run_joint_native_s3_client(),
+        _=>return Err("invalid joint wake native client scope".into()),
     }
     let translated=std::env::var("MELANIA_QEMU_LATE_PREVIEW").as_deref()==Ok("HALF_TURN_TRANSLATED_REVERT");
     if translated {
@@ -1638,60 +1847,7 @@ fn main()->Result<(),Box<dyn Error>> {
         if state.wake_input_probe && index==2 {
             connection.flush()?;
             let old_s3=if state.wake_s3_protocol {
-                while state.s3_globals.is_empty() && !state.s3_error {
-                    queue.blocking_dispatch(&mut state)?;
-                }
-                let [(name,old_global)]=state.s3_globals.as_slice() else {
-                    return Err("scoped DMA-BUF original global inventory is ambiguous".into());
-                };
-                if state.s3_error || !state.s3_removed.is_empty() {
-                    return Err("scoped original DMA-BUF export retired too early".into());
-                }
-                let name=*name;
-                let old_global=old_global.clone();
-                if std::env::var("MELANIA_QEMU_S3_DMABUF_PRE_CLIENT").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
-                    let pre=qemu_s3_transport::FixtureImage::for_pre_sleep_presentation()?;
-                    let params=pre.stage_params(&old_global,&qh)?;
-                    state.buffer_released=false;
-                    qemu_s3_transport::FixtureImage::create(&params);
-                    connection.flush()?;
-                    while state.s3_events.is_empty() && !state.s3_error {
-                        queue.blocking_dispatch(&mut state)?;
-                    }
-                    let Some((created,Some(buffer)))=state.s3_events.pop() else {
-                        return Err("pre-S3 GPU client buffer creation was refused".into());
-                    };
-                    if state.s3_error || created!=params || state.frame_done_count!=2 || state.buffer_released {
-                        return Err("pre-S3 DMA-BUF got unexpected Wayland events before attach".into());
-                    }
-                    state.s3_expected_buffer=Some(buffer.clone());
-                    let _callback=surface.frame(&qh,PreSleepGpuCallback);
-                    surface.attach(Some(&buffer),0,0);
-                    surface.damage_buffer(0,0,W as i32,H as i32);
-                    surface.commit();
-                    let object=buffer.id().protocol_id();
-                    println!("MELANIA_CLIENT_S3_PRE_DMA_COMMIT surface={} buffer={object}",surface.id().protocol_id());
-                    connection.flush()?;
-                    while (state.s3_pre_callbacks==0 || state.s3_releases==0) && !state.s3_error {
-                        queue.blocking_dispatch(&mut state)?;
-                    }
-                    if state.s3_error || state.frame_done_count!=2 || state.s3_pre_callbacks!=1 || state.s3_releases!=1 {
-                        return Err("pre-S3 DMA-BUF missing its exact callback or release".into());
-                    }
-                    println!("MELANIA_CLIENT_S3_PRE_DMA_ACK surface={} buffer={object}",surface.id().protocol_id());
-                    state.s3_expected_buffer=None;
-                    state.s3_releases=0;
-                    buffer.destroy();
-                    params.destroy();
-                    connection.flush()?;
-                }
-                let image=qemu_s3_transport::FixtureImage::for_pre_sleep_stale_params()?;
-                let params=image.stage_params(&old_global,&qh)?;
-                queue.roundtrip(&mut state)?;
-                println!("MELANIA_CLIENT_S3_PROTOCOL_OLD_PARAMS_STAGED surface={} registry={name}",
-                    surface.id().protocol_id());
-                std::io::stdout().flush()?;
-                Some((name,image,params))
+                Some(stage_original_s3_peer(&connection,&mut queue,&qh,&mut state,surface,2)?)
             } else {None};
             // Wait for real input at the retained window and submit a
             // fresh, conspicuously different image only in response to it.
@@ -1743,86 +1899,8 @@ fn main()->Result<(),Box<dyn Error>> {
                     thread::sleep(Duration::from_millis(80));
                 }
             }
-            if let Some((old_name,_old_image,old_params))=old_s3 {
-                while state.s3_globals.len()<2 && !state.s3_error {
-                    queue.blocking_dispatch(&mut state)?;
-                }
-                let [(original,old_global),(name,fresh_global)]=state.s3_globals.as_slice() else {
-                    return Err("scoped DMA-BUF fresh registry inventory is ambiguous".into());
-                };
-                if *original!=old_name || *name==old_name || state.s3_removed.as_slice()!=[old_name]
-                    || state.s3_error || state.second_surface.as_ref()!=Some(surface)
-                {
-                    return Err("scoped DMA-BUF lost the original surface/registry retirement".into());
-                }
-                let name=*name;
-                let old_global=old_global.clone();
-                let fresh_global=fresh_global.clone();
-                qemu_s3_transport::FixtureImage::create(&old_params);
-                connection.flush()?;
-                while state.s3_events.is_empty() && !state.s3_error {
-                    queue.blocking_dispatch(&mut state)?;
-                }
-                if state.s3_error || state.s3_events.pop()!=Some((old_params.clone(),None)) {
-                    return Err("old params were not refused nonfatally on the same connection".into());
-                }
-                old_params.destroy();
-                old_global.destroy();
-                println!("MELANIA_CLIENT_S3_PROTOCOL_STALE_REFUSED surface={} registry={old_name}",
-                    surface.id().protocol_id());
-                let image=qemu_s3_transport::FixtureImage::for_authenticated_right_redraw()?;
-                let fresh_params=image.stage_params(&fresh_global,&qh)?;
-                state.buffer_released=false;
-                qemu_s3_transport::FixtureImage::create(&fresh_params);
-                connection.flush()?;
-                while state.s3_events.is_empty() && !state.s3_error {
-                    queue.blocking_dispatch(&mut state)?;
-                }
-                let Some((params,Some(new_buffer)))=state.s3_events.pop() else {
-                    return Err("fresh GPU buffer was not accepted as a protocol object".into());
-                };
-                if state.s3_error || params!=fresh_params || state.frame_done_count!=2 ||
-                    state.buffer_released || state.second_surface.as_ref()!=Some(surface)
-                {
-                    return Err("unattached DMA-BUF got an unexpected frame callback or release".into());
-                }
-                println!("MELANIA_CLIENT_S3_PROTOCOL_FRESH_CREATED surface={} registry={name} buffer={}",
-                    surface.id().protocol_id(),new_buffer.id().protocol_id());
-                let buffer=new_buffer.id().protocol_id();
-                state.s3_expected_buffer=Some(new_buffer.clone());
-                state.s3_expected_callback=Some(surface.frame(&qh,()));
-                surface.attach(Some(&new_buffer),0,0);
-                surface.damage_buffer(0,0,W as i32,H as i32);
-                surface.commit();
-                println!("MELANIA_CLIENT_S3_DMA_COMMIT surface={} buffer={buffer}",surface.id().protocol_id());
-                connection.flush()?;
-                while (state.s3_callbacks==0 || state.s3_releases==0) && !state.s3_error {
-                    queue.blocking_dispatch(&mut state)?;
-                }
-                if state.s3_error || state.wake_wrong_target || state.frame_done_count!=3 ||
-                    state.s3_callbacks!=1 || state.s3_releases!=1 {
-                    return Err("scoped DMA-BUF did not receive exactly its own frame done and release".into());
-                }
-                println!("MELANIA_CLIENT_S3_DMA_ACK surface={} buffer={buffer}",surface.id().protocol_id());
-                println!("MELANIA_QEMU_AUTHENTICATED_WAYLAND_REDRAW_CALLBACK=1");
-                std::io::stdout().flush()?;
-                new_buffer.destroy();
-                fresh_params.destroy();
-                fresh_global.destroy();
-                connection.flush()?;
-                // Do not race disconnection against the compositor on
-                // the same dispatch as the fresh buffer destruction.
-                while !state.s3_removed.contains(&name) && !state.s3_error {
-                    queue.blocking_dispatch(&mut state)?;
-                }
-                if state.s3_error || state.s3_removed.as_slice()!=[old_name,name] ||
-                    state.frame_done_count!=3 || state.s3_callbacks!=1 || state.s3_releases!=1
-                {
-                    return Err("scoped protocol teardown observed an unexpected frame done or release".into());
-                }
-                println!("MELANIA_CLIENT_S3_PROTOCOL_SCOPE_RETIRED surface={} registry={name}",
-                    surface.id().protocol_id());
-                std::io::stdout().flush()?;
+            if let Some(old)=old_s3 {
+                finish_original_s3_peer(&connection,&mut queue,&qh,&mut state,surface,2,false,old)?;
             }
             return Ok(());
         }

@@ -1661,6 +1661,13 @@ fn run_active_multi_shm(
     guard()?;
     let pre_sleep_dma=std::env::var("MELANIA_NATIVE_QEMU_S3_PRE_DMA").as_deref()==Ok("YES_DISPOSABLE_QEMU")
         && retained_sleep.is_some();
+    let pre_sleep_slot=match std::env::var("MELANIA_NATIVE_QEMU_COMBINED_S3_CLIENTS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>2,
+        Ok("YES_DISPOSABLE_QEMU") if pre_sleep_dma &&
+            std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_REDRAW").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_QEMU_DUAL_REPLAY").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>1,
+        _=>return Err("combined S3 renderer requires explicitly scoped native and X11 original-client lanes".into()),
+    };
     let proof_pixels=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU")=>true,
@@ -1935,8 +1942,8 @@ fn run_active_multi_shm(
                 let override_texture=dma.as_ref().map(|source|
                     crate::native_client_dmabuf::import_client_dmabuf(renderer,source)).transpose()?;
                 let windows=candidate.windows().iter().filter(|window|window.visible).map(|window|{
-                    let texture=if window.id==2 && override_texture.is_some() {
-                        override_texture.as_ref().expect("checked right override")
+                    let texture=if window.id==pre_sleep_slot && override_texture.is_some() {
+                        override_texture.as_ref().expect("checked pre-sleep original-client override")
                     } else {textures.texture(window.id).ok_or("missing persistent SHM texture")?};
                     let rect=window.rect;
                     Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
@@ -2221,31 +2228,29 @@ fn run_active_multi_shm(
                 }
                 if let DirectGpuUpdate::Buffer(source)=&job.2 {
                     use smithay::backend::allocator::Buffer as _;
-                    if !pre_sleep_dma || identity.sequence!=3 || job.1!=2 ||
+                    if !pre_sleep_dma || identity.sequence!=3 || job.1!=pre_sleep_slot ||
                         scene.windows().len()!=2 || scene.windows().iter().any(|w|!w.visible) ||
                         !flips.verify_quiescent_topology()? {
                         return Err("unscoped DMA-BUF refused by retained SHM worker".into());
                     }
-                    let right=scene.get(2).ok_or("missing right SHM recovery backing")?.rect;
-                    let head=flips.scaled_layout().outputs().iter().max_by_key(|head|head.logical_x)
-                        .ok_or("missing right DMA-BUF output")?.id;
-                    let assignment=flips.scaled_layout().surface_output_assignment(
-                        right.x,right.y,right.width as u32,right.height as u32,None);
+                    let rect=scene.get(pre_sleep_slot).ok_or("missing original SHM recovery backing")?.rect;
+                    let head=super::dual_wake::confined_retained_output(
+                        flips.scaled_layout().outputs(),pre_sleep_slot,rect)?.id;
                     let size=source.size();
-                    if assignment.entered.as_slice()!=[head] || (size.w,size.h)!=(right.width,right.height) {
-                        return Err("pre-S3 DMA-BUF must fit only in its original right surface".into());
+                    if (size.w,size.h)!=(rect.width,rect.height) {
+                        return Err("pre-S3 DMA-BUF must match its original Wayland surface".into());
                     }
                     let (before,before_modes)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
                     let route=before.active.iter().find(|r|u32::from(r.connector)==head)
-                        .ok_or("lost right DMA-BUF DRM route")?;
-                    let mut present_right=|preserve:bool|->Result<(),Box<dyn Error>>{
+                        .ok_or("lost original DMA-BUF DRM route")?;
+                    let mut present_role=|preserve:bool|->Result<(),Box<dyn Error>>{
                         guard()?;
                         flips.invalidate_output(route.connector);
                         if flips.render_projected_dirty_outputs(identity.generation,Duration::from_secs(3),|mapping,fb,_|{
-                            if mapping.native_head().id!=head {return Err("unexpected left DMA-BUF damage".into());}
+                            if mapping.native_head().id!=head {return Err("pre-S3 DMA-BUF marked an unrelated head".into());}
                             guard()?;
                             draw(&scene,mapping,fb,None,false,false)
-                        })?!=1 {return Err("pre-S3 DMA-BUF must queue exactly one right flip".into());}
+                        })?!=1 {return Err("pre-S3 DMA-BUF must queue exactly one original-client flip".into());}
                         let receipt=loop {
                             guard()?;
                             flips.check_deadlines(Instant::now())?;
@@ -2255,15 +2260,15 @@ fn run_active_multi_shm(
                             let [receipt]=received.as_slice() else {return Err("multiple pre-S3 output receipts".into());};
                             if receipt.connector!=route.connector || receipt.crtc!=route.crtc ||
                                 receipt.generation!=identity.generation {
-                                return Err("unrelated KMS receipt during pre-S3 right present".into());
+                                return Err("unrelated KMS receipt during pre-S3 original-client present".into());
                             }
                             break *receipt;
                         };
                         let mut expected=before.clone();
                         let new=expected.active.iter_mut().find(|r|r.connector==route.connector)
-                            .ok_or("lost retained right DRM route")?;
+                            .ok_or("lost retained original-client DRM route")?;
                         if (receipt.framebuffer==new.original_fb)!=preserve {
-                            return Err("unexpected framebuffer in pre-S3 right flip".into());
+                            return Err("unexpected framebuffer in pre-S3 original-client flip".into());
                         }
                         new.original_fb=receipt.framebuffer;
                         let verify=||->Result<(),Box<dyn Error>>{
@@ -2271,7 +2276,7 @@ fn run_active_multi_shm(
                             crate::native_output_topology::verify_unchanged_scanout_epoch(&expected,&before_modes,&live,&modes)?;
                             Ok(())
                         };
-                        if !flips.verify_quiescent_topology()? {return Err("pre-S3 right front is not settled".into());}
+                        if !flips.verify_quiescent_topology()? {return Err("pre-S3 original-client front is not settled".into());}
                         verify()?;
                         if !preserve {
                             println!("MELANIA_NATIVE_S3_PRE_DMA_KMS_FRONT_VERIFIED connector={} crtc={} old_fb={} fb={} generation={}",
@@ -2283,12 +2288,12 @@ fn run_active_multi_shm(
                         Ok(())
                     };
                     *pre_sleep_source.borrow_mut()=Some(source.clone());
-                    let result=present_right(false);
+                    let result=present_role(false);
                     pre_sleep_source.borrow_mut().take();
                     result?;
                     // Deliberately restore verified SHM backing; neither a
                     // client GPU object nor an EGL import crosses S3.
-                    present_right(true)?;
+                    present_role(true)?;
                     guard()?;
                     println!("MELANIA_NATIVE_S3_PRE_DMA_SHM_FRONT_RESTORED=true");
                     // Preserve the original protected recovery snapshot.

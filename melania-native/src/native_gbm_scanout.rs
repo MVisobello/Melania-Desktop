@@ -4425,7 +4425,7 @@ pub use multi_worker::{QemuLiveModeEvent,QemuLiveModeLane,QemuLiveModeNotice,Qem
 
 #[path="native_gbm_dual_wake.rs"]
 mod dual_wake;
-pub use dual_wake::{qemu_protect_dual_after_system_sleep,QemuDualWakeReplay};
+pub use dual_wake::{qemu_protect_dual_after_system_sleep,QemuDualWakeReplay,QemuDualReplayFrames};
 
 /// Diagnostic-only private observer barrier; no device is opened by default.
 pub fn qemu_sleep_capture_barrier(expected:u8,stage:&str)->Result<(),Box<dyn Error>> {
