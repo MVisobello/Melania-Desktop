@@ -659,6 +659,19 @@ pub fn terminal_protected_link()->(TerminalProtectedBridge,TerminalProtectedKms)
         TerminalProtectedKms{request:Some(request),responses,current:None})
 }
 
+fn protected_armed_record(reader:u64,cookie:u64)->String{
+    format!("MELANIA_NATIVE_QEMU_GREETD_PROTECTED_KEYBOARD_ARMED=reader={reader:016x} cookie={cookie:016x}")
+}
+
+#[cfg(test)]
+#[test]
+fn protected_armed_record_matches_the_strict_root_observer(){
+    assert_eq!(protected_armed_record(1,2),
+        "MELANIA_NATIVE_QEMU_GREETD_PROTECTED_KEYBOARD_ARMED=reader=0000000000000001 cookie=0000000000000002");
+    assert_eq!(protected_armed_record(u64::MAX,0xdead),
+        "MELANIA_NATIVE_QEMU_GREETD_PROTECTED_KEYBOARD_ARMED=reader=ffffffffffffffff cookie=000000000000dead");
+}
+
 impl TerminalProtectedBridge {
     pub fn dispatch(&mut self,seat:&smithay::backend::session::libseat::LibSeatSession,
         terminal_active:bool)->std::io::Result<()>{
@@ -676,7 +689,7 @@ impl TerminalProtectedBridge {
                     .try_send(worker).map_err(|_|std::io::Error::other("protected keyboard worker lost arm"))?;
                 use std::io::Write;
                 let scope=current.port.auth_scope;
-                println!("MELANIA_NATIVE_QEMU_GREETD_PROTECTED_KEYBOARD_ARMED reader={:016x} cookie={:016x}",scope.reader,scope.cookie);
+                println!("{}",protected_armed_record(scope.reader,scope.cookie));
                 std::io::stdout().flush()?;
                 self.current=Some(current);
             },
