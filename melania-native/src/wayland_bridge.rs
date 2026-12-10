@@ -424,6 +424,7 @@ struct BridgeState {
     persistent_shutdown_requested:bool,
     persistent_shutdown_signal:Arc<AtomicBool>,
     continuous_worker:Option<ContinuousKmsWorker>,
+    selected_frame_producers_parked:bool,
     // Keep one pending wl_shm buffer per real client surface, not globally.
     continuous_inflight:Option<ContinuousFlight>,
     // Stage89: the token is minted at worker enqueue time. A frame ACK
@@ -722,7 +723,7 @@ impl BridgeState {
     }
 
     fn try_submit_continuous_frame(&mut self)->Result<(),Box<dyn Error>> {
-        if !self.continuous_kms_mode || self.continuous_inflight.is_some()
+        if self.selected_frame_producers_parked || !self.continuous_kms_mode || self.continuous_inflight.is_some()
             || self.persistent_stop_pending() {
             return Ok(());
         }
@@ -3646,6 +3647,7 @@ impl DrmSyncobjHandler for BridgeState {
 }
 impl BridgeState {
     fn explicit_pre_commit(&mut self,surface:&WlSurface) {
+        if self.selected_frame_producers_parked {return;}
         if self.explicit_syncobj.is_none() {return;}
         let (acquire,has_release,dmabuf_id)=with_states(surface,|states|{
             let (acquire,has_release)={
@@ -3906,6 +3908,10 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
+        if self.selected_frame_producers_parked {
+            self.continuous_submission_failure.record("client committed during selected-only queue park".into());
+            return;
+        }
         if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.pre_epoch.is_some() && s.fresh.is_none()) {
             let assignment=with_states(surface,|states|{
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
@@ -6941,6 +6947,8 @@ fn stage_embedded_multi_shm(
     owner:&OwnedSeatCard,card_path:&Path,epoch:PresentationToken,disposable_input_startup:bool,
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<melania_native::retained_gpu_layout::SharedShmRecovery>,
+    late_worker:Option<melania_native::native_gbm_scanout::LateQueueWorker>,
+    late_live:Option<Arc<AtomicBool>>,
     mut lifecycle_pulse:impl FnMut()->Result<(),Box<dyn Error>>,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,LiveMultiModeReceiver),Box<dyn Error>> {
     // Only the disposable protected fresh-import lane gets more TCG
@@ -7017,8 +7025,9 @@ fn stage_embedded_multi_shm(
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,worker_escrow,diagnostic_identity,worker_uncertainty,|| {
-            if !worker_lease.load(std::sync::atomic::Ordering::Acquire) {
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,worker_escrow,diagnostic_identity,worker_uncertainty,late_worker,|| {
+            if !worker_lease.load(std::sync::atomic::Ordering::Acquire) ||
+                late_live.as_ref().is_some_and(|live|!live.load(Ordering::Acquire)) {
                 return Err("bridge revoked the R1 worker lifecycle".into());
             }
             if let Some(identity_fd)=identity_fd.as_ref() {
@@ -8199,7 +8208,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
-        continuous_worker:None,continuous_inflight:None,
+        continuous_worker:None,selected_frame_producers_parked:false,continuous_inflight:None,
         continuous_presentation_token:None,
         continuous_submission_failure:Default::default(),
         prepared_vt:if prepared_vt_enabled {PreparedVt::Armed} else {PreparedVt::Off},
@@ -9024,6 +9033,17 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if multihead_shm && !xwayland_multihead=>true,
         _=>return Err("bound absolute input requires the isolated direct two-head SHM backend".into()),
     };
+    let (late_bridge,late_worker)=match std::env::var("MELANIA_NATIVE_QEMU_LATE_QUEUE_READ_ONLY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>(None,None),
+        Ok("YES_DISPOSABLE_QEMU") if integrated_kms && multihead_shm &&
+            std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var_os("MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED").is_none()=>{
+            let (bridge,worker)=selected_tagged_publication::new_late_bridge();
+            (Some(bridge),Some(worker))
+        }
+        _=>return Err("late queue diagnostic requires the original integrated R1 read-only fixture".into()),
+    };
+    let mut late_queue_settled=false;
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
@@ -9115,7 +9135,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 Some(QemuSleepRestoreProof{original,receipt})
             } else {None};
             let (staged,ready,modes)=stage_embedded_multi_shm(owner,card_path,epoch,bound_absolute || qemu_x11_sleep_redraw,retirement,
-                qemu_dual_retained_sleep.then(||recovery.clone()),||{
+                qemu_dual_retained_sleep.then(||recovery.clone()),late_worker,
+                late_bridge.as_ref().map(|lane|lane.live.clone()),||{
                     events.dispatch(Some(Duration::from_millis(5)),&mut state)?;
                     if state.continuous_worker.is_some() || state.continuous_inflight.is_some() ||
                         !state.native_presentation_guard.accepts(epoch,state.lifecycle.seat_active()) {
@@ -10202,8 +10223,26 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             state.poll_continuous_kms()?;
         }
         display.flush_clients()?;
+        if let Some(lane)=late_bridge.as_ref().filter(|_|!late_queue_settled) {
+            if state.continuous_frame_count>=2 {
+                selected_tagged_publication::exercise_late_bridge(&mut state,lane,|state|{
+                    events.dispatch(Some(Duration::from_millis(5)),state)?;
+                    verify_live_presentation(state,integrated_drm.as_ref())?;
+                    if !session.is_active() || state.gpu_watch.revoked() {
+                        return Err("late queue diagnostic seat/udev revoked".into());
+                    }
+                    display.dispatch_clients(state)?;
+                    display.flush_clients()?;
+                    Ok(())
+                })?;
+                late_queue_settled=true;
+            }
+        }
         if state.continuous_kms_mode && !persistent_kms &&
            state.continuous_frame_count==state.continuous_frame_target {
+            if late_bridge.is_some() && !late_queue_settled {
+                return Err("late queue proof did not settle on both original roles".into());
+            }
             // Frame 13 in the optional tablet proof is compositor-owned
             // damage: NO new client commit and therefore NO callback.
             let compositor_only_minimize=std::env::var("MELANIA_NATIVE_MANAGED_MINIMIZE_QMP")
@@ -11120,3 +11159,7 @@ mod native_x11_clipboard_tests {
         assert!(x11_clipboard_mimes(vec!["application/octet-stream".to_owned()]).is_empty());
     }
 }
+
+#[allow(dead_code)] // Private selected-tagged publication seam; no caller or flag yet.
+#[path="selected_tagged_publication.rs"]
+mod selected_tagged_publication;

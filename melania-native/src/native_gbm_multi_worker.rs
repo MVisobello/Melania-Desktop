@@ -1574,6 +1574,11 @@ fn preflight_qemu_live_scene<'card>(
 /// this backend. The two heads must already be active; this function never
 /// enables a connector or falls back to one. The existing native XDG shell
 /// can use its normal direct transport, without QEMU frame-count ordinals.
+#[path="qemu_late_queue.rs"]
+mod late_queue;
+pub use late_queue::{LateQueueWorker,LateQueueCommand,LateQueueKey,LateQueueReceipt};
+enum WorkerBoundary { Mode(ModeChoice), Late(LateQueueKey) }
+
 pub fn run_qemu_multi_shm_worker(
     stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
@@ -1585,6 +1590,7 @@ pub fn run_qemu_multi_shm_worker(
     escrow:Option<(std::sync::mpsc::SyncSender<()>,std::sync::mpsc::Receiver<()>)>,
     diagnostic_identity:Option<(std::path::PathBuf,crate::native_drm_node_identity::DrmNodeIdentity)>,
     tagged_uncertainty:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    late:Option<LateQueueWorker>,
     mut lifecycle_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     // This alias stays inside the same worker / open file description.
@@ -1637,6 +1643,10 @@ pub fn run_qemu_multi_shm_worker(
         Ok("YES_DISPOSABLE_QEMU") if std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>{},
         _=>return Err("right rate R0 requires isolated exact right startup".into()),
     }
+    if late.is_some() && (escrow.is_none() || tagged_uncertainty.is_some() ||
+        std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
+        return Err("late queue requires the exact isolated R1 read-only fixture".into());
+    }
     match std::env::var("MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT").as_deref() {
         Err(std::env::VarError::NotPresent)=>{},
         Ok("YES_DISPOSABLE_QEMU") if bootstrap.as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
@@ -1648,16 +1658,16 @@ pub fn run_qemu_multi_shm_worker(
                 .iter().all(|key|std::env::var_os(key).is_none())=>{
             return crate::native_atomic_output_test::with_qemu_exact_right_dmt_startup(
                 &card,&mut seat_guard,tagged_uncertainty.as_deref(),|guard|run_active_multi_shm(
-                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,escrow,
+                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,escrow,late,
                     &tagged_quarantined,tagged_uncertainty.as_deref(),guard));
         },
         _=>return Err("exact right DMT startup requires isolated non-preview QEMU bootstrap".into()),
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,None,&tagged_quarantined,None,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,None,None,&tagged_quarantined,None,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,None,&tagged_quarantined,None,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,None,None,&tagged_quarantined,None,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1708,6 +1718,7 @@ fn run_active_multi_shm(
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     escrow:Option<(std::sync::mpsc::SyncSender<()>,std::sync::mpsc::Receiver<()>)>,
+    late:Option<LateQueueWorker>,
     tagged_quarantined:&std::cell::Cell<bool>,
     tagged_uncertainty:Option<&std::sync::atomic::AtomicBool>,
     mut seat_guard:impl FnMut()->Result<(),String>,
@@ -2196,6 +2207,7 @@ fn run_active_multi_shm(
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
+        let mut late_used=false;
         loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
@@ -2205,14 +2217,34 @@ fn run_active_multi_shm(
                     return Err(io::Error::other("direct read attempted with pending multihead flip"));
                 }
                 Ok(())
-            },|| match admission.as_mut() {
-                Some(endpoint)=>endpoint.poll(eligible),
-                None=>Ok(None),
+            },|| {
+                if let Some(lane)=late.as_ref() {
+                    use std::sync::mpsc::TryRecvError;
+                    match lane.commands.try_recv() {
+                        Ok(LateQueueCommand::Park(key)) if !late_used && eligible &&
+                            admission.is_none() && key.0==mode_lane.0=>return Ok(Some(WorkerBoundary::Late(key))),
+                        Ok(_)=>return Err(io::Error::other("late queue command outside admitted frame boundary")),
+                        Err(TryRecvError::Disconnected)=>return Err(io::Error::other("late queue bridge disconnected")),
+                        Err(TryRecvError::Empty)=>{},
+                    }
+                }
+                match admission.as_mut() {
+                    Some(endpoint)=>endpoint.poll(eligible).map(|event|event.map(WorkerBoundary::Mode)),
+                    None=>Ok(None),
+                }
             })?;
             let (identity,job,admitted)=match event {
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
-                ReadEvent::Control(choice)=>{
+                ReadEvent::Control(WorkerBoundary::Late(key))=>{
+                    if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
+                        return Err("late queue grant has unfinished multihead scanout".into());
+                    }
+                    late_queue::exercise(&card,&stream,&gpu,late.as_ref().unwrap(),key,&mut guard)?;
+                    late_used=true;
+                    continue;
+                }
+                ReadEvent::Control(WorkerBoundary::Mode(choice))=>{
                     let identity=prior.ok_or("cannot apply a mode before any confirmed frame")?;
                     let request=admission.take().ok_or("missing live mode admission")?.admit(&card,choice,&mut guard)?;
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOUNDARY_PREVIEW_AFTER={}",identity.sequence);
@@ -2770,4 +2802,22 @@ mod tests {
         cpu[28]=1;
         assert!(frame_identity(&cpu,Some(one)).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn late_queue_control_yields_only_before_beginning_the_next_frame() {
+    let (writer,mut reader)=UnixStream::pair().unwrap();
+    let (_gpu,frames)=std::sync::mpsc::sync_channel(1);
+    let mut lifecycle=crate::native_presentation_guard::NativePresentationGuard::default();
+    lifecycle.arm_initial(true).unwrap();
+    let key=LateQueueKey(lifecycle.ticket(true).unwrap());
+    assert!(matches!(read_frame_event(&mut reader,&frames,None,||Ok(()),||Ok(Some(key))).unwrap(),
+        ReadEvent::Control(returned) if returned==key));
+    // The actual worker uses the socket readiness check to reject even
+    // one queued byte; control-lane delivery alone does not prove idle.
+    (&writer).write_all(&[1]).unwrap();
+    let mut check=[PollFd::new(&reader,PollFlags::IN)];
+    poll(&mut check,0).unwrap();
+    assert!(check[0].revents().contains(PollFlags::IN));
 }
