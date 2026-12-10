@@ -136,6 +136,51 @@ class X11SleepContinuity(unittest.TestCase):
                 wake.guest_receipt_complete(bad, **opts)
         self.assertFalse(wake.guest_receipt_complete(events[:16]+events[17:], **opts))
 
+        # Extend the same ordering fixture with two independently routed
+        # redraws. A missing teardown may not produce a passing receipt.
+        insert = events.index("MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true")
+        right = "MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector=49 crtc=48 old_fb=60 fb=59 vblank=1253"
+        left = "MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector=41 crtc=40 old_fb=58 fb=57 vblank=17385"
+        joint = events[:insert] + [
+            "MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=1 connector=41 crtc=40 old_fb=57 fb=58",
+            "MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=2 connector=49 crtc=48 old_fb=59 fb=60",
+            "MELANIA_NATIVE_SLEEP_DUAL_SCENE_AWAITING_QMP=true",
+            "MELANIA_NATIVE_SLEEP_DUAL_SCENE_QMP_CAPTURE_CONFIRMED=true",
+            "MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true",
+            "MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true",
+            right,
+            "MELANIA_NATIVE_SLEEP_X11_REDRAW_1_AWAITING_QMP=true",
+            "MELANIA_NATIVE_SLEEP_X11_REDRAW_1_QMP_CAPTURE_CONFIRMED=true",
+            "MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true protocol_callback=true",
+            left,
+            left.replace("DUAL_SLEEP_REDRAW_FLIP", "S3_DMA_KMS_FRONT_VERIFIED"),
+            "MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_AWAITING_QMP=true",
+            "MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_QMP_CAPTURE_CONFIRMED=true",
+            "MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1",
+            "MELANIA_NATIVE_S3_DMA_SAME_PEER_PRESENTED=true",
+            "MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true",
+        ] + events[insert:]
+        before = joint.index("MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true")
+        joint[before:before] = [
+            "MELANIA_NATIVE_SLEEP_X11_PRESLEEP_AWAITING_QMP=true",
+            "MELANIA_NATIVE_SLEEP_X11_PRESLEEP_QMP_CAPTURE_CONFIRMED=true",
+        ]
+        tail = joint.index("MELANIA_QEMU_X11_SLEEP_ORIGINAL_GTK_IDENTITY_VERIFIED=true")
+        joint.insert(tail, "MELANIA_QEMU_X11_RIGHT_ORIGINAL_GTK_F9_ROUNDTRIP=true")
+        joint.insert(tail + 2, "MELANIA_QEMU_JOINT_ORIGINAL_NATIVE_AND_X11_CLIENTS_VERIFIED=true")
+        joint_opts = dict(opts, require_dual_replay=True, require_dual_x11_replay=True,
+                          require_dual_x11_redraw=True, require_joint_native_x11=True)
+        self.assertTrue(wake.guest_receipt_complete(joint, **joint_opts))
+        self.assertFalse(wake.guest_receipt_complete(joint[:-1], **joint_opts))
+        with self.assertRaises(RuntimeError):
+            wake.guest_receipt_complete(joint + [right], **joint_opts)
+        with self.assertRaises(RuntimeError):
+            wake.guest_receipt_complete(
+                [line.replace("connector=41 crtc=40 old_fb=58 fb=57",
+                              "connector=43 crtc=42 old_fb=58 fb=57") for line in joint], **joint_opts)
+        self.assertFalse(wake.guest_receipt_complete(
+            [left if line == right else right if line == left else line for line in joint], **joint_opts))
+
     def test_pixel_replay_requires_two_complete_independent_original_images(self):
         from unittest.mock import patch
         wake_path = ROOT / "scripts/wake-qemu-native-sleep.py"

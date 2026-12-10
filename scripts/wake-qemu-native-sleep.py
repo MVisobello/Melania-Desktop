@@ -46,7 +46,7 @@ def guest_receipt_complete(
     require_dual_pam: bool = False, require_dual_replay: bool = False,
     require_dual_input: bool = False, require_dual_redraw: bool = False,
     require_dual_x11_identity: bool = False, require_dual_x11_replay: bool = False,
-    require_dual_x11_redraw: bool = False,
+    require_dual_x11_redraw: bool = False, require_joint_native_x11: bool = False,
 ) -> bool:
     """Require one ordered, complete guest receipt before stopping QEMU."""
     if any(line.startswith("MELANIA_QEMU_SYSTEM_SLEEP_FAIL=") or "Kernel panic" in line
@@ -68,6 +68,16 @@ def guest_receipt_complete(
                                          require_dual_replay == require_dual_x11_replay and
                                          not require_dual_input and not require_dual_redraw):
         raise ValueError("X11 identity/replay requires the protected dual PAM lane without input")
+    if require_joint_native_x11 and not require_dual_x11_redraw:
+        raise ValueError("joint evidence requires scoped X11 redraw")
+    redraw_receipt = (r"MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector=([1-9][0-9]*) "
+                      r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*) vblank=([0-9]+)")
+    if require_joint_native_x11:
+        redraws = [(i, m) for i, line in enumerate(lines) if (m := re.fullmatch(redraw_receipt, line))]
+        if len(redraws) > 2:
+            raise RuntimeError("joint S3 has an unexpected third redraw")
+        if len(redraws) < 2:
+            return False
     identity = (r"gtk=[1-9][0-9]* gtk_start=[1-9][0-9]* xid=0x[1-9a-f][0-9a-f]* "
                 r"xwayland=[1-9][0-9]* xwayland_start=[1-9][0-9]*")
     wake_proof = (
@@ -121,10 +131,17 @@ def guest_receipt_complete(
                   r"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1",) if require_dual_redraw else ()),
                *((r"MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true",
                   r"MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true",
-                  r"MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector=[1-9][0-9]* crtc=[1-9][0-9]* old_fb=[1-9][0-9]* fb=[1-9][0-9]* vblank=[0-9]+",
+                  (re.escape(lines[redraws[0][0]]) if require_joint_native_x11 else
+                   r"MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector=[1-9][0-9]* crtc=[1-9][0-9]* old_fb=[1-9][0-9]* fb=[1-9][0-9]* vblank=[0-9]+"),
                   r"MELANIA_NATIVE_SLEEP_X11_REDRAW_1_AWAITING_QMP=true",
                   r"MELANIA_NATIVE_SLEEP_X11_REDRAW_1_QMP_CAPTURE_CONFIRMED=true",
                   r"MELANIA_NATIVE_X11_FRESH_KMS_FRAME=true protocol_callback=(?:true|false)",) if require_dual_x11_redraw else ()),
+               *((re.escape(lines[redraws[1][0]]),
+                  re.escape(lines[redraws[1][0]]).replace("DUAL_SLEEP_REDRAW_FLIP", "S3_DMA_KMS_FRONT_VERIFIED"),
+                  r"MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_AWAITING_QMP=true",
+                  r"MELANIA_NATIVE_SLEEP_DUAL_REDRAW_1_QMP_CAPTURE_CONFIRMED=true",
+                  r"MELANIA_NATIVE_SLEEP_AUTH_REDRAW_CALLBACK_AFTER_CAPTURE=1",
+                  r"MELANIA_NATIVE_S3_DMA_SAME_PEER_PRESENTED=true",) if require_joint_native_x11 else ()),
                r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_VISUAL_VERIFIED_AND_REVOKED=true",) if require_dual_replay else ()),
             r"MELANIA_NATIVE_DUAL_SLEEP_PROTECTED_CONSOLE_RESTORED=true",
             *((r"MELANIA_NATIVE_X11_SLEEP_AFTER " + identity,) if require_dual_x11_identity else ()),
@@ -157,6 +174,7 @@ def guest_receipt_complete(
         *((r"MELANIA_QEMU_X11_RIGHT_ORIGINAL_GTK_F9_ROUNDTRIP=true",) if require_dual_x11_redraw else ()),
         *((r"MELANIA_QEMU_X11_SLEEP_ORIGINAL_GTK_IDENTITY_VERIFIED=true",) if require_dual_x11_identity else
           ((r"MELANIA_QEMU_SLEEP_TWO_CLIENT_CALLBACKS_VERIFIED=true",) if require_bridge or require_dual_retained else ()) ),
+        *((r"MELANIA_QEMU_JOINT_ORIGINAL_NATIVE_AND_X11_CLIENTS_VERIFIED=true",) if require_joint_native_x11 else ()),
         r"MELANIA_QEMU_SYSTEM_SUSPEND_TO_RAM_PASS=true",
         r"MELANIA_NATIVE_SESSION_READY=false",
         r"MELANIA_QEMU_SYSTEM_SLEEP_GUEST_EXIT=0",
@@ -210,9 +228,8 @@ def guest_receipt_complete(
         right_replay = next(m for line in lines if (m := re.fullmatch(
             r"MELANIA_NATIVE_DUAL_SLEEP_REPLAY_ACK=2 connector=([1-9][0-9]*) "
             r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*)", line)))
-        redraw = next(m for line in lines if (m := re.fullmatch(
-            r"MELANIA_NATIVE_DUAL_SLEEP_REDRAW_FLIP connector=([1-9][0-9]*) "
-            r"crtc=([1-9][0-9]*) old_fb=([1-9][0-9]*) fb=([1-9][0-9]*) vblank=([0-9]+)", line)))
+        redraw = (redraws[0][1] if require_joint_native_x11 else
+                  next(m for line in lines if (m := re.fullmatch(redraw_receipt, line))))
         left = first_replay.groups()
         right = right_replay.groups()
         connector, crtc, old_fb, new_fb, vblank = redraw.groups()
@@ -220,6 +237,12 @@ def guest_receipt_complete(
                 connector == left[0] or crtc == left[1] or len(set((*left[2:], old_fb, new_fb))) != 4
                 or any(int(value) > 0xFFFFFFFF for value in redraw.groups())):
             raise RuntimeError("redraw did not flip the authenticated right route to its other owned framebuffer")
+        if require_joint_native_x11:
+            native = redraws[1][1].groups()
+            if native[:4] != (left[0], left[1], left[3], left[2]) or any(
+                    int(value) > 0xFFFFFFFF for value in native):
+                raise RuntimeError("joint native redraw did not flip the authenticated left route")
+
     return True
 
 
@@ -229,7 +252,7 @@ def wait_for_guest_receipt(
     require_dual_pam: bool = False, require_dual_replay: bool = False,
     require_dual_input: bool = False, require_dual_redraw: bool = False,
     require_dual_x11_identity: bool = False, require_dual_x11_replay: bool = False,
-    require_dual_x11_redraw: bool = False,
+    require_dual_x11_redraw: bool = False, require_joint_native_x11: bool = False,
 ) -> None:
     while time.monotonic() < deadline:
         serial = path.read_text(errors="replace")
@@ -238,7 +261,8 @@ def wait_for_guest_receipt(
         if guest_receipt_complete(lines, require_logind, require_bridge, require_authenticated,
                                   require_dual_retained, require_dual_pam, require_dual_replay,
                                   require_dual_input, require_dual_redraw, require_dual_x11_identity,
-                                  require_dual_x11_replay, require_dual_x11_redraw):
+                                  require_dual_x11_replay, require_dual_x11_redraw,
+                                  require_joint_native_x11):
             return
         time.sleep(0.15)
     raise TimeoutError("no complete guest suspend receipt after wake")
@@ -803,7 +827,8 @@ def main() -> None:
                            args.require_bridge, args.require_authenticated, args.require_dual_retained,
                            args.require_dual_pam, args.require_dual_replay, args.require_dual_input,
                            args.require_dual_redraw, args.require_dual_x11_identity,
-                           args.require_dual_x11_replay, args.require_dual_x11_redraw)
+                           args.require_dual_x11_replay, args.require_dual_x11_redraw,
+                           args.require_joint_native_x11)
     if args.require_input:
         require_authenticated_stream(args.serial.read_text(errors="replace"))
     if state() != "running":
