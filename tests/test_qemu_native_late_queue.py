@@ -60,3 +60,36 @@ class LateQueueEvidence(unittest.TestCase):
         records.insert(4,records[3])
         with self.assertRaises(ValueError):
             guest.validate_late_queue_serial(records)
+
+
+class LateStartupEvidence(unittest.TestCase):
+    def records(self):
+        def phase(name,elapsed):
+            return f"MELANIA_NATIVE_QEMU_LATE_STARTUP_PHASE stage={name} elapsed_ms={elapsed}"
+        return [phase("normal_spare_begin",1400),
+                "MELANIA_NATIVE_QEMU_ROTATION_SPARE=Normal scale120=180 samples=4",
+                phase("normal_spare_complete",2850),
+                phase("dual_submit_begin",3400),phase("dual_submit_complete",4600),
+                "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2",
+                phase("dual_scanout_complete",4650),phase("r1_request",4700),
+                "MELANIA_NATIVE_QEMU_R1_BRIDGE_ESCROW=live_dispatch_no_producer",
+                phase("r1_readback_complete",4740),
+                "MELANIA_NATIVE_QEMU_LATE_STARTUP_READY elapsed_ms=4730 budget_ms=8000",
+                "MELANIA_NATIVE_WAYLAND_SOCKET_READY=wayland-disposable"]
+
+    def test_exact_ready_phase_preserves_quiet_scope_and_8s(self):
+        guest.validate_late_startup_serial(self.records())
+
+    def test_rejects_missing_dual_ack_or_visible_rotation_or_wide_clock_or_terminal(self):
+        for index,replacement in [
+            (1,"MELANIA_NATIVE_QEMU_ROTATION_SPARE=Degrees90 scale120=180 samples=4"),
+            (5,"MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=1"),
+            (10,"MELANIA_NATIVE_QEMU_LATE_STARTUP_READY elapsed_ms=4730 budget_ms=16000"),
+        ]:
+            with self.subTest(replacement=replacement),self.assertRaises(ValueError):
+                rows=self.records()
+                rows[index]=replacement
+                guest.validate_late_startup_serial(rows)
+        with self.assertRaises(ValueError):
+            guest.validate_late_startup_serial(self.records()+[
+                "MELANIA_NATIVE_QEMU_LATE_STARTUP_TERMINAL cause=Timeout granted=false elapsed_ms=8000 budget_ms=8000"])

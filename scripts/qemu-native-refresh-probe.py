@@ -563,6 +563,41 @@ def validate_late_queue_serial(lines):
         raise ValueError("late read-only evidence contains a write or premature role teardown")
 
 
+def validate_late_startup_serial(lines):
+    phases=("normal_spare_begin","normal_spare_complete","dual_submit_begin",
+            "dual_submit_complete","dual_scanout_complete","r1_request","r1_readback_complete")
+    prefix="MELANIA_NATIVE_QEMU_LATE_STARTUP_PHASE stage="
+    got=[]
+    for index,line in enumerate(lines):
+        if line.startswith(prefix):
+            stage,separator,elapsed=line[len(prefix):].partition(" elapsed_ms=")
+            if not separator or not elapsed.isascii() or not elapsed.isdecimal():
+                raise ValueError("late startup invalid elapsed observation")
+            got.append((stage,index,int(elapsed)))
+    if tuple(x[0] for x in got)!=phases or [x[2] for x in got]!=sorted(x[2] for x in got):
+        raise ValueError("late startup missing or out-of-order actual phases")
+    def unique(prefix):
+        matches=[(i,line[len(prefix):]) for i,line in enumerate(lines) if line.startswith(prefix)]
+        if len(matches)!=1:
+            raise ValueError("late startup missing or duplicate "+prefix)
+        return matches[0]
+    spare_at,spare=unique("MELANIA_NATIVE_QEMU_ROTATION_SPARE=")
+    boot_at,boot=unique("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT ")
+    grant_at,grant=unique("MELANIA_NATIVE_QEMU_R1_BRIDGE_ESCROW=")
+    ready_at,ready=unique("MELANIA_NATIVE_QEMU_LATE_STARTUP_READY ")
+    socket_at,socket=unique("MELANIA_NATIVE_WAYLAND_SOCKET_READY=")
+    elapsed,sep,budget=ready.partition(" budget_ms=")
+    elapsed=elapsed.removeprefix("elapsed_ms=")
+    if (spare!="Normal scale120=180 samples=4" or boot!="outputs=2 verified=2" or
+        grant!="live_dispatch_no_producer" or not socket or not sep or budget!="8000" or
+        not elapsed.isascii() or not elapsed.isdecimal() or
+        not (got[0][1]<spare_at<got[1][1]<got[3][1]<boot_at<got[4][1]<got[5][1]<
+             grant_at<got[6][1]<ready_at<socket_at)):
+        raise ValueError("late startup did not keep actual normal warm-up, two heads, escrow and 8s readiness")
+    if any(line.startswith("MELANIA_NATIVE_QEMU_LATE_STARTUP_TERMINAL ") for line in lines):
+        raise ValueError("late startup recorded a terminal mailbox failure")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action=parser.add_mutually_exclusive_group(required=True)
@@ -581,7 +616,18 @@ def main():
     action.add_argument("--kernel-offers-r1-read-only-serial", type=Path)
     action.add_argument("--kernel-offers-tagged-serial", type=Path)
     action.add_argument("--kernel-offers-late-queue-serial", type=Path)
+    action.add_argument("--kernel-offers-late-startup-serial", type=Path)
     args = parser.parse_args()
+    if args.kernel_offers_late_startup_serial:
+        try:
+            lines=args.kernel_offers_late_startup_serial.read_text().splitlines()
+            validate_kernel_offers_serial(lines,exact_active=True,test_only=True,r1_read_only=True)
+            validate_late_queue_serial(lines)
+            validate_late_startup_serial(lines)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
+            parser.exit(1,f"QEMU retained late startup proof refused: {err}\n")
+        print("MELANIA_QEMU_LATE_QUEUE_BOUNDED_STARTUP_PROVEN=true")
+        return
     if args.kernel_offers_late_queue_serial:
         try:
             lines=args.kernel_offers_late_queue_serial.read_text().splitlines()

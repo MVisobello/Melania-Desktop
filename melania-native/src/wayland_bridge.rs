@@ -7021,7 +7021,8 @@ fn stage_embedded_multi_shm(
         retirement.is_some() && retained_sleep.is_some(),
         |flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"),
     );
-    let startup_clock=(diagnostic || slower_qemu_fresh_import).then(Instant::now);
+    let late_startup_telemetry=late_worker.is_some();
+    let startup_clock=(diagnostic || slower_qemu_fresh_import || late_startup_telemetry).then(Instant::now);
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
@@ -7081,10 +7082,20 @@ fn stage_embedded_multi_shm(
                 Ok(_)|Err(TryRecvError::Disconnected)=>break Err(RecvTimeoutError::Disconnected),
                 Err(TryRecvError::Empty)=>{},
             }
-        }.inspect_err(|_|lease_live.store(false,Ordering::Release))
+        }.inspect_err(|error|{
+            if late_startup_telemetry {
+                println!("MELANIA_NATIVE_QEMU_LATE_STARTUP_TERMINAL cause={error:?} granted={granted} elapsed_ms={} budget_ms={}",
+                    mailbox_started.elapsed().as_millis(),startup_budget.as_millis());
+            }
+            lease_live.store(false,Ordering::Release);
+        })
     } else {ready_rx.recv_timeout(startup_budget)};
     match result {
         Ok(ready)=>{
+            if late_startup_telemetry {
+                println!("MELANIA_NATIVE_QEMU_LATE_STARTUP_READY elapsed_ms={} budget_ms={}",
+                    mailbox_started.elapsed().as_millis(),startup_budget.as_millis());
+            }
             // Release the diagnostic loan only when its boot gate is complete.
             drop(diagnostic_loan);
             if let Some(clock)=startup_clock {

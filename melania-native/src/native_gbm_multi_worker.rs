@@ -1710,6 +1710,36 @@ fn same_lease_retry_rejects_non_context_errors_and_string_lookalikes() {
     assert!(!is_typed_egl_context_loss(&io::Error::other("EGL_CONTEXT_LOST")));
 }
 
+fn late_read_only_normal_spare(late:bool,proof_pixels:bool,mut present:impl FnMut(&str)->bool)
+    ->Result<bool,&'static str>{
+    if !late {return Ok(false);}
+    if !proof_pixels || [
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+        "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+        "MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE",
+        "MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT",
+    ].into_iter().any(&mut present) {
+        return Err("retained R1 late startup requires the exact unrotated two-window pixel proof");
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn late_read_only_normal_spare_keeps_rotated_and_stock_proofs_isolated(){
+    assert_eq!(late_read_only_normal_spare(false,true,|_|true),Ok(false));
+    assert_eq!(late_read_only_normal_spare(true,true,|_|false),Ok(true));
+    assert!(late_read_only_normal_spare(true,false,|_|false).is_err());
+    assert!(late_read_only_normal_spare(true,true,|flag|
+        flag=="MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN").is_err());
+    assert!(late_read_only_normal_spare(true,true,|flag|
+        flag=="MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").is_err());
+}
+
 fn run_active_multi_shm(
     mut stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
@@ -1734,6 +1764,13 @@ fn run_active_multi_shm(
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("invalid isolated native XDG pixel oracle opt-in".into()),
+    };
+    let normal_spare_only=late_read_only_normal_spare(late.is_some(),proof_pixels,
+        |flag|std::env::var_os(flag).is_some())?;
+    let mark_startup=|stage|{
+        if let Some(clock)=startup_clock.filter(|_|normal_spare_only) {
+            println!("MELANIA_NATIVE_QEMU_LATE_STARTUP_PHASE stage={stage} elapsed_ms={}",clock.elapsed().as_millis());
+        }
     };
     let black_boot_probe=match std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -1829,7 +1866,12 @@ fn run_active_multi_shm(
     if proof_pixels {
         guard()?;
         let mut spare=allocator.create_buffer(96,60,Fourcc::Argb8888,&[Modifier::Linear])?;
-        verify_qemu_oriented_spare(&mut renderer,&mut spare)?;
+        mark_startup("normal_spare_begin");
+        // Preserve the real normal EGL warm-up and all live scanout
+        // samples. Three unused rotation readbacks do not belong on
+        // the exact unrotated late-queue fixture's hard startup path.
+        verify_qemu_oriented_spare(&mut renderer,&mut spare,normal_spare_only)?;
+        mark_startup("normal_spare_complete");
         guard()?;
     }
     let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
@@ -2102,6 +2144,7 @@ fn run_active_multi_shm(
         };
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
+        mark_startup("dual_submit_begin");
         for route in &topology.active {flips.invalidate_output(route.connector);}
         let mut black_fronts=crate::native_protected_scanout::QemuDualBlackProof::default();
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
@@ -2115,6 +2158,7 @@ fn run_active_multi_shm(
             }
             guard()
         })?!=2 {return Err("both heads did not queue the initial frame".into());}
+        mark_startup("dual_submit_complete");
         let mut boot=std::collections::BTreeSet::new();
         while boot.len()!=2 {
             guard()?;
@@ -2140,6 +2184,7 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        mark_startup("dual_scanout_complete");
         if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
             crate::native_atomic_output_test::qemu_exact_right_rate_test_only(&card,&mut guard)?;
             if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
@@ -2147,10 +2192,12 @@ fn run_active_multi_shm(
                     return Err("read-only R1 refused a non-quiescent presenter".into());
                 }
                 let (request,grant)=escrow.ok_or("read-only R1 missing worker handoff")?;
+                mark_startup("r1_request");
                 request.try_send(()).map_err(|_|"read-only R1 lost escrow request lane")?;
                 grant.recv_timeout(Duration::from_secs(2)).map_err(|_|"read-only R1 bridge did not grant escrow")?;
                 guard()?;
                 qemu_read_only_queue_boundary(&card,&mut guard)?;
+                mark_startup("r1_readback_complete");
                 if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
                     use std::sync::atomic::Ordering;
                     let uncertainty=tagged_uncertainty.ok_or("tagged diagnostic lacks terminal uncertainty owner")?;
