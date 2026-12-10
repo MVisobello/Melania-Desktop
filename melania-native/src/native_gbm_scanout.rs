@@ -3434,6 +3434,7 @@ fn draw_oriented_logical_output_scene(
 /// detect a transposition or a mirrored/incorrect source transform.
 fn verify_qemu_oriented_spare(
     renderer:&mut GlesRenderer,buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+    normal_only:bool,
 )->Result<(),Box<dyn Error>> {
     use crate::{native_mode_preview::OutputOrientation::*,output_scale::{OutputScale120,ScanoutProjection,ScaledOutput}};
     let output=ScaledOutput{id:1,logical_x:-120,logical_y:24,
@@ -3450,6 +3451,7 @@ fn verify_qemu_oriented_spare(
     let tex=renderer.import_memory(&image,Fourcc::Argb8888,(8,8).into(),false)?;
     for (mode,indices) in [(Normal,[0,1,2,3]),(Degrees90,[2,0,3,1]),
         (Degrees180,[3,2,1,0]),(Degrees270,[1,3,0,2])] {
+        if normal_only && mode!=Normal {continue;}
         let map=ScanoutProjection::new(output,mode).ok_or("invalid disposable rotation proof")?;
         let upright=map.desktop_head().logical_rect().ok_or("invalid rotated proof extent")?;
         let mut target=renderer.bind(buffer)?;

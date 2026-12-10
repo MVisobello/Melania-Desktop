@@ -2249,6 +2249,9 @@ run_native_xdg_multihead_shm_probe() (
       python3 /mnt/melania-native/qemu-native-refresh-probe.py "$inspect_mode" ||
         fatal 'dual_refresh_inventory_observer_failed'
     if [[ "$active_selected" == YES_DISPOSABLE_QEMU ]]; then
+      [[ "$(grep -Fxc 'MELANIA_NATIVE_QEMU_ROTATION_SPARE=Normal scale120=180 samples=4' "$dir/server.log")" == 1 ]] &&
+        [[ "$(grep -c '^MELANIA_NATIVE_QEMU_ROTATION_SPARE=' "$dir/server.log")" == 1 ]] ||
+        fatal 'active_selected_normal_spare_scope_missing'
       local capture_gate="$dir/active-selected-captured"
       MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
       MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \

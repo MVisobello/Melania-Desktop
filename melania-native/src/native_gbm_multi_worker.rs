@@ -1728,6 +1728,39 @@ fn same_lease_retry_rejects_non_context_errors_and_string_lookalikes() {
     assert!(!is_typed_egl_context_loss(&io::Error::other("EGL_CONTEXT_LOST")));
 }
 
+/// The retained refresh fixture exercises two unrotated heads. Keep the
+/// normal EGL warm-up but defer to the dedicated fixtures for rotation.
+fn active_selected_normal_spare(active: bool, proof_pixels: bool, mut present: impl FnMut(&str) -> bool)
+    -> Result<bool, &'static str> {
+    if !active { return Ok(false); }
+    if !proof_pixels || [
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+        "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW",
+        "MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE",
+        "MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT",
+    ].into_iter().any(&mut present) {
+        return Err("retained active refresh requires the unrotated two-window pixel proof");
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn active_selected_normal_spare_remains_scoped() {
+    assert_eq!(active_selected_normal_spare(false, true, |_| true), Ok(false));
+    assert_eq!(active_selected_normal_spare(true, true, |_| false), Ok(true));
+    assert!(active_selected_normal_spare(true, false, |_| false).is_err());
+    for flag in ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE",
+        "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP"] {
+        assert!(active_selected_normal_spare(true, true, |key| key == flag).is_err());
+    }
+}
+
 fn run_active_multi_shm(
     mut stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
@@ -1755,6 +1788,8 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("invalid isolated native XDG pixel oracle opt-in".into()),
     };
+    let normal_spare_only=active_selected_normal_spare(post_ready_owner.is_some(),proof_pixels,
+        |flag|std::env::var_os(flag).is_some())?;
     let black_boot_probe=match std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
@@ -1849,7 +1884,7 @@ fn run_active_multi_shm(
     if proof_pixels {
         guard()?;
         let mut spare=allocator.create_buffer(96,60,Fourcc::Argb8888,&[Modifier::Linear])?;
-        verify_qemu_oriented_spare(&mut renderer,&mut spare)?;
+        verify_qemu_oriented_spare(&mut renderer,&mut spare,normal_spare_only)?;
         guard()?;
     }
     let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
