@@ -363,13 +363,34 @@ struct SelectedWireClient {
     pending:Option<u64>,
     last_cookie:u64,
     completed:u8,
+    fresh_frame:bool,
+}
+
+fn selected_wire_expected_callbacks(fresh_frame:bool,completed:u8)->Option<u32> {
+    match (fresh_frame,completed) {
+        (_,0)|(false,1)=>Some(2),
+        (true,1)=>Some(3),
+        _=>None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_wire_frame_callbacks_match_phase() {
+    assert_eq!(selected_wire_expected_callbacks(true,0),Some(2));
+    assert_eq!(selected_wire_expected_callbacks(true,1),Some(3));
+    assert_eq!(selected_wire_expected_callbacks(false,0),Some(2));
+    assert_eq!(selected_wire_expected_callbacks(false,1),Some(2));
+    assert_eq!(selected_wire_expected_callbacks(true,2),None);
+    assert_eq!(selected_wire_expected_callbacks(false,2),None);
 }
 
 impl Dispatch<RateObserver,()> for Client {
     fn event(state:&mut Self,proxy:&RateObserver,event:RateEvent,_:&(),_:&Connection,_:&QueueHandle<Self>) {
         let Some(wire)=state.selected_wire.as_mut() else {return;};
         let result=(||->Option<()>{
-            if wire.proxy.as_ref()!=Some(proxy) || !wire.attached || state.frame_done_count!=2 ||
+            if wire.proxy.as_ref()!=Some(proxy) || !wire.attached ||
+                selected_wire_expected_callbacks(wire.fresh_frame,wire.completed)!=Some(state.frame_done_count) ||
                 state.output_enters!=[1,1] || state.output_enter_error ||
                 !state.first_surface.as_ref().is_some_and(Proxy::is_alive) ||
                 !state.second_surface.as_ref().is_some_and(Proxy::is_alive) {
@@ -1049,6 +1070,7 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if active_capture.is_some() && !active_keep=>true,
         _=>return Err("fresh preview test requires isolated timeout and exact original wire peer".into()),
     };
+    if let Some(wire)=state.selected_wire.as_mut() {wire.fresh_frame=active_preview_frame;}
     let managed_role_pixels=std::env::var("MELANIA_QEMU_MANAGED_ROLE_CLIENT")
         .as_deref()==Ok("YES_QEMU_VM");
     let wake_input_only=match std::env::var("MELANIA_QEMU_DUAL_WAKE_INPUT_ONLY").as_deref() {
