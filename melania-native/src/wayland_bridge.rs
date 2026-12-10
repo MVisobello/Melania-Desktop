@@ -214,6 +214,7 @@ struct QemuS3DmaProtocol {
     imported:Option<(wl_buffer::WlBuffer,GlesTexture,Dmabuf)>,
     pending:Option<WlCallback>,
     pre_epoch:Option<PresentationToken>,
+    pre_baseline:(u64,u32),
     pre_buffer:Option<wl_buffer::WlBuffer>,
     pre_presented:bool,
     presented:bool,
@@ -1205,9 +1206,10 @@ impl BridgeState {
             let scoped_pre=self.qemu_s3_dma_protocol.as_ref().filter(|scope|
                 scope.pre_buffer.as_ref()==Some(&completed.resource));
             if let Some(scope)=scoped_pre {
-                if !is_gpu_client || scope.role!=completed.key || self.continuous_frame_count!=3 ||
+                if !is_gpu_client || scope.role!=completed.key ||
+                    scope.pre_baseline.0.checked_add(1)!=Some(self.continuous_frame_count) ||
                     self.known_window_surfaces.get(scope.slot)!=Some(&scope.role) ||
-                    self.frame_callback_count!=2 || !is_live || newer_gpu_update ||
+                    self.frame_callback_count!=scope.pre_baseline.1 || !is_live || newer_gpu_update ||
                     !completed.notify_frame || !completed.resource.is_alive() ||
                     self.native_presentation_guard.ticket(self.lifecycle.seat_active())!=scope.pre_epoch {
                     return Err("pre-S3 DMA-BUF ACK mismatch".into());
@@ -1222,7 +1224,9 @@ impl BridgeState {
             if !explicit_buffer {completed.resource.release();}
             if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|scope|
                 scope.pre_buffer.as_ref()==Some(&completed.resource)) {
-                if self.frame_callback_count!=3 {return Err("pre-S3 DMA-BUF lost its callback".into());}
+                if scope.pre_baseline.1.checked_add(1)!=Some(self.frame_callback_count) {
+                    return Err("pre-S3 DMA-BUF lost its callback".into());
+                }
                 scope.pre_presented=true;
                 println!("MELANIA_NATIVE_S3_PRE_DMA_ACK surface={} buffer={}",
                     scope.role.id().protocol_id(),completed.resource.id().protocol_id());
@@ -8018,7 +8022,7 @@ fn qemu_s3_start_old_protocol_global(
     } else {None};
     state.qemu_s3_dma_protocol=Some(QemuS3DmaProtocol{
         slot,peer,role,old,fresh:None,renderer:pre_import,imported:None,pending:None,
-        pre_epoch,pre_buffer:None,pre_presented:false,presented:false,old_failed:false,returned:false,failed:false,
+        pre_epoch,pre_baseline:(state.continuous_frame_count,state.frame_callback_count),pre_buffer:None,pre_presented:false,presented:false,old_failed:false,returned:false,failed:false,
     });
     Ok(())
 }
@@ -8113,19 +8117,52 @@ fn qemu_s3_probe_fresh_protocol(
 /// Only two idle test clients may cross the preparation boundary. Their
 /// ordinary input and frames remain suspended after wake; only a separate
 /// fresh, protected scanout may run.
+fn qemu_pre_sleep_frame_pair(
+    joint:bool, frames:u64, callbacks:u32, scoped:Option<(u64,u32)>,
+)->bool {
+    // A real X11 app can present its initial XWayland backing before its
+    // GTK paint. Unlike the controlled SHM client, not every X11 commit
+    // requests a callback. Freeze the counters once the exact original
+    // roles and the painted right window are idle, then require exactly
+    // one additional verified presentation and native callback.
+    let admissible=|f:u64,c:u32| if joint {
+        (2..=4).contains(&f) && (1..=f).contains(&u64::from(c))
+    } else {f==2 && c==2};
+    match scoped {
+        None=>admissible(frames,callbacks),
+        Some((f,c))=>admissible(f,c) && f.checked_add(1)==Some(frames) &&
+            c.checked_add(1)==Some(callbacks),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn joint_s3_native_frame_follows_verified_x11_startup_baseline() {
+    assert!(qemu_pre_sleep_frame_pair(true,3,2,None));
+    assert!(qemu_pre_sleep_frame_pair(true,4,3,Some((3,2))));
+    assert!(qemu_pre_sleep_frame_pair(true,4,2,Some((3,1))));
+    assert!(!qemu_pre_sleep_frame_pair(true,4,2,Some((3,2))));
+    assert!(!qemu_pre_sleep_frame_pair(true,5,3,Some((3,2))));
+    assert!(!qemu_pre_sleep_frame_pair(true,5,3,None));
+    assert!(!qemu_pre_sleep_frame_pair(true,3,0,None));
+    assert!(!qemu_pre_sleep_frame_pair(false,3,2,None));
+    assert!(qemu_pre_sleep_frame_pair(false,3,3,Some((2,2))));
+}
+
 fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
     let stable_frames=if state.qemu_x11_sleep_identity && !state.qemu_combined_sleep_clients {
         state.qemu_s3_dma_protocol.is_none() && state.continuous_frame_count>=2
     } else {
-        let frames=match state.qemu_s3_dma_protocol.as_ref() {
+        let scoped=match state.qemu_s3_dma_protocol.as_ref() {
             Some(scope) if scope.pre_epoch.is_some() => {
                 if scope.failed || !scope.pre_presented || scope.pre_buffer.is_some() ||
                     !state.client_dmabuf_imports.is_empty() {return false;}
-                3
+                Some(scope.pre_baseline)
             }
-            _=>2,
+            _=>None,
         };
-        state.continuous_frame_count==frames && u64::from(state.frame_callback_count)==frames
+        qemu_pre_sleep_frame_pair(state.qemu_combined_sleep_clients,
+            state.continuous_frame_count,state.frame_callback_count,scoped)
     };
     stable_frames &&
     state.continuous_inflight.is_none() && state.continuous_pending.is_none() &&

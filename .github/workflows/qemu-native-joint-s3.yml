@@ -61,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -77,8 +77,8 @@ jobs:
           git rev-parse 'HEAD^{tree}' > reports/x11-sleep-continuity/source-tree.txt
           test "$(git rev-parse HEAD^1)" = '6560250bdac7d7f24fd5994210fc45149d95fa57'
           test "$(git rev-parse 'HEAD^1^{tree}')" = '18d38b1a4ff70f93b3f578cb910f217c16d6e0e4'
-          test "$(git rev-parse HEAD~2)" = '6fe720ceb9ae850e7a92e016d115d42e6ca2bd72'
-          test "$(git rev-parse 'HEAD~2^{tree}')" = 'b9fcfe99c72fcb5932821e7de3fff669caf0e402'
+          test "$(git rev-parse HEAD~3)" = '6fe720ceb9ae850e7a92e016d115d42e6ca2bd72'
+          test "$(git rev-parse 'HEAD~3^{tree}')" = 'b9fcfe99c72fcb5932821e7de3fff669caf0e402'
           sudo apt-get -o Acquire::http::No-Cache=true update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \

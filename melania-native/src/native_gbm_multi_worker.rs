@@ -2228,7 +2228,11 @@ fn run_active_multi_shm(
                 }
                 if let DirectGpuUpdate::Buffer(source)=&job.2 {
                     use smithay::backend::allocator::Buffer as _;
-                    if !pre_sleep_dma || identity.sequence!=3 || job.1!=pre_sleep_slot ||
+                    let within_fixture_bound=if pre_sleep_slot==1 {
+                        (3..=5).contains(&identity.sequence) && prior.is_some_and(|last|
+                            last.sequence.checked_add(1)==Some(identity.sequence))
+                    } else {identity.sequence==3};
+                    if !pre_sleep_dma || !within_fixture_bound || job.1!=pre_sleep_slot ||
                         scene.windows().len()!=2 || scene.windows().iter().any(|w|!w.visible) ||
                         !flips.verify_quiescent_topology()? {
                         return Err("unscoped DMA-BUF refused by retained SHM worker".into());
