@@ -2118,7 +2118,8 @@ run_native_xdg_multihead_shm_probe() (
   fi
   local settings_try="${MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY:-}"
   if [[ -n "$settings_try" ]]; then
-    [[ "$settings_try" == YES_DISPOSABLE_QEMU && "$active_selected" == YES_DISPOSABLE_QEMU ]] ||
+    [[ ( "$settings_try" == YES_DISPOSABLE_QEMU || "$settings_try" == YES_DISPOSABLE_QEMU_GTK ) &&
+       "$active_selected" == YES_DISPOSABLE_QEMU ]] ||
       fatal 'retained_settings_requires_exact_active_selected_scope'
     server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY=YES_DISPOSABLE_QEMU)
   fi
@@ -2346,6 +2347,24 @@ run_native_xdg_multihead_shm_probe() (
         [[ "$(grep -c '^MELANIA_NATIVE_QEMU_ROTATION_SPARE=' "$dir/server.log")" == 1 ]] ||
         fatal 'active_selected_normal_spare_scope_missing'
       local capture_gate="$dir/active-selected-captured"
+      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK ]]; then
+        local gtk_binary=/mnt/melania-native/melania-gtk-display-fixture
+        local endpoint="$XDG_RUNTIME_DIR/melania-$server_pid-display-preview.sock"
+        [[ -x "$gtk_binary" && ! -e "$endpoint" ]] || fatal 'retained_settings_gtk_startup_scope_invalid'
+        MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_RETAINED_REFRESH=YES_DISPOSABLE_QEMU \
+          GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo \
+          timeout --signal=TERM --kill-after=3s 30s xvfb-run -a "$gtk_binary" \
+          --ignored --exact qemu_display_fixture::gtk_settings_requests_exact_same_size_refresh --nocapture \
+          > "$dir/retained-settings-gtk.log" 2>&1 &
+        control_pid=$!
+        for _ in $(seq 1 200); do
+          grep -Fxq 'MELANIA_QEMU_GTK_RETAINED_REFRESH_READY=true' "$dir/retained-settings-gtk.log" && break
+          kill -0 "$control_pid" && kill -0 "$server_pid" || break
+          sleep .05
+        done
+        grep -Fxq 'MELANIA_QEMU_GTK_RETAINED_REFRESH_READY=true' "$dir/retained-settings-gtk.log" ||
+          { cat "$dir/retained-settings-gtk.log"; fatal 'retained_settings_gtk_not_ready'; }
+      fi
       MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
       MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
@@ -2391,6 +2410,14 @@ run_native_xdg_multihead_shm_probe() (
           python3 /mnt/melania-native/qemu-native-refresh-probe.py --retained-settings-refresh-try "$settings_socket")" ||
           fatal 'retained_settings_catalog_request_failed'
         report "$settings_receipt"
+      elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK ]]; then
+        local gtk_rc=0
+        wait "$control_pid" || gtk_rc=$?
+        control_pid=''
+        cat "$dir/retained-settings-gtk.log"
+        [[ "$gtk_rc" == 0 ]] &&
+          [[ "$(grep -Fxc 'MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true' "$dir/retained-settings-gtk.log")" == 1 ]] ||
+          fatal 'retained_settings_gtk_apply_failed'
       fi
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=74993 ' 18
       capture_active_selected 74993

@@ -395,3 +395,59 @@ fn gtk_settings_keeps_live_native_display() {
     println!("MELANIA_QEMU_GTK_NATIVE_DISPLAY_KEEP=true");
     window.close();
 }
+
+/// Exercise the real mode picker, not the confirmation card. The paired
+/// DRM fixture independently proves the automatic 50-second rollback.
+#[test]
+#[ignore = "requires Xvfb and the retained refresh QEMU catalogue"]
+fn gtk_settings_requests_exact_same_size_refresh() {
+    assert_eq!(
+        std::env::var("MELANIA_QEMU_GTK_RETAINED_REFRESH").as_deref(),
+        Ok("YES_DISPOSABLE_QEMU")
+    );
+    let path=PathBuf::from(std::env::var_os(MODE_SOCKET_ENV).unwrap());
+    gtk::init().unwrap();
+    // Start Xvfb and GTK before the compositor offers its bounded
+    // request window. The fixture never creates another Wayland role.
+    println!("MELANIA_QEMU_GTK_RETAINED_REFRESH_READY=true");
+    spin_for("retained refresh private catalogue exists",Duration::from_secs(22),||path.exists());
+
+    let window=gtk::Window::new();
+    window.set_default_size(530,420);
+    let page=GtkBox::new(Orientation::Vertical,8);
+    window.set_child(Some(&page));
+    super::display_catalog::append_native_modes(&page);
+    window.present();
+    let root=page.upcast::<Widget>();
+    let dropdown=|tip| find::<DropDown>(&root,&|d|d.tooltip_text().as_deref()==Some(tip)).unwrap();
+    let head=dropdown("Monitor");
+    let mode=dropdown("Risoluzione e frequenza del monitor");
+    let apply=find::<Button>(&root,&|b|b.label().as_deref()==Some("Prova per 50 secondi")).unwrap();
+
+    let left=||mode.is_sensitive() && model(&mode).is_some_and(|m|
+        m.n_items()==1 && m.string(0).as_deref()==Some("1280 × 800 · 74,994 Hz (attuale)"));
+    spin("unchanged first monitor and its single mode",||
+        model(&head).is_some_and(|m|m.n_items()==2) && left());
+    assert!(!apply.is_sensitive(),"the unchanged monitor may not submit a request");
+    head.set_selected(1);
+    let choices=||model(&mode).and_then(|m|{
+        if !mode.is_sensitive() || m.n_items()!=2 {return None;}
+        let current=m.string(mode.selected())?;
+        if current.as_str()!="1024 × 768 · 60,004 Hz (attuale)" {return None;}
+        let alternate=(0..m.n_items()).find(|&index|
+            m.string(index).as_deref().and_then(timing_label)==Some((1024,768,74993)))?;
+        Some(alternate)
+    });
+    spin("two distinct refresh rates of the same size on the second monitor",||choices().is_some());
+    let alternate=choices().unwrap();
+    assert!(!apply.is_sensitive(),"the current mode may not submit a request");
+    mode.set_selected(alternate);
+    spin("the actual retained refresh row is eligible",||apply.is_sensitive());
+    println!("MELANIA_QEMU_GTK_RETAINED_REFRESH_CLICK width=1024 height=768 from=60004 to=74993");
+    apply.emit_clicked();
+    spin("GTK read the compositor's queued response",||find::<gtk::Label>(&root,&|label|
+        label.text().as_str()=="Richiesta inviata. Attendi la conferma sullo schermo.").is_some());
+    assert!(!apply.is_sensitive(),"a queued request must not be submitted twice");
+    println!("MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true");
+    window.close();
+}
