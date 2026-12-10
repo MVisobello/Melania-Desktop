@@ -1,4 +1,4 @@
-name: Isolated GTK Keep of retained display refresh
+name: Isolated GTK decisions for retained display refresh
 on:
   push:
     branches: ['probe/monitor/native-retained-gtk-keep/r1']
@@ -12,6 +12,14 @@ jobs:
   two-crtcs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - decision: keep
+            profile: YES_DISPOSABLE_QEMU_GTK_KEEP
+          - decision: revert
+            profile: YES_DISPOSABLE_QEMU_GTK_REVERT
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,8 +30,8 @@ jobs:
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = '26e07c07f03dd3279440f8942660e8695191ba15'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = 'c2345a4b639c282dc0a9245c749925f7a4427ff5'
+          test "$(git rev-parse HEAD^1)" = '6a36bd918cdc94528f2df5b42cf87d87e7e3e2f0'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 'd1b16a718811c2c2ebbaa0caa4e0e3399f2367e8'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_active_selected.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
@@ -54,9 +62,9 @@ jobs:
       - name: Verify held original Wayland roles, both scanout fronts and console restore
         env:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
-          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/native-retained-gtk-keep
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/native-retained-gtk-${{ matrix.decision }}
           MELANIA_QEMU_FOCUSED_MODE: dual-refresh-right-rate-active-selected
-          MELANIA_QEMU_FOCUSED_SETTINGS_TRY: YES_DISPOSABLE_QEMU_GTK_KEEP
+          MELANIA_QEMU_FOCUSED_SETTINGS_TRY: ${{ matrix.profile }}
         run: |
           set -euo pipefail
           mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
@@ -70,6 +78,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-retained-gtk-keep-evidence
-          path: reports/native-retained-gtk-keep/
+          name: native-retained-gtk-${{ matrix.decision }}-evidence
+          path: reports/native-retained-gtk-${{ matrix.decision }}/
           if-no-files-found: warn

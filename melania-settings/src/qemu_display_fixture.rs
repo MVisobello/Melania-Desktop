@@ -465,11 +465,13 @@ fn gtk_settings_requests_exact_same_size_refresh() {
         let revert=find::<Button>(&root,&|b|b.label().as_deref()==Some("Ripristina")).unwrap();
         let keep=find::<Button>(&root,&|b|b.label().as_deref()==Some("Mantieni")).unwrap();
         let keeping=command==ModeCommand::Keep(1);
-        assert_eq!(keep.is_visible(),keeping);
         let button=if keeping {&keep} else {&revert};
         spin("the actual confirmation banner and independent candidate sample are ready",||
             button.is_mapped() && button.is_sensitive() &&
             std::fs::read(&gate).is_ok_and(|contents|contents==b"candidate-observed\n"));
+        // is_visible() includes all ancestors. Check only after the parent
+        // banner has opened in response to the compositor preview.
+        assert_eq!(keep.is_visible(),keeping);
         let ModeReply::Preview{generation:1,remaining_ms}=request(&path,ModeCommand::Status).unwrap()
             else {panic!("missing live retained confirmation generation");};
         assert!((35000..=50000).contains(&remaining_ms));
