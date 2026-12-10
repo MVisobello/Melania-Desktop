@@ -176,8 +176,9 @@ class MultiheadScopeIsolation(unittest.TestCase):
         self.assertIn("run_native_xdg_multihead_shm_probe "+" ".join(shifted),script)
 
 class SettingsRefreshWire(unittest.TestCase):
-    def test_only_exact_catalogue_row_can_queue(self):
-        rows={
+    @staticmethod
+    def replies():
+        return {
             "DISP LIST":"DISP CATALOG 3 2",
             "DISP HEAD 3 0":"DISP HEAD 3 36 0 1 1",
             "DISP HEAD 3 1":"DISP HEAD 3 43 0 2 1",
@@ -189,9 +190,68 @@ class SettingsRefreshWire(unittest.TestCase):
             "DISP TRY 3 43 1 180":"DISP REJECTED",
             "DISP TRY 3 43 1 0":"DISP QUEUED",
         }
+    def test_only_exact_catalogue_row_can_queue(self):
+        rows=self.replies()
         self.assertEqual(guest.request_exact_settings_refresh(None,rows.__getitem__),(3,43,1))
         for request,reply in (("DISP MODE 3 43 1","DISP MODE 3 43 1 1024 768 75000"),
                               ("DISP TRY 3 36 0 0","DISP QUEUED"),
                               ("DISP HEAD 3 1","DISP HEAD 3 36 0 2 1")):
             with self.subTest(request=request),self.assertRaises(ValueError):
                 guest.request_exact_settings_refresh(None,dict(rows,**{request:reply}).__getitem__)
+
+    def test_real_unix_socket_exchanges_single_lf_and_write_eof(self):
+        import socket
+        import tempfile
+        from concurrent.futures import ThreadPoolExecutor
+
+        rows=self.replies()
+        with tempfile.TemporaryDirectory() as runtime, socket.socket(socket.AF_UNIX) as server:
+            path=Path(runtime)/"display.sock"
+            server.bind(str(path))
+            path.chmod(0o600)
+            server.listen()
+            server.settimeout(1)
+
+            def peer():
+                for request,response in rows.items():
+                    with server.accept()[0] as stream:
+                        stream.settimeout(1)
+                        with stream.makefile("rb") as reader:
+                            self.assertEqual(reader.read(129),(request+"\n").encode("ascii"))
+                        stream.sendall((response+"\n").encode("ascii"))
+
+            with ThreadPoolExecutor(max_workers=1) as pool, mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR":runtime}):
+                task=pool.submit(peer)
+                try:
+                    actual=guest.request_exact_settings_refresh(path)
+                finally:
+                    task.result()
+                self.assertEqual(actual,(3,43,1))
+
+    def test_wire_client_does_not_treat_backslash_n_as_newline(self):
+        import io
+        import socket
+        import stat
+        from types import SimpleNamespace
+
+        peer=mock.MagicMock()
+        peer.__enter__.return_value=peer
+        path=Path("/tmp/melania-wire-contract/display.sock")
+        info=SimpleNamespace(st_mode=stat.S_IFSOCK|0o600, st_uid=os.geteuid())
+
+        def reply():
+            expected={k.encode("ascii")+bytes([10]):v.encode("ascii")+bytes([10])
+                      for k,v in self.replies().items()}
+            [request]=peer.sendall.call_args.args
+            peer.shutdown.assert_called_with(socket.SHUT_WR)
+            self.assertIn(request,expected)
+            return io.BytesIO(expected[request])
+
+        with mock.patch.object(Path,"lstat",return_value=info), \
+             mock.patch.object(socket,"socket",return_value=peer), \
+             mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR":str(path.parent)}):
+            peer.makefile.side_effect=lambda *args: reply()
+            self.assertEqual(guest.request_exact_settings_refresh(path),(3,43,1))
+            peer.makefile.side_effect=lambda *args: io.BytesIO(b"DISP CATALOG 3 2\nTRAIL\n")
+            with self.assertRaisesRegex(ValueError,"invalid bounded display response"):
+                guest.request_exact_settings_refresh(path)

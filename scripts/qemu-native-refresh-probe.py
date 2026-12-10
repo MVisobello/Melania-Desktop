@@ -639,15 +639,15 @@ def request_exact_settings_refresh(path, send=None):
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.settimeout(2)
                 sock.connect(str(path))
-                sock.sendall((command+"\\n").encode("ascii"))
+                sock.sendall((command+"\n").encode("ascii"))
                 # The production client frames each request with a write-half
                 # close. Match that protocol, not an alternate parser.
                 sock.shutdown(socket.SHUT_WR)
                 with sock.makefile("rb") as reader:
-                    wire=reader.readline(129)
-                if len(wire)>128 or not wire.endswith(b"\\n"):
-                    raise ValueError("invalid bounded display response")
-                return wire.decode("ascii").strip()
+                    wire=reader.read(129)
+                if len(wire)>128 or wire.count(b"\n")!=1 or not wire.endswith(b"\n"):
+                    raise ValueError(f"invalid bounded display response to {command}")
+                return wire[:-1].decode("ascii")
     match=re.fullmatch(r"DISP CATALOG ([1-9][0-9]*) 2",send("DISP LIST"))
     if not match:
         raise ValueError("expected exactly two live catalogue heads")
