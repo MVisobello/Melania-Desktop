@@ -1583,8 +1583,24 @@ pub fn run_qemu_multi_shm_worker(
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     escrow:Option<(std::sync::mpsc::SyncSender<()>,std::sync::mpsc::Receiver<()>)>,
-    mut seat_guard:impl FnMut()->Result<(),String>,
+    diagnostic_identity:Option<(std::path::PathBuf,crate::native_drm_node_identity::DrmNodeIdentity)>,
+    tagged_uncertainty:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    mut lifecycle_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
+    // This alias stays inside the same worker / open file description.
+    let identity_card=card.clone();
+    let tagged_quarantined=std::cell::Cell::new(false);
+    let mut seat_guard=||{
+        if tagged_quarantined.get(){return Err("uncertain tagged diagnostic; refuse scanout rollback on this lease".into());}
+        lifecycle_guard()?;
+        if let Some((path,node))=diagnostic_identity.as_ref(){
+            crate::native_drm_node_identity::verify_borrowed_diagnostic_primary(path,identity_card.as_fd(),*node)?;
+        }
+        Ok(())
+    };
+    if diagnostic_identity.is_some()!=escrow.is_some() {
+        return Err("diagnostic identity and queue escrow must transfer together".into());
+    }
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
     let model=std::fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
     let disposable=["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(*name)||model.contains(*name));
@@ -1604,6 +1620,12 @@ pub fn run_qemu_multi_shm_worker(
     if retirement.is_some() && (bootstrap.as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
         std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
+    }
+    match std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED").as_deref() {
+        Err(std::env::VarError::NotPresent)=>{},
+        Ok("YES_DISPOSABLE_QEMU") if escrow.is_some() && diagnostic_identity.is_some() && tagged_uncertainty.is_some() &&
+            std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>{},
+        _=>return Err("tagged rate diagnostic requires the original dedicated R1 owner".into()),
     }
     match std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref() {
         Err(std::env::VarError::NotPresent)=>{},
@@ -1625,16 +1647,17 @@ pub fn run_qemu_multi_shm_worker(
              "MELANIA_NATIVE_VM_DUAL_MODE_TIMEOUT","MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH"]
                 .iter().all(|key|std::env::var_os(key).is_none())=>{
             return crate::native_atomic_output_test::with_qemu_exact_right_dmt_startup(
-                &card,&mut seat_guard,|guard|run_active_multi_shm(
-                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,escrow,guard));
+                &card,&mut seat_guard,tagged_uncertainty.as_deref(),|guard|run_active_multi_shm(
+                    stream,card.clone(),gpu,ready,mode_lane,None,startup_clock,escrow,
+                    &tagged_quarantined,tagged_uncertainty.as_deref(),guard));
         },
         _=>return Err("exact right DMT startup requires isolated non-preview QEMU bootstrap".into()),
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,None,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,None,&tagged_quarantined,None,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,None,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,None,&tagged_quarantined,None,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1685,6 +1708,8 @@ fn run_active_multi_shm(
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     escrow:Option<(std::sync::mpsc::SyncSender<()>,std::sync::mpsc::Receiver<()>)>,
+    tagged_quarantined:&std::cell::Cell<bool>,
+    tagged_uncertainty:Option<&std::sync::atomic::AtomicBool>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -2115,6 +2140,22 @@ fn run_active_multi_shm(
                 grant.recv_timeout(Duration::from_secs(2)).map_err(|_|"read-only R1 bridge did not grant escrow")?;
                 guard()?;
                 qemu_read_only_queue_boundary(&card,&mut guard)?;
+                if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+                    use std::sync::atomic::Ordering;
+                    let uncertainty=tagged_uncertainty.ok_or("tagged diagnostic lacks terminal uncertainty owner")?;
+                    let result=crate::native_atomic_output_test::qemu_selected_rate_tagged_roundtrip(&card,uncertainty,&mut guard)
+                        .and_then(|()|if flips.verify_quiescent_topology()? && flips.dirty_outputs().is_empty() {
+                            Ok(())
+                        } else {Err("tagged fixture could not rejoin its original dispatcher".into())});
+                    if let Err(error)=result {
+                        if uncertainty.load(Ordering::Acquire) {
+                            tagged_quarantined.set(true);
+                            eprintln!("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_QUARANTINED=true");
+                        }
+                        return Err(error);
+                    }
+                    uncertainty.store(false,Ordering::Release);
+                }
             }
         }
         if let Some(clock)=startup_clock {
@@ -2510,7 +2551,7 @@ fn run_active_multi_shm(
     let atomic=withdrawn_session.is_none() && pinned_console.is_some() &&
         (work.is_ok() || adopted_session.is_some());
     let mut cleanup=None;
-    let mut retain_owned_buffers=false;
+    let mut retain_owned_buffers=tagged_quarantined.get();
     if atomic {
         let settled=(||->Result<(),Box<dyn Error>>{
             guard()?;

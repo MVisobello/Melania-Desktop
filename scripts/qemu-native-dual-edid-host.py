@@ -57,11 +57,27 @@ def wait_serial(serial, label, timeout):
     raise ValueError(f"bounded wait expired before {label}")
 
 
+def request_then_restore(bus,identity,serial,*,terminal_disposable=False):
+    reset_authorized=False
+    try:
+        set_right(bus,identity,1024,768)
+        print("MELANIA_QEMU_VIRTUAL_EDID_HOST_REQUEST_ACK=true",flush=True)
+        wait_serial(serial,"MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RESET=true",90)
+        reset_authorized=True
+    finally:
+        # In the tagged fixture an uncertain modeset is terminal. Do not
+        # issue a synthetic reconnect/reset until the guest proves restore.
+        if reset_authorized or not terminal_disposable:
+            set_right(bus,identity,0,0)
+            print("MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true",flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--private-socket", type=Path, required=True)
     parser.add_argument("--serial", type=Path, required=True)
     parser.add_argument("--before", type=int, required=True)
+    parser.add_argument("--terminal-disposable-on-failure", action="store_true")
     args = parser.parse_args()
     if os.environ.get("MELANIA_QEMU_VIRTUAL_EDID_HOST") != "YES_DISPOSABLE_QEMU":
         parser.error("explicit stock disposable QEMU EDID host scope required")
@@ -76,14 +92,7 @@ def main():
     bus = f"unix:path={args.private_socket}"
     wait_serial(args.serial,"MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true",args.before)
     identity = console_identities(bus)
-    try:
-        # Even a timed out call may have reached the VM; reset in finally.
-        set_right(bus,identity,1024,768)
-        print("MELANIA_QEMU_VIRTUAL_EDID_HOST_REQUEST_ACK=true",flush=True)
-        wait_serial(args.serial,"MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RESET=true",90)
-    finally:
-        set_right(bus,identity,0,0)
-        print("MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true",flush=True)
+    request_then_restore(bus,identity,args.serial,terminal_disposable=args.terminal_disposable_on_failure)
 
 
 if __name__ == "__main__":

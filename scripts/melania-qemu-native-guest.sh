@@ -2048,7 +2048,13 @@ run_native_xdg_multihead_shm_probe() (
       YES_DISPOSABLE_QEMU)
         server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=YES_DISPOSABLE_QEMU)
         case "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" in
-          YES_DISPOSABLE_QEMU) server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=YES_DISPOSABLE_QEMU) ;;
+          YES_DISPOSABLE_QEMU)
+            server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=YES_DISPOSABLE_QEMU)
+            case "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" in
+              YES_DISPOSABLE_QEMU) server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED=YES_DISPOSABLE_QEMU) ;;
+              '') ;;
+              *) fatal 'invalid_explicit_tagged_rate_scope' ;;
+            esac ;;
           '') ;;
           *) fatal 'invalid_explicit_R1_read_only_scope' ;;
         esac ;;
@@ -2208,6 +2214,10 @@ run_native_xdg_multihead_shm_probe() (
       if [[ "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" == YES_DISPOSABLE_QEMU ]]; then
         [[ "$(grep -c '^MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=' "$dir/server.log")" == 1 ]] ||
           fatal 'dual_refresh_R1_required_before_ready'
+        if [[ "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" == YES_DISPOSABLE_QEMU ]]; then
+          [[ "$(grep -c '^MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=' "$dir/server.log")" == 2 ]] ||
+            fatal 'tagged_rate_candidate_and_restore_missing_before_ready'
+        fi
       fi
     fi
     report 'MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true'
@@ -2991,7 +3001,7 @@ run_dual_output_probe() (
       "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'dual_output_guest_expected_one_head_baseline_missing'
   log="$(mktemp -t melania-dual-output-XXXXXX)"
-  trap 'if ((restored==0)); then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
+  trap 'if ((restored==0)) && [[ "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" != YES_DISPOSABLE_QEMU ]]; then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
   local edid="${MELANIA_QEMU_DUAL_REFRESH_EDID:-}"
   local offers="${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}"
   if [[ -n "$offers" ]]; then

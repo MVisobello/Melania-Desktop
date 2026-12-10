@@ -1558,15 +1558,16 @@ pub fn with_qemu_secondary_output(
     retain_across_disconnect:bool,
     run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
-    with_qemu_secondary_output_inner(card,guard,observe_active_disconnect,retain_across_disconnect,false,run)
+    with_qemu_secondary_output_inner(card,guard,observe_active_disconnect,retain_across_disconnect,false,None,run)
 }
 
 // Invoked only by the already DMI + dedicated-VT gated SHM bootstrap worker.
 pub(crate) fn with_qemu_exact_right_dmt_startup(
     card:&DrmDeviceFd,guard:&mut dyn FnMut()->Result<(),String>,
+    tagged_uncertainty:Option<&std::sync::atomic::AtomicBool>,
     run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
-    with_qemu_secondary_output_inner(card,guard,false,false,true,run)
+    with_qemu_secondary_output_inner(card,guard,false,false,true,tagged_uncertainty,run)
 }
 
 fn with_qemu_secondary_output_inner(
@@ -1575,6 +1576,7 @@ fn with_qemu_secondary_output_inner(
     observe_active_disconnect:bool,
     retain_across_disconnect:bool,
     exact_right_dmt:bool,
+    tagged_uncertainty:Option<&std::sync::atomic::AtomicBool>,
     run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use smithay::backend::{
@@ -1812,6 +1814,13 @@ fn with_qemu_secondary_output_inner(
         if mode_timeout {qemu_two_output_mode_timeout(card,guard)?;}
         run(guard)
     })();
+    if tagged_uncertainty.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)) {
+        // Do not run even TEST_ONLY teardown or implicitly retire bootstrap
+        // FB/blob storage on an uncertain diagnostic mode. The bridge takes
+        // the terminal disposable branch, not ordinary libseat recovery.
+        std::mem::forget((owned_fb,buffer,allocator,blobs));
+        return Err(work.err().unwrap_or_else(||"tagged diagnostic remained unsettled".into()));
+    }
     let restored=(||->Result<(),Box<dyn Error>> {
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -1866,4 +1875,17 @@ fn with_qemu_secondary_output_inner(
         (Err(error),Ok(()))|(Ok(()),Err(error))=>Err(error),
         (Err(error),Err(restore))=>Err(format!("{error}; secondary fixture rollback: {restore}").into()),
     }
+}
+
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[path="qemu_selected_rate_tagged.rs"]
+mod qemu_selected_rate_tagged;
+
+pub(crate) fn qemu_selected_rate_tagged_roundtrip(
+    card:&DrmDeviceFd, attempted:&std::sync::atomic::AtomicBool, guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+    {qemu_selected_rate_tagged::exercise(card,attempted,guard)}
+    #[cfg(not(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little")))]
+    {let _=(card,attempted,guard); Err("tagged rate diagnostic requires Linux x86_64 LP64".into())}
 }

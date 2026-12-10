@@ -251,6 +251,21 @@ class KernelOffers(unittest.TestCase):
         grant="MELANIA_NATIVE_QEMU_R1_BRIDGE_ESCROW=live_dispatch_no_producer"
         proof=inserted[:3]+[label,grant,queued]+inserted[3:]
         r1(proof)
+        def tagged(new):
+            guest.validate_kernel_offers_serial(records[:7]+new+records[7:],exact_active=True,test_only=True,
+                                                 r1_read_only=True,tagged=True)
+        cookie=(100<<32)+1
+        candidate=f"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=candidate right:43:42:482 left:36:35:481 cookie:{cookie}"
+        restored=f"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=restored right:43:42:482 left:36:35:481 cookie:{cookie+1}"
+        tagged(proof[:6]+[candidate,restored]+proof[6:])
+        for pair in ([candidate],[restored,candidate],
+                     [candidate,restored.replace(str(cookie+1),str(cookie))],
+                     [candidate.replace("left:36:35:481","left:36:35:510"),restored],
+                     [candidate,restored,"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_QUARANTINED=true"],
+                     [candidate,restored,"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_TERMINAL_DISPOSABLE=true"]):
+            with self.assertRaises(ValueError):
+                tagged(proof[:6]+pair+proof[6:])
+
         with self.assertRaises(ValueError):
             r1(proof[:4]+proof[5:])
         for replacement in ([],[queued,queued],[queued.replace("events_read:0","events_read:1")],
@@ -303,3 +318,19 @@ class KernelOffers(unittest.TestCase):
         body=worker.split("let (request,grant)=escrow.ok_or",1)[1]
         self.assertLess(body.index("grant.recv_timeout"),body.index("qemu_read_only_queue_boundary(&card"))
         self.assertNotIn("qemu_exact_right_rate_test_only",body.split("qemu_read_only_queue_boundary(&card",1)[0])
+
+    def test_tagged_host_never_resets_before_explicit_successful_guest_request(self):
+        for terminal,uncertain,expected in ((True,True,[(1024,768)]),
+                                            (False,True,[(1024,768),(0,0)]),
+                                            (True,False,[(1024,768),(0,0)])):
+            operations=[]
+            side_effect=ValueError("uncertain tagged guest") if uncertain else None
+            with mock.patch.object(host,"set_right",side_effect=lambda _,__,w,h:operations.append((w,h))), \
+                 mock.patch.object(host,"wait_serial",side_effect=side_effect), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                if uncertain:
+                    with self.assertRaises(ValueError):
+                        host.request_then_restore("private","device",Path("serial"),terminal_disposable=terminal)
+                else:
+                    host.request_then_restore("private","device",Path("serial"),terminal_disposable=terminal)
+            self.assertEqual(operations,expected)

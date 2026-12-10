@@ -6983,16 +6983,25 @@ fn stage_embedded_multi_shm(
         std::env::var_os("MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR_LEFT_DENSE").is_none();
     let read_only_escrow=std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let lease_live=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let tagged_uncertainty=(read_only_escrow &&
+        std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED").as_deref()==Ok("YES_DISPOSABLE_QEMU"))
+        .then(||std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let worker_uncertainty=tagged_uncertainty.clone();
     let worker_lease=std::sync::Arc::clone(&lease_live);
     let (main_escrow,worker_escrow)=if read_only_escrow {
         let (request,requests)=std::sync::mpsc::sync_channel(1);
         let (grant,grants)=std::sync::mpsc::sync_channel(1);
         (Some((requests,grant)),Some((request,grants)))
     } else {(None,None)};
-    let presenter_fd=owner.duplicate_live_fd()?;
-    let identity_fd=owner.duplicate_live_fd()?;
+    let (presenter_fd,diagnostic_loan,identity_fd)=if read_only_escrow {
+        let (one,loan)=owner.lend_diagnostic_reader()?;
+        (one,Some(loan),None)
+    } else {
+        (owner.duplicate_live_fd()?,None,Some(owner.duplicate_live_fd()?))
+    };
     let identity=owner.identity();
     let path=card_path.to_owned();
+    let diagnostic_identity=read_only_escrow.then(||(path.clone(),identity));
     let (sender,receiver)=UnixStream::pair()?;
     sender.set_read_timeout(Some(Duration::from_secs(8)))?;
     sender.set_write_timeout(Some(Duration::from_secs(7)))?;
@@ -7008,12 +7017,17 @@ fn stage_embedded_multi_shm(
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,worker_escrow,|| {
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,worker_escrow,diagnostic_identity,worker_uncertainty,|| {
             if !worker_lease.load(std::sync::atomic::Ordering::Acquire) {
                 return Err("bridge revoked the R1 worker lifecycle".into());
             }
-            melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-                &path,&identity_fd,Some(identity)).map(|_|())
+            if let Some(identity_fd)=identity_fd.as_ref() {
+                melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                    &path,identity_fd,Some(identity)).map(|_|())
+            } else {
+                // Node checks on the diagnostic FD are wholly worker-local.
+                Ok(())
+            }
         })
             .map_err(EmbeddedKmsFailure::from_error)
     })?;
@@ -7062,6 +7076,8 @@ fn stage_embedded_multi_shm(
     } else {ready_rx.recv_timeout(startup_budget)};
     match result {
         Ok(ready)=>{
+            // Release the diagnostic loan only when its boot gate is complete.
+            drop(diagnostic_loan);
             if let Some(clock)=startup_clock {
                 println!("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_RECEIVED_MS={} budget_ms={}",clock.elapsed().as_millis(),startup_budget.as_millis());
             }
@@ -7095,6 +7111,13 @@ fn stage_embedded_multi_shm(
             // There is no second receive and this branch cannot publish.
             let cleanup=presenter.join();
             drop(ready_rx);
+            if tagged_uncertainty.as_ref().is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)) {
+                // In the disposable fixture, process exit is the terminal
+                // owner cage. Do not execute OwnedSeatCard::Drop (including
+                // libseat-driven console operations) or log recovered state.
+                eprintln!("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_TERMINAL_DISPOSABLE=true");
+                std::process::exit(74);
+            }
             Err(finish_failed_qemu_startup(error,cleanup).into())
         }
     }
