@@ -12,6 +12,14 @@ jobs:
   two-crtcs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: settings
+            settings: YES_DISPOSABLE_QEMU
+          - arm: automatic-control
+            settings: ''
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,8 +30,8 @@ jobs:
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = '78de772c6a40cf284c03d908a2ddad88e29d587c'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = 'db0ade00b410844055bb5551f85bd7b3262293d5'
+          test "$(git rev-parse HEAD^1)" = '5229b881f538eb48a0be8b5f75d1f904f3533fbb'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = '828002dbd8ed20b7d14cbe8895ff72ebab18d4ea'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_active_selected.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
@@ -48,7 +56,7 @@ jobs:
           MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
           MELANIA_QEMU_NATIVE_REPORT_DIR: reports/native-retained-settings-try
           MELANIA_QEMU_FOCUSED_MODE: dual-refresh-right-rate-active-selected
-          MELANIA_QEMU_FOCUSED_SETTINGS_TRY: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_FOCUSED_SETTINGS_TRY: ${{ matrix.settings }}
         run: |
           set -euo pipefail
           mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
@@ -62,6 +70,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-retained-settings-try-evidence
+          name: native-retained-settings-try-${{ matrix.arm }}-evidence
           path: reports/native-retained-settings-try/
           if-no-files-found: warn

@@ -1841,6 +1841,13 @@ fn run_active_multi_shm(
     };
     let normal_spare_only=active_selected_normal_spare(post_ready_owner.is_some(),proof_pixels,
         |flag|std::env::var_os(flag).is_some())?;
+    let retained_boot_started=normal_spare_only.then(Instant::now);
+    let boot_phase=|phase: &str| {
+        if let Some(started)=retained_boot_started {
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_WORKER_BOOT phase={phase} elapsed_ms={}",started.elapsed().as_millis());
+        }
+    };
+    boot_phase("worker_entered");
     let black_boot_probe=match std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
@@ -1936,6 +1943,7 @@ fn run_active_multi_shm(
         guard()?;
         let mut spare=allocator.create_buffer(96,60,Fourcc::Argb8888,&[Modifier::Linear])?;
         verify_qemu_oriented_spare(&mut renderer,&mut spare,normal_spare_only)?;
+        boot_phase("spare_sampled");
         guard()?;
     }
     let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
@@ -2246,6 +2254,7 @@ fn run_active_multi_shm(
         };
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
+        boot_phase("initial_render_begin");
         for route in &topology.active {flips.invalidate_output(route.connector);}
         let mut black_fronts=crate::native_protected_scanout::QemuDualBlackProof::default();
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
@@ -2259,6 +2268,7 @@ fn run_active_multi_shm(
             }
             guard()
         })?!=2 {return Err("both heads did not queue the initial frame".into());}
+        boot_phase("initial_flips_queued");
         let mut boot=std::collections::BTreeSet::new();
         while boot.len()!=2 {
             guard()?;
@@ -2284,6 +2294,7 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        boot_phase("initial_flips_retired");
         if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
             crate::native_atomic_output_test::qemu_exact_right_rate_test_only(&card,&mut guard)?;
             if std::env::var("MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
