@@ -356,6 +356,41 @@ pub fn verify_unchanged_scanout_epoch<M:PartialEq>(
     Ok(())
 }
 
+/// Plan an in-place, same-extent refresh adoption. All live objects, the
+/// complete spectator timings, and every framebuffer viewport must still
+/// match. The supplied candidate is an already verified backend result,
+/// never a mode picker label or a width/height-only approximation.
+pub(crate) fn retained_refresh_adoption<M:Copy+PartialEq>(
+    pinned_routes:&NativeOutputTopology,pinned:&[ActiveOutputTiming<M>],
+    selected:connector::Handle,expected:&[ActiveOutputTiming<M>],
+    observed_routes:&NativeOutputTopology,observed:&[ActiveOutputTiming<M>],
+    mode_key:impl Fn(M)->Option<(u16,u16,u32)>,
+)->Result<ActiveOutputTiming<M>,String>{
+    verify_unchanged_scanout_epoch(pinned_routes,pinned,pinned_routes,pinned)?;
+    verify_unchanged_scanout_epoch(pinned_routes,expected,observed_routes,observed)?;
+    let route=pinned_routes.active.iter().find(|route|route.connector==selected)
+        .ok_or("retained candidate targets an unowned connector")?;
+    let mut adopted=None;
+    for (before,after) in pinned.iter().zip(expected) {
+        if before.crtc!=after.crtc || before.position!=after.position {
+            return Err("retained candidate moved a framebuffer viewport".into());
+        }
+        if before.crtc!=route.crtc {
+            if before!=after {return Err("retained candidate changed a spectator timing".into());}
+            continue;
+        }
+        let (width,height,old_rate)=mode_key(before.mode).ok_or("invalid pinned refresh timing")?;
+        let (new_width,new_height,new_rate)=mode_key(after.mode).ok_or("invalid kept refresh timing")?;
+        if (width,height)!=(route.width,route.height) || (new_width,new_height)!=(width,height) ||
+            old_rate==0 || new_rate==0 || old_rate==new_rate {
+            return Err("retained candidate is not an exact same-extent refresh change".into());
+        }
+        adopted=Some(*after);
+    }
+    adopted.ok_or_else(||"retained candidate timing missing".into())
+}
+
+
 /// Verify readback after one named connector disappears during a preview.
 /// Other connectors must retain their exact route, framebuffer, full timing
 /// and source viewport. This checks only observations, not the physical
@@ -694,6 +729,48 @@ mod tests {
         second.original_encoder=first.original_encoder;
         assert!(validate_active_routes(&[first,second]).is_err());
     }
+    #[test]
+    fn retained_keep_adopts_only_one_exact_refresh_without_spectator_drift(){
+        let a=route(11,21,31,1280,800);
+        let b=route(12,22,32,1024,768);
+        let routes=NativeOutputTopology{active:vec![a,b]};
+        let mode=|(width,height,rate,_):(u16,u16,u32,u16)|Some((width,height,rate));
+        let pinned=[
+            ActiveOutputTiming{crtc:a.crtc,mode:(1280,800,74994,19),position:(13,0)},
+            ActiveOutputTiming{crtc:b.crtc,mode:(1024,768,60004,21),position:(0,0)},
+        ];
+        let candidate=[pinned[0],ActiveOutputTiming{mode:(1024,768,74993,23),..pinned[1]}];
+        let plan=|wanted:&[_],actual_routes:&NativeOutputTopology,actual:&[_]|
+            retained_refresh_adoption(&routes,&pinned,b.connector,wanted,actual_routes,actual,mode);
+        assert_eq!(plan(&candidate,&routes,&candidate),Ok(candidate[1]));
+
+        let mut wrong=candidate;
+        wrong[1].mode.3+=1; // same advertised size and rate, different raw modeline
+        assert!(plan(&candidate,&routes,&wrong).is_err());
+        wrong=candidate;
+        wrong[0].mode.3+=1; // same rate on spectator still cannot alter its raw modeline
+        assert!(plan(&wrong,&routes,&wrong).is_err());
+        wrong=candidate;
+        wrong[0].position=(0,0);
+        assert!(plan(&wrong,&routes,&wrong).is_err());
+        wrong=candidate;
+        wrong[1].mode.0-=1;
+        assert!(plan(&wrong,&routes,&wrong).is_err());
+        wrong=candidate;
+        wrong[1].mode.2=60004;
+        assert!(plan(&wrong,&routes,&wrong).is_err());
+        wrong=candidate;
+        wrong[1].crtc=a.crtc;
+        assert!(plan(&wrong,&routes,&wrong).is_err());
+        let mut changed=routes.clone();
+        changed.active[0].original_fb=control::from_u32(71).unwrap();
+        assert!(plan(&candidate,&changed,&candidate).is_err());
+        changed=routes.clone();
+        changed.active[1].original_encoder=control::from_u32(72).unwrap();
+        assert!(plan(&candidate,&changed,&candidate).is_err());
+        assert!(plan(&candidate,&routes,&pinned).is_err());
+    }
+
     #[test]
     fn rejects_empty_excessive_and_invalid_output_modes() {
         let first=route(1,101,201,1280,800);

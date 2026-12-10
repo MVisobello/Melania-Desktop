@@ -2414,14 +2414,17 @@ fn run_active_multi_shm(
                     }
                     let cage=post_ready_owner.ok_or("active retained grant lacks terminal ownership")?;
                     let lane=active_retained.as_ref().ok_or("active retained grant lacked its private queue")?;
-                    crate::native_atomic_output_test::exercise_retained(
-                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu))?;
-                    // Do not run baseline dispatcher checks while candidate
-                    // timing is live. Rejoin it only after the actual reverse.
+                    let kept=crate::native_atomic_output_test::exercise_retained(
+                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu),|selected,routes,timings|{
+                            flips.adopt_retained_refresh(selected,routes,timings)?;
+                            Ok(())
+                        })?;
+                    // The original dispatcher must verify either the exact
+                    // reverse or the same-extent in-place Keep adoption.
                     if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
                         return Err("active retained proof cannot rejoin original dispatcher".into());
                     }
-                    lane.report_dispatcher_rejoined()?;
+                    lane.report_dispatcher_rejoined(kept)?;
                     retained_used=true;
                     continue;
                 }

@@ -702,6 +702,58 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         }
     }
 
+    /// Adopt a freshly verified retained refresh without rebuilding the
+    /// existing router, frame ledgers, damage state, swapchains or layout.
+    /// No ioctl writes. The caller still owns the original console restore.
+    #[allow(dead_code)] // exclusively called by the isolated Keep path
+    pub(crate) fn adopt_retained_refresh(
+        &mut self,selected:connector::Handle,
+        expected_routes:&crate::native_output_topology::NativeOutputTopology,
+        expected:&[crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>],
+    )->Result<(),String>{
+        use crate::native_output_topology::{
+            inspect_stable_active_outputs_with_timings,retained_refresh_adoption,NativeOutputTopology,
+        };
+        let result=(||->Result<(),String>{
+            if !self.qemu_counter || self.revoked || self.outputs.len()!=2 ||
+                !self.pending_damage.is_empty() || !self.dirty_outputs().is_empty() ||
+                self.outputs.iter().any(|o|o.pending.is_some() ||
+                    !o.buffers.contains(&o.front) || !self.router.ready_for_first_wake_flip(o.route.crtc)){
+                return Err("retained refresh cannot adopt an unsettled live dispatcher".into());
+            }
+            let mut active=self.outputs.iter().map(|output|{
+                let mut route=output.route;
+                route.original_fb=output.front;
+                route
+            }).collect::<Vec<_>>();
+            active.sort_unstable_by_key(|r|u32::from(r.connector));
+            let pinned_routes=NativeOutputTopology{active};
+            let mut expected_routes=expected_routes.clone();
+            expected_routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+            if pinned_routes!=expected_routes {
+                return Err("retained Keep receipt no longer owns both original fronts".into());
+            }
+            let mut pinned=self.outputs.iter().map(|o|o.timing).collect::<Vec<_>>();
+            pinned.sort_unstable_by_key(|t|u32::from(t.crtc));
+            let (mut routes,mut current)=inspect_stable_active_outputs_with_timings(self.card)?;
+            routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+            current.sort_unstable_by_key(|t|u32::from(t.crtc));
+            let mut expected=expected.to_vec();
+            expected.sort_unstable_by_key(|t|u32::from(t.crtc));
+            let adopted=retained_refresh_adoption(&pinned_routes,&pinned,selected,&expected,&routes,&current,|mode|
+                crate::outputs::exact_mode_key(&mode).map(|key|(key.width,key.height,key.refresh_millihz)))?;
+            let output=self.outputs.iter_mut().find(|o|o.route.connector==selected && o.route.crtc==adopted.crtc)
+                .ok_or("retained Keep candidate lost its bound dispatcher")?;
+            output.timing=adopted;
+            if !self.verify_quiescent_topology()? {
+                return Err("retained Keep dispatcher did not revalidate after adoption".into());
+            }
+            Ok(())
+        })();
+        if result.is_err() {self.revoke();}
+        result
+    }
+
     /// The output IDs requiring a new render, including newer damage on
     /// an output still busy scanning a previous scene generation.
     pub fn dirty_outputs(&self)->Vec<u32> {

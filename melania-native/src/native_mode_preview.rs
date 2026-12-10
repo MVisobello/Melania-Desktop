@@ -591,6 +591,16 @@ pub struct QemuSelectedManualRestore {
     pub(crate) received:Instant,
 }
 
+/// One same-generation request to adopt an already published candidate.
+/// It represents an accepted decision, not a successful live adoption.
+#[doc(hidden)]
+pub struct QemuSelectedKeep {
+    pub(crate) epoch:ModePreviewEpoch,
+    pub(crate) queue:std::num::NonZeroU64,
+    pub(crate) cookie:std::num::NonZeroU64,
+    pub(crate) received:Instant,
+}
+
 impl<M:Eq> QemuSelectedModePolicy<M> {
     #[doc(hidden)]
     pub fn from_verified_candidate(
@@ -651,6 +661,24 @@ impl<M:Eq> QemuSelectedModePolicy<M> {
         self.inner.begin_restore(restore_generation,current,now)?;
         Ok(QemuSelectedManualRestore{epoch:self.event.epoch,queue:self.event.queue,
             cookie:self.event.cookie,received})
+    }
+
+    #[doc(hidden)]
+    pub fn authorize_keep(&mut self,preview_generation:u64,current:Option<ModePreviewEpoch>,
+        received:Instant,now:Instant)->Result<QemuSelectedKeep,PreviewError>{
+        if current!=Some(self.event.epoch) {
+            self.inner.tick(current,now);
+            return Err(PreviewError::StaleRequest);
+        }
+        if preview_generation!=self.event.generation {return Err(PreviewError::StaleRequest);}
+        let PreviewState::AwaitingConfirmation(deadline)=self.inner.state
+            else {return Err(PreviewError::InvalidState);};
+        let shown=deadline.checked_sub(MODE_CONFIRMATION_WINDOW).ok_or(PreviewError::InvalidState)?;
+        if received<shown || received>now || now>=deadline {
+            return Err(PreviewError::InvalidState);
+        }
+        self.inner.confirm(preview_generation,current,now)?;
+        Ok(QemuSelectedKeep{epoch:self.event.epoch,queue:self.event.queue,cookie:self.event.cookie,received})
     }
 
     #[doc(hidden)]

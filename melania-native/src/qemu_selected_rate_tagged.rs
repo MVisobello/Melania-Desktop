@@ -148,10 +148,20 @@ impl TaggedFronts {
         &[crate::native_output_topology::ActiveOutputTiming<Mode>]) {(&self.before,&self.target)}
 }
 
+pub(super) enum CandidateDisposition { Reverse, Keep }
+
+/// A retained result exists only after the selected DRM state has been
+/// verified both before and after closing the temporary mode handles.
+pub(super) struct KeptRefresh {
+    pub(super) selected:connector::Handle,
+    pub(super) routes:crate::native_output_topology::NativeOutputTopology,
+    pub(super) target:Vec<crate::native_output_topology::ActiveOutputTiming<Mode>>,
+}
+
 pub(super) fn exercise(
     card:&DrmDeviceFd,attempted:&AtomicBool,guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
-    exercise_classified(card,attempted,guard,None)
+    exercise_classified(card,attempted,guard,None).map(|_|())
 }
 
 /// The callback is entered only after real tagged completion and full
@@ -160,8 +170,8 @@ pub(super) fn exercise(
 /// there is deliberately no best-effort detach, reverse or blob cleanup.
 pub(super) fn exercise_classified(
     card:&DrmDeviceFd,attempted:&AtomicBool,mut guard:impl FnMut()->Result<(),String>,
-    mut settle:Option<&mut dyn FnMut(TaggedFronts,&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>>,
-)->Result<(),Box<dyn Error>>{
+    mut settle:Option<&mut dyn FnMut(TaggedFronts,&mut dyn FnMut()->Result<(),String>)->Result<CandidateDisposition,Box<dyn Error>>>,
+)->Result<Option<KeptRefresh>,Box<dyn Error>>{
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
     use crate::native_mode_preview::OutputOrientation;
     guard()?;
@@ -229,17 +239,23 @@ pub(super) fn exercise_classified(
             u32::from(right.connector),u32::from(right.crtc),u32::from(right.original_fb),
             u32::from(left.connector),u32::from(left.crtc),u32::from(left.original_fb));
         if let Some(callback)=settle.as_mut() {
-            callback(TaggedFronts{phase,event,selected:right.connector,routes:routes.clone(),
+            let disposition=callback(TaggedFronts{phase,event,selected:right.connector,routes:routes.clone(),
                 before:expected_source.to_vec(),target:expected_result.to_vec()},&mut guard)?;
             // A callback or a long wait cannot turn a changed peer/route/FB into
             // a valid source for reverse, or a stale restore into cleanup.
             verify(expected_result,target,&mut guard)?;
+            if matches!(disposition,CandidateDisposition::Keep) {
+                if phase!=TaggedPhase::Candidate {return Err("only a live candidate can be kept".into());}
+                blobs.inner.close()?;
+                verify(expected_result,target,&mut guard)?;
+                return Ok(Some(KeptRefresh{selected:right.connector,routes:routes.clone(),target:expected_result.to_vec()}));
+            }
         }
     }
     verify(&modes,rollback_blob,&mut guard)?;
     blobs.inner.close()?;
     verify(&modes,rollback_blob,&mut guard)?;
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
