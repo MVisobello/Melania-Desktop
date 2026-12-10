@@ -166,6 +166,22 @@ impl TaggedRecords {
         Ok(result)
     }
 
+    pub(crate) fn protected_keyboard_denial_selected(&self)->Result<bool,String>{
+        let selected=trusted_record(ISO,"login-terminal-protected-pam-denial-profile",true)?.is_some();
+        if selected { self.check_protected_keyboard_denial()?; }
+        Ok(selected)
+    }
+
+    pub(crate) fn check_protected_keyboard_denial(&self)->Result<(),String>{
+        self.check_wire_held()?;
+        if !self.optical_witness ||
+            trusted_record(ISO,"login-terminal-protected-pam-denial-profile",true)?.as_deref()!=
+                Some(b"greetd-terminal-protected-pam-denial-v1\n") {
+            return Err("immutable protected keyboard denial profile absent".into());
+        }
+        Ok(())
+    }
+
     fn fields<'a>(&self,bytes:&'a [u8],phase:&str,count:usize)->Result<Vec<&'a str>,String> {
         let line=std::str::from_utf8(bytes).map_err(|_|"root phase is not UTF-8")?
             .strip_suffix('\n').ok_or("root phase not exactly one complete line")?;

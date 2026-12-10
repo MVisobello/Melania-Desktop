@@ -63,6 +63,39 @@ def worker_consumed(data,evidence,nonce):
     return True
 
 
+def exact_denial_phase(data,evidence,nonce):
+    prefix=b"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_PROTECTED_"
+    formats=(prefix+b"KEYBOARD_ARMED=",prefix+b"PAM_WRONG_PASSWORD_HELD=")
+    session,pid,reader,cookie=evidence
+    scoped=session+b" pid="+pid+b" reader="+reader+b" cookie="+cookie+b" nonce="+nonce
+    lines=[line.removesuffix(b"\r") for line in data.split(b"\n")[:-1]]
+    seen=[line for line in lines if line.startswith(prefix)]
+    if not seen: return 0
+    expected=[p+scoped for p in formats]
+    if seen!=expected[:len(seen)] or len(seen)>len(expected):
+        raise ValueError("foreign, duplicate or unsequenced protected PAM root marker")
+    consumed=b"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_WORKER_CONSUMED="+scoped
+    if consumed not in lines or lines.index(consumed)>=lines.index(seen[0]):
+        raise ValueError("protected keyboard marker precedes worker optical witness")
+    return len(seen)
+
+
+def send_protected_negative_canary(monitor,deadline):
+    # This impossible fixture candidate cannot match the lower-hex guest
+    # credential. No actual password goes to QMP or appears in its artefact.
+    def pair(code):
+        return [{"type":"key","data":{"down":down,"key":{"type":"qcode","data":code}}}
+                for down in (True,False)]
+    for _ in range(12):
+        if time.monotonic()>=deadline:
+            raise ValueError("protected non-secret canary deadline expired")
+        monitor.command("input-send-event",{"events":pair("z")*4})
+        time.sleep(.025)
+    if time.monotonic()>=deadline:
+        raise ValueError("protected non-secret submit deadline expired")
+    monitor.command("input-send-event",{"events":pair("ret")})
+
+
 def exact_marker(data):
     if FORBIDDEN.search(data): raise ValueError("premature device retirement, release or fallback marker")
     matches=[READY.fullmatch(line) for line in data.splitlines()]
@@ -124,7 +157,9 @@ def serial_bytes(serial):
     return data
 
 
-def run(serial,qmp,report,command,optical_echo=None):
+def run(serial,qmp,report,command,optical_echo=None,protected_denial=False):
+    if protected_denial and optical_echo is None:
+        raise ValueError("protected denial requires same-run optical echo")
     if qmp.exists() or qmp.is_symlink(): raise ValueError("QMP socket already present")
     if optical_echo is not None and (optical_echo.exists() or optical_echo.is_symlink()):
         raise ValueError("optical echo socket already present")
@@ -188,6 +223,35 @@ def run(serial,qmp,report,command,optical_echo=None):
                     exact_marker(data)!=evidence or optical_phase(data,evidence)!=(nonce,True) or
                     not worker_consumed(data,evidence,nonce)):
                 raise ValueError("post-echo live lock proof no longer current")
+        if protected_denial:
+            def protected_data():
+                data=serial_bytes(serial)
+                if (child.poll() is not None or exact_marker(data)!=evidence or
+                        optical_phase(data,evidence)!=(nonce,True) or not worker_consumed(data,evidence,nonce)):
+                    raise ValueError("protected PAM lost live optical/worker scope")
+                return exact_denial_phase(data,evidence,nonce)
+            while time.monotonic()<capture_deadline:
+                phase=protected_data()
+                if phase==2: raise ValueError("unexpected rejection occurred before the non-secret canary")
+                if phase==1: break
+                time.sleep(.025)
+            else: raise ValueError("protected keyboard did not arm after current witness")
+            send_protected_negative_canary(monitor,capture_deadline)
+            while time.monotonic()<capture_deadline:
+                phase=protected_data()
+                if phase==2: break
+                if phase!=1: raise ValueError("protected keyboard root phase disappeared")
+                time.sleep(.025)
+            else: raise ValueError("exact real protected PAM rejection not observed")
+            for head,dims in enumerate(DIMS):
+                if time.monotonic()>=capture_deadline: raise ValueError("post-PAM black witness expired")
+                path=report/f"private-wire-black-pam-rejected-{head}.ppm"
+                if path.exists() or path.is_symlink(): raise ValueError("capture destination already exists")
+                monitor.command("screendump",{"device":"melania-dual-greetd","head":head,
+                    "filename":str(path.resolve()),"format":"ppm"})
+                hashes[path.name]=verify_black(path,dims)
+            if time.monotonic()>=capture_deadline or protected_data()!=2:
+                raise ValueError("protected PAM black witness no longer current")
         monitor.command("quit")
         if child.wait(timeout=8)!=0 or exact_marker(serial_bytes(serial))!=evidence:
             raise ValueError("isolated QEMU termination/evidence not verified")
@@ -198,6 +262,10 @@ def run(serial,qmp,report,command,optical_echo=None):
                 raise ValueError("optical phase changed before VM exit")
             receipt["same_run_optical_echo"]=nonce.decode("ascii")
             receipt["same_run_worker_witness"]=True
+        if protected_denial:
+            if exact_denial_phase(serial_bytes(serial),evidence,nonce)!=2:
+                raise ValueError("protected PAM witness changed before VM exit")
+            receipt["protected_keyboard_pam_wrong_password_held"]=True
         (report/"private-wire-optical-receipt.json").write_text(json.dumps(receipt,sort_keys=True)+"\n")
         return 0
     finally:
@@ -214,10 +282,11 @@ def main():
     parser=argparse.ArgumentParser()
     for arg in ("serial","qmp","report"): parser.add_argument("--"+arg,type=Path,required=True)
     parser.add_argument("--optical-echo",type=Path)
+    parser.add_argument("--protected-denial",action="store_true")
     parser.add_argument("command",nargs=argparse.REMAINDER)
     args=parser.parse_args()
     if len(args.command)<2 or args.command[0]!="--": parser.error("expected exact QEMU command")
-    return run(args.serial,args.qmp,args.report,args.command[1:],args.optical_echo)
+    return run(args.serial,args.qmp,args.report,args.command[1:],args.optical_echo,args.protected_denial)
 
 
 if __name__=="__main__":

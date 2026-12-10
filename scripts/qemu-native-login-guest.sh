@@ -64,6 +64,19 @@ cleanup() {
 }
 trap cleanup EXIT
 touch "$base/DISPOSABLE"
+protected_profile="$payload/login-terminal-protected-pam-denial-profile"
+protected_denial=no
+if [[ -e "$protected_profile" || -L "$protected_profile" ]]; then
+  protected_denial=yes
+  for profile in login-terminal-tagged-operation-profile login-terminal-private-lock-wire-profile login-private-wire-optical-echo-profile; do
+    [[ -f "$payload/$profile" && ! -L "$payload/$profile" ]] || die protected_pam_missing_optical_profile
+  done
+  provision="$payload/login-terminal-protected-pam-preinstall.py"
+  [[ -f "$provision" && ! -L "$provision" && "$(stat -c '%u:%a' "$provision")" == 0:444 &&
+     "$(findmnt -no FSTYPE,OPTIONS --target "$provision")" =~ ^iso9660[[:space:]]ro(,|$) ]] ||
+    die protected_pam_untrusted_provisioner
+  /usr/bin/python3 "$provision" || die protected_pam_provision_failed
+fi
 useradd --create-home --shell /bin/sh "$guest"
 made_user=1
 useradd --system --no-create-home --shell /bin/sh "$greeter"
@@ -236,7 +249,11 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
       if [[ "$private_wire" == yes ]]; then
         echo_profile="$payload/login-private-wire-optical-echo-profile"
         if [[ -e "$echo_profile" || -L "$echo_profile" ]]; then
-          parked_option+=(--private-lock-wire-optical-echo)
+          if [[ "$protected_denial" == yes ]]; then
+            parked_option+=(--private-lock-wire-protected-pam-denial)
+          else
+            parked_option+=(--private-lock-wire-optical-echo)
+          fi
         else
           parked_option+=(--private-lock-wire)
         fi

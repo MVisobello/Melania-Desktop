@@ -1678,12 +1678,15 @@ struct TaggedWorkerOptions {
     records:crate::terminal_tagged_root_records::TaggedRecords,
     #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
     lifecycle:crate::terminal_parked_mailbox::ParkedWorkerLease,
+    #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+    keyboard:crate::terminal_protected_keyboard::TerminalProtectedKms,
 }
 
 #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
 pub fn run_qemu_multi_shm_worker_tagged(card:DrmDeviceFd,ready:std::sync::mpsc::SyncSender<QemuMultiShmStartup>,
     session:&str,deadline:Instant,epoch:crate::native_presentation_guard::PresentationToken,
     lifecycle:crate::terminal_parked_mailbox::ParkedWorkerLease,
+    keyboard:crate::terminal_protected_keyboard::TerminalProtectedKms,
     guard:impl FnMut()->Result<(),String>,
 )->Result<crate::terminal_teardown_hold::TerminalHistoricalRestore,Box<dyn Error>> {
     let records=crate::terminal_tagged_root_records::TaggedRecords::checked_disposable(session,deadline)?;
@@ -1692,7 +1695,7 @@ pub fn run_qemu_multi_shm_worker_tagged(card:DrmDeviceFd,ready:std::sync::mpsc::
     let (mode,_unused_mode)=std::sync::mpsc::sync_channel(1);
     let hold=crate::terminal_teardown_hold::TerminalTeardownHold::before_tagged();
     run_qemu_multi_shm_worker_with_hold(stream,card,gpu,ready,(epoch,mode),None,None,None,
-        Some(&hold),None,Some(TaggedWorkerOptions{records,lifecycle}),guard)?;
+        Some(&hold),None,Some(TaggedWorkerOptions{records,lifecycle,keyboard}),guard)?;
     Ok(hold.take_verified_outer_history()?)
 }
 fn run_qemu_multi_shm_worker_with_hold(
@@ -1804,7 +1807,7 @@ fn run_active_multi_shm(
     greetd_scope:bool,
     hold:Option<&crate::terminal_teardown_hold::TerminalTeardownHold>,
     parked:Option<crate::terminal_parked_mailbox::ParkedWorkerLease>,
-    tagged:Option<TaggedWorkerOptions>,
+    mut tagged:Option<TaggedWorkerOptions>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -2330,7 +2333,7 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_QEMU_STARTUP_READY_SEND_MS={}",clock.elapsed().as_millis());
         }
         #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
-        if let Some(tagged)=tagged.as_ref() {
+        if let Some(tagged)=tagged.as_mut() {
             let proof=greetd_boot.ok_or("tagged worker has no exact two-head startup proof")?;
             let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
             if !proof.matches_current(&topology,&timings) {return Err("tagged boot route changed before readback".into());}
@@ -2345,7 +2348,7 @@ fn run_active_multi_shm(
                 hold.ok_or("tagged owner containment absent")?,&mut||{
                     tagged.lifecycle.tagged_live()?;
                     guard()
-                },&tagged.records,pinned_console.as_ref().ok_or("tagged historical inner console not pinned")?);
+                },&tagged.records,&mut tagged.keyboard,pinned_console.as_ref().ok_or("tagged historical inner console not pinned")?);
         }
         if let Some(parked)=parked.as_ref() {
             let proof=greetd_boot.ok_or("parked worker has no exact two-head startup proof")?;

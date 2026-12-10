@@ -297,10 +297,11 @@ mod isolated {
         let card_path=path.to_owned();
         let worker_session=id.to_owned();
         let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
+        let (mut protected,keyboard)=melania_native::terminal_protected_keyboard::terminal_protected_link();
         dispatch_terminal_lifecycle(events,life,Duration::ZERO,session,Some(&observer))?;
         let worker=std::thread::Builder::new().name("melania-kms-tagged-operation".into()).spawn(move||{
             let card=DrmDeviceFd::new(DeviceFd::from(fd));
-            run_qemu_multi_shm_worker_tagged(card,ready_tx,&worker_session,deadline,ticket,lifecycle,||
+            run_qemu_multi_shm_worker_tagged(card,ready_tx,&worker_session,deadline,ticket,lifecycle,keyboard,||
                 melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                     &card_path,&identity_fd,Some(identity)).map(|_|())).map_err(|e|e.to_string())
         })?;
@@ -311,6 +312,7 @@ mod isolated {
             if !session.is_active() || life.1 || life.0.revoked() {
                 return Err("tagged bridge lease revoked".into());
             }
+            protected.dispatch(session,true)?;
             if !saw_ready {
                 match ready_rx.try_recv() {
                     Ok(QemuMultiShmStartup::ParkedReadbackOnly(boot))=>{

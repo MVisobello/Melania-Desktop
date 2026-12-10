@@ -145,6 +145,40 @@ impl<C:Device> HeldExactAlternate<'_,'_,'_,'_,C> {
     }
 }
 
+/// No constructor outside the exact held scanout method below. This is
+/// scoped optical keyboard geometry/authority, not PAM or release.
+pub(crate) struct CurrentKeyboardWitness {
+    reader:NonZeroU64,
+    cookie:NonZeroU64,
+    not_after:Instant,
+}
+impl CurrentKeyboardWitness {
+    pub(crate) fn scope(self)->(NonZeroU64,NonZeroU64,Instant){
+        (self.reader,self.cookie,self.not_after)
+    }
+}
+impl<C:Device> HeldExactAlternate<'_,'_,'_,'_,C> {
+    fn bind_protected_keyboard_once(&mut self,root:&TaggedRecords,request:Instant,
+        consumed_nonce:&str,wire:&mut crate::terminal_installed_lock_protocol::ProcessLocalWire,
+        spent:&mut bool)->Result<CurrentKeyboardWitness,Box<dyn std::error::Error>>{
+        if std::mem::replace(spent,true) {
+            return Err("protected keyboard source witness is single-use".into());
+        }
+        root.check_protected_keyboard_denial()?;
+        let proof=self.prove_installed_opaque_lock(request)
+            .map_err(|e|format!("protected keyboard lost fresh held black: {e:?}"))?;
+        let (reader,cookie)=proof.scope();
+        if root.read_current_optical_witness(reader,cookie)?.as_deref()!=Some(consumed_nonce){
+            return Err("protected keyboard lost exact consumed root optical witness".into());
+        }
+        wire.verify_still_locked()?;
+        if Instant::now()>=proof.deadline() {
+            return Err("protected keyboard witness expired at transfer".into());
+        }
+        Ok(CurrentKeyboardWitness{reader,cookie,not_after:proof.deadline()})
+    }
+}
+
 /// A later trusted root audit must bind startup's immutable scope and the
 /// actual observed forward cookie. No runtime constructor in this patch.
 
@@ -238,10 +272,12 @@ pub(crate) fn drive_parked_tagged(
     ledger:&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd>,
     baseline:&TerminalFbOnlyBaseline,hold:&TerminalTeardownHold,
     guard:&mut dyn FnMut()->Result<(),String>,root:&TaggedRecords,
+    keyboard:&mut crate::terminal_protected_keyboard::TerminalProtectedKms,
     console:&crate::native_atomic_output_test::QemuPairedModeBaseline,
 )->Result<(),Box<dyn std::error::Error>> {
     use std::{io::Write,time::Duration};
     let (session,pid)=root.process_identity();
+    let protected_denial=root.protected_keyboard_denial_selected()?;
     let mut wire=if root.private_wire_scope() {
         Some(crate::terminal_installed_lock_protocol::ProcessLocalWire::open(root)?)
     } else {None};
@@ -269,6 +305,9 @@ pub(crate) fn drive_parked_tagged(
         let wire_ack_at=Instant::now();
         let mut verified_hold=false;
         let mut consumed_optical=None;
+        let mut keyboard_spent=false;
+        let mut auth_started=false;
+        let mut auth_rejected=false;
         while held.backend.live()==Some(reader) {
             root.check_wire_held()?;
             wire.verify_still_locked()?;
@@ -298,12 +337,44 @@ pub(crate) fn drive_parked_tagged(
                         }
                         println!("MELANIA_NATIVE_QEMU_GREETD_PRIVATE_WIRE_OPTICAL_WITNESS_CONSUMED={session} pid={pid} reader={reader:016x} cookie={forward:016x} nonce={nonce}");
                         std::io::stdout().flush()?;
+                        if protected_denial {
+                            let witness=held.bind_protected_keyboard_once(root,request,&nonce,&mut wire,&mut keyboard_spent)?;
+                            keyboard.announce(witness)?;
+                        }
                         consumed_optical=Some(nonce);
                     },
                     (None,Some(_))=>return Err("optics witness before independent held interval".into()),
                     (Some(expected),Some(ref actual)) if expected==actual=>{},
                     (None,None)=>{},
                     _=>return Err("private optical witness changed or disappeared after consumption".into()),
+                }
+            }
+            if protected_denial && !auth_rejected && consumed_optical.is_some() {
+                let proof=held.prove_installed_opaque_lock(request)
+                    .map_err(|e|format!("protected negative auth lost actual held black: {e:?}"))?;
+                if !auth_started {
+                    if let Some(canary)=keyboard.take_scoped(&proof)? {
+                        root.check_protected_keyboard_denial()?;
+                        if !keyboard.source_still_live() {
+                            return Err("protected keyboard source lost before scoped PAM".into());
+                        }
+                        wire.submit_protected_canary(&proof,canary)?;
+                        auth_started=true;
+                    }
+                } else {
+                    use crate::terminal_installed_lock_protocol::InstalledAuthOutcome;
+                    if !keyboard.source_still_live() {
+                        return Err("protected keyboard source revoked during PAM".into());
+                    }
+                    match wire.poll_protected_canary(proof) {
+                        InstalledAuthOutcome::Waiting=>{},
+                        InstalledAuthOutcome::WrongPassword if keyboard.source_still_live()=>{
+                            auth_rejected=true;
+                            println!("MELANIA_NATIVE_QEMU_GREETD_PROTECTED_PAM_WRONG_PASSWORD_HELD={session} pid={pid} reader={reader:016x} cookie={forward:016x}");
+                            std::io::stdout().flush()?;
+                        },
+                        _=>return Err("protected denial fixture did not receive exact PAM_AUTH_ERR".into()),
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(20));

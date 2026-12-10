@@ -269,6 +269,17 @@ impl ProcessLocalWire {
         if self.state.locked!=1 {return Err(io::Error::other("private wire did not receive exact LOCKED event"));}
         Ok(())
     }
+    pub(crate) fn submit_protected_canary(&mut self,proof:&InstalledHeldBlack,
+        password:crate::native_wake_auth::Password)->io::Result<()>{
+        let scope=self.server.actual_auth_scope(proof)
+            .ok_or_else(||io::Error::other("protected keyboard lost current lock auth scope"))?;
+        self.server.auth.begin(scope,password)
+    }
+
+    pub(crate) fn poll_protected_canary(&mut self,proof:InstalledHeldBlack)->InstalledAuthOutcome{
+        self.server.poll_password(proof)
+    }
+
     pub(crate) fn verify_still_locked(&mut self)->io::Result<()>{
         self.pump()?;
         if self.state.locked!=1 || !self.server.state.acknowledged ||

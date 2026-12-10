@@ -50,7 +50,7 @@ OPTICAL_ECHO_PROFILE="login-private-wire-optical-echo-profile"
 OPTICAL_ECHO_TEXT=b"greetd-private-wire-optical-echo-v1\n"
 
 
-def require_profile(payload,base,*,parked=False,tagged=False,wire=False,optical_echo=False):
+def require_profile(payload,base,*,parked=False,tagged=False,wire=False,optical_echo=False,protected_denial=False):
     if parked and tagged:
         raise ValueError("terminal supervisor refuses mixed profiles")
     side=TAGGED_PROFILE if tagged else PARKED_PROFILE if parked else SIDE
@@ -80,6 +80,14 @@ def require_profile(payload,base,*,parked=False,tagged=False,wire=False,optical_
             raise ValueError("private optical echo immutable root profile missing")
     elif os.path.lexists(echo) or os.path.lexists(transport):
         raise ValueError("existing profile rejects private optical echo transport")
+    denial=payload/"login-terminal-protected-pam-denial-profile"
+    if protected_denial:
+        expected=b"greetd-terminal-protected-pam-denial-v1\n"
+        if (not optical_echo or not root_regular(denial,mode=0o444) or denial.stat().st_size!=len(expected) or
+                denial.read_bytes()!=expected):
+            raise ValueError("protected denial requires exact immutable profile")
+    elif os.path.lexists(denial):
+        raise ValueError("existing profile rejects protected PAM denial")
     info=base.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
         raise ValueError("terminal root token directory is not exclusive")
@@ -238,6 +246,25 @@ def optical_worker_consumed(path,uid,conf):
     return True
 
 
+def protected_pam_phases(path,uid,conf):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        m=os.fstat(stream.fileno())
+        if not stat.S_ISREG(m.st_mode) or m.st_uid!=uid or m.st_mode&0o022:
+            raise ValueError("unexpected protected PAM witness source")
+        data=stream.read(65537)
+    if len(data)>65536: raise ValueError("oversized protected PAM witness")
+    lines=data.split(b"\n")[:-1]
+    ids=conf.encode("ascii").split(b" ")
+    armed=b"MELANIA_NATIVE_QEMU_GREETD_PROTECTED_KEYBOARD_ARMED="+b" ".join(ids[2:4])
+    denied=b"MELANIA_NATIVE_QEMU_GREETD_PROTECTED_PAM_WRONG_PASSWORD_HELD="+b" ".join(ids[:4])
+    result=[line for line in lines if line.startswith((b"MELANIA_NATIVE_QEMU_GREETD_PROTECTED_KEYBOARD_",
+        b"MELANIA_NATIVE_QEMU_GREETD_PROTECTED_PAM_"))]
+    if result not in ([],[armed],[armed,denied]):
+        raise ValueError("foreign, duplicate or unsequenced protected PAM observation")
+    return len(result)
+
+
 def tagged_forward_nomination(path,uid,pin,reader,forward,returned=None):
     # Marker is *only* a notification to begin a second independent root
     # audit. It never proves a real kernel event or allows fallback/cleanup.
@@ -313,8 +340,8 @@ def audit_reaped_no_native_paths(*, helper,pin,read,process_exists):
         raise ValueError("native pathname remains in independently observed namespace")
 
 
-def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False,optical_echo=False):
-    require_profile(PAYLOAD,BASE,parked=parked,tagged=tagged,wire=wire,optical_echo=optical_echo)
+def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False,optical_echo=False,protected_denial=False):
+    require_profile(PAYLOAD,BASE,parked=parked,tagged=tagged,wire=wire,optical_echo=optical_echo,protected_denial=protected_denial)
     if (uid<1000 or not re.fullmatch(r"[A-Za-z0-9]{1,64}",session) or
             cgroup!=f"/user.slice/user-{uid}.slice/session-{session}.scope"):
         raise ValueError("invalid root-pinned terminal Greetd scope")
@@ -425,6 +452,28 @@ def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False,optic
                             time.sleep(.025)
                         else:
                             raise ValueError("live worker did not consume current private optical witness")
+                        if protected_denial:
+                            progress=0
+                            render=BASE/"user/render.log"
+                            while time.monotonic()<min(wait,deadline) and confirm_root()==pin and still_held():
+                                phase=protected_pam_phases(render,uid,conf)
+                                if phase<progress or phase>progress+1:
+                                    raise ValueError("protected keyboard phase did not remain current")
+                                if phase>progress:
+                                    mark=("PROTECTED_KEYBOARD_ARMED","PROTECTED_PAM_WRONG_PASSWORD_HELD")[progress]
+                                    def emit_denial(s2,p2):
+                                        if (s2,p2)!=(s,p) or not still_held() or protected_pam_phases(render,uid,conf)!=phase:
+                                            raise ValueError("protected denial lost audited scope")
+                                        print(f"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_{mark}={conf}",flush=True)
+                                    verify_then_request_stop(helper=helper,pin=pin,read=read,confirm_root=confirm_root,
+                                        alive=alive,now=time.monotonic,deadline=min(deadline,wait),
+                                        verify_session=verify_session,publish=emit_denial)
+                                    progress=phase
+                                    if progress==2: break
+                                time.sleep(.025)
+                            else:
+                                raise ValueError("no live exact protected keyboard PAM denial")
+
                     while alive() and time.monotonic()<wait:
                         if not still_held(): raise ValueError("private wire hold missing during optical verification")
                         time.sleep(.025)
@@ -530,13 +579,14 @@ if __name__=="__main__":
     try:
         args=sys.argv[1:]
         parked=args[:1]==["--parked-readonly"]
-        optical_echo=args[:1]==["--private-lock-wire-optical-echo"]
+        protected_denial=args[:1]==["--private-lock-wire-protected-pam-denial"]
+        optical_echo=protected_denial or args[:1]==["--private-lock-wire-optical-echo"]
         wire=optical_echo or args[:1]==["--private-lock-wire"]
         tagged=wire or args[:1]==["--tagged-operation"]
         uid,session,cgroup=args[1:] if parked or tagged else args
         if not re.fullmatch(r"[1-9][0-9]{3,9}",uid):
             raise ValueError("invalid terminal UID")
-        run_observer(int(uid),session,cgroup,parked=parked,tagged=tagged,wire=wire,optical_echo=optical_echo)
+        run_observer(int(uid),session,cgroup,parked=parked,tagged=tagged,wire=wire,optical_echo=optical_echo,protected_denial=protected_denial)
     except (OSError,ValueError) as error:
         # Keep terminal observations secret-free; do not dump child data.
         print(f"QEMU terminal root observer: {error}",file=sys.stderr)

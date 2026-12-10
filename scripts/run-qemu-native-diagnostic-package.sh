@@ -16,6 +16,11 @@ dual_terminal=no
 dual_tagged=no
 private_wire=no
 optical_echo=no
+protected_denial=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-private-lock-pam-denial ]]; then
+  protected_denial=yes
+  login_load=greetd-dual-private-lock-optical-echo
+fi
 if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-private-lock-optical-echo ]]; then
   optical_echo=yes
   login_load=greetd-dual-private-lock-wire
@@ -151,6 +156,15 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
                 chmod 0444 payload/login-private-wire-optical-echo-profile
                 install -m 0444 "$root/scripts/melania_private_wire_echo.py" payload/melania_private_wire_echo.py
                 files+=(login-private-wire-optical-echo-profile melania_private_wire_echo.py)
+                if [[ "$protected_denial" == yes ]]; then
+                  printf '%s\n' greetd-terminal-protected-pam-denial-v1 > payload/login-terminal-protected-pam-denial-profile
+                  chmod 0444 payload/login-terminal-protected-pam-denial-profile
+                  cc -std=c17 -Wall -Wextra -Werror -DMELANIA_PAM_DIAGNOSTIC_DISTINCT_REJECTION \
+                    "$root/melania-native/auth/pam-verifier.c" -lpam -o payload/login-terminal-protected-pam-verifier
+                  chmod 0444 payload/login-terminal-protected-pam-verifier
+                  install -m 0444 "$root/scripts/qemu-native-protected-pam-preinstall.py" payload/login-terminal-protected-pam-preinstall.py
+                  files+=(login-terminal-protected-pam-denial-profile login-terminal-protected-pam-verifier login-terminal-protected-pam-preinstall.py)
+                fi
               fi
             fi
           elif [[ "$dual_parked" == yes ]]; then
@@ -233,6 +247,7 @@ if [[ "$private_wire" == yes ]]; then
       -chardev "socket,id=wireecho,path=$work/private-wire.echo,server=on,wait=off"
       -device virtserialport,bus=wireecho.0,chardev=wireecho,name=org.melania.private-wire-optics)
     watcher_echo=(--optical-echo "$work/private-wire.echo")
+    [[ "$protected_denial" == no ]] || watcher_echo+=(--protected-denial)
   fi
   watchdog=(python3 "$root/scripts/watch-qemu-installed-private-lock.py"
     --serial "$report/serial.log" --qmp "$work/private-wire.qmp" --report "$report" "${watcher_echo[@]}" --)
@@ -259,6 +274,11 @@ if [[ "$private_wire" == yes ]]; then
     [[ "$(grep -Fc 'MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_OPTICAL_ECHO_ACCEPTED=' "$normalized")" == 1 ]] ||
       die 'No exact same-run non-secret optical echo accepted'
     printf '%s\n' 'MELANIA_QEMU_INSTALLED_PRIVATE_LOCK_OPTICAL_ECHO=true'
+    if [[ "$protected_denial" == yes ]]; then
+      [[ "$(grep -Fc 'MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_PROTECTED_PAM_WRONG_PASSWORD_HELD=' "$normalized")" == 1 ]] ||
+        die 'No scoped real protected PAM rejection on live black'
+      printf '%s\n' 'MELANIA_QEMU_INSTALLED_PRIVATE_LOCK_PROTECTED_PAM_DENIAL=true'
+    fi
   fi
   printf '%s\n' 'MELANIA_QEMU_INSTALLED_PRIVATE_LOCK_WIRE_QMP_HELD=true'
   exit 0
