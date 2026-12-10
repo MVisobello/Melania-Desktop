@@ -68,3 +68,43 @@ class ActiveSelectedEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"terminal code 74"):
                 host.request_then_restore("bus","right","serial",terminal_disposable=True)
             write.assert_called_once_with("bus","right",1024,768)
+
+
+class ActiveSelectedGuestClose(unittest.TestCase):
+    def exercise(self,active,pid,wait_status=0):
+        """Execute the actual post-handoff Bash decision, no display IO."""
+        from subprocess import run
+        root=Path(__file__).resolve().parents[1]
+        script=(root/"scripts/melania-qemu-native-guest.sh").read_text()
+        start=script.index('    if [[ "$active_selected" == YES_DISPOSABLE_QEMU ]]; then\n      # The active branch above')
+        end=script.index("    if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_SELECTION|",start)
+        preamble="""
+active_selected=$1
+server_pid=$2
+wait_status=$3
+kill(){ printf 'kill=<%s>\n' "$2"; [[ -n "$2" ]]; }
+wait(){ printf 'wait=<%s>\n' "$1"; return "$wait_status"; }
+fatal(){ printf 'fatal=%s\n' "$1"; exit 1; }
+"""
+        end_check='\n[[ -z "$server_pid" ]] || fatal "pid_not_retired"\nprintf "continue_to_independent_readback\\n"'
+        return run(["bash","-eu","-c",preamble+script[start:end]+end_check,"probe",
+                    active,pid,str(wait_status)],capture_output=True,text=True)
+
+    def test_completed_active_shutdown_does_not_signal_or_wait_twice(self):
+        completed=self.exercise("YES_DISPOSABLE_QEMU","")
+        self.assertEqual(completed.returncode,0,completed.stderr)
+        self.assertEqual(completed.stdout,"continue_to_independent_readback\n")
+        not_retired=self.exercise("YES_DISPOSABLE_QEMU","6348")
+        self.assertEqual(not_retired.returncode,1)
+        self.assertEqual(not_retired.stdout,"fatal=active_selected_server_not_retired_once\n")
+
+    def test_nonactive_still_requires_exact_real_signal_and_successful_wait(self):
+        live=self.exercise("","6348")
+        self.assertEqual(live.returncode,0)
+        self.assertEqual(live.stdout,"kill=<6348>\nwait=<6348>\ncontinue_to_independent_readback\n")
+        for pid,status in (("",0),("6348",74)):
+            with self.subTest(pid=pid,status=status):
+                failed=self.exercise("",pid,status)
+                self.assertEqual(failed.returncode,1)
+                self.assertIn("fatal=dual_refresh_inventory_worker_restore_failed",failed.stdout)
+                self.assertNotIn("continue_to_independent_readback",failed.stdout)

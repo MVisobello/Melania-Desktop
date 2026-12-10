@@ -2342,8 +2342,14 @@ run_native_xdg_multihead_shm_probe() (
       grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=' "$dir/client.log" ||
         fatal 'late_queue_original_client_return_missing'
     fi
-    kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
-    server_pid=''
+    if [[ "$active_selected" == YES_DISPOSABLE_QEMU ]]; then
+      # The active branch above already consumed the real successful
+      # server wait, verified KMS restoration and then closed the client.
+      [[ -z "$server_pid" ]] || fatal 'active_selected_server_not_retired_once'
+    else
+      kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
+      server_pid=''
+    fi
     if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_SELECTION|LIVE_MODE_REQUEST_ACCEPTED|LIVE_MODE_CANDIDATE_CRTCS)' "$dir/server.log"; then
       fatal 'dual_refresh_inventory_must_not_submit_a_display_choice'
     fi
