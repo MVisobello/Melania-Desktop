@@ -679,14 +679,14 @@ impl LiveModeAdmission {
         use melania_control::display_catalog::{CatalogCommand,CatalogReply};
         guard()?;
         let epoch=ModePreviewEpoch{presentation,routing_revision:1};
+        // Catalogue rows and the request gate use the same verified cohort.
+        // The isolated mixed-density case supports only rotation.
+        let supported=if half.is_some_and(|head|head.fractional) {Vec::new()}else{supported};
         let catalog=NativeDisplayCatalog::inspect_with_rendered_orientation(card,epoch,
-            half.map(|head|(head.connector,head.rendered)),&mut guard)?;
+            half.map(|head|(head.connector,head.rendered)),Some(&supported),&mut guard)?;
         let CatalogReply::Catalog{revision,heads:2}=catalog.describe(Some(epoch),CatalogCommand::List) else {
             return Err("live worker did not acquire a valid two-head catalog".into());
         };
-        // The isolated mixed-density case only supports rotating the
-        // selected head; never accept an unverified combined scale/mode change.
-        let supported=if half.is_some_and(|head|head.fractional) {Vec::new()}else{supported};
         Ok(Self{endpoint,catalog,epoch,supported,revision,shifted_right:None})
     }
 
@@ -2107,7 +2107,10 @@ fn run_active_multi_shm(
         }
         let mut admission=if asynchronous_preview {
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
-            let mut session=LiveModeAdmission::open(&card,mode_lane.0,fixture.supported,half,&mut guard)?;
+            // The translated fixture accepts only the pinned right-hand
+            // orientation, so none of its resolution modes are selectable.
+            let supported=if shifted.is_some(){Vec::new()}else{fixture.supported};
+            let mut session=LiveModeAdmission::open(&card,mode_lane.0,supported,half,&mut guard)?;
             session.shifted_right=shifted.as_ref().map(|scope|scope.right);
             Some(session)
         } else {None};
