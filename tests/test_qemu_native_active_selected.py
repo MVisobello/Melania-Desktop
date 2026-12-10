@@ -156,16 +156,21 @@ class ActiveSelectedCapturePublication(unittest.TestCase):
         from tempfile import TemporaryDirectory
         root=Path(__file__).resolve().parents[1]
         script=(root/"scripts/melania-qemu-native-guest.sh").read_text()
+        scope_start=script.index('  local settings_try="${MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY:-}"')
+        scope_end=script.index('  local late_queue=',scope_start)
         start=script.index("      local held_proof='restored-observed'")
         end=script.index("      wait_active_selected \"$dir/client.log\" '^MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT='",start)
         preamble=r"""
 dir=$1
 readback_expected=$2
-settings_try=$3
+MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=$3
+expected=$4
+active_selected=YES_DISPOSABLE_QEMU
+server_environment=()
 capture_gate="$dir/active-selected-captured"
 wait_active_selected(){ return 0; }
 capture_active_selected(){
-    if [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+    if [[ "$expected" == kept-observed ]]; then
         [[ "$1:$2" == 74993:KEPT_HELD ]] || exit 9
     else
         [[ "$1:$2" == 60004:60004 ]] || exit 9
@@ -177,19 +182,20 @@ fatal(){ exit 8; }
 mv(){
     [[ -s "$dir/readback" && ! -e "$capture_gate" && "$1" == -T && "$2" == -- ]] || return 7
     [[ "$4" == "$capture_gate" && "$3" == "$dir/"* ]] || return 7
-    local expected=restored-observed
-    [[ "$settings_try" != YES_DISPOSABLE_QEMU_KEEP ]] || expected=kept-observed
     cmp -s "$3" <(printf '%s\n' "$expected") || return 7
     command mv "$@"
 }
 """
-        snippet=script[start:end]
+        snippet=script[scope_start:scope_end]+script[start:end]
         for mode,expected in (("YES_DISPOSABLE_QEMU",b"restored-observed\n"),
-                              ("YES_DISPOSABLE_QEMU_KEEP",b"kept-observed\n")):
+                              ("YES_DISPOSABLE_QEMU_GTK_REVERT",b"restored-observed\n"),
+                              ("YES_DISPOSABLE_QEMU_KEEP",b"kept-observed\n"),
+                              ("YES_DISPOSABLE_QEMU_GTK_KEEP",b"kept-observed\n")):
             for readback in ("no","yes"):
                 with self.subTest(readback=readback,mode=mode),TemporaryDirectory() as d:
                     result=run(["bash","-eu","-c",preamble+"\npublish(){\n"+snippet+
-                        "\n}\npublish","probe",d,readback,mode],capture_output=True,text=True)
+                        "\n}\npublish","probe",d,readback,mode,expected.decode().strip()],
+                        capture_output=True,text=True)
                     final=Path(d)/"active-selected-captured"
                     if readback=="no":
                         self.assertEqual(result.returncode,9,result.stderr)
