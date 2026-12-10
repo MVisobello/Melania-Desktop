@@ -108,6 +108,41 @@ struct HeldExactAlternate<'a,'ledger,'card,'guard,C:Device> {
     backend:TerminalBackend<'a,'ledger,'card,'guard,C>,
     observed:TaggedPairReceipt,
     absolute_deadline:Instant,
+    submitted_after:Instant,
+}
+
+/// Sealed fresh hardware-held lock frame. Activation requires taking it
+/// from the original held worker in the future private fixture path; the
+/// stock tagged terminal path never uses it to authorize a session lock.
+#[allow(dead_code)]
+pub(crate) struct InstalledHeldBlack {
+    request:Instant,
+    deadline:Instant,
+    reader:NonZeroU64,
+    cookie:NonZeroU64,
+}
+impl InstalledHeldBlack {
+    pub(crate) fn request(&self)->Instant{self.request}
+    pub(crate) fn deadline(&self)->Instant{self.deadline}
+    pub(crate) fn scope(&self)->(NonZeroU64,NonZeroU64){(self.reader,self.cookie)}
+}
+impl<C:Device> HeldExactAlternate<'_,'_,'_,'_,C> {
+    #[allow(dead_code)]
+    fn prove_installed_opaque_lock(&mut self,request:Instant)
+        ->Result<InstalledHeldBlack,PairError>{
+        let now=Instant::now();
+        let deadline=request.checked_add(std::time::Duration::from_secs(8))
+            .ok_or(PairError::Deadline)?.min(self.absolute_deadline);
+        if request>self.submitted_after || self.submitted_after>=now || now>=deadline ||
+            self.backend.live()!=Some(self.observed.reader_generation) {
+            return Err(PairError::Deadline);
+        }
+        if !matches!(self.backend.baseline.matches_terminal_phase(self.backend.card,true),Ok(true)) ||
+            self.backend.live()!=Some(self.observed.reader_generation) || Instant::now()>=deadline {
+            return Err(PairError::Readback);
+        }
+        Ok(InstalledHeldBlack{request,deadline,reader:self.observed.reader_generation,cookie:self.observed.submission})
+    }
 }
 
 /// A later trusted root audit must bind startup's immutable scope and the
@@ -134,8 +169,9 @@ fn attempt_forward<'a,'ledger,'card,'guard,C:Device>(
     let card=escrow.same_card();
     let queue=ExclusiveRootStartedQueue{escrow,guard,reader:start.reader};
     let mut backend=TerminalBackend{card,baseline,hold,queue,deadline:start.deadline,expected,returning:false};
+    let submitted_after=Instant::now();
     let observed=PinnedPair::new(()).execute(&mut backend,start.reader,start.cookie,expected,start.deadline)?;
-    Ok(HeldExactAlternate{backend,observed,absolute_deadline:start.deadline})
+    Ok(HeldExactAlternate{backend,observed,absolute_deadline:start.deadline,submitted_after})
 }
 
 fn checked_reverse(authorization:&TagReturn,forward:&TaggedPairReceipt,now:Instant,
@@ -206,6 +242,12 @@ pub(crate) fn drive_parked_tagged(
 )->Result<(),Box<dyn std::error::Error>> {
     use std::{io::Write,time::Duration};
     let (session,pid)=root.process_identity();
+    let mut wire=if root.private_wire_scope() {
+        Some(crate::terminal_installed_lock_protocol::ProcessLocalWire::open(root)?)
+    } else {None};
+    // Root may prepare its start authority while the fixture gets its exact
+    // real lock request. The hardware commit still comes strictly after it.
+    let wire_request=wire.as_mut().map(|w|w.request(&mut *guard)).transpose()?;
     loop {
         guard()?;
         if root.read_start()?.is_some() {break;}
@@ -216,6 +258,31 @@ pub(crate) fn drive_parked_tagged(
         .map_err(|e|format!("terminal actual forward refused: {e:?}"))?;
     let reader=held.observed.reader_generation;
     let forward=held.observed.submission;
+    if let Some(mut wire)=wire {
+        let request=wire_request.ok_or("private lock wire had no exact request")?;
+        wire.ack(held.prove_installed_opaque_lock(request).map_err(|e|format!("no fresh real held-black proof: {e:?}"))?)?;
+        println!("MELANIA_NATIVE_QEMU_GREETD_PRIVATE_WIRE_LOCKED={session} pid={pid} reader={reader:016x} cookie={forward:016x}");
+        std::io::stdout().flush()?;
+        // Negative/hold-only profile, not a successful ordinary login. Root
+        // must never issue an operation return or permission to expose the
+        // console. Disposable host termination is the only finish path.
+        let wire_ack_at=Instant::now();
+        let mut verified_hold=false;
+        while held.backend.live()==Some(reader) {
+            root.check_wire_held()?;
+            wire.verify_still_locked()?;
+            if !matches!(held.backend.baseline.matches_terminal_phase(held.backend.card,true),Ok(true)) {
+                return Err("private wire no longer has the actual original held-black pair".into());
+            }
+            if !verified_hold && wire_ack_at.elapsed()>=Duration::from_millis(750) {
+                println!("MELANIA_NATIVE_QEMU_GREETD_PRIVATE_WIRE_LIVE_BLACK_HELD=true");
+                std::io::stdout().flush()?;
+                verified_hold=true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return Err("private wire lock held until disposable external termination".into());
+    }
     println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_FORWARD_CRTCS={:x} {:x}",
         held.observed.events[0].crtc,held.observed.events[1].crtc);
     println!("MELANIA_NATIVE_QEMU_GREETD_TAGGED_FORWARD_HELD={session} pid={pid} reader={reader:016x} cookie={forward:016x}");

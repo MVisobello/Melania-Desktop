@@ -44,9 +44,11 @@ PARKED_PROFILE="login-terminal-parked-profile"
 TAGGED_START="greetd-terminal-tagged-start"
 TAGGED_RETURN="greetd-terminal-tagged-return"
 TAGGED_RETIRE="greetd-terminal-tagged-retire"
+PRIVATE_WIRE_PROFILE="login-terminal-private-lock-wire-profile"
+PRIVATE_WIRE_TEXT=b"greetd-terminal-private-lock-wire-v1\n"
 
 
-def require_profile(payload,base,*,parked=False,tagged=False):
+def require_profile(payload,base,*,parked=False,tagged=False,wire=False):
     if parked and tagged:
         raise ValueError("terminal supervisor refuses mixed profiles")
     side=TAGGED_PROFILE if tagged else PARKED_PROFILE if parked else SIDE
@@ -60,6 +62,13 @@ def require_profile(payload,base,*,parked=False,tagged=False):
             not root_regular(payload/"login-terminal-root-witness.py",mode=0o444) or
             not root_regular(payload/"login-admission.py",mode=0o444)):
         raise ValueError("terminal observer requires exact root-owned disposable read-only package profile")
+    wire_side=payload/PRIVATE_WIRE_PROFILE
+    if wire:
+        if (not tagged or not root_regular(wire_side,mode=0o444) or
+                wire_side.stat().st_size!=len(PRIVATE_WIRE_TEXT) or wire_side.read_bytes()!=PRIVATE_WIRE_TEXT):
+            raise ValueError("private wire immutable root profile missing")
+    elif os.path.lexists(wire_side):
+        raise ValueError("stock terminal observer rejects private lock wire profile")
     info=base.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
         raise ValueError("terminal root token directory is not exclusive")
@@ -198,6 +207,34 @@ def tagged_forward_nomination(path,uid,pin,reader,forward,returned=None):
     return rows==[expected]
 
 
+def private_wire_held(data,pin,reader,cookie):
+    prefix=b"MELANIA_NATIVE_QEMU_GREETD_PRIVATE_WIRE_LOCKED="
+    expected=prefix+f"{pin.session} pid={pin.pid} reader={reader:016x} cookie={cookie:016x}".encode()
+    held=b"MELANIA_NATIVE_QEMU_GREETD_PRIVATE_WIRE_LIVE_BLACK_HELD=true"
+    lines=data.splitlines()
+    if any(line.startswith((b"MELANIA_NATIVE_WAYLAND_SOCKET_READY=",
+            b"MELANIA_NATIVE_QEMU_GREETD_TAGGED_QUARANTINED=",
+            b"MELANIA_NATIVE_QEMU_GREETD_TAGGED_RETURNED_BOOT=")) for line in lines):
+        raise ValueError("unexpected ordinary publication, quarantine or release in wire probe")
+    observed=[line for line in lines if line.startswith(prefix)]
+    if (observed and observed!=[expected]) or lines.count(held)>1:
+        raise ValueError("foreign or duplicate private wire callback")
+    if held in lines and (not observed or lines.index(held)<=lines.index(expected)):
+        raise ValueError("private black-hold confirmation precedes actual LOCKED")
+    return observed==[expected] and held in lines
+
+
+def read_private_wire_held(path,uid,pin,reader,cookie):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        m=os.fstat(stream.fileno())
+        if not stat.S_ISREG(m.st_mode) or m.st_uid!=uid or m.st_mode&0o022:
+            raise ValueError("unexpected private wire nomination source")
+        data=stream.read(65537)
+    if len(data)>65536: raise ValueError("oversized private wire nomination")
+    return private_wire_held(data,pin,reader,cookie)
+
+
 def verify_then_request_stop(*, helper,pin,read,confirm_root,alive,now,deadline,verify_session,publish):
     """Separate evidence from any privileged file writer for tests/review."""
     def sample():
@@ -224,8 +261,8 @@ def audit_reaped_no_native_paths(*, helper,pin,read,process_exists):
         raise ValueError("native pathname remains in independently observed namespace")
 
 
-def run_observer(uid,session,cgroup,*,parked=False,tagged=False):
-    require_profile(PAYLOAD,BASE,parked=parked,tagged=tagged)
+def run_observer(uid,session,cgroup,*,parked=False,tagged=False,wire=False):
+    require_profile(PAYLOAD,BASE,parked=parked,tagged=tagged,wire=wire)
     if (uid<1000 or not re.fullmatch(r"[A-Za-z0-9]{1,64}",session) or
             cgroup!=f"/user.slice/user-{uid}.slice/session-{session}.scope"):
         raise ValueError("invalid root-pinned terminal Greetd scope")
@@ -279,6 +316,31 @@ def run_observer(uid,session,cgroup,*,parked=False,tagged=False):
                 print(f"MELANIA_QEMU_DM_TERMINAL_ROOT_STARTUP_NO_LISTENER={s} pid={p}",flush=True)
                 publish_tagged_phase(BASE,TAGGED_START,pin,reader,forward,current_pin=confirm_root)
                 print(f"MELANIA_QEMU_DM_TERMINAL_TAGGED_ROOT_START={s} pid={p} reader={reader:016x} cookie={forward:016x}",flush=True)
+                if wire:
+                    def still_held():
+                        if (os.path.lexists(BASE/TAGGED_RETURN) or os.path.lexists(BASE/TAGGED_RETIRE)):
+                            raise ValueError("private lock wire has no return or retirement authority")
+                        return read_private_wire_held(BASE/"user/render.log",uid,pin,reader,forward)
+                    while confirm_root()==pin:
+                        if still_held(): break
+                        time.sleep(.025)
+                    else:
+                        raise ValueError("private wire lock hold was not observed live")
+                    def emit_capture(s2,p2):
+                        if (s2,p2)!=(s,p) or not still_held():
+                            raise ValueError("exact private locked marker no longer matches root audit")
+                        print(f"MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_BLACK_CAPTURE_READY={s} pid={p} reader={reader:016x} cookie={forward:016x}",flush=True)
+                    verify_then_request_stop(helper=helper,pin=pin,read=read,confirm_root=confirm_root,
+                        alive=alive,now=time.monotonic,deadline=deadline,verify_session=verify_session,publish=emit_capture)
+                    # Host independently checks both optical routes and
+                    # terminates this whole disposable VM before deadline.
+                    # Never create a guest return command or authorize fallback.
+                    wait=time.monotonic()+8
+                    while alive() and time.monotonic()<wait:
+                        if not still_held(): raise ValueError("private wire hold missing during optical verification")
+                        time.sleep(.025)
+                    raise ValueError("private wire must terminate by isolated host QMP quit")
+
                 while confirm_root()==pin:
                     if tagged_forward_nomination(BASE/"user/render.log",uid,pin,reader,forward):
                         break
@@ -379,11 +441,12 @@ if __name__=="__main__":
     try:
         args=sys.argv[1:]
         parked=args[:1]==["--parked-readonly"]
-        tagged=args[:1]==["--tagged-operation"]
+        wire=args[:1]==["--private-lock-wire"]
+        tagged=wire or args[:1]==["--tagged-operation"]
         uid,session,cgroup=args[1:] if parked or tagged else args
         if not re.fullmatch(r"[1-9][0-9]{3,9}",uid):
             raise ValueError("invalid terminal UID")
-        run_observer(int(uid),session,cgroup,parked=parked,tagged=tagged)
+        run_observer(int(uid),session,cgroup,parked=parked,tagged=tagged,wire=wire)
     except (OSError,ValueError) as error:
         # Keep terminal observations secret-free; do not dump child data.
         print(f"QEMU terminal root observer: {error}",file=sys.stderr)

@@ -35,6 +35,7 @@ dual_admission=no
 dual_terminal=no
 dual_parked=no
 dual_tagged=no
+private_wire=no
 cleanup() {
   local code=$?
   set +e
@@ -175,6 +176,15 @@ if [[ -e "$payload/login-dual-profile" || -L "$payload/login-dual-profile" ]]; t
       die terminal_initial_primary_not_pinned
     dual_terminal=yes
     dual_tagged=yes
+    wire_profile="$payload/login-terminal-private-lock-wire-profile"
+    if [[ -e "$wire_profile" || -L "$wire_profile" ]]; then
+      [[ -f "$wire_profile" && ! -L "$wire_profile" &&
+         "$(stat -c '%u:%a:%s' "$wire_profile")" == 0:444:37 &&
+         "$(cat "$wire_profile")" == greetd-terminal-private-lock-wire-v1 &&
+         "$(findmnt -no FSTYPE,OPTIONS --target "$wire_profile")" =~ ^iso9660[[:space:]]ro(,|$) ]] ||
+        die invalid_terminal_private_lock_wire_profile
+      private_wire=yes
+    fi
   fi
   forced_second="$second/status"
   printf '%s\n' on > "$forced_second"
@@ -223,9 +233,14 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
     if [[ "$dual_terminal" == yes ]]; then
       parked_option=()
       [[ "$dual_parked" == no ]] || parked_option+=(--parked-readonly)
-      [[ "$dual_tagged" == no ]] || parked_option+=(--tagged-operation)
+      if [[ "$private_wire" == yes ]]; then
+        parked_option+=(--private-lock-wire)
+      elif [[ "$dual_tagged" == yes ]]; then
+        parked_option+=(--tagged-operation)
+      fi
       /usr/bin/python3 "$payload/login-terminal-root-supervisor.py" "${parked_option[@]}" "$uid" "$old_id" "$cgroup" ||
         die terminal_runtime_not_independently_retired
+      [[ "$private_wire" == no ]] || die wire_profile_must_never_authorize_guest_fallback
     else
       /usr/bin/python3 "$payload/login-runtime-witness.py" "$uid" "$old_id" "$cgroup" ||
         die native_runtime_not_independently_retired

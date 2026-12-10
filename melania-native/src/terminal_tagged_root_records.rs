@@ -8,6 +8,8 @@ use std::{io::Read,num::NonZeroU64,os::unix::fs::{MetadataExt,OpenOptionsExt},pa
 const ISO:&str="/mnt/melania-native-package";
 const PROFILE:&str="login-terminal-tagged-operation-profile";
 const PROFILE_BYTES:&[u8]=b"greetd-terminal-tagged-operation-v1\n";
+const WIRE_PROFILE:&str="login-terminal-private-lock-wire-profile";
+const WIRE_PROFILE_BYTES:&[u8]=b"greetd-terminal-private-lock-wire-v1\n";
 const BASE:&str="/run/melania-native-login";
 const START:&str="greetd-terminal-tagged-start";
 const RETURN:&str="greetd-terminal-tagged-return";
@@ -33,6 +35,7 @@ pub(crate) struct TaggedRecords {
     pid:u32,
     uid:u32,
     deadline:Instant,
+    private_wire:bool,
 }
 
 fn trusted_record(parent:&str,name:&str,immutable:bool)->Result<Option<Vec<u8>>,String> {
@@ -74,7 +77,11 @@ impl TaggedRecords {
             std::fs::read_link("/proc/self/fd/0").map_err(|e|e.to_string())?!=Path::new("/dev/tty1") {
             return Err("tagged root records require dedicated nonroot disposable logind seat".into());
         }
-        let this=Self{session:session.into(),pid,uid,deadline};
+        let private_wire=match trusted_record(ISO,WIRE_PROFILE,true)?.as_deref() {
+            None=>false, Some(WIRE_PROFILE_BYTES)=>true,
+            _=>return Err("unexpected private lock wire immutable scope".into()),
+        };
+        let this=Self{session:session.into(),pid,uid,deadline,private_wire};
         this.ensure_scope()?;
         if trusted_record(BASE,START,false)?.is_some() || trusted_record(BASE,RETURN,false)?.is_some() || trusted_record(BASE,RETIRE,false)?.is_some() {
             return Err("stale root phase file existed before nomination".into());
@@ -83,6 +90,7 @@ impl TaggedRecords {
     }
 
     pub(crate) fn deadline(&self)->Instant {self.deadline}
+    pub(crate) fn private_wire_scope(&self)->bool {self.private_wire}
     pub(crate) fn process_identity(&self)->(&str,u32) {(&self.session,self.pid)}
 
     fn ensure_scope(&self)->Result<(),String> {
@@ -91,11 +99,24 @@ impl TaggedRecords {
             trusted_record(BASE,"native-observed",false)?.as_deref()!=Some(format!("{}\n",self.session).as_bytes()) {
             return Err("tagged root profile, exact logind pin, or deadline lost".into());
         }
+        let wire=trusted_record(ISO,WIRE_PROFILE,true)?;
+        if wire.as_deref()!=(if self.private_wire {Some(WIRE_PROFILE_BYTES)} else {None}) {
+            return Err("immutable private wire scope changed".into());
+        }
         for file in WRONG_PROFILES {
             if trusted_record(ISO,file,true)?.is_some() {return Err("mixed-tagged profiles forbidden".into());}
         }
         for file in WRONG_PHASE_FILES {
             if trusted_record(BASE,file,false)?.is_some() {return Err("mixed root operation files forbidden".into());}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_wire_held(&self)->Result<(),String> {
+        self.ensure_scope()?;
+        if !self.private_wire || trusted_record(BASE,RETURN,false)?.is_some() ||
+            trusted_record(BASE,RETIRE,false)?.is_some() {
+            return Err("private lock wire cannot admit return or retirement".into());
         }
         Ok(())
     }
@@ -146,6 +167,7 @@ impl TaggedRecords {
 
     pub(crate) fn read_return(&self,observed_reader:NonZeroU64,observed_cookie:NonZeroU64)
         ->Result<Option<TagReturn>,String> {
+        if self.private_wire {return Err("wire-only protected lock has no return authority".into());}
         self.ensure_scope()?;
         let start=trusted_record(BASE,START,false)?.ok_or("tagged root startup lost before return")?;
         let prior=self.parse_start(&start)?;
@@ -169,6 +191,7 @@ impl TaggedRecords {
 
     pub(crate) fn read_retirement(&self,reader:NonZeroU64,forward:NonZeroU64,returned:NonZeroU64)
         ->Result<bool,String> {
+        if self.private_wire {return Err("wire-only protected lock has no retirement authority".into());}
         self.ensure_scope()?;
         let original=trusted_record(BASE,START,false)?.ok_or("lost root start at retirement")?;
         let reverse=trusted_record(BASE,RETURN,false)?.ok_or("lost root return at retirement")?;
@@ -195,7 +218,7 @@ fn hex(field:&str)->Result<NonZeroU64,String> {
 #[cfg(test)]
 #[test]
 fn profiles_never_exchange_ordinary_stop_or_static_return_for_a_pass() {
-    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now()};
+    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now(),private_wire:false};
     let forward=b"tagged-start-v1 s3 27 1001 card0 0000000000000001 0000000000000002\n";
     let good=b"tagged-return-v1 s3 27 1001 card0 0000000000000001 0000000000000002 0000000000000003\n";
     let start=scope.parse_start(forward).unwrap();
@@ -217,7 +240,7 @@ fn profiles_never_exchange_ordinary_stop_or_static_return_for_a_pass() {
 #[cfg(test)]
 #[test]
 fn terminal_retirement_requires_third_distinct_phase_and_both_kernel_cookies() {
-    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now()};
+    let scope=TaggedRecords{session:"s3".into(),pid:27,uid:1001,deadline:Instant::now(),private_wire:false};
     let id=|n|NonZeroU64::new(n).unwrap();
     let valid=b"tagged-retire-v1 s3 27 1001 card0 0000000000000001 0000000000000002 0000000000000003\n";
     assert!(scope.parse_retirement(valid,id(1),id(2),id(3)).is_ok());

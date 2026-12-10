@@ -14,6 +14,11 @@ admission=no
 dual_admission=no
 dual_terminal=no
 dual_tagged=no
+private_wire=no
+if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-private-lock-wire ]]; then
+  private_wire=yes
+  login_load=greetd-dual-terminal-tagged-operation
+fi
 if [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:greetd-dual-terminal-tagged-operation ]]; then
   dual_terminal=yes
   dual_tagged=yes
@@ -132,6 +137,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
             printf '%s\n' greetd-terminal-tagged-operation-v1 > payload/login-terminal-tagged-operation-profile
             chmod 0444 payload/login-terminal-tagged-operation-profile
             files+=(login-terminal-tagged-operation-profile)
+            if [[ "$private_wire" == yes ]]; then
+              printf '%s\n' greetd-terminal-private-lock-wire-v1 > payload/login-terminal-private-lock-wire-profile
+              chmod 0444 payload/login-terminal-private-lock-wire-profile
+              files+=(login-terminal-private-lock-wire-profile)
+            fi
           elif [[ "$dual_parked" == yes ]]; then
             printf '%s\n' greetd-terminal-parked-readonly-v1 > payload/login-terminal-parked-profile
             chmod 0444 payload/login-terminal-parked-profile
@@ -202,9 +212,15 @@ display_device=(-vga virtio)
 if [[ "$dual_admission" == yes ]]; then
   display_device=(-vga none -device virtio-gpu-pci,id=melania-dual-greetd,max_outputs=2)
 fi
+wire_qmp=()
+if [[ "$private_wire" == yes ]]; then
+  wire_qmp=(-qmp "unix:$work/private-wire.qmp,server=on,wait=off")
+  watchdog=(python3 "$root/scripts/watch-qemu-installed-private-lock.py"
+    --serial "$report/serial.log" --qmp "$work/private-wire.qmp" --report "$report" --)
+fi
 "${watchdog[@]}" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none "${display_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
+  -display none "${display_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot "${wire_qmp[@]}" \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
@@ -215,6 +231,15 @@ fi
 sed 's/\r$//' "$report/serial.log" > "$report/serial.normalized.log"
 ((status==0)) || die "QEMU failed with status $status; inspect serial evidence"
 normalized="$report/serial.normalized.log"
+if [[ "$private_wire" == yes ]]; then
+  [[ -s "$report/private-wire-optical-receipt.json" &&
+     "$(grep -Fc "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" "$normalized")" == 1 &&
+     "$(grep -Fc 'MELANIA_QEMU_DM_PRIVATE_WIRE_ROOT_BLACK_CAPTURE_READY=' "$normalized")" == 1 ]] ||
+    die 'No independently authenticated live wire and optical termination receipt'
+  printf '%s\n' 'MELANIA_QEMU_INSTALLED_PRIVATE_LOCK_WIRE_QMP_HELD=true'
+  exit 0
+fi
+
 proof=MELANIA_QEMU_INSTALLED_NATIVE_KMS_RETURNED=true
 if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   proof=MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true
