@@ -181,8 +181,9 @@ class SettingsRefreshWire(unittest.TestCase):
         return {
             "DISP LIST":"DISP CATALOG 3 2",
             "DISP HEAD 3 0":"DISP HEAD 3 36 0 1 1",
-            "DISP HEAD 3 1":"DISP HEAD 3 43 0 2 1",
+            # Each monitor's modes are read immediately after its head.
             "DISP MODE 3 36 0":"DISP MODE 3 36 0 1280 800 74994",
+            "DISP HEAD 3 1":"DISP HEAD 3 43 0 2 1",
             "DISP MODE 3 43 0":"DISP MODE 3 43 0 1024 768 60004",
             "DISP MODE 3 43 1":"DISP MODE 3 43 1 1024 768 74993",
             "DISP TRY 4 43 1 0":"DISP REJECTED",
