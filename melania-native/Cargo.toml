@@ -27,6 +27,8 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 # Read-only KMS connector/mode inventory; same drm-rs version as Smithay 0.7.
 drm = "0.14"
+# Exact Linux atomic ioctl layout for per-request event correlation.
+drm-ffi = "0.9"
 # FD readiness for kernel page-flip completion, without unsafe ioctl or busy polling.
 rustix = { version = "0.38", features = ["event"] }
 melania-control = { path = "../melania-control" }

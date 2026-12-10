@@ -1035,6 +1035,93 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
 }
 
 impl NativeMultiOutputFlips<'_,smithay::backend::drm::DrmDeviceFd> {
+    /// Execute a selected leg on the original owned descriptor. The outer
+    /// supervisor must park all other DRM readers and submitters and retain
+    /// console recovery until the caller verifies the full UI transaction.
+    /// This adopts only one scanout timing: it does not publish a Wayland
+    /// output, retire a scene barrier, or accept confirmation.
+    #[allow(dead_code)] // Integration requires an outer live-session owner.
+    pub(crate) fn write_prepared_selected_refresh_leg(
+        &mut self,
+        prepared: &PreparedSelectedRefresh,
+        expected: crate::native_selected_refresh_event::SelectedRefreshEventScope,
+        attempted: &std::sync::atomic::AtomicBool,
+        owner_uncertainty: &std::sync::atomic::AtomicBool,
+        mut current: impl FnMut() -> Result<Option<crate::native_selected_refresh_event::SelectedRefreshEventScope>, String>,
+    ) -> Result<crate::native_atomic_output_test::native_selected_refresh_write::WrittenSelectedRefresh, String> {
+        use crate::native_atomic_output_test::{get_property, native_selected_refresh_write::write_selected_refresh_leg};
+        use crate::native_output_topology::inspect_stable_active_outputs_with_timings;
+        use crate::native_selected_refresh_event::SelectedRefreshLeg;
+        use std::{os::fd::AsFd, sync::atomic::Ordering};
+
+        let result = (|| {
+            let restoring = expected.leg == SelectedRefreshLeg::Restore;
+            if self.presentation_epoch() != Some(expected.scanout)
+                || prepared.epoch != expected.scanout
+                || attempted.load(Ordering::Acquire)
+                || owner_uncertainty.load(Ordering::Acquire) != restoring
+                || !self.ready_for_selected_refresh()
+            {
+                return Err("cannot write a selected refresh from a busy or foreign presenter".into());
+            }
+            if current()? != Some(expected) {
+                return Err("selected refresh presenter lost its operation scope".into());
+            }
+            crate::native_drm_master::verify_drm_master(self.card.as_fd())
+                .map_err(|error| error.to_string())?;
+            if !self.verify_quiescent_topology()? {
+                return Err("selected refresh presenter has a pending frame".into());
+            }
+
+            let (live, timings) = inspect_stable_active_outputs_with_timings(self.card)?;
+            let refreshed;
+            let plan = if restoring {
+                let fronts = self.outputs.iter().map(|output| (output.route.connector, output.front))
+                    .collect::<Vec<_>>();
+                refreshed = prepared.scanout.rebase_candidate_fronts(&live, &timings, &fronts)?;
+                &refreshed
+            } else {
+                prepared.scanout.verify_baseline(&live, &timings)?;
+                &prepared.scanout
+            };
+            let (prior, target) = if restoring { (plan.candidate(), plan.original()) }
+                                  else { (plan.original(), plan.candidate()) };
+            let selected = self.outputs.iter().position(|o| o.timing == prior && o.route.crtc == target.crtc)
+                .ok_or("selected refresh no longer matches an owned CRTC")?;
+
+            let receipt = write_selected_refresh_leg(
+                self.card, plan, expected, attempted, owner_uncertainty, &mut current,
+            ).map_err(|error| error.to_string())?;
+            let (live, timings) = inspect_stable_active_outputs_with_timings(self.card)?;
+            if restoring { plan.verify_baseline(&live, &timings)?; }
+            else { plan.verify(&live, &timings)?; }
+            if current()? != Some(expected) || receipt.crtc != target.crtc
+                || get_property(self.card, receipt.crtc, b"MODE_ID").map_err(|e| e.to_string())?.1 != receipt.mode_blob
+            {
+                return Err("verified modeset no longer owns the selected timing".into());
+            }
+            crate::native_drm_master::verify_drm_master(self.card.as_fd())
+                .map_err(|error| error.to_string())?;
+
+            let output = &mut self.outputs[selected];
+            output.ledger.anchor_verified_modeset(receipt.sequence)
+                .map_err(|error| format!("cannot re-anchor the selected frame ledger: {error:?}"))?;
+            output.timing = target;
+            if !self.verify_quiescent_topology()? || current()? != Some(expected) {
+                return Err("selected refresh changed before the frame producer could rejoin".into());
+            }
+            Ok(receipt)
+        })();
+        if result.is_err() && (attempted.load(Ordering::Acquire)
+            || owner_uncertainty.load(Ordering::Acquire))
+        {
+            // Terminal ownership stays armed for the supervisor. Do not send
+            // an ordinary callback or attempt a second write on this epoch.
+            self.revoke();
+        }
+        result
+    }
+
     /// Check the mode without applying it, on the very descriptor/fronts
     /// that own this presentation epoch. The owner still supplies the live
     /// libseat/udev guard. In particular there is no transferable pass token:
