@@ -420,6 +420,37 @@ impl<M:Copy+PartialEq> SelectedRefreshPlan<M> {
         self.verify_observation(&expected,live,timings)
     }
 
+    /// Re-pin only fronts proven by the same live presenter's flip ledger.
+    /// Never adopt a route, mode, or viewport from the preview readback.
+    /// The caller must enforce the original lease and presentation epoch.
+    pub(crate) fn rebase_candidate_fronts(
+        &self,
+        live: &NativeOutputTopology,
+        timings: &[ActiveOutputTiming<M>],
+        confirmed_fronts: &[(connector::Handle, framebuffer::Handle)],
+    ) -> Result<Self, String> {
+        if confirmed_fronts.len() != self.routes.active.len() {
+            return Err("preview front ledger does not cover the original output cohort".into());
+        }
+        let mut routes = self.routes.clone();
+        for route in &mut routes.active {
+            let mut matching = confirmed_fronts.iter().filter(|(id, _)| *id == route.connector);
+            let (_, front) = matching.next().ok_or("preview front ledger lacks an output")?;
+            if matching.next().is_some() {
+                return Err("preview front ledger repeats an output".into());
+            }
+            route.original_fb = *front;
+        }
+        let rebased = Self {
+            routes,
+            before: self.before.clone(),
+            selected: self.selected,
+            candidate: self.candidate,
+        };
+        rebased.verify(live, timings)?;
+        Ok(rebased)
+    }
+
     fn verify_observation(
         &self,expected:&[ActiveOutputTiming<M>],
         live:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
@@ -686,6 +717,50 @@ mod tests {
         assert!(plan.verify(&drift,&[a0,b1]).is_err());
         let rollback=SelectedRefreshPlan::from_observation(&reordered,&[a0,b1,c0],b.connector,b0.mode,mode).unwrap();
         assert!(rollback.verify(&routes,&initial).is_ok());
+    }
+
+    #[test]
+    fn selected_refresh_reverse_rebases_only_confirmed_fronts() {
+        let a = route(11, 21, 31, 1280, 800);
+        let b = route(12, 22, 32, 1024, 768);
+        let c = route(13, 23, 33, 1920, 1080);
+        let routes = NativeOutputTopology { active: vec![a, b, c] };
+        let key = |(width, height, refresh_millihz, _): (u16, u16, u32, u16)| {
+            Some(crate::outputs::ExactModeKey { width, height, refresh_millihz })
+        };
+        let a0 = ActiveOutputTiming { crtc: a.crtc, mode: (1280, 800, 74994, 19), position: (13, 0) };
+        let b0 = ActiveOutputTiming { crtc: b.crtc, mode: (1024, 768, 60004, 21), position: (0, 0) };
+        let c0 = ActiveOutputTiming { crtc: c.crtc, mode: (1920, 1080, 59940, 33), position: (41, 32) };
+        let b1 = ActiveOutputTiming { mode: (1024, 768, 74993, 23), ..b0 };
+        let original = [a0, b0, c0];
+        let candidate = [a0, b1, c0];
+        let plan = SelectedRefreshPlan::from_observation(&routes, &original, b.connector, b1.mode, key).unwrap();
+        let fronts = [(c.connector, c.original_fb), (a.connector, control::from_u32(71).unwrap()),
+            (b.connector, control::from_u32(72).unwrap())];
+        let mut live = routes.clone();
+        live.active[0].original_fb = fronts[1].1;
+        live.active[1].original_fb = fronts[2].1;
+        assert!(plan.verify(&live, &candidate).is_err());
+        let rollback = plan.rebase_candidate_fronts(&live, &candidate, &fronts).unwrap();
+        assert_eq!(rollback.original(), b0);
+        assert_eq!(rollback.candidate(), b1);
+        assert!(rollback.verify_baseline(&live, &original).is_ok());
+        assert!(rollback.verify_baseline(&routes, &original).is_err());
+
+        let mut unconfirmed = live.clone();
+        unconfirmed.active[2].original_fb = control::from_u32(73).unwrap();
+        assert!(plan.rebase_candidate_fronts(&unconfirmed, &candidate, &fronts).is_err());
+        let duplicate = [fronts[0], fronts[1], fronts[1]];
+        assert!(plan.rebase_candidate_fronts(&live, &candidate, &duplicate).is_err());
+        assert!(plan.rebase_candidate_fronts(&live, &candidate, &fronts[..2]).is_err());
+        let mut rerouted = live.clone();
+        rerouted.active[1].original_encoder = control::from_u32(90).unwrap();
+        assert!(plan.rebase_candidate_fronts(&rerouted, &candidate, &fronts).is_err());
+        assert!(plan.rebase_candidate_fronts(&live, &original, &fronts).is_err());
+        let wrong_raw_timing = [a0, b1, ActiveOutputTiming { mode: (1920, 1080, 59940, 34), ..c0 }];
+        assert!(plan.rebase_candidate_fronts(&live, &wrong_raw_timing, &fronts).is_err());
+        let wrong_position = [a0, b1, ActiveOutputTiming { position: (0, 0), ..c0 }];
+        assert!(plan.rebase_candidate_fronts(&live, &wrong_position, &fronts).is_err());
     }
 
     #[test]

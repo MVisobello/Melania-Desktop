@@ -110,6 +110,21 @@ impl NativeFlipLedger {
         self.complete_flip(frame)
     }
 
+    /// Re-anchor only after the presenter independently verified a matching
+    /// atomic modeset on this CRTC with an idle router and stable scanout.
+    /// This is not a frame receipt and cannot revive a disputed ledger.
+    pub(crate) fn anchor_verified_modeset(&mut self, frame: u32) -> Result<(), FlipLedgerError> {
+        if self.revoked {
+            return Err(FlipLedgerError::Revoked);
+        }
+        if self.pending {
+            self.revoke();
+            return Err(FlipLedgerError::AlreadyPending);
+        }
+        self.last_vblank = Some(frame);
+        Ok(())
+    }
+
     /// A VT pause, GPU hotplug, failed flip or disputed kernel receipt must
     /// create a FRESH ledger with a new device epoch after all resources are
     /// re-acquired. Never re-arm a ledger that has seen an unsafe event.
@@ -151,6 +166,32 @@ mod tests {
             assert!(ledger.revoked());
             assert_eq!(ledger.begin_flip(),Err(FlipLedgerError::Revoked));
         }
+    }
+
+    #[test]
+    fn exact_modeset_anchor_preserves_receipt_count_and_strict_frame_order() {
+        let mut ledger = NativeFlipLedger::default();
+        ledger.begin_flip().unwrap();
+        ledger.complete_flip(80).unwrap();
+        ledger.anchor_verified_modeset(2).unwrap();
+        assert_eq!(ledger.completed_count(), 1);
+        assert!(!ledger.has_pending());
+        assert!(!ledger.unreliable_vm_counter());
+        ledger.begin_flip().unwrap();
+        ledger.complete_flip(3).unwrap();
+        assert_eq!(ledger.completed_count(), 2);
+        ledger.begin_flip().unwrap();
+        assert_eq!(ledger.complete_flip(3), Err(FlipLedgerError::StaleOrDuplicateVblank));
+        assert_eq!(ledger.anchor_verified_modeset(20), Err(FlipLedgerError::Revoked));
+    }
+
+    #[test]
+    fn modeset_anchor_refuses_an_outstanding_frame() {
+        let mut ledger = NativeFlipLedger::default();
+        ledger.begin_flip().unwrap();
+        assert_eq!(ledger.anchor_verified_modeset(20), Err(FlipLedgerError::AlreadyPending));
+        assert!(ledger.revoked());
+        assert_eq!(ledger.completed_count(), 0);
     }
 
     #[test]

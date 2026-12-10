@@ -46,6 +46,9 @@ pub(crate) fn get_property(card:&impl ControlDevice,object:impl ResourceHandle,n
 }
 
 /// Mode blobs created on this descriptor belong only to this request.
+#[path = "native_selected_refresh_write.rs"]
+pub(crate) mod native_selected_refresh_write;
+
 struct TrialModeBlobs<'a> {
     card:&'a DrmDeviceFd,
     ids:Vec<u64>,
