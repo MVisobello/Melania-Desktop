@@ -2294,7 +2294,14 @@ run_native_xdg_multihead_shm_probe() (
       wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=true$' 61
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=60004 ' 3
       capture_active_selected 60004
-      printf 'restored-observed\n' >"$capture_gate"
+      # Publish the receipt as one directory entry, after its complete bytes
+      # are visible. The client must never observe the file mid-write.
+      local capture_stage
+      capture_stage="$(mktemp "$dir/.active-selected-captured.XXXXXX")" ||
+        fatal 'active_selected_capture_receipt_stage_failed'
+      printf 'restored-observed\n' >"$capture_stage" &&
+        mv -T -- "$capture_stage" "$capture_gate" ||
+        fatal 'active_selected_capture_receipt_publish_failed'
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=' 8
       kill -0 "$client_pid" || fatal 'active_selected_client_not_alive_at_close'
       kill -TERM "$server_pid" || fatal 'active_selected_failed_to_request_console_close'

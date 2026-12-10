@@ -108,3 +108,43 @@ fatal(){ printf 'fatal=%s\n' "$1"; exit 1; }
                 self.assertEqual(failed.returncode,1)
                 self.assertIn("fatal=dual_refresh_inventory_worker_restore_failed",failed.stdout)
                 self.assertNotIn("continue_to_independent_readback",failed.stdout)
+
+
+class ActiveSelectedCapturePublication(unittest.TestCase):
+    def test_receipt_is_not_visible_until_readback_and_complete_write(self):
+        from subprocess import run
+        from tempfile import TemporaryDirectory
+        root=Path(__file__).resolve().parents[1]
+        script=(root/"scripts/melania-qemu-native-guest.sh").read_text()
+        start=script.index("      capture_active_selected 60004\n")
+        end=script.index("      wait_active_selected",start)
+        preamble=r"""
+dir=$1
+readback_expected=$2
+capture_gate="$dir/active-selected-captured"
+capture_active_selected(){
+    [[ "$1" == 60004 && ! -e "$capture_gate" ]] || exit 9
+    [[ "$readback_expected" == no ]] && exit 9
+    printf 'observed\n' >"$dir/readback"
+}
+fatal(){ exit 8; }
+mv(){
+    [[ -s "$dir/readback" && ! -e "$capture_gate" && "$1" == -T && "$2" == -- ]] || return 7
+    [[ "$4" == "$capture_gate" && "$3" == "$dir/"* ]] || return 7
+    cmp -s "$3" <(printf 'restored-observed\n') || return 7
+    command mv "$@"
+}
+"""
+        snippet=script[start:end]
+        for readback in ("no","yes"):
+            with self.subTest(readback=readback),TemporaryDirectory() as d:
+                result=run(["bash","-eu","-c",preamble+"\npublish(){\n"+snippet+
+                    "\n}\npublish","probe",d,readback],capture_output=True,text=True)
+                final=Path(d)/"active-selected-captured"
+                if readback=="no":
+                    self.assertEqual(result.returncode,9,result.stderr)
+                    self.assertFalse(final.exists())
+                else:
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertEqual(final.read_bytes(),b"restored-observed\n")
+                    self.assertFalse(list(Path(d).glob(".active-selected-captured.*")))
