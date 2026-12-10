@@ -162,6 +162,9 @@ pub struct QemuRetainedRefreshSelection {
     consumed:bool,
 }
 
+#[doc(hidden)]
+pub enum QemuRetainedModeDecision { Revert(Instant), Keep(Instant) }
+
 impl QemuRetainedRefreshSelection {
     pub fn open(
         card:&impl drm::control::Device,epoch:ModePreviewEpoch,selected:drm::control::connector::Handle,
@@ -207,19 +210,19 @@ impl QemuRetainedRefreshSelection {
         Ok(true)
     }
 
-    /// Retained-refresh diagnostic only: a same-generation Revert may be
-    /// requested, but Keep cannot be advertised while adoption is absent.
-    pub fn poll_revert(&mut self,epoch:Option<ModePreviewEpoch>,generation:u64,deadline:Instant)
-        ->io::Result<Option<Instant>>{
+    /// Retained-refresh diagnostic only. Keep requires the independently
+    /// enabled adoption path; no other caller gets an unsupported control.
+    pub fn poll_decision(&mut self,epoch:Option<ModePreviewEpoch>,generation:u64,deadline:Instant,
+        can_keep:bool)->io::Result<Option<QemuRetainedModeDecision>>{
         if !self.consumed || epoch!=Some(self.epoch) || generation==0 {
-            return Err(io::Error::other("retained Revert is outside the published preview"));
+            return Err(io::Error::other("retained choice is outside the published preview"));
         }
         let choice=std::cell::Cell::new(None);
-        self.socket.pump_live_status(generation,deadline,false,&choice)?;
-        Ok(match choice.get() {
-            Some(LiveModeChoice::Revert(time))=>Some(time),
-            _=>None,
-        })
+        self.socket.pump_live_status(generation,deadline,can_keep,&choice)?;
+        Ok(choice.get().map(|choice|match choice {
+            LiveModeChoice::Revert(time)=>QemuRetainedModeDecision::Revert(time),
+            LiveModeChoice::Keep(time)=>QemuRetainedModeDecision::Keep(time),
+        }))
     }
 }
 

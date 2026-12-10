@@ -644,6 +644,65 @@ def validate_active_selected_serial(lines,manual=False):
         raise ValueError("active selected evidence has partial/terminal/wrong-order settlement")
 
 
+def validate_active_kept_serial(lines):
+    def one(prefix):
+        matches=[(i,line[len(prefix):]) for i,line in enumerate(lines) if line.startswith(prefix)]
+        if len(matches)!=1:
+            raise ValueError(f"kept refresh evidence missing or duplicated: {prefix}")
+        return matches[0]
+    c,candidate=one("MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_74993=")
+    q,queued=one("MELANIA_QEMU_ACTIVE_SETTINGS_KEEP_QUEUED=")
+    h,held=one("MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_KEPT_HELD=")
+    w,waited=one("MELANIA_QEMU_ACTIVE_SELECTED_KEEP_HELD_MS=")
+    z,after=one("MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_KEPT_AFTER_DEADLINE=")
+    qmatch=re.fullmatch(r"generation:1 remaining_ms:([0-9]+)",queued)
+    if not (c<q<h<w<z and qmatch and re.fullmatch(r"[0-9]+",waited) and
+            35000<=int(qmatch[1])<=50000 and 50000<=int(waited)<56000):
+        raise ValueError("kept refresh did not survive an independent wait beyond the preview")
+    candidate,held,after=map(json.loads,(candidate,held,after))
+    if candidate!=held or candidate["device"]<=0 or (
+        candidate["device"]!=after["device"] or candidate["left"]!=after["left"]):
+        raise ValueError("kept refresh changed the original adopted front or its spectator")
+    left,right,painted=candidate["left"],candidate["right"],after["right"]
+    if (left["refresh_millihz"],right["refresh_millihz"],painted["refresh_millihz"])!=(74994,74993,74993) or (
+        any(min(left[k],right[k])<=0 or left[k]==right[k] for k in ("connector","encoder","crtc","framebuffer"))):
+        raise ValueError("kept refresh missing two exact independent live rates")
+    if {k:v for k,v in right.items() if k!="framebuffer"}!={k:v for k,v in painted.items() if k!="framebuffer"}:
+        raise ValueError("kept refresh changed the original right route or timing after repaint")
+    for result in (candidate,after):
+        validate_kernel_offers({int(k):v for k,v in result["right"]["rows"]["offered"].items()},True)
+    pair="right:"+":".join(str(right[k]) for k in ("connector","crtc","framebuffer"))+" left:"+":".join(
+        str(left[k]) for k in ("connector","crtc","framebuffer"))
+    t,cookie=one(f"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=candidate {pair} cookie:")
+    v,verified=one("MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY_VERIFIED=")
+    r,early=one("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_REQUEST_MS=")
+    a,adopted=one("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_ADOPTED=")
+    f,scanout=one("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 ")
+    k,ack=one("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=3 ")
+    s,shutdown=one("MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=")
+    e,closed=one("MELANIA_QEMU_ACTIVE_SELECTED_CLIENT_EXIT_AFTER_CONSOLE=")
+    o,_=one("MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER=")
+    if (not v<t<r<a<f<k<s<e<o or (verified,adopted,ack,shutdown,closed)!=("true","true","generation=3","true","true") or
+        not re.fullmatch(r"[0-9]{1,20}",cookie) or int(cookie)<=2**32 or int(cookie)&0xffffffff!=1 or
+        not re.fullmatch(r"[0-9]+",early) or not 0<=int(early)<17000 or
+        not 49999<=int(qmatch[1])+int(early)<=52000):
+        raise ValueError("kept refresh did not adopt the exact published candidate before KMS paint")
+    if (painted["framebuffer"] in (0,left["framebuffer"],right["framebuffer"]) or
+        scanout!=f'generation=3 connector={right["connector"]} crtc={right["crtc"]} fb={painted["framebuffer"]}'):
+        raise ValueError("kept refresh missed the newly presented original right frame")
+    _,observed=one(f"MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE cookie={cookie} mode=1024x768 refresh_millihz=74993 ")
+    fields=re.fullmatch(r"right_proxy=([1-9][0-9]*) right_surface=([1-9][0-9]*)",observed)
+    _,fresh=one("MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=")
+    if not fields or fresh!=f"surface:{fields[2]} output:{fields[1]}":
+        raise ValueError("kept refresh lost the original Wayland objects")
+    forbidden=("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=restored ","MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS=",
+        "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_MANUAL_RESTORE_MS=","MELANIA_NATIVE_WINDOW_REMOVED=",
+        "MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=","MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=",
+        "MELANIA_NATIVE_QEMU_SELECTED_TAGGED_TERMINAL_DISPOSABLE=","MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=4")
+    if any(line.startswith(forbidden) for line in lines):
+        raise ValueError("kept refresh reversed or entered an unverified terminal state")
+
+
 def settings_wire_sender(path):
     import socket
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
@@ -720,6 +779,20 @@ def request_exact_settings_revert(path, send=None):
     return int(state[1])
 
 
+def request_exact_settings_keep(path, send=None):
+    if send is None:
+        send=settings_wire_sender(path)
+    state=re.fullmatch(r"MODE PREVIEW 1 ([1-9][0-9]*)",send("MODE STATUS"))
+    if not state or not 35000<=int(state[1])<=50000:
+        raise ValueError("published retained confirmation not live for Keep")
+    for stale in ("MODE KEEP 2","MODE REVERT 2"):
+        if send(stale)!="MODE REJECTED":
+            raise ValueError("retained Keep accepted a foreign generation")
+    if send("MODE KEEP 1")!="MODE OK":
+        raise ValueError("retained Keep was not accepted")
+    return int(state[1])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action=parser.add_mutually_exclusive_group(required=True)
@@ -742,6 +815,8 @@ def main():
     action.add_argument("--kernel-offers-active-selected-serial",type=Path)
     action.add_argument("--retained-settings-refresh-try",type=Path)
     action.add_argument("--retained-settings-refresh-revert",type=Path)
+    action.add_argument("--retained-settings-refresh-keep",type=Path)
+    action.add_argument("--kernel-offers-active-kept-serial",type=Path)
     action.add_argument("--kernel-offers-active-manual-serial",type=Path)
     args = parser.parse_args()
     if args.retained_settings_refresh_try:
@@ -752,6 +827,24 @@ def main():
         except (OSError,ValueError,TypeError,KeyError) as err:
             parser.exit(1,f"QEMU retained Settings request refused: {err}\\n")
         print(f"MELANIA_QEMU_ACTIVE_SETTINGS_CATALOG_QUEUED revision={revision} connector={connector} mode={index}")
+        return
+    if args.retained_settings_refresh_keep:
+        try:
+            if os.environ.get("MELANIA_QEMU_ACTIVE_SETTINGS_REQUEST")!="YES_DISPOSABLE_QEMU":
+                raise ValueError("retained Settings Keep requires explicit isolated scope")
+            remaining=request_exact_settings_keep(args.retained_settings_refresh_keep)
+        except (OSError,ValueError,TypeError,KeyError) as err:
+            parser.exit(1,f"QEMU retained Settings Keep refused: {err}\n")
+        print(f"MELANIA_QEMU_ACTIVE_SETTINGS_KEEP_QUEUED=generation:1 remaining_ms:{remaining}")
+        return
+    if args.kernel_offers_active_kept_serial:
+        try:
+            lines=args.kernel_offers_active_kept_serial.read_text().splitlines()
+            validate_kernel_offers_serial(lines,exact_active=True,test_only=True,r1_read_only=True)
+            validate_active_kept_serial(lines)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError) as err:
+            parser.exit(1,f"QEMU retained Keep proof refused: {err}\n")
+        print("MELANIA_QEMU_ACTIVE_SELECTED_KEEP_AFTER_50S_PROVEN=true")
         return
     if args.retained_settings_refresh_revert:
         try:

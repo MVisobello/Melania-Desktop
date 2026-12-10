@@ -69,6 +69,28 @@ class ActiveSelectedEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest.validate_active_selected_serial(rows)
 
+    def test_kept_refresh_oracle_requires_after_deadline_paint_and_same_peer(self):
+        old=self.records()
+        candidate=json.loads(old[0].split("=",1)[1])
+        after=copy.deepcopy(candidate)
+        after["right"]["framebuffer"]=53
+        rows=[old[0],"MELANIA_QEMU_ACTIVE_SETTINGS_KEEP_QUEUED=generation:1 remaining_ms:49001",
+            "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_KEPT_HELD="+json.dumps(candidate),
+            "MELANIA_QEMU_ACTIVE_SELECTED_KEEP_HELD_MS=50007",
+            "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_KEPT_AFTER_DEADLINE="+json.dumps(after),
+            "MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY_VERIFIED=true",old[2],
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_REQUEST_MS=1011",
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_ADOPTED=true",
+            old[6],old[7],old[8],old[9],old[11],old[12],old[13]]
+        guest.validate_active_kept_serial(rows)
+        for index,bad in ((3,"49999"),(4,json.dumps(candidate)),(8,"false"),(13,"surface:19 output:7")):
+            with self.subTest(index=index),self.assertRaises(ValueError):
+                copy_rows=rows.copy()
+                copy_rows[index]=copy_rows[index].split("=",1)[0]+"="+bad
+                guest.validate_active_kept_serial(copy_rows)
+        with self.assertRaises(ValueError):
+            guest.validate_active_kept_serial(rows+[old[4]])
+
     def test_candidate_sampler_requires_isolated_explicit_scope(self):
         with mock.patch.dict(os.environ,{guest.DUAL_OPT_IN:"YES_DISPOSABLE_QEMU"},clear=True),              mock.patch.object(guest,"guest_connector") as query:
             with self.assertRaisesRegex(ValueError,"explicit selected-retained"):
@@ -130,38 +152,48 @@ class ActiveSelectedCapturePublication(unittest.TestCase):
         from tempfile import TemporaryDirectory
         root=Path(__file__).resolve().parents[1]
         script=(root/"scripts/melania-qemu-native-guest.sh").read_text()
-        start=script.index("      capture_active_selected 60004\n")
-        end=script.index("      wait_active_selected",start)
+        start=script.index("      local held_proof='restored-observed'")
+        end=script.index("      wait_active_selected \"$dir/client.log\" '^MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT='",start)
         preamble=r"""
 dir=$1
 readback_expected=$2
+settings_try=$3
 capture_gate="$dir/active-selected-captured"
+wait_active_selected(){ return 0; }
 capture_active_selected(){
-    [[ "$1" == 60004 && ! -e "$capture_gate" ]] || exit 9
-    [[ "$readback_expected" == no ]] && exit 9
+    if [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+        [[ "$1:$2" == 74993:KEPT_HELD ]] || exit 9
+    else
+        [[ "$1:$2" == 60004:60004 ]] || exit 9
+    fi
+    [[ ! -e "$capture_gate" && "$readback_expected" == yes ]] || exit 9
     printf 'observed\n' >"$dir/readback"
 }
 fatal(){ exit 8; }
 mv(){
     [[ -s "$dir/readback" && ! -e "$capture_gate" && "$1" == -T && "$2" == -- ]] || return 7
     [[ "$4" == "$capture_gate" && "$3" == "$dir/"* ]] || return 7
-    cmp -s "$3" <(printf 'restored-observed\n') || return 7
+    local expected=restored-observed
+    [[ "$settings_try" != YES_DISPOSABLE_QEMU_KEEP ]] || expected=kept-observed
+    cmp -s "$3" <(printf '%s\n' "$expected") || return 7
     command mv "$@"
 }
 """
         snippet=script[start:end]
-        for readback in ("no","yes"):
-            with self.subTest(readback=readback),TemporaryDirectory() as d:
-                result=run(["bash","-eu","-c",preamble+"\npublish(){\n"+snippet+
-                    "\n}\npublish","probe",d,readback],capture_output=True,text=True)
-                final=Path(d)/"active-selected-captured"
-                if readback=="no":
-                    self.assertEqual(result.returncode,9,result.stderr)
-                    self.assertFalse(final.exists())
-                else:
-                    self.assertEqual(result.returncode,0,result.stderr)
-                    self.assertEqual(final.read_bytes(),b"restored-observed\n")
-                    self.assertFalse(list(Path(d).glob(".active-selected-captured.*")))
+        for mode,expected in (("YES_DISPOSABLE_QEMU",b"restored-observed\n"),
+                              ("YES_DISPOSABLE_QEMU_KEEP",b"kept-observed\n")):
+            for readback in ("no","yes"):
+                with self.subTest(readback=readback,mode=mode),TemporaryDirectory() as d:
+                    result=run(["bash","-eu","-c",preamble+"\npublish(){\n"+snippet+
+                        "\n}\npublish","probe",d,readback,mode],capture_output=True,text=True)
+                    final=Path(d)/"active-selected-captured"
+                    if readback=="no":
+                        self.assertEqual(result.returncode,9,result.stderr)
+                        self.assertFalse(final.exists())
+                    else:
+                        self.assertEqual(result.returncode,0,result.stderr)
+                        self.assertEqual(final.read_bytes(),expected)
+                        self.assertFalse(list(Path(d).glob(".active-selected-captured.*")))
 
 
 class MultiheadScopeIsolation(unittest.TestCase):
@@ -279,3 +311,12 @@ class SettingsRefreshWire(unittest.TestCase):
                         ("MODE REVERT 2","MODE OK"),("MODE KEEP 1","MODE OK"),("MODE REVERT 1","MODE IDLE")):
             with self.subTest(key=key,bad=bad),self.assertRaises(ValueError):
                 guest.request_exact_settings_revert(None,dict(replies,**{key:bad}).__getitem__)
+
+    def test_keep_rejects_stale_preview_and_other_generation(self):
+        replies={"MODE STATUS":"MODE PREVIEW 1 48999","MODE KEEP 2":"MODE REJECTED",
+            "MODE REVERT 2":"MODE REJECTED","MODE KEEP 1":"MODE OK"}
+        self.assertEqual(guest.request_exact_settings_keep(None,replies.__getitem__),48999)
+        for key,bad in (("MODE STATUS","MODE PREVIEW 1 1000"),
+                        ("MODE REVERT 2","MODE OK"),("MODE KEEP 2","MODE OK"),("MODE KEEP 1","MODE IDLE")):
+            with self.subTest(key=key,bad=bad),self.assertRaises(ValueError):
+                guest.request_exact_settings_keep(None,dict(replies,**{key:bad}).__getitem__)

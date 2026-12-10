@@ -2119,12 +2119,15 @@ run_native_xdg_multihead_shm_probe() (
   local settings_try="${MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY:-}"
   if [[ -n "$settings_try" ]]; then
     [[ ( "$settings_try" == YES_DISPOSABLE_QEMU || "$settings_try" == YES_DISPOSABLE_QEMU_GTK ||
-         "$settings_try" == YES_DISPOSABLE_QEMU_REVERT || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ) &&
+         "$settings_try" == YES_DISPOSABLE_QEMU_REVERT || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ||
+         "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ) &&
        "$active_selected" == YES_DISPOSABLE_QEMU ]] ||
       fatal 'retained_settings_requires_exact_active_selected_scope'
     server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY=YES_DISPOSABLE_QEMU)
     if [[ "$settings_try" == YES_DISPOSABLE_QEMU_REVERT || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
       server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_REVERT=YES_DISPOSABLE_QEMU)
+    elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+      server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_KEEP=YES_DISPOSABLE_QEMU)
     fi
   fi
 
@@ -2351,6 +2354,10 @@ run_native_xdg_multihead_shm_probe() (
         [[ "$(grep -c '^MELANIA_NATIVE_QEMU_ROTATION_SPARE=' "$dir/server.log")" == 1 ]] ||
         fatal 'active_selected_normal_spare_scope_missing'
       local capture_gate="$dir/active-selected-captured"
+      local -a keep_client=()
+      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+        keep_client+=(MELANIA_QEMU_ACTIVE_SELECTED_RATE_KEEP=YES_DISPOSABLE_QEMU)
+      fi
       local gtk_revert_gate=''
       if [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK || "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
         local -a revert_gui_env=()
@@ -2380,7 +2387,7 @@ run_native_xdg_multihead_shm_probe() (
       MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
       MELANIA_QEMU_ACTIVE_SELECTED_RATE_WIRE=YES_DISPOSABLE_QEMU \
       MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE_GATE="$capture_gate" \
-        timeout --signal=TERM --kill-after=2s 82s "$client" > "$dir/client.log" 2>&1 &
+        env "${keep_client[@]}" timeout --signal=TERM --kill-after=2s 82s "$client" > "$dir/client.log" 2>&1 &
       client_pid=$!
       wait_active_selected() {
         local file="$1" marker="$2" seconds="$3"
@@ -2403,16 +2410,17 @@ run_native_xdg_multihead_shm_probe() (
         fatal "active_selected_missing_$file marker=$marker"
       }
       capture_active_selected() {
-        local rate="$1" raw
+        local rate="$1" label="$2" raw
         raw="$(MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
           MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU \
           MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE=YES_DISPOSABLE_QEMU timeout 5s \
           python3 /mnt/melania-native/qemu-native-refresh-probe.py --dual-secondary-active-rate "$rate")" ||
           fatal "active_selected_independent_readback_missing_$rate"
-        report "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_$rate=$raw"
+        report "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_$label=$raw"
       }
       local settings_socket='' settings_receipt
-      if [[ "$settings_try" == YES_DISPOSABLE_QEMU || "$settings_try" == YES_DISPOSABLE_QEMU_REVERT ]]; then
+      if [[ "$settings_try" == YES_DISPOSABLE_QEMU || "$settings_try" == YES_DISPOSABLE_QEMU_REVERT ||
+            "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
         wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_SOCKET=' 12
         settings_socket="$(sed -n 's/^MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_SOCKET=//p' "$dir/server.log")"
         [[ -S "$settings_socket" ]] || fatal 'retained_settings_catalog_socket_missing'
@@ -2432,13 +2440,19 @@ run_native_xdg_multihead_shm_probe() (
         wait_active_selected "$dir/retained-settings-gtk.log" '^MELANIA_QEMU_GTK_RETAINED_REFRESH_QUEUED=true$' 12
       fi
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=74993 ' 18
-      capture_active_selected 74993
+      capture_active_selected 74993 74993
       if [[ "$settings_try" == YES_DISPOSABLE_QEMU_REVERT ]]; then
         local revert_receipt
         revert_receipt="$(MELANIA_QEMU_ACTIVE_SETTINGS_REQUEST=YES_DISPOSABLE_QEMU timeout 7s \
           python3 /mnt/melania-native/qemu-native-refresh-probe.py --retained-settings-refresh-revert "$settings_socket")" ||
           fatal 'retained_settings_manual_revert_failed'
         report "$revert_receipt"
+      elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+        local keep_receipt
+        keep_receipt="$(MELANIA_QEMU_ACTIVE_SETTINGS_REQUEST=YES_DISPOSABLE_QEMU timeout 7s \
+          python3 /mnt/melania-native/qemu-native-refresh-probe.py --retained-settings-refresh-keep "$settings_socket")" ||
+          fatal 'retained_settings_keep_request_failed'
+        report "$keep_receipt"
       elif [[ "$settings_try" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
         local gtk_stage gtk_rc=0
         gtk_stage="$(mktemp "$dir/.gtk-revert-candidate.XXXXXX")" || fatal 'gtk_revert_capture_stage_failed'
@@ -2451,18 +2465,33 @@ run_native_xdg_multihead_shm_probe() (
           [[ "$(grep -Fxc 'MELANIA_QEMU_GTK_RETAINED_REVERT_ACK=true' "$dir/retained-settings-gtk.log")" == 1 ]] ||
           fatal 'retained_settings_gtk_revert_failed'
       fi
-      wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=true$' 61
-      wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=60004 ' 3
-      capture_active_selected 60004
+      local held_proof='restored-observed'
+      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+        wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_ADOPTED=true$' 12
+        capture_active_selected 74993 KEPT_HELD
+        held_proof='kept-observed'
+      else
+        wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=true$' 61
+        wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=60004 ' 3
+        capture_active_selected 60004 60004
+      fi
       # Publish the receipt as one directory entry, after its complete bytes
       # are visible. The client must never observe the file mid-write.
       local capture_stage
       capture_stage="$(mktemp "$dir/.active-selected-captured.XXXXXX")" ||
         fatal 'active_selected_capture_receipt_stage_failed'
-      printf 'restored-observed\n' >"$capture_stage" &&
+      printf '%s\n' "$held_proof" >"$capture_stage" &&
         mv -T -- "$capture_stage" "$capture_gate" ||
         fatal 'active_selected_capture_receipt_publish_failed'
       wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=' 8
+      if [[ "$settings_try" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+        # The guest reader waits independently, after the candidate was
+        # announced and accepted. It does not own the policy deadline.
+        local held_ms
+        held_ms="$(python3 -c 'import time; t=time.monotonic_ns(); time.sleep(50); print((time.monotonic_ns()-t)//1000000)')"
+        report "MELANIA_QEMU_ACTIVE_SELECTED_KEEP_HELD_MS=$held_ms"
+        capture_active_selected 74993 KEPT_AFTER_DEADLINE
+      fi
       kill -0 "$client_pid" || fatal 'active_selected_client_not_alive_at_close'
       kill -TERM "$server_pid" || fatal 'active_selected_failed_to_request_console_close'
       local status=0
@@ -2477,7 +2506,11 @@ run_native_xdg_multihead_shm_probe() (
         grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
         ! grep -Eq '^MELANIA_NATIVE_(CONTINUOUS_FRAME_SUBMITTED=4|WINDOW_REMOVED=|PERSISTENT_KMS_DRAIN_PENDING=)' "$dir/server.log" ||
         fatal 'active_selected_console_shutdown_did_not_preserve_both_original_roles'
-      printf 'console-restored\n' >"$capture_gate.shutdown-ok"
+      capture_stage="$(mktemp "$dir/.active-selected-console.XXXXXX")" ||
+        fatal 'active_selected_console_receipt_stage_failed'
+      printf 'console-restored\n' >"$capture_stage" &&
+        mv -T -- "$capture_stage" "$capture_gate.shutdown-ok" ||
+        fatal 'active_selected_console_receipt_publish_failed'
       wait "$client_pid" || fatal 'active_selected_original_client_close_failed'
       client_pid=''
       grep -Fqx 'MELANIA_QEMU_ACTIVE_SELECTED_CLIENT_EXIT_AFTER_CONSOLE=true' "$dir/client.log" ||

@@ -327,6 +327,7 @@ if [[ "$dual_refresh_inventory" == 1 ]]; then
               YES_DISPOSABLE_QEMU) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU ' ;;
               YES_DISPOSABLE_QEMU_GTK) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_GTK ' ;;
               YES_DISPOSABLE_QEMU_REVERT) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_REVERT ' ;;
+              YES_DISPOSABLE_QEMU_KEEP) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_KEEP ' ;;
               YES_DISPOSABLE_QEMU_GTK_REVERT) dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_SETTINGS_TRY=YES_DISPOSABLE_QEMU_GTK_REVERT ' ;;
               *) exit 78 ;;
             esac
@@ -577,6 +578,8 @@ if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
     active_oracle=--kernel-offers-active-selected-serial
     if [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_REVERT || "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK_REVERT ]]; then
       active_oracle=--kernel-offers-active-manual-serial
+    elif [[ "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_KEEP ]]; then
+      active_oracle=--kernel-offers-active-kept-serial
     fi
     python3 "$root/scripts/qemu-native-refresh-probe.py" "$active_oracle" "$normalized"
     if [[ -n "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" ]]; then

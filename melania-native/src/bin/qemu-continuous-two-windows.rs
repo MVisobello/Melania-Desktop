@@ -1034,6 +1034,11 @@ fn main()->Result<(),Box<dyn Error>> {
             Some(SelectedWireClient::default()),
         _=>return Err("active selected wire requires its independent exact two-head fixture".into()),
     };
+    let active_keep=match std::env::var("MELANIA_QEMU_ACTIVE_SELECTED_RATE_KEEP").as_deref(){
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.selected_wire.is_some()=>true,
+        _=>return Err("active Keep client requires the exact retained output fixture".into()),
+    };
     let active_capture=match std::env::var_os("MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE_GATE") {
         Some(path) if state.selected_wire.is_some()=>Some(std::path::PathBuf::from(path)),
         None if state.selected_wire.is_none()=>None,
@@ -1739,7 +1744,7 @@ fn main()->Result<(),Box<dyn Error>> {
                     proxy.attach(&first,&second,&right,&left);
                     wire.attached=true;
                 }
-                if wire.completed==2 {break;}
+                if wire.completed==if active_keep {1} else {2} {break;}
                 std::thread::sleep(Duration::from_millis(12));
             }
         }
@@ -1750,7 +1755,8 @@ fn main()->Result<(),Box<dyn Error>> {
                     if Instant::now()>=limit{return Err("active guest did not prove the held restored scanout".into());}
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                if std::fs::read(gate)?!=b"restored-observed\n" {
+                let expected=if active_keep {b"kept-observed\n".as_slice()} else {b"restored-observed\n".as_slice()};
+                if std::fs::read(gate)?!=expected {
                     return Err("active guest capture gate was not the actual restored readback".into());
                 }
             } else if index==3 {
@@ -1762,7 +1768,7 @@ fn main()->Result<(),Box<dyn Error>> {
                 std::io::stdout().flush()?;
                 connection.flush()?;
                 let shutdown=gate.with_extension("shutdown-ok");
-                let until=Instant::now()+Duration::from_secs(8);
+                let until=Instant::now()+Duration::from_secs(if active_keep {64} else {8});
                 while !shutdown.is_file(){
                     if Instant::now()>=until{return Err("active guest did not prove normal KMS shutdown".into());}
                     std::thread::sleep(Duration::from_millis(10));

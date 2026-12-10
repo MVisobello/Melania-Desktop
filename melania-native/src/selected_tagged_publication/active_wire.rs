@@ -59,6 +59,11 @@ pub(in super::super) fn exercise_active_wire(
         Ok("YES_DISPOSABLE_QEMU") if require_settings_try=>true,
         _=>return Err("retained Revert requires the isolated Settings request fixture".into()),
     };
+    let allow_keep=match std::env::var("MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_KEEP").as_deref(){
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if require_settings_try && !manual_revert=>true,
+        _=>return Err("retained Keep requires its own isolated Settings request fixture".into()),
+    };
     let epoch=controller.epoch();
     let mut held=Some(park_bridge_frame_producers(state)?);
     let result=(||->Result<(),Box<dyn Error>>{
@@ -103,7 +108,7 @@ pub(in super::super) fn exercise_active_wire(
             wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
                 Ok(choice.poll(&card,current(state,epoch),||owner.verify_identity().map(|_|()))?.then_some(())))?;
             println!("MELANIA_NATIVE_QEMU_ACTIVE_SETTINGS_TRY_VERIFIED=true");
-            if manual_revert {revert_endpoint=Some(choice);}
+            if manual_revert || allow_keep {revert_endpoint=Some(choice);}
         }
         controller.start(current(state,epoch))?;
         let candidate=wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
@@ -121,40 +126,65 @@ pub(in super::super) fn exercise_active_wire(
         let observed=wait(state,parked,epoch,Some(ack.shown+RECEIPT_LIMIT),&mut verified_pulse,|state|
             wire_peer(state)?.take_receipt(candidate_cookie))?;
         controller.original_client_observed(current(state,epoch),candidate_cookie,observed)?;
-        wire_peer(state)?.acknowledge(candidate_cookie)?;
+        // The Keep fixture uses the candidate observation as its sole
+        // release. Hold it until the dispatcher actually adopts the mode.
+        if !allow_keep {wire_peer(state)?.acknowledge(candidate_cookie)?;}
         let deadline=ack.shown.checked_add(melania_native::native_mode_preview::MODE_CONFIRMATION_WINDOW)
             .ok_or("retained confirmation deadline overflow")?;
-        enum Restore {
+        use melania_native::native_mode_preview_ipc::QemuRetainedModeDecision;
+        enum Disposition {
             Expired,
             Manual(melania_native::native_mode_preview::QemuSelectedManualRestore),
+            Keep(melania_native::native_mode_preview::QemuSelectedKeep),
         }
         let restore=wait(state,parked,epoch,None,&mut verified_pulse,|state|{
             if !wire_peer(state)?.attached(){return Err("original wire peer retired before expiry".into());}
             let current=current(state,epoch);
             if let Some(endpoint)=revert_endpoint.as_mut() {
-                if let Some(received)=endpoint.poll_revert(current,1,deadline)? {
+                if let Some(decision)=endpoint.poll_decision(current,1,deadline,allow_keep)? {
                     let now=Instant::now();
                     if now<deadline {
-                        let authorization=policy.begin_manual_restore(1,2,current,received,now)
-                            .map_err(|why|format!("retained manual Revert refused: {why:?}"))?;
-                        return Ok(Some(Restore::Manual(authorization)));
+                        let disposition=match decision {
+                            QemuRetainedModeDecision::Revert(received)=>Disposition::Manual(
+                                policy.begin_manual_restore(1,2,current,received,now)
+                                    .map_err(|why|format!("retained manual Revert refused: {why:?}"))?),
+                            QemuRetainedModeDecision::Keep(received)=>Disposition::Keep(
+                                policy.authorize_keep(1,current,received,now)
+                                    .map_err(|why|format!("retained Keep refused: {why:?}"))?),
+                        };
+                        return Ok(Some(disposition));
                     }
                 }
             }
             Ok(policy.begin_expired_restore(2,current,Instant::now())
-                .map_err(|why|format!("retained expiry refused: {why:?}"))?.then_some(Restore::Expired))
+                .map_err(|why|format!("retained expiry refused: {why:?}"))?.then_some(Disposition::Expired))
         })?;
         match restore {
-            Restore::Expired=>{
+            Disposition::Expired=>{
                 controller.authorized_expiry(current(state,epoch),candidate_cookie)?;
                 println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS={}",ack.shown.elapsed().as_millis());
             }
-            Restore::Manual(authorization)=>{
+            Disposition::Manual(authorization)=>{
                 controller.authorized_manual_restore(current(state,epoch),authorization)?;
                 println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_MANUAL_RESTORE_MS={}",ack.shown.elapsed().as_millis());
             }
+            Disposition::Keep(authorization)=>{
+                controller.authorized_keep(current(state,epoch),authorization)?;
+                println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_REQUEST_MS={}",ack.shown.elapsed().as_millis());
+                wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
+                    Ok(controller.kept(current(state,epoch))?.then_some(())))?;
+                let (live_routes,live_modes)=readback(fd)?;
+                verify_unchanged_scanout_epoch(candidate.routes(),new_modes,&live_routes,&live_modes)?;
+                return_bridge_frame_producers(state,&mut held)?;
+                wire_peer(state)?.acknowledge(candidate_cookie)?;
+                handle.disable_global::<BridgeState>(global);
+                state.selected_wire_peer.take();
+                println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_KEEP_ADOPTED=true");
+                return Ok(());
+            }
         }
 
+        if allow_keep {wire_peer(state)?.acknowledge(candidate_cookie)?;}
         let restored=wait(state,parked,epoch,Some(Instant::now()+RECEIPT_LIMIT),&mut verified_pulse,|state|
             Ok(controller.take_fronts(TaggedPhase::Restored,current(state,epoch))?))?;
         let (reverse_source,reverse_target)=restored.modes();
