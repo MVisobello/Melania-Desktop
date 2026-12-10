@@ -529,10 +529,14 @@ def validate_late_queue_serial(lines):
     ack_at,ack=one("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 ")
     worker_at,fronts_raw=one("MELANIA_NATIVE_QEMU_LATE_QUEUE_NO_WRITE_RETURN=front_ids:")
     bridge_at,bridge=one("MELANIA_NATIVE_QEMU_LATE_QUEUE_BRIDGE_READ_ONLY_RETURNED=")
+    disabled_at,disabled=one("MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=")
+    shutdown_at,shutdown=one("MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=")
     held_at,held=one("MELANIA_QEMU_LATE_QUEUE_CLIENT_HELD=")
     returned_at,returned=one("MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=")
     console_at,_=one("MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER=")
-    if not (boot_at<sample_at<ack_at<worker_at<bridge_at<held_at<returned_at<console_at) or bridge!="true":
+    exited_at,exited=one("MELANIA_QEMU_LATE_QUEUE_CLIENT_EXIT_AFTER_CONSOLE=")
+    if not (boot_at<sample_at<ack_at<worker_at<bridge_at<disabled_at<shutdown_at<
+            held_at<returned_at<exited_at<console_at) or (bridge,disabled,shutdown,exited)!=("true",)*4:
         raise ValueError("late queue evidence out of retained live/return order")
     if len(held.split(":"))!=2 or len(set(held.split(":")))!=2 or not all(
         role.isascii() and role.isdecimal() and int(role)>0 for role in held.split(":")
@@ -553,8 +557,10 @@ def validate_late_queue_serial(lines):
     got=json.loads(fronts_raw)
     if len(set(fronts))!=2 or min(fronts)<=0 or not isinstance(got,list) or sorted(got)!=sorted(fronts):
         raise ValueError("late queue worker fronts do not match independently observed held scanout")
-    if any(line.startswith("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=") for line in lines):
-        raise ValueError("late read-only evidence unexpectedly includes a tagged write")
+    forbidden=("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=","MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=3",
+               "MELANIA_NATIVE_WINDOW_REMOVED=","MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=")
+    if any(line.startswith(forbidden) for line in lines):
+        raise ValueError("late read-only evidence contains a write or premature role teardown")
 
 
 def main():

@@ -2264,13 +2264,30 @@ run_native_xdg_multihead_shm_probe() (
         fatal 'late_queue_independent_retained_fronts_missing'
       report "MELANIA_QEMU_LATE_QUEUE_ACTIVE=${late_sample#*=}"
       printf 'verified\n' >"$late_gate"
+      for _ in $(seq 1 200); do
+        if grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=' "$dir/client.log"; then break; fi
+        kill -0 "$client_pid" && kill -0 "$server_pid" || fatal 'late_queue_original_client_died_before_return'
+        sleep .03
+      done
+      grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=' "$dir/client.log" &&
+        kill -0 "$client_pid" || fatal 'late_queue_original_client_return_missing'
+      # Explicitly order normal teardown with both original roles still
+      # connected. The client must not induce compositor-only frame 3.
+      kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
+      server_pid=''
+      grep -Fqx 'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' "$dir/server.log" &&
+        grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
+        ! grep -Eq '^MELANIA_NATIVE_(CONTINUOUS_FRAME_SUBMITTED=3|WINDOW_REMOVED=|PERSISTENT_KMS_DRAIN_PENDING=)' "$dir/server.log" ||
+        fatal 'late_queue_console_shutdown_did_not_preserve_both_original_roles'
+      printf 'console-restored\n' >"$late_gate.shutdown-ok"
       wait "$client_pid" || fatal 'late_queue_original_client_return_failed'
       client_pid=''
-      grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=' "$dir/client.log" ||
-        fatal 'late_queue_original_client_return_missing'
+      grep -Fqx 'MELANIA_QEMU_LATE_QUEUE_CLIENT_EXIT_AFTER_CONSOLE=true' "$dir/client.log" ||
+        fatal 'late_queue_client_exit_order_unproven'
+    else
+      kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
+      server_pid=''
     fi
-    kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
-    server_pid=''
     if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_SELECTION|LIVE_MODE_REQUEST_ACCEPTED|LIVE_MODE_CANDIDATE_CRTCS)' "$dir/server.log"; then
       fatal 'dual_refresh_inventory_must_not_submit_a_display_choice'
     fi

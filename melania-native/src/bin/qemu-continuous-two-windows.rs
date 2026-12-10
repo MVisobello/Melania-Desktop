@@ -1360,6 +1360,32 @@ fn main()->Result<(),Box<dyn Error>> {
                 return Err("late queue did not return to exact original protocol identities".into());
             }
             println!("MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED={}:{}",subjects.0.protocol_id(),subjects.1.protocol_id());
+            std::io::stdout().flush()?;
+            // Keep the original socket and both wl_surfaces alive while the
+            // worker drains/stops. Disconnecting first would enqueue a
+            // removal repaint against this two-role pixel oracle.
+            let shutdown=gate.with_extension("shutdown-ok");
+            let terminal_limit=Instant::now()+Duration::from_secs(8);
+            while !shutdown.is_file() {
+                if Instant::now()>=terminal_limit {
+                    return Err("late queue guest never proved the actual KMS shutdown".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if std::fs::read(shutdown)?!=b"console-restored\n" {
+                return Err("invalid late queue console shutdown receipt".into());
+            }
+            // The deliberate disconnect is only expected after the guest
+            // positively observed clean KMS retirement. Do not accept a
+            // protocol error or a live server as a clean shutdown.
+            match queue.roundtrip(&mut state) {
+                Err(wayland_client::DispatchError::Backend(
+                    wayland_client::backend::WaylandError::Io(error))) if matches!(error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset |
+                        std::io::ErrorKind::NotConnected | std::io::ErrorKind::UnexpectedEof)=>{},
+                result=>return Err(format!("late queue expected only verified shutdown followed by socket close: {result:?}").into()),
+            }
+            println!("MELANIA_QEMU_LATE_QUEUE_CLIENT_EXIT_AFTER_CONSOLE=true");
             return Ok(());
         }
         if state.wake_input_probe && index==2 {

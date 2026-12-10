@@ -18,10 +18,25 @@ class LateQueueEvidence(unittest.TestCase):
             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 generation=2",
             "MELANIA_NATIVE_QEMU_LATE_QUEUE_NO_WRITE_RETURN=front_ids:[58, 57]",
             "MELANIA_NATIVE_QEMU_LATE_QUEUE_BRIDGE_READ_ONLY_RETURNED=true",
+            "MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true",
+            "MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true",
             "MELANIA_QEMU_LATE_QUEUE_CLIENT_HELD=7:13",
             "MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=7:13",
+            "MELANIA_QEMU_LATE_QUEUE_CLIENT_EXIT_AFTER_CONSOLE=true",
             "MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER={}",
         ]
+
+    def test_requires_clean_real_shutdown_before_acknowledged_socket_close(self):
+        for forbidden in ("MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=3 generation=3",
+                          "MELANIA_NATIVE_WINDOW_REMOVED=1",
+                          "MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=true"):
+            with self.subTest(forbidden=forbidden),self.assertRaises(ValueError):
+                guest.validate_late_queue_serial(self.records()+[forbidden])
+        for missing in (5,6,9):
+            with self.subTest(missing=missing),self.assertRaises(ValueError):
+                rec=self.records()
+                del rec[missing]
+                guest.validate_late_queue_serial(rec)
 
     def test_exact_live_fronts_and_roles(self):
         guest.validate_late_queue_serial(self.records())
@@ -30,7 +45,7 @@ class LateQueueEvidence(unittest.TestCase):
         for index,replacement in [
             (3,"MELANIA_NATIVE_QEMU_LATE_QUEUE_NO_WRITE_RETURN=front_ids:[51, 53]"),
             (3,"MELANIA_NATIVE_QEMU_LATE_QUEUE_NO_WRITE_RETURN=front_ids:[57, 57]"),
-            (6,"MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=7:16"),
+            (8,"MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=7:16"),
             (4,"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=candidate"),
         ]:
             with self.subTest(replacement=replacement),self.assertRaises(ValueError):
