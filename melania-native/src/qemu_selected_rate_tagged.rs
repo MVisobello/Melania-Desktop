@@ -189,7 +189,9 @@ pub(super) fn exercise_classified(
     card:&DrmDeviceFd,attempted:&AtomicBool,mut guard:impl FnMut()->Result<(),String>,
     mut presenter:Option<&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>>,
     transaction:Option<(ModePreviewEpoch,NonZeroU64)>,
-    mut settle:Option<&mut dyn FnMut(TaggedFronts,&mut dyn FnMut()->Result<(),String>)->Result<CandidateDisposition,Box<dyn Error>>>,
+    mut settle:Option<&mut dyn FnMut(TaggedFronts,&mut dyn FnMut()->Result<(),String>,
+        &mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>)
+        ->Result<CandidateDisposition,Box<dyn Error>>>,
 )->Result<Option<KeptRefresh>,Box<dyn Error>>{
     use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
     use crate::native_mode_preview::OutputOrientation;
@@ -305,7 +307,8 @@ pub(super) fn exercise_classified(
             u32::from(left.connector),u32::from(left.crtc),u32::from(left.original_fb));
         if let Some(callback)=settle.as_mut() {
             let disposition=callback(TaggedFronts{phase,event,selected:right.connector,routes:routes.clone(),
-                before:expected_source.to_vec(),target:expected_result.to_vec()},&mut guard)?;
+                before:expected_source.to_vec(),target:expected_result.to_vec()},&mut guard,
+                presenter.as_deref_mut().ok_or("lost retained scene presenter")?)?;
             // A callback or a long wait cannot turn a changed peer/route/FB into
             // a valid source for reverse, or a stale restore into cleanup.
             verify(expected_result,target,&mut guard)?;

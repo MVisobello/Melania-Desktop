@@ -1022,6 +1022,96 @@ fn stage_preview_withdrawal(
     Ok(StagedPreviewWithdrawal{plan,source,topology,layout,last})
 }
 
+// Disposable two-head proof: repaint both already accepted original windows,
+// retire ordinary flips through the real presenter, and end on the same
+// fronts so this probe does not change the existing rollback oracle.
+// The scene generation is retained; no app frame callback is fabricated.
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+fn repaint_selected_preview_existing_roles(
+    card:&DrmDeviceFd,presenter:&mut NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    scene:&RecoverableLogicalScene,generation:u64,end:Instant,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    mut draw:impl FnMut(crate::output_scale::ScanoutProjection,drm::control::framebuffer::Handle,u64)->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,verify_unchanged_scanout_epoch};
+    if scene.windows().len()!=2 || scene.windows().iter().any(|w|!w.visible) ||
+        !presenter.verify_quiescent_topology()? || !presenter.dirty_outputs().is_empty() {
+        return Err("preview repaint needs two visible original roles and settled fronts".into());
+    }
+    guard()?;
+    let (baseline,timings)=inspect_stable_active_outputs_with_timings(card)?;
+    if baseline.active.len()!=2 {return Err("preview repaint needs both original routes".into());}
+    let mut previous=baseline.clone();
+    for pass in 1..=2 {
+        guard()?;
+        if Instant::now()>=end {return Err("preview repaint reached expiry".into());}
+        for route in &previous.active {
+            if !presenter.invalidate_output(route.connector) {return Err("preview repaint lost a head".into());}
+        }
+        let queued=presenter.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+            guard()?;
+            let head=out.native_head().id;
+            let role=scene.windows().iter().filter(|w|{
+                let r=w.rect;
+                presenter_membership_for_repaint(out,r.x,r.y,r.width,r.height)
+            }).map(|w|w.id).collect::<Vec<_>>();
+            let [role]=role.as_slice() else {return Err(format!("preview repaint head {head} lacks one original role"));};
+            if !matches!(*role,1|2) {return Err("preview repaint got a replaced role".into());}
+            draw(out,fb,*role)
+        })?;
+        if queued!=2 {return Err("preview repaint must queue both retained heads".into());}
+        let mut receipts=std::collections::BTreeMap::new();
+        while receipts.len()<2 {
+            guard()?;
+            let now=Instant::now();
+            if now>=end {return Err("preview repaint receipt reached expiry".into());}
+            presenter.check_deadlines(now)?;
+            if !drm_readable(card)? {continue;}
+            for receipt in presenter.receive_ready()? {
+                if receipt.generation!=generation || receipts.insert(u32::from(receipt.connector),receipt).is_some() {
+                    return Err("preview repaint found a duplicate or foreign ordinary flip".into());
+                }
+            }
+        }
+        let mut expected=previous.clone();
+        for route in &mut expected.active {
+            let received=receipts.get(&u32::from(route.connector)).ok_or("preview repaint lost an ordinary flip")?;
+            if received.crtc!=route.crtc || received.framebuffer==route.original_fb {
+                return Err("preview repaint did not advance an original CRTC front".into());
+            }
+            route.original_fb=received.framebuffer;
+        }
+        let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&expected,&timings,&live,&modes)?;
+        if !presenter.verify_quiescent_topology()? || !presenter.dirty_outputs().is_empty() {
+            return Err("preview repaint did not settle on both verified fronts".into());
+        }
+        guard()?;
+        for route in &expected.active {
+            let previous_fb=previous.active.iter().find(|r|r.connector==route.connector)
+                .ok_or("preview repaint lost a prior route")?.original_fb;
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_REPAINT pass={pass} generation={generation} connector={} crtc={} old_fb={} fb={}",
+                u32::from(route.connector),u32::from(route.crtc),u32::from(previous_fb),u32::from(route.original_fb));
+        }
+        previous=expected;
+    }
+    let (live,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    verify_unchanged_scanout_epoch(&baseline,&timings,&live,&modes)?;
+    guard()?;
+    Ok(())
+}
+
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+fn presenter_membership_for_repaint(
+    out:crate::output_scale::ScanoutProjection,x:i32,y:i32,w:i32,h:i32,
+)->bool {
+    let Some(rect)=out.desktop_head().logical_rect() else {return false;};
+    if w<=0 || h<=0 {return false;}
+    // Check that the retained window is wholly within this logical output.
+    x>=rect.x && y>=rect.y && i64::from(x)+i64::from(w)<=i64::from(rect.x)+i64::from(rect.width)
+        && i64::from(y)+i64::from(h)<=i64::from(rect.y)+i64::from(rect.height)
+}
+
 /// Test the newly staged scene on the original owned survivor swapchain.
 /// The returned proof remains local to the fixture: do not publish output
 /// removal or ACK an additional Wayland frame merely from this repaint.
@@ -2416,7 +2506,12 @@ fn run_active_multi_shm(
                     let cage=post_ready_owner.ok_or("active retained grant lacks terminal ownership")?;
                     let lane=active_retained.as_ref().ok_or("active retained grant lacked its private queue")?;
                     let kept=crate::native_atomic_output_test::exercise_retained(
-                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu),&mut flips)?;
+                        &card,cage,lane,&mut guard,||late_queue::check_inputs(&stream,&card,&gpu),&mut flips,
+                        |presenter,guard,end| {
+                            let original=prior.ok_or("preview repaint lacks an original scene generation")?;
+                            repaint_selected_preview_existing_roles(&card,presenter,&scene,original.generation,
+                                end,guard,|out,fb,role|draw(&scene,out,fb,Some((role,role)),false,false))
+                        })?;
                     retained_refresh_adopted=kept;
                     // The original dispatcher must verify either the exact
                     // reverse or the same-extent in-place Keep adoption.

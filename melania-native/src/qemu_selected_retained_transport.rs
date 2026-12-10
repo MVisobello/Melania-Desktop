@@ -226,6 +226,8 @@ pub(crate) fn exercise_retained(
     card:&DrmDeviceFd,owner:&crate::qemu_retained_terminal_owner::RetainedTerminalOwner,lane:&RetainedLane,
     mut guard:impl FnMut()->Result<(),String>,mut exclusive_inputs:impl FnMut()->Result<(),Box<dyn Error>>,
     presenter:&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>,
+    mut paint_candidate:impl FnMut(&mut crate::native_output_dispatch::NativeMultiOutputFlips<'_,DrmDeviceFd>,
+        &mut dyn FnMut()->Result<(),String>,Instant)->Result<(),Box<dyn Error>>,
 )->Result<bool,Box<dyn Error>>{
     if lane.scope.epoch.routing_revision==0 {return Err("selected retained scope lacks pinned routing".into());}
     let mut candidate_cookie=None;
@@ -238,7 +240,7 @@ pub(crate) fn exercise_retained(
     let result=qemu_selected_rate_tagged::exercise_classified(card,&attempted,||{
         owner.verify_live()?;
         guard()
-    },Some(&mut *presenter),Some((lane.scope.epoch,lane.scope.queue)),Some(&mut |fronts,guard|{
+    },Some(&mut *presenter),Some((lane.scope.epoch,lane.scope.queue)),Some(&mut |fronts,guard,presenter|{
         let (_crtc,cookie,submitted,event_time)=fronts.event.identity();
         let phase=fronts.phase;
         let leg=Leg{scope:lane.scope,cookie};
@@ -255,7 +257,22 @@ pub(crate) fn exercise_retained(
                             deadline-MODE_CONFIRMATION_WINDOW<=when && when<=Instant::now()=>when,
                     _=>return Err("selected retained original Wayland witness absent or mismatched".into()),
                 };
-                let decision=next(deadline+EXPIRED_CONTROL_MARGIN)?;
+                // Give the existing initial candidate readback its own
+                // acquisition interval. The test paints only inside the
+                // original confirmation window, never extending its timer.
+                let ready_at=deadline-MODE_CONFIRMATION_WINDOW+Duration::from_secs(10);
+                drop(next);
+                while Instant::now()<ready_at {
+                    guard()?;
+                    exclusive_inputs()?;
+                    std::thread::sleep(POLL);
+                }
+                if Instant::now()>=deadline {return Err("candidate repaint missed the real preview window".into());}
+                paint_candidate(presenter,guard,deadline)?;
+                guard()?;
+                exclusive_inputs()?;
+                if Instant::now()>=deadline {return Err("candidate repaint ran past expiry".into());}
+                let decision=read_until(&lane.receipts,deadline+EXPIRED_CONTROL_MARGIN,||{guard()?;exclusive_inputs()})?;
                 let now=Instant::now();
                 match decision {
                     BridgeReceipt::KeepRequested(request) if accepted_keep(leg,witnessed,deadline,now,&request)=>{
