@@ -6,7 +6,7 @@ use smithay::reexports::wayland_server::{backend::ClientId,Client,Display,Resour
 use smithay::wayland::session_lock::{LockSurface,SessionLocker,SessionLockHandler,SessionLockManagerState};
 use smithay::reexports::wayland_server::protocol::{wl_output::WlOutput};
 use std::{io,num::NonZeroU64,os::unix::net::UnixStream,time::{Duration,Instant}};
-use crate::native_wake_auth::{Password,ScopedAttemptStatus,ScopedAuthSupervisor};
+use crate::native_wake_auth::{Password,DiagnosticAttemptStatus,ScopedAuthSupervisor};
 use crate::terminal_tagged_worker::InstalledHeldBlack;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 
@@ -17,7 +17,7 @@ struct AuthScope {
     reader:NonZeroU64,
     cookie:NonZeroU64,
 }
-pub(crate) enum InstalledAuthOutcome { Waiting, Rejected, AcceptedProtected }
+pub(crate) enum InstalledAuthOutcome { Waiting, WrongPassword, Rejected, AcceptedProtected }
 
 
 /// Transport authorization is stronger than SO_PEERCRED on a pre-spawn
@@ -128,9 +128,10 @@ impl InstalledPrivateLock {
 
     pub(crate) fn poll_password(&mut self,proof:InstalledHeldBlack)->InstalledAuthOutcome {
         let Some(scope)=self.actual_auth_scope(proof) else {return InstalledAuthOutcome::Rejected;};
-        match self.auth.poll(scope) {
-            ScopedAttemptStatus::Waiting=>InstalledAuthOutcome::Waiting,
-            ScopedAttemptStatus::Verified(receipt)=>{
+        match self.auth.poll_diagnostic(scope) {
+            DiagnosticAttemptStatus::Waiting=>InstalledAuthOutcome::Waiting,
+            DiagnosticAttemptStatus::WrongPassword=>InstalledAuthOutcome::WrongPassword,
+            DiagnosticAttemptStatus::Verified(receipt)=>{
                 if self.auth.consume(receipt,scope) {
                     self.accepted=true;
                     InstalledAuthOutcome::AcceptedProtected

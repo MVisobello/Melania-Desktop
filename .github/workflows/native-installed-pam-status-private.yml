@@ -1,0 +1,58 @@
+name: Native PAM private diagnostic status
+on:
+  # First-run workflow is deliberately absent from the default branch.
+  push:
+    branches:
+      - "probe/installed-pam-private-status/*"
+permissions:
+  contents: read
+jobs:
+  private-confdir:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact checkout and ordinary ephemeral runner
+        run: |
+          set -euo pipefail
+          prefix=probe/installed-pam-private-status/
+          [[ "$GITHUB_REPOSITORY" == MVisobello/Melania-Desktop && "$GITHUB_REF_NAME" == "$prefix"* ]]
+          expected_sha="${GITHUB_REF_NAME#"$prefix"}"
+          [[ "$expected_sha" =~ ^[0-9a-f]{40}$ && "$expected_sha" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$expected_sha" && "$(id -u)" != 0 ]]
+          python3 - <<'PY'
+          import socket
+          with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 9):
+              pass
+          PY
+      - name: Extract matching signed APT packages without installing
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          version="$(apt-cache policy libpam0g-dev | awk '/Candidate:/ {print $2; exit}')"
+          [[ "$version" =~ ^[0-9][A-Za-z0-9.+:~_-]*$ ]]
+          stage="$(mktemp -d)"
+          cd "$stage"
+          apt-get download "libpam0g-dev=$version" "libpam0g=$version"
+          shopt -s nullglob
+          headers=(libpam0g-dev_*.deb)
+          runtime=(libpam0g_*.deb)
+          [[ ${#headers[@]} == 1 && ${#runtime[@]} == 1 ]]
+          for package in "${headers[@]}" "${runtime[@]}"; do
+            [[ "$(dpkg-deb -f "$package" Version)" == "$version" ]]
+            dpkg-deb -x "$package" "$stage/root"
+          done
+          lib="$stage/root/usr/lib/x86_64-linux-gnu"
+          if [[ ! -f "$lib/libpam.so.0" ]]; then lib="$stage/root/lib/x86_64-linux-gnu"; fi
+          [[ -f "$lib/libpam.so.0" && -f "$stage/root/usr/include/security/pam_appl.h" ]]
+          printf 'PAM_TEST_CFLAGS=-I%s/root/usr/include\nPAM_TEST_LDFLAGS=-L%s -Wl,-rpath,%s -Wl,-l:libpam.so.0\n' \
+              "$stage" "$lib" "$lib" >> "$GITHUB_ENV"
+      - name: Test stock and explicit diagnostic outcomes in private confdir
+        run: |
+          set -euo pipefail
+          # Compiles the ordinary binary for parity but does not execute it.
+          # The test-only/pam_start_confdir variants read no system PAM config.
+          env -u MELANIA_SUPERVISOR_TEST_BINARY PYTHONDONTWRITEBYTECODE=1 \
+            python3 melania-native/auth/test-pam-verifier.py

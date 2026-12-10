@@ -106,7 +106,9 @@ static bool same_user(pam_handle_t *pam, const char *name) {
            item != NULL && strcmp(name, item) == 0;
 }
 
-static bool verify(const char *user, struct credential *secret) {
+enum outcome { VERIFY_ERROR, VERIFY_WRONG_PASSWORD, VERIFY_ACCEPTED };
+
+static enum outcome verify(const char *user, struct credential *secret) {
     pam_handle_t *pam = NULL;
     struct pam_conv conv = { converse, secret };
 #ifdef MELANIA_PAM_TEST_CONFDIR
@@ -120,11 +122,16 @@ static bool verify(const char *user, struct credential *secret) {
     bool profile = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
                    st.st_uid == 0 && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
     if (fd >= 0) close(fd);
-    if (!profile) { FIXTURE_STAGE("profile"); return false; }
+    if (!profile) { FIXTURE_STAGE("profile"); return VERIFY_ERROR; }
     int status = pam_start(SERVICE, user, &conv, &pam);
 #endif
-    if (status != PAM_SUCCESS || pam == NULL) { FIXTURE_STAGE("start"); return false; }
+    if (status != PAM_SUCCESS || pam == NULL) { FIXTURE_STAGE("start"); return VERIFY_ERROR; }
     status = pam_authenticate(pam, PAM_DISALLOW_NULL_AUTHTOK);
+    // Only the explicit PAM auth stage may produce a negative-password
+    // witness. An account refusal, helper fault, changed user or failed
+    // conversation never masquerades as a verified credential denial.
+    const bool wrong_password = status == PAM_AUTH_ERR &&
+                                secret->answered && same_user(pam, user);
     if (status != PAM_SUCCESS) FIXTURE_STAGE("authenticate");
     if (status == PAM_SUCCESS && (!secret->answered || !same_user(pam, user)))
         status = PAM_AUTH_ERR;
@@ -133,8 +140,9 @@ static bool verify(const char *user, struct credential *secret) {
         if (status != PAM_SUCCESS) FIXTURE_STAGE("account");
     }
     if (status == PAM_SUCCESS && !same_user(pam, user)) status = PAM_AUTH_ERR;
-    const bool success = status == PAM_SUCCESS;
-    return pam_end(pam, status) == PAM_SUCCESS && success;
+    if (pam_end(pam, status) != PAM_SUCCESS) return VERIFY_ERROR;
+    if (status == PAM_SUCCESS) return VERIFY_ACCEPTED;
+    return wrong_password ? VERIFY_WRONG_PASSWORD : VERIFY_ERROR;
 }
 
 int main(int argc, char **argv) {
@@ -153,9 +161,13 @@ int main(int argc, char **argv) {
     struct credential secret = {0};
     const bool framed = request(&secret);
     if (!framed) FIXTURE_STAGE("frame");
-    const bool success = framed && verify(entry.pw_name, &secret);
+    const enum outcome result = framed ? verify(entry.pw_name, &secret) : VERIFY_ERROR;
     explicit_bzero(&secret, sizeof secret);
     // No password, PAM prompt or status detail is printed. The exit code
     // is not a desktop unlock receipt; no live compositor consumes it.
-    return success ? 0 : 1;
+#ifdef MELANIA_PAM_DIAGNOSTIC_DISTINCT_REJECTION
+    // Special disposable test artifact only; no message or secret.
+    if (result == VERIFY_WRONG_PASSWORD) return 17;
+#endif
+    return result == VERIFY_ACCEPTED ? 0 : 1;
 }

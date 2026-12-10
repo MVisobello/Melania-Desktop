@@ -260,3 +260,6 @@ mod terminal_tagged_root_records;
 
 #[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
 mod terminal_installed_lock_protocol;
+
+#[cfg(all(feature="diagnostic-tagged-drm",target_os="linux",target_arch="x86_64",target_pointer_width="64"))]
+mod terminal_installed_pam_frame;

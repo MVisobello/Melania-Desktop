@@ -60,6 +60,10 @@ class PamVerifier(unittest.TestCase):
                         "-o", str(cls.module)], check=True)
         subprocess.run([*common, f'-DMELANIA_PAM_TEST_CONFDIR="{cls.root}"',
                         str(HERE / "pam-verifier.c"), *ldflags, "-o", str(cls.exe)], check=True)
+        cls.diagnostic = cls.root / "diagnostic-verifier"
+        subprocess.run([*common, f'-DMELANIA_PAM_TEST_CONFDIR="{cls.root}"',
+                        "-DMELANIA_PAM_DIAGNOSTIC_DISTINCT_REJECTION", str(HERE / "pam-verifier.c"),
+                        *ldflags, "-o", str(cls.diagnostic)], check=True)
         # Also compile the non-fixture variant; never invoke it on this host.
         subprocess.run([*common, str(HERE / "pam-verifier.c"), *ldflags,
                         "-o", str(cls.root / "uninstalled-verifier")], check=True)
@@ -72,8 +76,8 @@ class PamVerifier(unittest.TestCase):
             f"auth required {self.module} {auth}\n"
             f"account required {self.module} {account}\n", encoding="utf-8")
 
-    def verify(self, expected, wire, *args):
-        r = subprocess.run([self.exe, *args], input=wire, capture_output=True, timeout=10)
+    def verify(self, expected, wire, *args, executable=None):
+        r = subprocess.run([executable or self.exe, *args], input=wire, capture_output=True, timeout=10)
         self.assertEqual(r.returncode, expected)
         self.assertEqual((r.stdout, r.stderr), (b"", b""))
 
@@ -115,6 +119,17 @@ class PamVerifier(unittest.TestCase):
              "tests::real_pam_worker_with_private_fixture"],
             env=env, check=True, capture_output=True, text=True, timeout=15)
         self.assertIn("1 passed; 0 failed", result.stdout)
+
+    def test_diagnostic_proves_explicit_denial_only_after_real_pam_prompt(self):
+        self.verify(17, framed(b"incorrect"), executable=self.diagnostic)
+        self.verify(0, framed(TOKEN), executable=self.diagnostic)
+        for auth, account in (("no-prompt", ""), ("change-user", ""), ("", "deny")):
+            with self.subTest(auth=auth, account=account):
+                self.write_policy(auth=auth, account=account)
+                self.verify(1, framed(TOKEN), executable=self.diagnostic)
+        self.verify(1, b"", executable=self.diagnostic)
+        self.policy.unlink()
+        self.verify(1, framed(TOKEN), executable=self.diagnostic)
 
     def test_command_line_cannot_choose_identity(self):
         self.verify(1, framed(TOKEN), "fake-user")

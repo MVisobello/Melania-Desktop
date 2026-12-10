@@ -51,14 +51,25 @@ struct Pending<S> {
     scope: S,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
-    worker: JoinHandle<bool>,
+    worker: JoinHandle<WorkerResult>,
 }
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum WorkerResult { Fault, WrongPassword, Accepted }
 
 /// Deliberately non-cloneable and constructible only by the owning supervisor.
 pub struct ScopedReceipt<S> {
     supervisor: Arc<()>,
     scope: S,
     serial: u64,
+}
+
+pub enum DiagnosticAttemptStatus<S> {
+    Idle,
+    Waiting,
+    Fault,
+    WrongPassword,
+    Verified(ScopedReceipt<S>),
 }
 
 pub enum ScopedAttemptStatus<S> {
@@ -106,31 +117,52 @@ impl<S:Copy+Eq> ScopedAuthSupervisor<S> {
         let cancelled = cancel.clone();
         let worker = thread::Builder::new().name("melania-wake-auth".into())
             .spawn(move || {
-                (!require_installed || trusted_helper(&path)) &&
+                if require_installed && !trusted_helper(&path) {
+                    WorkerResult::Fault
+                } else {
                     run_worker(&path, password, deadline, &cancelled)
+                }
             })?;
         self.pending = Some(Pending { serial: self.serial, scope, deadline, cancel, worker });
         Ok(())
     }
 
     pub fn poll(&mut self, scope: S) -> ScopedAttemptStatus<S> {
-        let Some(attempt) = self.pending.as_ref() else { return ScopedAttemptStatus::Idle };
+        match self.poll_diagnostic(scope) {
+            DiagnosticAttemptStatus::Idle=>ScopedAttemptStatus::Idle,
+            DiagnosticAttemptStatus::Waiting=>ScopedAttemptStatus::Waiting,
+            DiagnosticAttemptStatus::WrongPassword|DiagnosticAttemptStatus::Fault=>ScopedAttemptStatus::Denied,
+            DiagnosticAttemptStatus::Verified(receipt)=>ScopedAttemptStatus::Verified(receipt),
+        }
+    }
+
+    /// Scoped evidence for the diagnostic only; it is not an unlock result.
+    /// A killed, stale, malformed or missing verifier cannot issue a wrong
+    /// password witness even if it happens to exit with that code later.
+    pub fn poll_diagnostic(&mut self, scope: S) -> DiagnosticAttemptStatus<S> {
+        let Some(attempt) = self.pending.as_ref() else { return DiagnosticAttemptStatus::Idle };
         if scope != attempt.scope || Instant::now() >= attempt.deadline {
             attempt.cancel.store(true, Ordering::Release);
         }
         if !attempt.worker.is_finished() {
-            return ScopedAttemptStatus::Waiting;
+            return DiagnosticAttemptStatus::Waiting;
         }
         let attempt = self.pending.take().expect("checked pending worker");
-        let success = attempt.worker.join().unwrap_or(false);
-        if !success || attempt.cancel.load(Ordering::Acquire) ||
+        let result=attempt.worker.join().unwrap_or(WorkerResult::Fault);
+        if attempt.cancel.load(Ordering::Acquire) ||
             scope != attempt.scope || Instant::now() >= attempt.deadline {
-            return ScopedAttemptStatus::Denied;
+            return DiagnosticAttemptStatus::Fault;
         }
-        self.issued = Some((scope, attempt.serial, attempt.deadline));
-        ScopedAttemptStatus::Verified(ScopedReceipt {
-            supervisor: self.owner.clone(), scope, serial: attempt.serial,
-        })
+        match result {
+            WorkerResult::WrongPassword=>DiagnosticAttemptStatus::WrongPassword,
+            WorkerResult::Fault=>DiagnosticAttemptStatus::Fault,
+            WorkerResult::Accepted=>{
+                self.issued = Some((scope, attempt.serial, attempt.deadline));
+                DiagnosticAttemptStatus::Verified(ScopedReceipt {
+                    supervisor: self.owner.clone(), scope, serial: attempt.serial,
+                })
+            }
+        }
     }
 
     // This only permits starting authenticated scene replay. Ordinary input
@@ -188,15 +220,15 @@ fn trusted_helper(path: &Path) -> bool {
     true
 }
 
-fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &AtomicBool) -> bool {
+fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &AtomicBool) -> WorkerResult {
     let expired = || cancel.load(Ordering::Acquire) || Instant::now() >= deadline;
-    if expired() { return false; }
-    let Ok((mut parent, child_socket)) = UnixStream::pair() else { return false };
+    if expired() { return WorkerResult::Fault; }
+    let Ok((mut parent, child_socket)) = UnixStream::pair() else { return WorkerResult::Fault };
     let child_fd: OwnedFd = child_socket.into();
     let mut command = Command::new(path);
     command.env_clear().current_dir("/")
         .stdin(Stdio::from(child_fd)).stdout(Stdio::null()).stderr(Stdio::null());
-    let Ok(mut child) = command.spawn() else { return false };
+    let Ok(mut child) = command.spawn() else { return WorkerResult::Fault };
     // Command still owns a duplicate child endpoint after spawn.
     drop(command);
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -208,7 +240,13 @@ fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &Atomi
     if delivered {
         while !expired() {
             match child.try_wait() {
-                Ok(Some(status)) => return status.success() && !expired(),
+                Ok(Some(status)) => return if expired() { WorkerResult::Fault } else {
+                    match status.code() {
+                        Some(0)=>WorkerResult::Accepted,
+                        Some(17)=>WorkerResult::WrongPassword,
+                        _=>WorkerResult::Fault,
+                    }
+                },
                 Ok(None) => thread::sleep(Duration::from_millis(5)),
                 Err(_) => break,
             }
@@ -217,7 +255,7 @@ fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &Atomi
     // This is the private worker thread, never the compositor reactor.
     let _ = child.kill();
     let _ = child.wait();
-    false
+    WorkerResult::Fault
 }
 
 #[cfg(test)]
@@ -248,6 +286,27 @@ mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn diagnostic_wrong_password_is_not_helper_fault_or_stale_receipt() {
+        for (code,wrong,stale) in [(17,true,false),(1,false,false),(17,false,true)] {
+            let fixture=Fixture::new(&format!("#!/bin/sh\ncat >/dev/null\nexit {code}\n"));
+            let mut auth=WakeAuthSupervisor::default();
+            fixture.start(&mut auth,scope(1),Duration::from_secs(2));
+            let until=Instant::now()+Duration::from_secs(2);
+            loop {
+                match auth.poll_diagnostic(scope(if stale {2} else {1})) {
+                    DiagnosticAttemptStatus::Waiting=>{
+                        assert!(Instant::now()<until);
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    DiagnosticAttemptStatus::WrongPassword=>{assert!(wrong);break;}
+                    DiagnosticAttemptStatus::Fault=>{assert!(!wrong);break;}
+                    _=>panic!("invalid diagnostic classification"),
+                }
+            }
+        }
     }
 
     fn scope(lock: u64) -> WakeScope {
