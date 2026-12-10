@@ -4,6 +4,15 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU ]] ||
   { echo 'Explicit disposable QEMU opt-in required' >&2; exit 78; }
+dual_refresh_inventory=0
+dual_refresh_edid=0
+dual_refresh_kernel_offers=0
+dual_refresh_exact_active=0
+dual_refresh_r0=0
+dual_refresh_r1_read_only=0
+dual_refresh_tagged=0
+dual_refresh_late_queue=0
+dual_refresh_active_selected=0
 case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
   direct)
     guest_arg=--direct-gpu-only
@@ -178,6 +187,86 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true
     focused=$proof ;;
+  dual-refresh-kernel-offers)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-exact-dmt-startup)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    dual_refresh_exact_active=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-right-rate-test-only)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    dual_refresh_exact_active=1
+    dual_refresh_r0=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-right-rate-r1-read-only)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    dual_refresh_exact_active=1
+    dual_refresh_r0=1
+    dual_refresh_r1_read_only=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-right-rate-active-selected)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    dual_refresh_exact_active=1
+    dual_refresh_r0=1
+    dual_refresh_r1_read_only=1
+    dual_refresh_active_selected=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-right-rate-late-queue)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    dual_refresh_exact_active=1
+    dual_refresh_r0=1
+    dual_refresh_r1_read_only=1
+    dual_refresh_late_queue=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-right-rate-tagged)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_kernel_offers=1
+    dual_refresh_exact_active=1
+    dual_refresh_r0=1
+    dual_refresh_r1_read_only=1
+    dual_refresh_tagged=1
+    proof=MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true
+    focused=MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true ;;
+  dual-refresh-edid-inventory)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    dual_refresh_edid=1
+    proof=MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true
+    focused=MELANIA_QEMU_DUAL_REFRESH_INVENTORY_COMPLETE=true ;;
+  dual-refresh-inventory)
+    guest_arg=--dual-output-only
+    vm_timeout=1200
+    dual_refresh_inventory=1
+    proof=MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true
+    focused=MELANIA_QEMU_DUAL_REFRESH_INVENTORY_COMPLETE=true ;;
   dual-output)
     guest_arg=--dual-output-only
     # Host budget includes cloud provisioning, three separate preview
@@ -217,6 +306,34 @@ native="$root/target/debug/melania-native"
 client="$root/target/debug/qemu-continuous-client"
 [[ -x "$native" && -x "$client" ]] || { echo 'Build real native server/client first' >&2; exit 78; }
 payload=("melania-native=$native" "melania-continuous-client=$client")
+dual_refresh_gate=''
+if [[ "$dual_refresh_inventory" == 1 ]]; then
+  payload+=("qemu-native-refresh-probe.py=$root/scripts/qemu-native-refresh-probe.py")
+  dual_refresh_gate='MELANIA_QEMU_DUAL_REFRESH_INVENTORY=YES_DISPOSABLE_QEMU '
+  if [[ "$dual_refresh_edid" == 1 ]]; then
+    dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_EDID=YES_DISPOSABLE_QEMU '
+  elif [[ "$dual_refresh_kernel_offers" == 1 ]]; then
+    dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS=YES_DISPOSABLE_QEMU '
+    if [[ "$dual_refresh_exact_active" == 1 ]]; then
+      dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE=YES_DISPOSABLE_QEMU '
+      if [[ "$dual_refresh_r0" == 1 ]]; then
+        dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_R0=YES_DISPOSABLE_QEMU '
+        if [[ "$dual_refresh_r1_read_only" == 1 ]]; then
+          dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY=YES_DISPOSABLE_QEMU '
+          if [[ "$dual_refresh_active_selected" == 1 ]]; then
+            dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_ACTIVE_SELECTED=YES_DISPOSABLE_QEMU '
+          fi
+          if [[ "$dual_refresh_late_queue" == 1 ]]; then
+            dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE=YES_DISPOSABLE_QEMU '
+          fi
+          if [[ "$dual_refresh_tagged" == 1 ]]; then
+            dual_refresh_gate+='MELANIA_QEMU_DUAL_REFRESH_TAGGED=YES_DISPOSABLE_QEMU '
+          fi
+        fi
+      fi
+    fi
+  fi
+fi
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
@@ -258,7 +375,8 @@ report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-direct-gpu}"
 mkdir -p "$report"
 report="$(realpath "$report")"
 work="$(mktemp -d -t melania-direct-gpu-XXXXXXXX)"
-trap 'rm -rf "$work"' EXIT
+edid_bus_pid=''
+trap 'if [[ -n "$edid_bus_pid" ]]; then kill -TERM "$edid_bus_pid" 2>/dev/null || true; wait "$edid_bus_pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
 cd "$work"
 base=https://cloud-images.ubuntu.com/noble/current
 image=noble-server-cloudimg-amd64.img
@@ -266,6 +384,9 @@ curl --fail --location --retry 3 --connect-timeout 25 --max-time 420 -o "$image"
 curl --fail --location --retry 3 --connect-timeout 25 --max-time 60 -o SHA256SUMS "$base/SHA256SUMS"
 grep -E "[[:space:]\\*]${image//./\\.}$" SHA256SUMS > verify.sha256
 sha256sum -c verify.sha256
+if [[ "$dual_refresh_inventory" == 1 ]]; then
+  cp -- verify.sha256 "$report/base-image.sha256"
+fi
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$image" overlay.qcow2
 # Only the disposable guest overlay grows, not the verified base image.
 qemu-img resize -q overlay.qcow2 +4G
@@ -304,13 +425,39 @@ write_files:
     encoding: b64
     content: $apt_encoded
 runcmd:
-  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${strict_command}${phase_marker}${gdb_gate}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
+  - [ bash, -c, 'modprobe virtio_gpu 2>/dev/null || true; ${strict_command}${phase_marker}${gdb_gate}${dual_refresh_gate:-}bash /usr/local/sbin/melania-qemu-native-guest.sh $guest_arg > /dev/ttyS0 2>&1; code=\$?; echo "MELANIA_QEMU_NATIVE_GUEST_EXIT=\$code" > /dev/ttyS0; sync; poweroff -f' ]
 EOF
 cloud-localds seed.iso user-data meta-data
 serial="$report/serial.log"
 : > "$serial"
 drag_pid=''
 observer_log="$report/qmp-retained-drag.log"
+display_backend=none
+if [[ "$dual_refresh_edid" == 1 || "$dual_refresh_kernel_offers" == 1 ]]; then
+  command -v dbus-daemon >/dev/null && command -v gdbus >/dev/null || exit 78
+  qemu-system-x86_64 -display help | grep -Eq '^[[:space:]]*dbus[[:space:]]*$' ||
+    { echo 'Stock host QEMU has no D-Bus display module' >&2; exit 78; }
+  mkdir -m 0700 "$work/edid-bus"
+  edid_socket="$work/edid-bus/control"
+  dbus-daemon --session --nofork --address="unix:path=$edid_socket" > "$report/edid-bus.log" 2>&1 &
+  edid_bus_pid=$!
+  for _ in $(seq 1 50); do
+    [[ -S "$edid_socket" ]] && break
+    kill -0 "$edid_bus_pid" 2>/dev/null || break
+    sleep .05
+  done
+  [[ -S "$edid_socket" ]] || { echo 'Private EDID session bus did not start' >&2; exit 1; }
+  display_backend="dbus,addr=unix:path=$edid_socket"
+  observer_log="$report/edid-host-console.log"
+  edid_cleanup=()
+  if [[ "$dual_refresh_tagged" == 1 || "$dual_refresh_active_selected" == 1 ]]; then
+    edid_cleanup+=(--terminal-disposable-on-failure)
+  fi
+  MELANIA_QEMU_VIRTUAL_EDID_HOST=YES_DISPOSABLE_QEMU \
+    python3 "$root/scripts/qemu-native-dual-edid-host.py" --private-socket "$edid_socket" \
+      --serial "$serial" --before "$observer_timeout" "${edid_cleanup[@]}" > "$observer_log" 2>&1 &
+  drag_pid=$!
+fi
 if [[ "$guest_arg" == --retained-gpu-only ]]; then
   python3 "$root/scripts/inject-qemu-retained-gpu-drag.py" --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
@@ -336,7 +483,7 @@ elif [[ "$guest_arg" == --direct-shm-fractional ]]; then
   python3 "$root/scripts/inject-qemu-fractional-pointer.py" \
     --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" > "$observer_log" 2>&1 &
   drag_pid=$!
-elif [[ "$guest_arg" == --dual-output-only ]]; then
+elif [[ "$guest_arg" == --dual-output-only && "$dual_refresh_inventory" == 0 ]]; then
   observer_log="$report/qmp-native-multihead-pointer.log"
   python3 "$root/scripts/inject-qemu-native-multihead-pointer.py" \
     --serial "$serial" --qmp "$work/melania-qmp.sock" --timeout "$observer_timeout" > "$observer_log" 2>&1 &
@@ -368,7 +515,7 @@ set +e
 "${qemu_bound[@]}" \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
+  -display "$display_backend" "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/melania-qmp.sock,server=on,wait=off" \
   -device qemu-xhci,id=melania-usb \
   -device usb-kbd,bus=melania-usb.0 -device usb-tablet,bus=melania-usb.0 \
@@ -390,7 +537,7 @@ if [[ -n "$drag_pid" ]]; then
 fi
 set -e
 if [[ "$drag_status" != 0 ]]; then cat "$observer_log" "$serial"; exit 1; fi
-if [[ "$guest_arg" == --dual-output-only ]]; then
+if [[ "$guest_arg" == --dual-output-only && "$dual_refresh_inventory" == 0 ]]; then
   grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_QMP_NO_CLICK_PASS=true' "$observer_log"
 fi
 cat "$serial"
@@ -407,7 +554,69 @@ for marker in 'MELANIA_QEMU_NATIVE_GUEST_EXIT=0' "$proof" "$focused"; do
     exit 1
   fi
 done
-if [[ "$guest_arg" == --dual-output-only ]]; then
+if [[ "$dual_refresh_kernel_offers" == 1 ]]; then
+  oracle_flag=--kernel-offers-serial
+  if [[ "$dual_refresh_exact_active" == 1 ]]; then oracle_flag=--kernel-offers-active-serial; fi
+  if [[ "$dual_refresh_r0" == 1 ]]; then oracle_flag=--kernel-offers-r0-serial; fi
+  if [[ "$dual_refresh_r1_read_only" == 1 ]]; then oracle_flag=--kernel-offers-r1-read-only-serial; fi
+  if [[ "$dual_refresh_tagged" == 1 ]]; then oracle_flag=--kernel-offers-tagged-serial; fi
+  python3 "$root/scripts/qemu-native-refresh-probe.py" "$oracle_flag" "$normalized"
+  if [[ "$dual_refresh_late_queue" == 1 ]]; then
+    python3 "$root/scripts/qemu-native-refresh-probe.py" --kernel-offers-late-queue-serial "$normalized"
+  fi
+  if [[ "$dual_refresh_active_selected" == 1 ]]; then
+    python3 "$root/scripts/qemu-native-refresh-probe.py" --kernel-offers-active-selected-serial "$normalized"
+  fi
+  grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_REQUEST_ACK=true' "$observer_log"
+  grep -Fxq 'MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true' "$observer_log"
+elif [[ "$dual_refresh_inventory" == 1 ]]; then
+  python3 - "$normalized" "$dual_refresh_edid" <<'PY_DUAL_INVENTORY'
+import json
+from pathlib import Path
+import sys
+lines=Path(sys.argv[1]).read_text().splitlines()
+prefix="MELANIA_QEMU_NATIVE_DUAL_REFRESH_CAPABILITY="
+records=[(i,json.loads(line[len(prefix):])) for i,line in enumerate(lines) if line.startswith(prefix)]
+start="MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true"
+done="MELANIA_QEMU_DUAL_REFRESH_INVENTORY_COMPLETE=true"
+end="MELANIA_QEMU_NATIVE_GUEST_EXIT=0"
+if len(records)!=1 or any(lines.count(marker)!=1 for marker in (start,done,end)):
+    raise SystemExit("missing unique dual refresh inventory or cleanup receipt")
+index, report=records[0]
+if not lines.index(start)<index<lines.index(done)<lines.index(end):
+    raise SystemExit("invalid dual refresh inventory receipt ordering")
+right=report["right"]["rows"]
+left=report["left"]
+rows=right["offered"]
+active_right=(60004,74993) if sys.argv[2]=="1" else (60004,)
+if left["refresh_millihz"]!=74994 or report["right"]["refresh_millihz"] not in active_right:
+    raise SystemExit("known active dual-head timings were not observed")
+result="eligible_exact_pair" if "74993" in rows else "absent_exact_pair"
+if (right["result"]!=result or len(rows.get("60004",[]))!=1 or
+        (result=="eligible_exact_pair" and len(rows["74993"])!=1)):
+    raise SystemExit("invalid dual exact-rate classification")
+if sys.argv[2]=="1" and (result!="eligible_exact_pair" or
+        sum(line.startswith("MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256=") for line in lines)!=1 or
+        lines.count("MELANIA_QEMU_VIRTUAL_EDID_STOCK_RESTORED=true")!=1):
+    raise SystemExit("right factory EDID request alone does not establish exact offered pair and reset")
+if sys.argv[2]=="1":
+    phases=("BEFORE","AFTER","REOPENED")
+    samples=[]
+    for phase in phases:
+        key=f"MELANIA_QEMU_VIRTUAL_EDID_{phase}_OWNERSHIP="
+        matches=[(i,line[len(key):]) for i,line in enumerate(lines) if line.startswith(key)]
+        if len(matches)!=1:
+            raise SystemExit("missing unique pre-worker right ownership fence")
+        samples.append(matches[0])
+    event="MELANIA_QEMU_VIRTUAL_EDID_PINNED_CARD_RAW_HOTPLUG=true"
+    raw_edid=[i for i,line in enumerate(lines) if line.startswith("MELANIA_QEMU_VIRTUAL_EDID_RIGHT_RAW_SHA256=")]
+    if len({s[1] for s in samples})!=1 or lines.count(event)!=1 or len(raw_edid)!=1 or not (
+            samples[0][0]<lines.index(event)<samples[1][0]<samples[2][0]<raw_edid[0]<index):
+        raise SystemExit("left route and right pre-worker ownership fence not established")
+print("MELANIA_QEMU_DUAL_REFRESH_INVENTORY_RESULT="+result)
+PY_DUAL_INVENTORY
+fi
+if [[ "$guest_arg" == --dual-output-only && "$dual_refresh_inventory" == 0 ]]; then
   for angle in 90 270; do
     grep -Fxq "MELANIA_QEMU_XDG_SHM_MULTIHEAD_RIGHT_PORTRAIT_${angle}_VISIBLE_PASS=true" "$normalized"
   done

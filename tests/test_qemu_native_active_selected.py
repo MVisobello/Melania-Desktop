@@ -1,0 +1,150 @@
+"""Exact retained selected-rate evidence/cage contracts, no virtual hardware mock pass."""
+import copy
+import json
+import os
+from pathlib import Path
+import unittest
+from unittest import mock
+
+from test_qemu_native_dual_edid import guest,host
+
+
+class ActiveSelectedEvidence(unittest.TestCase):
+    def records(self):
+        left=dict(connector=36,crtc=35,encoder=37,framebuffer=52,refresh_millihz=74994,rows={})
+        right=dict(connector=43,crtc=42,encoder=44,framebuffer=54,refresh_millihz=74993,
+            rows={"result":"eligible_exact_pair","offered":{key:[val] for key,val in guest.EXPECTED_FULL_RIGHT.items()}})
+        changed=dict(device=57856,left=left,right=right)
+        original=copy.deepcopy(changed)
+        original["right"]["refresh_millihz"]=60004
+        old=(1090<<32)|1
+        reverse=old+1
+        return [
+            "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_74993="+json.dumps(changed),
+            "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_60004="+json.dumps(original),
+            f"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=candidate right:43:42:54 left:36:35:52 cookie:{old}",
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_POLICY_EXPIRED_MS=50007",
+            f"MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=restored right:43:42:54 left:36:35:52 cookie:{reverse}",
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=true",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=3 generation=3 connector=43 crtc=42 fb=53",
+            "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=3 generation=3",
+            "MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true",
+            f"MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE cookie={old} mode=1024x768 refresh_millihz=74993 right_proxy=7 right_surface=12",
+            f"MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE cookie={reverse} mode=1024x768 refresh_millihz=60004 right_proxy=7 right_surface=12",
+            "MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=surface:12 output:7",
+            "MELANIA_QEMU_ACTIVE_SELECTED_CLIENT_EXIT_AFTER_CONSOLE=true",
+            "MELANIA_QEMU_KERNEL_OFFERS_AFTER_WORKER={}",
+        ]
+
+    def test_exact_active_receipts(self):
+        guest.validate_active_selected_serial(self.records())
+
+    def test_refuses_early_reverse_stale_cookie_left_drift_wrong_peer_or_kms_head(self):
+        for index,change in [
+            (3,lambda line:line.replace("50007","49999")),
+            (4,lambda line:line[:-1]+"1"),
+            (1,lambda line:line.replace('"framebuffer": 52','"framebuffer": 61')),
+            (10,lambda line:line.replace("right_proxy=7","right_proxy=8")),
+            (6,lambda line:line.replace("connector=43","connector=36")),
+        ]:
+            with self.subTest(index=index),self.assertRaises(ValueError):
+                rows=self.records()
+                rows[index]=change(rows[index])
+                guest.validate_active_selected_serial(rows)
+        with self.assertRaises(ValueError):
+            guest.validate_active_selected_serial(self.records()+
+                ["MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=true"])
+
+    def test_candidate_sampler_requires_isolated_explicit_scope(self):
+        with mock.patch.dict(os.environ,{guest.DUAL_OPT_IN:"YES_DISPOSABLE_QEMU"},clear=True),              mock.patch.object(guest,"guest_connector") as query:
+            with self.assertRaisesRegex(ValueError,"explicit selected-retained"):
+                guest.scan_dual(exact_active=True,active_rate=74993)
+            query.assert_not_called()
+
+    def test_terminal_observer_does_not_send_reset(self):
+        runner=(Path(__file__).resolve().parents[1]/"scripts/run-qemu-direct-gpu-focused.sh").read_text()
+        self.assertIn('if [[ "$dual_refresh_tagged" == 1 || "$dual_refresh_active_selected" == 1 ]]; then',runner)
+        with mock.patch.object(host,"set_right") as write,              mock.patch.object(host,"wait_serial",side_effect=ValueError("terminal code 74")):
+            with self.assertRaisesRegex(ValueError,"terminal code 74"):
+                host.request_then_restore("bus","right","serial",terminal_disposable=True)
+            write.assert_called_once_with("bus","right",1024,768)
+
+
+class ActiveSelectedGuestClose(unittest.TestCase):
+    def exercise(self,active,pid,wait_status=0):
+        """Execute the actual post-handoff Bash decision, no display IO."""
+        from subprocess import run
+        root=Path(__file__).resolve().parents[1]
+        script=(root/"scripts/melania-qemu-native-guest.sh").read_text()
+        start=script.index('    if [[ "$active_selected" == YES_DISPOSABLE_QEMU ]]; then\n      # The active branch above')
+        end=script.index("    if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_SELECTION|",start)
+        preamble="""
+active_selected=$1
+server_pid=$2
+wait_status=$3
+kill(){ printf 'kill=<%s>\n' "$2"; [[ -n "$2" ]]; }
+wait(){ printf 'wait=<%s>\n' "$1"; return "$wait_status"; }
+fatal(){ printf 'fatal=%s\n' "$1"; exit 1; }
+"""
+        end_check='\n[[ -z "$server_pid" ]] || fatal "pid_not_retired"\nprintf "continue_to_independent_readback\\n"'
+        return run(["bash","-eu","-c",preamble+script[start:end]+end_check,"probe",
+                    active,pid,str(wait_status)],capture_output=True,text=True)
+
+    def test_completed_active_shutdown_does_not_signal_or_wait_twice(self):
+        completed=self.exercise("YES_DISPOSABLE_QEMU","")
+        self.assertEqual(completed.returncode,0,completed.stderr)
+        self.assertEqual(completed.stdout,"continue_to_independent_readback\n")
+        not_retired=self.exercise("YES_DISPOSABLE_QEMU","6348")
+        self.assertEqual(not_retired.returncode,1)
+        self.assertEqual(not_retired.stdout,"fatal=active_selected_server_not_retired_once\n")
+
+    def test_nonactive_still_requires_exact_real_signal_and_successful_wait(self):
+        live=self.exercise("","6348")
+        self.assertEqual(live.returncode,0)
+        self.assertEqual(live.stdout,"kill=<6348>\nwait=<6348>\ncontinue_to_independent_readback\n")
+        for pid,status in (("",0),("6348",74)):
+            with self.subTest(pid=pid,status=status):
+                failed=self.exercise("",pid,status)
+                self.assertEqual(failed.returncode,1)
+                self.assertIn("fatal=dual_refresh_inventory_worker_restore_failed",failed.stdout)
+                self.assertNotIn("continue_to_independent_readback",failed.stdout)
+
+
+class ActiveSelectedCapturePublication(unittest.TestCase):
+    def test_receipt_is_not_visible_until_readback_and_complete_write(self):
+        from subprocess import run
+        from tempfile import TemporaryDirectory
+        root=Path(__file__).resolve().parents[1]
+        script=(root/"scripts/melania-qemu-native-guest.sh").read_text()
+        start=script.index("      capture_active_selected 60004\n")
+        end=script.index("      wait_active_selected",start)
+        preamble=r"""
+dir=$1
+readback_expected=$2
+capture_gate="$dir/active-selected-captured"
+capture_active_selected(){
+    [[ "$1" == 60004 && ! -e "$capture_gate" ]] || exit 9
+    [[ "$readback_expected" == no ]] && exit 9
+    printf 'observed\n' >"$dir/readback"
+}
+fatal(){ exit 8; }
+mv(){
+    [[ -s "$dir/readback" && ! -e "$capture_gate" && "$1" == -T && "$2" == -- ]] || return 7
+    [[ "$4" == "$capture_gate" && "$3" == "$dir/"* ]] || return 7
+    cmp -s "$3" <(printf 'restored-observed\n') || return 7
+    command mv "$@"
+}
+"""
+        snippet=script[start:end]
+        for readback in ("no","yes"):
+            with self.subTest(readback=readback),TemporaryDirectory() as d:
+                result=run(["bash","-eu","-c",preamble+"\npublish(){\n"+snippet+
+                    "\n}\npublish","probe",d,readback],capture_output=True,text=True)
+                final=Path(d)/"active-selected-captured"
+                if readback=="no":
+                    self.assertEqual(result.returncode,9,result.stderr)
+                    self.assertFalse(final.exists())
+                else:
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertEqual(final.read_bytes(),b"restored-observed\n")
+                    self.assertFalse(list(Path(d).glob(".active-selected-captured.*")))

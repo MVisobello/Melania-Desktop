@@ -2029,6 +2029,10 @@ run_gtk_display_probe() (
 )
 
 run_native_xdg_multihead_shm_probe() (
+  local inventory="${12:-no}"
+  if [[ "$inventory" != no && "$inventory" != YES_DISPOSABLE_QEMU ]]; then
+    fatal 'invalid_explicit_dual_refresh_inventory_scope'
+  fi
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
   local rotated="${7:-no}" rotation_degrees=0
@@ -2100,6 +2104,45 @@ run_native_xdg_multihead_shm_probe() (
     fatal 'unknown_display_selection_fixture_head'
   fi
   local -a server_environment=() client_environment=()
+  local active_selected="${MELANIA_QEMU_DUAL_REFRESH_ACTIVE_SELECTED:-}"
+  if [[ -n "$active_selected" ]]; then
+    [[ "$active_selected" == YES_DISPOSABLE_QEMU && "$inventory" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" == YES_DISPOSABLE_QEMU &&
+       -z "${MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE:-}" && -z "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" ]] ||
+      fatal 'invalid_explicit_active_selected_scope'
+    server_environment+=(MELANIA_NATIVE_QEMU_ACTIVE_RETAINED_RATE=YES_DISPOSABLE_QEMU)
+  fi
+  local late_queue="${MELANIA_QEMU_DUAL_REFRESH_LATE_QUEUE:-}"
+  if [[ -n "$late_queue" ]]; then
+    [[ "$late_queue" == YES_DISPOSABLE_QEMU && "$inventory" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" == YES_DISPOSABLE_QEMU &&
+       "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU &&
+       -z "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" ]] || fatal 'invalid_explicit_late_queue_scope'
+    server_environment+=(MELANIA_NATIVE_QEMU_LATE_QUEUE_READ_ONLY=YES_DISPOSABLE_QEMU)
+  fi
+  if [[ "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "$inventory" == YES_DISPOSABLE_QEMU && "${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}" == YES_DISPOSABLE_QEMU ]] ||
+      fatal 'exact_right_startup_requires_kernel_offers_inventory'
+    server_environment+=(MELANIA_NATIVE_QEMU_EXACT_RIGHT_DMT_BOOT=YES_DISPOSABLE_QEMU)
+    case "${MELANIA_QEMU_DUAL_REFRESH_R0:-}" in
+      YES_DISPOSABLE_QEMU)
+        server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=YES_DISPOSABLE_QEMU)
+        case "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" in
+          YES_DISPOSABLE_QEMU)
+            server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=YES_DISPOSABLE_QEMU)
+            case "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" in
+              YES_DISPOSABLE_QEMU) server_environment+=(MELANIA_NATIVE_QEMU_RIGHT_RATE_TAGGED=YES_DISPOSABLE_QEMU) ;;
+              '') ;;
+              *) fatal 'invalid_explicit_tagged_rate_scope' ;;
+            esac ;;
+          '') ;;
+          *) fatal 'invalid_explicit_R1_read_only_scope' ;;
+        esac ;;
+      '') ;;
+      *) fatal 'invalid_explicit_right_rate_test_only_scope' ;;
+    esac
+  fi
   if [[ "$unplug" == YES_DISPOSABLE_QEMU ]]; then
     server_environment+=(MELANIA_NATIVE_QEMU_PREVIEW_LOSS_REAL_DETACH=YES_DISPOSABLE_QEMU)
     if [[ "$survivor" == YES_DISPOSABLE_QEMU ]]; then
@@ -2197,7 +2240,7 @@ run_native_xdg_multihead_shm_probe() (
     server_environment+=(MELANIA_NATIVE_XDG_SHM_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
     client_environment+=(MELANIA_QEMU_EXPECT_BOUND_ABSOLUTE=YES_DISPOSABLE_QEMU)
   fi
-  if [[ "$mixed" == 0 || "$half_settlement" != no || "$survivor" == YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$inventory" == no && ( "$mixed" == 0 || "$half_settlement" != no || "$survivor" == YES_DISPOSABLE_QEMU ) ]]; then
     server_environment+=(MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT=YES_DISPOSABLE_QEMU
       MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP=YES_DISPOSABLE_QEMU)
     if [[ "$idle" != YES_DISPOSABLE_QEMU ]]; then
@@ -2258,6 +2301,153 @@ run_native_xdg_multihead_shm_probe() (
     sleep .05
   done
   [[ -n "$socket" ]] || fatal 'native_xdg_multihead_wayland_socket_missing'
+  if [[ "$inventory" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "$#" == 12 && "$mixed" == 0 && "$manual" == 0 && "$driver" == ipc &&
+       "$idle" == no && "$black_boot" == no && "$bound_absolute" == no && "$unplug" == no &&
+       "$rotated" == no && "$portrait" == no && "$late" == no && "$side" == primary ]] ||
+      fatal 'dual_refresh_inventory_disallows_other_scenarios'
+    [[ "$(grep -Fxc 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=2 verified=2' "$dir/server.log")" == 1 ]] ||
+      fatal 'dual_refresh_inventory_missing_two_kernel_fronts'
+    if [[ "${MELANIA_QEMU_DUAL_REFRESH_R0:-}" == YES_DISPOSABLE_QEMU ]]; then
+      [[ "$(grep -c '^MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=' "$dir/server.log")" == 1 ]] ||
+        fatal 'dual_refresh_R0_required_before_ready'
+      if [[ "${MELANIA_QEMU_DUAL_REFRESH_R1_READ_ONLY:-}" == YES_DISPOSABLE_QEMU ]]; then
+        [[ "$(grep -c '^MELANIA_NATIVE_QEMU_RIGHT_RATE_R1_READ_ONLY=' "$dir/server.log")" == 1 ]] ||
+          fatal 'dual_refresh_R1_required_before_ready'
+        if [[ "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" == YES_DISPOSABLE_QEMU ]]; then
+          [[ "$(grep -c '^MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=' "$dir/server.log")" == 2 ]] ||
+            fatal 'tagged_rate_candidate_and_restore_missing_before_ready'
+        fi
+      fi
+    fi
+    report 'MELANIA_QEMU_DUAL_REFRESH_TWO_FRONT_SAMPLE_START=true'
+    local inspect_mode=--dual-secondary-capability
+    if [[ "${MELANIA_QEMU_DUAL_REFRESH_EDID:-}" == YES_DISPOSABLE_QEMU ]]; then
+      inspect_mode=--dual-secondary-edid-capability
+    elif [[ "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" == YES_DISPOSABLE_QEMU ]]; then
+      inspect_mode=--dual-secondary-exact-active
+    fi
+    MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+      MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
+      python3 /mnt/melania-native/qemu-native-refresh-probe.py "$inspect_mode" ||
+        fatal 'dual_refresh_inventory_observer_failed'
+    if [[ "$active_selected" == YES_DISPOSABLE_QEMU ]]; then
+      [[ "$(grep -Fxc 'MELANIA_NATIVE_QEMU_ROTATION_SPARE=Normal scale120=180 samples=4' "$dir/server.log")" == 1 ]] &&
+        [[ "$(grep -c '^MELANIA_NATIVE_QEMU_ROTATION_SPARE=' "$dir/server.log")" == 1 ]] ||
+        fatal 'active_selected_normal_spare_scope_missing'
+      local capture_gate="$dir/active-selected-captured"
+      MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+      MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
+      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
+      MELANIA_QEMU_ACTIVE_SELECTED_RATE_WIRE=YES_DISPOSABLE_QEMU \
+      MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE_GATE="$capture_gate" \
+        timeout --signal=TERM --kill-after=2s 82s "$client" > "$dir/client.log" 2>&1 &
+      client_pid=$!
+      wait_active_selected() {
+        local file="$1" marker="$2" seconds="$3"
+        local until=$((SECONDS + seconds)) status
+        while ((SECONDS < until)); do
+          if grep -Eq "$marker" "$file"; then return 0; fi
+          if ! kill -0 "$server_pid" 2>/dev/null; then
+            status=0
+            wait "$server_pid" || status=$?
+            server_pid=''
+            if [[ "$status" == 74 ]]; then
+              report 'MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=true'
+              exit 74
+            fi
+            fatal "active_selected_server_exited_before_required_marker_status_$status"
+          fi
+          kill -0 "$client_pid" 2>/dev/null || fatal 'active_selected_original_client_exited'
+          sleep .05
+        done
+        fatal "active_selected_missing_$file marker=$marker"
+      }
+      capture_active_selected() {
+        local rate="$1" raw
+        raw="$(MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+          MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU \
+          MELANIA_QEMU_ACTIVE_SELECTED_RATE_CAPTURE=YES_DISPOSABLE_QEMU timeout 5s \
+          python3 /mnt/melania-native/qemu-native-refresh-probe.py --dual-secondary-active-rate "$rate")" ||
+          fatal "active_selected_independent_readback_missing_$rate"
+        report "MELANIA_QEMU_ACTIVE_SELECTED_CAPTURE_$rate=$raw"
+      }
+      wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=74993 ' 18
+      capture_active_selected 74993
+      wait_active_selected "$dir/server.log" '^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_RETURNED_ORIGINALS=true$' 61
+      wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_ORIGINAL_WL_OUTPUT_DONE .* refresh_millihz=60004 ' 3
+      capture_active_selected 60004
+      # Publish the receipt as one directory entry, after its complete bytes
+      # are visible. The client must never observe the file mid-write.
+      local capture_stage
+      capture_stage="$(mktemp "$dir/.active-selected-captured.XXXXXX")" ||
+        fatal 'active_selected_capture_receipt_stage_failed'
+      printf 'restored-observed\n' >"$capture_stage" &&
+        mv -T -- "$capture_stage" "$capture_gate" ||
+        fatal 'active_selected_capture_receipt_publish_failed'
+      wait_active_selected "$dir/client.log" '^MELANIA_QEMU_ACTIVE_SELECTED_FRESH_RIGHT=' 8
+      kill -0 "$client_pid" || fatal 'active_selected_client_not_alive_at_close'
+      kill -TERM "$server_pid" || fatal 'active_selected_failed_to_request_console_close'
+      local status=0
+      wait "$server_pid" || status=$?
+      server_pid=''
+      if [[ "$status" == 74 ]]; then
+        report 'MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=true'
+        exit 74
+      fi
+      [[ "$status" == 0 ]] &&
+        grep -Fqx 'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' "$dir/server.log" &&
+        grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
+        ! grep -Eq '^MELANIA_NATIVE_(CONTINUOUS_FRAME_SUBMITTED=4|WINDOW_REMOVED=|PERSISTENT_KMS_DRAIN_PENDING=)' "$dir/server.log" ||
+        fatal 'active_selected_console_shutdown_did_not_preserve_both_original_roles'
+      printf 'console-restored\n' >"$capture_gate.shutdown-ok"
+      wait "$client_pid" || fatal 'active_selected_original_client_close_failed'
+      client_pid=''
+      grep -Fqx 'MELANIA_QEMU_ACTIVE_SELECTED_CLIENT_EXIT_AFTER_CONSOLE=true' "$dir/client.log" ||
+        fatal 'active_selected_actual_client_exit_order_missing'
+    elif [[ "$late_queue" == YES_DISPOSABLE_QEMU ]]; then
+      local late_gate="$dir/late-queue-sampled"
+      MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+      MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
+      MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU WAYLAND_DISPLAY="$socket" \
+      MELANIA_QEMU_LATE_QUEUE_CLIENT_GATE="$late_gate" \
+        timeout --signal=TERM --kill-after=2s 16s "$client" > "$dir/client.log" 2>&1 &
+      client_pid=$!
+      for _ in $(seq 1 200); do
+        if grep -Fqx 'MELANIA_NATIVE_QEMU_LATE_QUEUE_BRIDGE_READ_ONLY_RETURNED=true' "$dir/server.log" &&
+           grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_HELD=' "$dir/client.log"; then break; fi
+        kill -0 "$client_pid" && kill -0 "$server_pid" || fatal 'late_queue_original_client_or_bridge_died'
+        sleep .03
+      done
+      grep -Fqx 'MELANIA_NATIVE_QEMU_LATE_QUEUE_BRIDGE_READ_ONLY_RETURNED=true' "$dir/server.log" ||
+        fatal 'late_queue_worker_return_missing'
+      grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_HELD=' "$dir/client.log" ||
+        fatal 'late_queue_client_hold_missing'
+      local late_sample
+      late_sample="$(MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+        MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
+        python3 /mnt/melania-native/qemu-native-refresh-probe.py --dual-secondary-exact-active)" ||
+        fatal 'late_queue_independent_retained_fronts_missing'
+      report "MELANIA_QEMU_LATE_QUEUE_ACTIVE=${late_sample#*=}"
+      printf 'verified\n' >"$late_gate"
+      wait "$client_pid" || fatal 'late_queue_original_client_return_failed'
+      client_pid=''
+      grep -q '^MELANIA_QEMU_LATE_QUEUE_CLIENT_RETURNED=' "$dir/client.log" ||
+        fatal 'late_queue_original_client_return_missing'
+    fi
+    if [[ "$active_selected" == YES_DISPOSABLE_QEMU ]]; then
+      # The active branch above already consumed the real successful
+      # server wait, verified KMS restoration and then closed the client.
+      [[ -z "$server_pid" ]] || fatal 'active_selected_server_not_retired_once'
+    else
+      kill -TERM "$server_pid" && wait "$server_pid" || fatal 'dual_refresh_inventory_worker_restore_failed'
+      server_pid=''
+    fi
+    if grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_(MODE_SELECTION|LIVE_MODE_REQUEST_ACCEPTED|LIVE_MODE_CANDIDATE_CRTCS)' "$dir/server.log"; then
+      fatal 'dual_refresh_inventory_must_not_submit_a_display_choice'
+    fi
+    return 0
+  fi
   if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
     awk '
       /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+ generation=1$/ {
@@ -3049,11 +3239,132 @@ run_dual_output_probe() (
       "$(cat "$second/enabled")" == disabled ]] ||
     fatal 'dual_output_guest_expected_one_head_baseline_missing'
   log="$(mktemp -t melania-dual-output-XXXXXX)"
-  trap 'if ((restored==0)); then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
-  printf '%s\n' on > "$second/status" || fatal 'dual_output_virtual_connect_failed'
-  [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
-      "$(cat "$second/enabled")" == disabled ]] ||
-    fatal 'dual_output_guest_connected_inactive_baseline_missing'
+  trap 'if ((restored==0)) && [[ "${MELANIA_QEMU_DUAL_REFRESH_TAGGED:-}" != YES_DISPOSABLE_QEMU &&
+        "${MELANIA_QEMU_DUAL_REFRESH_ACTIVE_SELECTED:-}" != YES_DISPOSABLE_QEMU ]]; then printf "%s\n" detect > "$second/status" || true; fi; rm -f "$log"' EXIT
+  local edid="${MELANIA_QEMU_DUAL_REFRESH_EDID:-}"
+  local offers="${MELANIA_QEMU_DUAL_REFRESH_KERNEL_OFFERS:-}"
+  if [[ -n "$offers" ]]; then
+    [[ "$offers" == YES_DISPOSABLE_QEMU && -z "$edid" &&
+       "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]] ||
+      fatal 'invalid_explicit_dual_refresh_kernel_offers_scope'
+    local left_hash
+    left_hash="$(sha256sum < "$first/edid" | cut -d' ' -f1)"
+    # Use the same non-modesetting sysfs connector force/reprobe and the same
+    # right-only private host request; do not identify a right EDID payload.
+    kernel_offers_probe() {
+      MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+        MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU \
+        timeout "$1" python3 /mnt/melania-native/qemu-native-refresh-probe.py "${@:2}"
+    }
+    kernel_offers_sample() {
+      local label="$1" data
+      data="$(kernel_offers_probe 5s --kernel-offers-boundary "$2")" ||
+        fatal "dual_refresh_kernel_offers_${label}_not_proven"
+      [[ "$(sha256sum < "$first/edid" | cut -d' ' -f1)" == "$left_hash" ]] ||
+        fatal 'dual_refresh_kernel_offers_primary_edid_changed'
+      report "MELANIA_QEMU_KERNEL_OFFERS_${label}=$data"
+    }
+    kernel_offers_sample ORIGINAL closed
+    printf '%s\n' on > "$second/status" || fatal 'kernel_offers_stock_reprobe_failed'
+    kernel_offers_sample STOCK stock
+    printf '%s\n' off > "$second/status" || fatal 'kernel_offers_right_force_off_failed'
+    kernel_offers_sample ARMED closed
+    kernel_offers_probe 12s --wait-right-kernel-notification "$left_hash" ||
+      fatal 'kernel_offers_right_notification_missing'
+    kernel_offers_sample NOTIFIED closed
+    printf '%s\n' on > "$second/status" || fatal 'kernel_offers_changed_reprobe_failed'
+    kernel_offers_sample CHANGED changed
+    case "${MELANIA_QEMU_DUAL_REFRESH_EXACT_ACTIVE:-}" in
+      YES_DISPOSABLE_QEMU)
+        run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+        kernel_offers_sample AFTER_WORKER changed ;;
+      '') ;;
+      *) fatal 'invalid_explicit_dual_refresh_active_scope' ;;
+    esac
+    printf '%s\n' off > "$second/status" || fatal 'kernel_offers_reset_force_off_failed'
+    kernel_offers_sample RESET_ARMED closed
+    kernel_offers_probe 12s --wait-right-kernel-reset "$left_hash" ||
+      fatal 'kernel_offers_reset_notification_missing'
+    printf '%s\n' on > "$second/status" || fatal 'kernel_offers_restored_reprobe_failed'
+    kernel_offers_sample RESTORED stock
+    printf '%s\n' detect > "$second/status" || fatal 'kernel_offers_console_restore_failed'
+    kernel_offers_sample FINAL closed
+    restored=1
+    report 'MELANIA_QEMU_KERNEL_OFFERS_INVENTORY_COMPLETE=true'
+    return 0
+  fi
+  if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then
+    [[ "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]] ||
+      fatal 'dual_refresh_EDID_fence_requires_exact_inventory'
+    # Keep Virtual-2 unavailable to fbdev during QEMU's display notification.
+    printf '%s\n' off > "$second/status" || fatal 'dual_refresh_right_force_off_failed'
+  elif [[ -z "$edid" ]]; then
+    printf '%s\n' on > "$second/status" || fatal 'dual_output_virtual_connect_failed'
+    [[ "$(cat "$first/enabled")" == enabled && "$(cat "$second/status")" == connected &&
+       "$(cat "$second/enabled")" == disabled ]] ||
+      fatal 'dual_output_guest_connected_inactive_baseline_missing'
+  else
+    fatal 'invalid_explicit_dual_refresh_EDID_scope'
+  fi
+  if [[ "${MELANIA_QEMU_DUAL_REFRESH_INVENTORY:-}" == YES_DISPOSABLE_QEMU ]]; then
+    local left_hash='' right_hash=''
+    if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then
+      local before after reopened
+      edid_ownership() {
+        MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+          MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
+          python3 /mnt/melania-native/qemu-native-refresh-probe.py --edid-ownership-boundary "$1"
+      }
+      before="$(edid_ownership closed)" || fatal 'dual_refresh_unowned_baseline_not_proven'
+      left_hash="$(sha256sum < "$first/edid" | cut -d' ' -f1)"
+      right_hash="$(sha256sum < "$second/edid" | cut -d' ' -f1)"
+      report "MELANIA_QEMU_VIRTUAL_EDID_BEFORE_OWNERSHIP=$before"
+      MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+        MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 12s \
+        python3 /mnt/melania-native/qemu-native-refresh-probe.py --wait-right-kernel-notification "$left_hash" ||
+          fatal 'dual_refresh_pinned_right_notification_missing'
+      after="$(edid_ownership closed)" || fatal 'dual_refresh_right_not_unowned_after_hotplug'
+      report "MELANIA_QEMU_VIRTUAL_EDID_AFTER_OWNERSHIP=$after"
+      [[ "$after" == "$before" ]] || fatal 'dual_refresh_primary_scanout_changed_during_notification'
+      printf '%s\n' on > "$second/status" || fatal 'dual_refresh_right_force_on_failed'
+      reopened="$(edid_ownership open)" || fatal 'dual_refresh_right_not_unowned_before_worker'
+      report "MELANIA_QEMU_VIRTUAL_EDID_REOPENED_OWNERSHIP=$reopened"
+      [[ "$reopened" == "$before" &&
+         "$(sha256sum < "$first/edid" | cut -d' ' -f1)" == "$left_hash" ]] ||
+        fatal 'dual_refresh_primary_scanout_changed_at_worker_handoff'
+      MELANIA_QEMU_NATIVE_REFRESH_PROBE=YES_DISPOSABLE_QEMU \
+        MELANIA_QEMU_NATIVE_REFRESH_DUAL_INVENTORY=YES_DISPOSABLE_QEMU timeout 5s \
+        python3 /mnt/melania-native/qemu-native-refresh-probe.py --verify-secondary-edid "$left_hash" "$right_hash" ||
+          fatal 'dual_refresh_right_raw_edid_not_verified_after_unowned_reprobe'
+      [[ "$(edid_ownership open)" == "$before" ]] ||
+        fatal 'dual_refresh_right_ownership_changed_before_worker'
+
+    fi
+    run_native_xdg_multihead_shm_probe 0 0 ipc primary no no no no no no no YES_DISPOSABLE_QEMU
+    printf '%s\n' detect > "$second/status" || fatal 'dual_refresh_inventory_disconnect_restore_failed'
+    if [[ "$edid" == YES_DISPOSABLE_QEMU ]]; then
+      report 'MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RESET=true'
+      for _ in $(seq 1 100); do
+        [[ "$(cat "$second/status")" == disconnected &&
+           "$(sha256sum < "$second/edid" | cut -d' ' -f1)" == "$right_hash" ]] && break
+        sleep .1
+      done
+      [[ "$(sha256sum < "$first/edid" | cut -d' ' -f1)" == "$left_hash" &&
+         "$(sha256sum < "$second/edid" | cut -d' ' -f1)" == "$right_hash" ]] ||
+        fatal 'dual_refresh_original_EDID_bytes_not_restored'
+      report 'MELANIA_QEMU_VIRTUAL_EDID_STOCK_RESTORED=true'
+    fi
+    for _ in $(seq 1 50); do
+      [[ "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] && break
+      sleep .1
+    done
+    [[ "$(cat "$first/status")" == connected && "$(cat "$first/enabled")" == enabled &&
+       "$(cat "$second/status")" == disconnected && "$(cat "$second/enabled")" == disabled ]] ||
+      fatal 'dual_refresh_inventory_console_not_restored'
+    restored=1
+    report 'MELANIA_QEMU_DUAL_REFRESH_INVENTORY_COMPLETE=true'
+    return 0
+  fi
   # First, have a read-only libseat owner observe a real kernel connector
   # transition. Its lease must close before reconnect and the KMS proof.
   local observer watcher observer_status=0 watcher_status=0

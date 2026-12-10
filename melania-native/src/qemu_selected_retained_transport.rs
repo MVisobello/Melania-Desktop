@@ -1,0 +1,294 @@
+//! Dormant retained worker transport. No ordinary/event-loop caller until
+//! its bridge supplies authenticated same-client wire observations and owns
+//! terminal process quarantine on every armed error path.
+use super::qemu_selected_rate_tagged::{self,TaggedFronts,TaggedPhase};
+use crate::native_mode_preview::{ModePreviewEpoch,MODE_CONFIRMATION_WINDOW};
+use smithay::backend::drm::DrmDeviceFd;
+use std::{error::Error,num::NonZeroU64,sync::mpsc::{Receiver,SyncSender,RecvTimeoutError},
+    time::{Duration,Instant}};
+
+const POLL:Duration=Duration::from_millis(5);
+const PUBLICATION_RECEIPT_BOUND:Duration=Duration::from_secs(8);
+const EXPIRED_CONTROL_MARGIN:Duration=Duration::from_secs(2);
+
+#[allow(dead_code)]
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct Scope {
+    pub(crate) epoch:ModePreviewEpoch,
+    pub(super) queue:NonZeroU64,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct Leg {
+    scope:Scope,
+    cookie:NonZeroU64,
+}
+
+#[allow(dead_code)]
+pub(super) enum BridgeReceipt {
+    /// Metadata publication is independently acknowledged; it is not proof
+    /// that an original Wayland resource observed wl_output.done.
+    MetadataPublished(Scope,NonZeroU64,Instant),
+    OriginalClientObserved(Scope,NonZeroU64,Instant),
+    RestoreExpired(Scope,NonZeroU64),
+    RestoredMetadataPublished(Scope,NonZeroU64,Instant),
+}
+
+#[allow(dead_code)]
+#[doc(hidden)]
+pub struct RetainedLane {
+    pub(crate) scope:Scope,
+    pub(crate) start:Receiver<Scope>,
+    pub(super) receipts:Receiver<BridgeReceipt>,
+    pub(super) fronts:SyncSender<TaggedFronts>,
+    settled:SyncSender<Scope>,
+}
+
+impl RetainedLane {
+    pub(crate) fn report_dispatcher_rejoined(&self)->Result<(),&'static str>{
+        self.settled.try_send(self.scope).map_err(|_|"retained controller lost final rejoin receipt")
+    }
+}
+
+#[doc(hidden)]
+pub struct RetainedBridgeControl {
+    scope:Scope,
+    start:SyncSender<Scope>,
+    receipts:SyncSender<BridgeReceipt>,
+    fronts:Receiver<TaggedFronts>,
+    settled:Receiver<Scope>,
+    owner:crate::qemu_retained_terminal_owner::RetainedTerminalOwner,
+    stage:u8,
+}
+
+impl RetainedBridgeControl {
+    pub fn new(epoch:ModePreviewEpoch)->Result<(Self,RetainedLane,
+        crate::qemu_retained_terminal_owner::RetainedTerminalOwner),&'static str>{
+        use std::sync::atomic::AtomicU64;
+        static NEXT_QUEUE:AtomicU64=AtomicU64::new(1);
+        if epoch.routing_revision==0 {return Err("retained controller lacks real routing context");}
+        let queue=crate::native_presentation_guard::fresh_generation(&NEXT_QUEUE).ok_or("retained queue generation exhausted")?;
+        let scope=Scope{epoch,queue};
+        let owner=crate::qemu_retained_terminal_owner::RetainedTerminalOwner::new_disposable();
+        let (start,worker_start)=std::sync::mpsc::sync_channel(1);
+        let (receipts,worker_receipts)=std::sync::mpsc::sync_channel(1);
+        let (worker_fronts,fronts)=std::sync::mpsc::sync_channel(1);
+        let (worker_settled,settled)=std::sync::mpsc::sync_channel(1);
+        Ok((Self{scope,start,receipts,fronts,settled,owner:owner.clone(),stage:0},
+            RetainedLane{scope,start:worker_start,receipts:worker_receipts,fronts:worker_fronts,settled:worker_settled},
+            owner))
+    }
+
+    pub fn queue(&self)->NonZeroU64{self.scope.queue}
+    pub fn epoch(&self)->ModePreviewEpoch{self.scope.epoch}
+
+    fn phase(&self,stage:u8,current:Option<ModePreviewEpoch>)->Result<(),&'static str>{
+        if self.stage!=stage || current!=Some(self.scope.epoch) || self.owner.verify_live().is_err() {
+            return Err("retained controller phase or live seat is no longer exact");
+        }
+        Ok(())
+    }
+
+    pub fn start(&mut self,current:Option<ModePreviewEpoch>)->Result<(),&'static str>{
+        self.phase(0,current)?;
+        self.start.try_send(self.scope).map_err(|_|"retained worker could not take the unique grant")?;
+        self.stage=1;
+        Ok(())
+    }
+
+    pub fn take_fronts(&mut self,wanted:TaggedPhase,current:Option<ModePreviewEpoch>)
+        ->Result<Option<TaggedFronts>,&'static str>{
+        use std::sync::mpsc::TryRecvError;
+        self.phase(match wanted {TaggedPhase::Candidate=>1,TaggedPhase::Restored=>5},current)?;
+        match self.fronts.try_recv() {
+            Ok(fronts) if fronts.phase==wanted=>{self.stage+=1;Ok(Some(fronts))},
+            Ok(_)=>Err("retained worker reported the wrong leg"),
+            Err(TryRecvError::Empty)=>Ok(None),
+            Err(TryRecvError::Disconnected)=>Err("retained worker disappeared before its real leg receipt"),
+        }
+    }
+
+    fn send(&mut self,phase:u8,current:Option<ModePreviewEpoch>,receipt:BridgeReceipt)->Result<(),&'static str>{
+        self.phase(phase,current)?;
+        self.receipts.try_send(receipt).map_err(|_|"retained worker lost its exact phase receipt")?;
+        self.stage+=1;
+        Ok(())
+    }
+    pub fn candidate_metadata(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64,shown:Instant)->Result<(),&'static str>{
+        self.send(2,current,BridgeReceipt::MetadataPublished(self.scope,cookie,shown))
+    }
+    pub fn original_client_observed(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64,seen:Instant)->Result<(),&'static str>{
+        self.send(3,current,BridgeReceipt::OriginalClientObserved(self.scope,cookie,seen))
+    }
+    pub fn authorized_expiry(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64)->Result<(),&'static str>{
+        self.send(4,current,BridgeReceipt::RestoreExpired(self.scope,cookie))
+    }
+    pub fn restored_metadata(&mut self,current:Option<ModePreviewEpoch>,cookie:NonZeroU64,shown:Instant)->Result<(),&'static str>{
+        self.send(6,current,BridgeReceipt::RestoredMetadataPublished(self.scope,cookie,shown))
+    }
+    pub fn rejoined(&mut self,current:Option<ModePreviewEpoch>)->Result<bool,&'static str>{
+        use std::sync::mpsc::TryRecvError;
+        self.phase(7,current)?;
+        match self.settled.try_recv() {
+            Ok(scope) if scope==self.scope && !self.owner.uncertainty().load(std::sync::atomic::Ordering::Acquire)=>{
+                self.stage=8;
+                Ok(true)
+            }
+            Err(TryRecvError::Empty)=>Ok(false),
+            _=>Err("retained worker failed to release original queue after exact reverse"),
+        }
+    }
+    pub fn abort(&self){
+        self.owner.revoke();
+        self.owner.terminate_if_unsettled();
+    }
+}
+
+impl Drop for RetainedBridgeControl {
+    fn drop(&mut self){if self.stage!=8 {self.abort();}}
+}
+
+fn read_until(
+    receipts:&Receiver<BridgeReceipt>,limit:Instant, mut check:impl FnMut()->Result<(),Box<dyn Error>>,
+)->Result<BridgeReceipt,Box<dyn Error>>{
+    loop {
+        check()?;
+        let remain=limit.checked_duration_since(Instant::now())
+            .filter(|t|!t.is_zero()).ok_or("selected retained transport receipt expired")?;
+        match receipts.recv_timeout(remain.min(POLL)) {
+            Ok(receipt)=>{
+                check()?;
+                if Instant::now()>=limit {return Err("selected retained receipt arrived after bound".into());}
+                return Ok(receipt);
+            }
+            Err(RecvTimeoutError::Disconnected)=>return Err("selected retained bridge disconnected".into()),
+            Err(RecvTimeoutError::Timeout)=>{},
+        }
+    }
+}
+
+fn metadata_deadline(leg:Leg,event_time:Instant,now:Instant,receipt:BridgeReceipt)
+    ->Result<Instant,&'static str>{
+    match receipt {
+        BridgeReceipt::MetadataPublished(scope,cookie,shown)
+            if Leg{scope,cookie}==leg && event_time<=shown && shown<=now =>
+            shown.checked_add(MODE_CONFIRMATION_WINDOW).ok_or("selected expiry clock overflow"),
+        _=>Err("selected retained candidate publication receipt is stale or mismatched"),
+    }
+}
+
+fn authorized_reverse(leg:Leg,expiry:Instant,now:Instant,receipt:BridgeReceipt)
+    ->Result<(),&'static str>{
+    match receipt {
+        BridgeReceipt::RestoreExpired(scope,cookie) if Leg{scope,cookie}==leg && now>=expiry=>Ok(()),
+        _=>Err("selected retained restore request is wrong or precedes confirmation expiry"),
+    }
+}
+
+/// Actual backend with the existing raw tagged MODE_ID writer. The diagnostic
+/// caller must have granted the worker exclusive DRM events and parked both
+/// producers, supplied a live seat/device guard and empty-input check, and
+/// arranged terminal quarantine if `attempted` is armed on error. This
+/// transport intentionally cannot catch such an error and retry/restore.
+#[allow(dead_code)]
+pub(crate) fn exercise_retained(
+    card:&DrmDeviceFd,owner:&crate::qemu_retained_terminal_owner::RetainedTerminalOwner,lane:&RetainedLane,
+    mut guard:impl FnMut()->Result<(),String>,mut exclusive_inputs:impl FnMut()->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>>{
+    if lane.scope.epoch.routing_revision==0 {return Err("selected retained scope lacks pinned routing".into());}
+    let mut candidate_cookie=None;
+    exclusive_inputs()?;
+    let attempted=owner.uncertainty();
+    // The *same* cage must already guard the outer libseat/GBM ownership.
+    // In addition guard the inner callback/transport before any caller
+    // could translate a fatal unsettled result into ordinary cleanup.
+    let _terminal=owner.before_worker_cleanup();
+    let result=qemu_selected_rate_tagged::exercise_classified(card,&attempted,||{
+        owner.verify_live()?;
+        guard()
+    },Some(&mut |fronts,guard|{
+        let (_crtc,cookie,submitted,event_time)=fronts.event.identity();
+        let phase=fronts.phase;
+        let leg=Leg{scope:lane.scope,cookie};
+        let mut next=|until|read_until(&lane.receipts,until,||{guard()?;exclusive_inputs()});
+        match phase {
+            TaggedPhase::Candidate=>{
+                if candidate_cookie.replace(cookie).is_some() {return Err("duplicate selected candidate".into());}
+                lane.fronts.try_send(fronts).map_err(|_|"selected retained candidate observation not delivered")?;
+                let publication=next(submitted+PUBLICATION_RECEIPT_BOUND)?;
+                let deadline=metadata_deadline(leg,event_time,Instant::now(),publication)?;
+                match next(deadline)? {
+                    BridgeReceipt::OriginalClientObserved(scope,observed,when)
+                        if Leg{scope,cookie:observed}==leg &&
+                            deadline-MODE_CONFIRMATION_WINDOW<=when && when<=Instant::now()=>{},
+                    _=>return Err("selected retained original Wayland witness absent or mismatched".into()),
+                }
+                let reverse=next(deadline+EXPIRED_CONTROL_MARGIN)?;
+                authorized_reverse(leg,deadline,Instant::now(),reverse)?;
+            }
+            TaggedPhase::Restored=>{
+                if candidate_cookie.is_none_or(|old|cookie<=old) {
+                    return Err("selected retained reverse lost the forward cookie identity".into());
+                }
+                lane.fronts.try_send(fronts).map_err(|_|"selected retained restore observation not delivered")?;
+                match next(submitted+PUBLICATION_RECEIPT_BOUND)? {
+                    BridgeReceipt::RestoredMetadataPublished(scope,observed,when)
+                        if Leg{scope,cookie:observed}==leg && event_time<=when && when<=Instant::now()=>{},
+                    _=>return Err("selected retained restore publication receipt is mismatched".into()),
+                }
+                if !matches!(lane.receipts.try_recv(),Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    return Err("selected retained restore found a trailing or disconnected control queue".into());
+                }
+            }
+        }
+        Ok(())
+    }));
+    if result.is_ok() {
+        // Includes separate reverse kernel readback, publication retirement
+        // and a final exact check after destroying the owned mode blobs.
+        attempted.store(false,std::sync::atomic::Ordering::Release);
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn retained_transport_rejects_early_reverse_duplicate_publication_and_foreign_scope(){
+    let mut owner=crate::native_presentation_guard::NativePresentationGuard::default();
+    owner.arm_initial(true).unwrap();
+    let scope=Scope{epoch:ModePreviewEpoch{presentation:owner.ticket(true).unwrap(),routing_revision:1},
+        queue:NonZeroU64::MIN};
+    let cookie=NonZeroU64::new(77).unwrap();
+    let leg=Leg{scope,cookie};
+    let event=Instant::now();
+    let shown=event+Duration::from_secs(1);
+    assert!(metadata_deadline(leg,event,event,BridgeReceipt::MetadataPublished(scope,cookie,shown)).is_err());
+    let expiry=metadata_deadline(leg,event,shown,BridgeReceipt::MetadataPublished(scope,cookie,shown)).unwrap();
+    assert!(authorized_reverse(leg,expiry,expiry-Duration::from_millis(1),BridgeReceipt::RestoreExpired(scope,cookie)).is_err());
+    assert!(authorized_reverse(leg,expiry,expiry,BridgeReceipt::MetadataPublished(scope,cookie,shown)).is_err());
+    let foreign=Scope{queue:NonZeroU64::new(2).unwrap(),..scope};
+    assert!(authorized_reverse(leg,expiry,expiry,BridgeReceipt::RestoreExpired(foreign,cookie)).is_err());
+    assert!(authorized_reverse(leg,expiry,expiry,BridgeReceipt::RestoreExpired(scope,cookie)).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn retained_transport_controller_grant_is_single_and_refuses_foreign_epoch(){
+    use crate::native_presentation_guard::NativePresentationGuard;
+    let token=||{
+        let mut guard=NativePresentationGuard::default();
+        guard.arm_initial(true).unwrap();
+        guard.ticket(true).unwrap()
+    };
+    let epoch=ModePreviewEpoch{presentation:token(),routing_revision:1};
+    let (mut bridge,worker,owner)=RetainedBridgeControl::new(epoch).unwrap();
+    let foreign=ModePreviewEpoch{presentation:token(),routing_revision:1};
+    assert!(bridge.start(Some(foreign)).is_err());
+    assert!(bridge.original_client_observed(Some(epoch),NonZeroU64::MIN,Instant::now()).is_err());
+    assert!(matches!(worker.start.try_recv(),Err(std::sync::mpsc::TryRecvError::Empty)));
+    bridge.start(Some(epoch)).unwrap();
+    assert_eq!(worker.start.try_recv().unwrap(),worker.scope);
+    assert!(bridge.start(Some(epoch)).is_err());
+    drop(bridge);
+    assert!(owner.verify_live().is_err());
+}

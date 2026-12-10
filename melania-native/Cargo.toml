@@ -20,6 +20,9 @@ libc = "0.2"
 # are exposed but rendering client buffers is deliberately still disabled.
 wayland-protocols = { version = "0.32", features = ["client", "server", "staging"] }
 wayland-client = "0.31"
+# Private original-client witness in the disposable selected-rate fixture.
+wayland-server = "0.31"
+wayland-scanner = "0.31"
 # The input-method-v2 protocol is published by wayland-protocols-misc.
 # This is a real separate-process Wayland CLIENT in the disposable QEMU VM.
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
@@ -27,6 +30,8 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 # Read-only KMS connector/mode inventory; same drm-rs version as Smithay 0.7.
 drm = "0.14"
+# Full raw timing flags in the opt-in exact virtual refresh startup proof.
+drm-ffi = "0.9"
 # FD readiness for kernel page-flip completion, without unsafe ioctl or busy polling.
 rustix = { version = "0.38", features = ["event"] }
 melania-control = { path = "../melania-control" }

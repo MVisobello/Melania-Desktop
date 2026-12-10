@@ -1389,11 +1389,194 @@ pub(crate) fn present_updated_preview_heads(
 /// Give the disposable two-scanout virtio guest an active second CRTC.
 /// Never used by a login path. The QEMU CLI supplies its verified libseat
 /// epoch, and the caller pins this fixture until the test has rolled back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExactVirtualTiming {
+    clock: u32,
+    size: (u16,u16),
+    hsync: (u16,u16,u16),
+    vsync: (u16,u16,u16),
+    flags: u32,
+    hskew: u16,
+    vscan: u16,
+}
+
+impl From<Mode> for ExactVirtualTiming {
+    fn from(mode:Mode)->Self {
+        let raw:drm_ffi::drm_mode_modeinfo=mode.into();
+        Self {clock:mode.clock(),size:mode.size(),hsync:mode.hsync(),vsync:mode.vsync(),
+            flags:raw.flags,hskew:mode.hskew(),vscan:mode.vscan()}
+    }
+}
+const VIRTUAL_DMT_60004:ExactVirtualTiming=ExactVirtualTiming {
+    clock:65000,size:(1024,768),hsync:(1048,1184,1344),vsync:(771,777,806),flags:10,hskew:0,vscan:0,
+};
+const VIRTUAL_QEMU_74993:ExactVirtualTiming=ExactVirtualTiming {
+    clock:82290,size:(1024,768),hsync:(1280,1310,1382),vsync:(771,774,794),flags:10,hskew:0,vscan:0,
+};
+
+fn select_exact_virtual_dmt(modes:&[Mode])->Result<Mode,&'static str>{
+    let mut origin=None;
+    let mut alternate=false;
+    for &mode in modes.iter().filter(|mode|mode.size()==(1024,768)) {
+        match ExactVirtualTiming::from(mode) {
+            VIRTUAL_DMT_60004 if origin.is_none()=>origin=Some(mode),
+            VIRTUAL_QEMU_74993 if !alternate=>alternate=true,
+            _=>return Err("unexpected or duplicate exact Virtual-2 startup timing"),
+        }
+    }
+    origin.filter(|_|alternate).ok_or("both exact Virtual-2 startup timings are required")
+}
+
+#[cfg(test)]
+#[test]
+fn exact_virtual_startup_selects_only_unique_dmt_and_full_alternate() {
+    fn raw(t:ExactVirtualTiming)->drm_ffi::drm_mode_modeinfo{
+        drm_ffi::drm_mode_modeinfo {
+            clock:t.clock,hdisplay:t.size.0,vdisplay:t.size.1,hskew:t.hskew,vscan:t.vscan,flags:t.flags,
+            hsync_start:t.hsync.0,hsync_end:t.hsync.1,htotal:t.hsync.2,
+            vsync_start:t.vsync.0,vsync_end:t.vsync.1,vtotal:t.vsync.2,..Default::default()
+        }
+    }
+    let origin:Mode=raw(VIRTUAL_DMT_60004).into();
+    let alternate:Mode=raw(VIRTUAL_QEMU_74993).into();
+    for pair in [[alternate,origin],[origin,alternate]] {
+        assert_eq!(select_exact_virtual_dmt(&pair),Ok(origin));
+    }
+    let mut stale=raw(VIRTUAL_QEMU_74993);
+    stale.hsync_end+=1;
+    assert!(select_exact_virtual_dmt(&[origin,stale.into()]).is_err());
+    let mut wrong_flags=raw(VIRTUAL_DMT_60004);
+    wrong_flags.flags|=1<<31;
+    assert!(select_exact_virtual_dmt(&[wrong_flags.into(),alternate]).is_err());
+    assert!(select_exact_virtual_dmt(&[origin]).is_err());
+    assert!(select_exact_virtual_dmt(&[origin,alternate,origin]).is_err());
+}
+
+// An R0 disposable smoke is intentionally not a preview or an event writer.
+// Existing caller owns the borrowed seat FD and holds its dispatcher quiescent.
+pub(crate) fn qemu_exact_right_rate_test_only(
+    card:&DrmDeviceFd,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    use crate::native_output_topology::{inspect_stable_active_outputs_with_timings,
+        verify_unchanged_scanout_epoch};
+    use crate::native_mode_preview::OutputOrientation;
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    let (before,modes)=inspect_stable_active_outputs_with_timings(card)?;
+    if before.active.len()!=2 || modes.len()!=2 {
+        return Err("selected-only TEST_ONLY requires two confirmed active virtual heads".into());
+    }
+    let mut left=None;
+    let mut right=None;
+    for route in &before.active {
+        guard()?;
+        let info=card.get_connector(route.connector,false)?;
+        if info.interface()!=connector::Interface::Virtual || info.state()!=connector::State::Connected ||
+            info.current_encoder()!=Some(route.original_encoder) || read_orientation(card,*route)?!=OutputOrientation::Normal {
+            return Err("selected-only TEST_ONLY lost the virtual acquired cohort".into());
+        }
+        match info.interface_id() {
+            1 if left.is_none()=>left=Some(*route),
+            2 if right.is_none()=>right=Some(*route),
+            _=>return Err("selected-only TEST_ONLY saw a foreign virtual head".into()),
+        }
+    }
+    let (left,right)=(left.ok_or("missing original left")?,right.ok_or("missing selected right")?);
+    let mode_for=|crtc|modes.iter().find(|mode|mode.crtc==crtc)
+        .filter(|mode|mode.position==(0,0)).map(|mode|mode.mode).ok_or("missing original mode");
+    let left_mode=mode_for(left.crtc)?;
+    let right_mode=mode_for(right.crtc)?;
+    if crate::outputs::exact_mode_key(&left_mode).is_none_or(|key|
+        (key.width,key.height,key.refresh_millihz)!=(1280,800,74994)) ||
+        left.original_fb==right.original_fb {
+        return Err("selected-only TEST_ONLY lost original left mode or distinct active FBs".into());
+    }
+    let exact_pair=||->Result<Mode,Box<dyn Error>> {
+        guardless_exact_r0_pair(card,right,right_mode)
+    };
+    let alternate=exact_pair()?;
+    let (mode_prop,incumbent)=get_property(card,right.crtc,b"MODE_ID")?;
+    let meta=card.get_property(mode_prop)?;
+    if incumbent==0 || meta.value_type()!=property::ValueType::Blob || !meta.mutable() {
+        return Err("selected-only TEST_ONLY lacks active right MODE_ID".into());
+    }
+    let incumbent_bytes=card.get_property_blob(incumbent)?;
+    let mut blobs=TrialModeBlobs{card,ids:Vec::new()};
+    let target_blob=blobs.create(&alternate)?;
+    let expected_blob_len=std::mem::size_of::<drm_ffi::drm_mode_modeinfo>();
+    if target_blob==incumbent || incumbent_bytes.len()!=expected_blob_len ||
+        card.get_property_blob(target_blob)?.len()!=expected_blob_len {
+        return Err("selected-only TEST_ONLY lost the independent mode blobs".into());
+    }
+    let verify=|guard:&mut dyn FnMut()->Result<(),String>|->Result<(),Box<dyn Error>> {
+        guard()?;
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        let after=inspect_stable_active_outputs_with_timings(card)?;
+        verify_unchanged_scanout_epoch(&before,&modes,&after.0,&after.1)?;
+        if get_property(card,right.crtc,b"MODE_ID")?!=(mode_prop,incumbent) ||
+            card.get_property_blob(incumbent)?!=incumbent_bytes || exact_pair()?!=alternate ||
+            [left,right].into_iter().any(|route|read_orientation(card,route).ok()!=Some(OutputOrientation::Normal)) {
+            return Err("selected-only TEST_ONLY mutated the pinned cohort".into());
+        }
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        guard()?;
+        Ok(())
+    };
+    let req=selected_mode_id_r0_request(right.crtc,mode_prop,target_blob);
+    verify(&mut guard)?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,req)?;
+    verify(&mut guard)?;
+    blobs.close()?;
+    verify(&mut guard)?;
+    println!("MELANIA_NATIVE_QEMU_RIGHT_RATE_R0=left:{}:{}:{}:{} right:{}:{}:{}:{} from:60004 trial:74993 test_only:1",
+        u32::from(left.connector),u32::from(left.original_encoder),u32::from(left.crtc),u32::from(left.original_fb),
+        u32::from(right.connector),u32::from(right.original_encoder),u32::from(right.crtc),u32::from(right.original_fb));
+    Ok(())
+}
+
+fn selected_mode_id_r0_request(crtc:crtc::Handle,property:property::Handle,value:u64)->AtomicModeReq {
+    let mut result=AtomicModeReq::new();
+    result.add_property(crtc,property,property::Value::Blob(value));
+    result
+}
+
+fn guardless_exact_r0_pair(card:&DrmDeviceFd,right:ActiveOutputRoute,baseline:Mode)->Result<Mode,Box<dyn Error>> {
+    let info=card.get_connector(right.connector,false)?;
+    if info.interface()!=connector::Interface::Virtual || info.interface_id()!=2 ||
+        info.current_encoder()!=Some(right.original_encoder) || info.state()!=connector::State::Connected ||
+        info.modes().len()>512 || select_exact_virtual_dmt(info.modes())?!=baseline {
+        return Err("selected-only TEST_ONLY lost the exact live DMT origin".into());
+    }
+    info.modes().iter().copied().find(|mode|ExactVirtualTiming::from(*mode)==VIRTUAL_QEMU_74993)
+        .ok_or_else(||"selected-only TEST_ONLY lost the alternate rate".into())
+}
+
 pub fn with_qemu_secondary_output(
     card:&DrmDeviceFd,
     guard:&mut dyn FnMut()->Result<(),String>,
     observe_active_disconnect:bool,
     retain_across_disconnect:bool,
+    run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    with_qemu_secondary_output_inner(card,guard,observe_active_disconnect,retain_across_disconnect,false,None,run)
+}
+
+// Invoked only by the already DMI + dedicated-VT gated SHM bootstrap worker.
+pub(crate) fn with_qemu_exact_right_dmt_startup(
+    card:&DrmDeviceFd,guard:&mut dyn FnMut()->Result<(),String>,
+    tagged_uncertainty:Option<&std::sync::atomic::AtomicBool>,
+    run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
+)->Result<(),Box<dyn Error>> {
+    with_qemu_secondary_output_inner(card,guard,false,false,true,tagged_uncertainty,run)
+}
+
+fn with_qemu_secondary_output_inner(
+    card:&DrmDeviceFd,
+    guard:&mut dyn FnMut()->Result<(),String>,
+    observe_active_disconnect:bool,
+    retain_across_disconnect:bool,
+    exact_right_dmt:bool,
+    tagged_uncertainty:Option<&std::sync::atomic::AtomicBool>,
     run:impl FnOnce(&mut dyn FnMut()->Result<(),String>)->Result<(),Box<dyn Error>>,
 )->Result<(),Box<dyn Error>> {
     use smithay::backend::{
@@ -1443,9 +1626,19 @@ pub fn with_qemu_secondary_output(
     let [encoder]=encoders.as_slice() else {
         return Err("dual virtio fixture needs one unclaimed encoder for Virtual-2".into());
     };
-    let mode=*info.modes().iter().find(|mode|
-        mode.size()==(1024,768) && crate::outputs::exact_mode_key(mode).is_some())
-        .ok_or("Virtual-2 did not advertise exact 1024x768 timing")?;
+    let mode=if exact_right_dmt {
+        let primary=card.get_connector(first.connector,false)?;
+        if primary.interface_id()!=1 || (first.width,first.height)!=(1280,800) ||
+            original_modes.as_slice().first().and_then(|timing|crate::outputs::exact_mode_key(&timing.mode))
+                .is_none_or(|key|key.refresh_millihz!=74994) {
+            return Err("exact right startup requires original Virtual-1 scanout".into());
+        }
+        select_exact_virtual_dmt(info.modes())?
+    } else {
+        *info.modes().iter().find(|mode|
+            mode.size()==(1024,768) && crate::outputs::exact_mode_key(mode).is_some())
+            .ok_or("Virtual-2 did not advertise exact 1024x768 timing")?
+    };
     let planes=card.plane_handles()?;
     if planes.is_empty() || planes.len()>MAX_PLANES {
         return Err("dual virtio fixture invalid plane inventory".into());
@@ -1524,6 +1717,9 @@ pub fn with_qemu_secondary_output(
         native_output_topology::verify_unchanged_scanout_epoch(&original,&original_modes,&primaries,&primary_modes)?;
         let crtc=card.get_crtc(second)?;
         let conn=card.get_connector(secondary,false)?;
+        if exact_right_dmt && select_exact_virtual_dmt(conn.modes())?!=mode {
+            return Err("exact Virtual-2 timing catalogue changed under the boot lease".into());
+        }
         if installed {
             if observed.active.len()!=2 || conn.state()!=connector::State::Connected ||
                 conn.current_encoder()!=Some(*encoder) || crtc.mode()!=Some(mode) ||
@@ -1618,6 +1814,13 @@ pub fn with_qemu_secondary_output(
         if mode_timeout {qemu_two_output_mode_timeout(card,guard)?;}
         run(guard)
     })();
+    if tagged_uncertainty.is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)) {
+        // Do not run even TEST_ONLY teardown or implicitly retire bootstrap
+        // FB/blob storage on an uncertain diagnostic mode. The bridge takes
+        // the terminal disposable branch, not ordinary libseat recovery.
+        std::mem::forget((owned_fb,buffer,allocator,blobs));
+        return Err(work.err().unwrap_or_else(||"tagged diagnostic remained unsettled".into()));
+    }
     let restored=(||->Result<(),Box<dyn Error>> {
         guard()?;
         crate::native_drm_master::verify_drm_master(card.as_fd())?;
@@ -1672,4 +1875,32 @@ pub fn with_qemu_secondary_output(
         (Err(error),Ok(()))|(Ok(()),Err(error))=>Err(error),
         (Err(error),Err(restore))=>Err(format!("{error}; secondary fixture rollback: {restore}").into()),
     }
+}
+
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[path="qemu_selected_rate_tagged.rs"]
+mod qemu_selected_rate_tagged;
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[doc(hidden)]
+pub use qemu_selected_rate_tagged::{VerifiedTaggedModeCompletion,TaggedPhase,TaggedFronts};
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[path="qemu_selected_retained_transport.rs"]
+mod qemu_selected_retained_transport;
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+#[doc(hidden)]
+pub use qemu_selected_retained_transport::{RetainedLane,RetainedBridgeControl};
+#[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+pub(crate) use qemu_selected_retained_transport::exercise_retained;
+#[cfg(not(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little")))]
+#[doc(hidden)]
+pub enum RetainedLane {}
+
+
+pub(crate) fn qemu_selected_rate_tagged_roundtrip(
+    card:&DrmDeviceFd, attempted:&std::sync::atomic::AtomicBool, guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    #[cfg(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little"))]
+    {qemu_selected_rate_tagged::exercise(card,attempted,guard)}
+    #[cfg(not(all(target_os="linux",target_arch="x86_64",target_pointer_width="64",target_endian="little")))]
+    {let _=(card,attempted,guard); Err("tagged rate diagnostic requires Linux x86_64 LP64".into())}
 }

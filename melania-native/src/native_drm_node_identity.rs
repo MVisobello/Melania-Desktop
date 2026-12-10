@@ -111,6 +111,29 @@ pub fn verify_libseat_drm_primary_card(
     Ok(node)
 }
 
+/// Read-only identity probe for a borrowed worker FD. The path never opens
+/// the DRM node or returns a new descriptor or a DRM event capability.
+pub fn verify_borrowed_diagnostic_primary(
+    path:&Path, fd:std::os::fd::BorrowedFd<'_>, expected:DrmNodeIdentity,
+)->Result<(),String> {
+    use std::os::fd::AsRawFd;
+    let proc_path=std::path::PathBuf::from(format!("/proc/self/fd/{}",fd.as_raw_fd()));
+    let sample=||->Result<(),String> {
+        let actual=char_identity(&fs::metadata(&proc_path).map_err(|error|error.to_string())?,
+            "Acquired worker DRM descriptor")?;
+        let current=char_identity(&fs::symlink_metadata(path).map_err(|error|error.to_string())?,
+            "Discovered DRM device")?;
+        if actual!=expected || current!=expected {
+            return Err("borrowed diagnostic changed its admitted DRM identity".into());
+        }
+        Ok(())
+    };
+    // Expected identity has already passed the same lease's cardN primary
+    // admission. Do not infer DRM master from fstat.
+    sample()?;
+    sample()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="melania_qemu_retained_observer">
+  <interface name="melania_qemu_retained_observer_v1" version="1">
+    <description summary="private disposable native refresh witness">
+      Not a display configuration or authentication protocol. The one admitted
+      Wayland client echoes an exact current-mode observation on its original
+      wl_output and surface resources. Never advertised in ordinary sessions.
+    </description>
+    <request name="attach">
+      <arg name="left" type="object" interface="wl_surface"/>
+      <arg name="right" type="object" interface="wl_surface"/>
+      <arg name="selected" type="object" interface="wl_output"/>
+      <arg name="spectator" type="object" interface="wl_output"/>
+    </request>
+    <request name="observed">
+      <arg name="cookie_high" type="uint"/>
+      <arg name="cookie_low" type="uint"/>
+      <arg name="selected" type="object" interface="wl_output"/>
+      <arg name="done_count" type="uint"/>
+      <arg name="refresh" type="int"/>
+    </request>
+    <event name="ready"/>
+    <event name="observe">
+      <arg name="cookie_high" type="uint"/>
+      <arg name="cookie_low" type="uint"/>
+      <arg name="refresh" type="int"/>
+    </event>
+    <event name="accepted">
+      <arg name="cookie_high" type="uint"/>
+      <arg name="cookie_low" type="uint"/>
+    </event>
+  </interface>
+</protocol>
