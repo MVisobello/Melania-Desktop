@@ -49,6 +49,7 @@ pub struct QemuMultiShmReady {
     pub viewport:GpuViewport,
     pub live_half_turn_connector:Option<u32>,
     pub live_portrait_connector:Option<u32>,
+    pub isolated_refresh_routing:Option<u64>,
 }
 
 /// One verified change to the same two Wayland globals. The worker does
@@ -67,6 +68,11 @@ pub struct QemuLiveModeNotice {
 pub enum QemuLiveModeEvent {
     Preview(QemuLiveModeNotice),
     Withdrawal(QemuLiveWithdrawalNotice),
+    SelectedRefresh(QemuSelectedRefreshNotice),
+}
+pub struct QemuSelectedRefreshNotice {
+    pub publication:crate::native_output_dispatch::SelectedRefreshPublication,
+    pub observed:std::sync::mpsc::SyncSender<crate::native_output_dispatch::SelectedRefreshPublished>,
 }
 pub type QemuLiveModeLane=(crate::native_presentation_guard::PresentationToken,
     std::sync::mpsc::SyncSender<QemuLiveModeEvent>);
@@ -650,6 +656,73 @@ fn allowed_shifted_selection(right:FixtureMode,target:SelectedDisplay)->bool {
         matches!(target.delta,DisplayDelta::SoftwareOrientation{
             from:Orientation::Normal,to:Orientation::Degrees180
         })
+}
+
+// The disposable harness exercises the same renderer, buffer stream and
+// Wayland output objects as the live multihead worker. It is not enabled
+// for geometry previews, session suspension or the default desktop.
+const ISOLATED_REFRESH_ROUTING:u64=1;
+static NEXT_LIVE_REFRESH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+
+struct LiveRefresh {
+    catalog:crate::native_display_catalog::NativeDisplayCatalog,
+    endpoint:PreviewSocket,
+    epoch:crate::native_mode_preview::ModePreviewEpoch,
+    transaction:Option<(crate::native_output_dispatch::PreparedSelectedRefresh,
+        crate::native_refresh_confirmation::RefreshConfirmation)>,
+}
+
+enum LiveBoundary { Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide }
+
+impl LiveRefresh {
+    fn catalog(card:&DrmDeviceFd,epoch:crate::native_mode_preview::ModePreviewEpoch,
+        mut guard:impl FnMut()->Result<(),String>,
+    )->Result<crate::native_display_catalog::NativeDisplayCatalog,Box<dyn Error>> {
+        let (routes,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+        let mut supported=Vec::new();
+        for route in routes.active {
+            guard()?;
+            let timing=timings.iter().find(|mode|mode.crtc==route.crtc).ok_or("missing current refresh")?;
+            let info=card.get_connector(route.connector,false)?;
+            supported.extend(info.modes().iter().filter(|mode|mode.size()==timing.mode.size())
+                .map(|&mode|(route.connector,mode)));
+        }
+        crate::native_display_catalog::NativeDisplayCatalog::inspect_with_rendered_orientation(
+            card,epoch,None,Some(&supported),guard)
+    }
+
+    fn poll(&mut self,ready:bool)->io::Result<Option<LiveBoundary>> {
+        if let Some((_,txn))=self.transaction.as_mut() {
+            let active=Some((self.epoch,txn.scope().scanout));
+            self.endpoint.pump_selected_refresh(txn,active)?;
+            return Ok(txn.advance(active,Instant::now()).map(|_|LiveBoundary::RefreshDecide));
+        }
+        let epoch=Some(self.epoch);
+        let mut queued=None;
+        self.endpoint.pump_catalog(&self.catalog,epoch,&mut queued,|choice|
+            ready && self.catalog.select_rendered(epoch,choice).is_some_and(|s|s.delta==DisplayDelta::RefreshOnly))?;
+        Ok(queued.map(LiveBoundary::RefreshBegin))
+    }
+}
+
+fn send_live_refresh_notice(
+    publication:crate::native_output_dispatch::SelectedRefreshPublication,
+    lane:&QemuLiveModeLane,mut guard:impl FnMut()->Result<(),String>,
+)->Result<crate::native_output_dispatch::SelectedRefreshPublished,Box<dyn Error>> {
+    let (observed,reply)=std::sync::mpsc::sync_channel(1);
+    guard()?;
+    lane.1.try_send(QemuLiveModeEvent::SelectedRefresh(QemuSelectedRefreshNotice{publication,observed}))
+        .map_err(|_|"selected refresh publication queue unavailable")?;
+    let deadline=Instant::now()+Duration::from_secs(2);
+    while Instant::now()<deadline {
+        guard()?;
+        match reply.recv_timeout(Duration::from_millis(8)) {
+            Ok(ack)=>{guard()?;return Ok(ack);}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+        }
+    }
+    Err("selected Wayland publication was not acknowledged".into())
 }
 
 struct LiveModeAdmission {
@@ -1711,6 +1784,15 @@ fn run_active_multi_shm(
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("preview survivor requires the isolated synchronous detached-head fixture".into()),
     };
+    let selected_refresh=match std::env::var("MELANIA_NATIVE_QEMU_OWNED_SELECTED_REFRESH").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if asynchronous_preview && !rearm_after_keep &&
+            !continue_survivor && !black_boot_probe && retained_sleep.is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_HALF_TURN").is_none()=>true,
+        _=>return Err("selected refresh requires the isolated unrotated multihead Settings fixture".into()),
+    };
+    let refresh_attempted=std::sync::atomic::AtomicBool::new(false);
+    let refresh_uncertain=std::sync::atomic::AtomicBool::new(false);
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     // A session that runs display previews must preserve its console
     // cohort independently from the per-preview rollback snapshot.
@@ -2109,7 +2191,7 @@ fn run_active_multi_shm(
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());
         }
-        let mut admission=if asynchronous_preview {
+        let mut admission=if asynchronous_preview && !selected_refresh {
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
             // The translated fixture accepts only the pinned right-hand
             // orientation, so none of its resolution modes are selectable.
@@ -2117,6 +2199,18 @@ fn run_active_multi_shm(
             let mut session=LiveModeAdmission::open(&card,mode_lane.0,supported,half,&mut guard)?;
             session.shifted_right=shifted.as_ref().map(|scope|scope.right);
             Some(session)
+        } else {None};
+        let mut refresh=if selected_refresh {
+            if half.is_some() || rotated_right.is_some() || shifted.is_some() {
+                return Err("isolated selected refresh cannot alter geometry or rotation".into());
+            }
+            let epoch=crate::native_mode_preview::ModePreviewEpoch{
+                presentation:mode_lane.0,routing_revision:ISOLATED_REFRESH_ROUTING,
+            };
+            let endpoint=PreviewSocket::open()?;
+            let catalog=LiveRefresh::catalog(&card,epoch,&mut guard)?;
+            endpoint.announce_live_timeout_fixture();
+            Some(LiveRefresh{catalog,endpoint,epoch,transaction:None})
         } else {None};
         if let Some((id,orientation @ (Degrees90|Degrees270)))=rotated_right {
             let head=flips.scaled_layout().logical().get(id).ok_or("confirmed portrait head missing")?;
@@ -2143,7 +2237,9 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_QEMU_STARTUP_READY_SEND_MS={}",clock.elapsed().as_millis());
         }
         ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
-            absolute_output_names,modes,viewport,live_half_turn_connector:half.map(|head|u32::from(head.connector)),
+            absolute_output_names,modes,viewport,
+            isolated_refresh_routing:refresh.as_ref().map(|lane|lane.epoch.routing_revision),
+            live_half_turn_connector:half.map(|head|u32::from(head.connector)),
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
@@ -2158,14 +2254,65 @@ fn run_active_multi_shm(
                     return Err(io::Error::other("direct read attempted with pending multihead flip"));
                 }
                 Ok(())
-            },|| match admission.as_mut() {
-                Some(endpoint)=>endpoint.poll(eligible),
-                None=>Ok(None),
+            },|| {
+                if let Some(lane)=refresh.as_mut() {return lane.poll(eligible);}
+                match admission.as_mut() {
+                    Some(endpoint)=>endpoint.poll(eligible).map(|choice|choice.map(LiveBoundary::Geometry)),
+                    None=>Ok(None),
+                }
             })?;
             let (identity,job,admitted)=match event {
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
-                ReadEvent::Control(choice)=>{
+                ReadEvent::Control(LiveBoundary::RefreshBegin(choice))=>{
+                    use crate::native_selected_refresh_event::{SelectedRefreshEventScope,SelectedRefreshLeg};
+                    let lane=refresh.as_mut().ok_or("lost selected refresh controller")?;
+                    let epoch=lane.epoch;
+                    let scope=SelectedRefreshEventScope{
+                        preview:epoch,scanout:flips.presentation_epoch().ok_or("refresh owner has expired")?,
+                        operation:crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_REFRESH)
+                            .ok_or("refresh operation generation exhausted")?,
+                        leg:SelectedRefreshLeg::Apply,
+                    };
+                    let (plan,receipt,mut txn)=flips.apply_catalog_selected_refresh(
+                        &lane.catalog,choice,scope,&refresh_attempted,&refresh_uncertain,
+                        ||{guard()?;Ok(Some(scope))})?;
+                    let notice=flips.catalog_refresh_notice(&plan,&txn,&receipt,
+                        ||{guard()?;Ok(Some(epoch))})?;
+                    let ack=send_live_refresh_notice(notice,&mode_lane,&mut guard)?;
+                    flips.finish_catalog_refresh_apply(&plan,&mut txn,&receipt,ack,
+                        ||{guard()?;Ok(Some(epoch))})?;
+                    lane.transaction=Some((plan,txn));
+                    println!("MELANIA_NATIVE_SELECTED_LIVE_REFRESH_APPLY={} after_frame={}",
+                        scope.operation,prior.ok_or("refresh began before any confirmed frame")?.sequence);
+                    continue;
+                }
+                ReadEvent::Control(LiveBoundary::RefreshDecide)=>{
+                    use crate::native_output_dispatch::SelectedRefreshSettlement;
+                    let lane=refresh.as_mut().ok_or("lost selected refresh controller")?;
+                    let epoch=lane.epoch;
+                    let (plan,txn)=lane.transaction.as_mut().ok_or("missing active refresh preview")?;
+                    match flips.settle_catalog_selected_refresh(plan,txn,&refresh_attempted,&refresh_uncertain,
+                        Instant::now(),||{guard()?;Ok(Some(epoch))})? {
+                        SelectedRefreshSettlement::Pending=>return Err("refresh decision reached an unsettled frame boundary".into()),
+                        SelectedRefreshSettlement::Reprobe=>return Err("refresh ownership changed; reprobe required".into()),
+                        SelectedRefreshSettlement::Kept=>println!("MELANIA_NATIVE_SELECTED_LIVE_REFRESH_KEEP=true"),
+                        SelectedRefreshSettlement::Restored(receipt)=>{
+                            let notice=flips.catalog_refresh_notice(plan,txn,&receipt,
+                                ||{guard()?;Ok(Some(epoch))})?;
+                            let ack=send_live_refresh_notice(notice,&mode_lane,&mut guard)?;
+                            if !flips.finish_catalog_refresh_restore(plan,txn,&receipt,ack,&refresh_uncertain,
+                                ||{guard()?;Ok(Some(epoch))})? {
+                                return Err("refresh reverse never rejoined the owned frame boundary".into());
+                            }
+                            println!("MELANIA_NATIVE_SELECTED_LIVE_REFRESH_RESTORE=true");
+                        }
+                    }
+                    lane.transaction=None;
+                    lane.catalog=LiveRefresh::catalog(&card,epoch,&mut guard)?;
+                    continue;
+                }
+                ReadEvent::Control(LiveBoundary::Geometry(choice))=>{
                     let identity=prior.ok_or("cannot apply a mode before any confirmed frame")?;
                     let request=admission.take().ok_or("missing live mode admission")?.admit(&card,choice,&mut guard)?;
                     println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOUNDARY_PREVIEW_AFTER={}",identity.sequence);
@@ -2563,6 +2710,14 @@ fn run_active_multi_shm(
         }
     }
     if !atomic && !withdrawn {
+        if selected_refresh && (refresh_attempted.load(std::sync::atomic::Ordering::Acquire) ||
+            refresh_uncertain.load(std::sync::atomic::Ordering::Acquire)) {
+            // An unproved modeset/lease must not fall through to a legacy
+            // write based on pre-preview output IDs.
+            for entry in &mut rollback {entry.ownership_lost=true;}
+            retain_owned_buffers=true;
+            cleanup=Some("selected refresh left an uncertain scanout; lease must retire".into());
+        }
         if let Err(error)=guard() {
             for entry in &mut rollback {entry.ownership_lost=true;}
             cleanup=Some(Box::<dyn Error>::from(error));
