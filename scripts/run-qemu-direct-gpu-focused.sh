@@ -372,7 +372,7 @@ if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --nati
   bootstrap_packages+=(xwayland libgtk-4-1)
 fi
 if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only)
-      || ( "$dual_refresh_active_selected" == 1 && "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK ) ]]; then
+      || ( "${dual_refresh_active_selected:-0}" == 1 && "${MELANIA_QEMU_FOCUSED_SETTINGS_TRY:-}" == YES_DISPOSABLE_QEMU_GTK ) ]]; then
   gtk_display="$root/target/debug/melania-gtk-display-fixture"
   [[ -x "$gtk_display" ]] || { echo 'Build the real GTK Settings test harness first' >&2; exit 78; }
   payload+=("melania-gtk-display-fixture=$gtk_display")
