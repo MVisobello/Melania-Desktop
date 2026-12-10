@@ -39,6 +39,20 @@ class ScopedRefreshEvent(unittest.TestCase):
         self.assertTrue(probe.validate_active_cookie([lines[1]], "candidate", (45 << 32) + 1))
 
 
+    def test_native_writer_marker_must_name_the_same_crtc_in_order(self):
+        scoped = "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT="
+        tag = "MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE="
+        native = "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_NATIVE_WRITER="
+        cookie = 2**63 + 1
+        apply = scoped+f"candidate cookie:{cookie}"
+        write = native+f"candidate cookie:{cookie} crtc:42 sequence:0"
+        flip = tag+f"candidate right:43:42:53 left:36:35:52 cookie:{cookie}"
+        self.assertTrue(probe.validate_active_cookie([apply,write,flip], "candidate", cookie))
+        for lines in ([apply,write.replace("crtc:42","crtc:35"),flip],
+                      [write,apply,flip], [apply,write,write,flip]):
+            self.assertFalse(probe.validate_active_cookie(lines, "candidate", cookie))
+
+
 class RefreshObservation(unittest.TestCase):
     def setUp(self):
         # QEMU preferred numerical timing and VESA established DMT timing.

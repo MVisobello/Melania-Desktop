@@ -658,6 +658,15 @@ def validate_active_cookie(lines, phase, cookie):
     actual = [i for i, line in enumerate(lines) if line.startswith(prefix)]
     tagged = [i for i, line in enumerate(lines)
               if line.startswith("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=" + phase + " ")]
+    native = "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_NATIVE_WRITER="
+    if any(line.startswith(native) for line in lines):
+        records = [(i, line) for i, line in enumerate(lines) if line.startswith(native+phase+" ")]
+        if len(records)!=1 or len(actual)!=1 or len(tagged)!=1 or not actual[0]<records[0][0]<tagged[0]:
+            return False
+        write = re.fullmatch(re.escape(native+phase+f" cookie:{cookie} ") + r"crtc:([1-9][0-9]*) sequence:([0-9]+)", records[0][1])
+        route = re.search(r" right:[1-9][0-9]*:([1-9][0-9]*):[1-9][0-9]* ", lines[tagged[0]])
+        if not write or not route or write[1]!=route[1] or int(write[2])>=2**32:
+            return False
     allowed = {scoped + f"candidate cookie:{2**63+1}", scoped + f"restored cookie:{2**63+2}"}
     return (len(scoped_records) == len(set(scoped_records)) and set(scoped_records) <= allowed and
             cookie == expected and len(actual) == len(tagged) == 1 and
@@ -721,7 +730,8 @@ def validate_active_kept_serial(lines):
         "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_MANUAL_RESTORE_MS=","MELANIA_NATIVE_WINDOW_REMOVED=",
         "MELANIA_NATIVE_PERSISTENT_KMS_DRAIN_PENDING=","MELANIA_QEMU_ACTIVE_SELECTED_TERMINAL_NO_RESET=",
         "MELANIA_NATIVE_QEMU_SELECTED_TAGGED_TERMINAL_DISPOSABLE=","MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=4")
-    if any(line.startswith(forbidden+("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT=restored ",)) for line in lines):
+    if any(line.startswith(forbidden+("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT=restored ",
+            "MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_NATIVE_WRITER=restored ")) for line in lines):
         raise ValueError("kept refresh reversed or entered an unverified terminal state")
 
 

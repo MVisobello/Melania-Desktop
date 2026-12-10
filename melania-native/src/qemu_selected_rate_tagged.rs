@@ -219,23 +219,27 @@ pub(super) fn exercise_classified(
     if settle.is_some()!=presenter.is_some() || transaction.is_some()!=presenter.is_some() {
         return Err("retained diagnostic requires the original presenter before submission".into());
     }
-    if let Some(presenter)=presenter.as_deref_mut() {
+    let prepared=if let Some(presenter)=presenter.as_deref_mut() {
         let prepared=presenter.prepare_selected_refresh(right.connector,after)?;
         presenter.test_prepared_selected_refresh(&prepared,&mut guard)?;
         println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_TEST_ONLY=true");
         println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_PRESENTER_TEST_ONLY=true");
-    }
+        Some(prepared)
+    } else {None};
     let (key,incumbent)=get_property(card,right.crtc,b"MODE_ID")?;
     let property=card.get_property(key)?;
     if incumbent==0 || !property.mutable() || property.value_type()!=property::ValueType::Blob {
         return Err("tagged diagnostic lacks mutable incumbent MODE_ID".into());
     }
     let mut blobs=HeldModeBlobs{inner:TrialModeBlobs{card,ids:Vec::new()},attempted};
-    let candidate_blob=blobs.inner.create(&after)?;
-    let rollback_blob=blobs.inner.create(&before)?;
-    if candidate_blob==rollback_blob || incumbent==candidate_blob || incumbent==rollback_blob {
-        return Err("tagged diagnostic did not retain distinct owned candidate/recovery blobs".into());
-    }
+    let legacy_targets=if prepared.is_none() {
+        let candidate_blob=blobs.inner.create(&after)?;
+        let rollback_blob=blobs.inner.create(&before)?;
+        if candidate_blob==rollback_blob || incumbent==candidate_blob || incumbent==rollback_blob {
+            return Err("tagged diagnostic did not retain distinct owned candidate/recovery blobs".into());
+        }
+        Some((candidate_blob,rollback_blob))
+    } else {None};
     let mut candidate_modes=modes.clone();
     candidate_modes.iter_mut().find(|mode|mode.crtc==right.crtc).ok_or("lost selected mode")?.mode=after;
     let verify=|expected:&[_],id:u64,guard:&mut dyn FnMut()->Result<(),String>|->Result<(),Box<dyn Error>>{
@@ -252,29 +256,48 @@ pub(super) fn exercise_classified(
         Ok(())
     };
     let pid=u64::from(std::process::id())<<32;
-    for (phase,source,target,expected_source,expected_result,cookie) in [
-        (TaggedPhase::Candidate,incumbent,candidate_blob,modes.as_slice(),candidate_modes.as_slice(),pid|1),
-        (TaggedPhase::Restored,candidate_blob,rollback_blob,candidate_modes.as_slice(),modes.as_slice(),pid|2),
+    let mut source=incumbent;
+    let per_leg_uncertainty=AtomicBool::new(false);
+    for (phase,expected_source,expected_result,cookie) in [
+        (TaggedPhase::Candidate,modes.as_slice(),candidate_modes.as_slice(),pid|1),
+        (TaggedPhase::Restored,candidate_modes.as_slice(),modes.as_slice(),pid|2),
     ] {
         verify(expected_source,source,&mut guard)?;
-        card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,
-            selected_mode_id_r0_request(right.crtc,key,target))?;
-        verify(expected_source,source,&mut guard)?;
         let leg=match phase {TaggedPhase::Candidate=>SelectedRefreshLeg::Apply,TaggedPhase::Restored=>SelectedRefreshLeg::Restore};
-        let current_scope=||->Result<Option<SelectedRefreshEventScope>,Box<dyn Error>>{
+        let current_scope=||->Result<Option<SelectedRefreshEventScope>,String>{
             let Some((preview,operation))=transaction else {return Ok(None);};
             let scanout=presenter.as_deref().and_then(|owner|owner.presentation_epoch())
                 .ok_or("selected refresh presenter lost its scanout acquisition")?;
             Ok(Some(SelectedRefreshEventScope{preview,scanout,operation,leg}))
         };
-        let (event,matched)=selected_tagged_commit(card,right.crtc,key,target,cookie,attempted,&mut guard,current_scope()?)?;
-        verify(expected_result,target,&mut guard)?;
         let label=match phase {TaggedPhase::Candidate=>"candidate",TaggedPhase::Restored=>"restored"};
+        let (event,target)=if let Some(prepared)=prepared.as_ref() {
+            let plan=presenter.as_deref().ok_or("lost original selected presenter")?
+                .selected_refresh_observation(prepared)?;
+            let expected=current_scope()?.ok_or("lost selected phase scope")?;
+            let proof=super::native_selected_refresh_write::write_selected_refresh_leg(
+                card,plan,expected,&per_leg_uncertainty,attempted,||{
+                    guard()?;
+                    current_scope()
+                })?;
+            verify(expected_result,proof.mode_blob,&mut guard)?;
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT={label} cookie:{}",proof.cookie);
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_NATIVE_WRITER={label} cookie:{} crtc:{} sequence:{}",
+                     proof.cookie,u32::from(proof.crtc),proof.sequence);
+            (VerifiedTaggedModeCompletion{crtc:proof.crtc,cookie:proof.cookie,
+                submitted:proof.submitted,verified:proof.verified},proof.mode_blob)
+        } else {
+            let (candidate,rollback)=legacy_targets.ok_or("lost disposable mode blobs")?;
+            let target=match phase {TaggedPhase::Candidate=>candidate,TaggedPhase::Restored=>rollback};
+            card.atomic_commit(AtomicCommitFlags::TEST_ONLY|AtomicCommitFlags::ALLOW_MODESET,
+                selected_mode_id_r0_request(right.crtc,key,target))?;
+            verify(expected_source,source,&mut guard)?;
+            let (event,_)=selected_tagged_commit(card,right.crtc,key,target,cookie,attempted,&mut guard,None)?;
+            verify(expected_result,target,&mut guard)?;
+            (event,target)
+        };
+        source=target;
         let (_,cookie,_,_)=event.identity();
-        if let Some(matched)=matched {
-            matched.finish(current_scope()?,right.crtc,Instant::now())?;
-            println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_SCOPED_EVENT={label} cookie:{cookie}");
-        }
         println!("MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE={label} right:{}:{}:{} left:{}:{}:{} cookie:{cookie}",
             u32::from(right.connector),u32::from(right.crtc),u32::from(right.original_fb),
             u32::from(left.connector),u32::from(left.crtc),u32::from(left.original_fb));
@@ -292,9 +315,9 @@ pub(super) fn exercise_classified(
             }
         }
     }
-    verify(&modes,rollback_blob,&mut guard)?;
+    verify(&modes,source,&mut guard)?;
     blobs.inner.close()?;
-    verify(&modes,rollback_blob,&mut guard)?;
+    verify(&modes,source,&mut guard)?;
     Ok(None)
 }
 
