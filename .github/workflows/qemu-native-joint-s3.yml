@@ -61,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -75,12 +75,14 @@ jobs:
           mkdir -p reports/x11-sleep-continuity target/debug
           git rev-parse HEAD | tee reports/x11-sleep-continuity/checkout-sha.txt
           git rev-parse 'HEAD^{tree}' > reports/x11-sleep-continuity/source-tree.txt
-          test "$(git rev-parse HEAD^1)" = 'd18625dcc5cdc22fb0bc35a995cfe95471f29319'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = '7fd65447a5be1a89f4a28d4dc1a7819a7f83ba50'
-          test "$(git rev-parse HEAD~3)" = '6560250bdac7d7f24fd5994210fc45149d95fa57'
-          test "$(git rev-parse 'HEAD~3^{tree}')" = '18d38b1a4ff70f93b3f578cb910f217c16d6e0e4'
-          test "$(git rev-parse HEAD~4)" = '6fe720ceb9ae850e7a92e016d115d42e6ca2bd72'
-          test "$(git rev-parse 'HEAD~4^{tree}')" = 'b9fcfe99c72fcb5932821e7de3fff669caf0e402'
+          test "$(git rev-parse HEAD^1)" = '123526f80ae3739567672ffe04e0bd2c578f2f8e'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 'b552fc1937b17b3aad9bb60dc668cf7caa7e6e30'
+          test "$(git rev-parse HEAD~2)" = 'd18625dcc5cdc22fb0bc35a995cfe95471f29319'
+          test "$(git rev-parse 'HEAD~2^{tree}')" = '7fd65447a5be1a89f4a28d4dc1a7819a7f83ba50'
+          test "$(git rev-parse HEAD~4)" = '6560250bdac7d7f24fd5994210fc45149d95fa57'
+          test "$(git rev-parse 'HEAD~4^{tree}')" = '18d38b1a4ff70f93b3f578cb910f217c16d6e0e4'
+          test "$(git rev-parse HEAD~5)" = '6fe720ceb9ae850e7a92e016d115d42e6ca2bd72'
+          test "$(git rev-parse 'HEAD~5^{tree}')" = 'b9fcfe99c72fcb5932821e7de3fff669caf0e402'
           sudo apt-get -o Acquire::http::No-Cache=true update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \

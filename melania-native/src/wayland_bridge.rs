@@ -3901,6 +3901,29 @@ impl BridgeState {
         }
     }
 }
+/// The retired pre-sleep importer cannot consume the separately
+/// verified X11 redraw. The normal renderer and ordinary input remain
+/// revoked; the bounded wake slot still validates the original X11 role,
+/// pixels, callback and protected KMS lease.
+fn qemu_pre_dma_owns_commit(
+    pre_epoch:bool, fresh_export:bool, importer_live:bool, original_x11_wake_slot:bool,
+    ordinary_revoked:bool,
+)->bool {
+    pre_epoch && !fresh_export &&
+        (importer_live || !original_x11_wake_slot || !ordinary_revoked)
+}
+
+#[cfg(test)]
+#[test]
+fn joint_s3_native_pre_dma_yields_only_to_the_scoped_awake_x11_redraw() {
+    assert!(qemu_pre_dma_owns_commit(true,false,true,true,true));
+    assert!(qemu_pre_dma_owns_commit(true,false,false,true,false));
+    assert!(qemu_pre_dma_owns_commit(true,false,false,false,true));
+    assert!(!qemu_pre_dma_owns_commit(true,false,false,true,true));
+    assert!(!qemu_pre_dma_owns_commit(true,true,true,true,true));
+    assert!(!qemu_pre_dma_owns_commit(false,false,true,true,true));
+}
+
 impl CompositorHandler for BridgeState {
     fn compositor_state(&mut self)->&mut CompositorState {&mut self.compositor}
     fn client_compositor_state<'a>(&self,client:&'a Client)->&'a CompositorClientState {
@@ -3913,7 +3936,13 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
-        if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|s.pre_epoch.is_some() && s.fresh.is_none()) {
+        let original_x11_wake_slot=self.qemu_combined_sleep_clients &&
+            self.qemu_wake_frame.as_ref().is_some_and(|frame|frame.x11);
+        let ordinary_revoked=!self.lifecycle.seat_active() &&
+            self.native_presentation_guard.permanently_revoked();
+        if let Some(scope)=self.qemu_s3_dma_protocol.as_mut().filter(|s|
+            qemu_pre_dma_owns_commit(s.pre_epoch.is_some(),s.fresh.is_some(),s.renderer.is_some(),
+                original_x11_wake_slot,ordinary_revoked)) {
             let assignment=with_states(surface,|states|{
                 let mut attrs=states.cached_state.get::<SurfaceAttributes>();
                 let attrs=attrs.current();
