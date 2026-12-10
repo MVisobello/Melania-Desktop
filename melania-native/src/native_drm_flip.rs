@@ -183,6 +183,41 @@ impl DrmFlipEventRouter {
     }
 }
 
+/// Correlate a selected atomic modeset on an *exclusive* DRM event queue.
+/// Regular rendering keeps using the routed page-flip API above. Never use
+/// this for a shared reader: any unrelated event is an ambiguous outcome.
+/// This verifies event identity, not current connector/mode/FB readback.
+#[derive(Debug)]
+pub(crate) struct SelectedModeEvent {
+    crtc: crtc::Handle,
+    cookie: std::num::NonZeroU64,
+}
+
+impl SelectedModeEvent {
+    pub(crate) fn new(crtc: crtc::Handle, cookie: std::num::NonZeroU64) -> Self {
+        Self { crtc, cookie }
+    }
+
+    /// Consume the expectation even on failure. The presenter must revoke
+    /// the device epoch on ambiguity, not wait for a later matching event.
+    pub(crate) fn verify(self, bytes: &[u8]) -> Result<u32, &'static str> {
+        // Linux UAPI drm_event_vblank: native endian, 8-byte event header,
+        // full 64-bit user_data, timeval (32-bit components), seq, CRTC ID.
+        // DRM_EVENT_FLIP_COMPLETE is 2. A complete unrelated record in this
+        // read is rejected rather than silently discarded.
+        let bytes: &[u8; 32] = bytes.try_into().map_err(|_| "unexpected DRM event batch length")?;
+        let word = |offset| u32::from_ne_bytes(bytes[offset..offset+4].try_into().unwrap());
+        let cookie = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+        if word(0) != 2 || word(4) != 32 || word(20) >= 1_000_000 {
+            return Err("malformed DRM page-flip completion");
+        }
+        if cookie != self.cookie.get() || word(28) != u32::from(self.crtc) {
+            return Err("DRM completion does not match the selected modeset");
+        }
+        Ok(word(24))
+    }
+}
+
 /// A bounded poll interval is not the full deadline for a long wait.
 /// This helper also keeps the decision deterministic in regression tests.
 fn deadline_expired(now: Instant, deadline: Instant) -> bool {

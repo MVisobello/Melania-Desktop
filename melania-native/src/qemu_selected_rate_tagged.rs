@@ -14,11 +14,9 @@ const _:()={
 };
 
 fn exact_event(bytes:&[u8],crtc:u32,cookie:u64)->bool {
-    if bytes.len()!=32 || cookie==0 {return false;}
-    let word=|i|u32::from_ne_bytes(bytes[i..i+4].try_into().unwrap());
-    word(0)==drm_ffi::DRM_EVENT_FLIP_COMPLETE && word(4)==32 &&
-        u64::from_ne_bytes(bytes[8..16].try_into().unwrap())==cookie &&
-        word(28)==crtc && word(20)<1_000_000
+    drm::control::from_u32(crtc).zip(std::num::NonZeroU64::new(cookie))
+        .is_some_and(|(crtc,cookie)|
+           crate::native_drm_flip::SelectedModeEvent::new(crtc,cookie).verify(bytes).is_ok())
 }
 
 fn poll_flags(card:&DrmDeviceFd, millis:i32)->io::Result<PollFlags>{
@@ -197,6 +195,12 @@ pub(super) fn exercise_classified(
     if crate::outputs::exact_mode_key(&left_mode).is_none_or(|key|(key.width,key.height,key.refresh_millihz)!=(1280,800,74994))
         || left.original_fb==right.original_fb {return Err("tagged diagnostic lost spectator or unique fronts".into());}
     let after=guardless_exact_r0_pair(card,right,before)?;
+    if settle.is_some() {
+        let plan=crate::native_output_topology::SelectedRefreshPlan::from_observation(
+            &routes,&modes,right.connector,after,|mode|crate::outputs::exact_mode_key(&mode))?;
+        crate::native_atomic_output_test::test_selected_refresh(card,&plan,&mut guard)?;
+        println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_TEST_ONLY=true");
+    }
     let (key,incumbent)=get_property(card,right.crtc,b"MODE_ID")?;
     let property=card.get_property(key)?;
     if incumbent==0 || !property.mutable() || property.value_type()!=property::ValueType::Blob {

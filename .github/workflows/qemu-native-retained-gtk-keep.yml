@@ -1,7 +1,7 @@
-name: GTK parity with the generic retained refresh plan
+name: GTK selected refresh kernel preflight and event
 on:
   push:
-    branches: ['probe/monitor/native-retained-gtk-keep/r1']
+    branches: ['probe/monitor/native-retained-gtk-kernel/r1']
     paths: ['.github/workflows/qemu-native-retained-gtk-keep.yml']
 permissions:
   contents: read
@@ -73,6 +73,11 @@ jobs:
           qemu-system-x86_64 --version > "$MELANIA_QEMU_NATIVE_REPORT_DIR/qemu-version.txt"
           bash scripts/run-qemu-direct-gpu-focused.sh
           proof="$MELANIA_QEMU_NATIVE_REPORT_DIR/serial.normalized.log"
+          awk '
+            /^MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_TEST_ONLY=true$/ { test_only=NR; n++ }
+            /^MELANIA_NATIVE_QEMU_SELECTED_TAGGED_RATE=candidate / { presented=NR; m++ }
+            END { exit !(n==1 && m==1 && test_only<presented) }
+          ' "$proof"
           if [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
             test "$(grep -Fxc 'MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_COHORT_ADOPTED=true' "$proof")" = 1
           elif grep -Fqx 'MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_COHORT_ADOPTED=true' "$proof"; then
