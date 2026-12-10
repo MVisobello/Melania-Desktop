@@ -212,6 +212,20 @@ fn gtk_settings_keeps_live_native_display() {
         let Some((w,h,rate))=timing_label(&label) else {continue;};
         available.push((index,w,h,rate));
     }
+    if std::env::var("MELANIA_QEMU_GTK_OWNED_REFRESH").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+        assert_eq!(side,"secondary");
+        let matches=available.iter().filter(|&&(_,w,h,rate)|(w,h,rate)==(1024,768,74993))
+            .collect::<Vec<_>>();
+        let [choice]=matches.as_slice() else {panic!("missing unique 74.993 Hz for selected monitor");};
+        mode.set_selected(choice.0);
+        spin("same-extent refresh can be tried",||apply.is_sensitive() && apply.is_mapped());
+        apply.emit_clicked();
+        spin("refresh confirmation is available",|| keep.is_mapped() && revert.is_mapped());
+        println!("MELANIA_QEMU_GTK_OWNED_REFRESH_TRY=1024x768@74993");
+        window.close();
+        // Exercise the compositor's timer even after Settings quits.
+        return;
+    }
     let choice=if side=="secondary" {
         let &(index,w,h,rate)=available.iter().filter(|&(_,w,h,rate)|
             (*w,*h)!=(1024,768) && (640..=1600).contains(w) && (480..=1200).contains(h) && *rate>0)

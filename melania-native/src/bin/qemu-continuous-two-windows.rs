@@ -1198,7 +1198,41 @@ fn main()->Result<(),Box<dyn Error>> {
     } else {None};
     let mut translated_assertions=translated.then(||TranslatedPreviewAssertions::begin(&state)).transpose()?;
     let mut previous_done=saved_heads.as_ref().map(|[a,b]|[a.1,b.1]).unwrap_or_default();
+    let refresh_trial=std::env::var("MELANIA_QEMU_OWNED_REFRESH_CLIENT").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let refresh_outputs=if refresh_trial {
+        if !state.multihead_shm || paced_mode_preview || state.multihead_mixed_scale ||
+            state.paired_done.len()!=2 {
+            return Err("owned refresh observer requires the original two-head plain client".into());
+        }
+        let find=|origin|state.paired_done.iter().find(|(_,_,o,_)|*o==origin)
+            .map(|(proxy,mode,origin,_)|(proxy.clone(),*mode,*origin)).ok_or("missing original output");
+        Some([find((0,0))?,find((1280,0))?])
+    } else {None};
     for index in 1..=12u32 {
+        if let Some([left,right])=&refresh_outputs {
+            if index==3 || index==5 {
+                let rate=if index==3 {74993} else {60004};
+                let stage=if index==3 {"candidate"}else{"restored"};
+                let gate=std::path::Path::new("/run/melania-native-qemu").join(format!("owned-refresh-{stage}-sampled"));
+                let deadline=Instant::now()+Duration::from_secs(if index==3 {25}else{63});
+                loop {
+                    queue.roundtrip(&mut state)?;
+                    let match_proxy=|(proxy,mode,origin):&(wl_output::WlOutput,(i32,i32,i32),(i32,i32))|
+                        state.paired_done.iter().any(|(actual,m,o,_)|actual==proxy && m==mode && o==origin);
+                    if gate.is_file() {
+                        if state.paired_done.len()!=2 || !match_proxy(left) ||
+                            !match_proxy(&(right.0.clone(),(1024,768,rate),right.2)) {
+                            return Err("same-proxy selected refresh or unchanged spectator not observed".into());
+                        }
+                        println!("MELANIA_QEMU_OWNED_REFRESH_CLIENT_OUTPUT={stage} rate={rate} proxy={} surface={}",
+                            right.0.id().protocol_id(),second.id().protocol_id());
+                        break;
+                    }
+                    if Instant::now()>=deadline {return Err("owned refresh kernel sample timed out".into());}
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
         if idle_catalog && index>1 {
             std::thread::sleep(Duration::from_millis(900));
             queue.roundtrip(&mut state)?;
