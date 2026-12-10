@@ -23,23 +23,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 6
+          fetch-depth: 7
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD~5)" = 'ec7f77f4fd493ede35a0dcc82743b88b406e9b19'
-          test "$(git rev-parse 'HEAD~5^{tree}')" = 'b4476b3a2e177600fd5c05c8cf5c1ff5d715d23c'
-          test "$(git rev-parse HEAD~3)" = 'f1bb4bac497260eff04f6febdbb91f9cdc6c7ee6'
-          test "$(git rev-parse 'HEAD~3^{tree}')" = '21a5faf8621f6c1a35103c7abad7d9a55d1e73b0'
-          test "$(git rev-parse HEAD~4)" = '47c1da4edd07afa1a8a8d0d7858230befcdeda7a'
-          test "$(git rev-parse HEAD~2)" = 'd263032b4a32a89c021e1037c1571ab1b2ff0194'
-          test "$(git rev-parse 'HEAD~2^{tree}')" = '38cfd171124c4d5dc788b2489103b890063a4ed9'
-          test "$(git rev-parse HEAD^1)" = '1ddb73f6d52f59a2ff210b12bca202021f27c769'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = '908ddf63a8eedc48f8ca1b6950c83925329ac695'
-          cargo test -p melania-native --lib native_selected_refresh_event::tests
+          test "$(git rev-parse HEAD~6)" = 'ec7f77f4fd493ede35a0dcc82743b88b406e9b19'
+          test "$(git rev-parse 'HEAD~6^{tree}')" = 'b4476b3a2e177600fd5c05c8cf5c1ff5d715d23c'
+          test "$(git rev-parse HEAD~4)" = 'f1bb4bac497260eff04f6febdbb91f9cdc6c7ee6'
+          test "$(git rev-parse 'HEAD~4^{tree}')" = '21a5faf8621f6c1a35103c7abad7d9a55d1e73b0'
+          test "$(git rev-parse HEAD~5)" = '47c1da4edd07afa1a8a8d0d7858230befcdeda7a'
+          test "$(git rev-parse HEAD~3)" = 'd263032b4a32a89c021e1037c1571ab1b2ff0194'
+          test "$(git rev-parse 'HEAD~3^{tree}')" = '38cfd171124c4d5dc788b2489103b890063a4ed9'
+          test "$(git rev-parse HEAD~2)" = '1ddb73f6d52f59a2ff210b12bca202021f27c769'
+          test "$(git rev-parse 'HEAD~2^{tree}')" = '908ddf63a8eedc48f8ca1b6950c83925329ac695'
+          test "$(git rev-parse HEAD^1)" = 'a8dabe5a7ef3657fa04829f5d64b7eb94acbdcf6'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 'e6e9253af6e4145b2b07e957d1639bdc8bd10055'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_active_selected.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
@@ -51,6 +52,8 @@ jobs:
             pkg-config libgtk-4-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-system-gui qemu-utils cloud-image-utils genisoimage curl dbus-daemon libglib2.0-bin
+          cargo test -p melania-native --lib native_selected_refresh_event::tests | tee "$RUNNER_TEMP/scoped-mode.test"
+          grep -Fq "2 passed; 0 failed" "$RUNNER_TEMP/scoped-mode.test"
           cargo test -p melania-native --lib active_selected_normal_spare_remains_scoped | tee "$RUNNER_TEMP/active-spare.test"
           grep -Fq "1 passed; 0 failed" "$RUNNER_TEMP/active-spare.test"
           cargo test -p melania-native --lib exact_virtual_startup_selects_only_unique_dmt_and_full_alternate | tee "$RUNNER_TEMP/exact-dmt.test"
