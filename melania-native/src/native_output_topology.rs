@@ -356,40 +356,102 @@ pub fn verify_unchanged_scanout_epoch<M:PartialEq>(
     Ok(())
 }
 
-/// Plan an in-place, same-extent refresh adoption. All live objects, the
-/// complete spectator timings, and every framebuffer viewport must still
-/// match. The supplied candidate is an already verified backend result,
-/// never a mode picker label or a width/height-only approximation.
+/// Read-only plan for an in-place refresh change. Pin the entire current
+/// scanout cohort, but propose a new raw mode for only the selected CRTC.
+/// This is not a DRM submission, completion receipt or lease grant.
+#[derive(Debug)]
+pub struct SelectedRefreshPlan<M> {
+    routes:NativeOutputTopology,
+    before:Vec<ActiveOutputTiming<M>>,
+    selected:usize,
+    candidate:M,
+}
+
+impl<M:Copy+PartialEq> SelectedRefreshPlan<M> {
+    pub fn from_observation(
+        routes:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+        connector:connector::Handle,candidate:M,
+        key:impl Fn(M)->Option<crate::outputs::ExactModeKey>,
+    )->Result<Self,String> {
+        // Validate both sizes, uniqueness and complete CRTC coverage before
+        // allocating or searching the bounded canonical snapshots.
+        verify_unchanged_scanout_epoch(routes,timings,routes,timings)?;
+        let route=routes.active.iter().find(|r|r.connector==connector)
+            .ok_or("refresh candidate selected an inactive connector")?;
+        let mut before=timings.to_vec();
+        before.sort_unstable_by_key(|t|u32::from(t.crtc));
+        let selected=before.iter().position(|t|t.crtc==route.crtc)
+            .ok_or("refresh candidate lacks its active CRTC")?;
+        let original=before[selected].mode;
+        let old=key(original).ok_or("refresh baseline mode lacks exact timing")?;
+        let new=key(candidate).ok_or("refresh candidate mode lacks exact timing")?;
+        if original==candidate || (old.width,old.height)!=(route.width,route.height) ||
+            (new.width,new.height)!=(old.width,old.height) ||
+            old.refresh_millihz==0 || new.refresh_millihz==0 ||
+            old.refresh_millihz==new.refresh_millihz {
+            return Err("candidate is not an exact same-extent refresh change".into());
+        }
+        let mut routes=routes.clone();
+        routes.active.sort_unstable_by_key(|r|u32::from(r.connector));
+        Ok(Self{routes,before,selected,candidate})
+    }
+
+    pub fn original(&self)->ActiveOutputTiming<M> { self.before[self.selected] }
+
+    pub fn candidate(&self)->ActiveOutputTiming<M> {
+        ActiveOutputTiming{mode:self.candidate,..self.original()}
+    }
+
+    pub fn verify_baseline(
+        &self,live:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+    )->Result<(),String> {
+        self.verify_observation(&self.before,live,timings)
+    }
+
+    /// Any topology, route, FB_ID, viewport or spectator timing drift is
+    /// rejected, even when the new dimensions/rate labels look identical.
+    /// The caller still needs its independently matched DRM event and
+    /// valid seat ownership before adopting this observation.
+    pub fn verify(
+        &self,live:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+    )->Result<(),String> {
+        let mut expected=self.before.clone();
+        expected[self.selected]=self.candidate();
+        self.verify_observation(&expected,live,timings)
+    }
+
+    fn verify_observation(
+        &self,expected:&[ActiveOutputTiming<M>],
+        live:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+    )->Result<(),String> {
+        verify_unchanged_scanout_epoch(live,timings,live,timings)?;
+        let mut live=live.clone();
+        live.active.sort_unstable_by_key(|r|u32::from(r.connector));
+        let mut observed=timings.to_vec();
+        observed.sort_unstable_by_key(|t|u32::from(t.crtc));
+        verify_unchanged_scanout_epoch(&self.routes,expected,&live,&observed)
+    }
+}
+
+/// Join the same fixed-scope tagged transaction already proven by the
+/// probe to the generic planner. The probe still owns all DRM/seat events.
 pub(crate) fn retained_refresh_adoption<M:Copy+PartialEq>(
     pinned_routes:&NativeOutputTopology,pinned:&[ActiveOutputTiming<M>],
     selected:connector::Handle,expected:&[ActiveOutputTiming<M>],
     observed_routes:&NativeOutputTopology,observed:&[ActiveOutputTiming<M>],
     mode_key:impl Fn(M)->Option<(u16,u16,u32)>,
 )->Result<ActiveOutputTiming<M>,String>{
-    verify_unchanged_scanout_epoch(pinned_routes,pinned,pinned_routes,pinned)?;
-    verify_unchanged_scanout_epoch(pinned_routes,expected,observed_routes,observed)?;
-    let route=pinned_routes.active.iter().find(|route|route.connector==selected)
+    let route=pinned_routes.active.iter().find(|r|r.connector==selected)
         .ok_or("retained candidate targets an unowned connector")?;
-    let mut adopted=None;
-    for (before,after) in pinned.iter().zip(expected) {
-        if before.crtc!=after.crtc || before.position!=after.position {
-            return Err("retained candidate moved a framebuffer viewport".into());
-        }
-        if before.crtc!=route.crtc {
-            if before!=after {return Err("retained candidate changed a spectator timing".into());}
-            continue;
-        }
-        let (width,height,old_rate)=mode_key(before.mode).ok_or("invalid pinned refresh timing")?;
-        let (new_width,new_height,new_rate)=mode_key(after.mode).ok_or("invalid kept refresh timing")?;
-        if (width,height)!=(route.width,route.height) || (new_width,new_height)!=(width,height) ||
-            old_rate==0 || new_rate==0 || old_rate==new_rate {
-            return Err("retained candidate is not an exact same-extent refresh change".into());
-        }
-        adopted=Some(*after);
-    }
-    adopted.ok_or_else(||"retained candidate timing missing".into())
+    let candidate=expected.iter().find(|timing|timing.crtc==route.crtc)
+        .ok_or("retained candidate timing missing")?;
+    let plan=SelectedRefreshPlan::from_observation(
+        pinned_routes,pinned,selected,candidate.mode,|mode|mode_key(mode).map(
+            |(width,height,refresh_millihz)|crate::outputs::ExactModeKey{width,height,refresh_millihz}))?;
+    plan.verify(pinned_routes,expected)?;
+    plan.verify(observed_routes,observed)?;
+    Ok(plan.candidate())
 }
-
 
 /// Verify readback after one named connector disappears during a preview.
 /// Other connectors must retain their exact route, framebuffer, full timing

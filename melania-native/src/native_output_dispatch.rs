@@ -748,6 +748,7 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
             if !self.verify_quiescent_topology()? {
                 return Err("retained Keep dispatcher did not revalidate after adoption".into());
             }
+            println!("MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_COHORT_ADOPTED=true");
             Ok(())
         })();
         if result.is_err() {self.revoke();}

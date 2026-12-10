@@ -1,4 +1,4 @@
-name: Isolated GTK decisions for retained display refresh
+name: GTK parity with the generic retained refresh plan
 on:
   push:
     branches: ['probe/monitor/native-retained-gtk-keep/r1']
@@ -30,8 +30,8 @@ jobs:
       - name: Compile real native DRM probe
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = '6a36bd918cdc94528f2df5b42cf87d87e7e3e2f0'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = 'd1b16a718811c2c2ebbaa0caa4e0e3399f2367e8'
+          test "$(git rev-parse HEAD^1)" = 'ec7f77f4fd493ede35a0dcc82743b88b406e9b19'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 'b4476b3a2e177600fd5c05c8cf5c1ff5d715d23c'
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_active_selected.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_dual_edid.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_qemu_native_refresh_probe.py
@@ -72,6 +72,13 @@ jobs:
           git rev-parse 'HEAD^{tree}' > "$MELANIA_QEMU_NATIVE_REPORT_DIR/source-tree.txt"
           qemu-system-x86_64 --version > "$MELANIA_QEMU_NATIVE_REPORT_DIR/qemu-version.txt"
           bash scripts/run-qemu-direct-gpu-focused.sh
+          proof="$MELANIA_QEMU_NATIVE_REPORT_DIR/serial.normalized.log"
+          if [[ "$MELANIA_QEMU_FOCUSED_SETTINGS_TRY" == YES_DISPOSABLE_QEMU_GTK_KEEP ]]; then
+            test "$(grep -Fxc 'MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_COHORT_ADOPTED=true' "$proof")" = 1
+          elif grep -Fqx 'MELANIA_NATIVE_QEMU_ACTIVE_SELECTED_GENERIC_COHORT_ADOPTED=true' "$proof"; then
+            echo "Revert unexpectedly adopted the candidate" >&2
+            exit 1
+          fi
           if [[ "$MELANIA_QEMU_FOCUSED_MODE" == dual-refresh-right-rate-active-selected ]]; then
             test -s "$MELANIA_QEMU_NATIVE_REPORT_DIR/base-image.sha256"
           fi
