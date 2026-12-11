@@ -110,6 +110,8 @@ elif [[ "$mode" == native ]]; then
   if [[ "$persistent" == yes ]]; then
     export MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU
     export MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU
+    # Temporary isolated profiling arm; never exported from an installed entry point.
+    export MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_QEMU=YES_DISPOSABLE_QEMU
   else
     export MELANIA_NATIVE_QEMU_FRAME_TARGET=24 MELANIA_QEMU_CONTINUOUS_FRAMES=24
   fi
@@ -206,6 +208,13 @@ PY_RESOURCES
       grep -Fxq 'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' "$work/render.log" &&
       grep -Fxq 'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' "$work/render.log" ||
       fail persistent_native_shutdown_or_restore_missing
+    awk '
+      /^MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_SAMPLE / {
+        count++; split($2,idle,"="); split($5,wake,"=")
+        if (idle[2]+0>=20 && wake[2]+0>0) good++
+      }
+      END { exit !(count==1 && good==1) }
+    ' "$work/render.log" || fail missing_copied_scene_readiness_wake
   fi
   for ((i=1;i<=frames;i++)); do
 
