@@ -13,6 +13,7 @@ on:
       - 'scripts/qemu-*.py'
       - 'scripts/melania-qemu-native-guest.sh'
       - 'scripts/run-qemu-direct-gpu-focused.sh'
+      - 'tests/test_qemu_focused_signed_apt.py'
   push:
     branches: [main]
     paths:
@@ -26,6 +27,7 @@ on:
       - 'scripts/qemu-*.py'
       - 'scripts/melania-qemu-native-guest.sh'
       - 'scripts/run-qemu-direct-gpu-focused.sh'
+      - 'tests/test_qemu_focused_signed_apt.py'
 permissions:
   contents: read
 concurrency:

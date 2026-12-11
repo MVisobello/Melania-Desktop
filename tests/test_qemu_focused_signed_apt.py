@@ -223,9 +223,12 @@ class FocusedSignedApt(unittest.TestCase):
                 self.assertIn("package_update: false\npackage_upgrade: false", result)
                 launch = result.split("/usr/local/sbin/melania-qemu-focused-apt.sh " + mode + " ", 1)[1]
                 packages = shlex.split(launch.split(" > /dev/ttyS0", 1)[0])
+                # Owned refresh launches the real GTK Settings widgets
+                # inside its VM, just like the display-specific fixtures.
+                gtk_settings = mode.startswith("--gtk-display") or mode == "--owned-refresh-only"
                 extra = (("gdb",) if mode in GDB else
                          ("xwayland", "libgtk-4-1") if mode in XWAYLAND else
-                         ("libgtk-4-1", "xvfb", "xauth") if mode.startswith("--gtk-display") else ())
+                         ("libgtk-4-1", "xvfb", "xauth") if gtk_settings else ())
                 self.assertEqual(tuple(packages), CORE + extra)
                 self.assertEqual("MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM" in launch, mode in GDB)
                 self.assertLess(launch.index('poweroff -f; exit $code'), launch.index("FOCUSED_WORKLOAD_START"))
