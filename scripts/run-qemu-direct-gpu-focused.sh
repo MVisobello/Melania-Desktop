@@ -4,7 +4,8 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU ]] ||
   { echo 'Explicit disposable QEMU opt-in required' >&2; exit 78; }
-case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
+mode="${MELANIA_QEMU_FOCUSED_MODE:-direct}"
+case "$mode" in
   direct)
     guest_arg=--direct-gpu-only
     vm_timeout=850
@@ -178,6 +179,14 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true
     focused=$proof ;;
+  owned-refresh|owned-refresh-keep|owned-refresh-revert)
+    refresh_decision=expire
+    [[ "$mode" != owned-refresh-keep ]] || refresh_decision=keep
+    [[ "$mode" != owned-refresh-revert ]] || refresh_decision=revert
+    guest_arg=--owned-refresh-only
+    vm_timeout=950
+    proof=MELANIA_QEMU_OWNED_REFRESH_PASS=true
+    focused=$proof ;;
   dual-output)
     guest_arg=--dual-output-only
     # Host budget includes cloud provisioning, three separate preview
@@ -220,7 +229,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
+if [[ "$guest_arg" == --owned-refresh-only || "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -248,7 +257,12 @@ if [[ "$guest_arg" == --native-xwayland-clipboard-only || "$guest_arg" == --nati
   payload+=("melania-clipboard-gtk=$gtk_clipboard")
   bootstrap_packages+=(xwayland libgtk-4-1)
 fi
-if [[ ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
+if [[ "$guest_arg" == --owned-refresh-only ]]; then
+  payload+=("refresh-guest.sh=$root/scripts/qemu-owned-refresh-guest.sh"
+    "refresh-inspect.py=$root/scripts/qemu-native-refresh-probe.py"
+    "refresh-verify.py=$root/scripts/qemu-owned-refresh-verify.py")
+fi
+if [[ ("$guest_arg" == --owned-refresh-only || "$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   gtk_display="$root/target/debug/melania-gtk-display-fixture"
   [[ -x "$gtk_display" ]] || { echo 'Build the real GTK Settings test harness first' >&2; exit 78; }
   payload+=("melania-gtk-display-fixture=$gtk_display")
@@ -258,8 +272,13 @@ report="${MELANIA_QEMU_NATIVE_REPORT_DIR:-$root/reports/qemu-direct-gpu}"
 mkdir -p "$report"
 report="$(realpath "$report")"
 work="$(mktemp -d -t melania-direct-gpu-XXXXXXXX)"
-trap 'rm -rf "$work"' EXIT
+edid_bus_pid=''
+trap '[[ -z "$edid_bus_pid" ]] || kill -TERM "$edid_bus_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 cd "$work"
+if [[ "$guest_arg" == --owned-refresh-only ]]; then
+  printf '%s\n' "$refresh_decision" > "$work/refresh-decision.txt"
+  payload+=("refresh-decision.txt=$work/refresh-decision.txt")
+fi
 base=https://cloud-images.ubuntu.com/noble/current
 image=noble-server-cloudimg-amd64.img
 curl --fail --location --retry 3 --connect-timeout 25 --max-time 420 -o "$image" "$base/$image"
@@ -356,10 +375,27 @@ elif [[ "$guest_arg" == --native-xwayland-clipboard-only ]]; then
     --output "$report/native-xwayland-both.ppm" > "$observer_log" 2>&1 &
   drag_pid=$!
 fi
+display_backend=none
+if [[ "$guest_arg" == --owned-refresh-only ]]; then
+  mkdir -m 0700 "$work/edid-bus"
+  edid_socket="$work/edid-bus/control"
+  dbus-daemon --session --nofork --address="unix:path=$edid_socket" > "$report/edid-bus.log" 2>&1 &
+  edid_bus_pid=$!
+  for _ in $(seq 1 50); do
+    [[ -S "$edid_socket" ]] && break
+    kill -0 "$edid_bus_pid" 2>/dev/null || break
+    sleep .05
+  done
+  [[ -S "$edid_socket" ]]
+  display_backend="dbus,addr=unix:path=$edid_socket"
+  observer_log="$report/edid-host-console.log"
+  MELANIA_QEMU_VIRTUAL_EDID_HOST=YES_DISPOSABLE_QEMU     python3 "$root/scripts/qemu-native-dual-edid-host.py" --private-socket "$edid_socket"       --serial "$serial" --before "$observer_timeout" --terminal-disposable-on-failure > "$observer_log" 2>&1 &
+  drag_pid=$!
+fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
+elif [[ "$guest_arg" == --owned-refresh-only || "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 qemu_bound=(python3 "$root/scripts/qemu-disposable-phase-deadline.py"
@@ -368,7 +404,7 @@ set +e
 "${qemu_bound[@]}" \
   qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
+  -display "$display_backend" "${display_device[@]}" -serial "file:$serial" -monitor none -no-reboot \
   -qmp "unix:$work/melania-qmp.sock,server=on,wait=off" \
   -device qemu-xhci,id=melania-usb \
   -device usb-kbd,bus=melania-usb.0 -device usb-tablet,bus=melania-usb.0 \
@@ -390,6 +426,10 @@ if [[ -n "$drag_pid" ]]; then
 fi
 set -e
 if [[ "$drag_status" != 0 ]]; then cat "$observer_log" "$serial"; exit 1; fi
+if [[ "$guest_arg" == --owned-refresh-only ]]; then
+  grep -Fqx 'MELANIA_QEMU_VIRTUAL_EDID_HOST_REQUEST_ACK=true' "$observer_log"
+  grep -Fqx 'MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true' "$observer_log"
+fi
 if [[ "$guest_arg" == --dual-output-only ]]; then
   grep -Fqx 'MELANIA_QEMU_NATIVE_XDG_SHM_MULTIHEAD_POINTER_QMP_NO_CLICK_PASS=true' "$observer_log"
 fi

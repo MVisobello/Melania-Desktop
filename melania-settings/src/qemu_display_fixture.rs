@@ -212,6 +212,42 @@ fn gtk_settings_keeps_live_native_display() {
         let Some((w,h,rate))=timing_label(&label) else {continue;};
         available.push((index,w,h,rate));
     }
+    if std::env::var("MELANIA_QEMU_GTK_OWNED_REFRESH").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+        assert_eq!(side,"secondary");
+        let matches=available.iter().filter(|&&(_,w,h,rate)|(w,h,rate)==(1024,768,74993))
+            .collect::<Vec<_>>();
+        let [choice]=matches.as_slice() else {panic!("missing unique 74.993 Hz for selected monitor");};
+        mode.set_selected(choice.0);
+        spin("same-extent refresh can be tried",||apply.is_sensitive() && apply.is_mapped());
+        apply.emit_clicked();
+        spin("refresh confirmation is available",|| keep.is_mapped() && revert.is_mapped());
+        println!("MELANIA_QEMU_GTK_OWNED_REFRESH_TRY=1024x768@74993");
+        let decision=std::env::var("MELANIA_QEMU_OWNED_REFRESH_DECISION").unwrap();
+        if decision!="expire" {
+            let measured=PathBuf::from(std::env::var_os("MELANIA_QEMU_OWNED_REFRESH_MEASURED").unwrap());
+            spin("a fresh right frame has reached actual KMS",||measured.is_file() &&
+                saw("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=4 generation=4"));
+            let ModeReply::Preview{generation,remaining_ms}=request(&path, ModeCommand::Status).unwrap()
+                else {panic!("expected the original native refresh preview");};
+            assert!(generation>0 && (1..=50_000).contains(&remaining_ms));
+            assert!(keep.is_sensitive() && revert.is_sensitive());
+            let button=match decision.as_str() {
+                "keep"=>&keep,
+                "revert"=>&revert,
+                _=>panic!("invalid native refresh fixture decision"),
+            };
+            println!("MELANIA_QEMU_GTK_OWNED_REFRESH_CLICK={decision}");
+            button.emit_clicked();
+            spin("native renderer settles the chosen action",|| !keep.is_mapped() &&
+                if decision=="keep" {saw("MELANIA_NATIVE_SELECTED_LIVE_REFRESH_KEEP=true")}
+                else {std::fs::read_to_string(&log).is_ok_and(|text|text.lines().any(|line|
+                    line.starts_with("MELANIA_NATIVE_SELECTED_LIVE_REFRESH_RESTORE_MS=")))});
+            println!("MELANIA_QEMU_GTK_OWNED_REFRESH_DONE={decision}");
+        }
+        window.close();
+        // Exercise the compositor's timer even after Settings quits.
+        return;
+    }
     let choice=if side=="secondary" {
         let &(index,w,h,rate)=available.iter().filter(|&(_,w,h,rate)|
             (*w,*h)!=(1024,768) && (640..=1600).contains(w) && (480..=1200).contains(h) && *rate>0)

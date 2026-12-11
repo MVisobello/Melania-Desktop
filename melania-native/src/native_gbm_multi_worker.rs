@@ -669,7 +669,7 @@ struct LiveRefresh {
     endpoint:PreviewSocket,
     epoch:crate::native_mode_preview::ModePreviewEpoch,
     transaction:Option<(crate::native_output_dispatch::PreparedSelectedRefresh,
-        crate::native_refresh_confirmation::RefreshConfirmation)>,
+        crate::native_refresh_confirmation::RefreshConfirmation,Instant)>,
 }
 
 enum LiveBoundary { Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide }
@@ -692,7 +692,7 @@ impl LiveRefresh {
     }
 
     fn poll(&mut self,ready:bool)->io::Result<Option<LiveBoundary>> {
-        if let Some((_,txn))=self.transaction.as_mut() {
+        if let Some((_,txn,_))=self.transaction.as_mut() {
             let active=Some((self.epoch,txn.scope().scanout));
             self.endpoint.pump_selected_refresh(txn,active)?;
             return Ok(txn.advance(active,Instant::now()).map(|_|LiveBoundary::RefreshDecide));
@@ -2282,7 +2282,7 @@ fn run_active_multi_shm(
                     let ack=send_live_refresh_notice(notice,&mode_lane,&mut guard)?;
                     flips.finish_catalog_refresh_apply(&plan,&mut txn,&receipt,ack,
                         ||{guard()?;Ok(Some(epoch))})?;
-                    lane.transaction=Some((plan,txn));
+                    lane.transaction=Some((plan,txn,Instant::now()));
                     println!("MELANIA_NATIVE_SELECTED_LIVE_REFRESH_APPLY={} after_frame={}",
                         scope.operation,prior.ok_or("refresh began before any confirmed frame")?.sequence);
                     continue;
@@ -2291,7 +2291,7 @@ fn run_active_multi_shm(
                     use crate::native_output_dispatch::SelectedRefreshSettlement;
                     let lane=refresh.as_mut().ok_or("lost selected refresh controller")?;
                     let epoch=lane.epoch;
-                    let (plan,txn)=lane.transaction.as_mut().ok_or("missing active refresh preview")?;
+                    let (plan,txn,started)=lane.transaction.as_mut().ok_or("missing active refresh preview")?;
                     match flips.settle_catalog_selected_refresh(plan,txn,&refresh_attempted,&refresh_uncertain,
                         Instant::now(),||{guard()?;Ok(Some(epoch))})? {
                         SelectedRefreshSettlement::Pending=>return Err("refresh decision reached an unsettled frame boundary".into()),
@@ -2305,7 +2305,7 @@ fn run_active_multi_shm(
                                 ||{guard()?;Ok(Some(epoch))})? {
                                 return Err("refresh reverse never rejoined the owned frame boundary".into());
                             }
-                            println!("MELANIA_NATIVE_SELECTED_LIVE_REFRESH_RESTORE=true");
+                            println!("MELANIA_NATIVE_SELECTED_LIVE_REFRESH_RESTORE_MS={}",started.elapsed().as_millis());
                         }
                     }
                     lane.transaction=None;
