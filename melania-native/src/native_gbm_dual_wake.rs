@@ -136,14 +136,7 @@ fn render_black_cohort(
             let route=routes.iter().find(|r|r.connector.get()==output.id).ok_or("foreign black wake output")?;
             let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb).ok_or("lost owned black wake buffer")?;
             let size=(output.physical_width as i32,output.physical_height as i32);
-            {
-                let mut target=renderer.bind(buffer).map_err(|e|e.to_string())?;
-                let mut draw=renderer.render(&mut target,size.into(),Transform::Normal).map_err(|e|e.to_string())?;
-                draw.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])
-                    .map_err(|e|e.to_string())?;
-                draw.finish().map_err(|e|e.to_string())?.wait().map_err(|e|e.to_string())?;
-                verify_blackout_pixels(&mut renderer,size.0,size.1,true).map_err(|e|e.to_string())?;
-            }
+            draw_verified_blackout(&mut renderer,buffer,size).map_err(|e|e.to_string())?;
             coverage.stage(*route,fb.into()).map_err(|e|format!("stage black wake scanout: {e:?}"))?;
             rollback.iter_mut().find(|record|record.owned_fbs.contains(&fb))
                 .ok_or("missing black wake rollback owner")?.submitted=true;

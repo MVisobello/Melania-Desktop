@@ -1381,6 +1381,23 @@ fn sample_direct_gpu_pixel(renderer:&mut GlesRenderer,x:i32,y:i32)
     Ok([pixel[0],pixel[1],pixel[2]])
 }
 
+/// Fill an owned scanout buffer for the protected presentation lane. This
+/// path accepts no app scene, texture, credential, or callback. Callers must
+/// still verify the KMS output and its matching flip before claiming coverage.
+fn draw_verified_blackout(
+    renderer:&mut GlesRenderer, buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+    size:(i32,i32),
+)->Result<(),Box<dyn Error>> {
+    if !(1..=16384).contains(&size.0) || !(1..=16384).contains(&size.1) {
+        return Err("blackout target dimensions out of bounds".into());
+    }
+    let mut target=renderer.bind(buffer)?;
+    let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+    frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+    frame.finish()?.wait()?;
+    verify_blackout_pixels(renderer,size.0,size.1,true)
+}
+
 /// Test-only, synchronous readback of bounded horizontal strips. Restore
 /// pixel-pack state on every return, including a rejected pixel. No PBO
 /// survives into the next swapchain frame. This does not read client data
