@@ -1499,9 +1499,14 @@ pub fn with_qemu_secondary_output(
     let [encoder]=encoders.as_slice() else {
         return Err("dual virtio fixture needs one unclaimed encoder for Virtual-2".into());
     };
-    let mode=*info.modes().iter().find(|mode|
-        mode.size()==(1024,768) && crate::outputs::exact_mode_key(mode).is_some())
-        .ok_or("Virtual-2 did not advertise exact 1024x768 timing")?;
+    let owned_refresh=std::env::var("MELANIA_NATIVE_QEMU_OWNED_SELECTED_REFRESH").as_deref()==Ok("YES_DISPOSABLE_QEMU")
+        && std::env::args_os().nth(1).is_some_and(|arg|arg=="--experimental-wayland-seat");
+    let mut matched=info.modes().iter().filter(|mode|mode.size()==(1024,768) &&
+        crate::outputs::exact_mode_key(mode).is_some_and(|key|!owned_refresh || key.refresh_millihz==60004));
+    let mode=*matched.next().ok_or("Virtual-2 did not advertise exact 1024x768 timing")?;
+    if owned_refresh && matched.any(|other|*other!=mode) {
+        return Err("isolated refresh fixture found ambiguous original timing".into());
+    }
     let planes=card.plane_handles()?;
     if planes.is_empty() || planes.len()>MAX_PLANES {
         return Err("dual virtio fixture invalid plane inventory".into());

@@ -3265,7 +3265,7 @@ binary=/mnt/melania-native/melania-native
 file "$binary" || true
 # A separately labelled diagnostic does not run the historical suite or
 # emit its PASS marker. All original full-suite scenarios remain mandatory.
-if [[ "${1:-}" == --translated-preview-revert-only || "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --preview-rotate-removed-only || "${1:-}" == --preview-survivor-left-150-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
+if [[ "${1:-}" == --owned-refresh-only || "${1:-}" == --translated-preview-revert-only || "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --preview-rotate-removed-only || "${1:-}" == --preview-survivor-left-150-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
@@ -3283,7 +3283,9 @@ if [[ "${1:-}" == --translated-preview-revert-only || "${1:-}" == --preview-hot-
   export MELANIA_EXPERIMENTAL_SEAT=1
   export MELANIA_KMS_TEST_ONLY=YES_QEMU_VM
   unset DISPLAY WAYLAND_DISPLAY
-  if [[ "$1" == --prepared-vt-only ]]; then
+  if [[ "$1" == --owned-refresh-only ]]; then
+    MELANIA_QEMU_OWNED_REFRESH_GUEST=YES_DISPOSABLE_QEMU bash /mnt/melania-native/refresh-guest.sh
+  elif [[ "$1" == --prepared-vt-only ]]; then
     run_prepared_vt_probe
     report 'MELANIA_QEMU_FOCUSED_PREPARED_VT_PASS=true'
   elif [[ "$1" == --idle-vt-only ]]; then

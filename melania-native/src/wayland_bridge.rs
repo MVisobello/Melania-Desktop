@@ -7457,6 +7457,7 @@ struct LiveMultiModeBridge {
     portrait_connector:Option<u32>,
     saved:Option<SavedLiveWaylandMode>,
     revision:LivePreviewRevision,
+    isolated_refresh_routing:Option<u64>,
 }
 
 fn exact_removed_half_turn(
@@ -9179,6 +9180,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // Create the global only after its current/preferred mode is known.
     // In particular no stale synthetic 60 Hz mode leaks onto the GPU wire.
     if let Some(ready)=multi_head_ready {
+        multi_mode_bridge.isolated_refresh_routing=ready.isolated_refresh_routing;
         multi_mode_bridge.half_turn_connector=ready.live_half_turn_connector;
         multi_mode_bridge.portrait_connector=ready.live_portrait_connector;
         // Use the same kernel-confirmed logical extent for libinput,
@@ -10107,6 +10109,15 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     multi_mode_bridge.apply_withdrawal(&mut state,&notice,owner)?;
                     display.flush_clients()?;
                     notice.observed.try_send(()).map_err(|_|"expired Wayland survivor acknowledgement")?;
+                }
+                Ok(LiveMultiModeEvent::SelectedRefresh(notice))=>{
+                    let revision=multi_mode_bridge.isolated_refresh_routing
+                        .ok_or("selected refresh arrived on a geometry-only bridge")?;
+                    let live=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
+                    let ack=state.presented_output_membership.publish_selected_refresh(
+                        &notice.publication,live,revision)?;
+                    display.flush_clients()?;
+                    notice.observed.try_send(ack).map_err(|_|"selected refresh publication acknowledgment expired")?;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) if multi_mode_bridge.saved.is_some()=>{
                     return Err("native multihead mode worker vanished before Wayland restore".into());

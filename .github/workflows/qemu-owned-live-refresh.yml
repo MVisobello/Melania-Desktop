@@ -1,0 +1,89 @@
+name: Native live refresh in QEMU
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/qemu-owned-live-refresh.yml'
+      - 'melania-native/**'
+      - 'melania-settings/**'
+      - 'melania-control/**'
+      - 'melania-core/**'
+      - 'Cargo.*'
+      - 'scripts/qemu-*.sh'
+      - 'scripts/qemu-*.py'
+      - 'scripts/melania-qemu-native-guest.sh'
+      - 'scripts/run-qemu-direct-gpu-focused.sh'
+      - 'tests/test_qemu_focused_signed_apt.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/qemu-owned-live-refresh.yml'
+      - 'melania-native/**'
+      - 'melania-settings/**'
+      - 'melania-control/**'
+      - 'melania-core/**'
+      - 'Cargo.*'
+      - 'scripts/qemu-*.sh'
+      - 'scripts/qemu-*.py'
+      - 'scripts/melania-qemu-native-guest.sh'
+      - 'scripts/run-qemu-direct-gpu-focused.sh'
+      - 'tests/test_qemu_focused_signed_apt.py'
+permissions:
+  contents: read
+concurrency:
+  group: owned-live-refresh-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gtk-display:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [owned-refresh, owned-refresh-keep, owned-refresh-revert]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build native compositor and real Settings widgets
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash -n scripts/qemu-owned-refresh-guest.sh
+          python3 -m py_compile scripts/qemu-native-dual-edid-host.py scripts/qemu-native-refresh-probe.py scripts/qemu-owned-refresh-verify.py
+          bash -n scripts/melania-qemu-native-guest.sh
+          bash -n scripts/run-qemu-direct-gpu-focused.sh
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libgtk-4-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
+            qemu-system-x86 qemu-system-gui qemu-utils cloud-image-utils genisoimage curl dbus-daemon libglib2.0-bin
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+          cargo test -p melania-settings --bin melania-settings --no-run --message-format=json > gtk-display-build.json
+          python3 - <<'PY'
+          import json, pathlib, shutil
+          results = [json.loads(line) for line in pathlib.Path("gtk-display-build.json").read_text().splitlines()]
+          [test] = [row["executable"] for row in results if row.get("reason") == "compiler-artifact" and
+                    row.get("executable") and row["target"]["name"] == "melania-settings" and row["profile"]["test"]]
+          shutil.copy2(test, "target/debug/melania-gtk-display-fixture")
+          PY
+      - name: Verify exact KMS rates and Settings confirmation with a live Wayland app
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-owned-live-refresh
+          MELANIA_QEMU_FOCUSED_MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$MELANIA_QEMU_NATIVE_REPORT_DIR"
+          git rev-parse HEAD > "$MELANIA_QEMU_NATIVE_REPORT_DIR/checkout-sha.txt"
+          git rev-parse 'HEAD^{tree}' > "$MELANIA_QEMU_NATIVE_REPORT_DIR/source-tree.txt"
+          bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-owned-selected-refresh-${{ matrix.mode }}
+          path: reports/qemu-owned-live-refresh/
+          if-no-files-found: warn

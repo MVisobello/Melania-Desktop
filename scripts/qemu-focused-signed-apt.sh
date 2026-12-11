@@ -280,7 +280,7 @@ focused_qemu_phase_budget() {
       printf '%s\n' '960 240' ;;
     --direct-gpu-only|--direct-shm-alt-boot|--native-xwayland-multihead|--native-xwayland-mixed)
       printf '%s\n' '1400 180' ;;
-    --gtk-display-only|--gtk-display-secondary-only|--gtk-display-late-only|--gtk-display-idle-only|\
+    --owned-refresh-only|--gtk-display-only|--gtk-display-secondary-only|--gtk-display-late-only|--gtk-display-idle-only|\
     --gtk-display-rearm-only|--gtk-display-repeat-only|--gtk-display-keep-followup-only|\
     --gtk-display-half-turn-only|--gtk-display-half-turn-keep-only|--gtk-display-half-turn-mixed-keep-only|\
     --gtk-display-half-turn-expiry-only|--gtk-display-half-turn-portrait-keep-only|--gtk-display-half-turn-portrait-expiry-only|\
