@@ -1,0 +1,4 @@
+#%PAM-1.0
+# Authentication and account checks only: never open a PAM session here.
+auth include common-auth
+account include common-account

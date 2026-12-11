@@ -1,0 +1,70 @@
+name: Melania optional lock support package
+on:
+  pull_request:
+    paths:
+      - melania-native/auth/**
+      - scripts/package-native-lock-support-deb.sh
+      - .github/workflows/native-lock-support-deb.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  archive-contract:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        distro: ['debian:12', 'ubuntu:24.04']
+    container: ${{ matrix.distro }}
+    timeout-minutes: 10
+    steps:
+      - name: Install build tools inside the container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential dpkg-dev git ca-certificates libpam0g-dev python3
+      - uses: actions/checkout@v4
+      - name: Build and verify the archive without installing it
+        run: |
+          mkdir -p "$RUNNER_TEMP/lock-support"
+          bash scripts/package-native-lock-support-deb.sh 0.1~ci1 "$RUNNER_TEMP/lock-support"
+          archive=$(find "$RUNNER_TEMP/lock-support" -name '*.deb' -type f)
+          test "$(dpkg-deb --field "$archive" Package)" = melania-native-lock-support
+          dpkg-deb --field "$archive" Depends | grep -q 'libpam0g'
+          dpkg-deb --field "$archive" Depends | grep -q 'libpam-runtime'
+          dpkg-deb --fsys-tarfile "$archive" > "$RUNNER_TEMP/lock-support/data.tar"
+          dpkg-deb --ctrl-tarfile "$archive" > "$RUNNER_TEMP/lock-support/control.tar"
+          python3 - "$RUNNER_TEMP/lock-support" <<'PY'
+          import sys
+          import tarfile
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          with tarfile.open(path / "data.tar") as archive:
+              members = [member for member in archive if not member.isdir()]
+              files = {member.name.removeprefix("./"): member for member in members}
+              expected = {"etc/pam.d/melania-native-lock": 0o644,
+                          "usr/libexec/melania/pam-verifier": 0o755}
+              assert len(members) == 2 and files.keys() == expected.keys()
+              for name, mode in expected.items():
+                  item = files[name]
+                  assert item.isfile() and item.uid == item.gid == 0 and item.mode == mode
+              assert archive.extractfile(files["etc/pam.d/melania-native-lock"]).read() == Path(
+                  "melania-native/auth/melania-native-lock.pam").read_bytes()
+          with tarfile.open(path / "control.tar") as archive:
+              files = {item.name.removeprefix("./"): item for item in archive if not item.isdir()}
+              assert files.keys() == {"control", "conffiles"}
+              assert archive.extractfile(files["conffiles"]).read() == b"/etc/pam.d/melania-native-lock\n"
+          PY
+      - name: Install and purge in the disposable container
+        run: |
+          set -eu
+          archive=$(find "$RUNNER_TEMP/lock-support" -name '*.deb' -type f)
+          test ! -e /etc/pam.d/melania-native-lock
+          test ! -e /usr/libexec/melania/pam-verifier
+          sha256sum /etc/pam.d/common-auth /etc/pam.d/common-account /etc/pam.d/login > "$RUNNER_TEMP/pam-before.sha"
+          dpkg --install "$archive"
+          test "$(stat -c '%u:%g:%a' /etc/pam.d/melania-native-lock)" = 0:0:644
+          test "$(stat -c '%u:%g:%a' /usr/libexec/melania/pam-verifier)" = 0:0:755
+          sha256sum -c "$RUNNER_TEMP/pam-before.sha"
+          dpkg --purge melania-native-lock-support
+          test ! -e /etc/pam.d/melania-native-lock
+          test ! -e /usr/libexec/melania/pam-verifier
+          sha256sum -c "$RUNNER_TEMP/pam-before.sha"
