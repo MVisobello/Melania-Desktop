@@ -20,7 +20,7 @@ jobs:
       - name: Install build tools inside the container
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential dpkg-dev git ca-certificates libpam0g-dev python3
+          apt-get install -y --no-install-recommends build-essential dpkg-dev git ca-certificates libpam0g-dev passwd python3 util-linux
       - uses: actions/checkout@v4
       - name: Build and verify the archive without installing it
         run: |
@@ -53,7 +53,9 @@ jobs:
               assert files.keys() == {"control", "conffiles"}
               assert archive.extractfile(files["conffiles"]).read() == b"/etc/pam.d/melania-native-lock\n"
           PY
-      - name: Install and purge in the disposable container
+      - name: Install, authenticate a new account, and purge in the container
+        env:
+          MELANIA_TEST_INSTALLED_PAM: YES_DISPOSABLE_CONTAINER
         run: |
           set -eu
           archive=$(find "$RUNNER_TEMP/lock-support" -name '*.deb' -type f)
@@ -64,6 +66,7 @@ jobs:
           test "$(stat -c '%u:%g:%a' /etc/pam.d/melania-native-lock)" = 0:0:644
           test "$(stat -c '%u:%g:%a' /usr/libexec/melania/pam-verifier)" = 0:0:755
           sha256sum -c "$RUNNER_TEMP/pam-before.sha"
+          python3 melania-native/auth/test-installed-pam-package.py
           dpkg --purge melania-native-lock-support
           test ! -e /etc/pam.d/melania-native-lock
           test ! -e /usr/libexec/melania/pam-verifier
