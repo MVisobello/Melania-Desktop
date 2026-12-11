@@ -23,6 +23,11 @@ if [[ -n "$idle_arm" ]]; then
      -z "$previous" && -z "$previous_commit" ]] ||
     die 'Installed idle comparison needs a single package and a persistent disposable login'
 fi
+pacing="${MELANIA_QEMU_INSTALLED_PACING_TRACE:-no}"
+case "$pacing:$idle_arm" in
+  no:*|YES_DISPOSABLE_QEMU:poll|YES_DISPOSABLE_QEMU:ready) ;;
+  *) die 'Installed pacing requires an explicit persistent QEMU comparison arm' ;;
+esac
 if [[ -n "$previous" || -n "$previous_commit" ]]; then
   [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:persistent &&
      -n "$previous" && "$previous_commit" =~ ^[0-9a-f]{40}$ ]] ||
@@ -89,6 +94,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     if [[ -n "$idle_arm" ]]; then
       printf '%s\n' "$idle_arm" > payload/login-idle-arm
       files+=(login-idle-arm)
+      if [[ "$pacing" == YES_DISPOSABLE_QEMU ]]; then
+        printf '%s\n' YES_DISPOSABLE_QEMU > payload/login-pacing-trace
+        files+=(login-pacing-trace)
+      fi
     fi
   elif [[ "$login_load" == startup-refusal ]]; then
     printf '%s\n' startup-refusal > payload/login-workload
@@ -191,4 +200,10 @@ for marker in "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_v
   [[ "$(grep -Fxc "$marker" "$normalized")" == 1 ]] || die "Missing exact guest evidence: $marker"
 done
 ! grep -Eq '^MELANIA_QEMU_(INSTALLED_NATIVE_FAIL|DM_GUEST_FAIL|DM_SESSION_FAIL)=|Kernel panic' "$normalized" || die 'Guest failure marker present'
+if [[ "$pacing" == YES_DISPOSABLE_QEMU ]]; then
+  python3 "$root/scripts/verify-installed-qemu-pacing.py" "$normalized" > "$report/pacing.json" ||
+    die 'No verified receipt timing for the installed workload'
+elif grep -q '^MELANIA_NATIVE_COPIED_ACK_TRACE' "$normalized"; then
+  die 'Unexpected installed pacing trace without opt-in'
+fi
 printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_PACKAGE_RUNTIME_PASS=true'

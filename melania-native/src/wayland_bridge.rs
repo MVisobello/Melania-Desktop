@@ -435,6 +435,7 @@ struct BridgeState {
     native_presentation_guard:NativePresentationGuard,
     continuous_client_ledger:ClientCommitLedger<WlSurface,wl_buffer::WlBuffer>,
     continuous_frame_count:u64,
+    copied_ack_trace:Option<Vec<(u64,u64,u64)>>,
     continuous_frame_target:u64,
     continuous_reopen_mode:bool,
     continuous_close_frame_presented:bool,
@@ -1022,6 +1023,20 @@ impl BridgeState {
         }
         self.continuous_frame_count=self.continuous_frame_count.saturating_add(1);
         self.presented_layout_generation=planned.generation;
+        if let Some(trace)=self.copied_ack_trace.as_mut() {
+            // Read only after acceptance of the real KMS receipt. This is
+            // userspace receipt time, not scanout time or callback time.
+            // A bad sample invalidates evidence, never the display path.
+            if trace.len()<50 {
+                let mut now=libc::timespec {tv_sec:0,tv_nsec:0};
+                let ns=if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut now)}==0 {
+                    u64::try_from(now.tv_sec).ok().and_then(|seconds|seconds.checked_mul(1_000_000_000))
+                        .and_then(|seconds|seconds.checked_add(u64::try_from(now.tv_nsec).ok()?))
+                        .unwrap_or(0)
+                } else {0};
+                trace.push((self.continuous_frame_count,planned.generation,ns));
+            }
+        }
         // Stage99: after a VERIFIED CRTC/connector ACK only, expose a
         // guest-local synchronization marker for the real Wayland client.
         // Unlike a protocol-only role ACK, frame 13/14 must have reached
@@ -8254,6 +8269,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 ClientCommitLedger::with_capacity(16).expect("bounded QEMU receipts")
             } else {ClientCommitLedger::new()}, 
         continuous_frame_count:0,
+        copied_ack_trace:None,
         continuous_frame_target:if std::env::var("MELANIA_NATIVE_REAL_GTK_PIXEL_KMS")
             .as_deref()==Ok("YES_QEMU_VM") {
                 if std::env::var("MELANIA_NATIVE_REAL_GTK_START_KMS")
@@ -9354,14 +9370,21 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             control_listener.is_some() || frame_listener.is_some()) {
         return Err("readiness wake requires the isolated direct SHM session without VT or control IPC".into());
     }
+    let copied_scene_scope=!idle_wake_probe && persistent_kms && integrated_kms &&
+        !direct_gpu && !explicit_sync_probe && !prepared_vt_enabled && !qemu_system_sleep &&
+        control_listener.is_none() && frame_listener.is_none() && !state.gtk_layer_mode &&
+        state.native_xwayland_shell.is_none() &&
+        std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND").as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let copied_scene_wake=match std::env::var("MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_QEMU").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if !idle_wake_probe && persistent_kms && integrated_kms &&
-            !direct_gpu && !explicit_sync_probe && !prepared_vt_enabled && !qemu_system_sleep &&
-            control_listener.is_none() && frame_listener.is_none() && !state.gtk_layer_mode &&
-            state.native_xwayland_shell.is_none() &&
-            std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        Ok("YES_DISPOSABLE_QEMU") if copied_scene_scope=>true,
         _=>return Err("copied scene readiness wake requires the isolated in-process persistent QEMU scene".into()),
+    };
+    state.copied_ack_trace=match std::env::var("MELANIA_NATIVE_COPIED_ACK_TRACE_QEMU").as_deref() {
+        Err(std::env::VarError::NotPresent)=>None,
+        Ok("YES_DISPOSABLE_QEMU") if copied_scene_scope && state.continuous_frame_target==12=>
+            Some(Vec::with_capacity(50)),
+        _=>return Err("receipt timing requires the isolated 49-frame copied scene".into()),
     };
     let readiness=std::rc::Rc::new(std::cell::Cell::new([0u64;2]));
     if idle_wake_probe || copied_scene_wake {
@@ -10525,6 +10548,16 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if copied_scene_wake {
             let [listener_edges,client_edges]=readiness.get();
             println!("MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_SAMPLE idle_waits={idle_waits} listener={listener_edges} client={client_edges} client_wakes_while_idle={copied_scene_client_wakes}");
+        }
+        if let Some(trace)=state.copied_ack_trace.take() {
+            if trace.len()==49 && trace[0].0==1 && trace[0].1>0 && trace[0].2>0 &&
+                trace.windows(2).all(|w|w[1].0==w[0].0+1 && w[1].1>=w[0].1 && w[1].2>w[0].2) {
+                for (sequence,generation,monotonic_ns) in trace {
+                    println!("MELANIA_NATIVE_COPIED_ACK_TRACE sequence={sequence} generation={generation} monotonic_ns={monotonic_ns}");
+                }
+            } else {
+                println!("MELANIA_NATIVE_COPIED_ACK_TRACE_INVALID=true");
+            }
         }
         println!("MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true");
         // A successful drain proves the active source completed. Waiting

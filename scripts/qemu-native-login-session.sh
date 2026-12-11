@@ -113,6 +113,13 @@ elif [[ "$mode" == native ]]; then
     MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
     MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
     MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU
+  unset MELANIA_NATIVE_COPIED_ACK_TRACE_QEMU
+  if [[ -f "$payload/login-pacing-trace" ]]; then
+    [[ "$persistent" == yes && ( "$idle_arm" == poll || "$idle_arm" == ready ) &&
+       "$(cat "$payload/login-pacing-trace")" == YES_DISPOSABLE_QEMU ]] ||
+      fail invalid_installed_pacing_trace
+    export MELANIA_NATIVE_COPIED_ACK_TRACE_QEMU=YES_DISPOSABLE_QEMU
+  fi
   if [[ "$persistent" == yes ]]; then
     export MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU
     export MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU
