@@ -407,10 +407,32 @@ class AuthenticatedGuestContract(unittest.TestCase):
         self.assertIn('MELANIA_NATIVE_GPU_WAYLAND_CLIENT_RESUMED_AFTER_IDLE=true',source)
         measured=source.index('login-measure.py" "$child" --seconds 12 --workload idle --memory-interval 3')
         self.assertLess(source.index('actual_Wayland_client_failed'),measured)
+        self.assertLess(source.index('fail idle_scene_not_settled'),measured)
+        self.assertGreater(source.index('fail compositor_submitted_during_idle_sample'),measured)
         self.assertLess(measured,source.index('persistent_native_did_not_accept_shutdown_signal'))
         self.assertGreater(source.index('persistent_native_shutdown_or_restore_missing'),measured)
         self.assertIn('doc.get("pid")!=int(sys.argv[2])',source)
         self.assertIn('MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=" final_frame',source)
+
+    def test_idle_witness_requires_the_disconnect_repaint_and_no_later_submissions(self):
+        source=(ROOT / "scripts/qemu-native-login-session.sh").read_text()
+        fn="idle_scene_settled() {"+source.split("idle_scene_settled() {",1)[1].split("\n}\n",1)[0]+"\n}\n"
+        events=[
+            "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=48",
+            "MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=49 generation=49",
+            "MELANIA_NATIVE_WINDOW_REMOVED=1",
+            "MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=49",
+            "MELANIA_NATIVE_CONTINUOUS_KMS_ACK=49 generation=49",
+        ]
+        for lines, expected in (
+            (events, 0), (events[:-1], 1),
+            (events[:2]+[events[3],events[2],events[4]], 1),
+            (events+[events[-1]], 1),
+            (events+["MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=50 generation=50"], 1),
+        ):
+            result=subprocess.run(["bash","-c",fn+'idle_scene_settled /dev/stdin 48'],
+                                  input="\n".join(lines)+"\n",text=True,check=False)
+            self.assertEqual(result.returncode,expected,lines)
 
     def test_previous_package_requires_complete_persistent_disposable_opt_in(self):
         launcher=ROOT / "scripts/run-qemu-native-diagnostic-package.sh"
