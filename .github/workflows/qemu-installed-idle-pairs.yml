@@ -1,7 +1,7 @@
 name: Installed native QEMU idle pairs
 on:
   push:
-    branches: ['probe/perf/installed-idle/**']
+    branches: ['probe/perf/installed-idle/**', 'probe/perf/installed-pacing/**']
 permissions:
   contents: read
 jobs:
@@ -27,7 +27,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF_NAME" = "probe/perf/installed-idle/$GITHUB_SHA"
+          case "$GITHUB_REF_NAME" in
+            "probe/perf/installed-idle/$GITHUB_SHA"|"probe/perf/installed-pacing/$GITHUB_SHA") ;;
+            *) exit 78 ;;
+          esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           sudo apt-get -o Acquire::http::No-Cache=true update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev qemu-system-x86 qemu-utils cloud-image-utils genisoimage
@@ -54,9 +57,13 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > reports/idle-pair/checkout-sha.txt
           printf '%s\n' "$ARM_ORDER" > reports/idle-pair/order.txt
           qemu-system-x86_64 --version > reports/idle-pair/qemu.version
+          pacing=no
+          if [[ "$GITHUB_REF_NAME" == "probe/perf/installed-pacing/$GITHUB_SHA" ]]; then
+            pacing=YES_DISPOSABLE_QEMU
+          fi
           for arm in $ARM_ORDER; do
             MELANIA_QEMU_NATIVE_VM=YES_DISPOSABLE_QEMU MELANIA_QEMU_INSTALLED_NATIVE_LOGIN=YES_DISPOSABLE_QEMU \
-              MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD=persistent MELANIA_QEMU_INSTALLED_IDLE_ARM="$arm" \
+              MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD=persistent MELANIA_QEMU_INSTALLED_IDLE_ARM="$arm" MELANIA_QEMU_INSTALLED_PACING_TRACE="$pacing" \
               bash scripts/run-qemu-native-diagnostic-package.sh "$archive" "$client" \
               "$RUNNER_TEMP/$image" "$hash" "$GITHUB_SHA" 0.1~vm2 "reports/idle-pair/$arm"
           done

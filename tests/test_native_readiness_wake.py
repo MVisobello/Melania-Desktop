@@ -21,7 +21,7 @@ class ReadinessWake(unittest.TestCase):
         self.assertLess(loop.index("verify_live_presentation"), loop.index("display.dispatch_clients"))
 
     def test_copied_scene_wake_is_opt_in_and_requires_the_latest_settled_frame(self):
-        setup = BRIDGE.split("let copied_scene_wake=", 1)[1].split("let readiness=", 1)[0]
+        setup = BRIDGE.split("let copied_scene_scope=", 1)[1].split("let readiness=", 1)[0]
         self.assertIn("Err(std::env::VarError::NotPresent)=>false", setup)
         for marker in ("persistent_kms && integrated_kms", "!direct_gpu", "!explicit_sync_probe",
                        "!prepared_vt_enabled", "!qemu_system_sleep", "control_listener.is_none()",
