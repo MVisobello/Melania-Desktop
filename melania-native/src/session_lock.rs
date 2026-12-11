@@ -7,7 +7,7 @@ use crate::native_wake_auth::{
 use crate::{
     native_output_dispatch::{MultiOutputFlipReceipt, MultiOutputScanoutEpoch, NativeMultiOutputFlips},
     native_presentation_guard::{NativePresentationGuard, PresentationToken},
-    native_protected_scanout::ProtectedScanoutSet,
+    native_protected_scanout::{check_current_protected_fronts, ProtectedScanoutSet},
 };
 use std::{io, num::NonZeroU64};
 
@@ -92,12 +92,7 @@ impl OrdinaryLockFrame {
             return Err("ordinary lock rendering context changed");
         }
         let receipts = self.scanouts.finish()?;
-        if live_fronts.len() != receipts.len() || !receipts.iter().all(|receipt| {
-            live_fronts.contains(&(receipt.connector.into(), receipt.crtc.into(), receipt.framebuffer.into()))
-        }) {
-            return Err("ordinary lock scanout no longer matches the complete live topology");
-        }
-        Ok(())
+        check_current_protected_fronts(&receipts, live_fronts)
     }
 }
 
