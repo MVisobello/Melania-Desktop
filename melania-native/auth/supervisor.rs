@@ -253,6 +253,12 @@ mod tests {
     #[test]
     fn ordinary_and_wake_use_separate_receipt_types() {
         use std::any::TypeId;
+        // The standalone PAM build also checks that the two entry points
+        // accept only their own scope type without starting a worker here.
+        let _: fn(&mut SessionAuthSupervisor, SessionReauthScope, Password) -> io::Result<()> =
+            SessionAuthSupervisor::begin_session;
+        let _: fn(&mut WakeAuthSupervisor, WakeScope, Password) -> io::Result<()> =
+            WakeAuthSupervisor::begin;
         assert_ne!(TypeId::of::<Receipt>(), TypeId::of::<SessionAuthReceipt>());
         let scope = SessionReauthScope {
             lock: NonZeroU64::MIN, seat: NonZeroU64::MIN,

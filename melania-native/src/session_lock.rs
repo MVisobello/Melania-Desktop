@@ -1,7 +1,74 @@
 //! Session lock sequencing: a state machine, not a secure lockscreen.
 //! The UI must cover ALL outputs and input isolation must be confirmed
 //! before a session may report Locked. No password handling occurs here.
-use crate::native_wake_auth::{SessionAuthReceipt, SessionAuthSupervisor, SessionReauthScope};
+use crate::native_wake_auth::{
+    Password, ScopedAttemptStatus, SessionAuthReceipt, SessionAuthSupervisor, SessionReauthScope,
+};
+use std::io;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReauthProgress {
+    Idle,
+    Verifying,
+    Denied,
+    Restoring,
+}
+
+/// Session-owned adapter for a protected password UI. The UI can request
+/// verification and observe progress, but cannot create a receipt.
+/// This adapter is not yet attached to the installed session or a Wayland global.
+#[derive(Default)]
+pub(crate) struct SessionReauth {
+    auth: SessionAuthSupervisor,
+    live_outputs: Option<Vec<u32>>,
+}
+
+impl SessionReauth {
+    pub(crate) fn submit(
+        &mut self, lock: &SessionLock, scope: SessionReauthScope,
+        active_outputs: &[u32], password: Password,
+    ) -> io::Result<()> {
+        if !lock.current_auth_target(scope, active_outputs) {
+            self.revoke();
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        self.auth.begin_session(scope, password)?;
+        self.live_outputs = Some(active_outputs.to_vec());
+        Ok(())
+    }
+
+    pub(crate) fn poll(
+        &mut self, lock: &mut SessionLock, scope: SessionReauthScope, active_outputs: &[u32],
+    ) -> ReauthProgress {
+        if self.live_outputs.as_deref() != Some(active_outputs)
+            || !lock.current_auth_target(scope, active_outputs) {
+            self.revoke();
+        }
+        match self.auth.poll(scope) {
+            ScopedAttemptStatus::Idle => ReauthProgress::Idle,
+            ScopedAttemptStatus::Waiting => ReauthProgress::Verifying,
+            ScopedAttemptStatus::Denied => {
+                self.live_outputs = None;
+                ReauthProgress::Denied
+            }
+            ScopedAttemptStatus::Verified(receipt) => {
+                self.live_outputs = None;
+                if lock.request_authenticated_unlock(&mut self.auth, receipt, scope, active_outputs) {
+                    ReauthProgress::Restoring
+                } else {
+                    self.revoke();
+                    ReauthProgress::Denied
+                }
+            }
+        }
+    }
+
+    pub(crate) fn revoke(&mut self) {
+        self.live_outputs = None;
+        self.auth.revoke();
+    }
+}
+
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum LockPhase {Unlocked,LockRequested,Locked,UnlockRequested}
@@ -35,16 +102,19 @@ impl SessionLock {
     }
     /// Consumes only an ordinary, current-session PAM receipt. Even a
     /// successful result starts restore, not permission to route input.
-    pub(crate) fn request_authenticated_unlock(
+    fn request_authenticated_unlock(
         &mut self, auth: &mut SessionAuthSupervisor, receipt: SessionAuthReceipt,
         current: SessionReauthScope, active_outputs: &[u32],
     ) -> bool {
-        if current.lock.get() != self.revision || !self.can_restore(active_outputs)
+        if !self.current_auth_target(current, active_outputs)
             || !auth.consume(receipt, current) {
             return false;
         }
         self.start_restore(active_outputs);
         true
+    }
+    fn current_auth_target(&self, scope: SessionReauthScope, outputs: &[u32]) -> bool {
+        scope.lock.get() == self.revision && self.can_restore(outputs)
     }
     fn can_restore(&self, active_outputs: &[u32]) -> bool {
         self.phase == LockPhase::Locked && !active_outputs.is_empty() &&
@@ -186,6 +256,34 @@ mod tests {
         assert!(s.confirm_unlocked());
         assert!(!s.input_blocked());
     }
+    #[test]
+    fn protected_ui_does_not_submit_outside_the_live_lock() {
+        use std::num::NonZeroU64;
+        let mut reauth = SessionReauth::default();
+        let credential = || Password::from_owned(Box::from(&b"test"[..])).unwrap();
+        let mut lock = SessionLock::default();
+        let mut scope = SessionReauthScope {
+            lock: NonZeroU64::MIN, seat: NonZeroU64::MIN,
+            lease: NonZeroU64::MIN, topology: NonZeroU64::MIN,
+        };
+        assert_eq!(reauth.submit(&lock, scope, &[1,2], credential()).unwrap_err().kind(),
+                   io::ErrorKind::PermissionDenied);
+        assert!(lock.request_lock());
+        assert_eq!(reauth.submit(&lock, scope, &[1,2], credential()).unwrap_err().kind(),
+                   io::ErrorKind::PermissionDenied);
+        assert!(lock.confirm_outputs_covered(true,true));
+        assert_eq!(reauth.submit(&lock, scope, &[1,2], credential()).unwrap_err().kind(),
+                   io::ErrorKind::PermissionDenied);
+        scope.lock = NonZeroU64::new(lock.revision()).unwrap();
+        for unavailable in [&[][..], &[1,1], &[0,2]] {
+            assert_eq!(reauth.submit(&lock, scope, unavailable, credential()).unwrap_err().kind(),
+                       io::ErrorKind::PermissionDenied);
+        }
+        lock.revoke_on_output_change();
+        assert_eq!(reauth.poll(&mut lock, scope, &[1,2]), ReauthProgress::Idle);
+        assert!(lock.input_blocked());
+    }
+
     #[test]
     fn hotplug_cancels_unlock_and_requires_fresh_coverage() {
         let mut s=SessionLock::default();
