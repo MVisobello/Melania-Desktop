@@ -1,5 +1,9 @@
 # Melania Desktop — Avvio di sessione: stato reale e obiettivi
 
+Le fasi sotto sono note storiche di sviluppo. Per le verifiche sperimentali
+successive e le condizioni ancora aperte consulta i
+[criteri per il collaudo finale](NATIVE-RELEASE-ACCEPTANCE.md).
+
 ## Stato verificato
 Il compositore corrente usa **Smithay 0.7 con backend Winit** e si avvia dentro una
 sessione grafica Linux già funzionante. Il test CI include GTK4/Wayland reali,
