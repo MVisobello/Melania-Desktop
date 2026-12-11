@@ -85,6 +85,7 @@ elif [[ "$mode" == native ]]; then
   frames=24 client_timeout=100s
   client_extra=()
   persistent=no
+  idle_arm=''
   if [[ "$runtime_incomplete" == yes ]]; then
     # Stock finite compositor target stays 24; this finite client supplies
     # only twelve real frames, then retires. No test kill or crash injection.
@@ -100,6 +101,11 @@ elif [[ "$mode" == native ]]; then
     persistent=yes
     frames=48 client_timeout=175s
     client_extra+=(MELANIA_QEMU_CONTINUOUS_CLIENT_IDLE_AFTER=24)
+    if [[ -f "$payload/login-idle-arm" ]]; then
+      idle_arm="$(cat "$payload/login-idle-arm")"
+      [[ "$idle_arm" == poll || "$idle_arm" == ready ]] || fail invalid_idle_comparison_arm
+      printf 'MELANIA_QEMU_DM_IDLE_ARM=%s\n' "$idle_arm"
+    fi
   fi
   export MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
     MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
@@ -110,6 +116,10 @@ elif [[ "$mode" == native ]]; then
   if [[ "$persistent" == yes ]]; then
     export MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU
     export MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU
+    unset MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_QEMU
+    if [[ "$idle_arm" == ready ]]; then
+      export MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_QEMU=YES_DISPOSABLE_QEMU
+    fi
   else
     export MELANIA_NATIVE_QEMU_FRAME_TARGET=24 MELANIA_QEMU_CONTINUOUS_FRAMES=24
   fi
@@ -179,7 +189,7 @@ elif [[ "$mode" == native ]]; then
       sleep .05
     done
     idle_scene_settled "$work/render.log" "$frames" || fail idle_scene_not_settled
-    /usr/bin/python3 "$payload/login-measure.py" "$child" --seconds 12 --workload idle --memory-interval 3 \
+    /usr/bin/python3 "$payload/login-measure.py" "$child" --seconds 12 --workload idle --memory-interval 3 --clock-window \
       > "$work/idle-resources.json" || fail unavailable_authenticated_idle_sample
     idle_scene_settled "$work/render.log" "$frames" || fail compositor_submitted_during_idle_sample
     /usr/bin/python3 - "$work/idle-resources.json" "$child" <<'PY_RESOURCES'
@@ -206,6 +216,17 @@ PY_RESOURCES
       grep -Fxq 'MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true' "$work/render.log" &&
       grep -Fxq 'MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true' "$work/render.log" ||
       fail persistent_native_shutdown_or_restore_missing
+    if [[ "$idle_arm" == ready ]]; then
+      awk '
+      /^MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_SAMPLE / {
+        count++; split($2,idle,"="); split($5,wake,"=")
+        if (idle[2]+0>=20 && wake[2]+0>0) good++
+      }
+      END { exit !(count==1 && good==1) }
+      ' "$work/render.log" || fail missing_copied_scene_readiness_wake
+    elif grep -q '^MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_SAMPLE ' "$work/render.log"; then
+      fail unexpected_copied_scene_readiness_wake
+    fi
   fi
   for ((i=1;i<=frames;i++)); do
 

@@ -9354,8 +9354,17 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             control_listener.is_some() || frame_listener.is_some()) {
         return Err("readiness wake requires the isolated direct SHM session without VT or control IPC".into());
     }
+    let copied_scene_wake=match std::env::var("MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_QEMU").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if !idle_wake_probe && persistent_kms && integrated_kms &&
+            !direct_gpu && !explicit_sync_probe && !prepared_vt_enabled && !qemu_system_sleep &&
+            control_listener.is_none() && frame_listener.is_none() && !state.gtk_layer_mode &&
+            state.native_xwayland_shell.is_none() &&
+            std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("copied scene readiness wake requires the isolated in-process persistent QEMU scene".into()),
+    };
     let readiness=std::rc::Rc::new(std::cell::Cell::new([0u64;2]));
-    if idle_wake_probe {
+    if idle_wake_probe || copied_scene_wake {
         use calloop::{generic::Generic,Interest,Mode,PostAction};
         use std::os::fd::AsFd;
         // Only wake the loop. Do not dispatch Wayland requests in these
@@ -9374,6 +9383,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
     }
     let mut idle_waits=0u64;
+    let mut copied_scene_client_wakes=0u64;
     let socket=listener.socket_name().ok_or("Missing native Wayland socket name")?;
     println!("MELANIA_NATIVE_WAYLAND_SOCKET_READY={}",socket.to_string_lossy());
     println!("MELANIA_NATIVE_WAYLAND_RENDER_READY=false");
@@ -9462,7 +9472,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         // Worker replies still use the fast poll while a frame is in
         // flight. At rest, real listening/Wayland FD readiness wakes us;
         // keep a bounded fallback for ownership checks and the signal latch.
-        let idle_wait=idle_wake_probe && state.continuous_inflight.is_none() &&
+        let copied_scene_settled=copied_scene_wake && state.continuous_frame_count>0 &&
+            state.continuous_worker.is_some() && state.continuous_pending.is_none() &&
+            state.continuous_presentation_token.is_none() &&
+            state.continuous_client_ledger.waiting_len()==0 &&
+            state.continuous_redraw.seat_active() && !state.continuous_redraw.needs_redraw() &&
+            state.continuous_redraw.pending().is_none() &&
+            state.continuous_redraw.presented_generation()==Some(state.multi_scene.layout_generation());
+        let idle_wait=(idle_wake_probe || copied_scene_settled) && state.continuous_inflight.is_none() &&
             state.direct_gpu_pending.is_none() && state.direct_gpu_clients.is_idle() &&
             state.direct_gpu_removal_queue.is_empty() &&
             state.direct_gpu_removal_inflight.is_none() && state.explicit_acquires.is_empty();
@@ -9470,7 +9487,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             idle_waits=idle_waits.saturating_add(1);
             Duration::from_millis(250)
         } else {Duration::from_millis(12)};
+        let edges_before=if idle_wait && copied_scene_wake { Some(readiness.get()[1]) } else {None};
         events.dispatch(Some(wait),&mut state)?;
+        if edges_before.is_some_and(|before| readiness.get()[1]>before) {
+            copied_scene_client_wakes=copied_scene_client_wakes.saturating_add(1);
+        }
         if qemu_system_sleep {
             use calloop::channel::Event::{Closed,Msg};
             let mut queue=sleep_inbox.borrow_mut();
@@ -10500,6 +10521,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if idle_wake_probe {
             let [listener_edges,client_edges]=readiness.get();
             println!("MELANIA_NATIVE_READY_WAKE_SAMPLE idle_waits={idle_waits} listener={listener_edges} client={client_edges}");
+        }
+        if copied_scene_wake {
+            let [listener_edges,client_edges]=readiness.get();
+            println!("MELANIA_NATIVE_COPIED_SCENE_READY_WAKE_SAMPLE idle_waits={idle_waits} listener={listener_edges} client={client_edges} client_wakes_while_idle={copied_scene_client_wakes}");
         }
         println!("MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true");
         // A successful drain proves the active source completed. Waiting

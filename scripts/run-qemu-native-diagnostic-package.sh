@@ -16,6 +16,13 @@ case "$login_mode:$login_load" in
 esac
 previous="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS:-}"
 previous_commit="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT:-}"
+idle_arm="${MELANIA_QEMU_INSTALLED_IDLE_ARM:-}"
+if [[ -n "$idle_arm" ]]; then
+  [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:persistent &&
+     ( "$idle_arm" == poll || "$idle_arm" == ready ) &&
+     -z "$previous" && -z "$previous_commit" ]] ||
+    die 'Installed idle comparison needs a single package and a persistent disposable login'
+fi
 if [[ -n "$previous" || -n "$previous_commit" ]]; then
   [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:persistent &&
      -n "$previous" && "$previous_commit" =~ ^[0-9a-f]{40}$ ]] ||
@@ -79,6 +86,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' persistent > payload/login-workload
     install -m 0444 "$root/scripts/measure-native-resources.py" payload/login-measure.py
     files+=(login-workload login-measure.py)
+    if [[ -n "$idle_arm" ]]; then
+      printf '%s\n' "$idle_arm" > payload/login-idle-arm
+      files+=(login-idle-arm)
+    fi
   elif [[ "$login_load" == startup-refusal ]]; then
     printf '%s\n' startup-refusal > payload/login-workload
     files+=(login-workload)
@@ -157,6 +168,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   if [[ "$login_load" == persistent ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true' "$normalized")" == 1 ]] ||
       die 'No authenticated persistent workload and quiet interval observed'
+    if [[ -n "$idle_arm" ]]; then
+      [[ "$(grep -Fxc "MELANIA_QEMU_DM_IDLE_ARM=$idle_arm" "$normalized")" == 1 ]] ||
+        die 'Installed idle comparison arm was not confirmed by the guest'
+    fi
   fi
   if [[ -n "$previous" ]]; then
     awk -v old="$previous_commit $previous_version" -v new="$source_sha $deb_version" '
