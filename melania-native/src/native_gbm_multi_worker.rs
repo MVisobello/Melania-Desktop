@@ -2182,16 +2182,25 @@ fn run_active_multi_shm(
             }
         }
         guard()?;
-        if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
+        if !flips.dirty_outputs().is_empty() {
             return Err("initial native multihead scanout did not settle".into());
         }
-        guard()?;
         if let Some(proof)=black_fronts {
-            for receipt in proof.finish()? {
+            let receipts=proof.finish()?;
+            let (_,live_fronts)=flips.checked_current_fronts()?;
+            crate::native_protected_scanout::check_current_protected_fronts(&receipts,&live_fronts)?;
+            guard()?;
+            println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true");
+            for receipt in receipts {
                 println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={} crtc={} fb={} generation={}",
                     u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
             }
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
+        } else {
+            if !flips.verify_quiescent_topology()? {
+                return Err("initial native multihead scanout did not settle".into());
+            }
+            guard()?;
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         if let Some(clock)=startup_clock {

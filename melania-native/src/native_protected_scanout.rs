@@ -63,6 +63,24 @@ impl ProtectedScanoutSet {
     }
 }
 
+/// The renderer must compare the exact settled kernel fronts, not only
+/// the earlier successful flip events. Match both directions to disallow
+/// aliases even when the number of submitted and observed entries agrees.
+pub(crate) fn check_current_protected_fronts(
+    receipts: &[MultiOutputFlipReceipt], current: &[(u32, u32, u32)],
+) -> Result<(), &'static str> {
+    let matches = |receipt: &MultiOutputFlipReceipt, front: &(u32, u32, u32)| {
+        *front == (receipt.connector.into(), receipt.crtc.into(), receipt.framebuffer.into())
+    };
+    if receipts.is_empty() || current.len() != receipts.len()
+        || !receipts.iter().all(|receipt| current.iter().filter(|front| matches(receipt, front)).count() == 1)
+        || !current.iter().all(|front| receipts.iter().filter(|receipt| matches(receipt, front)).count() == 1)
+    {
+        return Err("protected scanout differs from the complete live topology");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
