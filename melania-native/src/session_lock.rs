@@ -106,7 +106,10 @@ impl SessionLock {
         if self.phase!=LockPhase::Unlocked {return false;}
         self.set(LockPhase::LockRequested);true
     }
-    pub fn confirm_outputs_covered(&mut self,all_outputs:bool,input_isolated:bool)->bool{
+    // The model can stand in for the backend in unit tests only. A
+    // production renderer must supply verified output and seat evidence.
+    #[cfg(test)]
+    fn confirm_outputs_covered(&mut self,all_outputs:bool,input_isolated:bool)->bool{
         if self.phase!=LockPhase::LockRequested || !all_outputs || !input_isolated {
             return false;
         }
@@ -168,9 +171,9 @@ impl SessionLock {
     /// verification of screen coverage before processing further input.
     pub fn revoke_on_output_change(&mut self){
         self.restore.clear();
-        if self.phase!=LockPhase::LockRequested {
-            self.set(LockPhase::LockRequested);
-        }
+        // A second hotplug or seat change may arrive while the renderer
+        // is still covering outputs. It must retire that attempt too.
+        self.set(LockPhase::LockRequested);
     }
     pub fn input_blocked(&self)->bool {self.phase!=LockPhase::Unlocked}
 }
@@ -335,4 +338,20 @@ mod tests {
         assert!(s.confirm_restored_output(current));
         assert!(s.confirm_unlocked());
     }
+
+    #[test]
+    fn every_protected_output_invalidation_retires_the_unfinished_attempt() {
+        let mut lock=SessionLock::default();
+        let mut reauth=SessionReauth::default();
+        assert!(lock.request_lock());
+        let initial=lock.revision();
+        lock.revoke_on_output_change();
+        let after_hotplug=lock.revision();
+        assert_ne!(after_hotplug,initial);
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_ne!(lock.revision(),after_hotplug);
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        assert!(lock.input_blocked());
+    }
+
 }
