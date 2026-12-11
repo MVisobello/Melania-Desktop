@@ -31,17 +31,31 @@ def engines(blobs):
             if ":" in line:
                 key, value = line.split(":", 1)
                 fields[key] = value.strip()
-        device, client = fields.get("drm-pdev"), fields.get("drm-client-id")
-        if not device or not client:
-            # Without a device and per-file client ID aliases cannot safely
-            # be deduplicated. Don't claim a usable GPU measurement.
+        counters = {key: value for key, value in fields.items()
+                    if key.startswith("drm-engine-") and not key.startswith("drm-engine-capacity-")}
+        if not counters:
             continue
-        for key, value in fields.items():
+        device, client = fields.get("drm-pdev"), fields.get("drm-client-id")
+        # A partial set can look stable at both ends yet miss a busy client.
+        # This collector only compares fully attributed time-based exports.
+        if not device or not client:
+            return {}
+        for key, value in counters.items():
             match = re.fullmatch(r"(\d+) ns", value)
-            if key.startswith("drm-engine-") and match:
-                name = (device, client, key.removeprefix("drm-engine-"))
-                measurements[name] = max(int(match[1]), measurements.get(name, 0))
+            if not match:
+                return {}
+            name = (device, client, key.removeprefix("drm-engine-"))
+            measurements[name] = max(int(match[1]), measurements.get(name, 0))
     return measurements
+
+
+def gpu_snapshot(proc):
+    try:
+        return engines(fd.read_text() for fd in (proc / "fdinfo").iterdir())
+    except (FileNotFoundError, PermissionError):
+        # A missing or unreadable descriptor could belong to a GPU client.
+        # Keep CPU and RAM, but do not publish partial GPU deltas.
+        return {}
 
 
 def memory_snapshot(proc):
@@ -71,17 +85,9 @@ def snapshot(proc):
     stamp = time.monotonic_ns()
     start, ticks = process_ticks((proc / "stat").read_text())
     memory = memory_snapshot(proc)
-    blobs = []
-    try:
-        for fd in (proc / "fdinfo").iterdir():
-            try:
-                blobs.append(fd.read_text())
-            except (FileNotFoundError, PermissionError):
-                continue
-    except PermissionError:
-        pass
+    gpu = gpu_snapshot(proc)
     verify_identity(proc, start)
-    return stamp, (start, ticks, memory, engines(blobs))
+    return stamp, (start, ticks, memory, gpu)
 
 
 def collect_memory(started, duration, interval, read, *, clock=time.monotonic_ns, sleep=time.sleep):
