@@ -2008,6 +2008,18 @@ fn run_active_multi_shm(
                         MakeCurrentError::from(EGLError::ContextLost)).into());
                 }
                 let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
+                let size=(output.physical_width as i32,output.physical_height as i32);
+                if black_boot {
+                    // This proof must not warm an app texture or sample a
+                    // client buffer, even if an unexpected scene is supplied.
+                    if oracle.is_some() || retained_samples || pre_sleep_source.borrow().is_some()
+                        || candidate.windows().iter().any(|window|window.visible) {
+                        return Err("isolated black boot must not access client pixels".into());
+                    }
+                    let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
+                        .ok_or("unknown multihead blackout buffer")?;
+                    return draw_verified_blackout(renderer,buffer,size);
+                }
                 textures.synchronize(candidate,|window|{
                     let image=window.pixels();
                     Ok::<_,Box<dyn Error>>(renderer.import_memory(&image.data,window.format(),
@@ -2025,20 +2037,11 @@ fn run_active_multi_shm(
                         width:rect.width as u32,height:rect.height as u32})
                 }).collect::<Result<Vec<_>,_>>()?;
                 let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb).ok_or("unknown multihead buffer")?;
-                let size=(output.physical_width as i32,output.physical_height as i32);
                 let mut target=renderer.bind(buffer)?;
                 let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
-                if black_boot && (!windows.is_empty() || oracle.is_some()) {
-                    return Err("isolated black boot must not access client pixels".into());
-                }
-                let color=if black_boot {Color32F::new(0.0,0.0,0.0,1.0)}
-                    else {live_multihead_background()};
-                frame.clear(color,&[Rectangle::from_size(size.into())])?;
-                if !black_boot {
-                    draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
-                }
+                frame.clear(live_multihead_background(),&[Rectangle::from_size(size.into())])?;
+                draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
                 frame.finish()?.wait()?;
-                if black_boot {verify_blackout_pixels(renderer,size.0,size.1,true)?;}
                 if retained_samples {
                     sample_preview_survivor_roles(renderer,candidate,projection)?;
                     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_BOTH_SOURCES_SAMPLED connector={} fb={}",
