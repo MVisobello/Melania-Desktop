@@ -36,8 +36,13 @@ jobs:
           set -euo pipefail
           bash -n scripts/melania-qemu-native-guest.sh
           bash -n scripts/run-qemu-direct-gpu-focused.sh
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          # These dependencies are all from the signed Ubuntu archive.
+          # Unrelated runner vendor sources must not block this matrix.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          apt_scope=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${apt_scope[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_scope[@]}" install -y --no-install-recommends \
             build-essential pkg-config libwayland-dev libxkbcommon-dev \
             libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev \
             libdrm-dev libgbm-dev libinput-dev qemu-system-x86 \
@@ -57,7 +62,11 @@ jobs:
       - name: Compile real GTK clipboard fixture
         if: matrix.mode == 'native-xwayland-clipboard' || matrix.mode == 'native-xwayland-multihead' || matrix.mode == 'native-xwayland-mixed'
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgtk-4-dev
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get \
+            -o "Dir::Etc::sourcelist=$ubuntu_sources" -o "Dir::Etc::sourceparts=-" \
+            install -y --no-install-recommends libgtk-4-dev
           cc -O2 -Wall -Wextra -Werror -std=c11 scripts/melania-qemu-clipboard-gtk.c \
             -o target/debug/melania-qemu-clipboard-gtk $(pkg-config --cflags --libs gtk4)
           python3 -m py_compile scripts/inject-qemu-native-xwayland.py scripts/inject-qemu-native-xwayland-multihead.py
