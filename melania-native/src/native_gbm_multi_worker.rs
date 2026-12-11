@@ -2018,7 +2018,13 @@ fn run_active_multi_shm(
                     }
                     let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
                         .ok_or("unknown multihead blackout buffer")?;
-                    return draw_verified_blackout(renderer,buffer,size);
+                    draw_verified_blackout(renderer,buffer,size)?;
+                    // Once the callback succeeds, the dispatcher can queue
+                    // this buffer. Keep protected and desktop frames on the
+                    // same ownership-checked console restoration path.
+                    rollback.iter_mut().find(|item|item.owned_fbs.contains(&fb))
+                        .ok_or("missing multihead blackout rollback owner")?.submitted=true;
+                    return Ok(());
                 }
                 textures.synchronize(candidate,|window|{
                     let image=window.pixels();
