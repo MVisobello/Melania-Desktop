@@ -38,8 +38,12 @@ jobs:
       - name: Compile the exact GTK/X11 payload for the guest CPU
         run: |
           set -euxo pipefail
-          sudo apt-get -o Acquire::http::No-Cache=true update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libx11-dev xvfb xauth xdotool x11-apps imagemagick
+          # All payload and VM dependencies come from signed Ubuntu archives.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          apt_scope=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${apt_scope[@]}" -o Acquire::http::No-Cache=true update
+          sudo apt-get "${apt_scope[@]}" install -y --no-install-recommends libgtk-4-dev libx11-dev xvfb xauth xdotool x11-apps imagemagick
           mkdir -p guest-payload
           cc -O2 -Wall -Wextra -Werror -std=c11 -DMELANIA_QEMU_X11_SLEEP_TEST \
             scripts/melania-qemu-clipboard-gtk.c -o guest-payload/melania-qemu-x11-sleep-gtk \
@@ -87,8 +91,12 @@ jobs:
           set -euxo pipefail
           mkdir -p reports/x11-sleep-continuity target/debug
           git rev-parse HEAD | tee reports/x11-sleep-continuity/checkout-sha.txt
-          sudo apt-get -o Acquire::http::No-Cache=true update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          # All payload and VM dependencies come from signed Ubuntu archives.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          apt_scope=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${apt_scope[@]}" -o Acquire::http::No-Cache=true update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_scope[@]}" install -y --no-install-recommends \
             pkg-config libwayland-dev libxkbcommon-dev libegl-dev libgles-dev \
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils ovmf-generic cloud-image-utils genisoimage curl
