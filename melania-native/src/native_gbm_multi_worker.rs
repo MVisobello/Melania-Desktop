@@ -2151,15 +2151,18 @@ fn run_active_multi_shm(
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
         for route in &topology.active {flips.invalidate_output(route.connector);}
-        let mut black_fronts=crate::native_protected_scanout::QemuDualBlackProof::default();
+        let mut black_fronts=if black_boot_probe {
+            Some(crate::native_protected_scanout::ProtectedScanoutSet::new(1,
+                topology.active.iter().map(|route| (route.connector.into(),route.crtc.into())))?)
+        } else {None};
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
             draw(&scene,out,fb,None,black_boot_probe,false)?;
-            if black_boot_probe {
+            if let Some(proof)=black_fronts.as_mut() {
                 let connector=out.native_head().id;
                 let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
                     .ok_or("black framebuffer has no live output")?;
-                black_fronts.stage(connector,active.crtc.into(),fb.into())?;
+                proof.stage(connector,active.crtc.into(),fb.into())?;
             }
             guard()
         })?!=2 {return Err("both heads did not queue the initial frame".into());}
@@ -2172,7 +2175,7 @@ fn run_active_multi_shm(
                 if receipt.generation!=1 || !boot.insert(u32::from(receipt.connector)) {
                     return Err("duplicate or misordered startup CRTC receipt".into());
                 }
-                if black_boot_probe {black_fronts.record(1,receipt)?;}
+                if let Some(proof)=black_fronts.as_mut() {proof.record(receipt)?;}
             }
         }
         guard()?;
@@ -2180,8 +2183,8 @@ fn run_active_multi_shm(
             return Err("initial native multihead scanout did not settle".into());
         }
         guard()?;
-        if black_boot_probe {
-            for receipt in black_fronts.finish()? {
+        if let Some(proof)=black_fronts {
+            for receipt in proof.finish()? {
                 println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={} crtc={} fb={} generation={}",
                     u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
             }
