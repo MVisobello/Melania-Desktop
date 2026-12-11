@@ -1199,6 +1199,12 @@ fn main()->Result<(),Box<dyn Error>> {
     let mut translated_assertions=translated.then(||TranslatedPreviewAssertions::begin(&state)).transpose()?;
     let mut previous_done=saved_heads.as_ref().map(|[a,b]|[a.1,b.1]).unwrap_or_default();
     let refresh_trial=std::env::var("MELANIA_QEMU_OWNED_REFRESH_CLIENT").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    let keep_refresh=match std::env::var("MELANIA_QEMU_OWNED_REFRESH_DECISION").as_deref() {
+        Ok("keep") if refresh_trial=>true,
+        Ok("expire" | "revert") if refresh_trial=>false,
+        Err(_) if !refresh_trial=>false,
+        _=>return Err("invalid isolated refresh decision".into()),
+    };
     let refresh_outputs=if refresh_trial {
         if !state.multihead_shm || paced_mode_preview || state.multihead_mixed_scale ||
             state.paired_done.len()!=2 {
@@ -1211,8 +1217,7 @@ fn main()->Result<(),Box<dyn Error>> {
     for index in 1..=12u32 {
         if let Some([left,right])=&refresh_outputs {
             if index==3 || index==5 {
-                let rate=if index==3 {74993} else {60004};
-                let stage=if index==3 {"candidate"}else{"restored"};
+                let (stage,rate)=if index==3 {("candidate",74993)}else if keep_refresh {("kept",74993)}else{("restored",60004)};
                 let gate=std::path::Path::new("/run/melania-native-qemu").join(format!("owned-refresh-{stage}-sampled"));
                 let deadline=Instant::now()+Duration::from_secs(if index==3 {25}else{63});
                 loop {

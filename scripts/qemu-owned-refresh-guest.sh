@@ -3,11 +3,13 @@
 set -euo pipefail
 test "${MELANIA_QEMU_OWNED_REFRESH_GUEST:-}" = YES_DISPOSABLE_QEMU
 work="$(mktemp -d)"
-server_pid='' client_pid=''
-trap 'for pid in "$client_pid" "$server_pid"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done
+server_pid='' client_pid='' gtk_pid=''
+trap 'for pid in "$gtk_pid" "$client_pid" "$server_pid"; do [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true; done
   for f in "$work"/*.log; do [[ ! -f "$f" ]] || { echo "--- ${f##*/}"; cat "$f"; }; done
   rm -rf "$work"' EXIT
 base=/mnt/melania-native
+read -r decision < "$base/refresh-decision.txt"
+case "$decision" in expire|keep|revert) ;; *) exit 64 ;; esac
 first=/sys/class/drm/card0-Virtual-1
 second=/sys/class/drm/card0-Virtual-2
 probe() {
@@ -69,20 +71,37 @@ endpoint="$(sed -n 's/^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_LIVE_MODE_SOCKET=//p' "$
 test -S "$XDG_RUNTIME_DIR/$socket"
 test -S "$endpoint"
 [[ "$endpoint" == "$XDG_RUNTIME_DIR"/melania-*-display-preview.sock ]]
-env MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM   MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU MELANIA_QEMU_OWNED_REFRESH_CLIENT=YES_DISPOSABLE_QEMU   WAYLAND_DISPLAY="$socket" timeout -k 2s 106s "$base/melania-two-continuous-client" > "$work/client.log" 2>&1 &
+env MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM   MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU MELANIA_QEMU_OWNED_REFRESH_CLIENT=YES_DISPOSABLE_QEMU   MELANIA_QEMU_OWNED_REFRESH_DECISION="$decision" WAYLAND_DISPLAY="$socket" timeout -k 2s 106s "$base/melania-two-continuous-client" > "$work/client.log" 2>&1 &
 client_pid=$!
 wait_line 13 "$work/server.log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=2 generation=2$'
 probe --dual-secondary-active-rate 60004 > "$work/before.json"
-env MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU   MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$work/server.log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT=secondary   MELANIA_QEMU_GTK_OWNED_REFRESH=YES_DISPOSABLE_QEMU GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo   timeout -k 3s 21s xvfb-run -a "$base/melania-gtk-display-fixture" --ignored --exact   qemu_display_fixture::gtk_settings_keeps_live_native_display --nocapture > "$work/gtk.log" 2>&1
-grep -Fqx 'MELANIA_QEMU_GTK_OWNED_REFRESH_TRY=1024x768@74993' "$work/gtk.log"
+env MELANIA_DISPLAY_PREVIEW_SOCKET="$endpoint" MELANIA_QEMU_GTK_DISPLAY_FIXTURE=YES_DISPOSABLE_QEMU   MELANIA_QEMU_GTK_DISPLAY_SERVER_LOG="$work/server.log" MELANIA_QEMU_GTK_DISPLAY_FIXTURE_OUTPUT=secondary   MELANIA_QEMU_GTK_OWNED_REFRESH=YES_DISPOSABLE_QEMU MELANIA_QEMU_OWNED_REFRESH_DECISION="$decision" MELANIA_QEMU_OWNED_REFRESH_MEASURED="$work/held.measured" GDK_BACKEND=x11 GTK_A11Y=none GSK_RENDERER=cairo   timeout -k 3s 21s xvfb-run -a "$base/melania-gtk-display-fixture" --ignored --exact   qemu_display_fixture::gtk_settings_keeps_live_native_display --nocapture > "$work/gtk.log" 2>&1 &
+gtk_pid=$!
+wait_line 18 "$work/gtk.log" '^MELANIA_QEMU_GTK_OWNED_REFRESH_TRY=1024x768@74993$'
 wait_line 4 "$work/server.log" '^MELANIA_NATIVE_SELECTED_LIVE_REFRESH_APPLY=[1-9][0-9]* after_frame=2$'
 probe --dual-secondary-active-rate 74993 > "$work/candidate.json"
 touch "$XDG_RUNTIME_DIR/owned-refresh-candidate-sampled"
 wait_line 9 "$work/server.log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=4 generation=4$'
 probe --dual-secondary-active-rate 74993 > "$work/held.json"
-wait_line 59 "$work/server.log" '^MELANIA_NATIVE_SELECTED_LIVE_REFRESH_RESTORE_MS=[0-9]+$'
-probe --dual-secondary-active-rate 60004 > "$work/restored.json"
-touch "$XDG_RUNTIME_DIR/owned-refresh-restored-sampled"
+touch "$work/held.measured"
+wait "$gtk_pid"; gtk_pid=''
+if [[ "$decision" == keep ]]; then
+  wait_line 10 "$work/server.log" '^MELANIA_NATIVE_SELECTED_LIVE_REFRESH_KEEP=true$'
+  # The same client is held at frame 5 until an independent kernel sample
+  # proves Keep survived beyond the real confirmation deadline.
+  start="$(cut -d' ' -f1 /proc/uptime)"
+  sleep 51
+  end="$(cut -d' ' -f1 /proc/uptime)"
+  python3 -c 'from decimal import Decimal as D; import sys; print(int((D(sys.argv[2])-D(sys.argv[1]))*1000))'     "$start" "$end" > "$work/kept-duration-ms"
+  probe --dual-secondary-active-rate 74993 > "$work/settled.json"
+  touch "$XDG_RUNTIME_DIR/owned-refresh-kept-sampled"
+else
+  wait_for_restore=59
+  [[ "$decision" != revert ]] || wait_for_restore=10
+  wait_line "$wait_for_restore" "$work/server.log" '^MELANIA_NATIVE_SELECTED_LIVE_REFRESH_RESTORE_MS=[0-9]+$'
+  probe --dual-secondary-active-rate 60004 > "$work/settled.json"
+  touch "$XDG_RUNTIME_DIR/owned-refresh-restored-sampled"
+fi
 wait "$client_pid"; client_pid=''
 grep -Fqx 'MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=12' "$work/server.log"
 kill -TERM "$server_pid"
@@ -96,4 +115,4 @@ probe --kernel-offers-boundary stock > "$work/reset.json"
 printf '%s\n' detect > "$second/status"
 probe --kernel-offers-boundary closed > "$work/final.json"
 cmp "$work/closed.json" "$work/final.json"
-python3 "$base/refresh-verify.py" "$work"
+python3 "$base/refresh-verify.py" "$work" "$decision"

@@ -4,7 +4,8 @@
 set -euo pipefail
 [[ "${MELANIA_QEMU_NATIVE_VM:-}" == YES_DISPOSABLE_QEMU ]] ||
   { echo 'Explicit disposable QEMU opt-in required' >&2; exit 78; }
-case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
+mode="${MELANIA_QEMU_FOCUSED_MODE:-direct}"
+case "$mode" in
   direct)
     guest_arg=--direct-gpu-only
     vm_timeout=850
@@ -178,7 +179,10 @@ case "${MELANIA_QEMU_FOCUSED_MODE:-direct}" in
     vm_timeout=1200
     proof=MELANIA_QEMU_PREVIEW_SURVIVOR_MIXED_DPI_PASS=true
     focused=$proof ;;
-  owned-refresh)
+  owned-refresh|owned-refresh-keep|owned-refresh-revert)
+    refresh_decision=expire
+    [[ "$mode" != owned-refresh-keep ]] || refresh_decision=keep
+    [[ "$mode" != owned-refresh-revert ]] || refresh_decision=revert
     guest_arg=--owned-refresh-only
     vm_timeout=950
     proof=MELANIA_QEMU_OWNED_REFRESH_PASS=true
@@ -271,6 +275,10 @@ work="$(mktemp -d -t melania-direct-gpu-XXXXXXXX)"
 edid_bus_pid=''
 trap '[[ -z "$edid_bus_pid" ]] || kill -TERM "$edid_bus_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 cd "$work"
+if [[ "$guest_arg" == --owned-refresh-only ]]; then
+  printf '%s\n' "$refresh_decision" > "$work/refresh-decision.txt"
+  payload+=("refresh-decision.txt=$work/refresh-decision.txt")
+fi
 base=https://cloud-images.ubuntu.com/noble/current
 image=noble-server-cloudimg-amd64.img
 curl --fail --location --retry 3 --connect-timeout 25 --max-time 420 -o "$image" "$base/$image"
