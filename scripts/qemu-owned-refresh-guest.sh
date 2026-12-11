@@ -26,7 +26,8 @@ probe --wait-right-kernel-notification "$left_hash"
 printf '%s\n' on > "$second/status"
 probe --kernel-offers-boundary changed > "$work/offers.json"
 wait_line() {
-  local timeout="$1" file="$2" pattern="$3" end=$((SECONDS+timeout))
+  local timeout="$1" file="$2" pattern="$3"
+  local end=$((SECONDS+timeout))
   until grep -Eq "$pattern" "$file"; do
     (( SECONDS < end )) || { echo "Owned refresh missing $pattern" >&2; return 1; }
     sleep .05
