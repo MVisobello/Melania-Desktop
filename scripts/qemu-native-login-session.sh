@@ -39,6 +39,24 @@ if [[ -f "$payload/login-workload" ]]; then
   esac
 fi
 child=''
+# In the persistent one-client fixture, disconnect schedules one more
+# presentation: the now-empty scene. The client's last callback alone does
+# not mark the beginning of a quiet measurement window.
+idle_scene_settled() {
+  local log=$1 last=$2
+  awk -v last="$last" -v clear="$((last+1))" '
+    $0=="MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=" last { app=NR; n_app++ }
+    /^MELANIA_NATIVE_WINDOW_REMOVED=1$/ { removed=NR; n_removed++ }
+    $0=="MELANIA_NATIVE_GPU_WAYLAND_KMS_ACK=" clear { flip=NR; n_flip++ }
+    $0=="MELANIA_NATIVE_CONTINUOUS_KMS_ACK=" clear " generation=" clear { bridge=NR; n_bridge++ }
+    /^MELANIA_NATIVE_CONTINUOUS_FRAME_SUBMITTED=/ {
+      split($0, part, /[= ]+/)
+      if (part[2]+0>clear) newer=1
+    }
+    END { exit !(n_app==1 && n_removed==1 && n_flip==1 && n_bridge==1 &&
+                 app<removed && removed<flip && flip<bridge && !newer) }
+  ' "$log"
+}
 cleanup() {
   if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi
 }
@@ -146,17 +164,24 @@ elif [[ "$mode" == native ]]; then
     exit 1
   fi
   if [[ "$persistent" == yes ]]; then
-    # App stopped committing after frame 48. Capture process-only
-    # resources during a separate measured quiet window; this is QEMU,
-    # and a missing GPU counter is not reported as zero utilisation.
+    # Measure after the app's final frame AND its disconnect repaint.
+    # These are process-only QEMU readings; an unavailable GPU counter is
+    # not reported as zero utilisation.
     grep -Fxq 'MELANIA_NATIVE_GPU_WAYLAND_CLIENT_IDLE_AFTER_24=true' "$work/client.log" &&
       grep -Fxq 'MELANIA_NATIVE_GPU_WAYLAND_CLIENT_RESUMED_AFTER_IDLE=true' "$work/client.log" &&
       grep -Fxq 'MELANIA_NATIVE_CONTINUOUS_CLIENT_EXTENDED_FRAMES_PASS=48' "$work/client.log" ||
       fail missing_real_idle_resume_or_frames
     [[ "$(readlink "/proc/$child/exe")" == /usr/lib/melania-native-diagnostic/melania-native &&
        -S "$XDG_RUNTIME_DIR/$socket" ]] || fail native_exited_before_idle_sample
+    for ((i=0;i<100;i++)); do
+      idle_scene_settled "$work/render.log" "$frames" && break
+      kill -0 "$child" 2>/dev/null || fail native_exited_before_idle_scene_settled
+      sleep .05
+    done
+    idle_scene_settled "$work/render.log" "$frames" || fail idle_scene_not_settled
     /usr/bin/python3 "$payload/login-measure.py" "$child" --seconds 12 --workload idle --memory-interval 3 \
       > "$work/idle-resources.json" || fail unavailable_authenticated_idle_sample
+    idle_scene_settled "$work/render.log" "$frames" || fail compositor_submitted_during_idle_sample
     /usr/bin/python3 - "$work/idle-resources.json" "$child" <<'PY_RESOURCES'
 import json
 import math
