@@ -179,8 +179,7 @@ pub(crate) struct QemuDualProtectedWakeTarget {
 /// An error poisons the whole attempt, even if later frames look valid.
 pub(crate) struct QemuDualWakeCoverage {
     target:QemuDualProtectedWakeTarget,
-    proofs:crate::native_protected_scanout::QemuDualBlackProof,
-    frame:NonZeroU64,
+    proofs:crate::native_protected_scanout::ProtectedScanoutSet,
     failed:bool,
 }
 
@@ -200,7 +199,7 @@ impl QemuDualWakeCoverage {
     pub(crate) fn record(&mut self,receipt:crate::native_output_dispatch::MultiOutputFlipReceipt)
         ->Result<(),SleepGateError>
     {
-        if self.failed || self.proofs.record(self.frame.get(),receipt).is_err() {
+        if self.failed || self.proofs.record(receipt).is_err() {
             self.failed=true;
             return Err(SleepGateError::UnexpectedOutput);
         }
@@ -219,8 +218,13 @@ impl QemuDualWakeCoverage {
 }
 
 impl QemuDualProtectedWakeTarget {
-    pub(crate) fn begin_black_coverage(self,frame:NonZeroU64)->QemuDualWakeCoverage {
-        QemuDualWakeCoverage{target:self,proofs:Default::default(),frame,failed:false}
+    pub(crate) fn begin_black_coverage(self,frame:NonZeroU64)
+        ->Result<QemuDualWakeCoverage,SleepGateError>
+    {
+        let routes=self.routes.map(|route|(route.connector.get(),route.crtc.get()));
+        let proofs=crate::native_protected_scanout::ProtectedScanoutSet::new(frame.get(),routes)
+            .map_err(|_|SleepGateError::UnexpectedOutput)?;
+        Ok(QemuDualWakeCoverage{target:self,proofs,failed:false})
     }
 
     /// Validate the complete output set before updating coverage: a partial,
@@ -946,7 +950,7 @@ mod tests {
         let (mut gate,owner,epoch)=dual_wake_setup();
         let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
             epoch,&owner,true,topology,routes).unwrap();
-        let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap());
+        let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap()).unwrap();
         coverage.stage(routes[0],110).unwrap();
         coverage.stage(routes[1],120).unwrap();
         coverage.record(wake_flip(routes[1],120,7)).unwrap();
@@ -966,7 +970,7 @@ mod tests {
             let (mut gate,owner,epoch)=dual_wake_setup();
             let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
                 epoch,&owner,true,topology,routes).unwrap();
-            let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap());
+            let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap()).unwrap();
             coverage.stage(routes[0],110).unwrap();
             coverage.stage(routes[1],120).unwrap();
             coverage.record(wake_flip(routes[0],110,7)).unwrap();
@@ -989,7 +993,7 @@ mod tests {
             let (mut gate,owner,epoch)=dual_wake_setup();
             let (fresh,target)=gate.qemu_fresh_authenticated_dual_wake(
                 epoch,&owner,true,topology,routes).unwrap();
-            let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap());
+            let mut coverage=target.begin_black_coverage(NonZeroU64::new(7).unwrap()).unwrap();
             coverage.stage(routes[0],110).unwrap();
             if change_at_stage {
                 assert_eq!(coverage.stage(changed,120),Err(SleepGateError::UnexpectedOutput));
