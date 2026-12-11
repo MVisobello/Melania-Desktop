@@ -1,6 +1,8 @@
 //! Session lock sequencing: a state machine, not a secure lockscreen.
 //! The UI must cover ALL outputs and input isolation must be confirmed
 //! before a session may report Locked. No password handling occurs here.
+use crate::native_wake_auth::{SessionAuthReceipt, SessionAuthSupervisor, SessionReauthScope};
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum LockPhase {Unlocked,LockRequested,Locked,UnlockRequested}
 /// One expected output of the authenticated restore transaction. The token
@@ -31,17 +33,33 @@ impl SessionLock {
         }
         self.set(LockPhase::Locked);true
     }
-    /// Authentication stays external. A successful result only starts the
-    /// restore transaction; ordinary input remains blocked while it runs.
-    pub fn request_unlock(&mut self,authenticated:bool,active_outputs:&[u32])->bool {
-        if self.phase!=LockPhase::Locked || !authenticated || active_outputs.is_empty() ||
-            active_outputs.len()>crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS ||
-            active_outputs.iter().enumerate().any(|(i,id)|*id==0 || active_outputs[..i].contains(id)) {
+    /// Consumes only an ordinary, current-session PAM receipt. Even a
+    /// successful result starts restore, not permission to route input.
+    pub(crate) fn request_authenticated_unlock(
+        &mut self, auth: &mut SessionAuthSupervisor, receipt: SessionAuthReceipt,
+        current: SessionReauthScope, active_outputs: &[u32],
+    ) -> bool {
+        if current.lock.get() != self.revision || !self.can_restore(active_outputs)
+            || !auth.consume(receipt, current) {
             return false;
         }
+        self.start_restore(active_outputs);
+        true
+    }
+    fn can_restore(&self, active_outputs: &[u32]) -> bool {
+        self.phase == LockPhase::Locked && !active_outputs.is_empty() &&
+            active_outputs.len() <= crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS &&
+            active_outputs.iter().enumerate().all(|(i,id)| *id != 0 && !active_outputs[..i].contains(id))
+    }
+    fn start_restore(&mut self,active_outputs:&[u32]) {
         self.set(LockPhase::UnlockRequested);
         self.restore=active_outputs.iter().map(|&output|
             (DesktopRestoreTicket {revision:self.revision,output},false)).collect();
+    }
+    #[cfg(test)]
+    fn request_model_restore(&mut self,active_outputs:&[u32])->bool {
+        if !self.can_restore(active_outputs) {return false;}
+        self.start_restore(active_outputs);
         true
     }
     pub fn pending_restore_ticket(&self,output:u32)->Option<DesktopRestoreTicket>{
@@ -152,11 +170,11 @@ mod tests {
         assert!(!s.confirm_outputs_covered(false,true));
         assert_eq!(s.phase(),LockPhase::LockRequested);
         assert!(s.confirm_outputs_covered(true,true));
-        assert!(!s.request_unlock(false,&[1,2]));
+        assert!(s.input_blocked());
         for invalid in [&[][..],&[0],&[1,1]] {
-            assert!(!s.request_unlock(true,invalid));
+            assert!(!s.request_model_restore(invalid));
         }
-        assert!(s.request_unlock(true,&[1,2]));
+        assert!(s.request_model_restore(&[1,2]));
         assert!(s.input_blocked());
         assert!(s.pending_restore_ticket(3).is_none());
         let left=s.pending_restore_ticket(1).unwrap();
@@ -173,14 +191,14 @@ mod tests {
         let mut s=SessionLock::default();
         s.request_lock();
         s.confirm_outputs_covered(true,true);
-        assert!(s.request_unlock(true,&[1,2]));
+        assert!(s.request_model_restore(&[1,2]));
         let unfinished=s.pending_restore_ticket(1).unwrap();
         s.revoke_on_output_change();
         assert_eq!(s.phase(),LockPhase::LockRequested);
         assert!(!s.confirm_unlocked());
         assert!(s.input_blocked());
         assert!(s.confirm_outputs_covered(true,true));
-        assert!(s.request_unlock(true,&[1]));
+        assert!(s.request_model_restore(&[1]));
         let current=s.pending_restore_ticket(1).unwrap();
         assert_ne!(unfinished,current);
         assert!(!s.confirm_restored_output(unfinished));

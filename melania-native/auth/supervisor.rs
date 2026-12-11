@@ -24,6 +24,16 @@ pub struct WakeScope {
     pub topology: NonZeroU64,
 }
 
+/// Independent scope for ordinary locking. There is deliberately no sleep
+/// generation here, and a wake receipt has a different Rust type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SessionReauthScope {
+    pub(crate) lock: NonZeroU64,
+    pub(crate) seat: NonZeroU64,
+    pub(crate) lease: NonZeroU64,
+    pub(crate) topology: NonZeroU64,
+}
+
 // The compositor owns this buffer. The caller must likewise clear any
 // original editor/input storage and must never log the password.
 pub struct Password(Box<[u8]>);
@@ -46,48 +56,66 @@ impl Drop for Password {
     }
 }
 
-struct Pending {
+struct Pending<S> {
     serial: u64,
-    scope: WakeScope,
+    scope: S,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
     worker: JoinHandle<bool>,
 }
 
 /// Deliberately non-cloneable and constructible only by the owning supervisor.
-pub struct Receipt {
+pub struct ScopedReceipt<S> {
     supervisor: Arc<()>,
-    scope: WakeScope,
+    scope: S,
     serial: u64,
 }
 
-pub enum AttemptStatus {
+pub enum ScopedAttemptStatus<S> {
     Idle,
     Waiting,
     Denied,
-    Verified(Receipt),
+    Verified(ScopedReceipt<S>),
 }
 
-pub struct WakeAuthSupervisor {
+pub struct ScopedAuthSupervisor<S> {
     owner: Arc<()>,
     serial: u64,
-    pending: Option<Pending>,
-    issued: Option<(WakeScope, u64, Instant)>,
+    pending: Option<Pending<S>>,
+    issued: Option<(S, u64, Instant)>,
 }
 
-impl Default for WakeAuthSupervisor {
+pub type WakeAuthSupervisor = ScopedAuthSupervisor<WakeScope>;
+pub type Receipt = ScopedReceipt<WakeScope>;
+pub type AttemptStatus = ScopedAttemptStatus<WakeScope>;
+pub(crate) type SessionAuthSupervisor = ScopedAuthSupervisor<SessionReauthScope>;
+pub(crate) type SessionAuthReceipt = ScopedReceipt<SessionReauthScope>;
+
+impl<S> Default for ScopedAuthSupervisor<S> {
     fn default() -> Self {
         Self { owner: Arc::new(()), serial: 0, pending: None, issued: None }
     }
 }
 
-impl WakeAuthSupervisor {
+impl ScopedAuthSupervisor<WakeScope> {
     pub fn begin(&mut self, scope: WakeScope, password: Password) -> io::Result<()> {
         self.start(scope, password, PathBuf::from(VERIFIER), DEADLINE, true)
     }
+}
 
+impl ScopedAuthSupervisor<SessionReauthScope> {
+    /// Only the future session-owned protected editor may call this, after
+    /// checking that this seat and lock are still live. The worker applies
+    /// the same pinned system PAM policy, not a result from the wake path.
+    pub(crate) fn begin_session(&mut self, scope: SessionReauthScope, password: Password)
+        -> io::Result<()> {
+        self.start(scope, password, PathBuf::from(VERIFIER), DEADLINE, true)
+    }
+}
+
+impl<S: Copy + Eq> ScopedAuthSupervisor<S> {
     fn start(
-        &mut self, scope: WakeScope, password: Password, path: PathBuf,
+        &mut self, scope: S, password: Password, path: PathBuf,
         timeout: Duration, require_installed: bool,
     ) -> io::Result<()> {
         if self.pending.is_some() {
@@ -100,7 +128,7 @@ impl WakeAuthSupervisor {
             .ok_or_else(|| io::Error::other("invalid authentication deadline"))?;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
-        let worker = thread::Builder::new().name("melania-wake-auth".into())
+        let worker = thread::Builder::new().name("melania-pam-auth".into())
             .spawn(move || {
                 (!require_installed || trusted_helper(&path)) &&
                     run_worker(&path, password, deadline, &cancelled)
@@ -118,29 +146,29 @@ impl WakeAuthSupervisor {
         }
     }
 
-    pub fn poll(&mut self, scope: WakeScope) -> AttemptStatus {
-        let Some(attempt) = self.pending.as_ref() else { return AttemptStatus::Idle };
+    pub fn poll(&mut self, scope: S) -> ScopedAttemptStatus<S> {
+        let Some(attempt) = self.pending.as_ref() else { return ScopedAttemptStatus::Idle };
         if scope != attempt.scope || Instant::now() >= attempt.deadline {
             attempt.cancel.store(true, Ordering::Release);
         }
         if !attempt.worker.is_finished() {
-            return AttemptStatus::Waiting;
+            return ScopedAttemptStatus::Waiting;
         }
         let attempt = self.pending.take().expect("checked pending worker");
         let success = attempt.worker.join().unwrap_or(false);
         if !success || attempt.cancel.load(Ordering::Acquire) ||
             scope != attempt.scope || Instant::now() >= attempt.deadline {
-            return AttemptStatus::Denied;
+            return ScopedAttemptStatus::Denied;
         }
         self.issued = Some((scope, attempt.serial, attempt.deadline));
-        AttemptStatus::Verified(Receipt {
+        ScopedAttemptStatus::Verified(ScopedReceipt {
             supervisor: self.owner.clone(), scope, serial: attempt.serial,
         })
     }
 
     // This only permits starting authenticated scene replay. Ordinary input
     // must still wait for verified current-generation scanout on all heads.
-    pub fn consume(&mut self, receipt: Receipt, current: WakeScope) -> bool {
+    pub fn consume(&mut self, receipt: ScopedReceipt<S>, current: S) -> bool {
         if !Arc::ptr_eq(&receipt.supervisor, &self.owner) || receipt.scope != current {
             return false;
         }
@@ -163,8 +191,12 @@ pub(crate) fn isolated_receipt_for_sleep_tests(
     Receipt{supervisor:supervisor.owner.clone(),scope,serial:supervisor.serial}
 }
 
-impl Drop for WakeAuthSupervisor {
-    fn drop(&mut self) { self.revoke(); }
+impl<S> Drop for ScopedAuthSupervisor<S> {
+    fn drop(&mut self) {
+        if let Some(attempt) = &self.pending {
+            attempt.cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 fn trusted_helper(path: &Path) -> bool {
@@ -217,6 +249,19 @@ fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &Atomi
 mod tests {
     use super::*;
     use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicU32};
+
+    #[test]
+    fn ordinary_and_wake_use_separate_receipt_types() {
+        use std::any::TypeId;
+        assert_ne!(TypeId::of::<Receipt>(), TypeId::of::<SessionAuthReceipt>());
+        let scope = SessionReauthScope {
+            lock: NonZeroU64::MIN, seat: NonZeroU64::MIN,
+            lease: NonZeroU64::MIN, topology: NonZeroU64::MIN,
+        };
+        let mut ordinary = SessionAuthSupervisor::default();
+        ordinary.revoke();
+        assert!(matches!(ordinary.poll(scope), ScopedAttemptStatus::Idle));
+    }
 
     static NEXT: AtomicU32 = AtomicU32::new(1);
 
