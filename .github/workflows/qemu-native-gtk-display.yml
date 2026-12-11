@@ -31,8 +31,12 @@ jobs:
           set -euo pipefail
           bash -n scripts/melania-qemu-native-guest.sh
           bash -n scripts/run-qemu-direct-gpu-focused.sh
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          # Only the signed Ubuntu archives supply the QEMU/GTK dependencies.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          apt_scope=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${apt_scope[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_scope[@]}" install -y --no-install-recommends \
             pkg-config libgtk-4-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
             libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev \
             qemu-system-x86 qemu-utils cloud-image-utils genisoimage curl

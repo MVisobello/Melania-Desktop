@@ -128,7 +128,8 @@ fn render_black_cohort(
         let (local,target)=gate.qemu_fresh_authenticated_dual_wake(epoch,revoked,true,generation,routes)
             .map_err(|e|format!("dual wake fresh presentation gate: {e:?}"))?;
         let frame=NonZeroU64::MIN;
-        let mut coverage=target.begin_black_coverage(frame);
+        let mut coverage=target.begin_black_coverage(frame)
+            .map_err(|e|format!("initialize exact black wake routes: {e:?}"))?;
         for route in &baseline.active {flips.invalidate_output(route.connector);}
         if flips.render_projected_dirty_outputs(frame.get(),Duration::from_secs(3),|mapping,fb,_|{
             guard()?;
