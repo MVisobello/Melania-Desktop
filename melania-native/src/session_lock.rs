@@ -16,9 +16,10 @@ pub(crate) enum ReauthProgress {
 
 /// Session-owned adapter for a protected password UI. The UI can request
 /// verification and observe progress, but cannot create a receipt.
-/// This adapter is not yet attached to the installed session or a Wayland global.
+/// The bridge owns this instance and may revoke it during seat loss.
+/// This does not expose a credential request to Wayland clients.
 #[derive(Default)]
-pub(crate) struct SessionReauth {
+pub struct SessionReauth {
     auth: SessionAuthSupervisor,
     live_outputs: Option<Vec<u32>>,
 }
@@ -66,6 +67,17 @@ impl SessionReauth {
     pub(crate) fn revoke(&mut self) {
         self.live_outputs = None;
         self.auth.revoke();
+    }
+
+    /// Called by the bridge before clearing the current seat's focus and grabs.
+    /// Pending auth and rendering evidence are invalid after any such loss.
+    /// Leave an ordinary unlocked session unlocked; a protected session
+    /// stays isolated and must prove coverage again before authentication.
+    pub fn invalidate_for_seat_loss(&mut self, lock: &mut SessionLock) {
+        self.revoke();
+        if lock.input_blocked() {
+            lock.revoke_on_output_change();
+        }
     }
 }
 
@@ -255,6 +267,25 @@ mod tests {
         assert!(s.confirm_restored_output(right));
         assert!(s.confirm_unlocked());
         assert!(!s.input_blocked());
+    }
+    #[test]
+    fn bridge_seat_loss_preserves_isolation_without_locking_an_unlocked_session() {
+        let mut reauth=SessionReauth::default();
+        let mut lock=SessionLock::default();
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_eq!(lock.phase(),LockPhase::Unlocked);
+        assert!(!lock.input_blocked());
+        assert!(lock.request_lock());
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        assert!(lock.confirm_outputs_covered(true,true));
+        assert!(lock.request_model_restore(&[1,2]));
+        let obsolete=lock.pending_restore_ticket(1).unwrap();
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        assert!(lock.input_blocked());
+        assert!(!lock.confirm_restored_output(obsolete));
+        assert!(!lock.confirm_unlocked());
     }
     #[test]
     fn protected_ui_does_not_submit_outside_the_live_lock() {
