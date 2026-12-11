@@ -3,9 +3,15 @@
 //! before a session may report Locked. No password handling occurs here.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum LockPhase {Unlocked,LockRequested,Locked,UnlockRequested}
+/// One expected output of the authenticated restore transaction. The token
+/// does not itself prove a presentation; the backend must verify its receipt.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DesktopRestoreTicket { revision:u64, output:u32 }
+
 #[derive(Debug,Default)]
 pub struct SessionLock {
     phase:LockPhase,revision:u64,
+    restore:Vec<(DesktopRestoreTicket,bool)>,
 }
 impl Default for LockPhase {fn default()->Self {Self::Unlocked}}
 impl SessionLock {
@@ -25,18 +31,43 @@ impl SessionLock {
         }
         self.set(LockPhase::Locked);true
     }
-    /// Authentication is external to this reducer; false never unlocks.
-    pub fn request_unlock(&mut self,authenticated:bool)->bool {
-        if self.phase!=LockPhase::Locked || !authenticated {return false;}
-        self.set(LockPhase::UnlockRequested);true
+    /// Authentication stays external. A successful result only starts the
+    /// restore transaction; ordinary input remains blocked while it runs.
+    pub fn request_unlock(&mut self,authenticated:bool,active_outputs:&[u32])->bool {
+        if self.phase!=LockPhase::Locked || !authenticated || active_outputs.is_empty() ||
+            active_outputs.len()>crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS ||
+            active_outputs.iter().enumerate().any(|(i,id)|*id==0 || active_outputs[..i].contains(id)) {
+            return false;
+        }
+        self.set(LockPhase::UnlockRequested);
+        self.restore=active_outputs.iter().map(|&output|
+            (DesktopRestoreTicket {revision:self.revision,output},false)).collect();
+        true
+    }
+    pub fn pending_restore_ticket(&self,output:u32)->Option<DesktopRestoreTicket>{
+        if self.phase!=LockPhase::UnlockRequested {return None;}
+        self.restore.iter().find(|(ticket,confirmed)|ticket.output==output && !*confirmed)
+            .map(|(ticket,_)|*ticket)
+    }
+    /// Backend-only: call for an accepted desktop presentation on this output
+    /// after verifying the actual route, not on request, callback or timeout.
+    pub(crate) fn confirm_restored_output(&mut self,ticket:DesktopRestoreTicket)->bool {
+        if self.phase!=LockPhase::UnlockRequested || ticket.revision!=self.revision {return false;}
+        let Some((_,confirmed))=self.restore.iter_mut()
+            .find(|(current,confirmed)|*current==ticket && !*confirmed) else {return false;};
+        *confirmed=true;
+        true
     }
     pub fn confirm_unlocked(&mut self)->bool {
-        if self.phase!=LockPhase::UnlockRequested {return false;}
+        if self.phase!=LockPhase::UnlockRequested || self.restore.is_empty() ||
+            self.restore.iter().any(|(_,confirmed)|!*confirmed) {return false;}
+        self.restore.clear();
         self.set(LockPhase::Unlocked);true
     }
     /// A VT pause or output hotplug must cancel unlock and require
     /// verification of screen coverage before processing further input.
     pub fn revoke_on_output_change(&mut self){
+        self.restore.clear();
         if self.phase!=LockPhase::LockRequested {
             self.set(LockPhase::LockRequested);
         }
@@ -121,9 +152,19 @@ mod tests {
         assert!(!s.confirm_outputs_covered(false,true));
         assert_eq!(s.phase(),LockPhase::LockRequested);
         assert!(s.confirm_outputs_covered(true,true));
-        assert!(!s.request_unlock(false));
-        assert!(s.request_unlock(true));
+        assert!(!s.request_unlock(false,&[1,2]));
+        for invalid in [&[][..],&[0],&[1,1]] {
+            assert!(!s.request_unlock(true,invalid));
+        }
+        assert!(s.request_unlock(true,&[1,2]));
         assert!(s.input_blocked());
+        assert!(s.pending_restore_ticket(3).is_none());
+        let left=s.pending_restore_ticket(1).unwrap();
+        let right=s.pending_restore_ticket(2).unwrap();
+        assert!(s.confirm_restored_output(left));
+        assert!(!s.confirm_unlocked());
+        assert!(s.input_blocked());
+        assert!(s.confirm_restored_output(right));
         assert!(s.confirm_unlocked());
         assert!(!s.input_blocked());
     }
@@ -132,10 +173,19 @@ mod tests {
         let mut s=SessionLock::default();
         s.request_lock();
         s.confirm_outputs_covered(true,true);
-        s.request_unlock(true);
+        assert!(s.request_unlock(true,&[1,2]));
+        let unfinished=s.pending_restore_ticket(1).unwrap();
         s.revoke_on_output_change();
         assert_eq!(s.phase(),LockPhase::LockRequested);
         assert!(!s.confirm_unlocked());
         assert!(s.input_blocked());
+        assert!(s.confirm_outputs_covered(true,true));
+        assert!(s.request_unlock(true,&[1]));
+        let current=s.pending_restore_ticket(1).unwrap();
+        assert_ne!(unfinished,current);
+        assert!(!s.confirm_restored_output(unfinished));
+        assert!(s.input_blocked());
+        assert!(s.confirm_restored_output(current));
+        assert!(s.confirm_unlocked());
     }
 }
