@@ -15,18 +15,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build native compositor and real Settings widgets
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = '43866efd8632ebaeb855060b50e113b6e39c45b5'
-          test "$(git rev-parse 'HEAD^1^{tree}')" = 'ae26081ec3d60802e14c7122ac0f83b38dc718c8'
+          test "$(git rev-parse HEAD^1)" = '985b54d872ecdab6afe212d39a48d51725486897'
+          test "$(git rev-parse 'HEAD^1^{tree}')" = 'b383e570957f8d1867746c37379c35568ebc5d98'
+          test "$(git rev-parse HEAD~2)" = '43866efd8632ebaeb855060b50e113b6e39c45b5'
+          test "$(git rev-parse 'HEAD~2^{tree}')" = 'ae26081ec3d60802e14c7122ac0f83b38dc718c8'
           bash -n scripts/qemu-owned-refresh-guest.sh
-          test "$(git rev-parse HEAD~2)" = '7bdf61a4f7b05ee64aeea3e30c651fab1b7163de'
-          test "$(git rev-parse 'HEAD~2^{tree}')" = '68a8370561604801e663f19c4f6db5f02f9d1255'
+          test "$(git rev-parse HEAD~3)" = '7bdf61a4f7b05ee64aeea3e30c651fab1b7163de'
+          test "$(git rev-parse 'HEAD~3^{tree}')" = '68a8370561604801e663f19c4f6db5f02f9d1255'
           bash -n scripts/melania-qemu-native-guest.sh
           bash -n scripts/run-qemu-direct-gpu-focused.sh
           sudo apt-get update
