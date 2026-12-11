@@ -27,12 +27,22 @@ class NativeResourceBaseline(unittest.TestCase):
         fields[11], fields[12], fields[19] = "19", "4", "120"
         self.assertEqual(M.process_ticks("123 (name with ) parens) " + " ".join(fields)), (120, 23))
 
-    def test_gpu_fds_deduplicate_and_ignore_unattributable(self):
+    def test_gpu_fds_deduplicate_and_ignore_capacity_metadata(self):
         prefix = "drm-pdev: 0000:01:00.0\ndrm-client-id: 7\n"
         self.assertEqual(M.engines([prefix + "drm-engine-render: 16 ns",
-                                    prefix + "drm-engine-render: 19 ns",
-                                    "drm-engine-render: 900 ns"]),
+                                    prefix + "drm-engine-render: 19 ns\ndrm-engine-capacity-render: 2",
+                                    "pos: 0\nflags: 02"]),
                          {("0000:01:00.0", "7", "render"): 19})
+
+    def test_gpu_snapshot_does_not_report_partial_totals(self):
+        valid = "drm-pdev: 0000:01:00.0\ndrm-client-id: 7\ndrm-engine-render: 19 ns"
+        for bad in ("drm-engine-render: 900 ns",
+                    "drm-pdev: 0000:01:00.0\ndrm-client-id: 8\ndrm-engine-render: 29"):
+            self.assertEqual(M.engines([valid, bad]), {})
+        for failure in (FileNotFoundError, PermissionError):
+            with patch.object(Path, "iterdir", return_value=iter((Path("3"), Path("4")))), \
+                    patch.object(Path, "read_text", side_effect=[valid, failure]):
+                self.assertEqual(M.gpu_snapshot(Path("/fixture/proc")), {})
 
     def test_unknown_gpu_is_not_zero_and_cross_pid_is_rejected(self):
         baseline = (12, 100, {}, {("device", "1", "render"): 16})
