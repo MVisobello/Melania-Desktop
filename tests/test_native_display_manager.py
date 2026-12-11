@@ -9,6 +9,7 @@ import sys
 import subprocess
 import threading
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -170,7 +171,7 @@ class InstalledRuntimeRetirementContract(unittest.TestCase):
                         entry.index("std::process::exit(1);"))
         workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()
         self.assertIn("'probe/packaging/native-greetd-runtime/**'", workflow)
-        self.assertIn("^probe/packaging/native-greetd-runtime/[0-9a-f]{7,40}$", workflow)
+        self.assertIn("greetd-runtime) login=YES_DISPOSABLE_QEMU; workload=runtime-incomplete", workflow)
 
     def test_actual_witness_and_scope_retirement_precede_pam_handoff(self):
         host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
@@ -474,9 +475,35 @@ class AuthenticatedGuestContract(unittest.TestCase):
         host = (ROOT / "scripts/run-qemu-native-diagnostic-package.sh").read_text()
         workflow = (ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()
         self.assertIn('files+=(login-greeter.py login-guest.sh login-session.sh login-labwc-client.sh login-opt-in)', host)
-        self.assertIn("probe/packaging/native-greetd/", workflow)
+        self.assertIn("'probe/packaging/native-greetd/**'", workflow)
         self.assertIn("mask, --runtime, greetd.service", host)
         self.assertIn("MELANIA_QEMU_INSTALLED_NATIVE_DISPLAY_MANAGER_RETURNED=true", host)
+
+    def test_installed_workflow_probe_selection_never_silently_downgrades(self):
+        workflow=(ROOT / ".github/workflows/qemu-native-installed-package.yml").read_text()
+        selector=textwrap.dedent(workflow.split("- name: Select the requested QEMU probe",1)[1]
+                                 .split("run: |\n",1)[1].split("      - uses:",1)[0])
+        prefix="probe/packaging/native-"
+        with tempfile.TemporaryDirectory() as work:
+            output=Path(work)/"output"
+            for kind in ("greetd","greetd-persistent","greetd-upgrade","greetd-refusal","greetd-runtime"):
+                for suffix, expected in (("9f0abcd",kind),("a"*40,kind),
+                                         ("settled-idle-r1",None),("ab12",None),("a"*41,None)):
+                    output.unlink(missing_ok=True)
+                    result=subprocess.run(["bash","-c",selector],capture_output=True,check=False,text=True,
+                                          env={**os.environ,"GITHUB_EVENT_NAME":"push",
+                                               "GITHUB_REF_NAME":f"{prefix}{kind}/{suffix}",
+                                               "GITHUB_OUTPUT":str(output)})
+                    self.assertEqual(result.returncode,0 if expected else 1,(kind,suffix,result.stderr))
+                    self.assertEqual(output.read_text() if output.exists() else None,
+                                     f"name={expected}\n" if expected else None)
+            for event, ref in (("push",prefix+"installed/manual-package-smoke"),
+                               ("pull_request","12/merge")):
+                output.unlink(missing_ok=True)
+                subprocess.run(["bash","-c",selector],capture_output=True,check=True,text=True,
+                               env={**os.environ,"GITHUB_EVENT_NAME":event,"GITHUB_REF_NAME":ref,
+                                    "GITHUB_OUTPUT":str(output)})
+                self.assertEqual(output.read_text(),"name=package-only\n")
 
 
 if __name__ == "__main__":

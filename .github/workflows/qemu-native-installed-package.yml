@@ -30,6 +30,27 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      - name: Select the requested QEMU probe
+        id: variant
+        shell: bash
+        run: |
+          set -euo pipefail
+          variant=package-only
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            case "$GITHUB_REF_NAME" in
+              probe/packaging/native-installed/*) ;;
+              *)
+                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime)/[0-9a-f]{7,40}$ ]]; then
+                  variant="${BASH_REMATCH[1]}"
+                else
+                  echo 'Invalid installed native QEMU probe ref; use a 7–40 digit hexadecimal suffix.' >&2
+                  exit 1
+                fi
+                ;;
+            esac
+          fi
+          echo "Selected installed native QEMU probe: $variant"
+          printf 'name=%s\n' "$variant" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -53,7 +74,7 @@ jobs:
           strip --strip-debug target/debug/melania-native
           python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb
       - name: Build the earlier native package from its independent exact source
-        if: github.event_name == 'push' && startsWith(github.ref_name, 'probe/packaging/native-greetd-upgrade/')
+        if: steps.variant.outputs.name == 'greetd-upgrade'
         shell: bash
         run: |
           set -euo pipefail
@@ -73,6 +94,8 @@ jobs:
             --commit "$prior" --version 0.1~vm1 --output reports/native-diagnostic-deb
       - name: Exercise actual packaged runtime in a fresh QEMU guest
         shell: bash
+        env:
+          PROBE_VARIANT: ${{ steps.variant.outputs.name }}
         run: |
           set -euo pipefail
           image=noble-server-cloudimg-amd64.img
@@ -84,23 +107,20 @@ jobs:
           workload=finite
           previous=
           previous_commit=
-          if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd/[0-9a-f]{7,40}$ ]]; then
-            login=YES_DISPOSABLE_QEMU
-          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-persistent/[0-9a-f]{7,40}$ ]]; then
-            login=YES_DISPOSABLE_QEMU
-            workload=persistent
-          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-refusal/[0-9a-f]{7,40}$ ]]; then
-            login=YES_DISPOSABLE_QEMU
-            workload=startup-refusal
-          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-runtime/[0-9a-f]{7,40}$ ]]; then
-            login=YES_DISPOSABLE_QEMU
-            workload=runtime-incomplete
-          elif [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-greetd-upgrade/[0-9a-f]{7,40}$ ]]; then
-            login=YES_DISPOSABLE_QEMU
-            workload=persistent
-            previous=reports/native-diagnostic-deb/melania-native-diagnostic_0.1~vm1_amd64.deb
-            previous_commit=900db5efa1cbaf9668bf8a6927ed9cbe23385027
-          fi
+          case "$PROBE_VARIANT" in
+            package-only) ;;
+            greetd) login=YES_DISPOSABLE_QEMU ;;
+            greetd-persistent) login=YES_DISPOSABLE_QEMU; workload=persistent ;;
+            greetd-refusal) login=YES_DISPOSABLE_QEMU; workload=startup-refusal ;;
+            greetd-runtime) login=YES_DISPOSABLE_QEMU; workload=runtime-incomplete ;;
+            greetd-upgrade)
+              login=YES_DISPOSABLE_QEMU
+              workload=persistent
+              previous=reports/native-diagnostic-deb/melania-native-diagnostic_0.1~vm1_amd64.deb
+              previous_commit=900db5efa1cbaf9668bf8a6927ed9cbe23385027
+              ;;
+            *) echo 'Unrecognized installed native QEMU probe' >&2; exit 1 ;;
+          esac
           MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS="$previous" MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT="$previous_commit" \
           MELANIA_QEMU_INSTALLED_NATIVE_LOGIN="$login" MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD="$workload" \
             MELANIA_QEMU_NATIVE_VM=YES_DISPOSABLE_QEMU bash scripts/run-qemu-native-diagnostic-package.sh \
