@@ -2260,13 +2260,16 @@ run_native_xdg_multihead_shm_probe() (
   [[ -n "$socket" ]] || fatal 'native_xdg_multihead_wayland_socket_missing'
   if [[ "$black_boot" == YES_DISPOSABLE_QEMU ]]; then
     awk '
+      /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true$/ {
+        if (count || done || ++readbacks != 1) exit 1
+      }
       /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector=[0-9]+ crtc=[0-9]+ fb=[0-9]+ generation=1$/ {
-        if (done || seen[$2]++ || crtcs[$3]++ || fronts[$4]++) exit 1
+        if (readbacks != 1 || done || seen[$2]++ || crtcs[$3]++ || fronts[$4]++) exit 1
         count++
       }
       /^MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true$/ { if (count != 2 || done++) exit 1 }
       /^MELANIA_NATIVE_WAYLAND_SOCKET_READY=/ { if (done != 1 || ++sockets != 1) exit 1 }
-      END { if (count != 2 || done != 1 || sockets != 1) exit 1 }
+      END { if (readbacks != 1 || count != 2 || done != 1 || sockets != 1) exit 1 }
     ' "$dir/server.log" || fatal 'dual_black_boot_did_not_cover_distinct_live_fronts_before_wayland'
   fi
   run_native_xdg_multihead_client() {

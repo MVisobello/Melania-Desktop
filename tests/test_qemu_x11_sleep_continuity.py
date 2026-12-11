@@ -99,6 +99,7 @@ class X11SleepContinuity(unittest.TestCase):
             "MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true",
             "MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_HEAD_ARMED=true",
             "MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true",
+            "MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true",
             "MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true",
             "MELANIA_NATIVE_X11_SLEEP_BEFORE" + pinned,
             "MELANIA_NATIVE_SLEEP_QUIESCENT_CLIENTS_ARMED=true",
@@ -128,13 +129,21 @@ class X11SleepContinuity(unittest.TestCase):
         opts = dict(require_dual_retained=True, require_dual_pam=True,
                     require_dual_x11_identity=True)
         self.assertTrue(wake.guest_receipt_complete(events, **opts))
-        for bad in (events[:19]+[events[19].replace("start=90", "start=95")]+events[20:],
+        readback = "MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true"
+        before_after = "MELANIA_NATIVE_X11_SLEEP_AFTER" + pinned
+        for bad in ([line.replace("start=90", "start=95") if line == before_after else line
+                     for line in events],
                     events+["MELANIA_NATIVE_SLEEP_AUTH_INPUT_READY=true"],
                     events+["MELANIA_NATIVE_CONTROL_SOCKET_READY=/tmp/socket"],
-                    events+[events[19]]):
+                    events+[before_after],
+                    events+[readback],
+                    [line for line in events if line != readback] + [readback]):
             with self.assertRaises(RuntimeError):
                 wake.guest_receipt_complete(bad, **opts)
-        self.assertFalse(wake.guest_receipt_complete(events[:16]+events[17:], **opts))
+        without = lambda receipt: [line for line in events if line != receipt]
+        self.assertFalse(wake.guest_receipt_complete(without(readback), **opts))
+        self.assertFalse(wake.guest_receipt_complete(
+            without("MELANIA_NATIVE_DUAL_SLEEP_PAM_DENIED_WITH_BLACK_FRONTS=true"), **opts))
 
     def test_pixel_replay_requires_two_complete_independent_original_images(self):
         from unittest.mock import patch
