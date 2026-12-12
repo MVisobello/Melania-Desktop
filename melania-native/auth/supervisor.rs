@@ -12,6 +12,11 @@ use std::{
 #[path = "replay.rs"]
 pub mod replay;
 
+// Staged separately from seat and compositor integration.
+#[cfg(test)]
+#[path = "prompt_entry.rs"]
+mod prompt_entry;
+
 const VERIFIER: &str = "/usr/libexec/melania/pam-verifier";
 const DEADLINE: Duration = Duration::from_secs(8);
 const MAX_PASSWORD: usize = 512;
@@ -48,12 +53,16 @@ impl Password {
 
 impl Drop for Password {
     fn drop(&mut self) {
-        for byte in &mut self.0 {
-            // SAFETY: this is a uniquely owned, live byte of the allocation.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
-        compiler_fence(Ordering::SeqCst);
+        wipe_bytes(&mut self.0);
     }
+}
+
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: this is a uniquely borrowed live byte.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 struct Pending<S> {
