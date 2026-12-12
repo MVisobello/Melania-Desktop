@@ -1882,6 +1882,24 @@ fn main()->Result<(),Box<dyn Error>> {
     // mapped after 12 kernel-confirmed frames. It terminates only when a
     // QMP-injected physical USB F8 arrives following real KMS screenshot
     // acceptance. No compositor IPC or synthetic Wayland input is involved.
+    if std::env::var("MELANIA_QEMU_LIVE_LOCK_HOLD_CLIENT").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+        if !state.multihead_shm || state.frame_done_count!=12 || !first.is_alive() || !second.is_alive() {
+            return Err("live lock client requires both original roles and twelve real callbacks".into());
+        }
+        println!("MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true");
+        std::io::stdout().flush()?;
+        loop {
+            match queue.roundtrip(&mut state) {
+                Ok(_) if first.is_alive() && second.is_alive() && state.frame_done_count==12=>
+                    thread::sleep(Duration::from_millis(30)),
+                Err(_) if connection.protocol_error().is_none()=>{
+                    println!("MELANIA_QEMU_LIVE_LOCK_CLIENT_SERVER_CLOSED=true");
+                    return Ok(());
+                }
+                _=>return Err("unexpected protocol event during isolated live lock hold".into()),
+            }
+        }
+    }
     if state.preview_withdrawal {
         if state.frame_done_count!=12 || state.withdrawal_wire_failed ||
             !first.is_alive() || !second.is_alive() {

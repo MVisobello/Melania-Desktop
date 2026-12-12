@@ -96,9 +96,18 @@ class NativeFocusedGpu(unittest.TestCase):
             'native-xwayland-clipboard', 'native-xwayland-multihead', 'native-xwayland-mixed', 'prepared-vt',
             'idle-vt', 'pending-vt', 'dual-idle-vt', 'gbm-shm-idle-vt',
             'direct-shm-only', 'direct-shm-idle-vt', 'direct-shm-alt-boot', 'direct-shm-fractional',
-            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed',
+            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed', 'live-lock-hold',
         ])
         self.assertIn("fail-fast: false",CI)
+
+    def test_live_lock_requires_its_own_host_and_guest_evidence(self):
+        fixture=GUEST.split("run_live_lock_hold_probe() (",1)[1].split("\n)",1)[0]
+        self.assertIn("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12",fixture)
+        self.assertIn("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_ISOLATED=true",fixture)
+        self.assertIn("MELANIA_QEMU_LIVE_LOCK_CLIENT_SERVER_CLOSED=true",fixture)
+        self.assertIn('verify_persistent_exit_order "$dir/server.log"',fixture)
+        self.assertIn("qemu-live-lock-hold-host.py",HOST)
+        self.assertIn("MELANIA_QEMU_FOCUSED_LIVE_LOCK_HOLD_PASS=true",HOST)
 
     def test_native_xwayland_multihead_remains_distinct_from_single_head_case(self):
         self.assertIn("run_native_xwayland_clipboard_probe 1", GUEST)

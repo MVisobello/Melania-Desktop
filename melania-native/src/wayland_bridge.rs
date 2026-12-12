@@ -534,6 +534,7 @@ struct BridgeState {
     gpu_watch:NativeGpuWatch,
     delivered_keys: u32,
     lock_input_probe:bool,
+    live_lock_hold:Option<LiveLockSender>,
     lock_wire_manager:Option<SessionLockManagerState>,
     lock_wire_pending:Option<SessionLocker>,
     lock_wire_surface:Option<LockSurface>,
@@ -728,6 +729,9 @@ impl BridgeState {
             || self.persistent_stop_pending() {
             return Ok(());
         }
+        // Preserve the actual KMS retirement of existing work, but admit no
+        // new ordinary scene while the lock request owns the output path.
+        if self.lock_input.input_blocked() {return Ok(());}
         // A fresh frame must originate from the currently active libseat
         // generation. An automatic seat resume never re-arms old GPU state.
         let presentation_token=self.native_presentation_guard
@@ -6837,12 +6841,14 @@ impl std::fmt::Display for EmbeddedKmsFailure {
     }
 }
 
+type LiveLockSender=std::sync::mpsc::SyncSender<melania_native::session_lock::OrdinaryLockIntent>;
 type EmbeddedKmsJoin = std::thread::JoinHandle<Result<(),EmbeddedKmsFailure>>;
 struct StagedEmbeddedKms {
     worker: ContinuousKmsWorker,
     presenter: EmbeddedKmsJoin,
     gpu_sender: Option<std::sync::mpsc::SyncSender<
         melania_native::continuous_kms_stream::DirectGpuFrame>>,
+    live_lock:Option<LiveLockSender>,
 }
 
 /// The same startup primitive can be used after acquiring a new lease.
@@ -6871,7 +6877,7 @@ fn stage_embedded_kms(
             qemu_continuous_receiver::run_embedded_direct(receiver,card,gpu_rx,worker_recovery,expect_shm_replay,mode_receipts,sleep_restore)
                 .map_err(EmbeddedKmsFailure::from_error)
         })?;
-        Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)})
+        Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx),live_lock:None})
     } else {
         let worker=ContinuousKmsWorker::spawn(sender)?;
         let presenter=thread.spawn(move || {
@@ -6882,7 +6888,7 @@ fn stage_embedded_kms(
             };
             result.map_err(EmbeddedKmsFailure::from_error)
         })?;
-        Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:None})
+        Ok(StagedEmbeddedKms{worker,presenter,gpu_sender:None,live_lock:None})
     }
 }
 
@@ -7115,6 +7121,14 @@ fn stage_embedded_multi_shm(
     let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
     let (mode_tx,mode_rx)=std::sync::mpsc::sync_channel(1);
+    let (lock_tx,lock_rx)=match std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").as_deref() {
+        Err(std::env::VarError::NotPresent)=>(None,None),
+        Ok("YES_DISPOSABLE_QEMU")=>{
+            let (tx,rx)=std::sync::mpsc::sync_channel(1);
+            (Some(tx),Some(rx))
+        },
+        _=>return Err("invalid isolated live lock hold opt-in".into()),
+    };
     let gtk_plain_revert_startup=exact_gtk_plain_half_turn_revert_startup(
         std::env::var("MELANIA_NATIVE_QEMU_STARTUP_MAILBOX_DIAGNOSTIC").ok().as_deref(),
         retirement.is_none() && retained_sleep.is_none(),
@@ -7132,7 +7146,7 @@ fn stage_embedded_multi_shm(
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,||
+        melania_native::native_gbm_scanout::run_qemu_multi_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),retirement,retained_sleep,startup_clock,lock_rx,||
             melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
                 &path,&identity_fd,Some(identity)).map(|_|()))
             .map_err(EmbeddedKmsFailure::from_error)
@@ -7171,7 +7185,7 @@ fn stage_embedded_multi_shm(
             if rotated_withdrawal_startup {
                 println!("MELANIA_NATIVE_QEMU_ROTATED_WITHDRAWAL_STARTUP_READY_MS={}",mailbox_started.elapsed().as_millis());
             }
-            Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx)},ready,mode_rx))
+            Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx),live_lock:lock_tx},ready,mode_rx))
         },
         Err(error)=>{
             if let Some(clock)=startup_clock {
@@ -8423,6 +8437,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         seats,seat,focused:None,pointer_position:(0.0,0.0).into(),
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
+        live_lock_hold:None,
         lock_input:Default::default(),session_reauth:Default::default(),blocked_keys:0,blocked_buttons:0,
         lock_wire_manager,lock_wire_pending:None,lock_wire_surface:None,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
@@ -8947,6 +8962,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // Never register native login or run outside the existing disposable
     // VM + dedicated VT guard in main.rs/receiver.
     let prepare_vt=Arc::new(AtomicBool::new(false));
+    let live_lock_signal=Arc::new(AtomicBool::new(false));
     if prepared_vt_enabled {
         let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
         let persistent_gpu=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND");
@@ -9182,6 +9198,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_WAYLAND_EXPLICIT_SYNC_GLOBAL_READY=true");
             }
         }
+        if std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            (!multihead_shm || !persistent_kms || state.lock_input_probe || state.lock_wire_manager.is_some()) {
+            return Err("isolated live renderer needs its own persistent dual-output worker".into());
+        }
         let staged=if multihead_shm {
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for multihead worker")?;
@@ -9203,6 +9223,10 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         };
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
+        state.live_lock_hold=staged.live_lock;
+        if state.live_lock_hold.is_some() {
+            signal_hook::flag::register(SIGUSR1,Arc::clone(&live_lock_signal))?;
+        }
         integrated_thread=Some(staged.presenter);
         println!("MELANIA_NATIVE_LIBSEAT_DRM_ACQUIRED=true");
         println!("MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true");
@@ -10309,6 +10333,31 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             state.continuous_frame_count==1 && !restored_mode_seen;
         if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
             state.poll_continuous_kms()?;
+        }
+        if state.live_lock_hold.is_some() && live_lock_signal.swap(false,Ordering::Relaxed) {
+            // Direct SHM publishes role membership only after its verified
+            // KMS ACK. The legacy copied-scene two-window flag is not set by
+            // this backend, even with both direct app surfaces on screen.
+            let shown=state.presented_output_membership.mapped_count();
+            let live=state.known_window_surfaces.live_count();
+            let idle=state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
+                state.direct_gpu_clients.is_idle();
+            if state.lock_input.input_blocked() || state.persistent_stop_pending() ||
+                state.continuous_frame_count!=12 || shown!=2 || live!=2 || !idle {
+                return Err(format!(
+                    "isolated live lock requires a settled direct desktop: frames={} mapped={shown} live={live} idle={idle}",
+                    state.continuous_frame_count).into());
+            }
+            if !begin_lock_input_isolation(&mut state) {
+                return Err("isolated live renderer did not obtain a pending request".into());
+            }
+            let intent=melania_native::session_lock::OrdinaryLockIntent::capture(
+                &state.lock_input,&state.native_presentation_guard,state.lifecycle.seat_active())?;
+            // Retain the sender until shutdown; dropping it during the
+            // worker's first admission poll would invalidate this lane.
+            state.live_lock_hold.as_ref().expect("checked hold sender").try_send(intent)
+                .map_err(|_|"isolated live lock renderer did not receive request")?;
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_ISOLATED=true");
         }
         display.flush_clients()?;
         if state.continuous_kms_mode && !persistent_kms &&
