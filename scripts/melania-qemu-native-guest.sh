@@ -2109,6 +2109,8 @@ run_live_lock_hold_probe() (
     kill -USR2 "$server_pid"
     live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true$'
     report 'MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true'
+    live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED=true$'
+    report 'MELANIA_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED_READY=true'
     [[ "$(timeout 35 head -c 1 <&"$phase")" == A ]] || fatal 'live_lock_denial_not_observed'
     kill -USR2 "$server_pid"
     live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_DESKTOP_RESTORED=true$'

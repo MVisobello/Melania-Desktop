@@ -126,6 +126,7 @@ def main():
                     raise RuntimeError(f"rejected credential exposed head {head}")
             select_original_b(args.qmp, point)
             press_key(args.qmp, "f8")
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED_READY=true", deadline)
             phase.sendall(b"A")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true", deadline)
             for head in range(2):

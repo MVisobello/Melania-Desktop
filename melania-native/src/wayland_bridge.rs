@@ -6417,13 +6417,24 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             let device=InputDevice::id(&event.device());
             let named=state.absolute_output_devices.configured_output(&device).is_some();
             let confirmed_bound=named && state.confirmed_multihead_pointer_layout.current().is_some();
-            // The first click on an already-confirmed output must not
-            // depend on a pre-existing keyboard focus. Other seat paths keep
-            // their original startup gate.
-            let eligible=!(state.focused.is_none() && !state.multi_window_mode &&
-                !confirmed_bound && !state.gpu_drag_probe() && !state.persistent_gpu_resize()) &&
-                state.lifecycle.input_registry_mut().event(&device).is_ok();
             let pressed=event.state()==ButtonState::Pressed;
+            // Direct multihead does not use the legacy copied scene. Only a
+            // real left press on a live XDG toplevel in the confirmed KMS
+            // scene may establish fresh focus, including after unlocking.
+            let direct_focus=if pressed && event.button_code()==0x110 &&
+                !state.multi_window_mode && state.verified_shm_outputs.as_ref()
+                    .is_some_and(|known|known.legacy_physical_scale.is_none()) &&
+                state.confirmed_multihead_pointer_layout.current().is_some() {
+                state.pointer_target(state.pointer_position).filter(|(surface,_)|
+                    surface.is_alive() && state.presented_output_membership.assignment(surface)
+                        .is_some_and(|membership|!membership.entered.is_empty()) &&
+                    state.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface))
+            } else {None};
+            // Keep the seat/device check and existing pointer branch checks.
+            let eligible=!(state.focused.is_none() && !state.multi_window_mode &&
+                direct_focus.is_none() && !confirmed_bound && !state.gpu_drag_probe() &&
+                !state.persistent_gpu_resize()) &&
+                state.lifecycle.input_registry_mut().event(&device).is_ok();
             let accepted=eligible && state.absolute_output_devices.accept_button(
                 &device,event.button_code(),pressed);
             if state.absolute_output_names.is_some() {
@@ -6477,6 +6488,17 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 let _=std::io::stdout().flush();
             }
             let pointer=state.seat.get_pointer().expect("pointer");
+            if let Some((surface,origin))=direct_focus {
+                if let Some(target)=state.native_keyboard_target(Some(surface.clone())) {
+                    pointer.motion(state,Some((surface.clone(),origin)),&MotionEvent{
+                        location:point,serial:SERIAL_COUNTER.next_serial(),time:event.time_msec(),
+                    });
+                    state.keyboard_window_cycle.cancel_cycle();
+                    let keyboard=state.seat.get_keyboard().expect("keyboard");
+                    keyboard.set_focus(state,Some(target),SERIAL_COUNTER.next_serial());
+                    state.focused=Some(surface);
+                }
+            }
             if state.multi_window_mode {
                 let target=state.pointer_target(point);
                 pointer.motion(state,target.clone(),
@@ -9009,6 +9031,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut live_auth_pipes=qemu_live_lock_credential_pipes()?;
     let mut live_auth_pending=false;
     let mut live_auth_denied=false;
+    let mut live_denied_key_floor:Option<u32>=None;
+    let mut live_denied_keys_observed=false;
     let mut live_auth_restored=false;
     if prepared_vt_enabled {
         let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
@@ -10430,12 +10454,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             // No Wayland locker global or external authentication API.
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true");
         }
+        if let Some(floor)=live_denied_key_floor {
+            if state.lock_input.input_blocked() && state.blocked_keys.saturating_sub(floor)==2 &&
+                !live_denied_keys_observed {
+                live_denied_keys_observed=true;
+                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED=true");
+            }
+        }
         if live_auth_signal.swap(false,Ordering::Relaxed) {
             let (locked,_)=published_live_lock.as_ref().ok_or("auth before protected lock")?;
             if live_auth_pending || live_auth_restored {
                 return Err("overlapping or repeated live lock authentication".into());
             }
             let pipes=live_auth_pipes.as_mut().ok_or("missing isolated credential pipe")?;
+            if live_auth_denied && !live_denied_keys_observed {
+                return Err("diagnostic credential sequence did not observe a locked keyboard pair".into());
+            }
             let expected_pipes=if live_auth_denied {1} else {2};
             if pipes.len()!=expected_pipes {
                 return Err("invalid live lock authentication attempt order".into());
@@ -10455,6 +10489,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 QemuLockAuthentication::Verifying=>{},
                 QemuLockAuthentication::Denied if !live_auth_denied=>{
                     live_auth_denied=true;
+                    live_denied_key_floor=Some(state.blocked_keys);
                     live_auth_pending=false;
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true");
                 },
