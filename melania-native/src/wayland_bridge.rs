@@ -5787,8 +5787,12 @@ fn register(state:&mut BridgeState,device:libinput::Device) {
     };
     if caps.any() {
         let id=InputDevice::id(&device);
-        if state.lifecycle.input_registry_mut().device_added(id.clone(),caps).is_ok() &&
-           caps.pointer && state.absolute_output_names.is_some() {
+        let registered=state.lifecycle.input_registry_mut().device_added(id.clone(),caps).is_ok();
+        if state.live_lock_hold.is_some() && (caps.keyboard || caps.pointer) {
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_DEVICE keyboard={} pointer={} registered={registered}",
+                caps.keyboard,caps.pointer);
+        }
+        if registered && caps.pointer && state.absolute_output_names.is_some() {
             // The device was issued by the live udev-backed libinput
             // context registered with this event loop; no foreign context
             // or caller-supplied path is dereferenced.
@@ -5819,8 +5823,25 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     if state.persistent_stop_pending() {return;}
     if state.prepared_vt.blocks_input() {return;}
     // No physical input reaches a Wayland client after a VT/seat pause.
-    if state.native_presentation_guard
-        .ticket(state.lifecycle.seat_active()).is_none() {return;}
+    let seat_ticket=state.native_presentation_guard.ticket(state.lifecycle.seat_active());
+    if state.live_lock_hold.is_some() && !state.lock_input.input_blocked() {
+        // Only fixture F7/F9 edges and pointer kinds; never record text
+        // or any keyboard input while protection is active.
+        match &event {
+            InputEvent::Keyboard{event} if matches!(u32::from(event.key_code()),73|75)=>{
+                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_ORDINARY_FUNCTION_KEY state={:?} current_seat={}",
+                    event.state(),seat_ticket.is_some());
+            },
+            InputEvent::PointerMotionAbsolute{..}=>{
+                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_ABSOLUTE_EVENT current_seat={}",seat_ticket.is_some());
+            },
+            InputEvent::PointerButton{event} if event.button_code()==0x110=>{
+                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_LEFT_BUTTON current_seat={}",seat_ticket.is_some());
+            },
+            _=>{},
+        }
+    }
+    if seat_ticket.is_none() {return;}
     if state.fractional_qemu.is_some() && !state.lock_input.input_blocked() {
         match &event {
             InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}=>{},
@@ -6437,6 +6458,10 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 state.lifecycle.input_registry_mut().event(&device).is_ok();
             let accepted=eligible && state.absolute_output_devices.accept_button(
                 &device,event.button_code(),pressed);
+            if state.live_lock_hold.is_some() && event.button_code()==0x110 {
+                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_CLICK pressed={pressed} eligible={eligible} accepted={accepted} retained_target={} position=({:.0},{:.0})",
+                    direct_focus.is_some(),state.pointer_position.x,state.pointer_position.y);
+            }
             if state.absolute_output_names.is_some() {
                 println!("MELANIA_NATIVE_BOUND_ABSOLUTE_BUTTON code={} pressed={pressed} named={named} eligible={eligible} accepted={accepted} at=({:.2},{:.2})",
                     event.button_code(),state.pointer_position.x,state.pointer_position.y);
@@ -6497,6 +6522,9 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                     let keyboard=state.seat.get_keyboard().expect("keyboard");
                     keyboard.set_focus(state,Some(target),SERIAL_COUNTER.next_serial());
                     state.focused=Some(surface);
+                    if state.live_lock_hold.is_some() {
+                        println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_DIRECT_FOCUS=true");
+                    }
                 }
             }
             if state.multi_window_mode {

@@ -107,8 +107,10 @@ def main():
         if args.authenticate:
             point = original_b_tablet_point(before)
             phase.sendall(b"B")
+            print(f"MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_TARGET={point}", flush=True)
             select_original_b(args.qmp, point)
             press_key(args.qmp, "f7")
+            print("MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_QMP_ACK=true", flush=True)
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true", deadline)
         phase.sendall(b"L")
         wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_OPAQUE_READY=true", deadline)
