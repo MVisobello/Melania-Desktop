@@ -92,27 +92,54 @@ impl OrdinaryLockFrame {
         Ok(())
     }
 
-    /// Consume the transaction against a fresh complete kernel readback.
-    /// Coverage alone does not grant password input or mark the session locked.
+    /// Finish on the render thread against a fresh, complete kernel readback.
+    /// The receipt is single-use, not a notification that the session locked.
     pub(crate) fn finish<C: drm::control::Device>(
+        self, dispatcher: &mut NativeMultiOutputFlips<'_, C>,
+    ) -> Result<OrdinaryLockPresentation, String> {
+        let (topology, live_fronts) = dispatcher.checked_current_fronts()?;
+        self.finish_against_fronts(topology, &live_fronts).map_err(str::to_owned)
+    }
+
+    fn finish_against_fronts(
+        self, topology: MultiOutputScanoutEpoch, live_fronts: &[(u32, u32, u32)],
+    ) -> Result<OrdinaryLockPresentation, &'static str> {
+        if self.rejected || self.topology != topology {
+            return Err("ordinary lock rendering context changed");
+        }
+        let receipts = self.scanouts.finish()?;
+        check_current_protected_fronts(&receipts, live_fronts)?;
+        Ok(OrdinaryLockPresentation { intent: self.intent, topology, receipts })
+    }
+}
+
+/// Kernel-backed reply from the renderer. It can leave the render thread,
+/// but consuming it still requires fresh evidence of the original request,
+/// seat and output fronts. It supplies no authentication authority.
+pub(crate) struct OrdinaryLockPresentation {
+    intent: OrdinaryLockIntent,
+    topology: MultiOutputScanoutEpoch,
+    receipts: Vec<MultiOutputFlipReceipt>,
+}
+
+impl OrdinaryLockPresentation {
+    pub(crate) fn verify_current<C: drm::control::Device>(
         self, lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
         dispatcher: &mut NativeMultiOutputFlips<'_, C>,
     ) -> Result<(), String> {
         let (topology, live_fronts) = dispatcher.checked_current_fronts()?;
-        self.finish_against_fronts(lock, presentation, seat_active, topology, &live_fronts)
+        self.verify_against_fronts(lock, presentation, seat_active, topology, &live_fronts)
             .map_err(str::to_owned)
     }
 
-    fn finish_against_fronts(
+    fn verify_against_fronts(
         self, lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
         topology: MultiOutputScanoutEpoch, live_fronts: &[(u32, u32, u32)],
     ) -> Result<(), &'static str> {
-        if self.rejected || self.topology != topology
-            || !self.intent.is_current(lock, presentation, seat_active) {
-            return Err("ordinary lock rendering context changed");
+        if self.topology != topology || !self.intent.is_current(lock, presentation, seat_active) {
+            return Err("ordinary lock presentation is no longer current");
         }
-        let receipts = self.scanouts.finish()?;
-        check_current_protected_fronts(&receipts, live_fronts)
+        check_current_protected_fronts(&self.receipts, live_fronts)
     }
 }
 
@@ -496,7 +523,8 @@ mod tests {
     fn finish_current(frame: OrdinaryLockFrame, lock: &SessionLock, seat: &NativePresentationGuard,
         active: bool, fronts: &[(u32, u32, u32)]) -> Result<(), &'static str> {
         let current=frame.topology;
-        frame.finish_against_fronts(lock,seat,active,current,fronts)
+        frame.finish_against_fronts(current,fronts)?
+            .verify_against_fronts(lock,seat,active,current,fronts)
     }
 
     #[test]
@@ -525,13 +553,33 @@ mod tests {
         assert!(lock.request_lock());
         let current=[(2,12,102),(1,11,101)];
         let newer=MultiOutputScanoutEpoch::allocate().unwrap();
-        assert!(filled_lock_frame(&lock,&seat).finish_against_fronts(&lock,&seat,true,newer,&current).is_err());
+        assert!(filled_lock_frame(&lock,&seat).finish_against_fronts(newer,&current).is_err());
         let frame=filled_lock_frame(&lock,&seat);
         lock.revoke_on_output_change();
         assert!(finish_current(frame,&lock,&seat,true,&current).is_err());
         let frame=filled_lock_frame(&lock,&seat);
         seat.revoke();
         assert!(finish_current(frame,&lock,&seat,false,&current).is_err());
+    }
+
+    #[test]
+    fn checked_lock_presentation_cannot_outlive_its_installed_fronts_or_pending_request() {
+        let mut lock=SessionLock::default();
+        let mut seat=NativePresentationGuard::default();
+        seat.arm_initial(true).unwrap();
+        assert!(SessionReauth::default().begin_lock(&mut lock));
+        let current=[(2,12,102),(1,11,101)];
+        let frame=filled_lock_frame(&lock,&seat);
+        let epoch=frame.topology;
+        let reply=frame.finish_against_fronts(epoch,&current).unwrap();
+        assert!(reply.verify_against_fronts(&lock,&seat,true,epoch,&[(2,12,103),(1,11,101)]).is_err());
+
+        let frame=filled_lock_frame(&lock,&seat);
+        let epoch=frame.topology;
+        let reply=frame.finish_against_fronts(epoch,&current).unwrap();
+        lock.revoke_on_output_change();
+        assert!(reply.verify_against_fronts(&lock,&seat,true,epoch,&current).is_err());
+        assert!(lock.input_blocked());
     }
 
     #[test]
