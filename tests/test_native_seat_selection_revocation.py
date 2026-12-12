@@ -13,8 +13,10 @@ BRIDGE = (Path(__file__).resolve().parents[1] /
 class SeatSelectionRevocation(unittest.TestCase):
     def test_both_selection_sources_are_cancelled_on_lost_seat(self):
         start = BRIDGE.index("fn revoke_wayland_input_for_lost_seat(")
-        end = BRIDGE.index("\n}", start)
-        body = BRIDGE[start:end]
+        lost_seat = BRIDGE[start:BRIDGE.index("\n}", start)]
+        self.assertIn("revoke_wayland_client_input(state);", lost_seat)
+        start = BRIDGE.index("fn revoke_wayland_client_input(")
+        body = BRIDGE[start:BRIDGE.index("\n}", start)]
         operations = [
             "revoke_wayland_focus_for_lost_seat(state);",
             "set_data_device_focus(&state.display_handle,&state.seat,None);",
