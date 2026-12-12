@@ -228,7 +228,9 @@ class FocusedSignedApt(unittest.TestCase):
                 gtk_settings = mode.startswith("--gtk-display") or mode == "--owned-refresh-only"
                 extra = (("gdb",) if mode in GDB else
                          ("xwayland", "libgtk-4-1") if mode in XWAYLAND else
-                         ("libgtk-4-1", "xvfb", "xauth") if gtk_settings else ())
+                         ("libgtk-4-1", "xvfb", "xauth") if gtk_settings else
+                         ("gcc", "libc6-dev", "libpam0g-dev", "acl")
+                         if mode == "--live-lock-auth-only" else ())
                 self.assertEqual(tuple(packages), CORE + extra)
                 self.assertEqual("MELANIA_QEMU_DIRECT_GDB=YES_QEMU_VM" in launch, mode in GDB)
                 self.assertLess(launch.index('poweroff -f; exit $code'), launch.index("FOCUSED_WORKLOAD_START"))
