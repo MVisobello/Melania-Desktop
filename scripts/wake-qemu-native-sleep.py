@@ -93,6 +93,7 @@ def guest_receipt_complete(
         *((
             r"MELANIA_QEMU_DUAL_RETAINED_VIRTUAL_HEAD_ARMED=true",
             *((r"MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true",) if require_dual_pam else ()),
+            r"MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true",
             r"MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true",
             *((r"MELANIA_NATIVE_X11_SLEEP_BEFORE " + identity,) if require_dual_x11_identity else ()),
             *((r"MELANIA_NATIVE_SLEEP_X11_PRESLEEP_AWAITING_QMP=true",
