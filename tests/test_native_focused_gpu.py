@@ -1,5 +1,6 @@
 """Focused VM uses the same full-suite direct GPU validation, not fake receipts."""
 from pathlib import Path
+from runpy import run_path
 import subprocess
 import unittest
 
@@ -96,7 +97,7 @@ class NativeFocusedGpu(unittest.TestCase):
             'native-xwayland-clipboard', 'native-xwayland-multihead', 'native-xwayland-mixed', 'prepared-vt',
             'idle-vt', 'pending-vt', 'dual-idle-vt', 'gbm-shm-idle-vt',
             'direct-shm-only', 'direct-shm-idle-vt', 'direct-shm-alt-boot', 'direct-shm-fractional',
-            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed', 'live-lock-hold', 'live-lock-auth',
+            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed', 'live-lock-hold', 'live-lock-auth', 'live-lock-graphical',
         ])
         self.assertIn("fail-fast: false",CI)
 
@@ -122,6 +123,37 @@ class NativeFocusedGpu(unittest.TestCase):
         observer=(ROOT/"scripts/qemu-live-lock-hold-host.py").read_text()
         self.assertIn("or any(pixels)",observer)
         self.assertIn("restored != before[head]",observer)
+
+    def test_graphical_hold_requires_independent_host_capture(self):
+        fixture=GUEST.split("run_live_lock_hold_probe() (",1)[1].split("\n)",1)[0]
+        self.assertIn("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_FRONTS=true",fixture)
+        self.assertIn("graphical_hold_unexpectedly_authenticated",fixture)
+        self.assertIn("MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_CAPTURES_PASS=true",HOST)
+        verify=run_path(str(ROOT/"scripts/qemu-live-lock-hold-host.py"))["verify_graphical_primary"]
+        size=(1280,800)
+        pixels=bytearray(size[0]*size[1]*3)
+
+        def fill(x,y,w,h,rgb):
+            for row in range(y,y+h):
+                offset=(row*size[0]+x)*3
+                pixels[offset:offset+w*3]=bytes(rgb)*w
+
+        fill(494,338,292,124,(24,31,44))
+        fill(518,386,244,36,(138,187,255))
+        fill(520,388,240,32,(10,15,24))
+        fill(518,358,10,5,(249,250,252))
+        fill(530,398,10,5,(249,250,252))
+        with self.assertRaisesRegex(RuntimeError,"title, field, or status missing"):
+            verify(size,pixels)
+        fill(518,434,10,5,(138,187,255))
+        verify(size,pixels)
+        pixels[0]=1
+        with self.assertRaisesRegex(RuntimeError,"outside the card"):
+            verify(size,pixels)
+        pixels[0]=0
+        fill(518,340,1,1,(255,0,0))
+        with self.assertRaisesRegex(RuntimeError,"unexpected graphical pixel"):
+            verify(size,pixels)
 
     def test_native_xwayland_multihead_remains_distinct_from_single_head_case(self):
         self.assertIn("run_native_xwayland_clipboard_probe 1", GUEST)
