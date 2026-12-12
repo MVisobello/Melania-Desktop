@@ -96,7 +96,7 @@ class NativeFocusedGpu(unittest.TestCase):
             'native-xwayland-clipboard', 'native-xwayland-multihead', 'native-xwayland-mixed', 'prepared-vt',
             'idle-vt', 'pending-vt', 'dual-idle-vt', 'gbm-shm-idle-vt',
             'direct-shm-only', 'direct-shm-idle-vt', 'direct-shm-alt-boot', 'direct-shm-fractional',
-            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed', 'live-lock-hold',
+            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed', 'live-lock-hold', 'live-lock-auth',
         ])
         self.assertIn("fail-fast: false",CI)
 
@@ -108,6 +108,20 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn('verify_persistent_exit_order "$dir/server.log"',fixture)
         self.assertIn("qemu-live-lock-hold-host.py",HOST)
         self.assertIn("MELANIA_QEMU_FOCUSED_LIVE_LOCK_HOLD_PASS=true",HOST)
+
+    def test_live_lock_auth_requires_rejection_and_independent_desktop_capture(self):
+        fixture=GUEST.split("run_live_lock_hold_probe() (",1)[1].split("\n)",1)[0]
+        events=["MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true",
+                "MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true",
+                "MELANIA_NATIVE_QEMU_LIVE_LOCK_DESKTOP_RESTORED=true",
+                "MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true",
+                "MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true"]
+        self.assertEqual([fixture.index(x) for x in events],sorted(fixture.index(x) for x in events))
+        self.assertIn("MELANIA_QEMU_LIVE_LOCK_ACCOUNT_RETIRED=true",fixture)
+        self.assertIn("MELANIA_QEMU_LIVE_LOCK_HOST_AUTH_CAPTURES_PASS=true",HOST)
+        observer=(ROOT/"scripts/qemu-live-lock-hold-host.py").read_text()
+        self.assertIn("or any(pixels)",observer)
+        self.assertIn("restored != before[head]",observer)
 
     def test_native_xwayland_multihead_remains_distinct_from_single_head_case(self):
         self.assertIn("run_native_xwayland_clipboard_probe 1", GUEST)

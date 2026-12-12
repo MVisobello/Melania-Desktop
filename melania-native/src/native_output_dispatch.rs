@@ -515,6 +515,9 @@ struct BoundOutput {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct MultiOutputScanoutEpoch(u64);
 impl MultiOutputScanoutEpoch {
+    pub(crate) fn generation(self)->std::num::NonZeroU64 {
+        std::num::NonZeroU64::new(self.0).expect("allocated scanout epoch is nonzero")
+    }
     pub(crate) fn allocate()->Result<Self,String> {
         use std::sync::atomic::{AtomicU64,Ordering};
         static NEXT:AtomicU64=AtomicU64::new(1);

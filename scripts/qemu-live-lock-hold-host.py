@@ -54,6 +54,7 @@ def main():
     for name in ("serial", "qmp", "phase", "report"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--timeout", type=int, required=True)
+    parser.add_argument("--authenticate", action="store_true")
     args = parser.parse_args()
     deadline = time.monotonic() + args.timeout
     wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true", deadline)
@@ -70,8 +71,24 @@ def main():
                 size, pixels = dump(args.qmp, args.report / f"live-lock-opaque-{sample}-{head}.ppm", head)
                 if size != before[head][0] or any(pixels):
                     raise RuntimeError(f"head {head} changed size or is not fully opaque black")
+        if args.authenticate:
+            phase.sendall(b"D")
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true", deadline)
+            for head in range(2):
+                size, pixels = dump(args.qmp, args.report / f"live-lock-denied-{head}.ppm", head)
+                if size != before[head][0] or any(pixels):
+                    raise RuntimeError(f"rejected credential exposed head {head}")
+            phase.sendall(b"A")
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true", deadline)
+            for head in range(2):
+                restored = dump(args.qmp, args.report / f"live-lock-restored-{head}.ppm", head)
+                if restored != before[head]:
+                    raise RuntimeError(f"head {head} did not restore its original application pixels")
         phase.sendall(b"Q")
     wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_HOLD_PASS=true", deadline)
+    if args.authenticate:
+        wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_AUTH_PASS=true", deadline)
+        print("MELANIA_QEMU_LIVE_LOCK_HOST_AUTH_CAPTURES_PASS=true")
     print("MELANIA_QEMU_LIVE_LOCK_HOST_CAPTURES_PASS=true")
 
 

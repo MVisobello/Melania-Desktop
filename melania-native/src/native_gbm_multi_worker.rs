@@ -2294,6 +2294,7 @@ fn run_active_multi_shm(
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
+        let mut live_lock_completed=false;
         loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
@@ -2304,7 +2305,7 @@ fn run_active_multi_shm(
                 }
                 Ok(())
             },|| {
-                if let Some(lock)=live_lock.as_ref() {
+                if let Some(lock)=live_lock.as_ref().filter(|_|!live_lock_completed) {
                     use std::sync::mpsc::TryRecvError;
                     match lock.try_recv() {
                         Ok(intent)=>return Ok(Some(LiveBoundary::Protect(intent))),
@@ -2319,12 +2320,12 @@ fn run_active_multi_shm(
                 }
             })?;
             let (identity,job,admitted)=match event {
-                ReadEvent::Closed if live_lock.is_some()=>
+                ReadEvent::Closed if live_lock.is_some() && !live_lock_completed=>
                     return Err("isolated renderer stopped before verified live lock hold".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
                 ReadEvent::Control(LiveBoundary::Protect(request))=>{
-                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified}=request;
+                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified,restore}=request;
                     if !eligible || !intent.matches_worker_lease(mode_lane.0) {
                         return Err("live lock hold requires a confirmed desktop and its existing lease".into());
                     }
@@ -2370,25 +2371,99 @@ fn run_active_multi_shm(
                     let receipt=accepted.verify_live(generation,mode_lane.0,&mut flips)?;
                     guard()?;
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_CURRENT_FRONTS_RECHECKED=true");
+                    let (protected_epoch,opaque)=flips.checked_current_fronts()?;
+                    guard()?;
                     verified.try_send(receipt)
                         .map_err(|_|"isolated bridge abandoned verified lock publication")?;
-                    // Diagnostic hold only. This is no Wayland lock ACK and
-                    // does not authorize authentication or ordinary paint.
+                    // This is no Wayland lock ACK and does not authorize
+                    // authentication or ordinary paint. Only a separate,
+                    // typed authenticated restore request can end the hold.
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true");
                     use std::io::Read;
                     let mut byte=[0u8;1];
                     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
-                    loop {
+                    let resumed=loop {
                         guard()?;
-                        if !flips.verify_quiescent_topology()? {
-                            return Err("protected hold lost its output topology".into());
+                        let (current_epoch,current_fronts)=flips.checked_current_fronts()?;
+                        if current_epoch!=protected_epoch || current_fronts!=opaque {
+                            return Err("protected hold lost its verified opaque fronts".into());
+                        }
+                        match restore.try_recv() {
+                            Ok(request)=>{
+                                let crate::session_lock::QemuDesktopRestoreRequest{
+                                    intent,verified,publication,
+                                }=request;
+                                let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                                    .ok_or("restore frame generation exhausted")?;
+                                let mut paint=crate::session_lock::AuthenticatedDesktopRestore::begin(
+                                    intent,mode_lane.0,protected_epoch,&opaque,frame,&mut flips)?;
+                                for route in &topology.active {
+                                    if !flips.invalidate_output(route.connector) {
+                                        return Err("authenticated restore lost damage ownership".into());
+                                    }
+                                }
+                                if flips.render_projected_dirty_outputs(frame.get(),Duration::from_secs(3),|out,fb,_|{
+                                    guard()?;
+                                    let connector=out.native_head().id;
+                                    let route=topology.active.iter().find(|r|u32::from(r.connector)==connector)
+                                        .ok_or("authenticated restore lost a display route")?;
+                                    draw(RenderPass::Desktop(&scene,None,false),out,fb)?;
+                                    paint.stage(connector,route.crtc.into(),fb.into())?;
+                                    guard()
+                                })?!=topology.active.len() {
+                                    return Err("authenticated restore did not queue every output".into());
+                                }
+                                while !flips.pending_generations().is_empty() {
+                                    guard()?;
+                                    flips.check_deadlines(Instant::now())?;
+                                    if !drm_readable(&card)? {continue;}
+                                    for receipt in flips.receive_ready()? {paint.record(receipt)?;}
+                                }
+                                guard()?;
+                                let proof=paint.finish(&mut flips)?;
+                                let restored=flips.checked_current_fronts()?;
+                                guard()?;
+                                verified.try_send(proof)
+                                    .map_err(|_|"authenticated restore verification was not received")?;
+                                let deadline=Instant::now()+Duration::from_secs(3);
+                                use std::sync::mpsc::RecvTimeoutError;
+                                loop {
+                                    guard()?;
+                                    if flips.checked_current_fronts()?!=restored {
+                                        return Err("authenticated restore fronts changed before publication".into());
+                                    }
+                                    let remaining=deadline.saturating_duration_since(Instant::now());
+                                    if remaining.is_zero() {
+                                        return Err("authenticated restore publication expired".into());
+                                    }
+                                    match publication.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                                        Ok(receipt)=>{
+                                            if !receipt.is_for(mode_lane.0) {
+                                                return Err("authenticated restore publication had a foreign lease".into());
+                                            }
+                                            break;
+                                        },
+                                        Err(RecvTimeoutError::Disconnected)=>return Err("authenticated restore publication canceled".into()),
+                                        Err(RecvTimeoutError::Timeout)=>{},
+                                    }
+                                }
+                                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_DESKTOP_RESTORED=true");
+                                break true;
+                            },
+                            Err(std::sync::mpsc::TryRecvError::Empty)=>{},
+                            Err(std::sync::mpsc::TryRecvError::Disconnected)=>
+                                return Err("bridge abandoned the protected desktop".into()),
                         }
                         match stream.read(&mut byte) {
-                            Ok(0)=>break,
+                            Ok(0)=>break false,
                             Ok(_)=>return Err("unexpected desktop submission during protected hold".into()),
                             Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
                             Err(e)=>return Err(e.into()),
                         }
+                    };
+                    if resumed {
+                        live_lock_completed=true;
+                        continue;
                     }
                     break;
                 }

@@ -27,6 +27,7 @@ pub(crate) fn fresh_generation(counter:&AtomicU64)->Option<NonZeroU64> {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct PresentationToken { owner:NonZeroU64, epoch:u64, protected_only:bool }
 impl PresentationToken {
+    pub(crate) fn owner_generation(self)->NonZeroU64 {self.owner}
     /// An independent guard with a larger counter is still not this lease.
     pub(crate) fn is_newer_than(self,previous:Self)->bool {
         self.owner==previous.owner && self.epoch>previous.epoch
