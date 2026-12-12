@@ -153,12 +153,14 @@ pub struct QemuLockReviewRequest {
     pub(crate) proof: std::sync::mpsc::SyncSender<OrdinaryLockPresentation>,
     pub(crate) reviewed: std::sync::mpsc::Receiver<BridgeCheckedLock>,
     pub(crate) verified: std::sync::mpsc::SyncSender<VerifiedQemuLock>,
+    pub(crate) restore: std::sync::mpsc::Receiver<QemuDesktopRestoreRequest>,
 }
 
 pub struct QemuLockReviewReply {
     proof: std::sync::mpsc::Receiver<OrdinaryLockPresentation>,
     reviewed: std::sync::mpsc::SyncSender<BridgeCheckedLock>,
     verified: std::sync::mpsc::Receiver<VerifiedQemuLock>,
+    restore: std::sync::mpsc::SyncSender<QemuDesktopRestoreRequest>,
 }
 
 pub(crate) struct BridgeCheckedLock(OrdinaryLockPresentation);
@@ -175,12 +177,26 @@ impl QemuLockReviewRequest {
         let (proof,proof_rx)=std::sync::mpsc::sync_channel(1);
         let (reviewed,reviewed_rx)=std::sync::mpsc::sync_channel(1);
         let (verified,verified_rx)=std::sync::mpsc::sync_channel(1);
-        Ok((Self{intent,proof,reviewed:reviewed_rx,verified},
-            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx}))
+        let (restore,restore_rx)=std::sync::mpsc::sync_channel(1);
+        Ok((Self{intent,proof,reviewed:reviewed_rx,verified,restore:restore_rx},
+            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx,restore}))
     }
 }
 
 impl QemuLockReviewReply {
+    /// Only the authenticated session coordinator may arm this path.
+    /// The lock must already be waiting for an ordinary PAM-backed restore.
+    pub(crate) fn request_authenticated_restore(
+        &self,lock:&SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<QemuDesktopRestoreReply,&'static str>{
+        let intent=DesktopRestoreIntent::capture(lock,presentation,seat_active)?;
+        let (verified,proof)=std::sync::mpsc::sync_channel(1);
+        let (published,publication)=std::sync::mpsc::sync_channel(1);
+        self.restore.try_send(QemuDesktopRestoreRequest{intent,verified,publication})
+            .map_err(|_|"desktop renderer did not accept the restore handoff")?;
+        Ok(QemuDesktopRestoreReply{proof,published})
+    }
+
     /// Only the bridge can compare against its current pending revision
     /// and seat. Return the original opaque proof, not a bare boolean.
     pub fn review_if_ready(
@@ -422,6 +438,154 @@ impl SessionLock {
     }
     pub fn input_blocked(&self)->bool {self.phase!=LockPhase::Unlocked}
 }
+/// Bridge-owned intent. This state can only be prepared after the
+/// ordinary authentication supervisor consumed a PAM receipt.
+pub(crate) struct DesktopRestoreIntent {
+    revision: u64,
+    lease: PresentationToken,
+    tickets: Vec<DesktopRestoreTicket>,
+}
+
+impl DesktopRestoreIntent {
+    pub(crate) fn capture(
+        lock:&SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<Self,&'static str>{
+        if lock.phase()!=LockPhase::UnlockRequested || lock.restore.is_empty()
+            || lock.restore.iter().any(|(_,done)|*done) {
+            return Err("restore requires a current authenticated request");
+        }
+        let lease=presentation.ticket(seat_active)
+            .filter(|lease|lease.normal_generation().is_some())
+            .ok_or("restore needs the current normal presentation lease")?;
+        Ok(Self{revision:lock.revision(),lease,
+            tickets:lock.restore.iter().map(|(ticket,_)|*ticket).collect()})
+    }
+}
+
+/// Render-owned transaction. This cannot access the lock state or release
+/// input. The original black fronts must still be live when staging starts.
+pub(crate) struct AuthenticatedDesktopRestore {
+    intent: DesktopRestoreIntent,
+    topology: MultiOutputScanoutEpoch,
+    opaque: Vec<(u32,u32,u32)>,
+    scanouts: ProtectedScanoutSet,
+}
+
+impl AuthenticatedDesktopRestore {
+    pub(crate) fn begin<C: drm::control::Device>(
+        intent: DesktopRestoreIntent, lease:PresentationToken,
+        protected_epoch:MultiOutputScanoutEpoch, protected_fronts:&[(u32,u32,u32)],
+        frame:NonZeroU64,dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<Self,String>{
+        let (topology,opaque)=dispatcher.checked_current_fronts()?;
+        if intent.lease!=lease || protected_epoch!=topology || protected_fronts!=opaque.as_slice() {
+            return Err("authenticated restore lost its original protected fronts".into());
+        }
+        Self::begin_on_fronts(intent,topology,frame,opaque).map_err(str::to_owned)
+    }
+
+    fn begin_on_fronts(
+        intent:DesktopRestoreIntent,topology:MultiOutputScanoutEpoch,
+        frame:NonZeroU64,opaque:Vec<(u32,u32,u32)>,
+    )->Result<Self,&'static str>{
+        if opaque.len()!=intent.tickets.len() || opaque.iter().any(|(output,_,_)|
+            !intent.tickets.iter().any(|ticket|ticket.output==*output)) {
+            return Err("restore requires tickets for every current output");
+        }
+        let scanouts=ProtectedScanoutSet::new(frame.get(),
+            opaque.iter().map(|&(output,crtc,_)|(output,crtc)))?;
+        Ok(Self{intent,topology,opaque,scanouts})
+    }
+
+    /// The caller stages only after drawing the authenticated desktop, and
+    /// must not reuse a front still displaying an opaque lock frame.
+    pub(crate) fn stage(&mut self,output:u32,crtc:u32,fb:u32)->Result<(),&'static str>{
+        if self.opaque.iter().any(|&(_,_,front)|front==fb) {
+            return Err("restored desktop must use a fresh framebuffer");
+        }
+        self.scanouts.stage(output,crtc,fb)
+    }
+
+    pub(crate) fn record(&mut self,flip:MultiOutputFlipReceipt)->Result<(),&'static str>{
+        self.scanouts.record(flip)
+    }
+
+    pub(crate) fn finish<C: drm::control::Device>(
+        self,dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<VerifiedDesktopRestore,String>{
+        let (topology,fronts)=dispatcher.checked_current_fronts()?;
+        self.finish_against_fronts(topology,&fronts).map_err(str::to_owned)
+    }
+
+    fn finish_against_fronts(
+        self,topology:MultiOutputScanoutEpoch,fronts:&[(u32,u32,u32)],
+    )->Result<VerifiedDesktopRestore,&'static str>{
+        if self.topology!=topology {return Err("desktop restore topology is no longer current");}
+        let receipts=self.scanouts.finish()?;
+        check_current_protected_fronts(&receipts,fronts)?;
+        Ok(VerifiedDesktopRestore(self.intent))
+    }
+}
+
+/// Rendered and verified on all outputs; only the bridge can publish it.
+pub(crate) struct VerifiedDesktopRestore(DesktopRestoreIntent);
+
+impl VerifiedDesktopRestore {
+    fn publish(
+        self,lock:&mut SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<(),&'static str>{
+        let intent=self.0;
+        if lock.phase()!=LockPhase::UnlockRequested || lock.revision()!=intent.revision ||
+            !presentation.accepts(intent.lease,seat_active) ||
+            intent.tickets.len()!=lock.restore.len() ||
+            !lock.restore.iter().all(|(expected,done)|!*done && intent.tickets.contains(expected)) {
+            return Err("authenticated restore request is no longer current");
+        }
+        // No event dispatch or partial state publication between per-head
+        // validation and the single transition that reopens normal input.
+        for (_,done) in &mut lock.restore {*done=true;}
+        if !lock.confirm_unlocked() {return Err("desktop restore did not complete");}
+        Ok(())
+    }
+}
+
+pub(crate) struct QemuDesktopRestoreRequest {
+    pub(crate) intent: DesktopRestoreIntent,
+    pub(crate) verified: std::sync::mpsc::SyncSender<VerifiedDesktopRestore>,
+    pub(crate) publication: std::sync::mpsc::Receiver<PublishedDesktopRestore>,
+}
+
+pub(crate) struct QemuDesktopRestoreReply {
+    proof: std::sync::mpsc::Receiver<VerifiedDesktopRestore>,
+    published: std::sync::mpsc::SyncSender<PublishedDesktopRestore>,
+}
+
+pub(crate) struct PublishedDesktopRestore(PresentationToken);
+
+impl QemuDesktopRestoreReply {
+    pub(crate) fn publish_if_ready(
+        &self,lock:&mut SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<bool,&'static str>{
+        use std::sync::mpsc::TryRecvError;
+        let verified=match self.proof.try_recv() {
+            Ok(verified)=>verified,
+            Err(TryRecvError::Empty)=>return Ok(false),
+            Err(TryRecvError::Disconnected)=>return Err("desktop restore renderer disconnected"),
+        };
+        let lease=verified.0.lease;
+        verified.publish(lock,presentation,seat_active)?;
+        if self.published.try_send(PublishedDesktopRestore(lease)).is_err() {
+            lock.revoke_on_output_change();
+            return Err("desktop restore publication did not reach the renderer");
+        }
+        Ok(true)
+    }
+}
+
+impl PublishedDesktopRestore {
+    pub(crate) fn is_for(self,lease:PresentationToken)->bool { self.0==lease }
+}
+
 /// Blackout receipts for one topology/seat epoch. This is coverage
 /// bookkeeping, NOT authentication, actual KMS ownership or input routing.
 /// Only a backend that has completed a real flip and verified the expected
@@ -695,6 +859,46 @@ mod tests {
         assert!(!intent.is_current(&lock,&other_seat,true));
         lock.revoke_on_output_change();
         assert!(!intent.is_current(&lock,&seat,true));
+    }
+
+    #[test]
+    fn authenticated_restore_publishes_all_outputs_or_keeps_input_blocked() {
+        for case in 0..5 {
+            let mut seat=NativePresentationGuard::default();
+            seat.arm_initial(true).unwrap();
+            let topology=MultiOutputScanoutEpoch::allocate().unwrap();
+            let mut lock=SessionLock::default();
+            assert!(lock.request_lock());
+            assert!(lock.confirm_outputs_covered(true,true));
+            let opaque=vec![(1,11,101),(2,12,102)];
+            let frame=NonZeroU64::new(2).unwrap();
+            assert!(DesktopRestoreIntent::capture(&lock,&seat,true).is_err());
+            assert!(lock.request_model_restore(&[1,2]));
+            let wrong=DesktopRestoreIntent::capture(&lock,&seat,true).unwrap();
+            assert!(AuthenticatedDesktopRestore::begin_on_fronts(wrong,topology,
+                frame,vec![(1,11,101),(3,13,103)]).is_err());
+            let intent=DesktopRestoreIntent::capture(&lock,&seat,true).unwrap();
+            let mut restore=AuthenticatedDesktopRestore::begin_on_fronts(intent,
+                topology,frame,opaque).unwrap();
+            assert!(restore.stage(1,11,101).is_err());
+            let fresh=[(1,11,201),(2,12,202)];
+            for (output,crtc,fb) in fresh {restore.stage(output,crtc,fb).unwrap();}
+            for (output,crtc,fb) in fresh {
+                if case==1 && output==2 {continue;}
+                restore.record(MultiOutputFlipReceipt {
+                    connector:drm::control::from_u32(output).unwrap(),
+                    crtc:drm::control::from_u32(crtc).unwrap(),
+                    framebuffer:drm::control::from_u32(fb).unwrap(),generation:2,vblank:1,
+                }).unwrap();
+            }
+            if case==2 {lock.revoke_on_output_change();}
+            let fronts=[(1,11,201),(2,12,if case==3 {204} else {202})];
+            let settled=restore.finish_against_fronts(topology,&fronts)
+                .and_then(|proof|proof.publish(&mut lock,&seat,case!=4));
+            assert_eq!(settled.is_ok(),case==0);
+            assert_eq!(lock.input_blocked(),case!=0);
+            if case!=0 {assert!(!lock.confirm_unlocked());}
+        }
     }
 
     #[test]

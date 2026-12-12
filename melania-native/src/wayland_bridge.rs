@@ -8964,6 +8964,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let prepare_vt=Arc::new(AtomicBool::new(false));
     let live_lock_signal=Arc::new(AtomicBool::new(false));
     let mut live_lock_reply:Option<(melania_native::session_lock::QemuLockReviewReply,bool)>=None;
+    let mut _published_live_lock_reply=None;
     if prepared_vt_enabled {
         let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
         let persistent_gpu=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND");
@@ -10374,7 +10375,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             }
         }
         if published_live_lock {
-            live_lock_reply=None;
+            _published_live_lock_reply=live_lock_reply.take().map(|(reply,_)|reply);
             // This internal diagnostic state does not signal a Wayland
             // locker and does not start reauthentication.
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true");
