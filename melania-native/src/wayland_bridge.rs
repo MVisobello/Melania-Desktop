@@ -8962,6 +8962,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // Never register native login or run outside the existing disposable
     // VM + dedicated VT guard in main.rs/receiver.
     let prepare_vt=Arc::new(AtomicBool::new(false));
+    let live_lock_signal=Arc::new(AtomicBool::new(false));
     if prepared_vt_enabled {
         let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
         let persistent_gpu=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND");
@@ -9223,6 +9224,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         state.continuous_worker=Some(staged.worker);
         state.direct_gpu_sender=staged.gpu_sender;
         state.live_lock_hold=staged.live_lock;
+        if state.live_lock_hold.is_some() {
+            signal_hook::flag::register(SIGUSR1,Arc::clone(&live_lock_signal))?;
+        }
         integrated_thread=Some(staged.presenter);
         println!("MELANIA_NATIVE_LIBSEAT_DRM_ACQUIRED=true");
         println!("MELANIA_NATIVE_IN_PROCESS_KMS_WORKER_STARTED=true");
@@ -10330,7 +10334,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
             state.poll_continuous_kms()?;
         }
-        if state.live_lock_hold.is_some() && !state.lock_input.input_blocked() &&
+        if state.live_lock_hold.is_some() && live_lock_signal.load(Ordering::Relaxed) &&
+            !state.lock_input.input_blocked() &&
             !state.persistent_stop_pending() && state.continuous_two_window_presented &&
             state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
             state.direct_gpu_clients.is_idle() {

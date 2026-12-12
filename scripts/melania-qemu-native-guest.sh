@@ -2028,6 +2028,81 @@ run_gtk_display_probe() (
   report 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_PASS=true'
 )
 
+# The host captures both heads before and after the compositor-owned hold.
+# This fixture does not exercise PAM or advertise a successful Wayland lock.
+run_live_lock_hold_probe() (
+  local dir server_pid='' client_pid='' socket='' phase
+  local port=/dev/virtio-ports/org.melania.lock-hold
+  local second=/sys/class/drm/card0-Virtual-2
+  dir="$(mktemp -d -t melania-live-lock-XXXXXX)"
+  trap 'for pid in "$client_pid" "$server_pid"; do
+          [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
+        done; cat "$dir/server.log" "$dir/client.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
+  modprobe virtio_console 2>/dev/null || true
+  for _ in $(seq 1 50); do [[ -c "$port" ]] && break; sleep .1; done
+  [[ -c "$port" && -w "$second/status" && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'live_lock_isolated_port_or_secondary_missing'
+  exec {phase}<>"$port"
+  printf '%s\n' on > "$second/status"
+  MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
+  MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+  MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
+  MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+  MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
+  MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+    /mnt/melania-native/melania-native --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+  server_pid=$!
+  live_lock_wait() {
+    local file="$1" marker="$2" until=$((SECONDS+35))
+    while ((SECONDS < until)); do
+      grep -Eq "$marker" "$file" 2>/dev/null && return 0
+      kill -0 "$server_pid" 2>/dev/null || break
+      sleep .1
+    done
+    fatal "live_lock_marker_missing: $marker"
+  }
+  live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=.+$'
+  socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n 1)"
+  WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+  MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
+  MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_LIVE_LOCK_HOLD_CLIENT=YES_DISPOSABLE_QEMU \
+    /mnt/melania-native/melania-two-continuous-client > "$dir/client.log" 2>&1 &
+  client_pid=$!
+  live_lock_wait "$dir/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
+  grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$' "$dir/server.log" ||
+    fatal 'live_lock_original_desktop_scanout_missing'
+  report 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'
+  [[ "$(timeout 35 head -c 1 <&"$phase")" == L ]] || fatal 'live_lock_host_did_not_capture_desktop'
+  kill -USR1 "$server_pid"
+  live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true$'
+  kill -0 "$client_pid" || fatal 'live_lock_original_apps_not_alive_after_hold'
+  report 'MELANIA_QEMU_LIVE_LOCK_OPAQUE_READY=true'
+  [[ "$(timeout 35 head -c 1 <&"$phase")" == Q ]] || fatal 'live_lock_host_did_not_capture_opaque_heads'
+  kill -TERM "$server_pid"
+  wait "$server_pid" || fatal 'live_lock_console_restore_failed'
+  server_pid=''
+  wait "$client_pid" || fatal 'live_lock_original_client_did_not_close_cleanly'
+  client_pid=''
+  verify_persistent_exit_order "$dir/server.log"
+  grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_ISOLATED=true' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_QEMU_LIVE_LOCK_CLIENT_SERVER_CLOSED=true' "$dir/client.log" &&
+    [[ "$(cat "$second/enabled")" == disabled ]] || fatal 'live_lock_missing_input_or_console_evidence'
+  report 'MELANIA_QEMU_FOCUSED_LIVE_LOCK_HOLD_PASS=true'
+)
+
 run_native_xdg_multihead_shm_probe() (
   local dir server_pid='' client_pid='' control_pid='' socket='' sequence mixed="${1:-0}" manual="${2:-0}"
   local mode_control=live driver="${3:-ipc}" side="${4:-primary}" late="${5:-no}" idle="${6:-no}" first_candidate=3
@@ -3273,7 +3348,7 @@ if [[ "${1:-}" == --owned-refresh-only || "${1:-}" == --translated-preview-rever
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --gtk-display-half-turn-portrait-keep-only || "${1:-}" == --gtk-display-half-turn-portrait-expiry-only || "${1:-}" == --dual-output-only ||
-      "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only ||
+      "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only || "${1:-}" == --live-lock-hold-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
       "${1:-}" == --direct-shm-fractional || "${1:-}" == --bound-absolute-only ]]; then
@@ -3370,6 +3445,8 @@ if [[ "${1:-}" == --owned-refresh-only || "${1:-}" == --translated-preview-rever
   elif [[ "$1" == --gbm-shm-idle-vt-only ]]; then
     run_prepared_vt_probe gbm-shm-idle-loss
     report 'MELANIA_QEMU_FOCUSED_GBM_SHM_IDLE_VT_PASS=true'
+  elif [[ "$1" == --live-lock-hold-only ]]; then
+    run_live_lock_hold_probe
   elif [[ "$1" == --dual-idle-vt-only ]]; then
     run_prepared_vt_probe dual-idle-loss
     report 'MELANIA_QEMU_FOCUSED_DUAL_IDLE_VT_PASS=true'
