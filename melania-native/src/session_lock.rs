@@ -14,13 +14,13 @@ use std::{io, num::NonZeroU64};
 /// Internal handoff from the session's input owner to its renderer. Capture
 /// only after ordinary input has been isolated for this pending revision.
 /// This is not a presentation receipt and cannot acknowledge the lock.
-pub struct OrdinaryLockIntent {
+pub(crate) struct OrdinaryLockIntent {
     revision: u64,
     lease: PresentationToken,
 }
 
 impl OrdinaryLockIntent {
-    pub fn capture(
+    pub(crate) fn capture(
         lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
     ) -> Result<Self, &'static str> {
         if lock.phase() != LockPhase::LockRequested {
@@ -142,6 +142,75 @@ impl OrdinaryLockPresentation {
             return Err("ordinary lock presentation is no longer current");
         }
         check_current_protected_fronts(&self.receipts, live_fronts)
+    }
+}
+
+/// A private, one-use diagnostic exchange. The bridge never supplies
+/// a framebuffer or owns a DRM event. The renderer cannot approve its own
+/// pending request revision on behalf of the bridge.
+pub struct QemuLockReviewRequest {
+    pub(crate) intent: OrdinaryLockIntent,
+    pub(crate) proof: std::sync::mpsc::SyncSender<OrdinaryLockPresentation>,
+    pub(crate) reviewed: std::sync::mpsc::Receiver<BridgeCheckedLock>,
+}
+
+pub struct QemuLockReviewReply {
+    proof: std::sync::mpsc::Receiver<OrdinaryLockPresentation>,
+    reviewed: std::sync::mpsc::SyncSender<BridgeCheckedLock>,
+}
+
+pub(crate) struct BridgeCheckedLock(OrdinaryLockPresentation);
+
+impl QemuLockReviewRequest {
+    pub fn capture(
+        lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
+    ) -> Result<(Self, QemuLockReviewReply), &'static str> {
+        let intent=OrdinaryLockIntent::capture(lock,presentation,seat_active)?;
+        let (proof,proof_rx)=std::sync::mpsc::sync_channel(1);
+        let (reviewed,reviewed_rx)=std::sync::mpsc::sync_channel(1);
+        Ok((Self{intent,proof,reviewed:reviewed_rx},
+            QemuLockReviewReply{proof:proof_rx,reviewed}))
+    }
+}
+
+impl QemuLockReviewReply {
+    /// Only the bridge can compare against its current pending revision
+    /// and seat. Return the original opaque proof, not a bare boolean.
+    pub fn review_if_ready(
+        &self, lock:&SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    ) -> Result<bool, &'static str> {
+        use std::sync::mpsc::TryRecvError;
+        let proof=match self.proof.try_recv() {
+            Ok(proof)=>proof,
+            Err(TryRecvError::Empty)=>return Ok(false),
+            Err(TryRecvError::Disconnected)=>return Err("live lock renderer abandoned protection"),
+        };
+        if !lock.input_blocked() || !proof.intent.is_current(lock,presentation,seat_active) {
+            return Err("live lock input, lease or pending revision changed");
+        }
+        self.reviewed.try_send(BridgeCheckedLock(proof))
+            .map_err(|_|"live lock renderer abandoned bridge review")?;
+        Ok(true)
+    }
+}
+
+impl BridgeCheckedLock {
+    /// Consume the returned proof on the original DRM owner after bridge
+    /// review. A different frame's or lease's proof is never interchangeable.
+    pub(crate) fn verify_live<C: drm::control::Device>(
+        self, generation:NonZeroU64, lease:PresentationToken,
+        dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    ) -> Result<(), String> {
+        let proof=self.0;
+        if !proof.intent.matches_worker_lease(lease) ||
+            proof.receipts.iter().any(|receipt|receipt.generation!=generation.get()) {
+            return Err("reviewed lock proof belongs to a different frame or seat".into());
+        }
+        let (epoch,fronts)=dispatcher.checked_current_fronts()?;
+        if epoch!=proof.topology {
+            return Err("reviewed lock proof has a different display epoch".into());
+        }
+        check_current_protected_fronts(&proof.receipts,&fronts).map_err(str::to_owned)
     }
 }
 

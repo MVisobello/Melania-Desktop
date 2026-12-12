@@ -675,7 +675,7 @@ struct LiveRefresh {
 
 enum LiveBoundary {
     Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide,
-    Protect(crate::session_lock::OrdinaryLockIntent),
+    Protect(crate::session_lock::QemuLockReviewRequest),
 }
 
 impl LiveRefresh {
@@ -1635,7 +1635,7 @@ pub fn run_qemu_multi_shm_worker(
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
-    live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::OrdinaryLockIntent>>,
+    live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -1735,7 +1735,7 @@ fn run_active_multi_shm(
     mode_lane:QemuLiveModeLane,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
-    live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::OrdinaryLockIntent>>,
+    live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -2323,7 +2323,8 @@ fn run_active_multi_shm(
                     return Err("isolated renderer stopped before verified live lock hold".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
-                ReadEvent::Control(LiveBoundary::Protect(intent))=>{
+                ReadEvent::Control(LiveBoundary::Protect(request))=>{
+                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed}=request;
                     if !eligible || !intent.matches_worker_lease(mode_lane.0) {
                         return Err("live lock hold requires a confirmed desktop and its existing lease".into());
                     }
@@ -2349,8 +2350,26 @@ fn run_active_multi_shm(
                         for receipt in flips.receive_ready()? {frame.record(receipt)?;}
                     }
                     guard()?;
-                    let _presentation=frame.finish(&mut flips)?;
+                    let presentation=frame.finish(&mut flips)?;
                     guard()?;
+                    proof.try_send(presentation)
+                        .map_err(|_|"isolated bridge did not receive the protected presentation")?;
+                    let review_deadline=Instant::now()+Duration::from_secs(3);
+                    let accepted=loop {
+                        guard()?;
+                        let remaining=review_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {return Err("isolated bridge lock review expired".into());}
+                        match reviewed.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                            Ok(accepted)=>break accepted,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>
+                                return Err("isolated bridge revoked protected lock review".into()),
+                        }
+                    };
+                    guard()?;
+                    accepted.verify_live(generation,mode_lane.0,&mut flips)?;
+                    guard()?;
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_CURRENT_FRONTS_RECHECKED=true");
                     // Diagnostic hold only. This is no Wayland lock ACK and
                     // does not authorize authentication or ordinary paint.
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true");

@@ -6841,7 +6841,7 @@ impl std::fmt::Display for EmbeddedKmsFailure {
     }
 }
 
-type LiveLockSender=std::sync::mpsc::SyncSender<melania_native::session_lock::OrdinaryLockIntent>;
+type LiveLockSender=std::sync::mpsc::SyncSender<melania_native::session_lock::QemuLockReviewRequest>;
 type EmbeddedKmsJoin = std::thread::JoinHandle<Result<(),EmbeddedKmsFailure>>;
 struct StagedEmbeddedKms {
     worker: ContinuousKmsWorker,
@@ -8963,6 +8963,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // VM + dedicated VT guard in main.rs/receiver.
     let prepare_vt=Arc::new(AtomicBool::new(false));
     let live_lock_signal=Arc::new(AtomicBool::new(false));
+    let mut live_lock_reply:Option<melania_native::session_lock::QemuLockReviewReply>=None;
     if prepared_vt_enabled {
         let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
         let persistent_gpu=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND");
@@ -10351,13 +10352,21 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if !begin_lock_input_isolation(&mut state) {
                 return Err("isolated live renderer did not obtain a pending request".into());
             }
-            let intent=melania_native::session_lock::OrdinaryLockIntent::capture(
+            let (request,reply)=melania_native::session_lock::QemuLockReviewRequest::capture(
                 &state.lock_input,&state.native_presentation_guard,state.lifecycle.seat_active())?;
             // Retain the sender until shutdown; dropping it during the
             // worker's first admission poll would invalidate this lane.
-            state.live_lock_hold.as_ref().expect("checked hold sender").try_send(intent)
+            state.live_lock_hold.as_ref().expect("checked hold sender").try_send(request)
                 .map_err(|_|"isolated live lock renderer did not receive request")?;
+            live_lock_reply=Some(reply);
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_ISOLATED=true");
+        }
+        if let Some(reply)=live_lock_reply.as_ref() {
+            if reply.review_if_ready(&state.lock_input,&state.native_presentation_guard,
+                state.lifecycle.seat_active())? {
+                live_lock_reply=None;
+                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_REQUEST_RECHECKED=true");
+            }
         }
         display.flush_clients()?;
         if state.continuous_kms_mode && !persistent_kms &&
