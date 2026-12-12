@@ -2008,6 +2008,24 @@ fn run_active_multi_shm(
                         MakeCurrentError::from(EGLError::ContextLost)).into());
                 }
                 let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
+                let size=(output.physical_width as i32,output.physical_height as i32);
+                if black_boot {
+                    // This proof must not warm an app texture or sample a
+                    // client buffer, even if an unexpected scene is supplied.
+                    if oracle.is_some() || retained_samples || pre_sleep_source.borrow().is_some()
+                        || candidate.windows().iter().any(|window|window.visible) {
+                        return Err("isolated black boot must not access client pixels".into());
+                    }
+                    let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
+                        .ok_or("unknown multihead blackout buffer")?;
+                    draw_verified_blackout(renderer,buffer,size)?;
+                    // Once the callback succeeds, the dispatcher can queue
+                    // this buffer. Keep protected and desktop frames on the
+                    // same ownership-checked console restoration path.
+                    rollback.iter_mut().find(|item|item.owned_fbs.contains(&fb))
+                        .ok_or("missing multihead blackout rollback owner")?.submitted=true;
+                    return Ok(());
+                }
                 textures.synchronize(candidate,|window|{
                     let image=window.pixels();
                     Ok::<_,Box<dyn Error>>(renderer.import_memory(&image.data,window.format(),
@@ -2025,20 +2043,11 @@ fn run_active_multi_shm(
                         width:rect.width as u32,height:rect.height as u32})
                 }).collect::<Result<Vec<_>,_>>()?;
                 let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb).ok_or("unknown multihead buffer")?;
-                let size=(output.physical_width as i32,output.physical_height as i32);
                 let mut target=renderer.bind(buffer)?;
                 let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
-                if black_boot && (!windows.is_empty() || oracle.is_some()) {
-                    return Err("isolated black boot must not access client pixels".into());
-                }
-                let color=if black_boot {Color32F::new(0.0,0.0,0.0,1.0)}
-                    else {live_multihead_background()};
-                frame.clear(color,&[Rectangle::from_size(size.into())])?;
-                if !black_boot {
-                    draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
-                }
+                frame.clear(live_multihead_background(),&[Rectangle::from_size(size.into())])?;
+                draw_oriented_logical_output_scene(&mut frame,output,projection.orientation(),&windows)?;
                 frame.finish()?.wait()?;
-                if black_boot {verify_blackout_pixels(renderer,size.0,size.1,true)?;}
                 if retained_samples {
                     sample_preview_survivor_roles(renderer,candidate,projection)?;
                     println!("MELANIA_NATIVE_XDG_SHM_PREVIEW_LOSS_BOTH_SOURCES_SAMPLED connector={} fb={}",
@@ -2151,15 +2160,18 @@ fn run_active_multi_shm(
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
         for route in &topology.active {flips.invalidate_output(route.connector);}
-        let mut black_fronts=crate::native_protected_scanout::QemuDualBlackProof::default();
+        let mut black_fronts=if black_boot_probe {
+            Some(crate::native_protected_scanout::ProtectedScanoutSet::new(1,
+                topology.active.iter().map(|route| (route.connector.into(),route.crtc.into())))?)
+        } else {None};
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
             draw(&scene,out,fb,None,black_boot_probe,false)?;
-            if black_boot_probe {
+            if let Some(proof)=black_fronts.as_mut() {
                 let connector=out.native_head().id;
                 let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
                     .ok_or("black framebuffer has no live output")?;
-                black_fronts.stage(connector,active.crtc.into(),fb.into())?;
+                proof.stage(connector,active.crtc.into(),fb.into())?;
             }
             guard()
         })?!=2 {return Err("both heads did not queue the initial frame".into());}
@@ -2172,20 +2184,29 @@ fn run_active_multi_shm(
                 if receipt.generation!=1 || !boot.insert(u32::from(receipt.connector)) {
                     return Err("duplicate or misordered startup CRTC receipt".into());
                 }
-                if black_boot_probe {black_fronts.record(1,receipt)?;}
+                if let Some(proof)=black_fronts.as_mut() {proof.record(receipt)?;}
             }
         }
         guard()?;
-        if !flips.verify_quiescent_topology()? || !flips.dirty_outputs().is_empty() {
+        if !flips.dirty_outputs().is_empty() {
             return Err("initial native multihead scanout did not settle".into());
         }
-        guard()?;
-        if black_boot_probe {
-            for receipt in black_fronts.finish()? {
+        if let Some(proof)=black_fronts {
+            let receipts=proof.finish()?;
+            let (_,live_fronts)=flips.checked_current_fronts()?;
+            crate::native_protected_scanout::check_current_protected_fronts(&receipts,&live_fronts)?;
+            guard()?;
+            println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true");
+            for receipt in receipts {
                 println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={} crtc={} fb={} generation={}",
                     u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
             }
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
+        } else {
+            if !flips.verify_quiescent_topology()? {
+                return Err("initial native multihead scanout did not settle".into());
+            }
+            guard()?;
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         if let Some(clock)=startup_clock {

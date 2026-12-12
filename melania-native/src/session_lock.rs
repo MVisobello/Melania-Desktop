@@ -1,6 +1,177 @@
 //! Session lock sequencing: a state machine, not a secure lockscreen.
 //! The UI must cover ALL outputs and input isolation must be confirmed
 //! before a session may report Locked. No password handling occurs here.
+use crate::native_wake_auth::{
+    Password, ScopedAttemptStatus, SessionAuthReceipt, SessionAuthSupervisor, SessionReauthScope,
+};
+use crate::{
+    native_output_dispatch::{MultiOutputFlipReceipt, MultiOutputScanoutEpoch, NativeMultiOutputFlips},
+    native_presentation_guard::{NativePresentationGuard, PresentationToken},
+    native_protected_scanout::{check_current_protected_fronts, ProtectedScanoutSet},
+};
+use std::{io, num::NonZeroU64};
+
+/// Rendering-side transaction for a lock requested on a running desktop.
+/// It pins one pending lock revision, one live seat lease, and the complete
+/// active topology. It does not report Locked or change input admission.
+pub(crate) struct OrdinaryLockFrame {
+    revision: u64,
+    lease: PresentationToken,
+    topology: MultiOutputScanoutEpoch,
+    scanouts: ProtectedScanoutSet,
+    rejected: bool,
+}
+
+impl OrdinaryLockFrame {
+    /// The caller is the compositor, not a Wayland client. The routes must
+    /// be the complete observed kernel topology, not a list of lock surfaces.
+    pub(crate) fn begin<C: drm::control::Device>(
+        lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
+        frame: NonZeroU64, dispatcher: &mut NativeMultiOutputFlips<'_, C>,
+    ) -> Result<Self, String> {
+        let (topology, fronts) = dispatcher.checked_current_fronts()?;
+        let routes = fronts.into_iter().map(|(connector, crtc, _)| (connector, crtc))
+            .collect::<Vec<_>>();
+        Self::begin_on_routes(lock, presentation, seat_active, topology, frame, &routes)
+            .map_err(str::to_owned)
+    }
+
+    fn begin_on_routes(
+        lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
+        topology: MultiOutputScanoutEpoch, frame: NonZeroU64, routes: &[(u32, u32)],
+    ) -> Result<Self, &'static str> {
+        if lock.phase() != LockPhase::LockRequested {
+            return Err("ordinary lock frame requires a pending lock");
+        }
+        let lease = presentation.ticket(seat_active).ok_or("no current presentation lease")?;
+        if lease.normal_generation().is_none() {
+            return Err("ordinary lock frame requires a normal presentation lease");
+        }
+        Ok(Self {
+            revision: lock.revision(), lease, topology,
+            scanouts: ProtectedScanoutSet::new(frame.get(), routes.iter().copied())?,
+            rejected: false,
+        })
+    }
+
+    /// The renderer calls this only after drawing the opaque protected frame
+    /// without sampling any client pixels.
+    pub(crate) fn stage(&mut self, connector: u32, crtc: u32, fb: u32) -> Result<(), &'static str> {
+        if self.rejected || self.scanouts.stage(connector, crtc, fb).is_err() {
+            self.rejected = true;
+            return Err("ordinary lock frame staging failed");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record(&mut self, flip: MultiOutputFlipReceipt) -> Result<(), &'static str> {
+        if self.rejected || self.scanouts.record(flip).is_err() {
+            self.rejected = true;
+            return Err("ordinary lock frame receipt failed");
+        }
+        Ok(())
+    }
+
+    /// Consume the transaction against a fresh complete kernel readback.
+    /// Coverage alone does not grant password input or mark the session locked.
+    pub(crate) fn finish<C: drm::control::Device>(
+        self, lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
+        dispatcher: &mut NativeMultiOutputFlips<'_, C>,
+    ) -> Result<(), String> {
+        let (topology, live_fronts) = dispatcher.checked_current_fronts()?;
+        self.finish_against_fronts(lock, presentation, seat_active, topology, &live_fronts)
+            .map_err(str::to_owned)
+    }
+
+    fn finish_against_fronts(
+        self, lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
+        topology: MultiOutputScanoutEpoch, live_fronts: &[(u32, u32, u32)],
+    ) -> Result<(), &'static str> {
+        if self.rejected || lock.phase() != LockPhase::LockRequested || lock.revision() != self.revision
+            || self.topology != topology || !presentation.accepts(self.lease, seat_active) {
+            return Err("ordinary lock rendering context changed");
+        }
+        let receipts = self.scanouts.finish()?;
+        check_current_protected_fronts(&receipts, live_fronts)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReauthProgress {
+    Idle,
+    Verifying,
+    Denied,
+    Restoring,
+}
+
+/// Session-owned adapter for a protected password UI. The UI can request
+/// verification and observe progress, but cannot create a receipt.
+/// The bridge owns this instance and may revoke it during seat loss.
+/// This does not expose a credential request to Wayland clients.
+#[derive(Default)]
+pub struct SessionReauth {
+    auth: SessionAuthSupervisor,
+    live_outputs: Option<Vec<u32>>,
+}
+
+impl SessionReauth {
+    pub(crate) fn submit(
+        &mut self, lock: &SessionLock, scope: SessionReauthScope,
+        active_outputs: &[u32], password: Password,
+    ) -> io::Result<()> {
+        if !lock.current_auth_target(scope, active_outputs) {
+            self.revoke();
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        self.auth.begin_session(scope, password)?;
+        self.live_outputs = Some(active_outputs.to_vec());
+        Ok(())
+    }
+
+    pub(crate) fn poll(
+        &mut self, lock: &mut SessionLock, scope: SessionReauthScope, active_outputs: &[u32],
+    ) -> ReauthProgress {
+        if self.live_outputs.as_deref() != Some(active_outputs)
+            || !lock.current_auth_target(scope, active_outputs) {
+            self.revoke();
+        }
+        match self.auth.poll(scope) {
+            ScopedAttemptStatus::Idle => ReauthProgress::Idle,
+            ScopedAttemptStatus::Waiting => ReauthProgress::Verifying,
+            ScopedAttemptStatus::Denied => {
+                self.live_outputs = None;
+                ReauthProgress::Denied
+            }
+            ScopedAttemptStatus::Verified(receipt) => {
+                self.live_outputs = None;
+                if lock.request_authenticated_unlock(&mut self.auth, receipt, scope, active_outputs) {
+                    ReauthProgress::Restoring
+                } else {
+                    self.revoke();
+                    ReauthProgress::Denied
+                }
+            }
+        }
+    }
+
+    pub(crate) fn revoke(&mut self) {
+        self.live_outputs = None;
+        self.auth.revoke();
+    }
+
+    /// Called by the bridge before clearing the current seat's focus and grabs.
+    /// Pending auth and rendering evidence are invalid after any such loss.
+    /// Leave an ordinary unlocked session unlocked; a protected session
+    /// stays isolated and must prove coverage again before authentication.
+    pub fn invalidate_for_seat_loss(&mut self, lock: &mut SessionLock) {
+        self.revoke();
+        if lock.input_blocked() {
+            lock.revoke_on_output_change();
+        }
+    }
+}
+
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum LockPhase {Unlocked,LockRequested,Locked,UnlockRequested}
 /// One expected output of the authenticated restore transaction. The token
@@ -25,23 +196,45 @@ impl SessionLock {
         if self.phase!=LockPhase::Unlocked {return false;}
         self.set(LockPhase::LockRequested);true
     }
-    pub fn confirm_outputs_covered(&mut self,all_outputs:bool,input_isolated:bool)->bool{
+    // The model can stand in for the backend in unit tests only. A
+    // production renderer must supply verified output and seat evidence.
+    #[cfg(test)]
+    fn confirm_outputs_covered(&mut self,all_outputs:bool,input_isolated:bool)->bool{
         if self.phase!=LockPhase::LockRequested || !all_outputs || !input_isolated {
             return false;
         }
         self.set(LockPhase::Locked);true
     }
-    /// Authentication stays external. A successful result only starts the
-    /// restore transaction; ordinary input remains blocked while it runs.
-    pub fn request_unlock(&mut self,authenticated:bool,active_outputs:&[u32])->bool {
-        if self.phase!=LockPhase::Locked || !authenticated || active_outputs.is_empty() ||
-            active_outputs.len()>crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS ||
-            active_outputs.iter().enumerate().any(|(i,id)|*id==0 || active_outputs[..i].contains(id)) {
+    /// Consumes only an ordinary, current-session PAM receipt. Even a
+    /// successful result starts restore, not permission to route input.
+    fn request_authenticated_unlock(
+        &mut self, auth: &mut SessionAuthSupervisor, receipt: SessionAuthReceipt,
+        current: SessionReauthScope, active_outputs: &[u32],
+    ) -> bool {
+        if !self.current_auth_target(current, active_outputs)
+            || !auth.consume(receipt, current) {
             return false;
         }
+        self.start_restore(active_outputs);
+        true
+    }
+    fn current_auth_target(&self, scope: SessionReauthScope, outputs: &[u32]) -> bool {
+        scope.lock.get() == self.revision && self.can_restore(outputs)
+    }
+    fn can_restore(&self, active_outputs: &[u32]) -> bool {
+        self.phase == LockPhase::Locked && !active_outputs.is_empty() &&
+            active_outputs.len() <= crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS &&
+            active_outputs.iter().enumerate().all(|(i,id)| *id != 0 && !active_outputs[..i].contains(id))
+    }
+    fn start_restore(&mut self,active_outputs:&[u32]) {
         self.set(LockPhase::UnlockRequested);
         self.restore=active_outputs.iter().map(|&output|
             (DesktopRestoreTicket {revision:self.revision,output},false)).collect();
+    }
+    #[cfg(test)]
+    fn request_model_restore(&mut self,active_outputs:&[u32])->bool {
+        if !self.can_restore(active_outputs) {return false;}
+        self.start_restore(active_outputs);
         true
     }
     pub fn pending_restore_ticket(&self,output:u32)->Option<DesktopRestoreTicket>{
@@ -68,9 +261,9 @@ impl SessionLock {
     /// verification of screen coverage before processing further input.
     pub fn revoke_on_output_change(&mut self){
         self.restore.clear();
-        if self.phase!=LockPhase::LockRequested {
-            self.set(LockPhase::LockRequested);
-        }
+        // A second hotplug or seat change may arrive while the renderer
+        // is still covering outputs. It must retire that attempt too.
+        self.set(LockPhase::LockRequested);
     }
     pub fn input_blocked(&self)->bool {self.phase!=LockPhase::Unlocked}
 }
@@ -152,11 +345,11 @@ mod tests {
         assert!(!s.confirm_outputs_covered(false,true));
         assert_eq!(s.phase(),LockPhase::LockRequested);
         assert!(s.confirm_outputs_covered(true,true));
-        assert!(!s.request_unlock(false,&[1,2]));
+        assert!(s.input_blocked());
         for invalid in [&[][..],&[0],&[1,1]] {
-            assert!(!s.request_unlock(true,invalid));
+            assert!(!s.request_model_restore(invalid));
         }
-        assert!(s.request_unlock(true,&[1,2]));
+        assert!(s.request_model_restore(&[1,2]));
         assert!(s.input_blocked());
         assert!(s.pending_restore_ticket(3).is_none());
         let left=s.pending_restore_ticket(1).unwrap();
@@ -169,18 +362,65 @@ mod tests {
         assert!(!s.input_blocked());
     }
     #[test]
+    fn bridge_seat_loss_preserves_isolation_without_locking_an_unlocked_session() {
+        let mut reauth=SessionReauth::default();
+        let mut lock=SessionLock::default();
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_eq!(lock.phase(),LockPhase::Unlocked);
+        assert!(!lock.input_blocked());
+        assert!(lock.request_lock());
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        assert!(lock.confirm_outputs_covered(true,true));
+        assert!(lock.request_model_restore(&[1,2]));
+        let obsolete=lock.pending_restore_ticket(1).unwrap();
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        assert!(lock.input_blocked());
+        assert!(!lock.confirm_restored_output(obsolete));
+        assert!(!lock.confirm_unlocked());
+    }
+    #[test]
+    fn protected_ui_does_not_submit_outside_the_live_lock() {
+        use std::num::NonZeroU64;
+        let mut reauth = SessionReauth::default();
+        let credential = || Password::from_owned(Box::from(&b"test"[..])).unwrap();
+        let mut lock = SessionLock::default();
+        let mut scope = SessionReauthScope {
+            lock: NonZeroU64::MIN, seat: NonZeroU64::MIN,
+            lease: NonZeroU64::MIN, topology: NonZeroU64::MIN,
+        };
+        assert_eq!(reauth.submit(&lock, scope, &[1,2], credential()).unwrap_err().kind(),
+                   io::ErrorKind::PermissionDenied);
+        assert!(lock.request_lock());
+        assert_eq!(reauth.submit(&lock, scope, &[1,2], credential()).unwrap_err().kind(),
+                   io::ErrorKind::PermissionDenied);
+        assert!(lock.confirm_outputs_covered(true,true));
+        assert_eq!(reauth.submit(&lock, scope, &[1,2], credential()).unwrap_err().kind(),
+                   io::ErrorKind::PermissionDenied);
+        scope.lock = NonZeroU64::new(lock.revision()).unwrap();
+        for unavailable in [&[][..], &[1,1], &[0,2]] {
+            assert_eq!(reauth.submit(&lock, scope, unavailable, credential()).unwrap_err().kind(),
+                       io::ErrorKind::PermissionDenied);
+        }
+        lock.revoke_on_output_change();
+        assert_eq!(reauth.poll(&mut lock, scope, &[1,2]), ReauthProgress::Idle);
+        assert!(lock.input_blocked());
+    }
+
+    #[test]
     fn hotplug_cancels_unlock_and_requires_fresh_coverage() {
         let mut s=SessionLock::default();
         s.request_lock();
         s.confirm_outputs_covered(true,true);
-        assert!(s.request_unlock(true,&[1,2]));
+        assert!(s.request_model_restore(&[1,2]));
         let unfinished=s.pending_restore_ticket(1).unwrap();
         s.revoke_on_output_change();
         assert_eq!(s.phase(),LockPhase::LockRequested);
         assert!(!s.confirm_unlocked());
         assert!(s.input_blocked());
         assert!(s.confirm_outputs_covered(true,true));
-        assert!(s.request_unlock(true,&[1]));
+        assert!(s.request_model_restore(&[1]));
         let current=s.pending_restore_ticket(1).unwrap();
         assert_ne!(unfinished,current);
         assert!(!s.confirm_restored_output(unfinished));
@@ -188,4 +428,78 @@ mod tests {
         assert!(s.confirm_restored_output(current));
         assert!(s.confirm_unlocked());
     }
+
+    #[test]
+    fn every_protected_output_invalidation_retires_the_unfinished_attempt() {
+        let mut lock=SessionLock::default();
+        let mut reauth=SessionReauth::default();
+        assert!(lock.request_lock());
+        let initial=lock.revision();
+        lock.revoke_on_output_change();
+        let after_hotplug=lock.revision();
+        assert_ne!(after_hotplug,initial);
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_ne!(lock.revision(),after_hotplug);
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        assert!(lock.input_blocked());
+    }
+
+
+    fn filled_lock_frame(lock: &SessionLock, seat: &NativePresentationGuard) -> OrdinaryLockFrame {
+        let topology=MultiOutputScanoutEpoch::allocate().unwrap();
+        let mut frame=OrdinaryLockFrame::begin_on_routes(lock,seat,true,topology,
+            NonZeroU64::MIN,&[(1,11),(2,12)]).unwrap();
+        frame.stage(1,11,101).unwrap();
+        frame.stage(2,12,102).unwrap();
+        for (connector,crtc,fb) in [(2,12,102),(1,11,101)] {
+            frame.record(MultiOutputFlipReceipt{
+                connector:drm::control::from_u32(connector).unwrap(),
+                crtc:drm::control::from_u32(crtc).unwrap(),
+                framebuffer:drm::control::from_u32(fb).unwrap(),generation:1,vblank:1,
+            }).unwrap();
+        }
+        frame
+    }
+
+    fn finish_current(frame: OrdinaryLockFrame, lock: &SessionLock, seat: &NativePresentationGuard,
+        active: bool, fronts: &[(u32, u32, u32)]) -> Result<(), &'static str> {
+        let current=frame.topology;
+        frame.finish_against_fronts(lock,seat,active,current,fronts)
+    }
+
+    #[test]
+    fn ordinary_lock_frame_checks_all_current_fronts_without_unlocking_input() {
+        let mut lock=SessionLock::default();
+        let mut seat=NativePresentationGuard::default();
+        seat.arm_initial(true).unwrap();
+        assert!(lock.request_lock());
+        let current=[(2,12,102),(1,11,101)];
+        assert!(finish_current(filled_lock_frame(&lock,&seat),&lock,&seat,true,&current).is_ok());
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        assert!(lock.input_blocked());
+        let mut frame=filled_lock_frame(&lock,&seat);
+        assert!(frame.stage(1,11,101).is_err());
+        assert!(finish_current(frame,&lock,&seat,true,&current).is_err());
+        for observed in [&current[..1],&[(2,12,102),(1,11,105)],&[(2,12,102),(2,12,102)]] {
+            assert!(finish_current(filled_lock_frame(&lock,&seat),&lock,&seat,true,observed).is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_lock_frame_retires_when_its_revisions_or_seat_change() {
+        let mut lock=SessionLock::default();
+        let mut seat=NativePresentationGuard::default();
+        seat.arm_initial(true).unwrap();
+        assert!(lock.request_lock());
+        let current=[(2,12,102),(1,11,101)];
+        let newer=MultiOutputScanoutEpoch::allocate().unwrap();
+        assert!(filled_lock_frame(&lock,&seat).finish_against_fronts(&lock,&seat,true,newer,&current).is_err());
+        let frame=filled_lock_frame(&lock,&seat);
+        lock.revoke_on_output_change();
+        assert!(finish_current(frame,&lock,&seat,true,&current).is_err());
+        let frame=filled_lock_frame(&lock,&seat);
+        seat.revoke();
+        assert!(finish_current(frame,&lock,&seat,false,&current).is_err());
+    }
+
 }

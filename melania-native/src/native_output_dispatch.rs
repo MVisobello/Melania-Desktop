@@ -739,6 +739,21 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         }
     }
 
+    /// Return fronts only from a settled, re-read kernel topology. This
+    /// does not grant input admission or wait for an outstanding flip.
+    pub(crate) fn checked_current_fronts(
+        &mut self,
+    ) -> Result<(MultiOutputScanoutEpoch, Vec<(u32, u32, u32)>), String> {
+        if !self.verify_quiescent_topology()? {
+            return Err("protected presentation still has pending flips".into());
+        }
+        let epoch = self.presentation_epoch().ok_or("presentation lease revoked")?;
+        let fronts = self.outputs.iter().map(|output| {
+            (output.route.connector.into(), output.route.crtc.into(), output.front.into())
+        }).collect();
+        Ok((epoch, fronts))
+    }
+
     fn ready_for_selected_refresh(&self)->bool {
         !self.revoked && self.pending_damage.is_empty() && self.dirty_outputs().is_empty() &&
             !self.outputs.is_empty() && self.outputs.iter().all(|o|

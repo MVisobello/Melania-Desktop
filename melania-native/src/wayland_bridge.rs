@@ -541,6 +541,7 @@ struct BridgeState {
     lock_wire_finished_at:Option<Instant>,
     lock_wire_error:bool,
     lock_input:melania_native::session_lock::SessionLock,
+    session_reauth:melania_native::session_lock::SessionReauth,
     blocked_keys:u32,
     blocked_buttons:u32,
     // Only the disposable QEMU Stage87 experiment tracks one Super key.
@@ -6646,6 +6647,7 @@ fn revoke_wayland_focus_for_lost_seat(state:&mut BridgeState) {
 /// safely yet: focus/selection, pointer serials and interactive grabs must
 /// never survive a hotplug, VT pause, or libinput resume error.
 fn revoke_wayland_input_for_lost_seat(state:&mut BridgeState) {
+    state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
     revoke_wayland_focus_for_lost_seat(state);
     state.tab_resize_transaction.revoke();
     state.tab_resize_images.clear();
@@ -8409,7 +8411,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         seats,seat,focused:None,pointer_position:(0.0,0.0).into(),
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
-        lock_input:Default::default(),blocked_keys:0,blocked_buttons:0,
+        lock_input:Default::default(),session_reauth:Default::default(),blocked_keys:0,blocked_buttons:0,
         lock_wire_manager,lock_wire_pending:None,lock_wire_surface:None,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
