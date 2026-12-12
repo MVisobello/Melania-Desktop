@@ -1850,18 +1850,15 @@ fn run_active_multi_shm(
     let display=unsafe {EGLDisplay::new(gbm)}?;
     let context=EGLContext::new(&display)?;
     let mut renderer=unsafe {GlesRenderer::new(context)}?;
-    if proof_pixels {
-        guard()?;
-        let mut spare=allocator.create_buffer(96,60,Fourcc::Argb8888,&[Modifier::Linear])?;
-        verify_qemu_oriented_spare(&mut renderer,&mut spare)?;
-        guard()?;
-    }
     let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     crate::native_output_topology::verify_unchanged_scanout_epoch(&topology,&timings,&current,&current_timings)?;
     let targets=topology.active.iter().zip(&swapchains).map(|(route,(_,ids))|
         crate::native_atomic_output_test::ActiveTarget{route:*route,owned_framebuffer:ids[0]}).collect::<Vec<_>>();
     crate::native_atomic_output_test::test_active_targets(&card,&targets,&mut guard)?;
     let mut flips=NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?;
+    if let Some(clock)=startup_clock {
+        println!("MELANIA_NATIVE_QEMU_STARTUP_SWAPCHAINS_READY_MS={}",clock.elapsed().as_millis());
+    }
     match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref() {
         Err(std::env::VarError::NotPresent)=>{},
         Ok("YES_DISPOSABLE_QEMU")=>{
@@ -2007,7 +2004,7 @@ fn run_active_multi_shm(
             Desktop(&'a RecoverableLogicalScene, Option<(u64, u64)>, bool),
             ProtectedOpaque,
         }
-        let mut draw=|pass:RenderPass<'_>,projection:crate::output_scale::ScanoutProjection,fb|
+        let mut draw=|renderer:&mut Option<GlesRenderer>,pass:RenderPass<'_>,projection:crate::output_scale::ScanoutProjection,fb|
             ->Result<(),String>{
             let output=projection.native_head();
             let size=(output.physical_width as i32,output.physical_height as i32);
@@ -2153,7 +2150,7 @@ fn run_active_multi_shm(
                         }
                         textures.clear();
                         drop(renderer.take().ok_or("lost original EGL renderer")?);
-                        renderer=Some(unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?);
+                        *renderer=Some(unsafe {GlesRenderer::new(EGLContext::new(&display)?)}?);
                         crate::native_drm_master::verify_drm_master(card.as_fd())?;
                         let (after,after_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
                         crate::native_output_topology::verify_unchanged_scanout_epoch(
@@ -2189,7 +2186,7 @@ fn run_active_multi_shm(
             } else {
                 RenderPass::Desktop(&scene,None,false)
             };
-            draw(pass,out,fb)?;
+            draw(&mut renderer,pass,out,fb)?;
             if let Some((_,proof))=black_fronts.as_mut() {
                 let connector=out.native_head().id;
                 let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
@@ -2261,6 +2258,9 @@ fn run_active_multi_shm(
             endpoint.announce_live_timeout_fixture();
             Some(LiveRefresh{catalog,endpoint,epoch,transaction:None})
         } else {None};
+        if let Some(clock)=startup_clock {
+            println!("MELANIA_NATIVE_QEMU_STARTUP_MODE_ADMISSION_READY_MS={}",clock.elapsed().as_millis());
+        }
         if let Some((id,orientation @ (Degrees90|Degrees270)))=rotated_right {
             let head=flips.scaled_layout().logical().get(id).ok_or("confirmed portrait head missing")?;
             let key=modes.get(id).ok_or("confirmed portrait mode missing")?;
@@ -2292,6 +2292,19 @@ fn run_active_multi_shm(
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
+        // The unbound rotation buffer contributes no evidence to the live
+        // KMS receipt. Keep the same fail-closed readback before the first
+        // client frame, without putting its GPU waits on the boot deadline.
+        if proof_pixels {
+            guard()?;
+            let mut spare=allocator.create_buffer(96,60,Fourcc::Argb8888,&[Modifier::Linear])?;
+            let active_renderer=renderer.as_mut().ok_or("rotation oracle has no active GLES renderer")?;
+            verify_qemu_oriented_spare(active_renderer,&mut spare)?;
+            guard()?;
+            if let Some(clock)=startup_clock {
+                println!("MELANIA_NATIVE_QEMU_STARTUP_ROTATION_ORACLE_READY_MS={}",clock.elapsed().as_millis());
+            }
+        }
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
         let mut live_lock_completed=false;
@@ -2335,7 +2348,7 @@ fn run_active_multi_shm(
                     let mut frame=crate::session_lock::OrdinaryLockFrame::begin(intent,generation,&mut flips)?;
                     if flips.render_projected_dirty_outputs(generation.get(),Duration::from_secs(3),|out,fb,_|{
                         guard()?;
-                        draw(RenderPass::ProtectedOpaque,out,fb)?;
+                        draw(&mut renderer,RenderPass::ProtectedOpaque,out,fb)?;
                         let connector=out.native_head().id;
                         let route=topology.active.iter().find(|route|u32::from(route.connector)==connector)
                             .ok_or("protected frame has no active route")?;
@@ -2407,7 +2420,7 @@ fn run_active_multi_shm(
                                     let connector=out.native_head().id;
                                     let route=topology.active.iter().find(|r|u32::from(r.connector)==connector)
                                         .ok_or("authenticated restore lost a display route")?;
-                                    draw(RenderPass::Desktop(&scene,None,false),out,fb)?;
+                                    draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb)?;
                                     paint.stage(connector,route.crtc.into(),fb.into())?;
                                     guard()
                                 })?!=topology.active.len() {
@@ -2546,7 +2559,7 @@ fn run_active_multi_shm(
                             failing=Some(id);
                             return Err(INJECTED.to_owned());
                         }
-                        draw(RenderPass::Desktop(&scene,None,false),out,fb)?;
+                        draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb)?;
                         first=Some(id);
                         Ok(())
                     });
@@ -2594,7 +2607,7 @@ fn run_active_multi_shm(
                         if flips.render_projected_dirty_outputs(identity.generation,Duration::from_secs(3),|mapping,fb,_|{
                             if mapping.native_head().id!=head {return Err("unexpected left DMA-BUF damage".into());}
                             guard()?;
-                            draw(RenderPass::Desktop(&scene,None,false),mapping,fb)
+                            draw(&mut renderer,RenderPass::Desktop(&scene,None,false),mapping,fb)
                         })?!=1 {return Err("pre-S3 DMA-BUF must queue exactly one right flip".into());}
                         let receipt=loop {
                             guard()?;
@@ -2684,7 +2697,7 @@ fn run_active_multi_shm(
                 let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
-                    &mut guard,|candidate,out,fb,_|draw(RenderPass::Desktop(candidate,oracle,false),out,fb))?;
+                    &mut guard,|candidate,out,fb,_|draw(&mut renderer,RenderPass::Desktop(candidate,oracle,false),out,fb))?;
                 egl_retry_head.set(None);
                 loop {
                     guard()?;
@@ -2710,11 +2723,11 @@ fn run_active_multi_shm(
                     preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity,admitted,rearm_after_keep}),
                     &mode_lane,half,Some(&mut |stage,loss,check|repaint_preview_survivor(
                         &card,stage,loss,&swapchains,check,|scene,mapping,fb|
-                            draw(RenderPass::Desktop(scene,None,true),mapping,fb))),continue_survivor,shifted.as_ref(),&mut guard)?;
+                            draw(&mut renderer,RenderPass::Desktop(scene,None,true),mapping,fb))),continue_survivor,shifted.as_ref(),&mut guard)?;
                 if let LivePreviewEnd::Withdrawn(mut survivor)=expired {
                     flips.revoke();
                     let work=survivor.continue_original_pair(&card,&mut stream,&gpu,&mode_lane,&mut guard,
-                        |scene,projection,fb,identity,slot|draw(RenderPass::Desktop(scene,Some((identity.sequence,slot)),false),projection,fb));
+                        |scene,projection,fb,identity,slot|draw(&mut renderer,RenderPass::Desktop(scene,Some((identity.sequence,slot)),false),projection,fb));
                     withdrawn_session=Some(survivor);
                     return work;
                 }
@@ -2737,7 +2750,7 @@ fn run_active_multi_shm(
                     for route in &topology.active {flips.invalidate_output(route.connector);}
                     if flips.render_projected_dirty_outputs(expired.last.generation,Duration::from_secs(3),|out,fb,_|{
                         guard()?;
-                        draw(RenderPass::Desktop(&scene,None,false),out,fb)?;
+                        draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb)?;
                         guard()
                     })?!=2 {return Err("both heads did not queue the restored client scene".into());}
                     let mut restored_heads=std::collections::BTreeSet::new();
