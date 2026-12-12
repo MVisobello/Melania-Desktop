@@ -2386,6 +2386,30 @@ fn run_active_multi_shm(
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_CURRENT_FRONTS_RECHECKED=true");
                     let (protected_epoch,opaque)=flips.checked_current_fronts()?;
                     guard()?;
+                    // Exercise the palette on a wholly private buffer in
+                    // this disposable QEMU lock lane only. Neither display
+                    // can point to it; no DRM framebuffer ID is allocated.
+                    {
+                        use crate::native_lock_prompt::{PromptLanguage,PromptPaint,PromptState};
+                        let mut spare=allocator.create_buffer(480,240,Fourcc::Argb8888,&[Modifier::Linear])?;
+                        let renderer=renderer.as_mut().ok_or("no EGL renderer for private lock prompt")?;
+                        for (language,state,scale) in [
+                            (PromptLanguage::Italian,PromptState::Ready,1_000),
+                            (PromptLanguage::English,PromptState::Checking,1_500),
+                            (PromptLanguage::Italian,PromptState::Rejected,1_000),
+                        ] {
+                            guard()?;
+                            let plan=PromptPaint::new((480,240),true,scale,language,state)
+                                .ok_or("missing private lock prompt geometry")?;
+                            draw_verified_private_prompt(renderer,&mut spare,(480,240),&plan)?;
+                        }
+                    }
+                    guard()?;
+                    let (after_probe_epoch,after_probe_fronts)=flips.checked_current_fronts()?;
+                    if after_probe_epoch!=protected_epoch || after_probe_fronts!=opaque {
+                        return Err("display changed during private prompt probe".into());
+                    }
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_PRIVATE_PROMPT_RGBA=3");
                     verified.try_send(receipt)
                         .map_err(|_|"isolated bridge abandoned verified lock publication")?;
                     // This is no Wayland lock ACK and does not authorize

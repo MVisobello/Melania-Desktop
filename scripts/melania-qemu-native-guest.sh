@@ -2146,6 +2146,7 @@ run_live_lock_hold_probe() (
   grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_ISOLATED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_REQUEST_RECHECKED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_CURRENT_FRONTS_RECHECKED=true' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_PRIVATE_PROMPT_RGBA=3' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_QEMU_LIVE_LOCK_CLIENT_SERVER_CLOSED=true' "$dir/client.log" &&

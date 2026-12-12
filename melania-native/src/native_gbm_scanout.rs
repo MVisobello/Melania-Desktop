@@ -1398,16 +1398,63 @@ fn draw_verified_blackout(
     verify_blackout_pixels(renderer,size.0,size.1,true)
 }
 
-/// Test-only, synchronous readback of bounded horizontal strips. Restore
-/// pixel-pack state on every return, including a rejected pixel. No PBO
-/// survives into the next swapchain frame. This does not read client data
-/// or provide pixels to the renderer; the test uses synthetic solid colors.
+/// Reuse the same bounded readback for the isolated color and black
+/// fixtures. The predicates do not accept partial or translucent coverage.
 fn verify_blackout_pixels(renderer:&mut GlesRenderer,width:i32,height:i32,black:bool)
     ->Result<(),Box<dyn Error>>
 {
+    verify_private_rgba_rows(renderer,width,height,|y,row|{
+        if !row.chunks_exact(4).all(|p|{
+            p[3]==255&&if black{p[..3]==[0,0,0]}else{
+                // Both initial fixture colors have distinct nonzero
+                // components; verify all pixels were actually painted.
+                p[0]>0&&p[1]>0&&p[2]>0
+            }
+        }) {
+            return Err(format!("blackout proof pixel mismatch at row y={y} black={black}"));
+        }
+        Ok(())
+    })
+}
+
+/// Paint the fixed native lock prompt on a private target. This checks GPU
+/// pixels only; it creates no KMS receipt and exposes no UI or input route.
+fn draw_verified_private_prompt(
+    renderer:&mut GlesRenderer, buffer:&mut smithay::backend::allocator::dmabuf::Dmabuf,
+    size:(i32,i32), plan:&crate::native_lock_prompt::PromptPaint,
+)->Result<(),Box<dyn Error>> {
+    if plan.size()!=size {return Err("protected prompt target mismatch".into());}
+    let mut target=renderer.bind(buffer)?;
+    let mut frame=renderer.render(&mut target,size.into(),Transform::Normal)?;
+    frame.clear(Color32F::new(0.0,0.0,0.0,1.0),&[Rectangle::from_size(size.into())])?;
+    for solid in plan.solids(){
+        let dest=Rectangle::from_loc_and_size((solid.x,solid.y),(solid.width,solid.height));
+        let local=Rectangle::from_size((solid.width,solid.height).into());
+        let [r,g,b]=solid.rgb.map(|c|f32::from(c)/255.0);
+        Frame::draw_solid(&mut frame,dest,&[local],Color32F::new(r,g,b,1.0))?;
+    }
+    frame.finish()?.wait()?;
+    let mut scratch=vec![[0;3];size.0 as usize];
+    // Smithay 0.7's Normal projection maps its logical row 0 to GLES
+    // framebuffer row 0 on a bound DMA-BUF, as in the rotation oracle.
+    // The asymmetric glyphs reject a vertical mirror here.
+    verify_private_rgba_rows(renderer,size.0,size.1,|y,row|{
+        if !plan.matches_row(y,row,&mut scratch){
+            return Err(format!("protected prompt RGBA mismatch at row {y}"));
+        }
+        Ok(())
+    })
+}
+
+/// Synchronous readback of bounded horizontal strips of the bound private
+/// framebuffer only. No framebuffer zero, CPU PBO or client input.
+fn verify_private_rgba_rows(
+    renderer:&mut GlesRenderer,width:i32,height:i32,
+    mut check:impl FnMut(i32,&[u8])->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
     use smithay::backend::renderer::gles::ffi;
     if !(1..=16384).contains(&width)||!(1..=16384).contains(&height){
-        return Err("blackout proof dimensions out of bounds".into());
+        return Err("private RGBA proof dimensions out of bounds".into());
     }
     renderer.with_context(|gl|->Result<(),String>{
         let mut fbo=0;let mut pack=0;let mut read=0;
@@ -1415,7 +1462,7 @@ fn verify_blackout_pixels(renderer:&mut GlesRenderer,width:i32,height:i32,black:
         unsafe{
             gl.GetIntegerv(ffi::READ_FRAMEBUFFER_BINDING,&mut fbo);
             if fbo==0||gl.CheckFramebufferStatus(ffi::READ_FRAMEBUFFER)!=ffi::FRAMEBUFFER_COMPLETE{
-                return Err("blackout proof has no complete bound framebuffer".into());
+                return Err("private RGBA proof has no complete bound framebuffer".into());
             }
             gl.GetIntegerv(ffi::PIXEL_PACK_BUFFER_BINDING,&mut pack);
             gl.GetIntegerv(ffi::READ_BUFFER,&mut read);
@@ -1441,16 +1488,10 @@ fn verify_blackout_pixels(renderer:&mut GlesRenderer,width:i32,height:i32,black:
                 unsafe{
                     gl.ReadPixels(0,y,width,rows,ffi::RGBA,ffi::UNSIGNED_BYTE,bytes.as_mut_ptr().cast());
                     let error=gl.GetError();
-                    if error!=ffi::NO_ERROR{return Err(format!("blackout readback GL error {error:#x}"));}
+                    if error!=ffi::NO_ERROR{return Err(format!("private RGBA readback GL error {error:#x}"));}
                 }
-                if !bytes[..used].chunks_exact(4).all(|p|{
-                    p[3]==255&&if black{p[..3]==[0,0,0]}else{
-                        // Both initial fixture colors have distinct nonzero
-                        // components; verify all pixels were actually painted.
-                        p[0]>0&&p[1]>0&&p[2]>0
-                    }
-                }){
-                    return Err(format!("blackout proof pixel mismatch at strip y={y} black={black}"));
+                for (line,row) in bytes[..used].chunks_exact(width as usize*4).enumerate(){
+                    check(y+line as i32,row)?;
                 }
             }
             Ok(())

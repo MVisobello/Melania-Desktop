@@ -91,6 +91,10 @@ impl PromptPaint {
         Some(plan)
     }
 
+    pub(crate) fn size(&self) -> (i32,i32) {
+        (self.width,self.height)
+    }
+
     pub(crate) fn solids(&self) -> &[Solid] {
         &self.solids
     }
@@ -198,6 +202,7 @@ mod tests {
                 for language in LANGS {
                     for state in STATES {
                         let p = PromptPaint::new(size, true, scale, language, state).unwrap();
+                        assert_eq!(p.size(), size);
                         let panel = p.solids()[0];
                         assert!((size.0 - 2 * panel.x - panel.width).abs() <= 1);
                         assert!((size.1 - 2 * panel.y - panel.height).abs() <= 1);
