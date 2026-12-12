@@ -2122,6 +2122,7 @@ run_live_lock_hold_probe() (
   kill -0 "$client_pid" || fatal 'live_lock_original_apps_not_alive_after_hold'
   if [[ "$graphical" == yes ]]; then
     live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_FRONTS=true$'
+    live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME=[1-9][0-9]*$'
     report 'MELANIA_QEMU_LIVE_LOCK_GRAPHICAL_READY=true'
   else
     report 'MELANIA_QEMU_LIVE_LOCK_OPAQUE_READY=true'

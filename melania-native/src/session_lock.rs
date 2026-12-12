@@ -155,6 +155,7 @@ pub struct QemuLockReviewRequest {
     pub(crate) verified: std::sync::mpsc::SyncSender<VerifiedQemuLock>,
     pub(crate) restore: std::sync::mpsc::Receiver<QemuDesktopRestoreRequest>,
     pub(crate) graphical: std::sync::mpsc::Receiver<QemuPromptPermit>,
+    pub(crate) prompt_presented: std::sync::mpsc::SyncSender<QemuPromptPresented>,
 }
 
 pub struct QemuLockReviewReply {
@@ -163,12 +164,27 @@ pub struct QemuLockReviewReply {
     verified: std::sync::mpsc::Receiver<VerifiedQemuLock>,
     restore: std::sync::mpsc::SyncSender<QemuDesktopRestoreRequest>,
     graphical: std::sync::mpsc::SyncSender<QemuPromptPermit>,
+    prompt_presented: std::sync::mpsc::Receiver<QemuPromptPresented>,
 }
 
 /// Internal publication permit, not a credential or restore receipt.
 pub(crate) struct QemuPromptPermit {
     pub(crate) lease: PresentationToken,
     pub(crate) topology: NonZeroU64,
+}
+
+/// Renderer-to-bridge evidence. This identifies a presented prompt;
+/// it is deliberately not a receipt for password verification.
+pub struct QemuPromptPresented {
+    pub(crate) lease: PresentationToken,
+    pub(crate) topology: MultiOutputScanoutEpoch,
+    pub(crate) frame: NonZeroU64,
+    pub(crate) primary: u32,
+    pub(crate) outputs: Vec<u32>,
+}
+
+impl QemuPromptPresented {
+    pub fn frame(&self)->NonZeroU64 {self.frame}
 }
 
 pub(crate) struct BridgeCheckedLock(OrdinaryLockPresentation);
@@ -247,8 +263,9 @@ impl QemuLockReviewRequest {
         let (verified,verified_rx)=std::sync::mpsc::sync_channel(1);
         let (restore,restore_rx)=std::sync::mpsc::sync_channel(1);
         let (graphical,graphical_rx)=std::sync::mpsc::sync_channel(1);
-        Ok((Self{intent,proof,reviewed:reviewed_rx,verified,restore:restore_rx,graphical:graphical_rx},
-            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx,restore,graphical}))
+        let (prompt_presented,prompt_rx)=std::sync::mpsc::sync_channel(1);
+        Ok((Self{intent,proof,reviewed:reviewed_rx,verified,restore:restore_rx,graphical:graphical_rx,prompt_presented},
+            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx,restore,graphical,prompt_presented:prompt_rx}))
     }
 }
 
@@ -258,6 +275,28 @@ impl QemuLockReviewReply {
     pub fn request_qemu_prompt(&self, locked:&QemuLockedSession)->Result<(),&'static str>{
         self.graphical.try_send(QemuPromptPermit{lease:locked.lease,topology:locked.scope.topology})
             .map_err(|_|"graphical diagnostic renderer abandoned the protected repaint")
+    }
+
+    /// Reconcile the renderer's private evidence with the bridge's still
+    /// active local lock. No input or authentication authority is granted.
+    pub fn poll_qemu_prompt(
+        &self,locked:&QemuLockedSession,lock:&SessionLock,
+        presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<Option<QemuPromptPresented>,&'static str>{
+        use std::sync::mpsc::TryRecvError;
+        let receipt=match self.prompt_presented.try_recv(){
+            Ok(receipt)=>receipt,
+            Err(TryRecvError::Empty)=>return Ok(None),
+            Err(TryRecvError::Disconnected)=>return Err("protected prompt renderer lost before publication"),
+        };
+        if !presentation.accepts(locked.lease,seat_active) ||
+            !lock.current_auth_target(locked.scope,&locked.outputs) ||
+            receipt.lease!=locked.lease || receipt.topology.generation()!=locked.scope.topology ||
+            !receipt.outputs.contains(&receipt.primary) || receipt.outputs.len()!=locked.outputs.len() ||
+            !locked.outputs.iter().all(|id|receipt.outputs.iter().filter(|other|*other==id).count()==1) {
+            return Err("protected prompt receipt did not match the live lock scope");
+        }
+        Ok(Some(receipt))
     }
 
     /// Only the authenticated session coordinator may arm this path.

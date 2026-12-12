@@ -9059,6 +9059,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let live_lock_signal=Arc::new(AtomicBool::new(false));
     let mut live_lock_reply:Option<(melania_native::session_lock::QemuLockReviewReply,bool)>=None;
     let mut published_live_lock=None;
+    let mut qemu_prompt_seen=false;
+    let qemu_graphical_hold=std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU");
     let live_auth_signal=Arc::new(AtomicBool::new(false));
     let mut live_auth_pipes=qemu_live_lock_credential_pipes()?;
     let mut live_auth_pending=false;
@@ -10482,12 +10485,19 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         if let Some(locked)=newly_published_lock {
             let (reply,_)=live_lock_reply.take().ok_or("lost live lock exchange")?;
-            if std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL").as_deref()==Ok("YES_DISPOSABLE_QEMU"){
-                reply.request_qemu_prompt(&locked)?;
-            }
+            if qemu_graphical_hold {reply.request_qemu_prompt(&locked)?;}
             published_live_lock=Some((locked,reply));
             // No Wayland locker global or external authentication API.
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true");
+        }
+        if qemu_graphical_hold && !qemu_prompt_seen {
+            if let Some((locked,reply))=published_live_lock.as_ref() {
+                if let Some(receipt)=reply.poll_qemu_prompt(locked,&state.lock_input,
+                    &state.native_presentation_guard,state.lifecycle.seat_active())? {
+                    qemu_prompt_seen=true;
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME={}",receipt.frame());
+                }
+            }
         }
         if let Some(floor)=live_denied_key_floor {
             if state.lock_input.input_blocked() && state.blocked_keys.saturating_sub(floor)==2 &&
