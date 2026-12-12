@@ -152,14 +152,20 @@ pub struct QemuLockReviewRequest {
     pub(crate) intent: OrdinaryLockIntent,
     pub(crate) proof: std::sync::mpsc::SyncSender<OrdinaryLockPresentation>,
     pub(crate) reviewed: std::sync::mpsc::Receiver<BridgeCheckedLock>,
+    pub(crate) verified: std::sync::mpsc::SyncSender<VerifiedQemuLock>,
 }
 
 pub struct QemuLockReviewReply {
     proof: std::sync::mpsc::Receiver<OrdinaryLockPresentation>,
     reviewed: std::sync::mpsc::SyncSender<BridgeCheckedLock>,
+    verified: std::sync::mpsc::Receiver<VerifiedQemuLock>,
 }
 
 pub(crate) struct BridgeCheckedLock(OrdinaryLockPresentation);
+
+/// A one-use receipt produced only after the render owner rechecks its
+/// live fronts. It can publish the internal QEMU lock state, never unlock.
+pub(crate) struct VerifiedQemuLock(OrdinaryLockIntent);
 
 impl QemuLockReviewRequest {
     pub fn capture(
@@ -168,8 +174,9 @@ impl QemuLockReviewRequest {
         let intent=OrdinaryLockIntent::capture(lock,presentation,seat_active)?;
         let (proof,proof_rx)=std::sync::mpsc::sync_channel(1);
         let (reviewed,reviewed_rx)=std::sync::mpsc::sync_channel(1);
-        Ok((Self{intent,proof,reviewed:reviewed_rx},
-            QemuLockReviewReply{proof:proof_rx,reviewed}))
+        let (verified,verified_rx)=std::sync::mpsc::sync_channel(1);
+        Ok((Self{intent,proof,reviewed:reviewed_rx,verified},
+            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx}))
     }
 }
 
@@ -192,6 +199,24 @@ impl QemuLockReviewReply {
             .map_err(|_|"live lock renderer abandoned bridge review")?;
         Ok(true)
     }
+
+    /// The bridge rechecks its own authority at publication, not just
+    /// when it originally reviewed the renderer's proof.
+    pub fn publish_if_ready(
+        &self, lock:&mut SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    ) -> Result<bool, &'static str> {
+        use std::sync::mpsc::TryRecvError;
+        let VerifiedQemuLock(intent)=match self.verified.try_recv() {
+            Ok(verified)=>verified,
+            Err(TryRecvError::Empty)=>return Ok(false),
+            Err(TryRecvError::Disconnected)=>return Err("live lock renderer abandoned publication"),
+        };
+        if !lock.input_blocked() || !intent.is_current(lock,presentation,seat_active) {
+            return Err("live lock publication lost its pending request or seat");
+        }
+        lock.set(LockPhase::Locked);
+        Ok(true)
+    }
 }
 
 impl BridgeCheckedLock {
@@ -200,7 +225,7 @@ impl BridgeCheckedLock {
     pub(crate) fn verify_live<C: drm::control::Device>(
         self, generation:NonZeroU64, lease:PresentationToken,
         dispatcher:&mut NativeMultiOutputFlips<'_,C>,
-    ) -> Result<(), String> {
+    ) -> Result<VerifiedQemuLock, String> {
         let proof=self.0;
         if !proof.intent.matches_worker_lease(lease) ||
             proof.receipts.iter().any(|receipt|receipt.generation!=generation.get()) {
@@ -210,7 +235,8 @@ impl BridgeCheckedLock {
         if epoch!=proof.topology {
             return Err("reviewed lock proof has a different display epoch".into());
         }
-        check_current_protected_fronts(&proof.receipts,&fronts).map_err(str::to_owned)
+        check_current_protected_fronts(&proof.receipts,&fronts).map_err(str::to_owned)?;
+        Ok(VerifiedQemuLock(proof.intent))
     }
 }
 
@@ -669,6 +695,33 @@ mod tests {
         assert!(!intent.is_current(&lock,&other_seat,true));
         lock.revoke_on_output_change();
         assert!(!intent.is_current(&lock,&seat,true));
+    }
+
+    #[test]
+    fn diagnostic_publication_requires_a_current_receipt_and_keeps_input_blocked() {
+        for (rekey, active) in [(false,true),(true,true),(false,false)] {
+            let mut lock=SessionLock::default();
+            let mut seat=NativePresentationGuard::default();
+            seat.arm_initial(true).unwrap();
+            assert!(lock.request_lock());
+            let (request,reply)=QemuLockReviewRequest::capture(&lock,&seat,true).unwrap();
+            assert_eq!(reply.publish_if_ready(&mut lock,&seat,true),Ok(false));
+            // Exercise the receiving end only; actual construction from
+            // live fronts is covered by the QEMU integration fixture.
+            let QemuLockReviewRequest{intent,verified,..}=request;
+            assert!(verified.try_send(VerifiedQemuLock(intent)).is_ok());
+            if rekey { lock.revoke_on_output_change(); }
+            let published=reply.publish_if_ready(&mut lock,&seat,active);
+            if !rekey && active {
+                assert_eq!(published,Ok(true));
+                assert_eq!(lock.phase(),LockPhase::Locked);
+            } else {
+                assert!(published.is_err());
+                assert_eq!(lock.phase(),LockPhase::LockRequested);
+            }
+            assert!(lock.input_blocked());
+            assert_eq!(reply.publish_if_ready(&mut lock,&seat,active),Ok(false));
+        }
     }
 
     #[test]

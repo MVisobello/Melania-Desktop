@@ -2087,6 +2087,7 @@ run_live_lock_hold_probe() (
   [[ "$(timeout 35 head -c 1 <&"$phase")" == L ]] || fatal 'live_lock_host_did_not_capture_desktop'
   kill -USR1 "$server_pid"
   live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true$'
+  live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true$'
   kill -0 "$client_pid" || fatal 'live_lock_original_apps_not_alive_after_hold'
   report 'MELANIA_QEMU_LIVE_LOCK_OPAQUE_READY=true'
   [[ "$(timeout 35 head -c 1 <&"$phase")" == Q ]] || fatal 'live_lock_host_did_not_capture_opaque_heads'
@@ -2099,6 +2100,7 @@ run_live_lock_hold_probe() (
   grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_ISOLATED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_REQUEST_RECHECKED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_CURRENT_FRONTS_RECHECKED=true' "$dir/server.log" &&
+    grep -Fqx 'MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_NATIVE_SECONDARY_VIRTUAL_CRTC_DISABLED=true' "$dir/server.log" &&
     grep -Fqx 'MELANIA_QEMU_LIVE_LOCK_CLIENT_SERVER_CLOSED=true' "$dir/client.log" &&
     [[ "$(cat "$second/enabled")" == disabled ]] || fatal 'live_lock_missing_input_or_console_evidence'

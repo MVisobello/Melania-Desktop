@@ -2324,7 +2324,7 @@ fn run_active_multi_shm(
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
                 ReadEvent::Control(LiveBoundary::Protect(request))=>{
-                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed}=request;
+                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified}=request;
                     if !eligible || !intent.matches_worker_lease(mode_lane.0) {
                         return Err("live lock hold requires a confirmed desktop and its existing lease".into());
                     }
@@ -2367,9 +2367,11 @@ fn run_active_multi_shm(
                         }
                     };
                     guard()?;
-                    accepted.verify_live(generation,mode_lane.0,&mut flips)?;
+                    let receipt=accepted.verify_live(generation,mode_lane.0,&mut flips)?;
                     guard()?;
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_CURRENT_FRONTS_RECHECKED=true");
+                    verified.try_send(receipt)
+                        .map_err(|_|"isolated bridge abandoned verified lock publication")?;
                     // Diagnostic hold only. This is no Wayland lock ACK and
                     // does not authorize authentication or ordinary paint.
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true");

@@ -8963,7 +8963,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     // VM + dedicated VT guard in main.rs/receiver.
     let prepare_vt=Arc::new(AtomicBool::new(false));
     let live_lock_signal=Arc::new(AtomicBool::new(false));
-    let mut live_lock_reply:Option<melania_native::session_lock::QemuLockReviewReply>=None;
+    let mut live_lock_reply:Option<(melania_native::session_lock::QemuLockReviewReply,bool)>=None;
     if prepared_vt_enabled {
         let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
         let persistent_gpu=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND");
@@ -10358,15 +10358,26 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             // worker's first admission poll would invalidate this lane.
             state.live_lock_hold.as_ref().expect("checked hold sender").try_send(request)
                 .map_err(|_|"isolated live lock renderer did not receive request")?;
-            live_lock_reply=Some(reply);
+            live_lock_reply=Some((reply,false));
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_ISOLATED=true");
         }
-        if let Some(reply)=live_lock_reply.as_ref() {
-            if reply.review_if_ready(&state.lock_input,&state.native_presentation_guard,
+        let mut published_live_lock=false;
+        if let Some((reply,reviewed))=live_lock_reply.as_mut() {
+            if !*reviewed && reply.review_if_ready(&state.lock_input,&state.native_presentation_guard,
                 state.lifecycle.seat_active())? {
-                live_lock_reply=None;
+                *reviewed=true;
                 println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_REQUEST_RECHECKED=true");
             }
+            if *reviewed {
+                published_live_lock=reply.publish_if_ready(&mut state.lock_input,
+                    &state.native_presentation_guard,state.lifecycle.seat_active())?;
+            }
+        }
+        if published_live_lock {
+            live_lock_reply=None;
+            // This internal diagnostic state does not signal a Wayland
+            // locker and does not start reauthentication.
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true");
         }
         display.flush_clients()?;
         if state.continuous_kms_mode && !persistent_kms &&
