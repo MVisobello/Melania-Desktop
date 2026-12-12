@@ -19,8 +19,9 @@ class LockWire(unittest.TestCase):
         self.assertIn('MELANIA_NATIVE_LOCK_WIRE_UNTRUSTED_HIDDEN=true',CLIENT)
     def test_pending_surface_configured_without_locked_event(self):
         handler=BRIDGE.split('impl SessionLockHandler for BridgeState',1)[1].split('delegate_session_lock!',1)[0]
-        self.assertIn('self.lock_input.request_lock()',handler)
-        self.assertIn('revoke_wayland_input_for_lost_seat(self)',handler)
+        self.assertLess(handler.index('begin_lock_input_isolation(self)'),
+                        handler.index('self.lock_wire_pending=Some(confirmation);'))
+        self.assertNotIn('revoke_wayland_input_for_lost_seat(self)',handler)
         self.assertIn('owner.id()==client.id()',handler)
         self.assertIn('self.output.owns(&output)',handler)
         self.assertIn('surface.with_pending_state',handler)

@@ -22,8 +22,14 @@ class LockInputIsolation(unittest.TestCase):
         self.assertIn("!self.lock_input.input_blocked()",BRIDGE)
     def test_positive_baseline_then_real_focus_revocation(self):
         self.assertIn("state.delivered_keys>=2 && state.delivered_buttons>=2",BRIDGE)
-        self.assertIn("state.lock_input.request_lock()",BRIDGE)
-        self.assertIn("revoke_wayland_input_for_lost_seat(&mut state)",BRIDGE)
+        probe=BRIDGE.split("if state.lock_input_probe{\n            if !state.lock_input.input_blocked()",1)[1].split("\n        }",1)[0]
+        self.assertLess(probe.index("state.delivered_keys>=2 && state.delivered_buttons>=2"),
+                        probe.index("begin_lock_input_isolation(&mut state)"))
+        handoff=BRIDGE.split("fn begin_lock_input_isolation(",1)[1].split("\n}",1)[0]
+        self.assertLess(handoff.index("state.session_reauth.begin_lock(&mut state.lock_input)"),
+                        handoff.index("revoke_wayland_client_input(state);"))
+        self.assertNotIn("revoke_wayland_input_for_lost_seat",handoff)
+        self.assertNotIn("invalidate_for_seat_loss",handoff)
         self.assertIn("s.focused_keyboard || s.focused_pointer || s.key_events!=2 || s.button_events!=2",CLIENT)
         self.assertIn("wl_surface_commit(attempt);wl_surface_commit(s.surface);",CLIENT)
         self.assertIn("CLOCK_MONOTONIC",CLIENT)

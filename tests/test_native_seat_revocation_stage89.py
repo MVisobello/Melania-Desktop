@@ -49,8 +49,10 @@ class NativeSeatRevocation(unittest.TestCase):
         bridge=(ROOT/"melania-native/src/wayland_bridge.rs").read_text()
         self.assertIn("clear_data_device_selection",bridge)
         self.assertIn("clear_primary_selection",bridge)
-        revoke=bridge.split("fn revoke_wayland_input_for_lost_seat(",1)[1].split(
-            "fn ",1)[0]
+        lost_seat=bridge.split("fn revoke_wayland_input_for_lost_seat(",1)[1].split("\n}",1)[0]
+        self.assertLess(lost_seat.index("invalidate_for_seat_loss("),
+                        lost_seat.index("revoke_wayland_client_input(state);"))
+        revoke=bridge.split("fn revoke_wayland_client_input(",1)[1].split("\n}",1)[0]
         # A stale focus offer must be removed BEFORE its source is cancelled,
         # for both wl_data_device and primary-selection managers.
         markers=(
