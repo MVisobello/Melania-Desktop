@@ -11,12 +11,40 @@ use crate::{
 };
 use std::{io, num::NonZeroU64};
 
-/// Rendering-side transaction for a lock requested on a running desktop.
-/// It pins one pending lock revision, one live seat lease, and the complete
-/// active topology. It does not report Locked or change input admission.
-pub(crate) struct OrdinaryLockFrame {
+/// Internal handoff from the session's input owner to its renderer. Capture
+/// only after ordinary input has been isolated for this pending revision.
+/// This is not a presentation receipt and cannot acknowledge the lock.
+pub(crate) struct OrdinaryLockIntent {
     revision: u64,
     lease: PresentationToken,
+}
+
+impl OrdinaryLockIntent {
+    pub(crate) fn capture(
+        lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
+    ) -> Result<Self, &'static str> {
+        if lock.phase() != LockPhase::LockRequested {
+            return Err("ordinary lock frame requires a pending lock");
+        }
+        let lease = presentation.ticket(seat_active).ok_or("no current presentation lease")?;
+        if lease.normal_generation().is_none() {
+            return Err("ordinary lock frame requires a normal presentation lease");
+        }
+        Ok(Self { revision: lock.revision(), lease })
+    }
+
+    fn is_current(
+        &self, lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
+    ) -> bool {
+        lock.phase() == LockPhase::LockRequested && lock.revision() == self.revision
+            && presentation.accepts(self.lease, seat_active)
+    }
+}
+
+/// A rendering transaction pins the handoff and the complete active kernel
+/// topology. It does not report Locked or change input admission.
+pub(crate) struct OrdinaryLockFrame {
+    intent: OrdinaryLockIntent,
     topology: MultiOutputScanoutEpoch,
     scanouts: ProtectedScanoutSet,
     rejected: bool,
@@ -26,29 +54,21 @@ impl OrdinaryLockFrame {
     /// The caller is the compositor, not a Wayland client. The routes must
     /// be the complete observed kernel topology, not a list of lock surfaces.
     pub(crate) fn begin<C: drm::control::Device>(
-        lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
-        frame: NonZeroU64, dispatcher: &mut NativeMultiOutputFlips<'_, C>,
+        intent: OrdinaryLockIntent, frame: NonZeroU64,
+        dispatcher: &mut NativeMultiOutputFlips<'_, C>,
     ) -> Result<Self, String> {
         let (topology, fronts) = dispatcher.checked_current_fronts()?;
         let routes = fronts.into_iter().map(|(connector, crtc, _)| (connector, crtc))
             .collect::<Vec<_>>();
-        Self::begin_on_routes(lock, presentation, seat_active, topology, frame, &routes)
-            .map_err(str::to_owned)
+        Self::begin_on_routes(intent, topology, frame, &routes).map_err(str::to_owned)
     }
 
     fn begin_on_routes(
-        lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
-        topology: MultiOutputScanoutEpoch, frame: NonZeroU64, routes: &[(u32, u32)],
+        intent: OrdinaryLockIntent, topology: MultiOutputScanoutEpoch, frame: NonZeroU64,
+        routes: &[(u32, u32)],
     ) -> Result<Self, &'static str> {
-        if lock.phase() != LockPhase::LockRequested {
-            return Err("ordinary lock frame requires a pending lock");
-        }
-        let lease = presentation.ticket(seat_active).ok_or("no current presentation lease")?;
-        if lease.normal_generation().is_none() {
-            return Err("ordinary lock frame requires a normal presentation lease");
-        }
         Ok(Self {
-            revision: lock.revision(), lease, topology,
+            intent, topology,
             scanouts: ProtectedScanoutSet::new(frame.get(), routes.iter().copied())?,
             rejected: false,
         })
@@ -87,8 +107,8 @@ impl OrdinaryLockFrame {
         self, lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
         topology: MultiOutputScanoutEpoch, live_fronts: &[(u32, u32, u32)],
     ) -> Result<(), &'static str> {
-        if self.rejected || lock.phase() != LockPhase::LockRequested || lock.revision() != self.revision
-            || self.topology != topology || !presentation.accepts(self.lease, seat_active) {
+        if self.rejected || self.topology != topology
+            || !self.intent.is_current(lock, presentation, seat_active) {
             return Err("ordinary lock rendering context changed");
         }
         let receipts = self.scanouts.finish()?;
@@ -458,7 +478,8 @@ mod tests {
 
     fn filled_lock_frame(lock: &SessionLock, seat: &NativePresentationGuard) -> OrdinaryLockFrame {
         let topology=MultiOutputScanoutEpoch::allocate().unwrap();
-        let mut frame=OrdinaryLockFrame::begin_on_routes(lock,seat,true,topology,
+        let intent=OrdinaryLockIntent::capture(lock,seat,true).unwrap();
+        let mut frame=OrdinaryLockFrame::begin_on_routes(intent,topology,
             NonZeroU64::MIN,&[(1,11),(2,12)]).unwrap();
         frame.stage(1,11,101).unwrap();
         frame.stage(2,12,102).unwrap();
@@ -511,6 +532,24 @@ mod tests {
         let frame=filled_lock_frame(&lock,&seat);
         seat.revoke();
         assert!(finish_current(frame,&lock,&seat,false,&current).is_err());
+    }
+
+    #[test]
+    fn ordinary_render_handoff_needs_a_pending_lock_and_its_original_active_seat() {
+        let mut lock=SessionLock::default();
+        let mut seat=NativePresentationGuard::default();
+        seat.arm_initial(true).unwrap();
+        assert!(OrdinaryLockIntent::capture(&lock,&seat,true).is_err());
+        assert!(SessionReauth::default().begin_lock(&mut lock));
+        assert!(OrdinaryLockIntent::capture(&lock,&seat,false).is_err());
+
+        let intent=OrdinaryLockIntent::capture(&lock,&seat,true).unwrap();
+        let mut other_seat=NativePresentationGuard::default();
+        other_seat.arm_initial(true).unwrap();
+        assert!(intent.is_current(&lock,&seat,true));
+        assert!(!intent.is_current(&lock,&other_seat,true));
+        lock.revoke_on_output_change();
+        assert!(!intent.is_current(&lock,&seat,true));
     }
 
     #[test]
