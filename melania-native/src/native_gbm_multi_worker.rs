@@ -1992,10 +1992,30 @@ fn run_active_multi_shm(
         let mut scene=RecoverableLogicalScene::default();
         let mut textures=PreviewTextureCache::empty();
         let pre_sleep_source=std::cell::RefCell::new(None::<smithay::backend::allocator::dmabuf::Dmabuf>);
-        let mut draw=|candidate:&RecoverableLogicalScene,
-            projection:crate::output_scale::ScanoutProjection,fb,oracle:Option<(u64,u64)>,black_boot:bool,
-            retained_samples:bool|->Result<(),String>{
+        enum RenderPass<'a> {
+            Desktop(&'a RecoverableLogicalScene, Option<(u64, u64)>, bool),
+            ProtectedOpaque,
+        }
+        let mut draw=|pass:RenderPass<'_>,projection:crate::output_scale::ScanoutProjection,fb|
+            ->Result<(),String>{
             let output=projection.native_head();
+            let size=(output.physical_width as i32,output.physical_height as i32);
+            let (candidate,oracle,retained_samples)=match pass {
+                RenderPass::Desktop(candidate,oracle,retained_samples)=>(candidate,oracle,retained_samples),
+                RenderPass::ProtectedOpaque=>return (||->Result<(),Box<dyn Error>>{
+                    // No scene or client buffer is provided to a protected pass.
+                    let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
+                    let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
+                        .ok_or("unknown multihead blackout buffer")?;
+                    draw_verified_blackout(renderer,buffer,size)?;
+                    // Once the callback succeeds, the dispatcher can queue
+                    // this buffer. Keep protected and desktop frames on the
+                    // same ownership-checked console restoration path.
+                    rollback.iter_mut().find(|item|item.owned_fbs.contains(&fb))
+                        .ok_or("missing multihead blackout rollback owner")?.submitted=true;
+                    Ok(())
+                })().map_err(|error|error.to_string()),
+            };
             loop {
             let result=(||->Result<(),Box<dyn Error>>{
                 if egl_retry_probe && !injected_egl && oracle.is_some_and(|(sequence,_)|sequence==3) {
@@ -2008,24 +2028,6 @@ fn run_active_multi_shm(
                         MakeCurrentError::from(EGLError::ContextLost)).into());
                 }
                 let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
-                let size=(output.physical_width as i32,output.physical_height as i32);
-                if black_boot {
-                    // This proof must not warm an app texture or sample a
-                    // client buffer, even if an unexpected scene is supplied.
-                    if oracle.is_some() || retained_samples || pre_sleep_source.borrow().is_some()
-                        || candidate.windows().iter().any(|window|window.visible) {
-                        return Err("isolated black boot must not access client pixels".into());
-                    }
-                    let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
-                        .ok_or("unknown multihead blackout buffer")?;
-                    draw_verified_blackout(renderer,buffer,size)?;
-                    // Once the callback succeeds, the dispatcher can queue
-                    // this buffer. Keep protected and desktop frames on the
-                    // same ownership-checked console restoration path.
-                    rollback.iter_mut().find(|item|item.owned_fbs.contains(&fb))
-                        .ok_or("missing multihead blackout rollback owner")?.submitted=true;
-                    return Ok(());
-                }
                 textures.synchronize(candidate,|window|{
                     let image=window.pixels();
                     Ok::<_,Box<dyn Error>>(renderer.import_memory(&image.data,window.format(),
@@ -2168,7 +2170,15 @@ fn run_active_multi_shm(
         };
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
-            draw(&scene,out,fb,None,black_boot_probe,false)?;
+            let pass=if black_boot_probe {
+                if pre_sleep_source.borrow().is_some() || scene.windows().iter().any(|window|window.visible) {
+                    return Err("isolated black boot must not access client pixels".into());
+                }
+                RenderPass::ProtectedOpaque
+            } else {
+                RenderPass::Desktop(&scene,None,false)
+            };
+            draw(pass,out,fb)?;
             if let Some((_,proof))=black_fronts.as_mut() {
                 let connector=out.native_head().id;
                 let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
@@ -2367,7 +2377,7 @@ fn run_active_multi_shm(
                             failing=Some(id);
                             return Err(INJECTED.to_owned());
                         }
-                        draw(&scene,out,fb,None,false,false)?;
+                        draw(RenderPass::Desktop(&scene,None,false),out,fb)?;
                         first=Some(id);
                         Ok(())
                     });
@@ -2415,7 +2425,7 @@ fn run_active_multi_shm(
                         if flips.render_projected_dirty_outputs(identity.generation,Duration::from_secs(3),|mapping,fb,_|{
                             if mapping.native_head().id!=head {return Err("unexpected left DMA-BUF damage".into());}
                             guard()?;
-                            draw(&scene,mapping,fb,None,false,false)
+                            draw(RenderPass::Desktop(&scene,None,false),mapping,fb)
                         })?!=1 {return Err("pre-S3 DMA-BUF must queue exactly one right flip".into());}
                         let receipt=loop {
                             guard()?;
@@ -2505,7 +2515,7 @@ fn run_active_multi_shm(
                 let oracle=(proof_pixels && !x11_identity && (1..=12).contains(&identity.sequence))
                     .then_some((identity.sequence,job.1));
                 presenter.submit_projected(&mut flips,&scene,job,placement,Duration::from_secs(3),
-                    &mut guard,|candidate,out,fb,_|draw(candidate,out,fb,oracle,false,false))?;
+                    &mut guard,|candidate,out,fb,_|draw(RenderPass::Desktop(candidate,oracle,false),out,fb))?;
                 egl_retry_head.set(None);
                 loop {
                     guard()?;
@@ -2531,11 +2541,11 @@ fn run_active_multi_shm(
                     preview_roundtrip.then_some(PreviewInput{stream:&mut stream,gpu:&gpu,presented:identity,admitted,rearm_after_keep}),
                     &mode_lane,half,Some(&mut |stage,loss,check|repaint_preview_survivor(
                         &card,stage,loss,&swapchains,check,|scene,mapping,fb|
-                            draw(scene,mapping,fb,None,false,true))),continue_survivor,shifted.as_ref(),&mut guard)?;
+                            draw(RenderPass::Desktop(scene,None,true),mapping,fb))),continue_survivor,shifted.as_ref(),&mut guard)?;
                 if let LivePreviewEnd::Withdrawn(mut survivor)=expired {
                     flips.revoke();
                     let work=survivor.continue_original_pair(&card,&mut stream,&gpu,&mode_lane,&mut guard,
-                        |scene,projection,fb,identity,slot|draw(scene,projection,fb,Some((identity.sequence,slot)),false,false));
+                        |scene,projection,fb,identity,slot|draw(RenderPass::Desktop(scene,Some((identity.sequence,slot)),false),projection,fb));
                     withdrawn_session=Some(survivor);
                     return work;
                 }
@@ -2558,7 +2568,7 @@ fn run_active_multi_shm(
                     for route in &topology.active {flips.invalidate_output(route.connector);}
                     if flips.render_projected_dirty_outputs(expired.last.generation,Duration::from_secs(3),|out,fb,_|{
                         guard()?;
-                        draw(&scene,out,fb,None,false,false)?;
+                        draw(RenderPass::Desktop(&scene,None,false),out,fb)?;
                         guard()
                     })?!=2 {return Err("both heads did not queue the restored client scene".into());}
                     let mut restored_heads=std::collections::BTreeSet::new();
