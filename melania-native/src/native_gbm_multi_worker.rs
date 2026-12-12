@@ -1850,12 +1850,6 @@ fn run_active_multi_shm(
     let display=unsafe {EGLDisplay::new(gbm)}?;
     let context=EGLContext::new(&display)?;
     let mut renderer=unsafe {GlesRenderer::new(context)}?;
-    if proof_pixels {
-        guard()?;
-        let mut spare=allocator.create_buffer(96,60,Fourcc::Argb8888,&[Modifier::Linear])?;
-        verify_qemu_oriented_spare(&mut renderer,&mut spare)?;
-        guard()?;
-    }
     let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     crate::native_output_topology::verify_unchanged_scanout_epoch(&topology,&timings,&current,&current_timings)?;
     let targets=topology.active.iter().zip(&swapchains).map(|(route,(_,ids))|
@@ -2298,6 +2292,18 @@ fn run_active_multi_shm(
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
+        // The unbound rotation buffer contributes no evidence to the live
+        // KMS receipt. Keep the same fail-closed readback before the first
+        // client frame, without putting its GPU waits on the boot deadline.
+        if proof_pixels {
+            guard()?;
+            let mut spare=allocator.create_buffer(96,60,Fourcc::Argb8888,&[Modifier::Linear])?;
+            verify_qemu_oriented_spare(&mut renderer,&mut spare)?;
+            guard()?;
+            if let Some(clock)=startup_clock {
+                println!("MELANIA_NATIVE_QEMU_STARTUP_ROTATION_ORACLE_READY_MS={}",clock.elapsed().as_millis());
+            }
+        }
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
         let mut live_lock_completed=false;
