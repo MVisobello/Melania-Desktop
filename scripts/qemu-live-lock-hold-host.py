@@ -89,12 +89,49 @@ def press_key(qmp, name):
                   "key": {"type": "qcode", "data": name}}})
 
 
+def verify_graphical_primary(size, pixels):
+    """Independent host mask for the upright 1280x800 / 100% fixture."""
+    if size != (1280, 800):
+        raise RuntimeError("graphical hold has wrong primary extent")
+    panel, field, blue, white = (bytes(x) for x in
+        ((24, 31, 44), (10, 15, 24), (138, 187, 255), (249, 250, 252)))
+    ink = [0, 0, 0]
+    for y in range(800):
+        row = pixels[(y * 1280) * 3:((y + 1) * 1280) * 3]
+        if not 338 <= y < 462:
+            if any(row):
+                raise RuntimeError(f"graphical hold exposed pixels outside the card at row {y}")
+            continue
+        if any(row[:494 * 3]) or any(row[786 * 3:]):
+            raise RuntimeError(f"graphical hold exposed pixels beside the card at row {y}")
+        for x in range(494, 786):
+            rgb = row[x * 3:x * 3 + 3]
+            if 518 <= x < 762 and 386 <= y < 422:
+                base = field if 520 <= x < 760 and 388 <= y < 420 else blue
+            else:
+                base = panel
+            if rgb == base:
+                continue
+            if rgb == white and 518 <= x < 722 and 358 <= y < 372:
+                ink[0] += 1
+            elif rgb == white and 530 <= x < 626 and 398 <= y < 412:
+                ink[1] += 1
+            elif rgb == blue and 518 <= x < 746 and 434 <= y < 448:
+                ink[2] += 1
+            else:
+                raise RuntimeError(f"unexpected graphical pixel at {x},{y}")
+    if not all(amount >= 50 for amount in ink):
+        raise RuntimeError("graphical hold title, field, or status missing")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("serial", "qmp", "phase", "report"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--timeout", type=int, required=True)
-    parser.add_argument("--authenticate", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--authenticate", action="store_true")
+    mode.add_argument("--graphical", action="store_true")
     args = parser.parse_args()
     deadline = time.monotonic() + args.timeout
     wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true", deadline)
@@ -116,12 +153,17 @@ def main():
             print("MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_QMP_ACK=true", flush=True)
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true", deadline)
         phase.sendall(b"L")
-        wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_OPAQUE_READY=true", deadline)
+        label = "GRAPHICAL" if args.graphical else "OPAQUE"
+        wait_marker(args.serial, f"MELANIA_QEMU_LIVE_LOCK_{label}_READY=true", deadline)
         for sample in range(2):
             for head in range(2):
-                size, pixels = dump(args.qmp, args.report / f"live-lock-opaque-{sample}-{head}.ppm", head)
-                if size != before[head][0] or any(pixels):
-                    raise RuntimeError(f"head {head} changed size or is not fully opaque black")
+                size, pixels = dump(args.qmp, args.report / f"live-lock-{label.lower()}-{sample}-{head}.ppm", head)
+                if size != before[head][0]:
+                    raise RuntimeError(f"locked head {head} changed size")
+                if args.graphical and head == 0:
+                    verify_graphical_primary(size, pixels)
+                elif any(pixels):
+                    raise RuntimeError(f"locked head {head} is not fully black")
         if args.authenticate:
             phase.sendall(b"D")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true", deadline)
@@ -151,6 +193,9 @@ def main():
         wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_AUTH_PASS=true", deadline)
         print("MELANIA_QEMU_LIVE_LOCK_HOST_AUTH_CAPTURES_PASS=true")
         print("MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true")
+    if args.graphical:
+        wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_GRAPHICAL_PASS=true", deadline)
+        print("MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_CAPTURES_PASS=true")
     print("MELANIA_QEMU_LIVE_LOCK_HOST_CAPTURES_PASS=true")
 
 
