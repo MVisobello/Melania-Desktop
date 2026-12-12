@@ -2081,6 +2081,17 @@ run_live_lock_hold_probe() (
     done
     fatal "live_lock_marker_missing: $marker"
   }
+  live_lock_wait_focus_click() {
+    local expected="$1" until=$((SECONDS+35)) focused released
+    while ((SECONDS < until)); do
+      focused="$(grep -Fxc 'MELANIA_NATIVE_QEMU_LIVE_LOCK_DIRECT_FOCUS=true' "$dir/server.log" || true)"
+      released="$(grep -c '^MELANIA_NATIVE_QEMU_LIVE_LOCK_CLICK pressed=false eligible=true accepted=true ' "$dir/server.log" || true)"
+      [[ "$focused" == "$expected" && "$released" == "$expected" ]] && return 0
+      kill -0 "$server_pid" 2>/dev/null || break
+      sleep .1
+    done
+    fatal "live_lock_fresh_physical_click_focus_missing: expected=$expected"
+  }
   live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=.+$'
   socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n 1)"
   WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
@@ -2095,6 +2106,8 @@ run_live_lock_hold_probe() (
   report 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'
   if [[ "$auth" == yes ]]; then
     [[ "$(timeout 35 head -c 1 <&"$phase")" == B ]] || fatal 'live_lock_host_did_not_send_baseline_keys'
+    live_lock_wait_focus_click 1
+    report 'MELANIA_QEMU_LIVE_LOCK_BASELINE_CLICK_FOCUSED=true'
     live_lock_wait "$dir/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_BASELINE_KEYS=true$'
     report 'MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true'
   fi
@@ -2118,6 +2131,8 @@ run_live_lock_hold_probe() (
     kill -0 "$client_pid" || fatal 'live_lock_original_client_died_during_restore'
     report 'MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true'
     [[ "$(timeout 35 head -c 1 <&"$phase")" == K ]] || fatal 'live_lock_host_did_not_send_restored_keys'
+    live_lock_wait_focus_click 2
+    report 'MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true'
     live_lock_wait "$dir/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_RESTORED_KEYS=true$'
     report 'MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true'
   fi

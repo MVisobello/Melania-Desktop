@@ -109,6 +109,9 @@ def main():
             phase.sendall(b"B")
             print(f"MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_TARGET={point}", flush=True)
             select_original_b(args.qmp, point)
+            # Different guest devices can dispatch in either order. Wait
+            # for the compositor's physical click receipt, not the QMP ACK.
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_BASELINE_CLICK_FOCUSED=true", deadline)
             press_key(args.qmp, "f7")
             print("MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_QMP_ACK=true", flush=True)
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true", deadline)
@@ -137,6 +140,9 @@ def main():
                     raise RuntimeError(f"head {head} did not restore its original application pixels")
             phase.sendall(b"K")
             select_original_b(args.qmp, point)
+            # Different guest devices can dispatch in either order. Wait
+            # for the compositor's physical click receipt, not the QMP ACK.
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true", deadline)
             press_key(args.qmp, "f9")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true", deadline)
         phase.sendall(b"Q")
