@@ -115,7 +115,7 @@ use melania_native::snap_shortcuts::{SnapKeyHandler,SnapKeyAction};
 use smithay::utils::Rectangle;
 use melania_native::keyboard_window_cycle::{KeyboardWindowCycle,ShortcutResult};
 use melania_native::focus_follows_pointer::{HoverFocusGate,should_focus_on_motion};
-use signal_hook::consts::signal::{SIGINT,SIGTERM,SIGUSR1};
+use signal_hook::consts::signal::{SIGINT,SIGTERM,SIGUSR1,SIGUSR2};
 
 /// Publish a QEMU-only post-DRM-ACK receipt atomically. The Wayland test
 /// client polls for the final path: writing there directly lets it observe an
@@ -7821,6 +7821,39 @@ fn wait_for_qemu_wake_capture(expected:u8,stage:&str)->Result<(),Box<dyn Error>>
     melania_native::native_gbm_scanout::qemu_sleep_capture_barrier(expected,stage)
 }
 
+/// Admit two private, preloaded, one-use pipes only in an explicitly
+/// isolated live-lock test. This is not a production credential interface.
+fn qemu_live_lock_credential_pipes()->Result<Option<std::collections::VecDeque<fs::File>>,Box<dyn Error>> {
+    use std::os::fd::FromRawFd;
+    let value=match std::env::var("MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS") {
+        Ok(value)=>value,
+        Err(std::env::VarError::NotPresent)=>return Ok(None),
+        Err(_)=>return Err("invalid isolated live credential channels".into()),
+    };
+    if std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").as_deref()!=Ok("YES_DISPOSABLE_QEMU")
+        || std::env::var_os("MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD").is_some()
+        || unsafe {libc::getuid()}==0 {
+        return Err("live lock credential channels require an isolated non-root QEMU session".into());
+    }
+    let ids=value.split(',').map(|fd|fd.parse::<i32>().ok().filter(|id|(3..=63).contains(id)))
+        .collect::<Option<Vec<_>>>().ok_or("invalid isolated live credential descriptors")?;
+    let [first,second]=ids.as_slice() else {return Err("expected two isolated credential channels".into());};
+    if first==second {return Err("duplicate isolated credential descriptor".into());}
+    let mut identities=std::collections::BTreeSet::new();
+    for &fd in &ids {
+        let mut stat:libc::stat=unsafe {std::mem::zeroed()};
+        let flags=unsafe {libc::fcntl(fd,libc::F_GETFL)};
+        if flags<0 || (flags & libc::O_ACCMODE)!=libc::O_RDONLY ||
+            unsafe {libc::fstat(fd,&mut stat)}!=0 || stat.st_mode & libc::S_IFMT!=libc::S_IFIFO ||
+            !identities.insert((stat.st_dev,stat.st_ino)) ||
+            unsafe {libc::fcntl(fd,libc::F_SETFD,libc::FD_CLOEXEC)}!=0 ||
+            unsafe {libc::fcntl(fd,libc::F_SETFL,flags|libc::O_NONBLOCK)}!=0 {
+            return Err("invalid private ordinary-lock credential pipe".into());
+        }
+    }
+    Ok(Some(ids.into_iter().map(|fd|unsafe {fs::File::from_raw_fd(fd)}).collect()))
+}
+
 fn read_qemu_wake_credential(mut channel:fs::File)
 ->Result<melania_native::native_wake_auth::Password,Box<dyn Error>> {
     let mut bytes=vec![0u8;64].into_boxed_slice();
@@ -8964,7 +8997,12 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let prepare_vt=Arc::new(AtomicBool::new(false));
     let live_lock_signal=Arc::new(AtomicBool::new(false));
     let mut live_lock_reply:Option<(melania_native::session_lock::QemuLockReviewReply,bool)>=None;
-    let mut _published_live_lock_reply=None;
+    let mut published_live_lock=None;
+    let live_auth_signal=Arc::new(AtomicBool::new(false));
+    let mut live_auth_pipes=qemu_live_lock_credential_pipes()?;
+    let mut live_auth_pending=false;
+    let mut live_auth_denied=false;
+    let mut live_auth_restored=false;
     if prepared_vt_enabled {
         let gpu_opt_in=std::env::var("MELANIA_NATIVE_GPU_WAYLAND_KMS");
         let persistent_gpu=std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND");
@@ -9228,6 +9266,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         state.live_lock_hold=staged.live_lock;
         if state.live_lock_hold.is_some() {
             signal_hook::flag::register(SIGUSR1,Arc::clone(&live_lock_signal))?;
+            if live_auth_pipes.is_some() {
+                signal_hook::flag::register(SIGUSR2,Arc::clone(&live_auth_signal))?;
+            }
+        } else if live_auth_pipes.is_some() {
+            return Err("live lock auth requires the isolated renderer".into());
         }
         integrated_thread=Some(staged.presenter);
         println!("MELANIA_NATIVE_LIBSEAT_DRM_ACQUIRED=true");
@@ -10362,7 +10405,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             live_lock_reply=Some((reply,false));
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_ISOLATED=true");
         }
-        let mut published_live_lock=false;
+        let mut newly_published_lock=None;
         if let Some((reply,reviewed))=live_lock_reply.as_mut() {
             if !*reviewed && reply.review_if_ready(&state.lock_input,&state.native_presentation_guard,
                 state.lifecycle.seat_active())? {
@@ -10370,15 +10413,53 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_REQUEST_RECHECKED=true");
             }
             if *reviewed {
-                published_live_lock=reply.publish_if_ready(&mut state.lock_input,
+                newly_published_lock=reply.publish_if_ready(&mut state.lock_input,
                     &state.native_presentation_guard,state.lifecycle.seat_active())?;
             }
         }
-        if published_live_lock {
-            _published_live_lock_reply=live_lock_reply.take().map(|(reply,_)|reply);
-            // This internal diagnostic state does not signal a Wayland
-            // locker and does not start reauthentication.
+        if let Some(locked)=newly_published_lock {
+            let (reply,_)=live_lock_reply.take().ok_or("lost live lock exchange")?;
+            published_live_lock=Some((locked,reply));
+            // No Wayland locker global or external authentication API.
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true");
+        }
+        if live_auth_signal.swap(false,Ordering::Relaxed) {
+            let (locked,_)=published_live_lock.as_ref().ok_or("auth before protected lock")?;
+            if live_auth_pending || live_auth_restored {
+                return Err("overlapping or repeated live lock authentication".into());
+            }
+            let pipes=live_auth_pipes.as_mut().ok_or("missing isolated credential pipe")?;
+            let expected_pipes=if live_auth_denied {1} else {2};
+            if pipes.len()!=expected_pipes {
+                return Err("invalid live lock authentication attempt order".into());
+            }
+            let password=read_qemu_wake_credential(pipes.pop_front()
+                .ok_or("missing one-use isolated credential")?)?;
+            locked.submit(&mut state.session_reauth,&state.lock_input,
+                &state.native_presentation_guard,state.lifecycle.seat_active(),password)?;
+            live_auth_pending=true;
+        }
+        if live_auth_pending {
+            use melania_native::session_lock::QemuLockAuthentication;
+            let (locked,reply)=published_live_lock.as_mut().ok_or("lost live auth scope")?;
+            match locked.poll(reply,&mut state.session_reauth,&mut state.lock_input,
+                &state.native_presentation_guard,state.lifecycle.seat_active(),live_auth_denied)? {
+                QemuLockAuthentication::Idle=>return Err("live auth canceled without a result".into()),
+                QemuLockAuthentication::Verifying=>{},
+                QemuLockAuthentication::Denied if !live_auth_denied=>{
+                    live_auth_denied=true;
+                    live_auth_pending=false;
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true");
+                },
+                QemuLockAuthentication::Denied=>return Err("live lock fixture PAM did not accept the second attempt".into()),
+                QemuLockAuthentication::Restoring if live_auth_denied=>{},
+                QemuLockAuthentication::Restoring=>return Err("live lock fixture accepted an unexpected first attempt".into()),
+                QemuLockAuthentication::Restored=>{
+                    live_auth_pending=false;
+                    live_auth_restored=true;
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true");
+                },
+            }
         }
         display.flush_clients()?;
         if state.continuous_kms_mode && !persistent_kms &&

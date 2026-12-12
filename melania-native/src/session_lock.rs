@@ -167,7 +167,67 @@ pub(crate) struct BridgeCheckedLock(OrdinaryLockPresentation);
 
 /// A one-use receipt produced only after the render owner rechecks its
 /// live fronts. It can publish the internal QEMU lock state, never unlock.
-pub(crate) struct VerifiedQemuLock(OrdinaryLockIntent);
+pub(crate) struct VerifiedQemuLock {
+    intent:OrdinaryLockIntent,
+    topology:MultiOutputScanoutEpoch,
+    outputs:Vec<u32>,
+}
+
+/// Session-owned diagnostic authority. Only the exact live lock
+/// publication can create it; neither a test signal nor a credential source
+/// can choose a revision, seat or connector list.
+pub struct QemuLockedSession {
+    scope:SessionReauthScope,
+    lease:PresentationToken,
+    outputs:Vec<u32>,
+    restore:Option<QemuDesktopRestoreReply>,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum QemuLockAuthentication {Idle,Verifying,Denied,Restoring,Restored}
+
+impl QemuLockedSession {
+    pub fn submit(
+        &self,reauth:&mut SessionReauth,lock:&SessionLock,presentation:&NativePresentationGuard,
+        seat_active:bool,credential:Password,
+    )->io::Result<()>{
+        if self.restore.is_some() || !presentation.accepts(self.lease,seat_active) {
+            reauth.revoke();
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        reauth.submit(lock,self.scope,&self.outputs,credential)
+    }
+
+    pub fn poll(
+        &mut self,review:&QemuLockReviewReply,reauth:&mut SessionReauth,lock:&mut SessionLock,
+        presentation:&NativePresentationGuard,seat_active:bool,expect_success:bool,
+    )->Result<QemuLockAuthentication,&'static str>{
+        if !presentation.accepts(self.lease,seat_active) {
+            reauth.invalidate_for_seat_loss(lock);
+            return Err("diagnostic authentication lost its local presentation lease");
+        }
+        if let Some(restore)=self.restore.as_ref() {
+            if restore.publish_if_ready(lock,presentation,seat_active)? {
+                self.restore=None;
+                return Ok(QemuLockAuthentication::Restored);
+            }
+            return Ok(QemuLockAuthentication::Restoring);
+        }
+        Ok(match reauth.poll(lock,self.scope,&self.outputs) {
+            ReauthProgress::Idle=>QemuLockAuthentication::Idle,
+            ReauthProgress::Verifying=>QemuLockAuthentication::Verifying,
+            ReauthProgress::Denied=>QemuLockAuthentication::Denied,
+            ReauthProgress::Restoring=>{
+                if !expect_success {
+                    lock.revoke_on_output_change();
+                    return Err("diagnostic credential unexpectedly accepted");
+                }
+                self.restore=Some(review.request_authenticated_restore(lock,presentation,seat_active)?);
+                QemuLockAuthentication::Restoring
+            },
+        })
+    }
+}
 
 impl QemuLockReviewRequest {
     pub fn capture(
@@ -220,18 +280,26 @@ impl QemuLockReviewReply {
     /// when it originally reviewed the renderer's proof.
     pub fn publish_if_ready(
         &self, lock:&mut SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<Option<QemuLockedSession>, &'static str> {
         use std::sync::mpsc::TryRecvError;
-        let VerifiedQemuLock(intent)=match self.verified.try_recv() {
+        let VerifiedQemuLock{intent,topology,outputs}=match self.verified.try_recv() {
             Ok(verified)=>verified,
-            Err(TryRecvError::Empty)=>return Ok(false),
+            Err(TryRecvError::Empty)=>return Ok(None),
             Err(TryRecvError::Disconnected)=>return Err("live lock renderer abandoned publication"),
         };
         if !lock.input_blocked() || !intent.is_current(lock,presentation,seat_active) {
             return Err("live lock publication lost its pending request or seat");
         }
+        let lease=intent.lease;
+        let scope=SessionReauthScope{
+            lock:NonZeroU64::new(lock.revision().checked_add(1)
+                .ok_or("diagnostic lock revision exhausted")?).expect("next revision is nonzero"),
+            seat:lease.owner_generation(),
+            lease:lease.normal_generation().ok_or("diagnostic lock needs a normal lease")?,
+            topology:topology.generation(),
+        };
         lock.set(LockPhase::Locked);
-        Ok(true)
+        Ok(Some(QemuLockedSession{scope,lease,outputs,restore:None}))
     }
 }
 
@@ -252,7 +320,8 @@ impl BridgeCheckedLock {
             return Err("reviewed lock proof has a different display epoch".into());
         }
         check_current_protected_fronts(&proof.receipts,&fronts).map_err(str::to_owned)?;
-        Ok(VerifiedQemuLock(proof.intent))
+        Ok(VerifiedQemuLock{intent:proof.intent,topology:epoch,
+            outputs:fronts.iter().map(|(output,_,_)|*output).collect()})
     }
 }
 
@@ -909,22 +978,23 @@ mod tests {
             seat.arm_initial(true).unwrap();
             assert!(lock.request_lock());
             let (request,reply)=QemuLockReviewRequest::capture(&lock,&seat,true).unwrap();
-            assert_eq!(reply.publish_if_ready(&mut lock,&seat,true),Ok(false));
+            assert!(matches!(reply.publish_if_ready(&mut lock,&seat,true),Ok(None)));
             // Exercise the receiving end only; actual construction from
             // live fronts is covered by the QEMU integration fixture.
             let QemuLockReviewRequest{intent,verified,..}=request;
-            assert!(verified.try_send(VerifiedQemuLock(intent)).is_ok());
+            let topology=MultiOutputScanoutEpoch::allocate().unwrap();
+            assert!(verified.try_send(VerifiedQemuLock{intent,topology,outputs:vec![1,2]}).is_ok());
             if rekey { lock.revoke_on_output_change(); }
             let published=reply.publish_if_ready(&mut lock,&seat,active);
             if !rekey && active {
-                assert_eq!(published,Ok(true));
+                assert!(matches!(published,Ok(Some(_))));
                 assert_eq!(lock.phase(),LockPhase::Locked);
             } else {
                 assert!(published.is_err());
                 assert_eq!(lock.phase(),LockPhase::LockRequested);
             }
             assert!(lock.input_blocked());
-            assert_eq!(reply.publish_if_ready(&mut lock,&seat,active),Ok(false));
+            assert!(matches!(reply.publish_if_ready(&mut lock,&seat,active),Ok(None)));
         }
     }
 

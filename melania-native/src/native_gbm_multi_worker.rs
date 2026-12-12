@@ -2384,8 +2384,9 @@ fn run_active_multi_shm(
                     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
                     let resumed=loop {
                         guard()?;
-                        if !flips.verify_quiescent_topology()? {
-                            return Err("protected hold lost its output topology".into());
+                        let (current_epoch,current_fronts)=flips.checked_current_fronts()?;
+                        if current_epoch!=protected_epoch || current_fronts!=opaque {
+                            return Err("protected hold lost its verified opaque fronts".into());
                         }
                         match restore.try_recv() {
                             Ok(request)=>{
