@@ -5107,10 +5107,9 @@ impl SessionLockHandler for BridgeState{
     }
     fn lock(&mut self,confirmation:SessionLocker){
         if self.lock_wire_manager.is_none()||self.lock_wire_requested_at.is_some()||
-            !self.lock_input.request_lock(){
+            !begin_lock_input_isolation(self){
             drop(confirmation);return;
         }
-        revoke_wayland_input_for_lost_seat(self);
         self.lock_wire_requested_at=Some(Instant::now());
         self.lock_wire_pending=Some(confirmation);
         println!("MELANIA_NATIVE_LOCK_WIRE_REQUEST_PENDING=true");
@@ -6648,6 +6647,19 @@ fn revoke_wayland_focus_for_lost_seat(state:&mut BridgeState) {
 /// never survive a hotplug, VT pause, or libinput resume error.
 fn revoke_wayland_input_for_lost_seat(state:&mut BridgeState) {
     state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
+    revoke_wayland_client_input(state);
+}
+
+/// Start input isolation without simulating a seat loss. Preserve the
+/// pending lock revision so a later renderer can pin it. This does not
+/// prove display coverage, route credentials, or acknowledge a lock.
+fn begin_lock_input_isolation(state:&mut BridgeState)->bool {
+    if !state.session_reauth.begin_lock(&mut state.lock_input){return false;}
+    revoke_wayland_client_input(state);
+    true
+}
+
+fn revoke_wayland_client_input(state:&mut BridgeState) {
     revoke_wayland_focus_for_lost_seat(state);
     state.tab_resize_transaction.revoke();
     state.tab_resize_images.clear();
@@ -10478,8 +10490,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         if state.lock_input_probe{
             if !state.lock_input.input_blocked() && state.delivered_keys>=2 && state.delivered_buttons>=2 && state.focused.is_some(){
-                if !state.lock_input.request_lock(){return Err("lock input probe could not request isolation".into());}
-                revoke_wayland_input_for_lost_seat(&mut state);
+                if !begin_lock_input_isolation(&mut state){return Err("lock input probe could not request isolation".into());}
                 println!("MELANIA_NATIVE_LOCK_INPUT_GATE_ARMED=true");
                 // Not locked: output coverage is not proven in this headless probe.
                 display.flush_clients()?;
