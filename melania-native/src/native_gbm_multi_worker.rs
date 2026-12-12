@@ -2298,7 +2298,8 @@ fn run_active_multi_shm(
         if proof_pixels {
             guard()?;
             let mut spare=allocator.create_buffer(96,60,Fourcc::Argb8888,&[Modifier::Linear])?;
-            verify_qemu_oriented_spare(&mut renderer,&mut spare)?;
+            let active_renderer=renderer.as_mut().ok_or("rotation oracle has no active GLES renderer")?;
+            verify_qemu_oriented_spare(active_renderer,&mut spare)?;
             guard()?;
             if let Some(clock)=startup_clock {
                 println!("MELANIA_NATIVE_QEMU_STARTUP_ROTATION_ORACLE_READY_MS={}",clock.elapsed().as_millis());
