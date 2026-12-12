@@ -10482,6 +10482,9 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         if let Some(locked)=newly_published_lock {
             let (reply,_)=live_lock_reply.take().ok_or("lost live lock exchange")?;
+            if std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL").as_deref()==Ok("YES_DISPOSABLE_QEMU"){
+                reply.request_qemu_prompt(&locked)?;
+            }
             published_live_lock=Some((locked,reply));
             // No Wayland locker global or external authentication API.
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true");

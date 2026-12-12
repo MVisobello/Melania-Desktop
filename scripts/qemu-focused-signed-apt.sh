@@ -290,7 +290,7 @@ focused_qemu_phase_budget() {
     --prepared-vt-only|--idle-vt-only|--pending-vt-only|--direct-shm-idle-vt-only|\
     --gbm-shm-idle-vt-only|--dual-idle-vt-only)
       printf '%s\n' '1400 240' ;;
-    --direct-shm-fractional|--bound-absolute-only|--live-lock-hold-only|--live-lock-auth-only)
+    --direct-shm-fractional|--bound-absolute-only|--live-lock-hold-only|--live-lock-auth-only|--live-lock-graphical-only)
       printf '%s\n' '1400 300' ;;
     --direct-shm-only)
       # SHM plus three finite standalone display-preview runs.

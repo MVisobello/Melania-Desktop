@@ -1755,6 +1755,12 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
         _=>return Err("black boot requires the isolated two-output pixel oracle".into()),
     };
+    let graphical_lock_probe=match std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && live_lock.is_some() && !black_boot_probe
+            && std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS").is_none()=>true,
+        _=>return Err("graphical lock requires the isolated hold-only QEMU fixture".into()),
+    };
     let x11_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels && black_boot_probe=>true,
@@ -2003,6 +2009,7 @@ fn run_active_multi_shm(
         enum RenderPass<'a> {
             Desktop(&'a RecoverableLogicalScene, Option<(u64, u64)>, bool),
             ProtectedOpaque,
+            ProtectedPrompt(&'a crate::native_lock_prompt::PromptPaint),
         }
         let mut draw=|renderer:&mut Option<GlesRenderer>,pass:RenderPass<'_>,projection:crate::output_scale::ScanoutProjection,fb|
             ->Result<(),String>{
@@ -2010,12 +2017,16 @@ fn run_active_multi_shm(
             let size=(output.physical_width as i32,output.physical_height as i32);
             let (candidate,oracle,retained_samples)=match pass {
                 RenderPass::Desktop(candidate,oracle,retained_samples)=>(candidate,oracle,retained_samples),
-                RenderPass::ProtectedOpaque=>return (||->Result<(),Box<dyn Error>>{
+                protected @ (RenderPass::ProtectedOpaque|RenderPass::ProtectedPrompt(_))=>return (||->Result<(),Box<dyn Error>>{
                     // No scene or client buffer is provided to a protected pass.
                     let renderer=renderer.as_mut().ok_or("no installed EGL renderer")?;
                     let (_,buffer,_)=buffers.iter_mut().find(|(id,_,_)|*id==fb)
                         .ok_or("unknown multihead blackout buffer")?;
-                    draw_verified_blackout(renderer,buffer,size)?;
+                    if let RenderPass::ProtectedPrompt(plan)=protected {
+                        draw_verified_private_prompt(renderer,buffer,size,plan)?;
+                    } else {
+                        draw_verified_blackout(renderer,buffer,size)?;
+                    }
                     // Once the callback succeeds, the dispatcher can queue
                     // this buffer. Keep protected and desktop frames on the
                     // same ownership-checked console restoration path.
@@ -2338,7 +2349,7 @@ fn run_active_multi_shm(
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
                 ReadEvent::Control(LiveBoundary::Protect(request))=>{
-                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified,restore}=request;
+                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified,restore,graphical}=request;
                     if !eligible || !intent.matches_worker_lease(mode_lane.0) {
                         return Err("live lock hold requires a confirmed desktop and its existing lease".into());
                     }
@@ -2386,12 +2397,115 @@ fn run_active_multi_shm(
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_CURRENT_FRONTS_RECHECKED=true");
                     let (protected_epoch,opaque)=flips.checked_current_fronts()?;
                     guard()?;
+                    // Exercise the palette on a wholly private buffer in
+                    // this disposable QEMU lock lane only. Neither display
+                    // can point to it; no DRM framebuffer ID is allocated.
+                    {
+                        use crate::native_lock_prompt::{PromptLanguage,PromptPaint,PromptState};
+                        let mut spare=allocator.create_buffer(480,240,Fourcc::Argb8888,&[Modifier::Linear])?;
+                        let renderer=renderer.as_mut().ok_or("no EGL renderer for private lock prompt")?;
+                        for (language,state,scale) in [
+                            (PromptLanguage::Italian,PromptState::Ready,1_000),
+                            (PromptLanguage::English,PromptState::Checking,1_500),
+                            (PromptLanguage::Italian,PromptState::Rejected,1_000),
+                        ] {
+                            guard()?;
+                            let plan=PromptPaint::new((480,240),true,scale,language,state)
+                                .ok_or("missing private lock prompt geometry")?;
+                            draw_verified_private_prompt(renderer,&mut spare,(480,240),&plan)?;
+                        }
+                    }
+                    guard()?;
+                    let (after_probe_epoch,after_probe_fronts)=flips.checked_current_fronts()?;
+                    if after_probe_epoch!=protected_epoch || after_probe_fronts!=opaque {
+                        return Err("display changed during private prompt probe".into());
+                    }
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_PRIVATE_PROMPT_RGBA=3");
                     verified.try_send(receipt)
                         .map_err(|_|"isolated bridge abandoned verified lock publication")?;
                     // This is no Wayland lock ACK and does not authorize
                     // authentication or ordinary paint. Only a separate,
                     // typed authenticated restore request can end the hold.
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true");
+                    let opaque=if graphical_lock_probe {
+                        use std::sync::mpsc::RecvTimeoutError;
+                        let deadline=Instant::now()+Duration::from_secs(3);
+                        let permit=loop {
+                            guard()?;
+                            let (epoch,fronts)=flips.checked_current_fronts()?;
+                            if epoch!=protected_epoch || fronts!=opaque {
+                                return Err("black protection changed before the prompt repaint".into());
+                            }
+                            let remaining=deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {return Err("protected prompt permit expired".into());}
+                            match graphical.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                                Ok(permit)=>break permit,
+                                Err(RecvTimeoutError::Timeout)=>{},
+                                Err(RecvTimeoutError::Disconnected)=>return Err("protected prompt permit lost".into()),
+                            }
+                        };
+                        if permit.lease!=mode_lane.0 || permit.topology!=protected_epoch.generation() {
+                            return Err("protected prompt permit belongs to a different display scope".into());
+                        }
+                        let primary=topology.active.iter().find_map(|route|{
+                            let c=card.get_connector(route.connector,false).ok()?;
+                            (c.interface()==connector::Interface::Virtual && c.interface_id()==1)
+                                .then_some(u32::from(route.connector))
+                        }).ok_or("missing fixture primary connector")?;
+                        let generation=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                            .ok_or("protected prompt generation exhausted")?.get();
+                        let (epoch,routes)=flips.prepare_protected_repaint()?;
+                        if epoch!=protected_epoch || routes.len()!=2 {
+                            return Err("protected prompt requires both original routes".into());
+                        }
+                        let mut proof=crate::native_protected_scanout::ProtectedScanoutSet::new(generation,routes)?;
+                        let mut painted_primary=false;
+                        if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+                            use crate::native_lock_prompt::{PromptLanguage,PromptPaint,PromptState};
+                            guard()?;
+                            let head=out.native_head();
+                            // Reuse ordinary blackout on the other output. The
+                            // diagnostic layout is pinned so the host can
+                            // independently verify scanout rather than trusting GLES.
+                            if head.id==primary {
+                                if (head.physical_width,head.physical_height,head.scale.numerator())!=(1280,800,120) {
+                                    return Err("fixture primary extent changed".into());
+                                }
+                                let size=(1280,800);
+                                let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
+                                let plan=PromptPaint::new(size,normal,1_000,PromptLanguage::Italian,PromptState::Ready)
+                                    .ok_or("protected prompt has no supported upright layout")?;
+                                // The first black paint already registered both
+                                // ownership-safe rollback records. Do not expose
+                                // a scene to either path.
+                                draw(&mut renderer,RenderPass::ProtectedPrompt(&plan),out,fb)?;
+                                painted_primary=true;
+                            } else {
+                                draw(&mut renderer,RenderPass::ProtectedOpaque,out,fb)?;
+                            }
+                            let route=topology.active.iter().find(|r|u32::from(r.connector)==head.id)
+                                .ok_or("protected prompt frame lost output route")?;
+                            proof.stage(head.id,route.crtc.into(),fb.into())?;
+                            guard()
+                        })?!=2 || !painted_primary {
+                            return Err("protected prompt did not submit both owned heads".into());
+                        }
+                        while !flips.pending_generations().is_empty(){
+                            guard()?;
+                            flips.check_deadlines(Instant::now())?;
+                            if !drm_readable(&card)? {continue;}
+                            for receipt in flips.receive_ready()? {proof.record(receipt)?;}
+                        }
+                        let receipts=proof.finish()?;
+                        let (epoch,fronts)=flips.checked_current_fronts()?;
+                        if epoch!=protected_epoch || fronts.iter().any(|front|opaque.contains(front)) {
+                            return Err("protected prompt did not present fresh frames on both original heads".into());
+                        }
+                        crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
+                        guard()?;
+                        println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_FRONTS=true");
+                        fronts
+                    } else {opaque};
                     use std::io::Read;
                     let mut byte=[0u8;1];
                     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -2403,6 +2517,9 @@ fn run_active_multi_shm(
                         }
                         match restore.try_recv() {
                             Ok(request)=>{
+                                if graphical_lock_probe {
+                                    return Err("graphical hold diagnostic cannot accept a desktop restore".into());
+                                }
                                 let crate::session_lock::QemuDesktopRestoreRequest{
                                     intent,verified,publication,
                                 }=request;

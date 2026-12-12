@@ -154,6 +154,7 @@ pub struct QemuLockReviewRequest {
     pub(crate) reviewed: std::sync::mpsc::Receiver<BridgeCheckedLock>,
     pub(crate) verified: std::sync::mpsc::SyncSender<VerifiedQemuLock>,
     pub(crate) restore: std::sync::mpsc::Receiver<QemuDesktopRestoreRequest>,
+    pub(crate) graphical: std::sync::mpsc::Receiver<QemuPromptPermit>,
 }
 
 pub struct QemuLockReviewReply {
@@ -161,6 +162,13 @@ pub struct QemuLockReviewReply {
     reviewed: std::sync::mpsc::SyncSender<BridgeCheckedLock>,
     verified: std::sync::mpsc::Receiver<VerifiedQemuLock>,
     restore: std::sync::mpsc::SyncSender<QemuDesktopRestoreRequest>,
+    graphical: std::sync::mpsc::SyncSender<QemuPromptPermit>,
+}
+
+/// Internal publication permit, not a credential or restore receipt.
+pub(crate) struct QemuPromptPermit {
+    pub(crate) lease: PresentationToken,
+    pub(crate) topology: NonZeroU64,
 }
 
 pub(crate) struct BridgeCheckedLock(OrdinaryLockPresentation);
@@ -238,12 +246,20 @@ impl QemuLockReviewRequest {
         let (reviewed,reviewed_rx)=std::sync::mpsc::sync_channel(1);
         let (verified,verified_rx)=std::sync::mpsc::sync_channel(1);
         let (restore,restore_rx)=std::sync::mpsc::sync_channel(1);
-        Ok((Self{intent,proof,reviewed:reviewed_rx,verified,restore:restore_rx},
-            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx,restore}))
+        let (graphical,graphical_rx)=std::sync::mpsc::sync_channel(1);
+        Ok((Self{intent,proof,reviewed:reviewed_rx,verified,restore:restore_rx,graphical:graphical_rx},
+            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx,restore,graphical}))
     }
 }
 
 impl QemuLockReviewReply {
+    /// The bridge can request a test repaint only from the actual
+    /// published lock. This does not change seat, input, or auth state.
+    pub fn request_qemu_prompt(&self, locked:&QemuLockedSession)->Result<(),&'static str>{
+        self.graphical.try_send(QemuPromptPermit{lease:locked.lease,topology:locked.scope.topology})
+            .map_err(|_|"graphical diagnostic renderer abandoned the protected repaint")
+    }
+
     /// Only the authenticated session coordinator may arm this path.
     /// The lock must already be waiting for an ordinary PAM-backed restore.
     pub(crate) fn request_authenticated_restore(
