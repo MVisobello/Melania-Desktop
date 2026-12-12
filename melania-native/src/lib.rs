@@ -55,6 +55,8 @@ pub mod native_presentation_guard;
 pub mod native_wake_auth;
 pub mod native_system_sleep;
 mod native_protected_scanout;
+#[cfg(test)]
+mod native_lock_prompt;
 mod native_wake_scanout;
 pub mod native_logind_sleep;
 pub mod native_sleep_dispatch;
