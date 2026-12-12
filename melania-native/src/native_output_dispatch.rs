@@ -754,6 +754,27 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         Ok((epoch, fronts))
     }
 
+    /// Capture every settled kernel route, then reserve a complete repaint.
+    /// This queues no flip and cannot acknowledge coverage on its own. The
+    /// caller must supply a protected painter, not a desktop scene painter.
+    pub(crate) fn prepare_protected_repaint(
+        &mut self,
+    ) -> Result<(MultiOutputScanoutEpoch, Vec<(u32, u32)>), String> {
+        let (epoch, fronts) = self.checked_current_fronts()?;
+        if fronts.is_empty() {
+            return Err("protected repaint requires active displays".into());
+        }
+        let routes = fronts.into_iter().map(|(connector, crtc, _)| (connector, crtc))
+            .collect::<Vec<_>>();
+        for &(output, _) in &routes {
+            if !self.damage.invalidate_output(output) {
+                self.revoke();
+                return Err("protected repaint has no matching output damage route".into());
+            }
+        }
+        Ok((epoch, routes))
+    }
+
     fn ready_for_selected_refresh(&self)->bool {
         !self.revoked && self.pending_damage.is_empty() && self.dirty_outputs().is_empty() &&
             !self.outputs.is_empty() && self.outputs.iter().all(|o|
