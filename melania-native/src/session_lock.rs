@@ -14,13 +14,13 @@ use std::{io, num::NonZeroU64};
 /// Internal handoff from the session's input owner to its renderer. Capture
 /// only after ordinary input has been isolated for this pending revision.
 /// This is not a presentation receipt and cannot acknowledge the lock.
-pub(crate) struct OrdinaryLockIntent {
+pub struct OrdinaryLockIntent {
     revision: u64,
     lease: PresentationToken,
 }
 
 impl OrdinaryLockIntent {
-    pub(crate) fn capture(
+    pub fn capture(
         lock: &SessionLock, presentation: &NativePresentationGuard, seat_active: bool,
     ) -> Result<Self, &'static str> {
         if lock.phase() != LockPhase::LockRequested {
@@ -31,6 +31,10 @@ impl OrdinaryLockIntent {
             return Err("ordinary lock frame requires a normal presentation lease");
         }
         Ok(Self { revision: lock.revision(), lease })
+    }
+
+    pub(crate) fn matches_worker_lease(&self, lease: PresentationToken) -> bool {
+        self.lease == lease && lease.normal_generation().is_some()
     }
 
     fn is_current(

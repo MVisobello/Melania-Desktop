@@ -662,6 +662,7 @@ fn allowed_shifted_selection(right:FixtureMode,target:SelectedDisplay)->bool {
 // Wayland output objects as the live multihead worker. It is not enabled
 // for geometry previews, session suspension or the default desktop.
 const ISOLATED_REFRESH_ROUTING:u64=1;
+static NEXT_LIVE_LOCK_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_LIVE_REFRESH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 
 struct LiveRefresh {
@@ -672,7 +673,10 @@ struct LiveRefresh {
         crate::native_refresh_confirmation::RefreshConfirmation,Instant)>,
 }
 
-enum LiveBoundary { Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide }
+enum LiveBoundary {
+    Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide,
+    Protect(crate::session_lock::OrdinaryLockIntent),
+}
 
 impl LiveRefresh {
     fn catalog(card:&DrmDeviceFd,epoch:crate::native_mode_preview::ModePreviewEpoch,
@@ -1631,6 +1635,7 @@ pub fn run_qemu_multi_shm_worker(
     retirement:Option<QemuSleepRestoreProof>,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
+    live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::OrdinaryLockIntent>>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let vendor=std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
@@ -1643,6 +1648,11 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead SHM worker requires explicit isolated QEMU and a dedicated VT".into());
     }
     let bootstrap=std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP");
+    if live_lock.is_some() && (retirement.is_some() || retained_sleep.is_some() ||
+        bootstrap.as_deref()!=Ok("YES_DISPOSABLE_QEMU") ||
+        std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").as_deref()!=Ok("YES_DISPOSABLE_QEMU")) {
+        return Err("live lock hold requires the isolated dual-output QEMU worker".into());
+    }
     validate_shifted_worker_opt_in(retirement.is_some() || retained_sleep.is_some())?;
     if retained_sleep.is_some() && retirement.is_none() {
         return Err("retained dual wake requires the verified retirement lane".into());
@@ -1652,10 +1662,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1725,6 +1735,7 @@ fn run_active_multi_shm(
     mode_lane:QemuLiveModeLane,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
+    live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::OrdinaryLockIntent>>,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -2225,6 +2236,10 @@ fn run_active_multi_shm(
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());
         }
+        if live_lock.is_some() && (asynchronous_preview || selected_refresh || preview_preflight ||
+            preview_roundtrip || black_boot_probe || retained_sleep.is_some()) {
+            return Err("live lock hold cannot share ownership with a display or wake transaction".into());
+        }
         let mut admission=if asynchronous_preview && !selected_refresh {
             let fixture=qemu_fixture_modes(&card,&mut guard)?;
             // The translated fixture accepts only the pinned right-hand
@@ -2289,6 +2304,14 @@ fn run_active_multi_shm(
                 }
                 Ok(())
             },|| {
+                if let Some(lock)=live_lock.as_ref() {
+                    use std::sync::mpsc::TryRecvError;
+                    match lock.try_recv() {
+                        Ok(intent)=>return Ok(Some(LiveBoundary::Protect(intent))),
+                        Err(TryRecvError::Empty)=>{},
+                        Err(TryRecvError::Disconnected)=>return Err(io::Error::other("live lock request channel lost")),
+                    }
+                }
                 if let Some(lane)=refresh.as_mut() {return lane.poll(eligible);}
                 match admission.as_mut() {
                     Some(endpoint)=>endpoint.poll(eligible).map(|choice|choice.map(LiveBoundary::Geometry)),
@@ -2296,8 +2319,58 @@ fn run_active_multi_shm(
                 }
             })?;
             let (identity,job,admitted)=match event {
+                ReadEvent::Closed if live_lock.is_some()=>
+                    return Err("isolated renderer stopped before verified live lock hold".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
+                ReadEvent::Control(LiveBoundary::Protect(intent))=>{
+                    if !eligible || !intent.matches_worker_lease(mode_lane.0) {
+                        return Err("live lock hold requires a confirmed desktop and its existing lease".into());
+                    }
+                    guard()?;
+                    let generation=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                        .ok_or("live lock generation exhausted")?;
+                    let mut frame=crate::session_lock::OrdinaryLockFrame::begin(intent,generation,&mut flips)?;
+                    if flips.render_projected_dirty_outputs(generation.get(),Duration::from_secs(3),|out,fb,_|{
+                        guard()?;
+                        draw(RenderPass::ProtectedOpaque,out,fb)?;
+                        let connector=out.native_head().id;
+                        let route=topology.active.iter().find(|route|u32::from(route.connector)==connector)
+                            .ok_or("protected frame has no active route")?;
+                        frame.stage(connector,route.crtc.into(),fb.into())?;
+                        guard()
+                    })?!=topology.active.len() {
+                        return Err("live lock failed to queue every active monitor".into());
+                    }
+                    while !flips.pending_generations().is_empty() {
+                        guard()?;
+                        flips.check_deadlines(Instant::now())?;
+                        if !drm_readable(&card)? {continue;}
+                        for receipt in flips.receive_ready()? {frame.record(receipt)?;}
+                    }
+                    guard()?;
+                    let _presentation=frame.finish(&mut flips)?;
+                    guard()?;
+                    // Diagnostic hold only. This is no Wayland lock ACK and
+                    // does not authorize authentication or ordinary paint.
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true");
+                    use std::io::Read;
+                    let mut byte=[0u8;1];
+                    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+                    loop {
+                        guard()?;
+                        if !flips.verify_quiescent_topology()? {
+                            return Err("protected hold lost its output topology".into());
+                        }
+                        match stream.read(&mut byte) {
+                            Ok(0)=>break,
+                            Ok(_)=>return Err("unexpected desktop submission during protected hold".into()),
+                            Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
+                            Err(e)=>return Err(e.into()),
+                        }
+                    }
+                    break;
+                }
                 ReadEvent::Control(LiveBoundary::RefreshBegin(choice))=>{
                     use crate::native_selected_refresh_event::{SelectedRefreshEventScope,SelectedRefreshLeg};
                     let lane=refresh.as_mut().ok_or("lost selected refresh controller")?;
