@@ -7006,7 +7006,11 @@ fn qemu_startup_budget(extended:bool,fresh:bool)->Duration {
 fn finish_failed_qemu_startup<E:std::fmt::Display>(
     wait_error:std::sync::mpsc::RecvTimeoutError,cleanup:std::thread::Result<Result<(),E>>,
 )->String {
-    let startup=format!("multihead compositor did not receive the verified startup receipt: {wait_error}");
+    let reason=match wait_error {
+        std::sync::mpsc::RecvTimeoutError::Timeout=>"timed out",
+        std::sync::mpsc::RecvTimeoutError::Disconnected=>"startup mailbox disconnected",
+    };
+    let startup=format!("multihead compositor did not receive the verified startup receipt: {reason}");
     match cleanup {
         Ok(Err(failure))=>format!("{startup}; worker result during shutdown: {failure}"),
         Ok(Ok(()))=>startup,
