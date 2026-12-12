@@ -2159,15 +2159,17 @@ fn run_active_multi_shm(
         };
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
-        for route in &topology.active {flips.invalidate_output(route.connector);}
         let mut black_fronts=if black_boot_probe {
-            Some(crate::native_protected_scanout::ProtectedScanoutSet::new(1,
-                topology.active.iter().map(|route| (route.connector.into(),route.crtc.into())))?)
-        } else {None};
+            let (epoch,routes)=flips.prepare_protected_repaint()?;
+            Some((epoch,crate::native_protected_scanout::ProtectedScanoutSet::new(1,routes)?))
+        } else {
+            for route in &topology.active {flips.invalidate_output(route.connector);}
+            None
+        };
         if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
             guard()?;
             draw(&scene,out,fb,None,black_boot_probe,false)?;
-            if let Some(proof)=black_fronts.as_mut() {
+            if let Some((_,proof))=black_fronts.as_mut() {
                 let connector=out.native_head().id;
                 let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
                     .ok_or("black framebuffer has no live output")?;
@@ -2184,16 +2186,17 @@ fn run_active_multi_shm(
                 if receipt.generation!=1 || !boot.insert(u32::from(receipt.connector)) {
                     return Err("duplicate or misordered startup CRTC receipt".into());
                 }
-                if let Some(proof)=black_fronts.as_mut() {proof.record(receipt)?;}
+                if let Some((_,proof))=black_fronts.as_mut() {proof.record(receipt)?;}
             }
         }
         guard()?;
         if !flips.dirty_outputs().is_empty() {
             return Err("initial native multihead scanout did not settle".into());
         }
-        if let Some(proof)=black_fronts {
+        if let Some((epoch,proof))=black_fronts {
             let receipts=proof.finish()?;
-            let (_,live_fronts)=flips.checked_current_fronts()?;
+            let (current,live_fronts)=flips.checked_current_fronts()?;
+            if current!=epoch {return Err("protected boot display epoch changed".into());}
             crate::native_protected_scanout::check_current_protected_fronts(&receipts,&live_fronts)?;
             guard()?;
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true");

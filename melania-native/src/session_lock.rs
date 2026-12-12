@@ -57,9 +57,7 @@ impl OrdinaryLockFrame {
         intent: OrdinaryLockIntent, frame: NonZeroU64,
         dispatcher: &mut NativeMultiOutputFlips<'_, C>,
     ) -> Result<Self, String> {
-        let (topology, fronts) = dispatcher.checked_current_fronts()?;
-        let routes = fronts.into_iter().map(|(connector, crtc, _)| (connector, crtc))
-            .collect::<Vec<_>>();
+        let (topology, routes) = dispatcher.prepare_protected_repaint()?;
         Self::begin_on_routes(intent, topology, frame, &routes).map_err(str::to_owned)
     }
 
