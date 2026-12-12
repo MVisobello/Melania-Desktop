@@ -1862,6 +1862,9 @@ fn run_active_multi_shm(
         crate::native_atomic_output_test::ActiveTarget{route:*route,owned_framebuffer:ids[0]}).collect::<Vec<_>>();
     crate::native_atomic_output_test::test_active_targets(&card,&targets,&mut guard)?;
     let mut flips=NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?;
+    if let Some(clock)=startup_clock {
+        println!("MELANIA_NATIVE_QEMU_STARTUP_SWAPCHAINS_READY_MS={}",clock.elapsed().as_millis());
+    }
     match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MIXED_SCALE").as_deref() {
         Err(std::env::VarError::NotPresent)=>{},
         Ok("YES_DISPOSABLE_QEMU")=>{
@@ -2261,6 +2264,9 @@ fn run_active_multi_shm(
             endpoint.announce_live_timeout_fixture();
             Some(LiveRefresh{catalog,endpoint,epoch,transaction:None})
         } else {None};
+        if let Some(clock)=startup_clock {
+            println!("MELANIA_NATIVE_QEMU_STARTUP_MODE_ADMISSION_READY_MS={}",clock.elapsed().as_millis());
+        }
         if let Some((id,orientation @ (Degrees90|Degrees270)))=rotated_right {
             let head=flips.scaled_layout().logical().get(id).ok_or("confirmed portrait head missing")?;
             let key=modes.get(id).ok_or("confirmed portrait mode missing")?;

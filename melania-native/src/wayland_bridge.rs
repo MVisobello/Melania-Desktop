@@ -6984,10 +6984,11 @@ fn qemu_startup_budget(extended:bool,fresh:bool)->Duration {
 fn finish_failed_qemu_startup<E:std::fmt::Display>(
     wait_error:std::sync::mpsc::RecvTimeoutError,cleanup:std::thread::Result<Result<(),E>>,
 )->String {
+    let startup=format!("multihead compositor did not receive the verified startup receipt: {wait_error}");
     match cleanup {
-        Ok(Err(failure))=>failure.to_string(),
-        Ok(Ok(()))=>format!("multihead compositor startup missed both scanout receipts: {wait_error}"),
-        Err(_)=>"multihead compositor worker panicked before its first presentation".into(),
+        Ok(Err(failure))=>format!("{startup}; worker result during shutdown: {failure}"),
+        Ok(Ok(()))=>startup,
+        Err(_)=>format!("{startup}; worker panicked during shutdown"),
     }
 }
 
@@ -7064,7 +7065,11 @@ mod qemu_startup_mailbox_tests {
         let expired=receiver.recv_timeout(Duration::ZERO).unwrap_err();
         sender.send(()).unwrap();
         assert!(finish_failed_qemu_startup(expired,Ok(Ok::<_,&str>(()))).contains("timed out"));
-        assert_eq!(finish_failed_qemu_startup(expired,Ok(Err("rollback failed"))),"rollback failed");
+        let combined=finish_failed_qemu_startup(expired,Ok(Err("rollback failed")));
+        assert!(combined.contains("timed out") && combined.contains("rollback failed"));
+        let disconnected=finish_failed_qemu_startup(std::sync::mpsc::RecvTimeoutError::Disconnected,
+            Ok(Err("worker never reached readiness")));
+        assert!(disconnected.contains("disconnected") && disconnected.contains("never reached readiness"));
     }
 }
 
@@ -7142,7 +7147,9 @@ fn stage_embedded_multi_shm(
             TRANSLATED_STARTUP_FORBIDDEN.into_iter().all(|flag|std::env::var_os(flag).is_none()),
         |flag|std::env::var(flag).as_deref()==Ok("YES_DISPOSABLE_QEMU"),
     ) || gtk_plain_revert_startup;
-    let startup_clock=(diagnostic || slower_qemu_fresh_import).then(Instant::now);
+    // Keep timing evidence in every invocation of this QEMU-only worker,
+    // including the ordinary eight-second lane. Do not change any budget.
+    let startup_clock=Some(Instant::now());
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-kms-multi-shm".into()).spawn(move || {
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
