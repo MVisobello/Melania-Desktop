@@ -10334,11 +10334,20 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
             state.poll_continuous_kms()?;
         }
-        if state.live_lock_hold.is_some() && live_lock_signal.load(Ordering::Relaxed) &&
-            !state.lock_input.input_blocked() &&
-            !state.persistent_stop_pending() && state.continuous_two_window_presented &&
-            state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
-            state.direct_gpu_clients.is_idle() {
+        if state.live_lock_hold.is_some() && live_lock_signal.swap(false,Ordering::Relaxed) {
+            // Direct SHM publishes role membership only after its verified
+            // KMS ACK. The legacy copied-scene two-window flag is not set by
+            // this backend, even with both direct app surfaces on screen.
+            let shown=state.presented_output_membership.mapped_count();
+            let live=state.known_window_surfaces.live_count();
+            let idle=state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
+                state.direct_gpu_clients.is_idle();
+            if state.lock_input.input_blocked() || state.persistent_stop_pending() ||
+                state.continuous_frame_count!=12 || shown!=2 || live!=2 || !idle {
+                return Err(format!(
+                    "isolated live lock requires a settled direct desktop: frames={} mapped={shown} live={live} idle={idle}",
+                    state.continuous_frame_count).into());
+            }
             if !begin_lock_input_isolation(&mut state) {
                 return Err("isolated live renderer did not obtain a pending request".into());
             }
