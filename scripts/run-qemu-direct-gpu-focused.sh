@@ -610,5 +610,6 @@ if [[ "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xw
 fi
 if [[ "$guest_arg" == --live-lock-auth-only ]]; then
   grep -Fqx 'MELANIA_QEMU_LIVE_LOCK_HOST_AUTH_CAPTURES_PASS=true' "$observer_log"
+  grep -Fqx 'MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true' "$observer_log"
 fi
 echo 'MELANIA_QEMU_FOCUSED_DIRECT_GPU_RESULT=PASS'

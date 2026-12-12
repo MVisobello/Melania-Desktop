@@ -284,6 +284,10 @@ struct Client {
     tab_guest_release:bool,
     wake_input_probe:bool,
     wake_key_focus_b:bool,
+    live_lock_input_probe:bool,
+    live_lock_focus_b:bool,
+    live_lock_key_edges:u8,
+    live_lock_input_error:bool,
     wake_pointer_focus_b:bool,
     wake_clicked_b:u8,
     wake_f9_b:u8,
@@ -529,6 +533,35 @@ impl Dispatch<wl_keyboard::WlKeyboard,()> for Client {
                             (1,Value(Released))=>2,
                             (current,_)=>current,
                         };
+                    }
+                },
+                _=>{},
+            }
+            return;
+        }
+        if s.live_lock_input_probe {
+            use wayland_client::WEnum::Value;
+            use wl_keyboard::KeyState::{Pressed,Released};
+            match event {
+                wl_keyboard::Event::Enter{surface,..}=>
+                    s.live_lock_focus_b=s.second_surface.as_ref()==Some(&surface),
+                wl_keyboard::Event::Leave{..}=>s.live_lock_focus_b=false,
+                wl_keyboard::Event::Key{key,state,..}=>{
+                    if s.frame_done_count!=12 || !s.live_lock_focus_b ||
+                        !matches!((s.live_lock_key_edges,key,state),
+                            (0,65,Value(Pressed)) | (1,65,Value(Released)) |
+                            (2,67,Value(Pressed)) | (3,67,Value(Released))) {
+                        // F8 must never reach either original surface, even
+                        // delayed until after the compositor reopens input.
+                        s.live_lock_input_error=true;
+                    } else {
+                        s.live_lock_key_edges+=1;
+                        match s.live_lock_key_edges {
+                            2=>println!("MELANIA_QEMU_LIVE_LOCK_CLIENT_BASELINE_KEYS=true"),
+                            4=>println!("MELANIA_QEMU_LIVE_LOCK_CLIENT_RESTORED_KEYS=true"),
+                            _=>{},
+                        }
+                        let _=std::io::stdout().flush();
                     }
                 },
                 _=>{},
@@ -1037,7 +1070,14 @@ fn main()->Result<(),Box<dyn Error>> {
             println!("MELANIA_QEMU_XDG_SHM_MULTIHEAD_CLIENT_MODE size={width}x{height} refresh_millihz={refresh}");
         }
     }
-    let _keyboard=if state.alt_tab_probe || state.tab_probe || state.hover_focus_probe || state.wake_input_probe {
+    state.live_lock_input_probe=match std::env::var("MELANIA_QEMU_LIVE_LOCK_INPUT_CLIENT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm &&
+            std::env::var("MELANIA_QEMU_LIVE_LOCK_HOLD_CLIENT").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        _=>return Err("live lock input requires the explicit two-head hold fixture".into()),
+    };
+    let _keyboard=if state.alt_tab_probe || state.tab_probe || state.hover_focus_probe ||
+        state.wake_input_probe || state.live_lock_input_probe {
         Some(state.seat.as_ref().ok_or("real wl_seat required for Alt+Tab")?
             .get_keyboard(&qh,()))
     } else {None};
@@ -1890,9 +1930,10 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         loop {
             match queue.roundtrip(&mut state) {
-                Ok(_) if first.is_alive() && second.is_alive() && state.frame_done_count==12=>
-                    thread::sleep(Duration::from_millis(30)),
-                Err(_) if connection.protocol_error().is_none()=>{
+                Ok(_) if first.is_alive() && second.is_alive() && state.frame_done_count==12 &&
+                    !state.live_lock_input_error=>thread::sleep(Duration::from_millis(30)),
+                Err(_) if connection.protocol_error().is_none() && !state.live_lock_input_error &&
+                    (!state.live_lock_input_probe || state.live_lock_key_edges==4)=>{
                     println!("MELANIA_QEMU_LIVE_LOCK_CLIENT_SERVER_CLOSED=true");
                     return Ok(());
                 }

@@ -16,7 +16,7 @@ def wait_marker(serial, marker, deadline):
     raise RuntimeError(f"missing VM marker: {marker}")
 
 
-def dump(qmp, path, head):
+def qmp_command(qmp, execute, arguments):
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(8)
         conn.connect(str(qmp))
@@ -25,8 +25,7 @@ def dump(qmp, path, head):
                 raise RuntimeError("missing QMP greeting")
             for command in (
                 {"execute": "qmp_capabilities"},
-                {"execute": "screendump", "arguments": {
-                    "filename": str(path), "device": "melania-display", "head": head}},
+                {"execute": execute, "arguments": arguments},
             ):
                 stream.write((json.dumps(command) + "\n").encode())
                 stream.flush()
@@ -38,6 +37,9 @@ def dump(qmp, path, head):
                         break
                 else:
                     raise RuntimeError("missing QMP receipt")
+def dump(qmp, path, head):
+    qmp_command(qmp, "screendump", {
+        "filename": str(path), "device": "melania-display", "head": head})
     data = path.read_bytes()
     header = re.match(rb"P6\s+([1-9][0-9]*)\s+([1-9][0-9]*)\s+255\n", data)
     if not header:
@@ -47,6 +49,44 @@ def dump(qmp, path, head):
     if len(pixels) != dimensions[0] * dimensions[1] * 3:
         raise RuntimeError("invalid QMP pixel count")
     return dimensions, pixels
+
+
+def original_b_tablet_point(heads):
+    """Choose an interior point from B's known frame-12 SHM color."""
+    (left_width, left_height), _ = heads[0]
+    (right_width, right_height), right_pixels = heads[1]
+    color = bytes((34, 222, 121))
+    hits = [(i % right_width, i // right_width)
+            for i in range(right_width * right_height)
+            if right_pixels[i * 3:i * 3 + 3] == color]
+    if not hits:
+        raise RuntimeError("original window B is not visible on the right head")
+    x = (min(p[0] for p in hits) + max(p[0] for p in hits)) // 2
+    y = (min(p[1] for p in hits) + max(p[1] for p in hits)) // 2
+    if not (5 <= x < right_width - 5 and 5 <= y < right_height - 5 and
+            all(right_pixels[(row * right_width + col) * 3:
+                             (row * right_width + col) * 3 + 3] == color
+                for row in range(y - 5, y + 6) for col in range(x - 5, x + 6))):
+        raise RuntimeError("B did not contain the input probe point")
+    return ((left_width + x) * 32767 // (left_width + right_width - 1),
+            y * 32767 // (max(left_height, right_height) - 1))
+
+
+def qmp_input(qmp, *events):
+    qmp_command(qmp, "input-send-event", {"events": list(events)})
+
+
+def select_original_b(qmp, point):
+    qmp_input(qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
+                     for axis, value in zip(("x", "y"), point)))
+    for down in (True, False):
+        qmp_input(qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
+
+
+def press_key(qmp, name):
+    for down in (True, False):
+        qmp_input(qmp, {"type": "key", "data": {"down": down,
+                  "key": {"type": "qcode", "data": name}}})
 
 
 def main():
@@ -64,6 +104,12 @@ def main():
     with socket.socket(socket.AF_UNIX) as phase:
         phase.settimeout(8)
         phase.connect(str(args.phase))
+        if args.authenticate:
+            point = original_b_tablet_point(before)
+            phase.sendall(b"B")
+            select_original_b(args.qmp, point)
+            press_key(args.qmp, "f7")
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true", deadline)
         phase.sendall(b"L")
         wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_OPAQUE_READY=true", deadline)
         for sample in range(2):
@@ -78,17 +124,24 @@ def main():
                 size, pixels = dump(args.qmp, args.report / f"live-lock-denied-{head}.ppm", head)
                 if size != before[head][0] or any(pixels):
                     raise RuntimeError(f"rejected credential exposed head {head}")
+            select_original_b(args.qmp, point)
+            press_key(args.qmp, "f8")
             phase.sendall(b"A")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true", deadline)
             for head in range(2):
                 restored = dump(args.qmp, args.report / f"live-lock-restored-{head}.ppm", head)
                 if restored != before[head]:
                     raise RuntimeError(f"head {head} did not restore its original application pixels")
+            phase.sendall(b"K")
+            select_original_b(args.qmp, point)
+            press_key(args.qmp, "f9")
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true", deadline)
         phase.sendall(b"Q")
     wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_HOLD_PASS=true", deadline)
     if args.authenticate:
         wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_AUTH_PASS=true", deadline)
         print("MELANIA_QEMU_LIVE_LOCK_HOST_AUTH_CAPTURES_PASS=true")
+        print("MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true")
     print("MELANIA_QEMU_LIVE_LOCK_HOST_CAPTURES_PASS=true")
 
 

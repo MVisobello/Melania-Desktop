@@ -2035,7 +2035,9 @@ run_live_lock_hold_probe() (
   local auth="${1:-no}"
   local dir server_pid='' client_pid='' socket='' phase
   local -a server=(/mnt/melania-native/melania-native --experimental-wayland-seat)
+  local -a client_input=()
   if [[ "$auth" == yes ]]; then
+    client_input=(MELANIA_QEMU_LIVE_LOCK_INPUT_CLIENT=YES_DISPOSABLE_QEMU)
     server=(env MELANIA_QEMU_LIVE_AUTH_ACCOUNT=YES_DISPOSABLE_QEMU
       /usr/bin/python3 /mnt/melania-native/live-lock-account.py)
   fi
@@ -2085,12 +2087,17 @@ run_live_lock_hold_probe() (
   MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
   MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_LIVE_LOCK_HOLD_CLIENT=YES_DISPOSABLE_QEMU \
-    /mnt/melania-native/melania-two-continuous-client > "$dir/client.log" 2>&1 &
+    env "${client_input[@]}" /mnt/melania-native/melania-two-continuous-client > "$dir/client.log" 2>&1 &
   client_pid=$!
   live_lock_wait "$dir/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
   grep -Eq '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$' "$dir/server.log" ||
     fatal 'live_lock_original_desktop_scanout_missing'
   report 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'
+  if [[ "$auth" == yes ]]; then
+    [[ "$(timeout 35 head -c 1 <&"$phase")" == B ]] || fatal 'live_lock_host_did_not_send_baseline_keys'
+    live_lock_wait "$dir/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_BASELINE_KEYS=true$'
+    report 'MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true'
+  fi
   [[ "$(timeout 35 head -c 1 <&"$phase")" == L ]] || fatal 'live_lock_host_did_not_capture_desktop'
   kill -USR1 "$server_pid"
   live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true$'
@@ -2108,6 +2115,9 @@ run_live_lock_hold_probe() (
     live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true$'
     kill -0 "$client_pid" || fatal 'live_lock_original_client_died_during_restore'
     report 'MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true'
+    [[ "$(timeout 35 head -c 1 <&"$phase")" == K ]] || fatal 'live_lock_host_did_not_send_restored_keys'
+    live_lock_wait "$dir/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_RESTORED_KEYS=true$'
+    report 'MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true'
   fi
   [[ "$(timeout 35 head -c 1 <&"$phase")" == Q ]] || fatal 'live_lock_host_did_not_finish_capture'
   kill -TERM "$server_pid"
