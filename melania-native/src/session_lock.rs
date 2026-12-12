@@ -159,6 +159,17 @@ impl SessionReauth {
         self.auth.revoke();
     }
 
+    /// Open an ordinary lock request and cancel any leftover verification.
+    /// Unlike seat loss, this makes one new revision and keeps it pending.
+    /// The bridge must then isolate input; the renderer proves all outputs.
+    pub fn begin_lock(&mut self, lock: &mut SessionLock) -> bool {
+        if !lock.request_lock() {
+            return false;
+        }
+        self.revoke();
+        true
+    }
+
     /// Called by the bridge before clearing the current seat's focus and grabs.
     /// Pending auth and rendering evidence are invalid after any such loss.
     /// Leave an ordinary unlocked session unlocked; a protected session
@@ -500,6 +511,22 @@ mod tests {
         let frame=filled_lock_frame(&lock,&seat);
         seat.revoke();
         assert!(finish_current(frame,&lock,&seat,false,&current).is_err());
+    }
+
+    #[test]
+    fn new_lock_preserves_its_revision_until_an_actual_seat_loss() {
+        let mut lock = SessionLock::default();
+        let mut reauth = SessionReauth::default();
+        assert!(reauth.begin_lock(&mut lock));
+        let pending = lock.revision();
+        assert_eq!(lock.phase(), LockPhase::LockRequested);
+        assert!(lock.input_blocked());
+        assert!(!reauth.begin_lock(&mut lock));
+        assert_eq!(lock.revision(), pending);
+        reauth.invalidate_for_seat_loss(&mut lock);
+        assert_ne!(lock.revision(), pending);
+        assert_eq!(lock.phase(), LockPhase::LockRequested);
+        assert!(lock.input_blocked());
     }
 
 }
