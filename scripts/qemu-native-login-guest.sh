@@ -226,8 +226,11 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_OBSERVATION_MATCHED=true'
     await_graphical "$log" '^MELANIA_NATIVE_INSTALLED_RUNTIME_LOGIN_BOUND=true$'
     printf '%s\n' 'MELANIA_QEMU_DM_COMPOSITOR_PID_LOGIN_BOUND=true'
-    if [[ -f "$payload/panel-opt-in" &&
-          "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ]]; then
+    native_bootstrap_mode=
+    if [[ -f "$payload/panel-opt-in" ]]; then native_bootstrap_mode="$(cat "$payload/panel-opt-in")"; fi
+    empty_shell_lock=no
+    if [[ "$native_bootstrap_mode" == INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU ]]; then empty_shell_lock=yes; fi
+    if [[ "$native_bootstrap_mode" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU || "$empty_shell_lock" == yes ]]; then
       await_graphical "$log" '^MELANIA_NATIVE_SHELL_BOOTSTRAP_KERNEL_PEER=true$'
       await_graphical "$log" '^MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true height=[0-9]{2}$'
       await_graphical "$log" '^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=1 connector=[1-9][0-9]* slot=1$'
@@ -245,77 +248,89 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       [[ "$bus_owner" == "u $shell_pid" ]] || die wrong_installed_native_shell_bus_owner
       printf 'MELANIA_QEMU_DM_NATIVE_SHELL_HEIGHT=%s\n' "$panel_height"
       printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_READY=true'
+      if [[ "$empty_shell_lock" != yes ]]; then
+        phase_expect Q
+        exec {phase}>&-
+        publish_root_observation "$old_id" shell-startup-complete
+      fi
+    else
+      await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
+      await_graphical "$log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$'
+      if [[ -f "$payload/panel-opt-in" ]]; then
+        printf '%s\n' 'MELANIA_QEMU_DM_RETAINED_PANEL_BASE_READY=true'
+        phase_expect P
+        publish_root_observation "$old_id" start-retained-panel
+        await_graphical "$base/user/native.log" '^MELANIA_NATIVE_USER_BUS_BOUND=true$'
+        await_graphical "$base/user/native.log" '^MELANIA_QEMU_DM_RETAINED_PANEL_USER_BUS_PID_BOUND=true$'
+        printf '%s\n' 'MELANIA_QEMU_DM_RETAINED_PANEL_NATIVE_USER_BUS_VERIFIED=true'
+        await_graphical "$base/user/panel.log" '^MELANIA_PANEL_STAGE=taskbar_presented ms=[0-9]+$'
+        await_graphical "$log" '^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
+        panel_height="$(awk '
+          /^MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE_ACK serial=[1-9][0-9]* width=1280 height=[0-9][0-9]$/ {
+            split($NF, extent, "="); height=extent[2]
+          }
+          /^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=/ {print height; exit}
+        ' "$log")"
+        [[ "$panel_height" =~ ^[0-9]{2}$ ]] && ((panel_height >= 40 && panel_height <= 80)) ||
+          die installed_panel_has_no_acknowledged_height
+        printf 'MELANIA_QEMU_DM_RETAINED_PANEL_HEIGHT=%s\n' "$panel_height"
+      fi
+      printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'
+      phase_expect B
+      wait_focus 1
+      printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_CLICK_FOCUSED=true'
+      await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_BASELINE_KEYS=true$'
+      await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_ORDINARY_FUNCTION_KEY state=Released current_seat=true$'
+      printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true'
+    fi
+    if [[ "$native_bootstrap_mode" != INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ]]; then
+      phase_expect L
+      # Each edge is sent only after the previous real guest edge was observed.
+      # This removes USB polling and host/guest scheduling from chord ordering.
+      for spec in 'META_DOWN 1 Forward' 'LETTER_DOWN 1 Consume' 'LETTER_UP 0 Consume' 'META_UP 0 Request'; do
+        read -r edge count action <<< "$spec"
+        await_graphical "$log" "^MELANIA_NATIVE_QEMU_SHORTCUT_EDGE=${edge} registered=true fixture=true count=${count} action=${action}$"
+        printf 'MELANIA_QEMU_LIVE_LOCK_SHORTCUT_EDGE_%s=true\n' "$edge"
+      done
+      # This installed lane must be driven by the registered USB keyboard.
+      # No signal fallback is available; require the compositor's receipt.
+      await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_LOCAL_SHORTCUT=true$'
+      if [[ "$empty_shell_lock" != yes ]]; then
+        await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_SHORTCUT_MODIFIER_PAIR=true$'
+      fi
+      printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_LOCAL_SHORTCUT_OBSERVED=true'
+      for marker in 'HOLD_VERIFIED=true' 'STATE_PUBLISHED=true' 'GRAPHICAL_FRONTS=true'; do
+        await_graphical "$log" "^MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}$"
+      done
+      await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME=[1-9][0-9]*$'
+      printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_GRAPHICAL_READY=true'
+      phase_expect C
+      read -r credential < "$base/greeter/secret"
+      [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die invalid_graphical_fixture_credential
+      printf '%s\n' "$credential" >&"$phase"
+      unset credential
+      for marker in 'PAM_DENIED=true' 'GRAPHICAL_REJECTED_FRONTS=true'; do
+        await_graphical "$log" "^MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}$"
+      done
+      await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_REJECTED_BRIDGE_FRAME=[1-9][0-9]*$'
+      printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true'
+      await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_DESKTOP_RESTORED=true$'
+      await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true$'
+      printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true'
+      if [[ "$empty_shell_lock" != yes ]]; then
+        phase_expect K
+        wait_focus 2
+        printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true'
+        await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_RESTORED_KEYS=true$'
+        printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true'
+      fi
       phase_expect Q
       exec {phase}>&-
-      publish_root_observation "$old_id" shell-startup-complete
-    else
-    await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
-    await_graphical "$log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$'
-    if [[ -f "$payload/panel-opt-in" ]]; then
-      printf '%s\n' 'MELANIA_QEMU_DM_RETAINED_PANEL_BASE_READY=true'
-      phase_expect P
-      publish_root_observation "$old_id" start-retained-panel
-      await_graphical "$base/user/native.log" '^MELANIA_NATIVE_USER_BUS_BOUND=true$'
-      await_graphical "$base/user/native.log" '^MELANIA_QEMU_DM_RETAINED_PANEL_USER_BUS_PID_BOUND=true$'
-      printf '%s\n' 'MELANIA_QEMU_DM_RETAINED_PANEL_NATIVE_USER_BUS_VERIFIED=true'
-      await_graphical "$base/user/panel.log" '^MELANIA_PANEL_STAGE=taskbar_presented ms=[0-9]+$'
-      await_graphical "$log" '^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
-      panel_height="$(awk '
-        /^MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE_ACK serial=[1-9][0-9]* width=1280 height=[0-9][0-9]$/ {
-          split($NF, extent, "="); height=extent[2]
-        }
-        /^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=/ {print height; exit}
-      ' "$log")"
-      [[ "$panel_height" =~ ^[0-9]{2}$ ]] && ((panel_height >= 40 && panel_height <= 80)) ||
-        die installed_panel_has_no_acknowledged_height
-      printf 'MELANIA_QEMU_DM_RETAINED_PANEL_HEIGHT=%s\n' "$panel_height"
-    fi
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'
-    phase_expect B
-    wait_focus 1
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_CLICK_FOCUSED=true'
-    await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_BASELINE_KEYS=true$'
-    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_ORDINARY_FUNCTION_KEY state=Released current_seat=true$'
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true'
-    phase_expect L
-    # Each edge is sent only after the previous real guest edge was observed.
-    # This removes USB polling and host/guest scheduling from chord ordering.
-    for spec in 'META_DOWN 1 Forward' 'LETTER_DOWN 1 Consume' 'LETTER_UP 0 Consume' 'META_UP 0 Request'; do
-      read -r edge count action <<< "$spec"
-      await_graphical "$log" "^MELANIA_NATIVE_QEMU_SHORTCUT_EDGE=${edge} registered=true fixture=true count=${count} action=${action}$"
-      printf 'MELANIA_QEMU_LIVE_LOCK_SHORTCUT_EDGE_%s=true\n' "$edge"
-    done
-    # This installed lane must be driven by the registered USB keyboard.
-    # No signal fallback is available; require the compositor's receipt.
-    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_LOCAL_SHORTCUT=true$'
-    await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_SHORTCUT_MODIFIER_PAIR=true$'
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_LOCAL_SHORTCUT_OBSERVED=true'
-    for marker in 'HOLD_VERIFIED=true' 'STATE_PUBLISHED=true' 'GRAPHICAL_FRONTS=true'; do
-      await_graphical "$log" "^MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}$"
-    done
-    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME=[1-9][0-9]*$'
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_GRAPHICAL_READY=true'
-    phase_expect C
-    read -r credential < "$base/greeter/secret"
-    [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die invalid_graphical_fixture_credential
-    printf '%s\n' "$credential" >&"$phase"
-    unset credential
-    for marker in 'PAM_DENIED=true' 'GRAPHICAL_REJECTED_FRONTS=true'; do
-      await_graphical "$log" "^MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}$"
-    done
-    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_REJECTED_BRIDGE_FRAME=[1-9][0-9]*$'
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true'
-    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_DESKTOP_RESTORED=true$'
-    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true$'
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true'
-    phase_expect K
-    wait_focus 2
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true'
-    await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_RESTORED_KEYS=true$'
-    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true'
-    phase_expect Q
-    exec {phase}>&-
-    publish_root_observation "$old_id" lock-complete
+      if [[ "$empty_shell_lock" == yes ]]; then
+        publish_root_observation "$old_id" shell-startup-complete
+      else
+        publish_root_observation "$old_id" lock-complete
+      fi
     fi
   fi
   retirement_deadline=$((SECONDS+25))
@@ -406,6 +421,11 @@ elif [[ "$workload" == graphical-lock ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true' "$base/user/native.log")" == 1 ]] ||
       die installed_native_shell_startup_retirement_unverified
     printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_THEN_LABWC_PASS=true'
+  elif [[ -f "$payload/panel-opt-in" &&
+          "$(cat "$payload/panel-opt-in")" == INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_LOCK_SESSION_PASS=true' "$base/user/native.log")" == 1 ]] ||
+      die installed_native_empty_shell_auth_retirement_unverified
+    printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_LOCK_THEN_LABWC_PASS=true'
   else
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_SESSION_PASS=true' "$base/user/native.log")" == 1 ]] ||
       die installed_graphical_retirement_unverified

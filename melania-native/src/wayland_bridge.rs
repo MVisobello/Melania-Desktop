@@ -9675,7 +9675,9 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     };
     let panel_opt_in=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL");
     let retained_panel_lock=panel_opt_in.as_deref()==Ok("INSTALLED_LOCK_DISPOSABLE_QEMU");
-    let native_shell_start=panel_opt_in.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU");
+    let native_empty_lock=panel_opt_in.as_deref()==Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU");
+    let native_shell_start=panel_opt_in.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU") ||
+        native_empty_lock;
     let panel_scope=multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
@@ -9694,6 +9696,11 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             !state.qemu_lock_shortcut && !qemu_graphical_hold && trusted_lock_pid.is_none() &&
             trusted_ime_pid.is_none() &&
             std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").is_none()=>true,
+        Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU") if panel_scope && installed_login.is_some() &&
+            qemu_graphical_auth && state.qemu_lock_shortcut && trusted_lock_pid.is_none() &&
+            trusted_ime_pid.is_none() &&
+            std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").is_none()=>true,
         _=>return Err("retained panel requires the isolated multihead desktop proof".into()),
     };
@@ -10977,7 +10984,23 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             let live=state.known_window_surfaces.live_count();
             let idle=state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
                 state.direct_gpu_clients.is_idle();
-            let cohort=if retained_panel_lock {
+            let cohort=if native_empty_lock {
+                state.native_shell_bootstrap_painted && state.native_shell_child_pid.is_some() &&
+                    state.direct_gpu_slots.is_empty() && shown==1 && live==1 &&
+                    state.known_window_surfaces.retiring_count()==0 &&
+                    state.retained_panel_probe.as_ref().is_some_and(|panel|{
+                        let role=panel.surface.wl_surface();
+                        let connector=panel.binding.connector();
+                        state.verified_shm_outputs.as_ref().is_some_and(|outputs|
+                            panel.binding.still_current(&state.presented_output_membership,&outputs.layout)) &&
+                        state.presented_output_membership.registered_output(connector).as_ref()==Some(&state.output) &&
+                        panel.slot==1 && panel.mapped && !panel.destroyed && role.is_alive() &&
+                        state.known_window_surfaces.get(panel.slot)==Some(role) &&
+                        state.presented_output_membership.assignment(role)
+                            .is_some_and(|assignment|assignment.entered.as_slice()==[connector]) &&
+                        panel.pending.is_none() && panel.inflight.is_none() && panel.deferred.is_none()
+                    })
+            } else if retained_panel_lock {
                 let app_slots=[1,2].into_iter().all(|slot| {
                     state.known_window_surfaces.get(slot).is_some_and(|app|
                         app.is_alive() && state.direct_gpu_slots.contains(&slot) &&
@@ -11149,7 +11172,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                     live_auth_pending=false;
                     live_auth_restored=true;
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true");
-                    if retained_panel_lock {
+                    if (retained_panel_lock || native_empty_lock) && state.retained_panel_probe.is_some() {
                         state.admit_acknowledged_panel_buffer()?;
                         state.submit_continuous_frame()?;
                     }
