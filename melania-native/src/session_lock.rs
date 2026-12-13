@@ -200,11 +200,12 @@ impl QemuPromptPresented {
             self.lease!=locked.lease || self.topology.generation()!=locked.scope.topology {
             return None;
         }
-        let device=registry.unique_qemu_prompt_keyboard()?.to_owned();
+        let (device,registration)=registry.unique_qemu_prompt_registration()?;
+        let device=device.to_owned();
         let entry_scope=EntryScope{session:locked.scope,presented_frame:self.frame};
         let keyboard=ProtectedKeyboard::new(entry_scope,device.clone(),
             registry.generation(),admitted_after_us,"us")?;
-        Some(QemuPromptKeyboard{entry_scope,receipt:self,device,keyboard})
+        Some(QemuPromptKeyboard{entry_scope,receipt:self,device,registration,keyboard})
     }
 
 }
@@ -214,6 +215,7 @@ pub struct QemuPromptKeyboard {
     entry_scope:crate::native_wake_auth::prompt_entry::EntryScope,
     receipt:QemuPromptPresented,
     device:String,
+    registration:crate::input_registry::DeviceRegistration,
     keyboard:crate::native_prompt_keyboard::ProtectedKeyboard,
 }
 
@@ -232,7 +234,7 @@ impl QemuPromptKeyboard {
     )->bool{
         let current=(lock.current_auth_target(self.entry_scope.session,&self.receipt.outputs) &&
             presentation.accepts(self.receipt.lease,registry.seat_active())).then_some(self.entry_scope);
-        self.keyboard.reconcile(current,registry.generation(),registry.unique_qemu_prompt_keyboard()==Some(self.device.as_str()))
+        self.keyboard.reconcile(current,registry.generation(),registry.unique_qemu_prompt_registration()==Some((self.device.as_str(),self.registration)))
     }
 
     pub fn discard_hold_submission(
