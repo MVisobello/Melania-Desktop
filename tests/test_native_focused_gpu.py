@@ -181,6 +181,27 @@ class NativeFocusedGpu(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"unexpected graphical pixel"):
             verify(size,pixels)
 
+    def test_rejected_palette_is_required_on_primary_after_pam_denial(self):
+        verify=run_path(str(ROOT/"scripts/qemu-live-lock-hold-host.py"))["verify_graphical_primary"]
+        size=(1280,800)
+        pixels=bytearray(size[0]*size[1]*3)
+        def fill(x,y,w,h,rgb):
+            for row in range(y,y+h):
+                offset=(row*size[0]+x)*3
+                pixels[offset:offset+w*3]=bytes(rgb)*w
+        fill(494,338,292,124,(24,31,44))
+        fill(518,386,244,36,(255,164,164))
+        fill(520,388,240,32,(10,15,24))
+        fill(518,358,10,5,(249,250,252))
+        fill(530,398,10,5,(249,250,252))
+        fill(518,434,10,5,(255,164,164))
+        verify(size,pixels,rejected=True)
+        with self.assertRaises(RuntimeError):
+            verify(size,pixels)
+        fill(518,434,10,5,(138,187,255))
+        with self.assertRaises(RuntimeError):
+            verify(size,pixels,rejected=True)
+
     def test_native_xwayland_multihead_remains_distinct_from_single_head_case(self):
         self.assertIn("run_native_xwayland_clipboard_probe 1", GUEST)
         self.assertIn("MELANIA_QEMU_FOCUSED_NATIVE_XWAYLAND_MULTIHEAD_PASS=true", HOST)

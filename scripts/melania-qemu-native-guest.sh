@@ -2135,6 +2135,8 @@ run_live_lock_hold_probe() (
     if [[ "$graphical" == pam ]]; then
       # This mode has no credential pipe and sends no PAM signals.
       live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true$'
+      live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_REJECTED_FRONTS=true$'
+      live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_REJECTED_BRIDGE_FRAME=[1-9][0-9]*$'
       report 'MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true'
     else
       [[ "$(timeout 35 head -c 1 <&"$phase")" == D ]] || fatal 'live_lock_host_did_not_capture_opaque_heads'
