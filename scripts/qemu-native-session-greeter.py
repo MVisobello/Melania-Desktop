@@ -154,7 +154,10 @@ def run() -> None:
             time.sleep(120)
             return
         secret = private_fixture_file(state / "secret")
-        if not re.fullmatch(r"[a-f0-9]{48}", secret):
+        workload = Path(PAYLOAD) / "login-workload"
+        selected = workload.read_text().strip() if workload.is_file() else ""
+        pattern = r"[a-f0-9]{24}" if selected == "graphical-lock" else r"[a-f0-9]{48}"
+        if not re.fullmatch(pattern, secret):
             raise RuntimeError("invalid disposable credential format")
         if stage == "native":
             with connect_greetd() as connection:
@@ -164,8 +167,7 @@ def run() -> None:
                 if roundtrip(connection, {"type": "cancel_session"})["type"] not in {"success", "error"}:
                     raise RuntimeError("greetd did not retire the rejected conversation")
             mark("PAM_WRONG_PASSWORD_REJECTED=true")
-        workload = Path(PAYLOAD) / "login-workload"
-        if stage == "labwc" and workload.is_file() and workload.read_text().strip() in {"startup-refusal", "runtime-incomplete"}:
+        if stage == "labwc" and selected in {"startup-refusal", "runtime-incomplete", "graphical-lock"}:
             retired = require_retired_native(BASE / "fresh-login-authorized")
             mark(f"ROOT_TEARDOWN_WITNESSED id={retired}")
         with connect_greetd() as connection:

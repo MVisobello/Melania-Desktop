@@ -36,6 +36,11 @@ if [[ -f "$payload/login-workload" ]]; then
   case "$(cat "$payload/login-workload")" in
     startup-refusal) refusal=yes ;;
     runtime-incomplete) runtime_incomplete=yes ;;
+    graphical-lock)
+      if [[ "$mode" == native ]]; then
+        source "$payload/login-lock-session.sh"
+        exit 0
+      fi ;;
   esac
 fi
 child=''

@@ -75,6 +75,37 @@ def take_host_credential(directory):
     return secret
 
 
+def read_installed_guest_credential(phase):
+    """Read one bounded record from the private installed-VM phase socket.
+
+    The guest's disposable login is also used for the keyboard-based lock
+    test. Never place the record in the ISO, artifacts, output or errors.
+    """
+    import time
+    frame = bytearray(25)
+    end = time.monotonic() + 8
+    original_timeout = phase.gettimeout()
+    try:
+        offset = 0
+        while offset < len(frame):
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            phase.settimeout(remaining)
+            count = phase.recv_into(memoryview(frame)[offset:], len(frame) - offset)
+            if not count:
+                raise ValueError
+            offset += count
+        if frame[-1] != 10 or not PASSWORD.fullmatch(memoryview(frame)[:-1]):
+            raise ValueError
+        return bytes(memoryview(frame)[:-1])
+    except (OSError, ValueError):
+        raise RuntimeError("invalid private installed-VM credential record") from None
+    finally:
+        frame[:] = bytes(len(frame))
+        phase.settimeout(original_timeout)
+
+
 def wrong_for(secret):
     if not PASSWORD.fullmatch(secret):
         raise ValueError("invalid disposable credential")

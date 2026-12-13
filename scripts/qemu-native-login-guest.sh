@@ -56,7 +56,22 @@ made_greeter=1
 uid="$(id -u "$guest")"
 install -d -o "$guest" -g "$(id -gn "$guest")" -m 0700 "$base/user" "$base/user/empty-config" "$shm"
 install -d -o "$greeter" -g "$(id -gn "$greeter")" -m 0700 "$base/greeter"
-secret="$(python3 -c 'from secrets import token_hex; print(token_hex(24))')"
+graphical=no
+if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == graphical-lock ]]; then
+  graphical=yes
+  [[ -f "$payload/login-lock-session.sh" && -x /usr/libexec/melania/pam-verifier &&
+     -f /etc/pam.d/melania-native-lock ]] || die graphical_lock_prerequisites_missing
+  phase_port=/dev/virtio-ports/org.melania.lock-hold
+  second=/sys/class/drm/card0-Virtual-2
+  modprobe virtio_console
+  for _ in $(seq 1 50); do [[ -c "$phase_port" ]] && break; sleep .1; done
+  [[ -c "$phase_port" && -w "$second/status" && "$(cat "$second/enabled")" == disabled ]] ||
+    die graphical_lock_device_missing
+  printf '%s\n' on > "$second/status"
+fi
+bytes=24
+[[ "$graphical" != yes ]] || bytes=12
+secret="$(python3 -c 'from secrets import token_hex; from sys import argv; print(token_hex(int(argv[1])))' "$bytes")"
 printf '%s:%s\n' "$guest" "$secret" | chpasswd
 printf '%s\n' "$secret" > "$base/greeter/secret"
 unset secret
@@ -93,6 +108,10 @@ if [[ -f "$payload/login-workload" ]]; then
       [[ -f "$payload/login-runtime-witness.py" && ! -e "$payload/login-measure.py" &&
          ! -e "$payload/previous.deb" ]] || die runtime_incomplete_requires_single_package_and_witness
       workload=runtime-incomplete ;;
+    graphical-lock)
+      [[ "$graphical" == yes && ! -e "$payload/previous.deb" ]] ||
+        die invalid_graphical_lock_workload
+      workload=graphical-lock ;;
     *) die invalid_authenticated_workload ;;
   esac
 fi
@@ -104,7 +123,7 @@ publish_root_observation() {
   mv -T -- "$base/.root-observation" "$base/$2"
 }
 
-if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; then
+if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$workload" == graphical-lock ]]; then
   # Pin the old ID from logind, not from a log controlled by the session UID.
   initial_deadline=$((SECONDS+60))
   while :; do
@@ -136,6 +155,90 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete ]]; th
     cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die cannot_query_native_scope
     /usr/bin/python3 "$payload/login-runtime-witness.py" "$uid" "$old_id" "$cgroup" ||
       die native_runtime_not_independently_retired
+  fi
+  if [[ "$workload" == graphical-lock ]]; then
+    cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die cannot_query_graphical_scope
+    log="$base/user/render.log"
+    pending="$base/user/lock-pid"
+    until [[ -f "$pending" && ! -L "$pending" ]]; do
+      (( SECONDS < initial_deadline )) || die no_graphical_compositor_pid
+      sleep .1
+    done
+    read -r pid < "$pending"
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$cgroup" == */"$old_scope" ]] || die invalid_graphical_scope
+    live_graphical() {
+      [[ "$(readlink "/proc/$pid/exe")" == /usr/lib/melania-native-diagnostic/melania-native &&
+        "$(stat -c %u "/proc/$pid")" == "$uid" &&
+        "$(cat "/proc/$pid/cgroup")" == "0::$cgroup" &&
+        "$(loginctl show-session "$old_id" -p Active --value)" == yes &&
+        "$(cat /sys/class/tty/tty0/active)" == tty1 ]]
+    }
+    await_graphical() {
+      local f=$1 pattern=$2 end=$((SECONDS+35))
+      while ((SECONDS < end)); do
+        live_graphical || die lost_installed_graphical_session
+        [[ ! -L "$f" ]] || die unexpected_graphical_log_symlink
+        if grep -Eq "$pattern" "$f" 2>/dev/null; then return; fi
+        sleep .1
+      done
+      die "missing_graphical_marker: $pattern"
+    }
+    # Root alone owns the phase and credential. The installed compositor
+    # receives credentials only from the registered virtual USB keyboard.
+    exec {phase}<>"$phase_port"
+    phase_expect() {
+      local cmd=$1
+      [[ "$(timeout 35 head -c 1 <&"$phase")" == "$cmd" ]] ||
+        die "unexpected_graphical_host_phase: $cmd"
+      live_graphical || die lost_graphical_scope_at_host_phase
+    }
+    wait_focus() {
+      local expected=$1 end=$((SECONDS+35)) focused released
+      while ((SECONDS < end)); do
+        live_graphical || die lost_graphical_focus_scope
+        focused="$(grep -Fxc 'MELANIA_NATIVE_QEMU_LIVE_LOCK_DIRECT_FOCUS=true' "$log" || true)"
+        released="$(grep -c '^MELANIA_NATIVE_QEMU_LIVE_LOCK_CLICK pressed=false eligible=true accepted=true ' "$log" || true)"
+        [[ "$focused" == "$expected" && "$released" == "$expected" ]] && return
+        sleep .1
+      done
+      die expected_graphical_focus_missing
+    }
+    await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
+    await_graphical "$log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$'
+    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'
+    phase_expect B
+    wait_focus 1
+    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_CLICK_FOCUSED=true'
+    await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_BASELINE_KEYS=true$'
+    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true'
+    phase_expect L
+    kill -USR1 "$pid"
+    for marker in 'HOLD_VERIFIED=true' 'STATE_PUBLISHED=true' 'GRAPHICAL_FRONTS=true'; do
+      await_graphical "$log" "^MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}$"
+    done
+    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME=[1-9][0-9]*$'
+    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_GRAPHICAL_READY=true'
+    phase_expect C
+    read -r credential < "$base/greeter/secret"
+    [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die invalid_graphical_fixture_credential
+    printf '%s\n' "$credential" >&"$phase"
+    unset credential
+    for marker in 'PAM_DENIED=true' 'GRAPHICAL_REJECTED_FRONTS=true'; do
+      await_graphical "$log" "^MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}$"
+    done
+    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_REJECTED_BRIDGE_FRAME=[1-9][0-9]*$'
+    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true'
+    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_DESKTOP_RESTORED=true$'
+    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true$'
+    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true'
+    phase_expect K
+    wait_focus 2
+    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true'
+    await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_RESTORED_KEYS=true$'
+    printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true'
+    phase_expect Q
+    exec {phase}>&-
+    publish_root_observation "$old_id" lock-complete
   fi
   retirement_deadline=$((SECONDS+25))
   while :; do
@@ -201,7 +304,7 @@ awk -v refusal="$workload" -v prior="$native_id" '
   /^GREETER_ACTIVE stage=done pid=/ {d=NR; dcount++}
   END {exit !(ncount==1 && bcount==1 && fcount==1 && lcount==1 && scount==1 && dcount==1 &&
               n<bad && bad<first && first<l && l<second && second<d &&
-              ((refusal=="startup-refusal" || refusal=="runtime-incomplete") ? (gcount==1 && l<gone && gone<second) : gcount==0))}
+              ((refusal=="startup-refusal" || refusal=="runtime-incomplete" || refusal=="graphical-lock") ? (gcount==1 && l<gone && gone<second) : gcount==0))}
 ' "$base/greeter/trace" || die invalid_display_manager_or_PAM_order
 for _ in $(seq 1 100); do
   loginctl list-sessions --no-legend > "$registry"
@@ -217,6 +320,12 @@ if [[ "$workload" == startup-refusal ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true'
 elif [[ "$workload" == runtime-incomplete ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true'
+elif [[ "$workload" == graphical-lock ]]; then
+  [[ "$native_id" == "$old_id" && "$(cat "$second/enabled")" == disabled &&
+     "$(grep -Fxc 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_SESSION_PASS=true' "$base/user/native.log")" == 1 ]] ||
+    die installed_graphical_retirement_unverified
+  printf '%s\n' 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_THEN_LABWC_PASS=true'
+  printf '%s\n' 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true'
 else
   printf '%s\n' 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true'
 fi

@@ -11,7 +11,7 @@ case "$login_mode" in
 esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 case "$login_mode:$login_load" in
-  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete) ;;
+  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete|YES_DISPOSABLE_QEMU:graphical-lock) ;;
   *) die 'Nondefault login workload requires the disposable display-manager probe' ;;
 esac
 previous="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS:-}"
@@ -35,8 +35,10 @@ if [[ -n "$previous" || -n "$previous_commit" ]]; then
 fi
 lock_support="${MELANIA_QEMU_INSTALLED_LOCK_SUPPORT:-}"
 if [[ -n "$lock_support" ]]; then
-  [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:finite && -z "$previous" ]] ||
-    die 'Lock package staging requires the finite disposable display-manager probe'
+  [[ "$login_mode" == YES_DISPOSABLE_QEMU && ( "$login_load" == finite || "$login_load" == graphical-lock ) && -z "$previous" ]] ||
+    die 'Lock package staging requires the finite disposable display-manager probe or graphical-lock probe'
+elif [[ "$login_load" == graphical-lock ]]; then
+  die 'Graphical lock requires the exact optional lock package'
 fi
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -59,6 +61,14 @@ if [[ -n "$lock_support" ]]; then
      "$(dpkg-deb -f "$lock_support" Architecture)" == amd64 &&
      "$(dpkg-deb -f "$lock_support" Version)" == "$deb_version" ]] || die 'Wrong lock support package'
 fi
+lock_client="${MELANIA_QEMU_INSTALLED_GRAPHICAL_CLIENT:-}"
+if [[ "$login_load" == graphical-lock ]]; then
+  [[ -n "$lock_client" ]] || die 'Missing original graphical witness client'
+  lock_client="$(realpath -e "$lock_client")"
+  [[ -f "$lock_client" && -x "$lock_client" ]] || die 'Invalid original graphical witness client'
+elif [[ -n "$lock_client" ]]; then
+  die 'Graphical lock client is isolated to its own workload'
+fi
 previous_version=
 if [[ -n "$previous" ]]; then
   previous="$(realpath -e "$previous")"
@@ -74,7 +84,8 @@ mkdir -p "$7"
 report="$(realpath -e "$7")"
 [[ ! -e "$report/serial.log" ]] || die 'Use a fresh report directory'
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+observer=
+trap 'if [[ -n "$observer" ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
 cd "$work"
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" overlay.qcow2
 qemu-img resize -q overlay.qcow2 +4G
@@ -122,6 +133,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' runtime-incomplete > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-runtime-retirement.py" payload/login-runtime-witness.py
     files+=(login-workload login-runtime-witness.py)
+  elif [[ "$login_load" == graphical-lock ]]; then
+    printf '%s\n' graphical-lock > payload/login-workload
+    install -m 0444 "$root/scripts/qemu-native-installed-lock-session.sh" payload/login-lock-session.sh
+    install -m 0555 "$lock_client" payload/lock-client
+    files+=(login-workload login-lock-session.sh lock-client)
   fi
 fi
 (cd payload && sha256sum "${files[@]}" > SHA256SUMS)
@@ -161,9 +177,22 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU &&
   watchdog=(python3 "$root/scripts/watch-qemu-package-refusal.py" --serial "$report/serial.log"
     --receipt "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" --)
 fi
+display=(-vga virtio)
+lock_device=()
+if [[ "$login_load" == graphical-lock ]]; then
+  display=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
+  lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
+    -device virtio-serial-pci,id=lockbus
+    -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
+    -device virtserialport,bus=lockbus.0,chardev=lockphase,name=org.melania.lock-hold)
+  python3 "$root/scripts/qemu-live-lock-hold-host.py" --serial "$report/serial.log" \
+    --qmp "$work/melania-qmp.sock" --phase "$work/lock-phase.sock" --report "$report" \
+    --timeout 1170 --installed-graphical-auth > "$report/qmp-installed-lock.log" 2>&1 &
+  observer=$!
+fi
 "${watchdog[@]}" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none -vga virtio -serial "file:$report/serial.log" -monitor none -no-reboot \
+  -display none "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
@@ -173,6 +202,17 @@ fi
 [[ -s "$report/serial.log" ]] || die 'Guest produced no serial evidence'
 sed 's/\r$//' "$report/serial.log" > "$report/serial.normalized.log"
 ((status==0)) || die "QEMU failed with status $status; inspect serial evidence"
+if [[ -n "$observer" ]]; then
+  if grep -Fqx 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_SESSION_PASS=true' "$report/serial.normalized.log"; then
+    wait "$observer" || die 'Graphical host observer failed; inspect QMP evidence'
+    observer=
+    [[ "$(grep -Fxc 'MELANIA_QEMU_LIVE_LOCK_HOST_CAPTURES_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true' "$report/qmp-installed-lock.log")" == 1 ]] ||
+      die 'Missing host keyboard and both-head graphical proof'
+  else
+    die 'Installed guest did not complete its graphical lock test'
+  fi
+fi
 normalized="$report/serial.normalized.log"
 proof=MELANIA_QEMU_INSTALLED_NATIVE_KMS_RETURNED=true
 if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
@@ -189,6 +229,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   else
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'No authenticated native and Labwc sequence observed'
+  fi
+  if [[ "$login_load" == graphical-lock ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
+      die 'No verified installed lock/lifecycle and authenticated Labwc report'
   fi
   if [[ -n "$lock_support" ]]; then
     lock_sha="$(sha256sum < "$lock_support" | cut -d' ' -f1)"
