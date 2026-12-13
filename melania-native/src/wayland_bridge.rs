@@ -543,6 +543,7 @@ struct BridgeState {
     lock_wire_error:bool,
     lock_input:melania_native::session_lock::SessionLock,
     session_reauth:melania_native::session_lock::SessionReauth,
+    qemu_prompt_keyboard:Option<melania_native::session_lock::QemuPromptKeyboard>,
     blocked_keys:u32,
     blocked_buttons:u32,
     // Only the disposable QEMU Stage87 experiment tracks one Super key.
@@ -5868,13 +5869,33 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             _=>return,
         }
     }
+    // A remove/re-add can reuse an input ID between loop iterations.
+    // Tear down the protected editor on the actual device edge.
+    if !state.lock_input.input_blocked() ||
+        matches!(&event,InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}) {
+        state.qemu_prompt_keyboard=None;
+    }
     // Do not process any application input or compositor shortcut while
     // isolated. Keep device registration events flowing for seat cleanup.
     if state.lock_input.input_blocked(){
         match &event{
             InputEvent::Keyboard{event}=>{
-                if state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok(){
+                let device=event.device();
+                let id=InputDevice::id(&device);
+                if state.lifecycle.input_registry_mut().event(&id).is_ok(){
                     state.blocked_keys=state.blocked_keys.saturating_add(1);
+                    if device.has_capability(DeviceCapability::Keyboard) {
+                        if let Some(keyboard)=state.qemu_prompt_keyboard.as_mut() {
+                            let key=melania_native::session_lock::QemuPromptPhysicalKey{
+                                device:&id,time_us:event.time(),seat_key_count:event.count(),
+                                code:u32::from(event.key_code()),pressed:event.state()==KeyState::Pressed,
+                            };
+                            if keyboard.discard_hold_submission(&state.lock_input,&state.native_presentation_guard,
+                                state.lifecycle.input_registry(),key) {
+                                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_KEY_SUBMISSION_DISCARDED=true");
+                            }
+                        }
+                    }
                 }
                 return;
             }
@@ -8532,7 +8553,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
         live_lock_hold:None,
-        lock_input:Default::default(),session_reauth:Default::default(),blocked_keys:0,blocked_buttons:0,
+        lock_input:Default::default(),session_reauth:Default::default(),qemu_prompt_keyboard:None,blocked_keys:0,blocked_buttons:0,
         lock_wire_manager,lock_wire_pending:None,lock_wire_surface:None,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
@@ -10494,10 +10515,27 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if let Some((locked,reply))=published_live_lock.as_ref() {
                 if let Some(receipt)=reply.poll_qemu_prompt(locked,&state.lock_input,
                     &state.native_presentation_guard,state.lifecycle.seat_active())? {
+                    let frame=receipt.frame();
+                    let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+                    // Linux libinput input times and this boundary use CLOCK_MONOTONIC.
+                    // SAFETY: stamp is a valid, writable timespec until the call returns.
+                    if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+                        return Err("cannot obtain graphical keyboard admission time".into());
+                    }
+                    let now_us=u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+                        .and_then(|secs|secs.checked_add(u64::try_from(stamp.tv_nsec).ok()?/1_000))
+                        .ok_or("invalid graphical keyboard admission time")?;
+                    state.qemu_prompt_keyboard=Some(receipt.arm_hold_keyboard(locked,&state.lock_input,
+                        &state.native_presentation_guard,state.lifecycle.input_registry(),now_us)
+                        .ok_or("graphical lock has no sole registered keyboard or live scope")?);
                     qemu_prompt_seen=true;
-                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME={}",receipt.frame());
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME={frame}");
                 }
             }
+        }
+        if state.qemu_prompt_keyboard.as_mut().is_some_and(|keyboard|
+            !keyboard.reconcile(&state.lock_input,&state.native_presentation_guard,state.lifecycle.input_registry())){
+            state.qemu_prompt_keyboard=None;
         }
         if let Some(floor)=live_denied_key_floor {
             if state.lock_input.input_blocked() && state.blocked_keys.saturating_sub(floor)==2 &&

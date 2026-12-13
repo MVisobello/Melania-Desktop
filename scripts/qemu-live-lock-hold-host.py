@@ -187,6 +187,19 @@ def main():
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true", deadline)
             press_key(args.qmp, "f9")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true", deadline)
+        if args.graphical:
+            # Empty Enter cannot submit. A real USB
+            # character and Enter must reach only the protected editor.
+            press_key(args.qmp, "ret")
+            press_key(args.qmp, "a")
+            press_key(args.qmp, "ret")
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_GRAPHICAL_KEY_DISCARDED=true", deadline)
+            primary = dump(args.qmp, args.report / "live-lock-typed-0.ppm", 0)
+            secondary = dump(args.qmp, args.report / "live-lock-typed-1.ppm", 1)
+            verify_graphical_primary(*primary)
+            if secondary[0] != before[1][0] or any(secondary[1]):
+                raise RuntimeError("typing exposed the protected secondary output")
+            print("MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_KEY_DISCARDED=true", flush=True)
         phase.sendall(b"Q")
     wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_HOLD_PASS=true", deadline)
     if args.authenticate:

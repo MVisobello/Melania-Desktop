@@ -2146,6 +2146,10 @@ run_live_lock_hold_probe() (
     live_lock_wait "$dir/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_RESTORED_KEYS=true$'
     report 'MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true'
   fi
+  if [[ "$graphical" == yes ]]; then
+    live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_KEY_SUBMISSION_DISCARDED=true$'
+    report 'MELANIA_QEMU_LIVE_LOCK_GRAPHICAL_KEY_DISCARDED=true'
+  fi
   [[ "$(timeout 35 head -c 1 <&"$phase")" == Q ]] || fatal 'live_lock_host_did_not_finish_capture'
   kill -TERM "$server_pid"
   wait "$server_pid" || fatal 'live_lock_console_restore_failed'

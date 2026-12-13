@@ -620,5 +620,6 @@ if [[ "$guest_arg" == --live-lock-auth-only ]]; then
 fi
 if [[ "$guest_arg" == --live-lock-graphical-only ]]; then
   grep -Fqx 'MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_CAPTURES_PASS=true' "$observer_log"
+  grep -Fqx 'MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_KEY_DISCARDED=true' "$observer_log"
 fi
 echo 'MELANIA_QEMU_FOCUSED_DIRECT_GPU_RESULT=PASS'

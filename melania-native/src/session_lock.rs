@@ -185,6 +185,66 @@ pub struct QemuPromptPresented {
 
 impl QemuPromptPresented {
     pub fn frame(&self)->NonZeroU64 {self.frame}
+
+    /// Consume the already reviewed, current renderer proof to arm the
+    /// disposable graphical keyboard probe. This does not arm PAM.
+    pub fn arm_hold_keyboard(
+        self,locked:&QemuLockedSession,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,admitted_after_us:u64,
+    )->Option<QemuPromptKeyboard>{
+        use crate::{native_prompt_keyboard::ProtectedKeyboard,native_wake_auth::prompt_entry::EntryScope};
+        if admitted_after_us==0 || !lock.current_auth_target(locked.scope,&locked.outputs) ||
+            !presentation.accepts(self.lease,registry.seat_active()) ||
+            self.lease!=locked.lease || self.topology.generation()!=locked.scope.topology {
+            return None;
+        }
+        let device=registry.single_keyboard()?.to_owned();
+        let entry_scope=EntryScope{session:locked.scope,presented_frame:self.frame};
+        let keyboard=ProtectedKeyboard::new(entry_scope,device.clone(),
+            registry.generation(),admitted_after_us,"us")?;
+        Some(QemuPromptKeyboard{entry_scope,receipt:self,device,keyboard})
+    }
+
+}
+
+/// Only used by the protected, hold-only graphical QEMU fixture.
+pub struct QemuPromptKeyboard {
+    entry_scope:crate::native_wake_auth::prompt_entry::EntryScope,
+    receipt:QemuPromptPresented,
+    device:String,
+    keyboard:crate::native_prompt_keyboard::ProtectedKeyboard,
+}
+
+pub struct QemuPromptPhysicalKey<'a> {
+    pub device:&'a str,
+    pub time_us:u64,
+    pub seat_key_count:u32,
+    pub code:u32,
+    pub pressed:bool,
+}
+
+impl QemuPromptKeyboard {
+    pub fn reconcile(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+    )->bool{
+        let current=(lock.current_auth_target(self.entry_scope.session,&self.receipt.outputs) &&
+            presentation.accepts(self.receipt.lease,registry.seat_active())).then_some(self.entry_scope);
+        self.keyboard.reconcile(current,registry.generation(),registry.single_keyboard()==Some(self.device.as_str()))
+    }
+
+    pub fn discard_hold_submission(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,key:QemuPromptPhysicalKey<'_>,
+    )->bool{
+        if !self.reconcile(lock,presentation,registry) {return false;}
+        // Drop the zeroizing credential here. In this experiment a key
+        // press can never call PAM or initiate desktop restoration.
+        self.keyboard.event(Some(self.entry_scope),crate::native_prompt_keyboard::PhysicalKey{
+            device:key.device,registry_epoch:registry.generation(),time_us:key.time_us,
+            seat_key_count:key.seat_key_count,code:key.code,pressed:key.pressed,
+        }).is_some()
+    }
 }
 
 pub(crate) struct BridgeCheckedLock(OrdinaryLockPresentation);

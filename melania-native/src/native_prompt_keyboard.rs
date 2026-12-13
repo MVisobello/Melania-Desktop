@@ -1,7 +1,7 @@
 //! Keyboard decoding for the protected entry, separate from the desktop
 //! Wayland keyboard and its focus, key grabs, IME, and clients. The owning
 //! bridge must pass a fresh verified scope and a registered physical device.
-//! Staged under tests until the live bridge supplies both.
+//! The isolated graphical hold is currently its only caller.
 
 use crate::native_wake_auth::{
     prompt_entry::{EditKey, EntryScope, ProtectedPasswordEntry},

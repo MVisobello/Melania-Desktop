@@ -83,6 +83,14 @@ impl NativeInputRegistry {
         Ok(())
     }
 
+    /// The diagnostic may not infer a keyboard identity from an event.
+    pub fn single_keyboard(&self) -> Option<&str> {
+        if !self.seat_active {return None;}
+        let mut keys=self.devices.iter().filter(|(_,caps)|caps.keyboard);
+        let (id,_)=keys.next()?;
+        keys.next().is_none().then_some(id.as_str())
+    }
+
     pub fn counts(&self) -> (usize,usize,usize) {
         self.devices.values().fold((0,0,0),|(k,p,t),c|
             (k+usize::from(c.keyboard),
@@ -117,6 +125,22 @@ mod tests {
         assert!(!r.forwards_to_wayland());
         assert!(!r.can_activate_native_session());
     }
+    #[test]
+    fn prompt_keyboard_must_be_unique_and_on_the_active_seat() {
+        let mut r=NativeInputRegistry::default();
+        assert_eq!(r.single_keyboard(),None);
+        r.set_seat_active(true);
+        r.device_added("mouse".into(),MOUSE).unwrap();
+        r.device_added("fixture".into(),KEYBOARD).unwrap();
+        assert_eq!(r.single_keyboard(),Some("fixture"));
+        r.device_added("foreign".into(),KEYBOARD).unwrap();
+        assert_eq!(r.single_keyboard(),None);
+        r.device_removed("foreign");
+        assert_eq!(r.single_keyboard(),Some("fixture"));
+        r.set_seat_active(false);
+        assert_eq!(r.single_keyboard(),None);
+    }
+
     #[test]
     fn pause_drops_devices_and_blocks_input_until_reenumerated() {
         let mut r=NativeInputRegistry::default();

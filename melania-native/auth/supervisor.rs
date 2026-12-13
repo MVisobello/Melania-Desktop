@@ -12,8 +12,6 @@ use std::{
 #[path = "replay.rs"]
 pub mod replay;
 
-// Staged separately from seat and compositor integration.
-#[cfg(test)]
 #[path = "prompt_entry.rs"]
 pub(crate) mod prompt_entry;
 
