@@ -41,6 +41,8 @@ pub enum DirectGpuUpdate {
         output:u32,
         layer:crate::layer_surface_layout::ShellLayer,
     },
+    /// Server-owned unmap/destroy for the exact retained layer role.
+    RemoveLayer {output:u32,layer:crate::layer_surface_layout::ShellLayer},
     /// Compositor-only first transaction on a fresh isolated seat lease.
     /// No client resource or prior renderer object can be carried here.
     ReplayConfirmedShm(crate::retained_gpu_layout::ConfirmedShmReplay),

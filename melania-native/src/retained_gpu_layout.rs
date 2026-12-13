@@ -880,10 +880,12 @@ pub struct RecoverableLogicalWindow {
     pub rect:GpuRect,
     pub visible:bool,
     band:NativeSceneBand,
+    layer_output:Option<u32>,
     pixels:std::sync::Arc<crate::owned_shm::OwnedClientPixels>,
 }
 impl RecoverableLogicalWindow {
     pub fn band(&self)->NativeSceneBand {self.band}
+    pub(crate) fn layer_output(&self)->Option<u32> {self.layer_output}
     pub fn pixels(&self)->&crate::owned_shm::OwnedClientPixels {&self.pixels}
     pub fn format(&self)->smithay::backend::allocator::Fourcc {
         use smithay::backend::allocator::Fourcc;
@@ -935,7 +937,7 @@ impl RecoverableLogicalScene {
         if self.windows.len()!=original.windows.len() {return Err("preview changed its role inventory");}
         let mut restored=self.clone();
         for (next,before) in restored.windows.iter_mut().zip(&original.windows) {
-            if next.id!=before.id || next.visible!=before.visible || next.band!=before.band ||
+            if next.id!=before.id || next.visible!=before.visible || next.band!=before.band || next.layer_output!=before.layer_output ||
                 (next.rect.width,next.rect.height)!=(before.rect.width,before.rect.height) {
                 return Err("preview cannot restore changed role geometry");
             }
@@ -946,19 +948,20 @@ impl RecoverableLogicalScene {
 
     pub fn upsert(&mut self,id:u64,rect:GpuRect,pixels:crate::owned_shm::OwnedClientPixels)
         ->Result<(),&'static str> {
-        self.upsert_in_band(id,rect,pixels,NativeSceneBand::Toplevel)
+        self.upsert_in_band(id,rect,pixels,NativeSceneBand::Toplevel,None)
     }
 
     /// The caller must supply a server-admitted layer role, never infer
     /// ownership from a string supplied with a buffer.
     pub(crate) fn upsert_layer(&mut self,id:u64,rect:GpuRect,
-        pixels:crate::owned_shm::OwnedClientPixels,layer:crate::layer_surface_layout::ShellLayer)
+        pixels:crate::owned_shm::OwnedClientPixels,output:u32,layer:crate::layer_surface_layout::ShellLayer)
         ->Result<(),&'static str> {
-        self.upsert_in_band(id,rect,pixels,layer.into())
+        if output==0 {return Err("invalid layer output");}
+        self.upsert_in_band(id,rect,pixels,layer.into(),Some(output))
     }
 
     fn upsert_in_band(&mut self,id:u64,rect:GpuRect,pixels:crate::owned_shm::OwnedClientPixels,
-        band:NativeSceneBand)->Result<(),&'static str> {
+        band:NativeSceneBand,layer_output:Option<u32>)->Result<(),&'static str> {
         let valid_rect=|r:GpuRect|r.width>0 && r.height>0 &&
             r.width<=16384 && r.height<=16384 &&
             r.x.checked_add(r.width).is_some() && r.y.checked_add(r.height).is_some();
@@ -971,8 +974,8 @@ impl RecoverableLogicalScene {
             return Err("invalid recoverable window");
         }
         let existing=self.windows.iter().position(|window|window.id==id);
-        if existing.is_some_and(|i|self.windows[i].band!=band) {
-            return Err("retained role cannot change scene band");
+        if existing.is_some_and(|i|self.windows[i].band!=band || self.windows[i].layer_output!=layer_output) {
+            return Err("retained role cannot change scene band or output");
         }
         if existing.is_none() && self.windows.len()>=MAX_PLACED_WINDOWS as usize {
             return Err("recoverable window capacity reached");
@@ -987,7 +990,7 @@ impl RecoverableLogicalScene {
         } else {
             let first_above=self.windows.partition_point(|w|w.band<=band);
             self.windows.insert(first_above,RecoverableLogicalWindow{
-                id,rect,visible:true,band,pixels:std::sync::Arc::new(pixels),
+                id,rect,visible:true,band,layer_output,pixels:std::sync::Arc::new(pixels),
             });
         }
         self.bytes=next;
@@ -1033,18 +1036,18 @@ mod recoverable_scene_tests {
         use crate::layer_surface_layout::ShellLayer::*;
         let mut scene=RecoverableLogicalScene::default();
         let rect=GpuRect{x:0,y:0,width:40,height:30};
-        scene.upsert_layer(5,rect,pixels(5),Overlay).unwrap();
-        scene.upsert_layer(4,rect,pixels(4),Top).unwrap();
+        scene.upsert_layer(5,rect,pixels(5),9,Overlay).unwrap();
+        scene.upsert_layer(4,rect,pixels(4),9,Top).unwrap();
         scene.upsert(2,rect,pixels(2)).unwrap();
-        scene.upsert_layer(1,rect,pixels(1),Background).unwrap();
+        scene.upsert_layer(1,rect,pixels(1),9,Background).unwrap();
         scene.upsert(3,rect,pixels(3)).unwrap();
         scene.raise(2).unwrap();
-        scene.upsert_layer(4,rect,pixels(8),Top).unwrap();
+        scene.upsert_layer(4,rect,pixels(8),9,Top).unwrap();
         assert_eq!(scene.windows().iter().map(|w|w.id).collect::<Vec<_>>(),[1,3,2,4,5]);
         assert_eq!(scene.used_bytes(),5*16);
         assert!(scene.raise(1).is_err());
         assert!(scene.upsert(4,rect,pixels(0)).is_err());
-        assert!(scene.upsert_layer(3,rect,pixels(0),Overlay).is_err());
+        assert!(scene.upsert_layer(3,rect,pixels(0),9,Overlay).is_err());
         assert_eq!(scene.get(4).unwrap().pixels().data,vec![8;16]);
         assert!(scene.remove(4));
         assert_eq!(scene.used_bytes(),4*16);

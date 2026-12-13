@@ -33,6 +33,7 @@ pub enum ShmOutputAction {
     Visibility {visible:bool},
     Raise,
     Remove,
+    RemoveLayer {output:u32,layer:crate::layer_surface_layout::ShellLayer},
 }
 
 impl PreparedShmOutputUpdate {
@@ -69,6 +70,7 @@ impl PreparedShmOutputUpdate {
             Visibility{visible}=>ShmOutputAction::Visibility{visible},
             Raise=>ShmOutputAction::Raise,
             Remove=>ShmOutputAction::Remove,
+            RemoveLayer{output,layer}=>ShmOutputAction::RemoveLayer{output,layer},
             Buffer(_)|Resize{..}|ReplayConfirmedShm(_)=>
                 return Err("unsupported transport in multi-output SHM transaction".into()),
         };
@@ -83,6 +85,11 @@ impl PreparedShmOutputUpdate {
     )->Result<Self,String> {
         let mut candidate=scene.clone();
         let original=scene.get(role);
+        let ordinary_mutation=matches!(&action,ShmOutputAction::Move{..} |
+            ShmOutputAction::Visibility{..} | ShmOutputAction::Remove);
+        if ordinary_mutation && original.is_some_and(|window|window.layer_output().is_some()) {
+            return Err("ordinary window mutation cannot change a retained layer".into());
+        }
         let mut layer_output=None;
         match action {
             ShmOutputAction::Upsert{rect,pixels}=>candidate.upsert(role,rect,pixels)?,
@@ -95,7 +102,7 @@ impl PreparedShmOutputUpdate {
                 if !inside(rect) || original.is_some_and(|window|!inside(window.rect)) {
                     return Err("layer placement leaves its admitted output".into());
                 }
-                candidate.upsert_layer(role,rect,pixels,layer)?;
+                candidate.upsert_layer(role,rect,pixels,output,layer)?;
                 layer_output=Some(output);
             }
             ShmOutputAction::Resize{rect,pixels}=>{
@@ -121,6 +128,13 @@ impl PreparedShmOutputUpdate {
                     return Err("SHM role is already at the front".into());
                 }
                 candidate.raise(role)?;
+            }
+            ShmOutputAction::RemoveLayer{output,layer}=>{
+                if !original.is_some_and(|w|w.layer_output()==Some(output) &&
+                    w.band()==NativeSceneBand::from(layer) && w.visible) || !candidate.remove(role) {
+                    return Err("layer removal references a foreign or missing retained role".into());
+                }
+                layer_output=Some(output);
             }
             ShmOutputAction::Remove=>{
                 if !candidate.remove(role) {
@@ -187,6 +201,7 @@ impl PreparedShmOutputUpdate {
         if self.before.windows().len()!=current.windows().len() ||
             !self.before.windows().iter().zip(current.windows()).all(|(a,b)|
                 a.id==b.id && a.rect==b.rect && a.visible==b.visible &&
+                a.band()==b.band() && a.layer_output()==b.layer_output() &&
                 std::ptr::eq(a.pixels(),b.pixels())) {
             return Err("retained SHM scene changed while presenting candidate");
         }
@@ -383,6 +398,25 @@ mod tests {
         p.commit_direct(frame,Some(epoch),&layout,&mut scene).unwrap();
         assert_eq!(scene.windows().last().unwrap().id,2);
         assert!(stage(&scene,2,6,LEFT).is_err());
+        assert_eq!(scene.get(2).unwrap().layer_output(),Some(9));
+        assert!(clock.presented(frame));
+        assert!(clock.scene_changed(9));
+        let removal_frame=clock.next_frame().unwrap();
+        let remove=|scene:&RecoverableLogicalScene,update|PreparedShmOutputUpdate::stage_direct(
+            epoch,&layout,scene,(removal_frame,2,update),None);
+        assert!(remove(&scene,DirectGpuUpdate::Move{x:LEFT.x,y:LEFT.y}).is_err());
+        assert!(remove(&scene,DirectGpuUpdate::Visibility{visible:false}).is_err());
+        assert!(remove(&scene,DirectGpuUpdate::Remove).is_err());
+        assert!(remove(&scene,DirectGpuUpdate::RemoveLayer{output:6,layer:ShellLayer::Top}).is_err());
+        assert!(remove(&scene,DirectGpuUpdate::RemoveLayer{output:9,layer:ShellLayer::Overlay}).is_err());
+        let mut p=remove(&scene,DirectGpuUpdate::RemoveLayer{output:9,layer:ShellLayer::Top}).unwrap();
+        assert_eq!(p.damage(),&[RIGHT]);
+        assert!(!p.observe_verified(epoch,&receipt(6,9)));
+        assert!(!p.observe_verified(epoch,&receipt(9,8)));
+        assert!(p.observe_verified(epoch,&receipt(9,9)));
+        p.commit_direct(removal_frame,Some(epoch),&layout,&mut scene).unwrap();
+        assert!(scene.get(2).is_none());
+        assert_eq!(scene.used_bytes(),8*8*4);
     }
 
     #[test]
