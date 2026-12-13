@@ -543,6 +543,9 @@ struct BridgeState {
     lock_wire_error:bool,
     lock_input:melania_native::session_lock::SessionLock,
     session_reauth:melania_native::session_lock::SessionReauth,
+    qemu_prompt_keyboard:Option<melania_native::session_lock::QemuPromptKeyboard>,
+    qemu_prompt_auth:bool,
+    qemu_prompt_submission:Option<melania_native::native_wake_auth::Password>,
     blocked_keys:u32,
     blocked_buttons:u32,
     // Only the disposable QEMU Stage87 experiment tracks one Super key.
@@ -5787,9 +5790,22 @@ fn register(state:&mut BridgeState,device:libinput::Device) {
     };
     if caps.any() {
         let id=InputDevice::id(&device);
-        let registered=state.lifecycle.input_registry_mut().device_added(id.clone(),caps).is_ok();
+        // libinput's Keyboard capability also includes platform power keys
+        // and the emulated PS/2 keyboard. In the isolated live-lock fixture
+        // bind the editor only to the explicitly connected QEMU USB keyboard.
+        let fixture_keyboard=state.live_lock_hold.is_some() && caps.keyboard &&
+            device.id_vendor()==0x0627 && device.id_product()==0x0001 && {
+                // SAFETY: this Device came from the live udev-backed context
+                // of this event loop; its udev object is only read here.
+                let udev=unsafe {device.udev_device()};
+                udev.as_ref().is_some_and(|dev|
+                    dev.property_value("ID_BUS")==Some(std::ffi::OsStr::new("usb")) &&
+                    dev.property_value("ID_INPUT_KEYBOARD")==Some(std::ffi::OsStr::new("1")))
+            };
+        let registered=state.lifecycle.input_registry_mut()
+            .device_added_with_qemu_prompt_keyboard(id.clone(),caps,fixture_keyboard).is_ok();
         if state.live_lock_hold.is_some() && (caps.keyboard || caps.pointer) {
-            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_DEVICE keyboard={} pointer={} registered={registered}",
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_DEVICE keyboard={} pointer={} fixture_usb={fixture_keyboard} registered={registered}",
                 caps.keyboard,caps.pointer);
         }
         if registered && caps.pointer && state.absolute_output_names.is_some() {
@@ -5868,13 +5884,40 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             _=>return,
         }
     }
+    // A remove/re-add can reuse an input ID between loop iterations.
+    // Tear down the protected editor on the actual device edge.
+    if !state.lock_input.input_blocked() ||
+        matches!(&event,InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}) {
+        state.qemu_prompt_keyboard=None;
+        state.qemu_prompt_submission=None;
+    }
     // Do not process any application input or compositor shortcut while
     // isolated. Keep device registration events flowing for seat cleanup.
     if state.lock_input.input_blocked(){
         match &event{
             InputEvent::Keyboard{event}=>{
-                if state.lifecycle.input_registry_mut().event(&InputDevice::id(&event.device())).is_ok(){
+                let device=event.device();
+                let id=InputDevice::id(&device);
+                if state.lifecycle.input_registry_mut().event(&id).is_ok(){
                     state.blocked_keys=state.blocked_keys.saturating_add(1);
+                    if device.has_capability(DeviceCapability::Keyboard) {
+                        if let Some(keyboard)=state.qemu_prompt_keyboard.as_mut() {
+                            let key=melania_native::session_lock::QemuPromptPhysicalKey{
+                                device:&id,time_us:event.time(),seat_key_count:event.count(),
+                                code:u32::from(event.key_code()),pressed:event.state()==KeyState::Pressed,
+                            };
+                            if state.qemu_prompt_auth {
+                                if state.qemu_prompt_submission.is_none() {
+                                    state.qemu_prompt_submission=keyboard.take_protected_submission(
+                                        &state.lock_input,&state.native_presentation_guard,
+                                        state.lifecycle.input_registry(),key);
+                                }
+                            } else if keyboard.discard_hold_submission(&state.lock_input,&state.native_presentation_guard,
+                                state.lifecycle.input_registry(),key) {
+                                println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_KEY_SUBMISSION_DISCARDED=true");
+                            }
+                        }
+                    }
                 }
                 return;
             }
@@ -6701,6 +6744,8 @@ fn revoke_wayland_focus_for_lost_seat(state:&mut BridgeState) {
 /// never survive a hotplug, VT pause, or libinput resume error.
 fn revoke_wayland_input_for_lost_seat(state:&mut BridgeState) {
     state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
+    state.qemu_prompt_keyboard=None;
+    state.qemu_prompt_submission=None;
     revoke_wayland_client_input(state);
 }
 
@@ -8532,7 +8577,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
         live_lock_hold:None,
-        lock_input:Default::default(),session_reauth:Default::default(),blocked_keys:0,blocked_buttons:0,
+        lock_input:Default::default(),session_reauth:Default::default(),qemu_prompt_keyboard:None,qemu_prompt_auth:false,qemu_prompt_submission:None,blocked_keys:0,blocked_buttons:0,
         lock_wire_manager,lock_wire_pending:None,lock_wire_surface:None,
         lock_wire_requested_at:None,lock_wire_finished_at:None,lock_wire_error:false,
         qemu_start_super_down:None,delivered_buttons:0,delivered_motions:0,
@@ -9059,6 +9104,18 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let live_lock_signal=Arc::new(AtomicBool::new(false));
     let mut live_lock_reply:Option<(melania_native::session_lock::QemuLockReviewReply,bool)>=None;
     let mut published_live_lock=None;
+    let mut qemu_prompt_seen=false;
+    let graphical_mode=std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL");
+    let qemu_graphical_auth=graphical_mode.as_deref()==Ok("AUTH_DISPOSABLE_QEMU");
+    let qemu_graphical_hold=qemu_graphical_auth ||
+        graphical_mode.as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if qemu_graphical_auth &&
+        (unsafe {libc::getuid()}==0 ||
+         std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS").is_some() ||
+         std::env::var_os("MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD").is_some()) {
+        return Err("graphical PAM proof requires isolated non-root keyboard-only credentials".into());
+    }
+    state.qemu_prompt_auth=qemu_graphical_auth;
     let live_auth_signal=Arc::new(AtomicBool::new(false));
     let mut live_auth_pipes=qemu_live_lock_credential_pipes()?;
     let mut live_auth_pending=false;
@@ -9332,7 +9389,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if live_auth_pipes.is_some() {
                 signal_hook::flag::register(SIGUSR2,Arc::clone(&live_auth_signal))?;
             }
-        } else if live_auth_pipes.is_some() {
+        } else if live_auth_pipes.is_some() || qemu_graphical_hold {
             return Err("live lock auth requires the isolated renderer".into());
         }
         integrated_thread=Some(staged.presenter);
@@ -10482,12 +10539,53 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         if let Some(locked)=newly_published_lock {
             let (reply,_)=live_lock_reply.take().ok_or("lost live lock exchange")?;
-            if std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL").as_deref()==Ok("YES_DISPOSABLE_QEMU"){
-                reply.request_qemu_prompt(&locked)?;
-            }
+            if qemu_graphical_hold {reply.request_qemu_prompt(&locked)?;}
             published_live_lock=Some((locked,reply));
             // No Wayland locker global or external authentication API.
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true");
+        }
+        if qemu_graphical_hold && !qemu_prompt_seen {
+            if let Some((locked,reply))=published_live_lock.as_ref() {
+                if let Some(receipt)=reply.poll_qemu_prompt(locked,&state.lock_input,
+                    &state.native_presentation_guard,state.lifecycle.seat_active())? {
+                    let frame=receipt.frame();
+                    let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+                    // Linux libinput input times and this boundary use CLOCK_MONOTONIC.
+                    // SAFETY: stamp is a valid, writable timespec until the call returns.
+                    if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+                        return Err("cannot obtain graphical keyboard admission time".into());
+                    }
+                    let now_us=u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+                        .and_then(|secs|secs.checked_add(u64::try_from(stamp.tv_nsec).ok()?/1_000))
+                        .ok_or("invalid graphical keyboard admission time")?;
+                    state.qemu_prompt_keyboard=Some(receipt.arm_hold_keyboard(locked,&state.lock_input,
+                        &state.native_presentation_guard,state.lifecycle.input_registry(),now_us)
+                        .ok_or("graphical lock has no unique registered QEMU USB keyboard or live scope")?);
+                    qemu_prompt_seen=true;
+                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME={frame}");
+                }
+            }
+        }
+        if state.qemu_prompt_keyboard.as_mut().is_some_and(|keyboard|
+            !keyboard.reconcile(&state.lock_input,&state.native_presentation_guard,state.lifecycle.input_registry())){
+            state.qemu_prompt_keyboard=None;
+        }
+        if qemu_graphical_auth && qemu_prompt_seen && !live_auth_restored &&
+           state.lock_input.phase()==melania_native::session_lock::LockPhase::Locked &&
+           state.qemu_prompt_keyboard.is_none() {
+            state.qemu_prompt_submission=None;
+            return Err("graphical PAM proof lost its current protected keyboard".into());
+        }
+        if let Some(password)=state.qemu_prompt_submission.take() {
+            let (locked,_)=published_live_lock.as_ref().ok_or("graphical entry before protected lock")?;
+            if !qemu_graphical_auth || live_auth_pending || live_auth_restored {
+                return Err("unexpected graphical entry sequence".into());
+            }
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_SUBMISSION_RECEIVED=true");
+            locked.submit(&mut state.session_reauth,&state.lock_input,
+                &state.native_presentation_guard,state.lifecycle.seat_active(),password)?;
+            live_auth_pending=true;
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_PAM_STARTED=true");
         }
         if let Some(floor)=live_denied_key_floor {
             if state.lock_input.input_blocked() && state.blocked_keys.saturating_sub(floor)==2 &&
@@ -10524,7 +10622,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 QemuLockAuthentication::Verifying=>{},
                 QemuLockAuthentication::Denied if !live_auth_denied=>{
                     live_auth_denied=true;
-                    live_denied_key_floor=Some(state.blocked_keys);
+                    if qemu_graphical_auth {
+                        let retried=state.qemu_prompt_keyboard.as_mut().is_some_and(|keyboard|
+                            keyboard.retry_after_denial(&state.lock_input,
+                                &state.native_presentation_guard,state.lifecycle.input_registry()));
+                        if !retried {return Err("graphical rejection did not reopen the same protected entry".into());}
+                    } else {
+                        live_denied_key_floor=Some(state.blocked_keys);
+                    }
                     live_auth_pending=false;
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true");
                 },

@@ -1755,11 +1755,13 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
         _=>return Err("black boot requires the isolated two-output pixel oracle".into()),
     };
-    let graphical_lock_probe=match std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL").as_deref() {
+    let graphical_mode=std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL");
+    let graphical_lock_auth=graphical_mode.as_deref()==Ok("AUTH_DISPOSABLE_QEMU");
+    let graphical_lock_probe=match graphical_mode.as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && live_lock.is_some() && !black_boot_probe
+        Ok("YES_DISPOSABLE_QEMU" | "AUTH_DISPOSABLE_QEMU") if proof_pixels && live_lock.is_some() && !black_boot_probe
             && std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS").is_none()=>true,
-        _=>return Err("graphical lock requires the isolated hold-only QEMU fixture".into()),
+        _=>return Err("graphical lock requires the isolated keyboard-only QEMU fixture".into()),
     };
     let x11_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -2349,7 +2351,7 @@ fn run_active_multi_shm(
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
                 ReadEvent::Control(LiveBoundary::Protect(request))=>{
-                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified,restore,graphical}=request;
+                    let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified,restore,graphical,prompt_presented}=request;
                     if !eligible || !intent.matches_worker_lease(mode_lane.0) {
                         return Err("live lock hold requires a confirmed desktop and its existing lease".into());
                     }
@@ -2452,8 +2454,9 @@ fn run_active_multi_shm(
                             (c.interface()==connector::Interface::Virtual && c.interface_id()==1)
                                 .then_some(u32::from(route.connector))
                         }).ok_or("missing fixture primary connector")?;
-                        let generation=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
-                            .ok_or("protected prompt generation exhausted")?.get();
+                        let prompt_generation=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                            .ok_or("protected prompt generation exhausted")?;
+                        let generation=prompt_generation.get();
                         let (epoch,routes)=flips.prepare_protected_repaint()?;
                         if epoch!=protected_epoch || routes.len()!=2 {
                             return Err("protected prompt requires both original routes".into());
@@ -2503,6 +2506,10 @@ fn run_active_multi_shm(
                         }
                         crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
                         guard()?;
+                        prompt_presented.try_send(crate::session_lock::QemuPromptPresented{
+                            lease:mode_lane.0,topology:epoch,frame:prompt_generation,primary,
+                            outputs:fronts.iter().map(|(connector,_,_)|*connector).collect(),
+                        }).map_err(|_|"protected prompt bridge abandoned the display receipt")?;
                         println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_FRONTS=true");
                         fronts
                     } else {opaque};
@@ -2517,7 +2524,7 @@ fn run_active_multi_shm(
                         }
                         match restore.try_recv() {
                             Ok(request)=>{
-                                if graphical_lock_probe {
+                                if graphical_lock_probe && !graphical_lock_auth {
                                     return Err("graphical hold diagnostic cannot accept a desktop restore".into());
                                 }
                                 let crate::session_lock::QemuDesktopRestoreRequest{

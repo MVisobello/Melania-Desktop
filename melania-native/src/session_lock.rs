@@ -155,6 +155,7 @@ pub struct QemuLockReviewRequest {
     pub(crate) verified: std::sync::mpsc::SyncSender<VerifiedQemuLock>,
     pub(crate) restore: std::sync::mpsc::Receiver<QemuDesktopRestoreRequest>,
     pub(crate) graphical: std::sync::mpsc::Receiver<QemuPromptPermit>,
+    pub(crate) prompt_presented: std::sync::mpsc::SyncSender<QemuPromptPresented>,
 }
 
 pub struct QemuLockReviewReply {
@@ -163,12 +164,103 @@ pub struct QemuLockReviewReply {
     verified: std::sync::mpsc::Receiver<VerifiedQemuLock>,
     restore: std::sync::mpsc::SyncSender<QemuDesktopRestoreRequest>,
     graphical: std::sync::mpsc::SyncSender<QemuPromptPermit>,
+    prompt_presented: std::sync::mpsc::Receiver<QemuPromptPresented>,
 }
 
 /// Internal publication permit, not a credential or restore receipt.
 pub(crate) struct QemuPromptPermit {
     pub(crate) lease: PresentationToken,
     pub(crate) topology: NonZeroU64,
+}
+
+/// Renderer-to-bridge evidence. This identifies a presented prompt;
+/// it is deliberately not a receipt for password verification.
+pub struct QemuPromptPresented {
+    pub(crate) lease: PresentationToken,
+    pub(crate) topology: MultiOutputScanoutEpoch,
+    pub(crate) frame: NonZeroU64,
+    pub(crate) primary: u32,
+    pub(crate) outputs: Vec<u32>,
+}
+
+impl QemuPromptPresented {
+    pub fn frame(&self)->NonZeroU64 {self.frame}
+
+    /// Consume the already reviewed, current renderer proof to arm the
+    /// disposable graphical keyboard probe. This does not arm PAM.
+    pub fn arm_hold_keyboard(
+        self,locked:&QemuLockedSession,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,admitted_after_us:u64,
+    )->Option<QemuPromptKeyboard>{
+        use crate::{native_prompt_keyboard::ProtectedKeyboard,native_wake_auth::prompt_entry::EntryScope};
+        if admitted_after_us==0 || !lock.current_auth_target(locked.scope,&locked.outputs) ||
+            !presentation.accepts(self.lease,registry.seat_active()) ||
+            self.lease!=locked.lease || self.topology.generation()!=locked.scope.topology {
+            return None;
+        }
+        let device=registry.unique_qemu_prompt_keyboard()?.to_owned();
+        let entry_scope=EntryScope{session:locked.scope,presented_frame:self.frame};
+        let keyboard=ProtectedKeyboard::new(entry_scope,device.clone(),
+            registry.generation(),admitted_after_us,"us")?;
+        Some(QemuPromptKeyboard{entry_scope,receipt:self,device,keyboard})
+    }
+
+}
+
+/// Only used by the protected, hold-only graphical QEMU fixture.
+pub struct QemuPromptKeyboard {
+    entry_scope:crate::native_wake_auth::prompt_entry::EntryScope,
+    receipt:QemuPromptPresented,
+    device:String,
+    keyboard:crate::native_prompt_keyboard::ProtectedKeyboard,
+}
+
+pub struct QemuPromptPhysicalKey<'a> {
+    pub device:&'a str,
+    pub time_us:u64,
+    pub seat_key_count:u32,
+    pub code:u32,
+    pub pressed:bool,
+}
+
+impl QemuPromptKeyboard {
+    pub fn reconcile(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+    )->bool{
+        let current=(lock.current_auth_target(self.entry_scope.session,&self.receipt.outputs) &&
+            presentation.accepts(self.receipt.lease,registry.seat_active())).then_some(self.entry_scope);
+        self.keyboard.reconcile(current,registry.generation(),registry.unique_qemu_prompt_keyboard()==Some(self.device.as_str()))
+    }
+
+    pub fn discard_hold_submission(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,key:QemuPromptPhysicalKey<'_>,
+    )->bool{
+        // The hold fixture always drops the zeroizing credential.
+        self.take_protected_submission(lock,presentation,registry,key).is_some()
+    }
+
+    /// The bridge may use this result only for the explicit graphical PAM
+    /// fixture; this method grants no authority to authenticate or restore.
+    pub fn take_protected_submission(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,key:QemuPromptPhysicalKey<'_>,
+    )->Option<Password>{
+        if !self.reconcile(lock,presentation,registry) {return None;}
+        self.keyboard.event(Some(self.entry_scope),crate::native_prompt_keyboard::PhysicalKey{
+            device:key.device,registry_epoch:registry.generation(),time_us:key.time_us,
+            seat_key_count:key.seat_key_count,code:key.code,pressed:key.pressed,
+        })
+    }
+
+    pub fn retry_after_denial(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+    )->bool{
+        self.reconcile(lock,presentation,registry) &&
+            self.keyboard.retry_after_denial(self.entry_scope)
+    }
 }
 
 pub(crate) struct BridgeCheckedLock(OrdinaryLockPresentation);
@@ -247,8 +339,9 @@ impl QemuLockReviewRequest {
         let (verified,verified_rx)=std::sync::mpsc::sync_channel(1);
         let (restore,restore_rx)=std::sync::mpsc::sync_channel(1);
         let (graphical,graphical_rx)=std::sync::mpsc::sync_channel(1);
-        Ok((Self{intent,proof,reviewed:reviewed_rx,verified,restore:restore_rx,graphical:graphical_rx},
-            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx,restore,graphical}))
+        let (prompt_presented,prompt_rx)=std::sync::mpsc::sync_channel(1);
+        Ok((Self{intent,proof,reviewed:reviewed_rx,verified,restore:restore_rx,graphical:graphical_rx,prompt_presented},
+            QemuLockReviewReply{proof:proof_rx,reviewed,verified:verified_rx,restore,graphical,prompt_presented:prompt_rx}))
     }
 }
 
@@ -258,6 +351,28 @@ impl QemuLockReviewReply {
     pub fn request_qemu_prompt(&self, locked:&QemuLockedSession)->Result<(),&'static str>{
         self.graphical.try_send(QemuPromptPermit{lease:locked.lease,topology:locked.scope.topology})
             .map_err(|_|"graphical diagnostic renderer abandoned the protected repaint")
+    }
+
+    /// Reconcile the renderer's private evidence with the bridge's still
+    /// active local lock. No input or authentication authority is granted.
+    pub fn poll_qemu_prompt(
+        &self,locked:&QemuLockedSession,lock:&SessionLock,
+        presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<Option<QemuPromptPresented>,&'static str>{
+        use std::sync::mpsc::TryRecvError;
+        let receipt=match self.prompt_presented.try_recv(){
+            Ok(receipt)=>receipt,
+            Err(TryRecvError::Empty)=>return Ok(None),
+            Err(TryRecvError::Disconnected)=>return Err("protected prompt renderer lost before publication"),
+        };
+        if !presentation.accepts(locked.lease,seat_active) ||
+            !lock.current_auth_target(locked.scope,&locked.outputs) ||
+            receipt.lease!=locked.lease || receipt.topology.generation()!=locked.scope.topology ||
+            !receipt.outputs.contains(&receipt.primary) || receipt.outputs.len()!=locked.outputs.len() ||
+            !locked.outputs.iter().all(|id|receipt.outputs.iter().filter(|other|*other==id).count()==1) {
+            return Err("protected prompt receipt did not match the live lock scope");
+        }
+        Ok(Some(receipt))
     }
 
     /// Only the authenticated session coordinator may arm this path.

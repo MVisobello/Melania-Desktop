@@ -83,10 +83,25 @@ def select_original_b(qmp, point):
         qmp_input(qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
 
 
-def press_key(qmp, name):
+def press_key(qmp, name, edge_delay=0):
     for down in (True, False):
         qmp_input(qmp, {"type": "key", "data": {"down": down,
                   "key": {"type": "qcode", "data": name}}})
+        if edge_delay:
+            time.sleep(edge_delay)
+
+
+def type_credential(qmp, secret):
+    # QMP errors can echo arguments. Keep all such details outside reports.
+    try:
+        # A QMP reply acknowledges the host event, not guest USB polling.
+        # Space each edge in this credential-only path so the virtual HID
+        # can present it before the opposite edge or the next character.
+        for scalar in secret:
+            press_key(qmp, chr(scalar), edge_delay=0.040)
+        press_key(qmp, "ret", edge_delay=0.040)
+    except (OSError, ValueError, RuntimeError):
+        raise RuntimeError("private QMP password delivery failed") from None
 
 
 def verify_graphical_primary(size, pixels):
@@ -132,7 +147,10 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--authenticate", action="store_true")
     mode.add_argument("--graphical", action="store_true")
+    mode.add_argument("--graphical-auth", type=Path)
     args = parser.parse_args()
+    auth = args.authenticate or args.graphical_auth is not None
+    graphical = args.graphical or args.graphical_auth is not None
     deadline = time.monotonic() + args.timeout
     wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true", deadline)
     before = [dump(args.qmp, args.report / f"live-lock-before-{head}.ppm", head) for head in range(2)]
@@ -141,7 +159,7 @@ def main():
     with socket.socket(socket.AF_UNIX) as phase:
         phase.settimeout(8)
         phase.connect(str(args.phase))
-        if args.authenticate:
+        if auth:
             point = original_b_tablet_point(before)
             phase.sendall(b"B")
             print(f"MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_TARGET={point}", flush=True)
@@ -153,28 +171,43 @@ def main():
             print("MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_QMP_ACK=true", flush=True)
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true", deadline)
         phase.sendall(b"L")
-        label = "GRAPHICAL" if args.graphical else "OPAQUE"
+        label = "GRAPHICAL" if graphical else "OPAQUE"
         wait_marker(args.serial, f"MELANIA_QEMU_LIVE_LOCK_{label}_READY=true", deadline)
         for sample in range(2):
             for head in range(2):
                 size, pixels = dump(args.qmp, args.report / f"live-lock-{label.lower()}-{sample}-{head}.ppm", head)
                 if size != before[head][0]:
                     raise RuntimeError(f"locked head {head} changed size")
-                if args.graphical and head == 0:
+                if graphical and head == 0:
                     verify_graphical_primary(size, pixels)
                 elif any(pixels):
                     raise RuntimeError(f"locked head {head} is not fully black")
-        if args.authenticate:
-            phase.sendall(b"D")
+        if auth:
+            if args.graphical_auth is not None:
+                from qemu_live_lock_graphical_credential import take_host_credential, wrong_for
+                secret = take_host_credential(args.graphical_auth)
+                type_credential(args.qmp, wrong_for(secret))
+                print("MELANIA_QEMU_LIVE_LOCK_WRONG_INPUT_DELIVERED_TO_QMP=true", flush=True)
+            else:
+                phase.sendall(b"D")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true", deadline)
             for head in range(2):
                 size, pixels = dump(args.qmp, args.report / f"live-lock-denied-{head}.ppm", head)
-                if size != before[head][0] or any(pixels):
+                if size != before[head][0]:
+                    raise RuntimeError("rejected credential changed display extent")
+                if graphical and head == 0:
+                    verify_graphical_primary(size, pixels)
+                elif any(pixels):
                     raise RuntimeError(f"rejected credential exposed head {head}")
             select_original_b(args.qmp, point)
-            press_key(args.qmp, "f8")
-            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED_READY=true", deadline)
-            phase.sendall(b"A")
+            if args.graphical_auth is not None:
+                type_credential(args.qmp, secret)
+                del secret
+                print("MELANIA_QEMU_LIVE_LOCK_CORRECT_INPUT_DELIVERED_TO_QMP=true", flush=True)
+            else:
+                press_key(args.qmp, "f8")
+                wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED_READY=true", deadline)
+                phase.sendall(b"A")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_READY=true", deadline)
             for head in range(2):
                 restored = dump(args.qmp, args.report / f"live-lock-restored-{head}.ppm", head)
@@ -187,11 +220,28 @@ def main():
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true", deadline)
             press_key(args.qmp, "f9")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true", deadline)
+        if args.graphical:
+            # Empty Enter cannot submit. A real USB
+            # character and Enter must reach only the protected editor.
+            press_key(args.qmp, "ret")
+            press_key(args.qmp, "a")
+            press_key(args.qmp, "ret")
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_GRAPHICAL_KEY_DISCARDED=true", deadline)
+            primary = dump(args.qmp, args.report / "live-lock-typed-0.ppm", 0)
+            secondary = dump(args.qmp, args.report / "live-lock-typed-1.ppm", 1)
+            verify_graphical_primary(*primary)
+            if secondary[0] != before[1][0] or any(secondary[1]):
+                raise RuntimeError("typing exposed the protected secondary output")
+            print("MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_KEY_DISCARDED=true", flush=True)
         phase.sendall(b"Q")
     wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_HOLD_PASS=true", deadline)
     if args.authenticate:
         wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_AUTH_PASS=true", deadline)
         print("MELANIA_QEMU_LIVE_LOCK_HOST_AUTH_CAPTURES_PASS=true")
+        print("MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true")
+    if args.graphical_auth is not None:
+        wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_GRAPHICAL_AUTH_PASS=true", deadline)
+        print("MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_PAM_CAPTURES_PASS=true")
         print("MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true")
     if args.graphical:
         wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_GRAPHICAL_PASS=true", deadline)

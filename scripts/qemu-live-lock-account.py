@@ -39,6 +39,10 @@ def provision():
             or not any(link.is_symlink() and link.resolve(strict=True).name == "virtio_gpu" for link in drivers)
             or VERIFIER.exists() or PROFILE.exists()):
         raise RuntimeError("live lock requires the isolated disposable guest")
+    graphical = os.environ.get("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL") == "AUTH_DISPOSABLE_QEMU"
+    if graphical and ("MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS" in os.environ
+                      or "MELANIA_NATIVE_QEMU_SLEEP_AUTH_FD" in os.environ):
+        raise RuntimeError("graphical mode forbids inherited credential channels")
     originals = [(p, p.lstat().st_uid, p.lstat().st_gid) for p in (SEAT, RUNTIME)]
     acl = subprocess.check_output(["/usr/bin/getfacl", "-p", "--", str(CARD)], timeout=5)
     run(["/usr/sbin/useradd", "--no-create-home", "--shell", "/usr/sbin/nologin", ACCOUNT])
@@ -47,10 +51,19 @@ def provision():
     child = None
     try:
         account = pwd.getpwnam(ACCOUNT)
-        secret = secrets.token_hex(32).encode("ascii")
-        wrong = bytes([ord("1") if secret[0] == ord("0") else ord("0")]) + secret[1:]
-        run(["/usr/sbin/chpasswd"], input=ACCOUNT.encode() + b":" + secret + b"\n",
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        credentials = ()
+        if graphical:
+            from qemu_live_lock_graphical_credential import validate_shadow_entry
+            with (PAYLOAD / "guest-shadow-entry").open("rb") as stream:
+                shadow = validate_shadow_entry(stream.read(128))
+            run(["/usr/sbin/chpasswd", "-e"], input=ACCOUNT.encode() + b":" + shadow,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            secret = secrets.token_hex(32).encode("ascii")
+            wrong = bytes([ord("1") if secret[0] == ord("0") else ord("0")]) + secret[1:]
+            credentials = (wrong, secret)
+            run(["/usr/sbin/chpasswd"], input=ACCOUNT.encode() + b":" + secret + b"\n",
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with tempfile.TemporaryDirectory(prefix="melania-lock-pam-") as directory:
             helper = Path(directory) / "pam-verifier"
             run(["/usr/bin/cc", "-std=c17", "-Wall", "-Wextra", "-Werror",
@@ -65,7 +78,7 @@ def provision():
         for path, _, _ in originals:
             os.chown(path, account.pw_uid, account.pw_gid)
         run(["/usr/bin/setfacl", "-m", f"u:{account.pw_uid}:rw", "--", str(CARD)])
-        for credential in (wrong, secret):
+        for credential in credentials:
             reader, writer = os.pipe()
             pipes.append(reader)
             try:
@@ -73,7 +86,9 @@ def provision():
                     raise RuntimeError("incomplete disposable credential pipe")
             finally:
                 os.close(writer)
-        environment = dict(os.environ, MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS=",".join(map(str, pipes)))
+        environment = dict(os.environ)
+        if not graphical:
+            environment["MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS"] = ",".join(map(str, pipes))
         child = subprocess.Popen(
             ["/usr/bin/setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}",
              "--clear-groups", str(PAYLOAD / "melania-native"), "--experimental-wayland-seat"],
@@ -115,6 +130,6 @@ def provision():
 if __name__ == "__main__":
     try:
         raise SystemExit(provision())
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, ValueError, ImportError, subprocess.SubprocessError):
         print("MELANIA_QEMU_LIVE_LOCK_ACCOUNT_SETUP_OR_CLEANUP_FAILED=true", flush=True)
         raise SystemExit(1)

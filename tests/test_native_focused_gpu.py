@@ -97,7 +97,7 @@ class NativeFocusedGpu(unittest.TestCase):
             'native-xwayland-clipboard', 'native-xwayland-multihead', 'native-xwayland-mixed', 'prepared-vt',
             'idle-vt', 'pending-vt', 'dual-idle-vt', 'gbm-shm-idle-vt',
             'direct-shm-only', 'direct-shm-idle-vt', 'direct-shm-alt-boot', 'direct-shm-fractional',
-            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed', 'live-lock-hold', 'live-lock-auth', 'live-lock-graphical',
+            'preview-hot-unplug', 'preview-survivor', 'preview-survivor-mixed', 'live-lock-hold', 'live-lock-auth', 'live-lock-graphical', 'live-lock-graphical-auth',
         ])
         self.assertIn("fail-fast: false",CI)
 
@@ -121,8 +121,34 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn("MELANIA_QEMU_LIVE_LOCK_ACCOUNT_RETIRED=true",fixture)
         self.assertIn("MELANIA_QEMU_LIVE_LOCK_HOST_AUTH_CAPTURES_PASS=true",HOST)
         observer=(ROOT/"scripts/qemu-live-lock-hold-host.py").read_text()
-        self.assertIn("or any(pixels)",observer)
+        self.assertIn("elif any(pixels):",observer)
         self.assertIn("restored != before[head]",observer)
+
+    def test_graphical_pam_uses_keys_only_and_keeps_rejection_protected(self):
+        fixture=GUEST.split("run_live_lock_hold_probe() (",1)[1].split("\n)",1)[0]
+        self.assertIn('run_live_lock_hold_probe yes pam',GUEST)
+        pam=fixture.split('This mode has no credential pipe and sends no PAM signals.',1)[1]
+        branch=pam.split('    else',1)[0]
+        self.assertIn('MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true',branch)
+        self.assertNotIn('kill -USR2',branch)
+        observer=(ROOT/"scripts/qemu-live-lock-hold-host.py").read_text()
+        self.assertIn('type_credential(args.qmp, wrong_for(secret))',observer)
+        self.assertIn('type_credential(args.qmp, secret)',observer)
+        self.assertIn('MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_PAM_CAPTURES_PASS=true',HOST)
+        self.assertIn('guest-shadow-entry=$credential_dir/guest-shadow-entry',HOST)
+        self.assertNotIn('host-only-credential=$credential_dir',HOST)
+
+    def test_graphical_password_reports_are_paced_before_next_usb_edge(self):
+        observer=run_path(str(ROOT/"scripts/qemu-live-lock-hold-host.py"))
+        ingress=observer["type_credential"]
+        seen=[]
+        # Exercise only private host QMP transport; never a real credential.
+        from unittest.mock import patch
+        with patch.dict(ingress.__globals__, {
+                "qmp_input": lambda _, event: seen.append(event["data"]["down"]),
+                "time": type("Clock", (), {"sleep": staticmethod(seen.append)})}):
+            ingress(None, b"aa")
+        self.assertEqual(seen, [True, 0.040, False, 0.040] * 3)
 
     def test_graphical_hold_requires_independent_host_capture(self):
         fixture=GUEST.split("run_live_lock_hold_probe() (",1)[1].split("\n)",1)[0]

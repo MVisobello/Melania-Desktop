@@ -12,6 +12,9 @@ use std::{
 #[path = "replay.rs"]
 pub mod replay;
 
+#[path = "prompt_entry.rs"]
+pub(crate) mod prompt_entry;
+
 const VERIFIER: &str = "/usr/libexec/melania/pam-verifier";
 const DEADLINE: Duration = Duration::from_secs(8);
 const MAX_PASSWORD: usize = 512;
@@ -39,6 +42,12 @@ pub(crate) struct SessionReauthScope {
 pub struct Password(Box<[u8]>);
 
 impl Password {
+    #[cfg(test)]
+    #[allow(dead_code)] // The standalone PAM supervisor test excludes keyboard tests.
+    pub(crate) fn matches_test_bytes(&self, expected:&[u8])->bool {
+        &*self.0==expected
+    }
+
     pub fn from_owned(bytes: Box<[u8]>) -> Option<Self> {
         let value = Self(bytes);
         (!value.0.is_empty() && value.0.len() <= MAX_PASSWORD &&
@@ -48,12 +57,16 @@ impl Password {
 
 impl Drop for Password {
     fn drop(&mut self) {
-        for byte in &mut self.0 {
-            // SAFETY: this is a uniquely owned, live byte of the allocation.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
-        compiler_fence(Ordering::SeqCst);
+        wipe_bytes(&mut self.0);
     }
+}
+
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: this is a uniquely borrowed live byte.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 struct Pending<S> {
