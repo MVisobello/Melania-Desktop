@@ -18,6 +18,14 @@ await_root() {
 }
 child=
 await_root native-observed
+# Exercise the packaged observer in this actual login, before any
+# compositor opens the KMS device. Ignore caller-supplied identity and bus.
+observed="$(XDG_SESSION_ID=not-the-real-login DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent \
+  /usr/bin/melania-native-diagnostic --inspect-native-login)" ||
+  fail installed_native_observer_refused_active_session
+[[ "$observed" == "MELANIA_NATIVE_LOGIN_OBSERVATION=$XDG_SESSION_ID uid=$EUID seat=seat0 vt=1" ]] ||
+  fail installed_native_observer_wrong_active_session
+printf '%s\n' "$observed"
 client_pid=
 cleanup_lock() {
   if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; wait "$client_pid" || true; fi

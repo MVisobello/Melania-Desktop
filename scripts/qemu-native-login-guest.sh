@@ -157,6 +157,15 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       die native_runtime_not_independently_retired
   fi
   if [[ "$workload" == graphical-lock ]]; then
+    # The same UID with a copied environment but outside the authenticated
+    # login's logind scope must not inherit its admission observation.
+    refusal_code=0
+    outside_observed="$(/usr/bin/setpriv --reuid "$uid" --regid "$(id -g "$guest")" --clear-groups \
+      /usr/bin/env -i XDG_SESSION_ID="$old_id" XDG_RUNTIME_DIR="/run/user/$uid" \
+      "$native_command" --inspect-native-login 2>&1)" || refusal_code=$?
+    [[ "$refusal_code" == 78 && "$outside_observed" == 'MELANIA_NATIVE_LOGIN_OBSERVATION_REFUSED=true' ]] ||
+      die inherited_native_login_outside_authenticated_scope
+    printf '%s\n' 'MELANIA_QEMU_DM_OUT_OF_SCOPE_NATIVE_OBSERVATION_REFUSED=true'
     cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die cannot_query_graphical_scope
     log="$base/user/render.log"
     pending="$base/user/lock-pid"
@@ -203,6 +212,8 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       done
       die expected_graphical_focus_missing
     }
+    await_graphical "$base/user/native.log" "^MELANIA_NATIVE_LOGIN_OBSERVATION=${old_id} uid=${uid} seat=seat0 vt=1$"
+    printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_OBSERVATION_MATCHED=true'
     await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
     await_graphical "$log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$'
     printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'
