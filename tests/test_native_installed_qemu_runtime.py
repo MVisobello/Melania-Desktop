@@ -177,6 +177,32 @@ class InstalledQemuRuntimeContract(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(marker, result.stderr)
 
+    def test_lock_support_requires_explicit_finite_disposable_login(self):
+        env = {"PATH": "/usr/bin:/bin", "MELANIA_QEMU_NATIVE_VM": "YES_DISPOSABLE_QEMU",
+               "MELANIA_QEMU_INSTALLED_LOCK_SUPPORT": "/not-an-archive"}
+        for mode, workload in (("no", "finite"), ("YES_DISPOSABLE_QEMU", "persistent")):
+            with self.subTest(mode=mode, workload=workload):
+                result = subprocess.run(
+                    ["bash", HOST], env=dict(env, MELANIA_QEMU_INSTALLED_NATIVE_LOGIN=mode,
+                                             MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD=workload),
+                    text=True, capture_output=True, check=False)
+                self.assertEqual(result.returncode, 78)
+                self.assertIn("Lock package staging requires the finite disposable", result.stderr)
+
+    def test_staged_lock_archive_has_real_install_identity_and_purge_receipts(self):
+        host = HOST.read_text()
+        guest = GUEST.read_text()
+        self.assertIn("files+=(lock-support.deb)", host)
+        self.assertIn("a<b && b<c", host)
+        initial = guest.index("invalid_lock_support_archive")
+        apt = guest.index('apt_install_from_fresh_lists -y --no-install-recommends "$lock_archive"')
+        digest = guest.index("MELANIA_QEMU_INSTALLED_LOCK_PACKAGE_VERIFIED=")
+        login = guest.index('bash "$payload/login-guest.sh"')
+        removed = guest.index("lock_support_purge_left_files")
+        self.assertTrue(initial < apt < digest < login < removed)
+        self.assertIn("lock_support_file_does_not_match_archive", guest)
+        self.assertIn('cmp "$work/sessions.before" "$work/sessions.lock-staged"', guest)
+
     def test_host_payload_does_not_supply_loose_native_server(self):
         host = HOST.read_text()
         self.assertIn('cp "$deb" payload/candidate.deb', host)
