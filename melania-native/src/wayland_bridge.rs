@@ -5649,8 +5649,18 @@ impl XdgShellHandler for BridgeState {
 impl WlrLayerShellHandler for BridgeState {
     fn shell_state(&mut self)->&mut WlrLayerShellState {&mut self.layer_shell}
     fn new_layer_surface(&mut self,surface:WlrLayerSurface,
-                         _:Option<WlOutput>,layer:WlrLayer,namespace:String) {
+                         requested_output:Option<WlOutput>,layer:WlrLayer,namespace:String) {
         if self.layer_pixels_mode || self.gtk_layer_mode {
+            // The currently enabled copied-scene fixture has one output.
+            // A foreign, dead or different output must not silently land
+            // there. Keep the standard null-output default for GTK.
+            if requested_output.as_ref().is_some_and(|resource|
+                !melania_native::native_surface_output_wire::live_layer_output_resource(
+                    surface.wl_surface(),resource) || !self.output.owns(resource))
+            {
+                surface.send_close();
+                return;
+            }
             // Keep Stage82/83A's original 2-surface QEMU behavior unless
             // explicitly exercising the real five-namespace GTK shell.
             let configured=if self.gtk_layer_mode {

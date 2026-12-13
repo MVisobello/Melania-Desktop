@@ -1,10 +1,10 @@
 //! Wayland publication of confirmed output membership. No global is
 //! registered here: the session must first be able to render the scale and
 //! viewport it advertises.
-use crate::output_scale::SurfaceOutputAssignment;
+use crate::output_scale::{ScaledDesktopLayout,ScanoutProjection,SurfaceOutputAssignment};
 use smithay::{
     output::Output,
-    reexports::wayland_server::{protocol::wl_surface::WlSurface,Resource},
+    reexports::wayland_server::{protocol::{wl_surface::WlSurface,wl_output::WlOutput},Resource},
     wayland::{compositor::with_states,fractional_scale::with_fractional_scale},
 };
 use std::collections::BTreeMap;
@@ -60,6 +60,42 @@ impl NativeSurfaceOutputs {
     }
 }
 
+/// Server-selected layer route, pinned to the live protocol object and
+/// display projection. Reusing the same numeric connector after hotplug
+/// does not make an old layer/configure eligible for another output.
+pub(crate) struct LayerOutputBinding {
+    output:Output,
+    projection:ScanoutProjection,
+    revision:u64,
+}
+
+impl LayerOutputBinding {
+    pub(crate) fn connector(&self)->u32 {self.projection.native_head().id}
+
+    pub(crate) fn place(&self,request:crate::layer_surface_layout::LayerRequest)
+        ->Result<(crate::retained_gpu_layout::GpuRect,Option<crate::retained_gpu_layout::GpuRect>),
+            crate::layer_surface_layout::LayoutError> {
+        use crate::layer_surface_layout::{LayoutError,place_on_output};
+        let geometry=self.projection.desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+        place_on_output(request,geometry)
+    }
+
+    pub(crate) fn still_current(&self,membership:&NativeOutputMembership,
+        live:&ScaledDesktopLayout)->bool {
+        live.logical().revision()==self.revision &&
+            membership.outputs.get(&self.connector())==Some(&self.output) &&
+            live.projections().contains(&self.projection)
+    }
+}
+
+/// A new layer may only use an actual output resource owned by this
+/// Wayland peer. A name, a numeric object ID or a released proxy is not
+/// enough to assert that ownership.
+pub fn live_layer_output_resource(surface:&WlSurface,requested:&WlOutput)->bool {
+    surface.is_alive() && requested.is_alive() &&
+        surface.client().zip(requested.client()).is_some_and(|(surface,output)|surface.id()==output.id())
+}
+
 /// Event-loop-owned connector and per-surface membership inventory.
 /// Layout changes are supplied only after receipt of the actual rendered
 /// scene; registration alone never publishes surface membership.
@@ -81,6 +117,27 @@ impl NativeOutputMembership {
 
     pub fn registered_output(&self,connector:u32)->Option<Output> {
         self.outputs.get(&connector).cloned()
+    }
+
+    pub(crate) fn bind_layer_output(&self,surface:&WlSurface,requested:Option<&WlOutput>,
+        compositor_primary:Option<u32>,live:&ScaledDesktopLayout)->Result<LayerOutputBinding,&'static str>{
+        if !surface.is_alive(){return Err("dead layer surface");}
+        let (id,output)=if let Some(resource)=requested {
+            if !live_layer_output_resource(surface,resource) {
+                return Err("layer output resource belongs to a different or dead client");
+            }
+            let owner=Output::from_resource(resource).ok_or("unknown layer output resource")?;
+            let mut candidates=self.outputs.iter().filter(|(_,output)|**output==owner && output.owns(resource));
+            let (id,output)=candidates.next().ok_or("requested layer output is not registered")?;
+            if candidates.next().is_some(){return Err("requested layer output identity is ambiguous");}
+            (*id,output)
+        } else {
+            let id=compositor_primary.ok_or("no compositor-selected default layer output")?;
+            (id,self.outputs.get(&id).ok_or("default layer output is not registered")?)
+        };
+        let projection=live.projections().iter().find(|p|p.native_head().id==id).copied()
+            .ok_or("chosen layer output has no live projection")?;
+        Ok(LayerOutputBinding{output:output.clone(),projection,revision:live.logical().revision()})
     }
 
     /// Keep the existing connector global, coordinates, transform and
@@ -816,12 +873,32 @@ mod probe {
             let mut layout=ScaledDesktopLayout::default();
             layout.reconfigure(geometry).unwrap();
             handle.insert_client(socket,Arc::new(ClientState::default())).unwrap();
+            let mut layer_binding=None;
+            let mut old_layer_resource=None;
             let deadline=Instant::now()+Duration::from_secs(8);
             while Instant::now()<deadline {
                 display.dispatch_clients(&mut state).unwrap();
                 match rx.try_recv() {
                     Ok(Command::Move(x))=>{
                         let surface=state.surface.as_ref().unwrap();
+                        if layer_binding.is_none() {
+                            let client=surface.client().unwrap();
+                            let output=routing.registered_output(2).unwrap();
+                            let resource=output.client_outputs(&client).next().unwrap();
+                            let binding=routing.bind_layer_output(surface,Some(&resource),Some(1),&layout).unwrap();
+                            assert_eq!(binding.connector(),2);
+                            assert!(binding.still_current(&routing,&layout));
+                            assert_eq!(routing.bind_layer_output(surface,None,Some(1),&layout).unwrap().connector(),1);
+                            assert!(routing.bind_layer_output(surface,None,None,&layout).is_err());
+                            use crate::layer_surface_layout::{Anchors,Insets,LayerRequest,ShellLayer};
+                            let (rect,shown)=binding.place(LayerRequest{layer:ShellLayer::Top,
+                                anchors:Anchors{bottom:true,left:true,right:true,top:false},
+                                width:0,height:52,margins:Insets::default(),exclusive_zone:52}).unwrap();
+                            assert_eq!((rect.x,rect.y,rect.width,rect.height),(800,548,800,52));
+                            assert_eq!(shown,Some(rect));
+                            layer_binding=Some(binding);
+                            old_layer_resource=Some(resource);
+                        }
                         let next=layout.surface_output_assignment(x,10,160,100,
                             routing.assignment(surface).and_then(|route|route.preferred).map(|(id,_)|id));
                         routing.publish_confirmed(surface,next).unwrap();
@@ -850,6 +927,9 @@ mod probe {
                         globals.insert(2,output.create_global::<Server>(&handle));
                         routing.register(2,output).unwrap();
                         layout.reconfigure(vec![make_output(1,0,800,600,120).1,right]).unwrap();
+                        let surface=state.surface.as_ref().unwrap();
+                        assert!(!layer_binding.as_ref().unwrap().still_current(&routing,&layout));
+                        assert!(routing.bind_layer_output(surface,old_layer_resource.as_ref(),Some(1),&layout).is_err());
                         display.flush_clients().unwrap();
                         response.send(Vec::new()).unwrap();
                     },
