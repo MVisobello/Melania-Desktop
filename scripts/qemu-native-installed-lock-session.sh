@@ -56,6 +56,11 @@ if [[ -f "$payload/panel-opt-in" ]]; then
       unset MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD
       unset MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL MELANIA_QEMU_INSTALLED_LOCK_SHORTCUT
       ;;
+    INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU)
+      startup=lock
+      export MELANIA_NATIVE_QEMU_RETAINED_PANEL=INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU
+      unset MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE
+      ;;
     *) fail invalid_installed_panel_mode ;;
   esac
 fi
@@ -76,7 +81,7 @@ done
   fail no_installed_graphical_compositor_socket
 printf '%s\n' "$child" > "$work/.lock-pid"
 mv -T -- "$work/.lock-pid" "$work/lock-pid"
-if [[ "$startup" == yes ]]; then
+if [[ "$startup" != no ]]; then
   # The compositor, not this shell, launches and owns the GTK panel.
   # No test wl_surface or xdg_toplevel process is started in this mode.
   await_root shell-startup-complete
@@ -97,7 +102,16 @@ if [[ "$startup" == yes ]]; then
     /^MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true$/ && !s {s=NR}
     END {exit !(q && q < r && r < d && d < s)}
   ' "$work/render.log" || fail installed_shell_console_restore_unverified
-  printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true' 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true'
+  if [[ "$startup" == lock ]]; then
+    for marker in LOCAL_SHORTCUT INPUT_ISOLATED REQUEST_RECHECKED CURRENT_FRONTS_RECHECKED STATE_PUBLISHED PAM_DENIED INPUT_RESTORED; do
+      grep -Fqx "MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}=true" "$work/render.log" ||
+        fail "missing_native_empty_shell_protection: $marker"
+    done
+    printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_LOCK_SESSION_PASS=true'
+  else
+    printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true'
+  fi
+  printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true'
   return
 fi
 WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
