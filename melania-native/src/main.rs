@@ -1459,8 +1459,15 @@ fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
             return Err("installed compositor login does not own this seat and active VT".into());
         }
         let current=login.clone();
-        bounded_login_query(move ||futures_lite::future::block_on(current.check_current()).ok())
-            .ok_or("installed compositor login changed before DRM acquisition")?;
+        let shell_start=env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref()
+            ==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU");
+        bounded_login_query(move ||futures_lite::future::block_on(async {
+            current.check_current().await.ok()?;
+            if shell_start {
+                melania_native::native_user_bus::NativeUserBus::read_for_login(&current).await.ok()?;
+            }
+            Some(())
+        })).ok_or("installed compositor login or required user bus changed before startup")?;
         Ok(())
     };
     wayland_bridge::run_for_installed_login(&check)

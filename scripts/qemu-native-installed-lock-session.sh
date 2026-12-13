@@ -45,10 +45,19 @@ export MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
   MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL=AUTH_DISPOSABLE_QEMU MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_INSTALLED_LOCK_SHORTCUT=YES_DISPOSABLE_QEMU
+startup=no
 if [[ -f "$payload/panel-opt-in" ]]; then
-  [[ "$(cat "$payload/panel-opt-in")" == INSTALLED_LOCK_DISPOSABLE_QEMU ]] ||
-    fail invalid_installed_panel_mode
-  export MELANIA_NATIVE_QEMU_RETAINED_PANEL=INSTALLED_LOCK_DISPOSABLE_QEMU
+  case "$(cat "$payload/panel-opt-in")" in
+    INSTALLED_LOCK_DISPOSABLE_QEMU)
+      export MELANIA_NATIVE_QEMU_RETAINED_PANEL=INSTALLED_LOCK_DISPOSABLE_QEMU ;;
+    INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU)
+      startup=yes
+      export MELANIA_NATIVE_QEMU_RETAINED_PANEL=INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU
+      unset MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD
+      unset MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL MELANIA_QEMU_INSTALLED_LOCK_SHORTCUT
+      ;;
+    *) fail invalid_installed_panel_mode ;;
+  esac
 fi
 exec {console_fd}<&0
 /usr/bin/melania-native-diagnostic --experimental-installed-seat <&"$console_fd" > "$work/render.log" 2>&1 &
@@ -67,6 +76,30 @@ done
   fail no_installed_graphical_compositor_socket
 printf '%s\n' "$child" > "$work/.lock-pid"
 mv -T -- "$work/.lock-pid" "$work/lock-pid"
+if [[ "$startup" == yes ]]; then
+  # The compositor, not this shell, launches and owns the GTK panel.
+  # No test wl_surface or xdg_toplevel process is started in this mode.
+  await_root shell-startup-complete
+  shell_pid="$(sed -n 's/^MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID=//p' "$work/render.log")"
+  [[ "$shell_pid" =~ ^[1-9][0-9]*$ &&
+     "$(readlink "/proc/$shell_pid/exe")" == "$payload/melania-panel" ]] ||
+    fail installed_shell_child_not_alive_at_logout
+  kill -TERM "$child"
+  wait "$child" || fail installed_shell_compositor_cleanup_failed
+  child=
+  ! kill -0 "$shell_pid" 2>/dev/null || fail installed_shell_left_child_after_logout
+  [[ ! -S "$XDG_RUNTIME_DIR/$socket" && ! -e "$work/client.log" ]] ||
+    fail installed_shell_left_socket_or_test_client
+  awk '
+    /^MELANIA_NATIVE_PERSISTENT_KMS_QUIESCED_WITH_LIVE_SEAT=true$/ && !q {q=NR}
+    /^MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true$/ && !r {r=NR}
+    /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ && !d {d=NR}
+    /^MELANIA_NATIVE_PERSISTENT_KMS_SHUTDOWN_OK=true$/ && !s {s=NR}
+    END {exit !(q && q < r && r < d && d < s)}
+  ' "$work/render.log" || fail installed_shell_console_restore_unverified
+  printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true' 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true'
+  return
+fi
 WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
   MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_LIVE_LOCK_HOLD_CLIENT=YES_DISPOSABLE_QEMU MELANIA_QEMU_LIVE_LOCK_INPUT_CLIENT=YES_DISPOSABLE_QEMU \
