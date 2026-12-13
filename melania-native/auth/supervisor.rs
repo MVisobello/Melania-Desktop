@@ -15,7 +15,7 @@ pub mod replay;
 // Staged separately from seat and compositor integration.
 #[cfg(test)]
 #[path = "prompt_entry.rs"]
-mod prompt_entry;
+pub(crate) mod prompt_entry;
 
 const VERIFIER: &str = "/usr/libexec/melania/pam-verifier";
 const DEADLINE: Duration = Duration::from_secs(8);
@@ -44,6 +44,12 @@ pub(crate) struct SessionReauthScope {
 pub struct Password(Box<[u8]>);
 
 impl Password {
+    #[cfg(test)]
+    #[allow(dead_code)] // The standalone PAM supervisor test excludes keyboard tests.
+    pub(crate) fn matches_test_bytes(&self, expected:&[u8])->bool {
+        &*self.0==expected
+    }
+
     pub fn from_owned(bytes: Box<[u8]>) -> Option<Self> {
         let value = Self(bytes);
         (!value.0.is_empty() && value.0.len() <= MAX_PASSWORD &&

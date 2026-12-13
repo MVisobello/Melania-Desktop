@@ -14,6 +14,8 @@ smithay = { version = "0.7.0", default-features = false, features = [
     "wayland_frontend", "xwayland"
 ] }
 calloop = "0.14"
+# Same XKB API as Smithay; protected entry uses a separate keyboard state.
+xkbcommon = "0.8"
 # Kernel SO_PEERCRED on accepted Wayland sockets in isolated IME guest.
 libc = "0.2"
 # Use the same protocol crates as the nested compositor: native role callbacks
