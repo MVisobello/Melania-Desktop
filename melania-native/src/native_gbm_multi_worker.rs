@@ -2433,7 +2433,7 @@ fn run_active_multi_shm(
                         ScanoutProjection,framebuffer::Handle)->Result<(),String>+'a;
                     let paint_prompt=|flips:&mut NativeMultiOutputFlips<'_,_>,renderer:&mut Option<GlesRenderer>,
                                       previous:&[(u32,u32,u32)],permit:crate::session_lock::QemuPromptPermit,
-                                      draw:&mut PromptDraw<'_>|
+                                      draw:&mut PromptDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
                                       ->Result<Vec<(u32,u32,u32)>,Box<dyn Error>>{
                         if permit.lease!=mode_lane.0 || permit.topology!=protected_epoch.generation() {
                             return Err("protected prompt permit belongs to a different display scope".into());
@@ -2525,7 +2525,7 @@ fn run_active_multi_shm(
                             }
                         };
                         if permit.rejected {return Err("initial lock prompt must not be a rejection".into());}
-                        paint_prompt(&mut flips,&mut renderer,&opaque,permit,&mut draw)?
+                        paint_prompt(&mut flips,&mut renderer,&opaque,permit,&mut draw,&mut guard)?
                     } else {opaque};
                     use std::io::Read;
                     let mut byte=[0u8;1];
@@ -2540,7 +2540,7 @@ fn run_active_multi_shm(
                         if graphical_lock_auth {
                             match graphical.try_recv() {
                                 Ok(permit) if permit.rejected && !rejected_painted=>{
-                                    opaque=paint_prompt(&mut flips,&mut renderer,&opaque,permit,&mut draw)?;
+                                    opaque=paint_prompt(&mut flips,&mut renderer,&opaque,permit,&mut draw,&mut guard)?;
                                     rejected_painted=true;
                                 },
                                 Ok(_)=>return Err("unexpected protected prompt update".into()),
