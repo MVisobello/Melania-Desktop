@@ -215,7 +215,7 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     phase_expect L
     # Each edge is sent only after the previous real guest edge was observed.
     # This removes USB polling and host/guest scheduling from chord ordering.
-    for spec in 'META_DOWN 1 Forward' 'LETTER_DOWN 2 Consume' 'LETTER_UP 1 Consume' 'META_UP 0 Request'; do
+    for spec in 'META_DOWN 1 Forward' 'LETTER_DOWN 1 Consume' 'LETTER_UP 0 Consume' 'META_UP 0 Request'; do
       read -r edge count action <<< "$spec"
       await_graphical "$log" "^MELANIA_NATIVE_QEMU_SHORTCUT_EDGE=${edge} registered=true fixture=true count=${count} action=${action}$"
       printf 'MELANIA_QEMU_LIVE_LOCK_SHORTCUT_EDGE_%s=true\n' "$edge"

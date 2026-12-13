@@ -1,6 +1,8 @@
 //! Recognition only. A complete gesture can request protection, never
 //! acknowledge a lock, start PAM, or unblock desktop input.
 
+use std::collections::BTreeSet;
+
 use crate::input_registry::{DeviceRegistration, NativeInputRegistry};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,8 @@ pub struct NativeLockGesture {
     pending: Option<(KeyboardScope, u32, Stage, u64, u64)>,
     intercepted_letter: Option<KeyboardScope>,
     request: Option<KeyboardScope>,
+    held_scope: Option<KeyboardScope>,
+    held: BTreeSet<u32>,
 }
 
 impl NativeLockGesture {
@@ -44,11 +48,11 @@ impl NativeLockGesture {
     /// originates from the bridge's live, registered libinput device.
     pub fn qemu_key(
         &mut self, registry: &NativeInputRegistry, device: &str,
-        evdev: Option<u32>, pressed: bool, count: u32, now_us: u64,
+        evdev: Option<u32>, pressed: bool, seat_count_for_key: u32, now_us: u64,
     ) -> LockGestureAction {
         let registered = Self::registered_scope(registry);
         let scope = registered.filter(|(id, _)| *id == device).map(|(_, scope)| scope);
-        self.key(scope, evdev, pressed, count, now_us)
+        self.key(scope, evdev, pressed, seat_count_for_key, now_us)
     }
 
     pub fn take_qemu_request(&mut self, registry: &NativeInputRegistry) -> bool {
@@ -61,20 +65,33 @@ impl NativeLockGesture {
     /// Intercept only L and never forward its unmatched release on cancellation.
     fn key(
         &mut self, scope: Option<KeyboardScope>, evdev: Option<u32>,
-        pressed: bool, count: u32, now_us: u64,
+        pressed: bool, seat_count_for_key: u32, now_us: u64,
     ) -> LockGestureAction {
         use self::LockGestureAction::*;
         const MAX_DURATION_US: u64 = 2_000_000;
         const L: u32 = 38;
         let old = self.pending.take();
         let Some(scope) = scope else { return Forward; };
-        let Some(code) = evdev else { return Forward; };
+        let Some(code) = evdev.filter(|code| (1..=0x2ff).contains(code)) else { return Forward; };
+        if self.held_scope != Some(scope) {
+            self.held_scope = Some(scope);
+            self.held.clear();
+            self.intercepted_letter = None;
+        }
+        let no_keys_before = self.held.is_empty();
+        let changed = if pressed { self.held.insert(code) } else { self.held.remove(&code) };
         let withheld = code == L && self.intercepted_letter == Some(scope);
         if withheld && !pressed { self.intercepted_letter = None; }
+        // Libinput counts devices holding this specific key, not distinct
+        // held keys (libinput_event_keyboard_get_seat_key_count). Maintain
+        // the fixture keyboard's distinct held keys from its ordered edges.
+        if !changed || seat_count_for_key != u32::from(pressed) {
+            return if withheld { Consume } else { Forward };
+        }
         if let Some((owner, meta, stage, started, previous)) = old {
             if owner == scope && now_us > previous &&
                 now_us.saturating_sub(started) <= MAX_DURATION_US {
-                let next = match (stage, code, pressed, count) {
+                let next = match (stage, code, pressed, self.held.len()) {
                     (Stage::Meta, L, true, 2) if !withheld => {
                         self.intercepted_letter = Some(scope);
                         Some(Stage::Both)
@@ -92,7 +109,7 @@ impl NativeLockGesture {
                 }
             }
         }
-        if scope.seat_generation != 0 && matches!(code,125 | 126) && pressed && count == 1 && now_us != 0 {
+        if scope.seat_generation != 0 && matches!(code,125 | 126) && pressed && no_keys_before && now_us != 0 {
             self.pending = Some((scope, code, Stage::Meta, now_us, now_us));
         }
         if withheld { Consume } else { Forward }
@@ -121,8 +138,8 @@ mod tests {
         let mut g = NativeLockGesture::default();
         for (c,p,n,t,a) in [
             (125,true,1,1,LockGestureAction::Forward),
-            (38,true,2,2,LockGestureAction::Consume),
-            (38,false,1,3,LockGestureAction::Consume),
+            (38,true,1,2,LockGestureAction::Consume),
+            (38,false,0,3,LockGestureAction::Consume),
             (125,false,0,4,LockGestureAction::Request),
             (125,false,0,5,LockGestureAction::Forward),
         ] { assert_eq!(g.key(scope, Some(c), p, n, t), a); }
@@ -136,8 +153,8 @@ mod tests {
         for scope in [None, b] {
             let mut g = NativeLockGesture::default();
             g.key(a, Some(126), true, 1, 1);
-            g.key(scope, Some(38), true, 2, 2);
-            g.key(a, Some(38), false, 1, 3);
+            g.key(scope, Some(38), true, 1, 2);
+            g.key(a, Some(38), false, 0, 3);
             assert_ne!(g.key(a, Some(126), false, 0, 4), LockGestureAction::Request);
         }
     }
@@ -146,18 +163,18 @@ mod tests {
     fn extra_keys_reordered_edges_and_expired_holds_cancel() {
         let mut r = NativeInputRegistry::default();
         let scope = Some(scope_of(&mut r));
-        for (letter_time, letter_count, release_time) in [(1,2,2),(2,3,3),(2,2,2_000_005)] {
+        for (letter_time, letter_count, release_time) in [(1,1,2),(2,2,3),(2,1,2_000_005)] {
             let mut g = NativeLockGesture::default();
             g.key(scope, Some(125), true, 1, 1);
             g.key(scope, Some(38), true, letter_count, letter_time);
-            g.key(scope, Some(38), false, 1, release_time);
+            g.key(scope, Some(38), false, 0, release_time);
             assert_ne!(g.key(scope, Some(125), false, 0, release_time + 1), LockGestureAction::Request);
         }
         let mut g = NativeLockGesture::default();
         g.key(scope, Some(125), true, 1, 1);
-        g.key(scope, Some(38), true, 2, 2);
+        g.key(scope, Some(38), true, 1, 2);
         g.reset();
-        g.key(scope, Some(38), false, 1, 3);
+        g.key(scope, Some(38), false, 0, 3);
         assert_ne!(g.key(scope, Some(125), false, 0, 4), LockGestureAction::Request);
     }
 
@@ -168,10 +185,10 @@ mod tests {
         let mut g = NativeLockGesture::default();
         for (c,p,n,t,a) in [
             (125,true,1,1,LockGestureAction::Forward),
-            (38,true,2,2,LockGestureAction::Consume),
-            (23,true,3,3,LockGestureAction::Forward),
-            (38,false,2,4,LockGestureAction::Consume),
-            (23,false,1,5,LockGestureAction::Forward),
+            (38,true,1,2,LockGestureAction::Consume),
+            (23,true,1,3,LockGestureAction::Forward),
+            (38,false,0,4,LockGestureAction::Consume),
+            (23,false,0,5,LockGestureAction::Forward),
             (125,false,0,6,LockGestureAction::Forward),
         ] { assert_eq!(g.qemu_key(&r, "fixture", Some(c), p, n, t), a); }
         assert!(!g.take_qemu_request(&r));
@@ -182,7 +199,7 @@ mod tests {
         let mut r = NativeInputRegistry::default();
         scope_of(&mut r);
         let gesture = |g: &mut NativeLockGesture, r: &NativeInputRegistry| {
-            for (c,p,n,t) in [(125,true,1,1),(38,true,2,2),(38,false,1,3)] {
+            for (c,p,n,t) in [(125,true,1,1),(38,true,1,2),(38,false,0,3)] {
                 g.qemu_key(r, "fixture", Some(c), p, n, t);
             }
             assert_eq!(g.qemu_key(r, "fixture", Some(125), false, 0, 4), LockGestureAction::Request);
@@ -194,6 +211,27 @@ mod tests {
         gesture(&mut g, &r);
         scope_of(&mut r);
         assert!(!g.take_qemu_request(&r));
+    }
+
+
+    #[test]
+    fn preheld_other_key_and_wrong_per_key_count_do_not_request() {
+        let mut r = NativeInputRegistry::default();
+        scope_of(&mut r);
+        for (preheld, letter_count) in [(true,1),(false,2)] {
+            let mut g = NativeLockGesture::default();
+            if preheld {
+                g.qemu_key(&r, "fixture", Some(29), true, 1, 1);
+            }
+            for (code,pressed,count,time) in [
+                (125,true,1,2),(38,true,letter_count,3),
+                (38,false,0,4),(125,false,0,5),
+            ] {
+                assert_ne!(g.qemu_key(&r, "fixture", Some(code), pressed, count, time),
+                    LockGestureAction::Request);
+            }
+            assert!(!g.take_qemu_request(&r));
+        }
     }
 
 }
