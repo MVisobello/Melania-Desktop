@@ -138,6 +138,18 @@ class NativeFocusedGpu(unittest.TestCase):
         self.assertIn('guest-shadow-entry=$credential_dir/guest-shadow-entry',HOST)
         self.assertNotIn('host-only-credential=$credential_dir',HOST)
 
+    def test_graphical_password_reports_are_paced_before_next_usb_edge(self):
+        observer=run_path(str(ROOT/"scripts/qemu-live-lock-hold-host.py"))
+        ingress=observer["type_credential"]
+        seen=[]
+        # Exercise only private host QMP transport; never a real credential.
+        from unittest.mock import patch
+        with patch.dict(ingress.__globals__, {
+                "qmp_input": lambda _, event: seen.append(event["data"]["down"]),
+                "time": type("Clock", (), {"sleep": staticmethod(seen.append)})}):
+            ingress(None, b"aa")
+        self.assertEqual(seen, [True, 0.040, False, 0.040] * 3)
+
     def test_graphical_hold_requires_independent_host_capture(self):
         fixture=GUEST.split("run_live_lock_hold_probe() (",1)[1].split("\n)",1)[0]
         self.assertIn("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_FRONTS=true",fixture)

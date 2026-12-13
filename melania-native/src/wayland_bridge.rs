@@ -10581,9 +10581,11 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             if !qemu_graphical_auth || live_auth_pending || live_auth_restored {
                 return Err("unexpected graphical entry sequence".into());
             }
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_SUBMISSION_RECEIVED=true");
             locked.submit(&mut state.session_reauth,&state.lock_input,
                 &state.native_presentation_guard,state.lifecycle.seat_active(),password)?;
             live_auth_pending=true;
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_PAM_STARTED=true");
         }
         if let Some(floor)=live_denied_key_floor {
             if state.lock_input.input_blocked() && state.blocked_keys.saturating_sub(floor)==2 &&

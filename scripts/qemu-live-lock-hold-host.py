@@ -83,18 +83,23 @@ def select_original_b(qmp, point):
         qmp_input(qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
 
 
-def press_key(qmp, name):
+def press_key(qmp, name, edge_delay=0):
     for down in (True, False):
         qmp_input(qmp, {"type": "key", "data": {"down": down,
                   "key": {"type": "qcode", "data": name}}})
+        if edge_delay:
+            time.sleep(edge_delay)
 
 
 def type_credential(qmp, secret):
     # QMP errors can echo arguments. Keep all such details outside reports.
     try:
+        # A QMP reply acknowledges the host event, not guest USB polling.
+        # Space each edge in this credential-only path so the virtual HID
+        # can present it before the opposite edge or the next character.
         for scalar in secret:
-            press_key(qmp, chr(scalar))
-        press_key(qmp, "ret")
+            press_key(qmp, chr(scalar), edge_delay=0.040)
+        press_key(qmp, "ret", edge_delay=0.040)
     except (OSError, ValueError, RuntimeError):
         raise RuntimeError("private QMP password delivery failed") from None
 
@@ -182,6 +187,7 @@ def main():
                 from qemu_live_lock_graphical_credential import take_host_credential, wrong_for
                 secret = take_host_credential(args.graphical_auth)
                 type_credential(args.qmp, wrong_for(secret))
+                print("MELANIA_QEMU_LIVE_LOCK_WRONG_INPUT_DELIVERED_TO_QMP=true", flush=True)
             else:
                 phase.sendall(b"D")
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true", deadline)
@@ -197,6 +203,7 @@ def main():
             if args.graphical_auth is not None:
                 type_credential(args.qmp, secret)
                 del secret
+                print("MELANIA_QEMU_LIVE_LOCK_CORRECT_INPUT_DELIVERED_TO_QMP=true", flush=True)
             else:
                 press_key(args.qmp, "f8")
                 wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED_READY=true", deadline)
