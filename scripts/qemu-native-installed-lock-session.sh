@@ -103,6 +103,9 @@ if [[ "$startup" != no ]]; then
     END {exit !(q && q < r && r < d && d < s)}
   ' "$work/render.log" || fail installed_shell_console_restore_unverified
   if [[ "$startup" == lock ]]; then
+    grep -Fqx 'MELANIA_QEMU_PANEL_CLOCK_SNAPSHOT_PINNED=true' "$work/panel.log" ||
+      fail missing_native_empty_shell_clock_snapshot
+    printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_CLOCK_PINNED=true'
     for marker in LOCAL_SHORTCUT INPUT_ISOLATED REQUEST_RECHECKED CURRENT_FRONTS_RECHECKED STATE_PUBLISHED PAM_DENIED INPUT_RESTORED; do
       grep -Fqx "MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}=true" "$work/render.log" ||
         fail "missing_native_empty_shell_protection: $marker"

@@ -2159,7 +2159,16 @@ fn taskbar(app:&Application,start:&ApplicationWindow,quick:&ApplicationWindow,no
         time_label.set_text(hour.as_deref().unwrap_or("--:--"));
     };
     update();
-    glib::timeout_add_seconds_local(20,move ||{update();glib::ControlFlow::Continue});
+    // The isolated lock proof compares exact scanout bytes across PAM.
+    // Preserve the actual initial clock text, but avoid a wall-clock repaint
+    // racing the screenshot. Distribution builds have no fixture feature.
+    let freeze_clock=cfg!(feature="qemu-panel-clock-fixture") &&
+        std::env::var("MELANIA_QEMU_PANEL_FREEZE_CLOCK").as_deref()==Ok("YES_DISPOSABLE_QEMU");
+    if freeze_clock {
+        println!("MELANIA_QEMU_PANEL_CLOCK_SNAPSHOT_PINNED=true");
+    } else {
+        glib::timeout_add_seconds_local(20,move ||{update();glib::ControlFlow::Continue});
+    }
     let cal=calendar.clone();let qs=quick.clone();let sm=start.clone();let nt=notifications.clone();
     clock.connect_clicked(move |_|{
         hide_popup_surface(&qs);hide_start_surface(&sm);hide_popup_surface(&nt);

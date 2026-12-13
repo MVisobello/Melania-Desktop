@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Used only to freeze the visible clock label in the disposable lock screenshot.
+qemu-panel-clock-fixture = []
+
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_8"] }
 gio-unix = "0.22"

@@ -38,8 +38,14 @@ impl NativeShellChild {
         fs::DirBuilder::new().mode(0o700).create(&config)?;
         let log = OpenOptions::new().write(true).create_new(true).mode(0o600)
             .open(work.join("panel.log"))?;
-        let child = Command::new(panel)
-            .env_clear()
+        let mut command = Command::new(panel);
+        command.env_clear();
+        if std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref()
+            == Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU")
+        {
+            command.env("MELANIA_QEMU_PANEL_FREEZE_CLOCK", "YES_DISPOSABLE_QEMU");
+        }
+        let child = command
             .env("PATH", "/usr/bin:/bin")
             .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
             .env("XDG_CONFIG_HOME", config)

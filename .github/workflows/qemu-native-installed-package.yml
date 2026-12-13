@@ -101,7 +101,11 @@ jobs:
           sudo ninja -C "$layer/build" install
           sudo ldconfig
           export PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-          cargo build --locked -p melania-panel --bin melania-panel
+          panel_features=()
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-empty-shell-lock ]]; then
+            panel_features=(--features qemu-panel-clock-fixture)
+          fi
+          cargo build --locked -p melania-panel --bin melania-panel "${panel_features[@]}"
           layer_dir="$(pkg-config --variable=libdir gtk4-layer-shell-0)"
           install -m 0644 "$(readlink -e "$layer_dir/libgtk4-layer-shell.so.0")" target/debug/melania-gtk4-layer-shell.so.0
       - name: Build the exact optional lock support package
