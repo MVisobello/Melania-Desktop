@@ -214,6 +214,8 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     }
     await_graphical "$base/user/native.log" "^MELANIA_NATIVE_LOGIN_OBSERVATION=${old_id} uid=${uid} seat=seat0 vt=1$"
     printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_OBSERVATION_MATCHED=true'
+    await_graphical "$log" '^MELANIA_NATIVE_INSTALLED_RUNTIME_LOGIN_BOUND=true$'
+    printf '%s\n' 'MELANIA_QEMU_DM_COMPOSITOR_PID_LOGIN_BOUND=true'
     await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
     await_graphical "$log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$'
     printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'

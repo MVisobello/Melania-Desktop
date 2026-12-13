@@ -8339,7 +8339,17 @@ fn qemu_sleep_idle_pair(state:&BridgeState)->bool {
     (!state.qemu_x11_sleep_replay || state.qemu_x11_sleep_painted)
 }
 
+type InstalledLoginCheck<'a> = dyn Fn(&str)->Result<(),Box<dyn Error>>+'a;
+
 pub fn run() -> Result<(),Box<dyn Error>> {
+    run_with_login(None)
+}
+
+pub fn run_for_installed_login(check:&InstalledLoginCheck<'_>) -> Result<(),Box<dyn Error>> {
+    run_with_login(Some(check))
+}
+
+fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<(),Box<dyn Error>> {
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
     let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss,dual_idle_vt,gbm_shm_vt,direct_shm_vt)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
@@ -8355,6 +8365,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let retained_slots=if dual_idle_vt {2} else {1};
     let (mut session,notifier)=LibSeatSession::new()?;
     let seat_name=session.seat();
+    if let Some(check)=installed_login {check(&seat_name)?;}
     // Like a production Smithay backend, monitor DRM devices through the
     // SAME seat/event loop as libinput and libseat. This is read-only udev
     // discovery: only the isolated KMS experiment may open a DRM card.
@@ -9321,7 +9332,14 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
     let mut multi_mode_bridge=LiveMultiModeBridge::default();
     let mut direct_shm_connector=None;
+    if installed_login.is_some() && (!integrated_kms || !persistent_kms || !multihead_shm) {
+        return Err("installed compositor admission requires the persistent integrated two-output worker".into());
+    }
     if integrated_kms {
+        if let Some(check)=installed_login {
+            check(&seat_name)?;
+            println!("MELANIA_NATIVE_INSTALLED_RUNTIME_LOGIN_BOUND=true");
+        }
         if !session.is_active() || !state.lifecycle.seat_active() {
             return Err("cannot acquire QEMU DRM card from an inactive libseat session".into());
         }
