@@ -77,6 +77,9 @@ jobs:
           if [[ "${{ steps.variant.outputs.name }}" == greetd-graphical-lock || "${{ steps.variant.outputs.name }}" == greetd-panel-lock ]]; then
             cargo build --locked -p melania-native --bin qemu-continuous-two-windows
           fi
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-panel-lock ]]; then
+            cargo test --locked -p melania-native --lib native_user_bus::tests
+          fi
           mkdir -p reports/installed-native-runtime
           sha256sum Cargo.lock > reports/installed-native-runtime/cargo-lock.sha256
           printf '%s\n' "$GITHUB_SHA" > reports/installed-native-runtime/checkout-sha.txt
