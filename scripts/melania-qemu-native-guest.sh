@@ -2098,6 +2098,11 @@ run_retained_panel_probe() (
   [[ "$panel_child" =~ ^[1-9][0-9]*$ ]] || fatal 'retained_panel_real_gtk_pid_missing'
   panel_wait "$dir/server.log" '^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
   kill -0 "$panel_child" "$client_pid" || fatal 'retained_panel_or_original_client_died'
+  local panel_height
+  panel_height="$(sed -n 's/^MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE_ACK serial=[1-9][0-9]* width=1280 height=\([0-9][0-9]*\)$/\1/p' "$dir/server.log" | tail -n 1)"
+  [[ "$panel_height" =~ ^[0-9]{2}$ ]] && ((panel_height >= 40 && panel_height <= 80)) ||
+    fatal 'retained_panel_acknowledged_height_outside_taskbar'
+  report "MELANIA_QEMU_RETAINED_PANEL_VISIBLE_HEIGHT=$panel_height"
   report 'MELANIA_QEMU_RETAINED_PANEL_VISIBLE_READY=true'
   [[ "$(timeout 35 head -c 1 <&"$phase")" == P ]] || fatal 'retained_panel_pixels_not_observed'
   kill -TERM "$panel_child"

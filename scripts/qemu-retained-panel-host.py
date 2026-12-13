@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import runpy
+import re
 import socket
 import time
 
@@ -36,7 +37,10 @@ def run():
             time.sleep(0.1)
         assert [x[0] for x in shown] == [x[0] for x in baseline], "modes changed"
         assert shown[1] == baseline[1], "the other output changed"
-        split = 1280 * (800 - 52) * 3
+        heights = re.findall(r"^MELANIA_QEMU_RETAINED_PANEL_VISIBLE_HEIGHT=([0-9]{2})$",
+                             opt.serial.read_text(errors="replace"), re.MULTILINE)
+        assert len(heights) == 1 and 40 <= int(heights[0]) <= 80, "invalid acknowledged taskbar size"
+        split = 1280 * (800 - int(heights[0])) * 3
         actual = shown[0][1]
         assert actual[:split] == left[:split], "original primary window pixels changed"
         changed = sum(actual[i:i+3] != left[i:i+3] for i in range(split, len(left), 3))

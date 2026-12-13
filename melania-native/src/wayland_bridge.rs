@@ -318,11 +318,21 @@ struct RetainedPanelProbe {
     slot:u64,
     configure:Option<(Serial,(i32,i32))>,
     acknowledged:Option<(i32,i32)>,
+    deferred:Option<DeferredPanelBuffer>,
     pending:Option<(DirectGpuUpdate,RetainedPanelFlight)>,
     inflight:Option<RetainedPanelFlight>,
     mapped:bool,
     destroyed:bool,
 }
+struct DeferredPanelBuffer {
+    serial:Serial,
+    request:LayerRequest,
+    geometry:melania_native::native_surface_output_wire::CommittedLayerBuffer,
+    pixels:melania_native::owned_shm::OwnedClientPixels,
+    source:wl_buffer::WlBuffer,
+    callbacks:Vec<WlCallback>,
+}
+
 enum RetainedPanelFlight {
     Pixels(wl_buffer::WlBuffer,Vec<WlCallback>),
     Remove,
@@ -5705,7 +5715,18 @@ impl RetainedPanelProbe {
         matches!(&self.inflight,Some(RetainedPanelFlight::Pixels(source,_)) if source==buffer)
     }
 
+    fn discard_deferred(&mut self,replacement:Option<&wl_buffer::WlBuffer>) {
+        if let Some(old)=self.deferred.take() {
+            let in_pending=self.pending.as_ref().is_some_and(|(_,job)|
+                matches!(job,RetainedPanelFlight::Pixels(source,_) if source==&old.source));
+            if replacement!=Some(&old.source) && !in_pending && !self.owns_inflight_buffer(&old.source) {
+                old.source.release();
+            }
+        }
+    }
+
     fn queue_removal(&mut self) {
+        self.discard_deferred(None);
         if let Some((_,RetainedPanelFlight::Pixels(buffer,_)))=self.pending.take() {
             if !self.owns_inflight_buffer(&buffer) {buffer.release();}
         }
@@ -5748,25 +5769,30 @@ impl BridgeState {
             }
         };
         let extent=(rect.width,rect.height);
+        let source_ref=match &buffer {
+            Some(BufferAssignment::NewBuffer(source))=>Some(source),
+            _=>None,
+        };
+        if visible.is_none() {
+            if let Some(source)=source_ref {
+                if !panel.owns_inflight_buffer(source){source.release();}
+            }
+            panel.queue_removal();
+            return self.submit_continuous_frame();
+        }
         if panel.configure.is_none_or(|(_,old)|old!=extent) {
-            if visible.is_none() {
-                if let Some(BufferAssignment::NewBuffer(source))=buffer {
-                    if !panel.owns_inflight_buffer(&source){source.release();}
-                }
-                panel.queue_removal();
-                return self.submit_continuous_frame();
-            }
-            // GTK can change set_size when it allocates its widgets after
-            // the first configure. It needs a new configure and ACK, not
-            // permission to render a buffer with unnegotiated geometry.
             let initial=panel.configure.is_none();
-            if let Some(BufferAssignment::NewBuffer(source))=buffer {
-                if !panel.owns_inflight_buffer(&source){source.release();}
-                if initial {return Err("retained panel attached a buffer before configure".into());}
+            if initial && source_ref.is_some() {
+                source_ref.expect("checked initial source").release();
+                return Err("retained panel attached a buffer before configure".into());
             }
+            // GTK can change set_size and submit the new pixels in the
+            // very same commit. Holding that commit until the new ACK
+            // avoids waiting on a second frame GTK cannot yet produce.
+            panel.discard_deferred(source_ref);
             if panel.pending.as_ref().is_some_and(|(_,flight)|matches!(flight,RetainedPanelFlight::Pixels(..))) {
                 if let Some((_,RetainedPanelFlight::Pixels(source,_)))=panel.pending.take() {
-                    if !panel.owns_inflight_buffer(&source){source.release();}
+                    if Some(&source)!=source_ref && !panel.owns_inflight_buffer(&source){source.release();}
                 }
             }
             panel.surface.with_pending_state(|state|state.size=Some(extent.into()));
@@ -5776,49 +5802,73 @@ impl BridgeState {
             let number:u32=serial.into();
             println!("MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE serial={number} width={} height={} initial={initial}",
                 extent.0,extent.1);
-            return Ok(());
         }
         match buffer {
             None=>return Ok(()),
             Some(BufferAssignment::Removed)=>panel.queue_removal(),
-            Some(BufferAssignment::NewBuffer(buffer))=>{
-                let Some(acknowledged)=panel.acknowledged else {
-                    if !panel.owns_inflight_buffer(&buffer){buffer.release();}
-                    println!("MELANIA_NATIVE_RETAINED_PANEL_WAITING_FOR_CONFIGURE_ACK=true");
-                    return Ok(());
-                };
+            Some(BufferAssignment::NewBuffer(source))=>{
+                let (serial,extent)=panel.configure.expect("retained panel has an offered size");
                 if !panel.surface.ensure_configured() || self.lock_input.input_blocked() ||
                     self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() {
-                    buffer.release();
+                    if !panel.owns_inflight_buffer(&source){source.release();}
                     return Err("retained panel has no live presentation scope".into());
                 }
-                let imported=with_buffer_contents(&buffer,|ptr,len,meta|
+                let imported=with_buffer_contents(&source,|ptr,len,meta|
                     melania_native::owned_shm::copy_bounded_client_shm(ptr,len,meta));
                 let Ok(Ok(pixels))=imported else {
-                    buffer.release();
+                    if !panel.owns_inflight_buffer(&source){source.release();}
                     return Err("retained panel has no valid bounded SHM source".into());
                 };
-                let geometry=CommittedLayerBuffer{acknowledged,buffer_scale:scale,transform,
+                let geometry=CommittedLayerBuffer{acknowledged:extent,buffer_scale:scale,transform,
                     cropped:viewport.src.is_some(),viewport_destination:viewport.dst.map(|dst|(dst.w,dst.h))};
-                let source_size=(pixels.width,pixels.height);
-                let prepared=panel.binding.prepare_shm(&self.presented_output_membership,live,request,geometry,pixels);
-                match prepared {
-                    Ok(Some(update))=>{
-                        let callbacks=with_states(surface,|states|std::mem::take(
-                            &mut states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks));
-                        if let Some((_,RetainedPanelFlight::Pixels(old,_)))=panel.pending.take() {
-                            if old!=buffer && !panel.owns_inflight_buffer(&old) {old.release();}
-                        }
-                        panel.pending=Some((update,RetainedPanelFlight::Pixels(buffer,callbacks)));
-                    }
-                    Ok(None)=>{if !panel.owns_inflight_buffer(&buffer){buffer.release();}panel.queue_removal();}
-                    Err(error)=>{
-                        if !panel.owns_inflight_buffer(&buffer){buffer.release();}
-                        eprintln!("MELANIA_NATIVE_RETAINED_PANEL_GEOMETRY_REJECTED acknowledged={acknowledged:?} placement={extent:?} source={source_size:?} scale={scale} viewport={:?} cropped={} transform={transform:?}",
-                            geometry.viewport_destination,geometry.cropped);
-                        return Err(error.into());
-                    }
+                let callbacks=with_states(surface,|states|std::mem::take(
+                    &mut states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks));
+                panel.discard_deferred(Some(&source));
+                panel.deferred=Some(DeferredPanelBuffer{serial,request,geometry,pixels,source,callbacks});
+                if panel.acknowledged==Some(extent) {
+                    return self.admit_acknowledged_panel_buffer();
                 }
+                let number:u32=serial.into();
+                println!("MELANIA_NATIVE_RETAINED_PANEL_BUFFER_HELD serial={number}");
+                return Ok(());
+            }
+        }
+        self.submit_continuous_frame()
+    }
+
+    fn admit_acknowledged_panel_buffer(&mut self)->Result<(),Box<dyn Error>> {
+        let panel=self.retained_panel_probe.as_mut().expect("active retained panel");
+        let Some(parked)=panel.deferred.as_ref() else {return Ok(());};
+        let extent=parked.geometry.acknowledged;
+        if panel.configure!=Some((parked.serial,extent)) || panel.acknowledged!=Some(extent) {
+            return Ok(());
+        }
+        if panel.destroyed || self.lock_input.input_blocked() ||
+            self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() ||
+            self.known_window_surfaces.get(panel.slot)!=Some(panel.surface.wl_surface()) {
+            panel.discard_deferred(None);
+            return Err("retained panel changed before configure ACK".into());
+        }
+        let live=&self.verified_shm_outputs.as_ref().ok_or("lost retained panel layout")?.layout;
+        let DeferredPanelBuffer{request,geometry,pixels,source,callbacks,..}=
+            panel.deferred.take().expect("same configured serial");
+        let source_size=(pixels.width,pixels.height);
+        match panel.binding.prepare_shm(&self.presented_output_membership,live,request,geometry,pixels) {
+            Ok(Some(update))=>{
+                if let Some((_,RetainedPanelFlight::Pixels(old,_)))=panel.pending.take() {
+                    if old!=source && !panel.owns_inflight_buffer(&old) {old.release();}
+                }
+                panel.pending=Some((update,RetainedPanelFlight::Pixels(source,callbacks)));
+            }
+            Ok(None)=>{
+                if !panel.owns_inflight_buffer(&source){source.release();}
+                panel.queue_removal();
+            }
+            Err(error)=>{
+                if !panel.owns_inflight_buffer(&source){source.release();}
+                eprintln!("MELANIA_NATIVE_RETAINED_PANEL_GEOMETRY_REJECTED acknowledged={extent:?} source={source_size:?} scale={} viewport={:?} cropped={} transform={:?}",
+                    geometry.buffer_scale,geometry.viewport_destination,geometry.cropped,geometry.transform);
+                return Err(error.into());
             }
         }
         self.submit_continuous_frame()
@@ -5852,7 +5902,8 @@ impl BridgeState {
             }
             let same_pending=panel.pending.as_ref().is_some_and(|(_,job)|
                 matches!(job,RetainedPanelFlight::Pixels(next,_) if *next==buffer));
-            if buffer.is_alive() && !same_pending {buffer.release();}
+            let same_deferred=panel.deferred.as_ref().is_some_and(|candidate|candidate.source==buffer);
+            if buffer.is_alive() && !same_pending && !same_deferred {buffer.release();}
             println!("MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK={} connector={} slot={}",
                 frame.ticket.sequence,panel.binding.connector(),panel.slot);
         } else {
@@ -5890,7 +5941,7 @@ impl WlrLayerShellHandler for BridgeState {
                 surface.send_close();return;
             };
             self.retained_panel_probe=Some(RetainedPanelProbe{surface,binding,slot,
-                configure:None,acknowledged:None,pending:None,inflight:None,mapped:false,destroyed:false});
+                configure:None,acknowledged:None,deferred:None,pending:None,inflight:None,mapped:false,destroyed:false});
             return;
         }
         if self.layer_pixels_mode || self.gtk_layer_mode {
@@ -5952,6 +6003,11 @@ impl WlrLayerShellHandler for BridgeState {
                     let number:u32=serial.into();
                     println!("MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE_ACK serial={number} width={} height={}",
                         extent.0,extent.1);
+                    if self.retained_panel_probe.as_ref().is_some_and(|p|p.deferred.is_some()) {
+                        if let Err(error)=self.admit_acknowledged_panel_buffer(){
+                            self.continuous_submission_failure.record(error.to_string());
+                        }
+                    }
                 }
             }
         }
