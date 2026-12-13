@@ -105,3 +105,32 @@ Signed QEMU evidence: [startup refusal](https://github.com/MVisobello/Melania-De
 (artifact 16269710396). The latter proves a diagnostic timeout and
 cooperative error cleanup, not a process crash, GPU reset, general
 hardware recovery or readiness to change the default desktop session.
+
+## Graphical lock in an installed diagnostic session
+
+The explicitly selected `probe/packaging/native-greetd-graphical-lock/`
+profile uses the exact installed compositor under Greetd/logind and the
+separate packaged PAM policy. This is not a general desktop login mode.
+The test requires two virtual displays, the original Wayland clients,
+and real virtual USB input. It does not replace the authentication
+service or pass a password directly to the compositor.
+
+[Exact QEMU run](https://github.com/MVisobello/Melania-Desktop/actions/runs/49075777896)
+(artifact 16660248885) observed this sequence:
+
+1. Root pinned the installed process in the active native logind scope.
+2. On the wrong password, the primary lock card showed the rejection
+   and the second output remained black.
+3. On the correct password, both outputs matched the original application
+   pixels byte for byte and the same client received new keyboard input.
+4. The original scope retired. A fresh authenticated Labwc session ran
+   a client, and both packages were removed in the disposable guest.
+
+The fixture selects a compositor-owned diagnostic lock and virtual
+input, not the normal desktop lock action or a physical keyboard.
+The result does not authorize an ordinary native package, a physical
+run, or a change to the default session. In particular, the headless
+`ext-session-lock-v1` experiment is not the path demonstrated by this
+test. A normal session must bind a lock request to verified seat/output
+ownership, allow protected input and local authentication only in that
+live scope, and verify repaint before unblocking desktop input.

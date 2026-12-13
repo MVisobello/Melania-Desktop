@@ -5,6 +5,7 @@
 //! Device IDs are invalidated on both seat pause and resume. This registry
 //! does not synthesize Wayland input, inject keys into the host or run a session.
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputCapabilities {
@@ -22,13 +23,26 @@ pub enum InputRegistryError {
     InactiveSeat,
     UnknownDevice,
     NoCapabilities,
+    DeviceIdentityExhausted,
+}
+
+/// Identity of one successful libinput registration, not a Linux path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceRegistration(NonZeroU64);
+
+#[derive(Debug)]
+struct RegisteredInput {
+    caps: InputCapabilities,
+    qemu_prompt_keyboard: bool,
+    instance: DeviceRegistration,
 }
 
 #[derive(Debug, Default)]
 pub struct NativeInputRegistry {
     seat_active: bool,
     generation: u64,
-    devices: BTreeMap<String, (InputCapabilities, bool)>,
+    devices: BTreeMap<String, RegisteredInput>,
+    last_instance: u64,
     accepted_events: u64,
     rejected_events: u64,
 }
@@ -71,7 +85,17 @@ impl NativeInputRegistry {
         if id.is_empty() || !caps.any() {
             return Err(InputRegistryError::NoCapabilities);
         }
-        self.devices.insert(id,(caps,caps.keyboard && qemu_usb_keyboard));
+        let Some(next)=self.last_instance.checked_add(1).and_then(NonZeroU64::new) else {
+            // No registration may inherit authority from a reused path after
+            // the sequence is exhausted, even if the caller ignores the error.
+            self.devices.remove(&id);
+            return Err(InputRegistryError::DeviceIdentityExhausted);
+        };
+        self.last_instance=next.get();
+        self.devices.insert(id,RegisteredInput{
+            caps,qemu_prompt_keyboard:caps.keyboard && qemu_usb_keyboard,
+            instance:DeviceRegistration(next),
+        });
         Ok(())
     }
 
@@ -96,17 +120,21 @@ impl NativeInputRegistry {
 
     /// The diagnostic may not infer a keyboard identity from an event.
     pub fn unique_qemu_prompt_keyboard(&self) -> Option<&str> {
+        self.unique_qemu_prompt_registration().map(|(id,_)|id)
+    }
+
+    pub(crate) fn unique_qemu_prompt_registration(&self) -> Option<(&str,DeviceRegistration)> {
         if !self.seat_active {return None;}
-        let mut keys=self.devices.iter().filter(|(_,(_,fixture_keyboard))|*fixture_keyboard);
-        let (id,_)=keys.next()?;
-        keys.next().is_none().then_some(id.as_str())
+        let mut keys=self.devices.iter().filter(|(_,entry)|entry.qemu_prompt_keyboard);
+        let (id,entry)=keys.next()?;
+        keys.next().is_none().then_some((id.as_str(),entry.instance))
     }
 
     pub fn counts(&self) -> (usize,usize,usize) {
-        self.devices.values().fold((0,0,0),|(k,p,t),(c,_)|
-            (k+usize::from(c.keyboard),
-             p+usize::from(c.pointer),
-             t+usize::from(c.touch)))
+        self.devices.values().fold((0,0,0),|(k,p,t),entry|
+            (k+usize::from(entry.caps.keyboard),
+             p+usize::from(entry.caps.pointer),
+             t+usize::from(entry.caps.touch)))
     }
 
     pub fn forwards_to_wayland(&self) -> bool {false}
@@ -158,6 +186,39 @@ mod tests {
         r.set_seat_active(false);
         r.set_seat_active(true);
         assert_eq!(r.unique_qemu_prompt_keyboard(),None);
+    }
+
+    #[test]
+    fn replacing_an_identical_keyboard_path_never_keeps_its_registration() {
+        let mut r=NativeInputRegistry::default();
+        r.set_seat_active(true);
+        r.device_added_with_qemu_prompt_keyboard("usb1".into(),KEYBOARD,true).unwrap();
+        let (_,first)=r.unique_qemu_prompt_registration().unwrap();
+        r.device_added("mouse".into(),MOUSE).unwrap();
+        assert_eq!(r.unique_qemu_prompt_registration(),Some(("usb1",first)));
+        r.device_added_with_qemu_prompt_keyboard("usb1".into(),KEYBOARD,true).unwrap();
+        let (_,second)=r.unique_qemu_prompt_registration().unwrap();
+        assert_ne!(first,second);
+        r.device_removed("usb1");
+        r.device_added_with_qemu_prompt_keyboard("usb1".into(),KEYBOARD,true).unwrap();
+        let (_,third)=r.unique_qemu_prompt_registration().unwrap();
+        assert_ne!(second,third);
+        r.set_seat_active(false);
+        r.set_seat_active(true);
+        r.device_added_with_qemu_prompt_keyboard("usb1".into(),KEYBOARD,true).unwrap();
+        assert_ne!(r.unique_qemu_prompt_registration(),Some(("usb1",third)));
+    }
+
+    #[test]
+    fn identity_exhaustion_removes_replaced_path() {
+        let mut r=NativeInputRegistry::default();
+        r.set_seat_active(true);
+        r.last_instance=u64::MAX-1;
+        r.device_added_with_qemu_prompt_keyboard("usb1".into(),KEYBOARD,true).unwrap();
+        assert!(r.unique_qemu_prompt_registration().is_some());
+        assert_eq!(r.device_added_with_qemu_prompt_keyboard("usb1".into(),KEYBOARD,true),
+            Err(InputRegistryError::DeviceIdentityExhausted));
+        assert_eq!(r.unique_qemu_prompt_registration(),None);
     }
 
     #[test]

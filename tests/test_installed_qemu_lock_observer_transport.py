@@ -1,7 +1,9 @@
 """Private host-observer fixture framing, not authentication or QEMU evidence."""
+import importlib.util
 import socket
 import sys
 import unittest
+from unittest.mock import Mock, call, patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -34,3 +36,19 @@ class InstalledObserverTransport(unittest.TestCase):
         for frame in (b"0" * 23 + b"\n", b"0" * 25 + b"\n", b"!" * 24 + b"\n"):
             with self.subTest(length=len(frame)):
                 self.assert_recovers_timeout([frame])
+
+
+class HostPhaseSocket(unittest.TestCase):
+    def test_waits_for_phase_socket_without_sending_bytes(self):
+        path = Path(__file__).resolve().parents[1] / "scripts/qemu-live-lock-hold-host.py"
+        spec = importlib.util.spec_from_file_location("lock_observer", path)
+        observer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(observer)
+        phase = Mock()
+        phase.connect.side_effect = [FileNotFoundError(), ConnectionRefusedError(), None]
+        with patch.object(observer.time, "monotonic", side_effect=[2, 3, 4]), \
+                patch.object(observer.time, "sleep") as pause:
+            observer.connect_phase(phase, Path("/unused/disposable/phase"), 8)
+        phase.connect.assert_has_calls([call("/unused/disposable/phase")] * 3)
+        self.assertEqual(pause.call_count, 2)
+        phase.sendall.assert_not_called()
