@@ -16,6 +16,17 @@ def wait_marker(serial, marker, deadline):
     raise RuntimeError(f"missing VM marker: {marker}")
 
 
+def connect_phase(phase, path, deadline):
+    """Connect before the guest starts its bounded first phase read."""
+    while time.monotonic() < deadline:
+        try:
+            phase.connect(str(path))
+            return
+        except (FileNotFoundError, ConnectionRefusedError):
+            time.sleep(0.05)
+    raise RuntimeError("private QEMU phase socket did not become available")
+
+
 def qmp_command(qmp, execute, arguments):
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(8)
@@ -160,13 +171,15 @@ def main():
         private_parent(args.phase.parent)
         private_parent(args.qmp.parent)
     deadline = time.monotonic() + args.timeout
-    wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true", deadline)
-    before = [dump(args.qmp, args.report / f"live-lock-before-{head}.ppm", head) for head in range(2)]
-    if not all(any(pixels) for _, pixels in before) or before[0] == before[1]:
-        raise RuntimeError("desktop did not have two distinct, visible heads")
     with socket.socket(socket.AF_UNIX) as phase:
         phase.settimeout(8)
-        phase.connect(str(args.phase))
+        # Establish the host end while the VM boots. Do not mix late
+        # virtio-serial port negotiation with the first B/L phase byte.
+        connect_phase(phase, args.phase, deadline)
+        wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true", deadline)
+        before = [dump(args.qmp, args.report / f"live-lock-before-{head}.ppm", head) for head in range(2)]
+        if not all(any(pixels) for _, pixels in before) or before[0] == before[1]:
+            raise RuntimeError("desktop did not have two distinct, visible heads")
         if auth:
             point = original_b_tablet_point(before)
             phase.sendall(b"B")
