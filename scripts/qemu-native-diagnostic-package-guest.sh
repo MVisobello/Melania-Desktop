@@ -18,11 +18,13 @@ client="$payload/client"
 work="$(mktemp -d)"
 server_pid=''
 installed=0
+lock_installed=0
 fixture_runtime=/run/melania-native-qemu
 runtime_created=0
 cleanup() {
   if [[ -n "$server_pid" ]]; then kill -TERM "$server_pid" 2>/dev/null || true; wait "$server_pid" || true; fi
   if [[ "$runtime_created" == 1 ]]; then rmdir "$fixture_runtime" 2>/dev/null || true; fi
+  if [[ "$lock_installed" == 1 ]]; then apt-get purge -y melania-native-lock-support || true; fi
   if [[ "$installed" == 1 ]]; then apt-get remove -y melania-native-diagnostic || true; fi
   cat "$work/server.log" "$work/client.log" 2>/dev/null || true
   rm -rf "$work"
@@ -123,6 +125,40 @@ runuser -u nobody -- env -i PATH=/usr/bin:/bin MELANIA_EXPERIMENTAL_SEAT=1 \
   "$launcher" --experimental-wayland-seat </dev/null > "$work/closed" 2>&1 || code=$?
 [[ $code == 78 ]] && grep -Fxq 'NATIVE_STAGE1_BLOCKED: Only a dedicated /dev/ttyN console is permitted' "$work/closed" || fail launcher_failed_to_refuse_non_vt
 printf '%s\n' 'MELANIA_QEMU_INSTALLED_NATIVE_NON_VT_REFUSED=true'
+lock_archive="$payload/lock-support.deb"
+lock_verifier=/usr/libexec/melania/pam-verifier
+lock_policy=/etc/pam.d/melania-native-lock
+if [[ -e "$lock_archive" || -L "$lock_archive" ]]; then
+  [[ -f "$lock_archive" && ! -L "$lock_archive" &&
+     "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
+     ! -e "$payload/login-workload" && ! -e "$previous" &&
+     "$(grep -Ec '^[a-f0-9]{64}  lock-support[.]deb$' "$payload/SHA256SUMS")" == 1 &&
+     "$(dpkg-deb -f "$lock_archive" Package)" == melania-native-lock-support &&
+     "$(dpkg-deb -f "$lock_archive" Architecture)" == amd64 &&
+     "$(dpkg-deb -f "$lock_archive" Version)" == "$version" ]] ||
+    fail invalid_lock_support_archive
+  ! dpkg-query -W melania-native-lock-support >/dev/null 2>&1 ||
+    fail lock_support_already_registered
+  for path in "$lock_verifier" "$lock_policy"; do
+    [[ ! -e "$path" && ! -L "$path" ]] || fail preexisting_lock_support_file
+  done
+  lock_installed=1
+  apt_install_from_fresh_lists -y --no-install-recommends "$lock_archive" ||
+    fail signed_apt_lock_support_install_failed
+  [[ "$(dpkg-query -W -f='${Status} ${Version}' melania-native-lock-support)" == "install ok installed $version" ]] ||
+    fail wrong_installed_lock_support
+  for path in "$lock_verifier" "$lock_policy"; do
+    [[ -f "$path" && ! -L "$path" ]] || fail wrong_installed_lock_support_file
+    dpkg-deb --fsys-tarfile "$lock_archive" | tar -xO ".$path" | cmp - "$path" ||
+      fail lock_support_file_does_not_match_archive
+  done
+  [[ "$(stat -c '%u:%g:%a' "$lock_verifier")" == 0:0:755 &&
+     "$(stat -c '%u:%g:%a' "$lock_policy")" == 0:0:644 ]] ||
+    fail unsafe_installed_lock_support_permissions
+  snapshot > "$work/sessions.lock-staged"
+  cmp "$work/sessions.before" "$work/sessions.lock-staged"
+  printf 'MELANIA_QEMU_INSTALLED_LOCK_PACKAGE_VERIFIED=%s\n' "$(sha256sum < "$lock_archive" | cut -d' ' -f1)"
+fi
 if [[ -f "$payload/login-opt-in" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU ]] || fail invalid_display_manager_opt_in
   MELANIA_QEMU_INSTALLED_NATIVE_LOGIN=YES_DISPOSABLE_QEMU bash "$payload/login-guest.sh" ||
@@ -136,6 +172,14 @@ if [[ -f "$payload/login-opt-in" ]]; then
     snapshot > "$work/sessions.downgraded"
     cmp "$work/sessions.before" "$work/sessions.downgraded"
     printf 'MELANIA_QEMU_DM_ARCHIVE_DOWNGRADE_VERIFIED=%s %s\n' "$old_commit" "$old_version"
+  fi
+  if [[ "$lock_installed" == 1 ]]; then
+    apt-get purge -y melania-native-lock-support
+    lock_installed=0
+    for path in "$lock_verifier" "$lock_policy"; do
+      [[ ! -e "$path" && ! -L "$path" ]] || fail lock_support_purge_left_files
+    done
+    printf '%s\n' 'MELANIA_QEMU_INSTALLED_LOCK_PACKAGE_PURGED=true'
   fi
   apt-get remove -y melania-native-diagnostic
   installed=0

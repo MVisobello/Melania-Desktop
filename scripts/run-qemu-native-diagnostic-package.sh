@@ -33,6 +33,11 @@ if [[ -n "$previous" || -n "$previous_commit" ]]; then
      -n "$previous" && "$previous_commit" =~ ^[0-9a-f]{40}$ ]] ||
     die 'Native package transition requires the persistent disposable display-manager probe'
 fi
+lock_support="${MELANIA_QEMU_INSTALLED_LOCK_SUPPORT:-}"
+if [[ -n "$lock_support" ]]; then
+  [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:finite && -z "$previous" ]] ||
+    die 'Lock package staging requires the finite disposable display-manager probe'
+fi
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 deb="$(realpath -e "$1")"
@@ -47,6 +52,13 @@ dpkg --validate-version "$deb_version"
 [[ "$(dpkg-deb -f "$deb" Package)" == melania-native-diagnostic &&
    "$(dpkg-deb -f "$deb" Architecture)" == amd64 &&
    "$(dpkg-deb -f "$deb" Version)" == "$deb_version" ]] || die 'Wrong package'
+if [[ -n "$lock_support" ]]; then
+  lock_support="$(realpath -e "$lock_support")"
+  [[ -f "$lock_support" &&
+     "$(dpkg-deb -f "$lock_support" Package)" == melania-native-lock-support &&
+     "$(dpkg-deb -f "$lock_support" Architecture)" == amd64 &&
+     "$(dpkg-deb -f "$lock_support" Version)" == "$deb_version" ]] || die 'Wrong lock support package'
+fi
 previous_version=
 if [[ -n "$previous" ]]; then
   previous="$(realpath -e "$previous")"
@@ -74,6 +86,10 @@ install -m 0444 "$root/scripts/qemu-native-package-apt.sh" payload/guest-apt.sh
 printf '%s\n' "$source_sha" > payload/expected-commit
 printf '%s\n' "$deb_version" > payload/expected-version
 files=(candidate.deb client guest.sh guest-apt.sh expected-commit expected-version)
+if [[ -n "$lock_support" ]]; then
+  cp "$lock_support" payload/lock-support.deb
+  files+=(lock-support.deb)
+fi
 if [[ -n "$previous" ]]; then
   cp "$previous" payload/previous.deb
   printf '%s\n' "$previous_commit" > payload/previous-commit
@@ -173,6 +189,18 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   else
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'No authenticated native and Labwc sequence observed'
+  fi
+  if [[ -n "$lock_support" ]]; then
+    lock_sha="$(sha256sum < "$lock_support" | cut -d' ' -f1)"
+    awk -v sha="$lock_sha" '
+      $0=="MELANIA_QEMU_INSTALLED_LOCK_PACKAGE_VERIFIED=" sha {a=NR; ac++}
+      $0=="MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true" {b=NR; bc++}
+      $0=="MELANIA_QEMU_INSTALLED_LOCK_PACKAGE_PURGED=true" {c=NR; cc++}
+      END {exit !(ac==1 && bc==1 && cc==1 && a<b && b<c)}
+    ' "$normalized" || die 'No verified optional lock package lifecycle surrounding the authenticated logins'
+  else
+    ! grep -Fq 'MELANIA_QEMU_INSTALLED_LOCK_PACKAGE_' "$normalized" ||
+      die 'Unexpected lock package probe in ordinary login'
   fi
   if [[ "$login_load" == persistent ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PERSISTENT_IDLE_VERIFIED=true' "$normalized")" == 1 ]] ||
