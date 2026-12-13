@@ -85,6 +85,11 @@ case "$mode" in
     vm_timeout=850
     proof=MELANIA_QEMU_GBM_SHM_IDLE_VT_ROUNDTRIP_PASS=true
     focused=MELANIA_QEMU_FOCUSED_GBM_SHM_IDLE_VT_PASS=true ;;
+  retained-panel)
+    guest_arg=--retained-panel-only
+    vm_timeout=850
+    proof=MELANIA_QEMU_RETAINED_PANEL_REMOVED_READY=true
+    focused=MELANIA_QEMU_FOCUSED_RETAINED_PANEL_PASS=true ;;
   live-lock-hold)
     guest_arg=--live-lock-hold-only
     vm_timeout=850
@@ -249,7 +254,7 @@ payload=("melania-native=$native" "melania-continuous-client=$client")
 if [[ "$guest_arg" == --prepared-vt-only || "$guest_arg" == --idle-vt-only || "$guest_arg" == --pending-vt-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-idle-vt-only ]]; then
   payload+=("melania-vt-guest.py=$root/scripts/melania-vt-guest.py")
 fi
-if [[ "$guest_arg" == --live-lock-hold-only || ("$guest_arg" == --live-lock-auth-only || "$guest_arg" == --live-lock-graphical-auth-only) || "$guest_arg" == --live-lock-graphical-only || "$guest_arg" == --owned-refresh-only || "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
+if [[ "$guest_arg" == --retained-panel-only || "$guest_arg" == --live-lock-hold-only || ("$guest_arg" == --live-lock-auth-only || "$guest_arg" == --live-lock-graphical-auth-only) || "$guest_arg" == --live-lock-graphical-only || "$guest_arg" == --owned-refresh-only || "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-idle-vt-only || "$guest_arg" == --gbm-shm-idle-vt-only || "$guest_arg" == --direct-shm-only || "$guest_arg" == --direct-shm-idle-vt-only || "$guest_arg" == --direct-shm-alt-boot || "$guest_arg" == --direct-shm-fractional || "$guest_arg" == --bound-absolute-only || "$guest_arg" == --dual-output-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) ]]; then
   two_client="$root/target/debug/qemu-continuous-two-windows"
   [[ -x "$two_client" ]] || { echo 'Build the real two-toplevel Wayland client first' >&2; exit 78; }
   payload+=("melania-two-continuous-client=$two_client")
@@ -261,6 +266,13 @@ if [[ "$guest_arg" == --persistent-shm-resize-only || "$guest_arg" == --persiste
 fi
 bootstrap_packages=(seatd libseat1 libinput10 libudev1 libdrm2 libgbm1 libegl1 libgles2
   libxkbcommon0 libwayland-client0 libwayland-server0 libdisplay-info1)
+if [[ "$guest_arg" == --retained-panel-only ]]; then
+  panel="$root/target/debug/melania-panel"
+  layer="$root/target/debug/melania-gtk4-layer-shell.so.0"
+  [[ -x "$panel" && -s "$layer" ]] || { echo 'Build the actual GTK layer panel first' >&2; exit 78; }
+  payload+=("melania-panel=$panel" "libgtk4-layer-shell.so.0=$layer")
+  bootstrap_packages+=(libgtk-4-1 dbus-daemon procps)
+fi
 # Only these two focused guest dispatches reach the GDB-backed probe
 # functions. Provisioning it everywhere can pull libc debug/dev packages
 # and regenerate an initramfs before the graphics test even starts.
@@ -440,10 +452,21 @@ if [[ "$guest_arg" == --live-lock-hold-only || ("$guest_arg" == --live-lock-auth
     --timeout "$observer_timeout" "${lock_observer_flags[@]}" > "$observer_log" 2>&1 &
   drag_pid=$!
 fi
+if [[ "$guest_arg" == --retained-panel-only ]]; then
+  phase="$work/retained-panel-phase.sock"
+  lock_device=(-device virtio-serial-pci,id=panelbus
+    -chardev "socket,id=panelphase,path=$phase,server=on,wait=off"
+    -device virtserialport,bus=panelbus.0,chardev=panelphase,name=org.melania.retained-panel)
+  observer_log="$report/qmp-retained-panel.log"
+  python3 "$root/scripts/qemu-retained-panel-host.py" --serial "$serial" \
+    --qmp "$work/melania-qmp.sock" --phase "$phase" --report "$report" \
+    --timeout "$observer_timeout" > "$observer_log" 2>&1 &
+  drag_pid=$!
+fi
 display_device=(-vga virtio)
 if [[ "$guest_arg" == --direct-shm-alt-boot ]]; then
   display_device=(-vga none -device virtio-vga,xres=1024,yres=768)
-elif [[ "$guest_arg" == --live-lock-hold-only || ("$guest_arg" == --live-lock-auth-only || "$guest_arg" == --live-lock-graphical-auth-only) || "$guest_arg" == --live-lock-graphical-only || "$guest_arg" == --owned-refresh-only || "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
+elif [[ "$guest_arg" == --retained-panel-only || "$guest_arg" == --live-lock-hold-only || ("$guest_arg" == --live-lock-auth-only || "$guest_arg" == --live-lock-graphical-auth-only) || "$guest_arg" == --live-lock-graphical-only || "$guest_arg" == --owned-refresh-only || "$guest_arg" == --translated-preview-revert-only || "$guest_arg" == --preview-hot-unplug-only || "$guest_arg" == --preview-survivor-only || "$guest_arg" == --preview-survivor-mixed-only || "$guest_arg" == --preview-rotate-removed-only || "$guest_arg" == --preview-survivor-left-150-only || "$guest_arg" == --dual-output-only || "$guest_arg" == --bound-absolute-only || ("$guest_arg" == --gtk-display-only || "$guest_arg" == --gtk-display-secondary-only || "$guest_arg" == --gtk-display-late-only || "$guest_arg" == --gtk-display-idle-only || "$guest_arg" == --gtk-display-rearm-only || "$guest_arg" == --gtk-display-repeat-only || "$guest_arg" == --gtk-display-keep-followup-only || "$guest_arg" == --gtk-display-half-turn*-only) || "$guest_arg" == --native-xwayland-multihead || "$guest_arg" == --native-xwayland-mixed ]]; then
   display_device=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
 fi
 qemu_bound=(python3 "$root/scripts/qemu-disposable-phase-deadline.py"

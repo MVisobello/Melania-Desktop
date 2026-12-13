@@ -1,0 +1,67 @@
+name: Melania native retained GTK panel
+on:
+  pull_request:
+    paths:
+      - melania-native/**
+      - melania-panel/**
+      - scripts/melania-qemu-native-guest.sh
+      - scripts/qemu-focused-signed-apt.sh
+      - scripts/run-qemu-direct-gpu-focused.sh
+      - scripts/qemu-retained-panel-host.py
+      - scripts/qemu-live-lock-hold-host.py
+      - .github/workflows/qemu-native-retained-panel.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  retained-panel:
+    name: Real GTK panel on the retained dual-head native compositor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the native compositor and actual GTK panel
+        run: |
+          set -euo pipefail
+          for script in scripts/{melania-qemu-native-guest,qemu-focused-signed-apt,run-qemu-direct-gpu-focused}.sh; do
+            bash -n "$script"
+          done
+          python3 -m py_compile scripts/qemu-retained-panel-host.py
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          apt_scope=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${apt_scope[@]}" update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_scope[@]}" install -y --no-install-recommends \
+            build-essential pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev qemu-system-x86 qemu-utils \
+            cloud-image-utils genisoimage curl libgtk-4-dev wayland-protocols meson ninja-build
+          layer="$RUNNER_TEMP/melania-gtk4-layer-shell"
+          git clone --depth 1 --branch v1.1.1 https://github.com/wmww/gtk4-layer-shell.git "$layer"
+          test "$(git -C "$layer" rev-parse HEAD)" = 4867d7b85cdf1e829fc1fd6f1d5f04c42cc99389
+          meson setup "$layer/build" "$layer" --prefix=/usr/local -Dintrospection=false -Dvapi=false \
+            -Dtests=false -Dsmoke-tests=false -Ddocs=false -Dexamples=false
+          ninja -C "$layer/build"
+          sudo ninja -C "$layer/build" install
+          sudo ldconfig
+          export PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          cargo build -p melania-native --bin melania-native --bin qemu-continuous-client --bin qemu-continuous-two-windows
+          cargo build -p melania-panel --bin melania-panel
+          layer_dir="$(pkg-config --variable=libdir gtk4-layer-shell-0)"
+          install -m 0644 "$(readlink -e "$layer_dir/libgtk4-layer-shell.so.0")" target/debug/melania-gtk4-layer-shell.so.0
+      - name: Verify the panel pixels and restoration on both native outputs
+        env:
+          MELANIA_QEMU_NATIVE_VM: YES_DISPOSABLE_QEMU
+          MELANIA_QEMU_NATIVE_REPORT_DIR: reports/qemu-retained-panel
+          MELANIA_QEMU_FOCUSED_MODE: retained-panel
+        run: bash scripts/run-qemu-direct-gpu-focused.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-retained-panel-evidence
+          path: reports/qemu-retained-panel/
+          if-no-files-found: warn

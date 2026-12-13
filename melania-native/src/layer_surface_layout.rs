@@ -42,6 +42,41 @@ pub enum LayoutError {
     NoRoom,AmbiguousExclusiveEdge,
 }
 
+/// Intersection in desktop-global logical coordinates. A renderer uses
+/// the complete surface rectangle to sample its texture, but only the
+/// pixels in this intersection are attributable to the selected output.
+pub(crate) fn clip_to_output(rect:crate::retained_gpu_layout::GpuRect,
+    output:crate::output_layout::DisplayRect)->Option<crate::retained_gpu_layout::GpuRect> {
+    use crate::retained_gpu_layout::GpuRect;
+    if !output.valid() || rect.width<=0 || rect.height<=0 {return None;}
+    let x=rect.x.max(output.x);
+    let y=rect.y.max(output.y);
+    let right=(i64::from(rect.x)+i64::from(rect.width))
+        .min(i64::from(output.x)+i64::from(output.width));
+    let bottom=(i64::from(rect.y)+i64::from(rect.height))
+        .min(i64::from(output.y)+i64::from(output.height));
+    let width=i32::try_from(right-i64::from(x)).ok()?;
+    let height=i32::try_from(bottom-i64::from(y)).ok()?;
+    (width>0 && height>0).then_some(GpuRect{x,y,width,height})
+}
+
+/// Translate a server-configured anchor from output-local coordinates to
+/// desktop space without discarding clipped source pixels. A mapped layer
+/// which slides fully off its output must retire through a separate action.
+pub(crate) fn place_on_output(r:LayerRequest,output:crate::output_layout::DisplayRect)
+    ->Result<(crate::retained_gpu_layout::GpuRect,Option<crate::retained_gpu_layout::GpuRect>),LayoutError> {
+    use crate::retained_gpu_layout::GpuRect;
+    if !output.valid(){return Err(LayoutError::InvalidOutput);}
+    let r=place(r,output.width,output.height)?.rect;
+    let rect=GpuRect {
+        x:output.x.checked_add(r.x).ok_or(LayoutError::InvalidDimensions)?,
+        y:output.y.checked_add(r.y).ok_or(LayoutError::InvalidDimensions)?,
+        width:i32::try_from(r.width).map_err(|_|LayoutError::InvalidDimensions)?,
+        height:i32::try_from(r.height).map_err(|_|LayoutError::InvalidDimensions)?,
+    };
+    Ok((rect,clip_to_output(rect,output)))
+}
+
 fn axis(output:i64,length:u32,start:bool,end:bool,
         start_margin:i32,end_margin:i32)->Result<(i32,u32),LayoutError>
 {
@@ -275,4 +310,19 @@ mod tests {
         w.add(Some(Reservation{edge:Edge::Top,pixels:9000}));
         assert_eq!(w.normal_area(1280,800),Err(LayoutError::NoRoom));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn output_anchored_shell_retains_the_original_source_while_sliding_out() {
+    use crate::{output_layout::DisplayRect,retained_gpu_layout::GpuRect};
+    let output=DisplayRect{id:7,x:-800,y:20,width:800,height:600};
+    let mut shell=LayerRequest{layer:ShellLayer::Overlay,
+        anchors:Anchors{bottom:true,left:true,..Anchors::default()},width:280,height:160,
+        margins:Insets{left:-40,bottom:45,..Insets::default()},exclusive_zone:0};
+    let (source,visible)=place_on_output(shell,output).unwrap();
+    assert_eq!(source,GpuRect{x:-840,y:415,width:280,height:160});
+    assert_eq!(visible,Some(GpuRect{x:-800,y:415,width:240,height:160}));
+    shell.margins.left=-280;
+    assert_eq!(place_on_output(shell,output).unwrap().1,None);
 }

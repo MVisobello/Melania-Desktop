@@ -126,9 +126,10 @@ class FocusedSignedApt(unittest.TestCase):
             (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
             target = root / "target/debug"
             target.mkdir(parents=True)
-            for name in ("melania-qemu-clipboard-gtk", "melania-gtk-display-fixture"):
+            for name in ("melania-qemu-clipboard-gtk", "melania-gtk-display-fixture", "melania-panel"):
                 fake = target / name
                 fake.touch(mode=0o755)
+            (target / "melania-gtk4-layer-shell.so.0").write_bytes(b"fixture")
             env = {**os.environ, "root": str(root), "encoded": "FAKE_COMPOSITOR_GUEST",
                    "guest_arg": mode, "MELANIA_QEMU_FOCUSED_APT_HTTPS": canary,
                    "phase_marker": "echo MELANIA_QEMU_FOCUSED_WORKLOAD_START=true > /dev/ttyS0; "}
@@ -229,6 +230,7 @@ class FocusedSignedApt(unittest.TestCase):
                 extra = (("gdb",) if mode in GDB else
                          ("xwayland", "libgtk-4-1") if mode in XWAYLAND else
                          ("libgtk-4-1", "xvfb", "xauth") if gtk_settings else
+                         ("libgtk-4-1", "dbus-daemon", "procps") if mode == "--retained-panel-only" else
                          ("gcc", "libc6-dev", "libpam0g-dev", "acl")
                          if mode in {"--live-lock-auth-only", "--live-lock-graphical-auth-only"} else ())
                 self.assertEqual(tuple(packages), CORE + extra)

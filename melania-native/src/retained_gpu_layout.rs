@@ -851,6 +851,24 @@ mod tests {
 }
 
 
+/// Order of the retained scene from background through shell overlays.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum NativeSceneBand {
+    Background, Bottom, Toplevel, Top, Overlay,
+}
+
+impl From<crate::layer_surface_layout::ShellLayer> for NativeSceneBand {
+    fn from(layer:crate::layer_surface_layout::ShellLayer)->Self {
+        use crate::layer_surface_layout::ShellLayer;
+        match layer {
+            ShellLayer::Background=>Self::Background,
+            ShellLayer::Bottom=>Self::Bottom,
+            ShellLayer::Top=>Self::Top,
+            ShellLayer::Overlay=>Self::Overlay,
+        }
+    }
+}
+
 /// Renderer-independent backing for logical windows. A GPU texture is
 /// disposable; these owned pixels and window properties survive the
 /// destruction of an EGL context. No DRM handles or client buffer IDs
@@ -861,9 +879,18 @@ pub struct RecoverableLogicalWindow {
     pub id:u64,
     pub rect:GpuRect,
     pub visible:bool,
+    band:NativeSceneBand,
+    layer_output:Option<u32>,
     pixels:std::sync::Arc<crate::owned_shm::OwnedClientPixels>,
 }
 impl RecoverableLogicalWindow {
+    pub fn band(&self)->NativeSceneBand {self.band}
+    pub(crate) fn layer_output(&self)->Option<u32> {self.layer_output}
+    /// Application windows can span outputs. Shell roles must never spill
+    /// into a neighboring output, even during overlapping repaint/recovery.
+    pub(crate) fn visible_on_output(&self,id:u32)->bool {
+        self.visible && self.layer_output.is_none_or(|output|output==id)
+    }
     pub fn pixels(&self)->&crate::owned_shm::OwnedClientPixels {&self.pixels}
     pub fn format(&self)->smithay::backend::allocator::Fourcc {
         use smithay::backend::allocator::Fourcc;
@@ -897,6 +924,11 @@ impl RecoverableLogicalScene {
         &self,from:&crate::output_scale::ScaledDesktopLayout,
         to:&crate::output_scale::ScaledDesktopLayout,viewport:GpuViewport,
     )->Result<Self,&'static str> {
+        if self.windows.iter().any(|w|w.band!=NativeSceneBand::Toplevel) {
+            // Layers are anchored to their outputs, not movable windows.
+            // Changing mode needs a separate layer reflow/configure receipt.
+            return Err("display preview requires output-bound layer reflow");
+        }
         let mut next=self.clone();
         for window in &mut next.windows {
             window.rect=viewport.stage_mode_rect(window.rect,from,to)?;
@@ -910,7 +942,7 @@ impl RecoverableLogicalScene {
         if self.windows.len()!=original.windows.len() {return Err("preview changed its role inventory");}
         let mut restored=self.clone();
         for (next,before) in restored.windows.iter_mut().zip(&original.windows) {
-            if next.id!=before.id || next.visible!=before.visible ||
+            if next.id!=before.id || next.visible!=before.visible || next.band!=before.band || next.layer_output!=before.layer_output ||
                 (next.rect.width,next.rect.height)!=(before.rect.width,before.rect.height) {
                 return Err("preview cannot restore changed role geometry");
             }
@@ -921,6 +953,20 @@ impl RecoverableLogicalScene {
 
     pub fn upsert(&mut self,id:u64,rect:GpuRect,pixels:crate::owned_shm::OwnedClientPixels)
         ->Result<(),&'static str> {
+        self.upsert_in_band(id,rect,pixels,NativeSceneBand::Toplevel,None)
+    }
+
+    /// The caller must supply a server-admitted layer role, never infer
+    /// ownership from a string supplied with a buffer.
+    pub(crate) fn upsert_layer(&mut self,id:u64,rect:GpuRect,
+        pixels:crate::owned_shm::OwnedClientPixels,output:u32,layer:crate::layer_surface_layout::ShellLayer)
+        ->Result<(),&'static str> {
+        if output==0 {return Err("invalid layer output");}
+        self.upsert_in_band(id,rect,pixels,layer.into(),Some(output))
+    }
+
+    fn upsert_in_band(&mut self,id:u64,rect:GpuRect,pixels:crate::owned_shm::OwnedClientPixels,
+        band:NativeSceneBand,layer_output:Option<u32>)->Result<(),&'static str> {
         let valid_rect=|r:GpuRect|r.width>0 && r.height>0 &&
             r.width<=16384 && r.height<=16384 &&
             r.x.checked_add(r.width).is_some() && r.y.checked_add(r.height).is_some();
@@ -933,6 +979,9 @@ impl RecoverableLogicalScene {
             return Err("invalid recoverable window");
         }
         let existing=self.windows.iter().position(|window|window.id==id);
+        if existing.is_some_and(|i|self.windows[i].band!=band || self.windows[i].layer_output!=layer_output) {
+            return Err("retained role cannot change scene band or output");
+        }
         if existing.is_none() && self.windows.len()>=MAX_PLACED_WINDOWS as usize {
             return Err("recoverable window capacity reached");
         }
@@ -944,7 +993,10 @@ impl RecoverableLogicalScene {
             self.windows[i].pixels=std::sync::Arc::new(pixels);
             self.windows[i].rect=rect;
         } else {
-            self.windows.push(RecoverableLogicalWindow{id,rect,visible:true,pixels:std::sync::Arc::new(pixels)});
+            let first_above=self.windows.partition_point(|w|w.band<=band);
+            self.windows.insert(first_above,RecoverableLogicalWindow{
+                id,rect,visible:true,band,layer_output,pixels:std::sync::Arc::new(pixels),
+            });
         }
         self.bytes=next;
         Ok(())
@@ -963,10 +1015,11 @@ impl RecoverableLogicalScene {
         Ok(())
     }
     pub fn raise(&mut self,id:u64)->Result<(),&'static str> {
-        let index=self.windows.iter().position(|w|w.id==id && w.visible)
-            .ok_or("unknown or hidden recovery window")?;
+        let index=self.windows.iter().position(|w|w.id==id && w.visible && w.band==NativeSceneBand::Toplevel)
+            .ok_or("unknown, hidden, or non-toplevel recovery window")?;
         let window=self.windows.remove(index);
-        self.windows.push(window);
+        let first_above=self.windows.partition_point(|w|w.band<=NativeSceneBand::Toplevel);
+        self.windows.insert(first_above,window);
         Ok(())
     }
     pub fn remove(&mut self,id:u64)->bool {
@@ -983,6 +1036,28 @@ mod recoverable_scene_tests {
     fn pixels(value:u8)->OwnedClientPixels {
         OwnedClientPixels{width:2,height:2,alpha:AlphaType::Opaque,data:vec![value;16]}
     }
+    #[test]
+    fn persistent_shell_bands_surround_toplevels_without_restacking_on_repaint() {
+        use crate::layer_surface_layout::ShellLayer::*;
+        let mut scene=RecoverableLogicalScene::default();
+        let rect=GpuRect{x:0,y:0,width:40,height:30};
+        scene.upsert_layer(5,rect,pixels(5),9,Overlay).unwrap();
+        scene.upsert_layer(4,rect,pixels(4),9,Top).unwrap();
+        scene.upsert(2,rect,pixels(2)).unwrap();
+        scene.upsert_layer(1,rect,pixels(1),9,Background).unwrap();
+        scene.upsert(3,rect,pixels(3)).unwrap();
+        scene.raise(2).unwrap();
+        scene.upsert_layer(4,rect,pixels(8),9,Top).unwrap();
+        assert_eq!(scene.windows().iter().map(|w|w.id).collect::<Vec<_>>(),[1,3,2,4,5]);
+        assert_eq!(scene.used_bytes(),5*16);
+        assert!(scene.raise(1).is_err());
+        assert!(scene.upsert(4,rect,pixels(0)).is_err());
+        assert!(scene.upsert_layer(3,rect,pixels(0),9,Overlay).is_err());
+        assert_eq!(scene.get(4).unwrap().pixels().data,vec![8;16]);
+        assert!(scene.remove(4));
+        assert_eq!(scene.used_bytes(),4*16);
+    }
+
     #[test]
     fn retained_geometry_stack_visibility_and_pixel_budget_survive_replacement() {
         let mut scene=RecoverableLogicalScene::default();
