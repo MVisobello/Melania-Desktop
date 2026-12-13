@@ -173,6 +173,32 @@ def verify_graphical_primary(size, pixels, rejected=False):
         raise RuntimeError("graphical hold title, field, or status missing")
 
 
+def witness_native_shell_startup(args, phase, deadline):
+    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_READY=true", deadline)
+    heights = re.findall(r"^MELANIA_QEMU_DM_NATIVE_SHELL_HEIGHT=([0-9]{2})$",
+                         args.serial.read_text(errors="replace").replace("\r", ""), re.M)
+    if len(heights) != 1 or not 40 <= int(heights[0]) <= 80:
+        raise RuntimeError("installed native shell startup has no exact taskbar extent")
+    panel_height = int(heights[0])
+    before = [dump(args.qmp, args.report / f"native-shell-first-{head}.ppm", head)
+              for head in range(2)]
+    if before[0][0] != (1280, 800) or before[1][0] != (1024, 768):
+        raise RuntimeError("installed native shell changed the confirmed output modes")
+    primary, secondary = before[0][1], before[1][1]
+    cutoff = 3 * 1280 * (800 - panel_height)
+    primary_bg, secondary_bg = primary[:3], secondary[:3]
+    if primary[:cutoff] != primary_bg * (cutoff // 3) or secondary != secondary_bg * (len(secondary) // 3):
+        raise RuntimeError("installed shell first frame contained a window outside the panel band")
+    colors = {primary[i:i+3] for i in range(cutoff, len(primary), 3)}
+    changed = sum(primary[i:i+3] != primary_bg for i in range(cutoff, len(primary), 3))
+    if changed < 2000 or len(colors) < 8:
+        raise RuntimeError("installed shell did not draw the actual GTK panel")
+    print(f"MELANIA_QEMU_DM_NATIVE_SHELL_HOST_FIRST_PIXELS_PASS=true changed={changed}", flush=True)
+    phase.sendall(b"Q")
+    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
+    print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("serial", "qmp", "phase", "report"):
@@ -186,9 +212,13 @@ def main():
                       help="Use the disposable installed guest's private phase socket")
     parser.add_argument("--installed-retained-panel", action="store_true",
                         help="Require a real GTK panel in the installed PAM lock baseline")
+    parser.add_argument("--installed-shell-startup", action="store_true",
+                        help="Check authenticated native first panel frame with no XDG apps")
     args = parser.parse_args()
-    if args.installed_retained_panel and not args.installed_graphical_auth:
-        parser.error("--installed-retained-panel requires --installed-graphical-auth")
+    if (args.installed_retained_panel or args.installed_shell_startup) and not args.installed_graphical_auth:
+        parser.error("installed panel probes require --installed-graphical-auth transport")
+    if args.installed_retained_panel and args.installed_shell_startup:
+        parser.error("installed panel lock and first-frame probes are separate modes")
     graphical_auth = args.graphical_auth is not None or args.installed_graphical_auth
     auth = args.authenticate or graphical_auth
     graphical = args.graphical or graphical_auth
@@ -202,6 +232,9 @@ def main():
         # Establish the host end while the VM boots. Do not mix late
         # virtio-serial port negotiation with the first B/L phase byte.
         connect_phase(phase, args.phase, deadline)
+        if args.installed_shell_startup:
+            witness_native_shell_startup(args, phase, deadline)
+            return
         panel_baseline = None
         if args.installed_retained_panel:
             # Snapshot both original windows before releasing the guest to
