@@ -44,7 +44,7 @@ export MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
   MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL=AUTH_DISPOSABLE_QEMU MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_INSTALLED_LOCK_SHORTCUT=YES_DISPOSABLE_QEMU
 exec {console_fd}<&0
-/usr/bin/melania-native-diagnostic --experimental-wayland-seat <&"$console_fd" > "$work/render.log" 2>&1 &
+/usr/bin/melania-native-diagnostic --experimental-installed-seat <&"$console_fd" > "$work/render.log" 2>&1 &
 child=$!
 socket=
 end=$((SECONDS+35))

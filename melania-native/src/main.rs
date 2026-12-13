@@ -1404,23 +1404,51 @@ fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
     Ok(())
 }
 
+type LoginSnapshot=melania_native::native_logind_session::NativeLoginSnapshot;
+
+fn bounded_login_query<T: Send+'static>(
+    query:impl FnOnce()->Option<T>+Send+'static,
+)->Option<T> {
+    let (tx,rx)=std::sync::mpsc::sync_channel(1);
+    // Bound a stalled broker, including the initial connection setup.
+    std::thread::spawn(move || {let _=tx.send(query());});
+    rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()
+}
+
+fn read_native_login()->Option<LoginSnapshot> {
+    bounded_login_query(||futures_lite::future::block_on(LoginSnapshot::read_current()).ok())
+}
+
 fn inspect_native_login() {
-    // Limit both bus setup and calls, including a stalled logind service.
-    // The standalone command exits on timeout; no rendering, seat ownership
-    // or background process is created. Do not expose detailed bus errors.
-    let (tx, rx)=std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let result=futures_lite::future::block_on(
-            melania_native::native_logind_session::NativeLoginSnapshot::read_current())
-            .ok().map(|snapshot|snapshot.identity().clone());
-        let _=tx.send(result);
-    });
-    let Ok(Some(identity))=rx.recv_timeout(std::time::Duration::from_secs(5)) else {
+    // This command exits on timeout without starting seat or rendering.
+    let Some(login)=read_native_login() else {
         eprintln!("MELANIA_NATIVE_LOGIN_OBSERVATION_REFUSED=true");
         std::process::exit(78);
     };
+    let identity=login.identity();
     println!("MELANIA_NATIVE_LOGIN_OBSERVATION={} uid={} seat={} vt={}",
         identity.session_id(), identity.uid(), identity.seat(), identity.vt());
+}
+
+fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
+    // Only the explicit installed VM lane calls this. Keep the current
+    // diagnostics and normal launch refusal as separate entry points.
+    let login=std::sync::Arc::new(read_native_login()
+        .ok_or("no authenticated active local login for the installed compositor PID")?);
+    let check=move |seat:&str|->Result<(),Box<dyn std::error::Error>> {
+        let identity=login.identity();
+        let tty=format!("tty{}",identity.vt());
+        let fd=std::fs::read_link("/proc/self/fd/0")?;
+        if identity.seat()!=seat || fd!=Path::new("/dev").join(&tty) ||
+            std::fs::read_to_string("/sys/class/tty/tty0/active")?.trim()!=tty {
+            return Err("installed compositor login does not own this seat and active VT".into());
+        }
+        let current=login.clone();
+        bounded_login_query(move ||futures_lite::future::block_on(current.check_current()).ok())
+            .ok_or("installed compositor login changed before DRM acquisition")?;
+        Ok(())
+    };
+    wayland_bridge::run_for_installed_login(&check)
 }
 
 fn main() {
@@ -1472,6 +1500,20 @@ fn main() {
         [flag] if flag=="--experimental-gbm-output" =>{
             if let Err(error)=experimental_drm(true,true){
                 eprintln!("Melania native output-sized GPU test: {error}");
+                std::process::exit(1);
+            }
+        }
+        [flag] if flag=="--experimental-installed-seat" =>{
+            assert_dedicated_console();
+            assert_qemu_test_guest();
+            if env::var("MELANIA_NATIVE_WAYLAND_EXPERIMENT").as_deref()!=Ok("YES_QEMU_VM") {
+                blocked("MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM required");
+            }
+            if env::var("LIBSEAT_BACKEND").as_deref()!=Ok("logind") {
+                blocked("Installed QEMU session requires the logind libseat backend");
+            }
+            if let Err(error)=verified_installed_seat() {
+                eprintln!("Melania installed QEMU seat: {error}");
                 std::process::exit(1);
             }
         }
