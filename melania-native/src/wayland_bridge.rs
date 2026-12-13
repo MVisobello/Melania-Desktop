@@ -5740,16 +5740,42 @@ impl BridgeState {
             if let Some(BufferAssignment::NewBuffer(buffer))=buffer {buffer.release();}
             return Err("retained panel changed its admitted band".into());
         }
-        if panel.configure.is_none() {
-            if let Some(BufferAssignment::NewBuffer(buffer))=buffer {
-                buffer.release();
-                return Err("retained panel attached a buffer before configure".into());
+        let (rect,visible)=match panel.binding.place(request) {
+            Ok(placement)=>placement,
+            Err(_)=>{
+                if let Some(BufferAssignment::NewBuffer(source))=buffer {source.release();}
+                return Err("invalid panel anchors".into());
             }
-            let (rect,visible)=panel.binding.place(request).map_err(|_|"invalid panel anchors")?;
-            if visible.is_none(){return Err("retained panel starts outside its output".into());}
-            let extent=(rect.width,rect.height);
+        };
+        let extent=(rect.width,rect.height);
+        if panel.configure.is_none_or(|(_,old)|old!=extent) {
+            if visible.is_none() {
+                if let Some(BufferAssignment::NewBuffer(source))=buffer {
+                    if !panel.owns_inflight_buffer(&source){source.release();}
+                }
+                panel.queue_removal();
+                return self.submit_continuous_frame();
+            }
+            // GTK can change set_size when it allocates its widgets after
+            // the first configure. It needs a new configure and ACK, not
+            // permission to render a buffer with unnegotiated geometry.
+            let initial=panel.configure.is_none();
+            if let Some(BufferAssignment::NewBuffer(source))=buffer {
+                if !panel.owns_inflight_buffer(&source){source.release();}
+                if initial {return Err("retained panel attached a buffer before configure".into());}
+            }
+            if panel.pending.as_ref().is_some_and(|(_,flight)|matches!(flight,RetainedPanelFlight::Pixels(..))) {
+                if let Some((_,RetainedPanelFlight::Pixels(source,_)))=panel.pending.take() {
+                    if !panel.owns_inflight_buffer(&source){source.release();}
+                }
+            }
             panel.surface.with_pending_state(|state|state.size=Some(extent.into()));
-            panel.configure=Some((panel.surface.send_configure(),extent));
+            let serial=panel.surface.send_configure();
+            panel.configure=Some((serial,extent));
+            panel.acknowledged=None;
+            let number:u32=serial.into();
+            println!("MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE serial={number} width={} height={} initial={initial}",
+                extent.0,extent.1);
             return Ok(());
         }
         match buffer {
@@ -5757,8 +5783,9 @@ impl BridgeState {
             Some(BufferAssignment::Removed)=>panel.queue_removal(),
             Some(BufferAssignment::NewBuffer(buffer))=>{
                 let Some(acknowledged)=panel.acknowledged else {
-                    buffer.release();
-                    return Err("retained panel attached before acknowledged configure".into());
+                    if !panel.owns_inflight_buffer(&buffer){buffer.release();}
+                    println!("MELANIA_NATIVE_RETAINED_PANEL_WAITING_FOR_CONFIGURE_ACK=true");
+                    return Ok(());
                 };
                 if !panel.surface.ensure_configured() || self.lock_input.input_blocked() ||
                     self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() {
@@ -5773,6 +5800,7 @@ impl BridgeState {
                 };
                 let geometry=CommittedLayerBuffer{acknowledged,buffer_scale:scale,transform,
                     cropped:viewport.src.is_some(),viewport_destination:viewport.dst.map(|dst|(dst.w,dst.h))};
+                let source_size=(pixels.width,pixels.height);
                 let prepared=panel.binding.prepare_shm(&self.presented_output_membership,live,request,geometry,pixels);
                 match prepared {
                     Ok(Some(update))=>{
@@ -5784,7 +5812,12 @@ impl BridgeState {
                         panel.pending=Some((update,RetainedPanelFlight::Pixels(buffer,callbacks)));
                     }
                     Ok(None)=>{if !panel.owns_inflight_buffer(&buffer){buffer.release();}panel.queue_removal();}
-                    Err(error)=>{buffer.release();return Err(error.into());}
+                    Err(error)=>{
+                        if !panel.owns_inflight_buffer(&buffer){buffer.release();}
+                        eprintln!("MELANIA_NATIVE_RETAINED_PANEL_GEOMETRY_REJECTED acknowledged={acknowledged:?} placement={extent:?} source={source_size:?} scale={scale} viewport={:?} cropped={} transform={transform:?}",
+                            geometry.viewport_destination,geometry.cropped);
+                        return Err(error.into());
+                    }
                 }
             }
         }
@@ -5916,6 +5949,9 @@ impl WlrLayerShellHandler for BridgeState {
             if let Some((serial,extent))=panel.configure {
                 if configure.serial==serial && configure.state.size.is_some_and(|s|(s.w,s.h)==extent) {
                     panel.acknowledged=Some(extent);
+                    let number:u32=serial.into();
+                    println!("MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE_ACK serial={number} width={} height={}",
+                        extent.0,extent.1);
                 }
             }
         }
