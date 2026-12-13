@@ -5788,9 +5788,22 @@ fn register(state:&mut BridgeState,device:libinput::Device) {
     };
     if caps.any() {
         let id=InputDevice::id(&device);
-        let registered=state.lifecycle.input_registry_mut().device_added(id.clone(),caps).is_ok();
+        // libinput's Keyboard capability also includes platform power keys
+        // and the emulated PS/2 keyboard. In the isolated live-lock fixture
+        // bind the editor only to the explicitly connected QEMU USB keyboard.
+        let fixture_keyboard=state.live_lock_hold.is_some() && caps.keyboard &&
+            device.id_vendor()==0x0627 && device.id_product()==0x0001 && {
+                // SAFETY: this Device came from the live udev-backed context
+                // of this event loop; its udev object is only read here.
+                let udev=unsafe {device.udev_device()};
+                udev.as_ref().is_some_and(|dev|
+                    dev.property_value("ID_BUS")==Some(std::ffi::OsStr::new("usb")) &&
+                    dev.property_value("ID_INPUT_KEYBOARD")==Some(std::ffi::OsStr::new("1")))
+            };
+        let registered=state.lifecycle.input_registry_mut()
+            .device_added_with_qemu_prompt_keyboard(id.clone(),caps,fixture_keyboard).is_ok();
         if state.live_lock_hold.is_some() && (caps.keyboard || caps.pointer) {
-            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_DEVICE keyboard={} pointer={} registered={registered}",
+            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_DEVICE keyboard={} pointer={} fixture_usb={fixture_keyboard} registered={registered}",
                 caps.keyboard,caps.pointer);
         }
         if registered && caps.pointer && state.absolute_output_names.is_some() {
@@ -10527,7 +10540,7 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                         .ok_or("invalid graphical keyboard admission time")?;
                     state.qemu_prompt_keyboard=Some(receipt.arm_hold_keyboard(locked,&state.lock_input,
                         &state.native_presentation_guard,state.lifecycle.input_registry(),now_us)
-                        .ok_or("graphical lock has no sole registered keyboard or live scope")?);
+                        .ok_or("graphical lock has no unique registered QEMU USB keyboard or live scope")?);
                     qemu_prompt_seen=true;
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME={frame}");
                 }

@@ -28,7 +28,7 @@ pub enum InputRegistryError {
 pub struct NativeInputRegistry {
     seat_active: bool,
     generation: u64,
-    devices: BTreeMap<String, InputCapabilities>,
+    devices: BTreeMap<String, (InputCapabilities, bool)>,
     accepted_events: u64,
     rejected_events: u64,
 }
@@ -54,13 +54,24 @@ impl NativeInputRegistry {
         id: String,
         caps: InputCapabilities,
     ) -> Result<(), InputRegistryError> {
+        self.device_added_with_qemu_prompt_keyboard(id,caps,false)
+    }
+
+    /// The caller classifies only devices from the private QEMU fixture's
+    /// libinput enumeration, never from a key event or client request.
+    pub fn device_added_with_qemu_prompt_keyboard(
+        &mut self,
+        id: String,
+        caps: InputCapabilities,
+        qemu_usb_keyboard: bool,
+    ) -> Result<(), InputRegistryError> {
         if !self.seat_active {
             return Err(InputRegistryError::InactiveSeat);
         }
         if id.is_empty() || !caps.any() {
             return Err(InputRegistryError::NoCapabilities);
         }
-        self.devices.insert(id,caps);
+        self.devices.insert(id,(caps,caps.keyboard && qemu_usb_keyboard));
         Ok(())
     }
 
@@ -84,15 +95,15 @@ impl NativeInputRegistry {
     }
 
     /// The diagnostic may not infer a keyboard identity from an event.
-    pub fn single_keyboard(&self) -> Option<&str> {
+    pub fn unique_qemu_prompt_keyboard(&self) -> Option<&str> {
         if !self.seat_active {return None;}
-        let mut keys=self.devices.iter().filter(|(_,caps)|caps.keyboard);
+        let mut keys=self.devices.iter().filter(|(_,(_,fixture_keyboard))|*fixture_keyboard);
         let (id,_)=keys.next()?;
         keys.next().is_none().then_some(id.as_str())
     }
 
     pub fn counts(&self) -> (usize,usize,usize) {
-        self.devices.values().fold((0,0,0),|(k,p,t),c|
+        self.devices.values().fold((0,0,0),|(k,p,t),(c,_)|
             (k+usize::from(c.keyboard),
              p+usize::from(c.pointer),
              t+usize::from(c.touch)))
@@ -126,19 +137,27 @@ mod tests {
         assert!(!r.can_activate_native_session());
     }
     #[test]
-    fn prompt_keyboard_must_be_unique_and_on_the_active_seat() {
+    fn only_a_unique_enumerated_fixture_keyboard_on_the_active_seat_is_selected() {
         let mut r=NativeInputRegistry::default();
-        assert_eq!(r.single_keyboard(),None);
+        assert_eq!(r.unique_qemu_prompt_keyboard(),None);
         r.set_seat_active(true);
-        r.device_added("mouse".into(),MOUSE).unwrap();
-        r.device_added("fixture".into(),KEYBOARD).unwrap();
-        assert_eq!(r.single_keyboard(),Some("fixture"));
-        r.device_added("foreign".into(),KEYBOARD).unwrap();
-        assert_eq!(r.single_keyboard(),None);
-        r.device_removed("foreign");
-        assert_eq!(r.single_keyboard(),Some("fixture"));
+        r.device_added("ps2".into(),KEYBOARD).unwrap();
+        r.device_added("power-button".into(),KEYBOARD).unwrap();
+        r.device_added_with_qemu_prompt_keyboard("pointer".into(),MOUSE,true).unwrap();
+        assert_eq!(r.unique_qemu_prompt_keyboard(),None);
+        r.device_added_with_qemu_prompt_keyboard("usb1".into(),KEYBOARD,true).unwrap();
+        assert_eq!(r.unique_qemu_prompt_keyboard(),Some("usb1"));
+        r.device_added_with_qemu_prompt_keyboard("usb2".into(),KEYBOARD,true).unwrap();
+        assert_eq!(r.unique_qemu_prompt_keyboard(),None);
+        r.device_removed("usb2");
+        assert_eq!(r.unique_qemu_prompt_keyboard(),Some("usb1"));
+        // An input path reused by a different kind of device doesn't retain trust.
+        r.device_added("usb1".into(),KEYBOARD).unwrap();
+        assert_eq!(r.unique_qemu_prompt_keyboard(),None);
+        r.device_added_with_qemu_prompt_keyboard("usb1".into(),KEYBOARD,true).unwrap();
         r.set_seat_active(false);
-        assert_eq!(r.single_keyboard(),None);
+        r.set_seat_active(true);
+        assert_eq!(r.unique_qemu_prompt_keyboard(),None);
     }
 
     #[test]

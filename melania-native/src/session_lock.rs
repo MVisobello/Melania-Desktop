@@ -198,7 +198,7 @@ impl QemuPromptPresented {
             self.lease!=locked.lease || self.topology.generation()!=locked.scope.topology {
             return None;
         }
-        let device=registry.single_keyboard()?.to_owned();
+        let device=registry.unique_qemu_prompt_keyboard()?.to_owned();
         let entry_scope=EntryScope{session:locked.scope,presented_frame:self.frame};
         let keyboard=ProtectedKeyboard::new(entry_scope,device.clone(),
             registry.generation(),admitted_after_us,"us")?;
@@ -230,7 +230,7 @@ impl QemuPromptKeyboard {
     )->bool{
         let current=(lock.current_auth_target(self.entry_scope.session,&self.receipt.outputs) &&
             presentation.accepts(self.receipt.lease,registry.seat_active())).then_some(self.entry_scope);
-        self.keyboard.reconcile(current,registry.generation(),registry.single_keyboard()==Some(self.device.as_str()))
+        self.keyboard.reconcile(current,registry.generation(),registry.unique_qemu_prompt_keyboard()==Some(self.device.as_str()))
     }
 
     pub fn discard_hold_submission(
