@@ -1404,9 +1404,29 @@ fn experimental_kms_test() -> Result<(),Box<dyn Error>> {
     Ok(())
 }
 
+fn inspect_native_login() {
+    // Limit both bus setup and calls, including a stalled logind service.
+    // The standalone command exits on timeout; no rendering, seat ownership
+    // or background process is created. Do not expose detailed bus errors.
+    let (tx, rx)=std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result=futures_lite::future::block_on(
+            melania_native::native_logind_session::NativeLoginSnapshot::read_current())
+            .ok().map(|snapshot|snapshot.identity().clone());
+        let _=tx.send(result);
+    });
+    let Ok(Some(identity))=rx.recv_timeout(std::time::Duration::from_secs(5)) else {
+        eprintln!("MELANIA_NATIVE_LOGIN_OBSERVATION_REFUSED=true");
+        std::process::exit(78);
+    };
+    println!("MELANIA_NATIVE_LOGIN_OBSERVATION={} uid={} seat={} vt={}",
+        identity.session_id(), identity.uid(), identity.seat(), identity.vt());
+}
+
 fn main() {
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [flag] if flag=="--capabilities" =>print_capabilities(),
+        [flag] if flag=="--inspect-native-login" =>inspect_native_login(),
         [flag] if flag=="--experimental-seat" =>{
             if let Err(error)=experiment(){
                 eprintln!("Melania native stage1: {error}");
@@ -1473,7 +1493,7 @@ fn main() {
             }
         }
         _ =>{
-            eprintln!("Usage: melania-native --capabilities | --experimental-seat | --experimental-vt-reacquire | --experimental-drm | --experimental-offscreen | --experimental-gbm-output | --experimental-gbm-kms-scanout | --experimental-multi-output-gbm-kms | --experimental-kms-test");
+            eprintln!("Usage: melania-native --capabilities | --inspect-native-login | --experimental-seat | --experimental-vt-reacquire | --experimental-drm | --experimental-offscreen | --experimental-gbm-output | --experimental-gbm-kms-scanout | --experimental-multi-output-gbm-kms | --experimental-kms-test");
             std::process::exit(2);
         }
     }

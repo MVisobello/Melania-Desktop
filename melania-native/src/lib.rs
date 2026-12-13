@@ -60,6 +60,7 @@ mod native_lock_prompt;
 mod native_prompt_keyboard;
 mod native_wake_scanout;
 pub mod native_logind_sleep;
+pub mod native_logind_session;
 pub mod native_sleep_dispatch;
 pub mod native_frame_budget;
 pub mod native_resource_recovery;
