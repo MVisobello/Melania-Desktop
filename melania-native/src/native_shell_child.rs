@@ -38,6 +38,9 @@ impl ShellRole {
         use melania_native::layer_surface_layout::ShellLayer;
         match self {Self::Panel=>ShellLayer::Top,Self::Desktop=>ShellLayer::Background}
     }
+    pub(super) fn remove_from(self, output:u32)->melania_native::continuous_kms_stream::DirectGpuUpdate {
+        melania_native::continuous_kms_stream::DirectGpuUpdate::RemoveLayer{output,layer:self.band()}
+    }
     pub(super) fn label(self)->&'static str {
         match self {Self::Panel=>"PANEL",Self::Desktop=>"DESKTOP"}
     }
@@ -132,6 +135,15 @@ impl Drop for NativeShellChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_targets_only_the_admitted_role_on_its_own_connector() {
+        use melania_native::{continuous_kms_stream::DirectGpuUpdate,layer_surface_layout::ShellLayer};
+        assert!(matches!(ShellRole::Panel.remove_from(36),
+            DirectGpuUpdate::RemoveLayer{output:36,layer:ShellLayer::Top}));
+        assert!(matches!(ShellRole::Desktop.remove_from(43),
+            DirectGpuUpdate::RemoveLayer{output:43,layer:ShellLayer::Background}));
+    }
 
     #[test]
     fn each_owned_shell_role_has_a_separate_immutable_payload_and_private_paths() {

@@ -5756,8 +5756,7 @@ impl RetainedPanelProbe {
         if self.mapped || matches!(self.inflight,Some(RetainedPanelFlight::Pixels(..))) {
             if !matches!(self.inflight,Some(RetainedPanelFlight::Remove)) {
                 let output=self.binding.connector();
-                self.pending=Some((DirectGpuUpdate::RemoveLayer{output,layer:ShellLayer::Top},
-                    RetainedPanelFlight::Remove));
+                self.pending=Some((self.role.remove_from(output),RetainedPanelFlight::Remove));
             }
         }
     }
