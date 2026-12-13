@@ -8,6 +8,8 @@
 //! roundtrips without claiming these clients are displayed.
 #[path="qemu_x11_sleep_identity.rs"]
 mod qemu_x11_sleep_identity;
+#[path="native_shell_child.rs"]
+mod native_shell_child;
 
 use std::{
     borrow::Cow,
@@ -545,6 +547,8 @@ struct BridgeState {
     // Real wlr-layer wl_shm is opt-in in a disposable QEMU guest only.
     layer_pixels_mode:bool,
     retained_panel_probe_enabled:bool,
+    native_shell_child_pid:Option<u32>,
+    native_shell_bootstrap_painted:bool,
     retained_panel_probe:Option<RetainedPanelProbe>,
     // Five named GTK surfaces are accepted only in the explicit QEMU opt-in.
     gtk_layer_mode:bool,
@@ -5915,6 +5919,18 @@ impl BridgeState {
             if buffer.is_alive() && !same_pending && !same_deferred {buffer.release();}
             println!("MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK={} connector={} slot={}",
                 frame.ticket.sequence,panel.binding.connector(),panel.slot);
+            if self.native_shell_child_pid.is_some() && !self.native_shell_bootstrap_painted {
+                if frame.ticket.sequence!=1 || panel.slot!=1 ||
+                    self.known_window_surfaces.live_count()!=1 || !self.direct_gpu_slots.is_empty() {
+                    return Err("native shell bootstrap has no exclusive first panel receipt".into());
+                }
+                let (_,(_,height))=panel.configure.ok_or("native shell first frame lost its configure")?;
+                if !(40..=80).contains(&height) || !visible {
+                    return Err("native shell initial panel geometry is invalid".into());
+                }
+                self.native_shell_bootstrap_painted=true;
+                println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true height={height}");
+            }
         } else {
             println!("MELANIA_NATIVE_RETAINED_PANEL_REMOVED_KMS_ACK={} connector={} slot={}",
                 frame.ticket.sequence,panel.binding.connector(),panel.slot);
@@ -5934,7 +5950,14 @@ impl WlrLayerShellHandler for BridgeState {
     fn new_layer_surface(&mut self,surface:WlrLayerSurface,
                          requested_output:Option<WlOutput>,layer:WlrLayer,namespace:String) {
         if self.retained_panel_probe_enabled {
-            if self.retained_panel_probe.is_some() || self.continuous_frame_count<12 || layer!=WlrLayer::Top {
+            let open=if let Some(pid)=self.native_shell_child_pid {
+                namespace=="melania-panel" && self.continuous_frame_count==0 &&
+                    self.known_window_surfaces.live_count()==0 &&
+                    surface.wl_surface().client().is_some_and(|client|
+                        client.get_data::<BridgeClientState>().is_some_and(|data|
+                            data.kernel_peer_pid==Some(pid)))
+            } else {self.continuous_frame_count>=12};
+            if self.retained_panel_probe.is_some() || !open || layer!=WlrLayer::Top {
                 surface.send_close();
                 return;
             }
@@ -8954,6 +8977,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         xdg_shell:XdgShellState::new::<BridgeState>(&handle),
         layer_shell:WlrLayerShellState::new::<BridgeState>(&handle),
         retained_panel_probe_enabled:false,retained_panel_probe:None,
+        native_shell_child_pid:None,native_shell_bootstrap_painted:false,
         layer_pixels_mode:std::env::var("MELANIA_NATIVE_LAYER_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),
         gtk_layer_mode:std::env::var("MELANIA_NATIVE_GTK_MULTISURFACE")
@@ -9651,6 +9675,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     };
     let panel_opt_in=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL");
     let retained_panel_lock=panel_opt_in.as_deref()==Ok("INSTALLED_LOCK_DISPOSABLE_QEMU");
+    let native_shell_start=panel_opt_in.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU");
     let panel_scope=multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
@@ -9665,6 +9690,11 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             qemu_graphical_auth && state.qemu_lock_shortcut &&
             std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
             std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
+        Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU") if panel_scope && installed_login.is_some() &&
+            !state.qemu_lock_shortcut && !qemu_graphical_hold && trusted_lock_pid.is_none() &&
+            trusted_ime_pid.is_none() &&
+            std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").is_none()=>true,
         _=>return Err("retained panel requires the isolated multihead desktop proof".into()),
     };
     if std::env::var_os("MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH").is_some() &&
@@ -10034,6 +10064,13 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     let mut idle_waits=0u64;
     let mut copied_scene_client_wakes=0u64;
     let socket=listener.socket_name().ok_or("Missing native Wayland socket name")?;
+    let mut native_shell_child=if native_shell_start {
+        installed_login.ok_or("missing authenticated native shell login check")?(&seat_name)?;
+        let child=native_shell_child::NativeShellChild::spawn(socket)?;
+        state.native_shell_child_pid=Some(child.pid());
+        println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID={}",child.pid());
+        Some(child)
+    } else {None};
     println!("MELANIA_NATIVE_WAYLAND_SOCKET_READY={}",socket.to_string_lossy());
     println!("MELANIA_NATIVE_WAYLAND_RENDER_READY=false");
     if boot_output_size==(1280,800) {
@@ -10671,10 +10708,11 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         // Actual Unix socket acceptance is separate from the Wayland
         // registry roundtrip. Keep PID-gated IME diagnostics anchored to
         // kernel SO_PEERCRED, never an app-supplied name or declared PID.
+        if let Some(child)=native_shell_child.as_mut() { child.require_alive()?; }
         while let Some(stream)=listener.accept()? {
             let mut kernel_peer_pid=None;
             let mut trusted_ime_socket=false;
-            if trusted_ime_pid.is_some()||trusted_lock_pid.is_some() {
+            if trusted_ime_pid.is_some()||trusted_lock_pid.is_some()||state.native_shell_child_pid.is_some() {
                 use std::os::fd::AsRawFd;
                 let mut credentials=libc::ucred{pid:0,uid:0,gid:0};
                 let mut length=std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -10688,6 +10726,12 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                     return Err("Wayland IME guest socket peer credentials unavailable".into());
                 }
                 kernel_peer_pid=u32::try_from(credentials.pid).ok().filter(|pid|*pid>1);
+                if state.native_shell_child_pid.is_some() {
+                    if credentials.uid!=unsafe { libc::geteuid() } {continue;}
+                    if kernel_peer_pid==state.native_shell_child_pid {
+                        println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_KERNEL_PEER=true");
+                    }
+                }
                 if trusted_lock_pid.is_some(){
                     println!("MELANIA_NATIVE_LOCK_WIRE_PEER_TRUSTED={}",kernel_peer_pid==trusted_lock_pid);
                 }

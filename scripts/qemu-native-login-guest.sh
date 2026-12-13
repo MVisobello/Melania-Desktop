@@ -226,6 +226,29 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_OBSERVATION_MATCHED=true'
     await_graphical "$log" '^MELANIA_NATIVE_INSTALLED_RUNTIME_LOGIN_BOUND=true$'
     printf '%s\n' 'MELANIA_QEMU_DM_COMPOSITOR_PID_LOGIN_BOUND=true'
+    if [[ -f "$payload/panel-opt-in" &&
+          "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ]]; then
+      await_graphical "$log" '^MELANIA_NATIVE_SHELL_BOOTSTRAP_KERNEL_PEER=true$'
+      await_graphical "$log" '^MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true height=[0-9]{2}$'
+      await_graphical "$log" '^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=1 connector=[1-9][0-9]* slot=1$'
+      shell_pid="$(sed -n 's/^MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID=//p' "$log")"
+      panel_height="$(sed -n 's/^MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true height=//p' "$log")"
+      [[ "$shell_pid" =~ ^[1-9][0-9]*$ && "$panel_height" =~ ^[0-9]{2}$ &&
+         "$(readlink "/proc/$shell_pid/exe")" == "$payload/melania-panel" &&
+         "$(cat "/proc/$shell_pid/cgroup")" == "0::$cgroup" &&
+         "$(awk '/^PPid:/{print $2}' "/proc/$shell_pid/status")" == "$pid" &&
+         ! -e "$base/user/client.log" ]] || die installed_native_shell_not_compositor_owned
+      bus_owner="$(/usr/bin/setpriv --reuid "$uid" --regid "$(id -g "$guest")" --clear-groups \
+        /usr/bin/busctl --address="unix:path=/run/user/$uid/bus" --timeout=2 call \
+        org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID \
+        s org.melaniadesktop.Panel)" || die installed_native_shell_not_on_user_bus
+      [[ "$bus_owner" == "u $shell_pid" ]] || die wrong_installed_native_shell_bus_owner
+      printf 'MELANIA_QEMU_DM_NATIVE_SHELL_HEIGHT=%s\n' "$panel_height"
+      printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_READY=true'
+      phase_expect Q
+      exec {phase}>&-
+      publish_root_observation "$old_id" shell-startup-complete
+    else
     await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
     await_graphical "$log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$'
     if [[ -f "$payload/panel-opt-in" ]]; then
@@ -293,6 +316,7 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     phase_expect Q
     exec {phase}>&-
     publish_root_observation "$old_id" lock-complete
+    fi
   fi
   retirement_deadline=$((SECONDS+25))
   while :; do
@@ -375,10 +399,18 @@ if [[ "$workload" == startup-refusal ]]; then
 elif [[ "$workload" == runtime-incomplete ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true'
 elif [[ "$workload" == graphical-lock ]]; then
-  [[ "$native_id" == "$old_id" && "$(cat "$second/enabled")" == disabled &&
-     "$(grep -Fxc 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_SESSION_PASS=true' "$base/user/native.log")" == 1 ]] ||
+  [[ "$native_id" == "$old_id" && "$(cat "$second/enabled")" == disabled ]] ||
     die installed_graphical_retirement_unverified
-  printf '%s\n' 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_THEN_LABWC_PASS=true'
+  if [[ -f "$payload/panel-opt-in" &&
+        "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true' "$base/user/native.log")" == 1 ]] ||
+      die installed_native_shell_startup_retirement_unverified
+    printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_THEN_LABWC_PASS=true'
+  else
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_SESSION_PASS=true' "$base/user/native.log")" == 1 ]] ||
+      die installed_graphical_retirement_unverified
+    printf '%s\n' 'MELANIA_QEMU_DM_GRAPHICAL_LOCK_THEN_LABWC_PASS=true'
+  fi
   printf '%s\n' 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true'
 else
   printf '%s\n' 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true'
