@@ -67,6 +67,10 @@ impl ProtectedKeyboard {
         active
     }
 
+    pub(crate) fn retry_after_denial(&mut self, current: EntryScope) -> bool {
+        self.entry.retry_after_denial(Some(current))
+    }
+
     fn reset_state(&mut self) {
         self.down.fill(false);
         self.held = 0;

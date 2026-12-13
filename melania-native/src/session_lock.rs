@@ -237,13 +237,29 @@ impl QemuPromptKeyboard {
         &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
         registry:&crate::input_registry::NativeInputRegistry,key:QemuPromptPhysicalKey<'_>,
     )->bool{
-        if !self.reconcile(lock,presentation,registry) {return false;}
-        // Drop the zeroizing credential here. In this experiment a key
-        // press can never call PAM or initiate desktop restoration.
+        // The hold fixture always drops the zeroizing credential.
+        self.take_protected_submission(lock,presentation,registry,key).is_some()
+    }
+
+    /// The bridge may use this result only for the explicit graphical PAM
+    /// fixture; this method grants no authority to authenticate or restore.
+    pub fn take_protected_submission(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,key:QemuPromptPhysicalKey<'_>,
+    )->Option<Password>{
+        if !self.reconcile(lock,presentation,registry) {return None;}
         self.keyboard.event(Some(self.entry_scope),crate::native_prompt_keyboard::PhysicalKey{
             device:key.device,registry_epoch:registry.generation(),time_us:key.time_us,
             seat_key_count:key.seat_key_count,code:key.code,pressed:key.pressed,
-        }).is_some()
+        })
+    }
+
+    pub fn retry_after_denial(
+        &mut self,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+    )->bool{
+        self.reconcile(lock,presentation,registry) &&
+            self.keyboard.retry_after_denial(self.entry_scope)
     }
 }
 

@@ -1755,11 +1755,13 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
         _=>return Err("black boot requires the isolated two-output pixel oracle".into()),
     };
-    let graphical_lock_probe=match std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL").as_deref() {
+    let graphical_mode=std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL");
+    let graphical_lock_auth=graphical_mode.as_deref()==Ok("AUTH_DISPOSABLE_QEMU");
+    let graphical_lock_probe=match graphical_mode.as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if proof_pixels && live_lock.is_some() && !black_boot_probe
+        Ok("YES_DISPOSABLE_QEMU" | "AUTH_DISPOSABLE_QEMU") if proof_pixels && live_lock.is_some() && !black_boot_probe
             && std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS").is_none()=>true,
-        _=>return Err("graphical lock requires the isolated hold-only QEMU fixture".into()),
+        _=>return Err("graphical lock requires the isolated keyboard-only QEMU fixture".into()),
     };
     let x11_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -2522,7 +2524,7 @@ fn run_active_multi_shm(
                         }
                         match restore.try_recv() {
                             Ok(request)=>{
-                                if graphical_lock_probe {
+                                if graphical_lock_probe && !graphical_lock_auth {
                                     return Err("graphical hold diagnostic cannot accept a desktop restore".into());
                                 }
                                 let crate::session_lock::QemuDesktopRestoreRequest{

@@ -7,6 +7,7 @@ on:
       - scripts/melania-vt-guest.py
       - scripts/qemu-live-lock-hold-host.py
       - scripts/qemu-live-lock-account.py
+      - scripts/qemu_live_lock_graphical_credential.py
       - scripts/inject-qemu-authenticated-resize.py
       - scripts/inject-qemu-fractional-pointer.py
       - scripts/inject-qemu-native-xwayland-multihead.py
@@ -24,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, native-xwayland-multihead, native-xwayland-mixed, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional, preview-hot-unplug, preview-survivor, preview-survivor-mixed, live-lock-hold, live-lock-auth, live-lock-graphical]
+        mode: [direct, retained, persistent-shm-resize, persistent-dma-resize, native-xwayland-clipboard, native-xwayland-multihead, native-xwayland-mixed, prepared-vt, idle-vt, pending-vt, dual-idle-vt, gbm-shm-idle-vt, direct-shm-only, direct-shm-idle-vt, direct-shm-alt-boot, direct-shm-fractional, preview-hot-unplug, preview-survivor, preview-survivor-mixed, live-lock-hold, live-lock-auth, live-lock-graphical, live-lock-graphical-auth]
     runs-on: ubuntu-24.04
     # Includes image download, compilation, package provisioning and the
     # bounded 1200-second retained/persistent/mixed guest sequence.

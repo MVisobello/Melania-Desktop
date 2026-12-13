@@ -2033,7 +2033,9 @@ run_gtk_display_probe() (
 # Neither diagnostic advertises a successful Wayland protocol lock.
 run_live_lock_hold_probe() (
   local auth="${1:-no}" graphical="${2:-no}"
-  [[ "$auth" != yes || "$graphical" != yes ]] || fatal 'graphical_hold_cannot_authenticate'
+  [[ "$auth:$graphical" == no:no || "$auth:$graphical" == no:yes ||
+     "$auth:$graphical" == yes:no || "$auth:$graphical" == yes:pam ]] ||
+    fatal 'unexpected_live_lock_mode'
   local dir server_pid='' client_pid='' socket='' phase
   local -a server=(/mnt/melania-native/melania-native --experimental-wayland-seat)
   local -a client_input=()
@@ -2044,6 +2046,8 @@ run_live_lock_hold_probe() (
   fi
   if [[ "$graphical" == yes ]]; then
     server=(env MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL=YES_DISPOSABLE_QEMU "${server[@]}")
+  elif [[ "$graphical" == pam ]]; then
+    server=(env MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL=AUTH_DISPOSABLE_QEMU "${server[@]}")
   fi
   local port=/dev/virtio-ports/org.melania.lock-hold
   local second=/sys/class/drm/card0-Virtual-2
@@ -2120,7 +2124,7 @@ run_live_lock_hold_probe() (
   live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true$'
   live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true$'
   kill -0 "$client_pid" || fatal 'live_lock_original_apps_not_alive_after_hold'
-  if [[ "$graphical" == yes ]]; then
+  if [[ "$graphical" != no ]]; then
     live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_FRONTS=true$'
     live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME=[1-9][0-9]*$'
     report 'MELANIA_QEMU_LIVE_LOCK_GRAPHICAL_READY=true'
@@ -2128,14 +2132,20 @@ run_live_lock_hold_probe() (
     report 'MELANIA_QEMU_LIVE_LOCK_OPAQUE_READY=true'
   fi
   if [[ "$auth" == yes ]]; then
-    [[ "$(timeout 35 head -c 1 <&"$phase")" == D ]] || fatal 'live_lock_host_did_not_capture_opaque_heads'
-    kill -USR2 "$server_pid"
-    live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true$'
-    report 'MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true'
-    live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED=true$'
-    report 'MELANIA_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED_READY=true'
-    [[ "$(timeout 35 head -c 1 <&"$phase")" == A ]] || fatal 'live_lock_denial_not_observed'
-    kill -USR2 "$server_pid"
+    if [[ "$graphical" == pam ]]; then
+      # This mode has no credential pipe and sends no PAM signals.
+      live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true$'
+      report 'MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true'
+    else
+      [[ "$(timeout 35 head -c 1 <&"$phase")" == D ]] || fatal 'live_lock_host_did_not_capture_opaque_heads'
+      kill -USR2 "$server_pid"
+      live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_PAM_DENIED=true$'
+      report 'MELANIA_QEMU_LIVE_LOCK_DENIED_READY=true'
+      live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED=true$'
+      report 'MELANIA_QEMU_LIVE_LOCK_KEY_PAIR_ISOLATED_READY=true'
+      [[ "$(timeout 35 head -c 1 <&"$phase")" == A ]] || fatal 'live_lock_denial_not_observed'
+      kill -USR2 "$server_pid"
+    fi
     live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_DESKTOP_RESTORED=true$'
     live_lock_wait "$dir/server.log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true$'
     kill -0 "$client_pid" || fatal 'live_lock_original_client_died_during_restore'
@@ -2168,7 +2178,11 @@ run_live_lock_hold_probe() (
   if [[ "$auth" == yes ]]; then
     grep -Fqx 'MELANIA_QEMU_LIVE_LOCK_ACCOUNT_RETIRED=true' "$dir/server.log" ||
       fatal 'live_lock_pam_account_not_retired'
-    report 'MELANIA_QEMU_FOCUSED_LIVE_LOCK_AUTH_PASS=true'
+    if [[ "$graphical" == pam ]]; then
+      report 'MELANIA_QEMU_FOCUSED_LIVE_LOCK_GRAPHICAL_AUTH_PASS=true'
+    else
+      report 'MELANIA_QEMU_FOCUSED_LIVE_LOCK_AUTH_PASS=true'
+    fi
   fi
   if [[ "$graphical" == yes ]]; then
     ! grep -Eq '^MELANIA_NATIVE_QEMU_LIVE_LOCK_(PAM_|DESKTOP_RESTORED|INPUT_RESTORED)' "$dir/server.log" ||
@@ -3423,7 +3437,7 @@ if [[ "${1:-}" == --owned-refresh-only || "${1:-}" == --translated-preview-rever
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --gtk-display-half-turn-portrait-keep-only || "${1:-}" == --gtk-display-half-turn-portrait-expiry-only || "${1:-}" == --dual-output-only ||
-      "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only || "${1:-}" == --live-lock-hold-only || "${1:-}" == --live-lock-auth-only || "${1:-}" == --live-lock-graphical-only ||
+      "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only || "${1:-}" == --live-lock-hold-only || "${1:-}" == --live-lock-auth-only || "${1:-}" == --live-lock-graphical-only || "${1:-}" == --live-lock-graphical-auth-only ||
       "${1:-}" == --gbm-shm-idle-vt-only || "${1:-}" == --direct-shm-only ||
       "${1:-}" == --direct-shm-idle-vt-only || "${1:-}" == --direct-shm-alt-boot ||
       "${1:-}" == --direct-shm-fractional || "${1:-}" == --bound-absolute-only ]]; then
@@ -3524,6 +3538,8 @@ if [[ "${1:-}" == --owned-refresh-only || "${1:-}" == --translated-preview-rever
     run_live_lock_hold_probe
   elif [[ "$1" == --live-lock-graphical-only ]]; then
     run_live_lock_hold_probe no yes
+  elif [[ "$1" == --live-lock-graphical-auth-only ]]; then
+    run_live_lock_hold_probe yes pam
   elif [[ "$1" == --live-lock-auth-only ]]; then
     run_live_lock_hold_probe yes
   elif [[ "$1" == --dual-idle-vt-only ]]; then
