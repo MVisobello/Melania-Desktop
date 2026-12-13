@@ -94,10 +94,14 @@ def select_original_b(qmp, point):
         qmp_input(qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
 
 
+def key_edge(qmp, name, down):
+    qmp_input(qmp, {"type": "key", "data": {"down": down,
+              "key": {"type": "qcode", "data": name}}})
+
+
 def press_key(qmp, name, edge_delay=0):
     for down in (True, False):
-        qmp_input(qmp, {"type": "key", "data": {"down": down,
-                  "key": {"type": "qcode", "data": name}}})
+        key_edge(qmp, name, down)
         if edge_delay:
             time.sleep(edge_delay)
 
@@ -192,6 +196,14 @@ def main():
             print("MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_QMP_ACK=true", flush=True)
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true", deadline)
         phase.sendall(b"L")
+        if args.installed_graphical_auth:
+            for name, down, edge in (("meta_l", True, "META_DOWN"), ("l", True, "LETTER_DOWN"),
+                                     ("l", False, "LETTER_UP"), ("meta_l", False, "META_UP")):
+                key_edge(args.qmp, name, down)
+                print(f"MELANIA_QEMU_LIVE_LOCK_HOST_SHORTCUT_EDGE_{edge}=true", flush=True)
+                wait_marker(args.serial, f"MELANIA_QEMU_LIVE_LOCK_SHORTCUT_EDGE_{edge}=true", deadline)
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_LOCAL_SHORTCUT_OBSERVED=true", deadline)
+            print("MELANIA_QEMU_LIVE_LOCK_HOST_SHORTCUT_QMP_ACK=true", flush=True)
         label = "GRAPHICAL" if graphical else "OPAQUE"
         wait_marker(args.serial, f"MELANIA_QEMU_LIVE_LOCK_{label}_READY=true", deadline)
         for sample in range(2):

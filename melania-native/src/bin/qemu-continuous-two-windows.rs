@@ -287,6 +287,8 @@ struct Client {
     live_lock_input_probe:bool,
     live_lock_focus_b:bool,
     live_lock_key_edges:u8,
+    live_lock_shortcut_probe:bool,
+    live_lock_meta_edges:u8,
     live_lock_input_error:bool,
     wake_pointer_focus_b:bool,
     wake_clicked_b:u8,
@@ -547,10 +549,25 @@ impl Dispatch<wl_keyboard::WlKeyboard,()> for Client {
                     s.live_lock_focus_b=s.second_surface.as_ref()==Some(&surface),
                 wl_keyboard::Event::Leave{..}=>s.live_lock_focus_b=false,
                 wl_keyboard::Event::Key{key,state,..}=>{
-                    if s.frame_done_count!=12 || !s.live_lock_focus_b ||
-                        !matches!((s.live_lock_key_edges,key,state),
+                    if s.frame_done_count!=12 || !s.live_lock_focus_b {
+                        s.live_lock_input_error=true;
+                    } else if s.live_lock_shortcut_probe && s.live_lock_key_edges==2 && key==125 {
+                        // Only the installed Super+L probe forwards this
+                        // balanced modifier pair. L itself must stay private
+                        // to the compositor, as must all input while locked.
+                        match (s.live_lock_meta_edges,state) {
+                            (0,Value(Pressed))=>s.live_lock_meta_edges=1,
+                            (1,Value(Released))=>{
+                                s.live_lock_meta_edges=2;
+                                println!("MELANIA_QEMU_LIVE_LOCK_CLIENT_SHORTCUT_MODIFIER_PAIR=true");
+                                let _=std::io::stdout().flush();
+                            },
+                            _=>s.live_lock_input_error=true,
+                        }
+                    } else if !matches!((s.live_lock_key_edges,key,state),
                             (0,65,Value(Pressed)) | (1,65,Value(Released)) |
-                            (2,67,Value(Pressed)) | (3,67,Value(Released))) {
+                            (2,67,Value(Pressed)) | (3,67,Value(Released))) ||
+                        (s.live_lock_shortcut_probe && s.live_lock_key_edges>=2 && s.live_lock_meta_edges!=2) {
                         // F8 must never reach either original surface, even
                         // delayed until after the compositor reopens input.
                         s.live_lock_input_error=true;
@@ -1075,6 +1092,11 @@ fn main()->Result<(),Box<dyn Error>> {
         Ok("YES_DISPOSABLE_QEMU") if state.multihead_shm &&
             std::env::var("MELANIA_QEMU_LIVE_LOCK_HOLD_CLIENT").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("live lock input requires the explicit two-head hold fixture".into()),
+    };
+    state.live_lock_shortcut_probe=match std::env::var("MELANIA_QEMU_LIVE_LOCK_SHORTCUT_CLIENT").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.live_lock_input_probe=>true,
+        _=>return Err("shortcut client requires the explicit live lock input fixture".into()),
     };
     let _keyboard=if state.alt_tab_probe || state.tab_probe || state.hover_focus_probe ||
         state.wake_input_probe || state.live_lock_input_probe {
@@ -1933,7 +1955,8 @@ fn main()->Result<(),Box<dyn Error>> {
                 Ok(_) if first.is_alive() && second.is_alive() && state.frame_done_count==12 &&
                     !state.live_lock_input_error=>thread::sleep(Duration::from_millis(30)),
                 Err(_) if connection.protocol_error().is_none() && !state.live_lock_input_error &&
-                    (!state.live_lock_input_probe || state.live_lock_key_edges==4)=>{
+                    (!state.live_lock_input_probe || state.live_lock_key_edges==4) &&
+                    (!state.live_lock_shortcut_probe || state.live_lock_meta_edges==2)=>{
                     println!("MELANIA_QEMU_LIVE_LOCK_CLIENT_SERVER_CLOSED=true");
                     return Ok(());
                 }
