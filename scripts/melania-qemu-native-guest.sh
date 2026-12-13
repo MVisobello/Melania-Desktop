@@ -2028,6 +2028,109 @@ run_gtk_display_probe() (
   report 'MELANIA_QEMU_GTK_NATIVE_DISPLAY_PASS=true'
 )
 
+# Real GTK panel and original Wayland clients share the retained DRM worker.
+# Three host barriers keep each state alive for two independent QMP captures.
+run_retained_panel_probe() (
+  local dir server_pid='' client_pid='' panel_pid='' socket='' phase
+  local base=/mnt/melania-native second=/sys/class/drm/card0-Virtual-2
+  local phase_port=/dev/virtio-ports/org.melania.retained-panel
+  dir="$(mktemp -d -t melania-retained-panel-XXXXXX)"
+  trap 'for pid in "$panel_pid" "$client_pid" "$server_pid"; do
+          [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
+        done; cat "$dir/server.log" "$dir/client.log" "$dir/panel.log" 2>/dev/null || true; rm -rf "$dir"' EXIT
+  [[ -x "$base/melania-panel" && -r "$base/libgtk4-layer-shell.so.0" ]] ||
+    fatal 'retained_panel_payload_missing'
+  modprobe virtio_console 2>/dev/null || true
+  for _ in $(seq 1 50); do [[ -c "$phase_port" ]] && break; sleep .1; done
+  [[ -c "$phase_port" && -w "$second/status" && "$(cat "$second/enabled")" == disabled ]] ||
+    fatal 'retained_panel_second_output_or_phase_port_missing'
+  exec {phase}<>"$phase_port"
+  printf '%s\n' on > "$second/status"
+  MELANIA_NATIVE_WAYLAND_EXPERIMENT=YES_QEMU_VM \
+  MELANIA_NATIVE_CLIENT_PIXELS=YES_QEMU_VM \
+  MELANIA_NATIVE_LIVE_STREAM=YES_QEMU_VM \
+  MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS=YES_QEMU_VM \
+  MELANIA_NATIVE_CONTINUOUS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_IN_PROCESS_KMS=YES_QEMU_VM \
+  MELANIA_NATIVE_DIRECT_SHM_ONLY=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW=YES_QEMU_VM \
+  MELANIA_NATIVE_RETAINED_SHM_GPU=YES_QEMU_VM \
+  MELANIA_NATIVE_GPU_WAYLAND_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_KMS=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_PERSISTENT_GPU_WAYLAND=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_XDG_SHM_MULTIHEAD=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP=YES_DISPOSABLE_QEMU \
+  MELANIA_NATIVE_QEMU_RETAINED_PANEL=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
+    "$base/melania-native" --experimental-wayland-seat < /dev/tty1 > "$dir/server.log" 2>&1 &
+  server_pid=$!
+  panel_wait() {
+    local file="$1" marker="$2" until=$((SECONDS+35))
+    while ((SECONDS < until)); do
+      grep -Eq "$marker" "$file" 2>/dev/null && return 0
+      kill -0 "$server_pid" 2>/dev/null || break
+      sleep .1
+    done
+    fatal "retained_panel_missing: $marker"
+  }
+  panel_wait "$dir/server.log" '^MELANIA_NATIVE_WAYLAND_SOCKET_READY=[[:alnum:]-]+$'
+  socket="$(sed -n 's/^MELANIA_NATIVE_WAYLAND_SOCKET_READY=//p' "$dir/server.log" | head -n1)"
+  WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
+  MELANIA_QEMU_EXPECT_SHM_ONLY_GPU=YES_QEMU_VM \
+  MELANIA_QEMU_EXPECT_NATIVE_MULTIHEAD_SHM=YES_DISPOSABLE_QEMU \
+  MELANIA_QEMU_LIVE_LOCK_HOLD_CLIENT=YES_DISPOSABLE_QEMU \
+    "$base/melania-two-continuous-client" > "$dir/client.log" 2>&1 &
+  client_pid=$!
+  panel_wait "$dir/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
+  panel_wait "$dir/server.log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$'
+  report 'MELANIA_QEMU_RETAINED_PANEL_BASE_READY=true'
+  [[ "$(timeout 35 head -c 1 <&"$phase")" == B ]] || fatal 'retained_panel_baseline_not_observed'
+  mkdir -m 0700 "$dir/config"
+  LD_LIBRARY_PATH="$base" MELANIA_BUNDLE_DATA_DIR="$base" \
+  GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=wayland GSETTINGS_BACKEND=memory \
+  WAYLAND_DISPLAY="$socket" XDG_CONFIG_HOME="$dir/config" \
+    dbus-run-session -- "$base/melania-panel" > "$dir/panel.log" 2>&1 &
+  panel_pid=$!
+  # Identify the real panel child, not just its dbus-run-session wrapper.
+  panel_wait "$dir/panel.log" '^MELANIA_PANEL_STAGE=taskbar_presented ms=[0-9]+$'
+  local panel_child
+  panel_child="$(pgrep -P "$panel_pid" -x melania-panel)"
+  [[ "$panel_child" =~ ^[1-9][0-9]*$ ]] || fatal 'retained_panel_real_gtk_pid_missing'
+  panel_wait "$dir/server.log" '^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
+  kill -0 "$panel_child" "$client_pid" || fatal 'retained_panel_or_original_client_died'
+  report 'MELANIA_QEMU_RETAINED_PANEL_VISIBLE_READY=true'
+  [[ "$(timeout 35 head -c 1 <&"$phase")" == P ]] || fatal 'retained_panel_pixels_not_observed'
+  kill -TERM "$panel_child"
+  wait "$panel_pid" || [[ "$?" == 143 ]]
+  panel_pid=''
+  panel_wait "$dir/server.log" '^MELANIA_NATIVE_RETAINED_PANEL_REMOVED_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
+  kill -0 "$client_pid" || fatal 'retained_panel_original_client_died_on_removal'
+  report 'MELANIA_QEMU_RETAINED_PANEL_REMOVED_READY=true'
+  [[ "$(timeout 35 head -c 1 <&"$phase")" == R ]] || fatal 'retained_panel_restoration_not_observed'
+  kill -TERM "$server_pid"
+  wait "$server_pid" || fatal 'retained_panel_DRM_rollback_failed'
+  server_pid=''
+  wait "$client_pid" || fatal 'retained_panel_original_apps_did_not_finish_cleanly'
+  client_pid=''
+  awk '
+    /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT / {
+      split($2, seq, "="); split($4, connector, "=");
+      if ($5 !~ /^crtc=[1-9][0-9]*$/ || $6 !~ /^fb=[1-9][0-9]*$/) exit 1;
+      scan[seq[2] SUBSEP connector[2]]=NR;
+    }
+    /^MELANIA_NATIVE_RETAINED_PANEL_(REMOVED_)?KMS_ACK=/ {
+      split($1, seq, "="); split($2, connector, "=");
+      if (!scan[seq[2] SUBSEP connector[2]] || seq[2]<=12) exit 1;
+      if ($1 ~ /REMOVED/) { if (!presented || target!=connector[2]) exit 1; removed++ }
+      else { presented++; target=connector[2] }
+    }
+    END { if (!presented || removed!=1) exit 1 }
+  ' "$dir/server.log" || fatal 'retained_panel_ack_did_not_match_confirmed_scanout'
+  verify_persistent_exit_order "$dir/server.log"
+  printf '%s\n' detect > "$second/status"
+  report 'MELANIA_QEMU_FOCUSED_RETAINED_PANEL_PASS=true'
+)
+
 # The host captures both heads before and after the compositor-owned hold.
 # The separate auth lane also proves ordinary PAM and original scanout return.
 # Neither diagnostic advertises a successful Wayland protocol lock.
@@ -3437,6 +3540,7 @@ file "$binary" || true
 if [[ "${1:-}" == --owned-refresh-only || "${1:-}" == --translated-preview-revert-only || "${1:-}" == --preview-hot-unplug-only || "${1:-}" == --preview-survivor-only || "${1:-}" == --preview-survivor-mixed-only || "${1:-}" == --preview-rotate-removed-only || "${1:-}" == --preview-survivor-left-150-only || "${1:-}" == --direct-gpu-only || "${1:-}" == --retained-gpu-only ||
       "${1:-}" == --persistent-shm-resize-only || "${1:-}" == --persistent-dma-resize-only ||
       "${1:-}" == --native-xwayland-clipboard-only || "${1:-}" == --native-xwayland-multihead || "${1:-}" == --native-xwayland-mixed ||
+      "${1:-}" == --retained-panel-only ||
       "${1:-}" == --prepared-vt-only || "${1:-}" == --idle-vt-only ||
       "${1:-}" == --gtk-display-only || "${1:-}" == --gtk-display-secondary-only || "${1:-}" == --gtk-display-late-only || "${1:-}" == --gtk-display-idle-only || "${1:-}" == --gtk-display-rearm-only || "${1:-}" == --gtk-display-repeat-only || "${1:-}" == --gtk-display-keep-followup-only || "${1:-}" == --gtk-display-half-turn-only || "${1:-}" == --gtk-display-half-turn-keep-only || "${1:-}" == --gtk-display-half-turn-mixed-keep-only || "${1:-}" == --gtk-display-half-turn-expiry-only || "${1:-}" == --gtk-display-half-turn-portrait-keep-only || "${1:-}" == --gtk-display-half-turn-portrait-expiry-only || "${1:-}" == --dual-output-only ||
       "${1:-}" == --pending-vt-only || "${1:-}" == --dual-idle-vt-only || "${1:-}" == --live-lock-hold-only || "${1:-}" == --live-lock-auth-only || "${1:-}" == --live-lock-graphical-only || "${1:-}" == --live-lock-graphical-auth-only ||
@@ -3454,6 +3558,8 @@ if [[ "${1:-}" == --owned-refresh-only || "${1:-}" == --translated-preview-rever
   unset DISPLAY WAYLAND_DISPLAY
   if [[ "$1" == --owned-refresh-only ]]; then
     MELANIA_QEMU_OWNED_REFRESH_GUEST=YES_DISPOSABLE_QEMU bash /mnt/melania-native/refresh-guest.sh
+  elif [[ "$1" == --retained-panel-only ]]; then
+    run_retained_panel_probe
   elif [[ "$1" == --prepared-vt-only ]]; then
     run_prepared_vt_probe
     report 'MELANIA_QEMU_FOCUSED_PREPARED_VT_PASS=true'
