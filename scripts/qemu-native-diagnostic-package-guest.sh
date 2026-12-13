@@ -80,6 +80,19 @@ if [[ -f "$payload/login-opt-in" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU ]] || fail invalid_display_manager_opt_in
   bootstrap+=(greetd labwc wayland-utils libpam-systemd)
 fi
+if [[ -e "$payload/panel-opt-in" || -e "$payload/melania-panel" ||
+      -e "$payload/libgtk4-layer-shell.so.0" ]]; then
+  [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
+     "$(cat "$payload/login-workload")" == graphical-lock &&
+     "$(cat "$payload/panel-opt-in")" == INSTALLED_LOCK_DISPOSABLE_QEMU &&
+     -x "$payload/melania-panel" && -f "$payload/libgtk4-layer-shell.so.0" ]] ||
+    fail invalid_installed_panel_payload
+  for component in panel-opt-in melania-panel libgtk4-layer-shell.so.0; do
+    [[ "$(grep -Ec "^[a-f0-9]{64}  ${component//./[.]}$" "$payload/SHA256SUMS")" == 1 ]] ||
+      fail missing_verified_panel_payload
+  done
+  bootstrap+=(dbus-daemon libgtk-4-1 gsettings-desktop-schemas)
+fi
 apt_install_from_fresh_lists -y "${bootstrap[@]}" || fail signed_apt_bootstrap_failed
 snapshot > "$work/sessions.before"
 if [[ -e "$previous" || -e "$payload/previous-version" || -e "$payload/previous-commit" ]]; then

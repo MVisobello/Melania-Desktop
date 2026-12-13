@@ -5813,7 +5813,8 @@ impl BridgeState {
             Some(BufferAssignment::Removed)=>panel.queue_removal(),
             Some(BufferAssignment::NewBuffer(source))=>{
                 let (serial,extent)=panel.configure.expect("retained panel has an offered size");
-                if !panel.surface.ensure_configured() || self.lock_input.input_blocked() ||
+                if !panel.surface.ensure_configured() ||
+                    (self.lock_input.input_blocked() && !self.qemu_lock_shortcut) ||
                     self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() {
                     if !panel.owns_inflight_buffer(&source){source.release();}
                     return Err("retained panel has no live presentation scope".into());
@@ -5848,12 +5849,15 @@ impl BridgeState {
         if panel.configure!=Some((parked.serial,extent)) || panel.acknowledged!=Some(extent) {
             return Ok(());
         }
-        if panel.destroyed || self.lock_input.input_blocked() ||
-            self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() ||
+        if panel.destroyed || self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() ||
             self.known_window_surfaces.get(panel.slot)!=Some(panel.surface.wl_surface()) {
             panel.discard_deferred(None);
             return Err("retained panel changed before configure ACK".into());
         }
+        // Preserve the last confirmed desktop while the protected renderer
+        // owns the outputs. A newer client repaint stays unacknowledged
+        // and cannot enter the renderer until authorized input restoration.
+        if self.lock_input.input_blocked() {return Ok(());}
         let live=&self.verified_shm_outputs.as_ref().ok_or("lost retained panel layout")?.layout;
         let DeferredPanelBuffer{request,geometry,pixels,source,callbacks,..}=
             panel.deferred.take().expect("same configured serial");
@@ -9645,14 +9649,22 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             !state.lock_input_probe=>true,
         _=>return Err("multihead SHM requires the isolated persistent native XDG mode".into()),
     };
-    state.retained_panel_probe_enabled=match std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref() {
+    let panel_opt_in=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL");
+    let retained_panel_lock=panel_opt_in.as_deref()==Ok("INSTALLED_LOCK_DISPOSABLE_QEMU");
+    let panel_scope=multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
+        std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+        ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
+         "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW","MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR",
+         "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT"].iter().all(|key|std::env::var_os(*key).is_none());
+    state.retained_panel_probe_enabled=match panel_opt_in.as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU") if multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
-            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
-            ["MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE",
-             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
-             "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW","MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR",
-             "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT"].iter().all(|key|std::env::var_os(*key).is_none())=>true,
+        Ok("YES_DISPOSABLE_QEMU") if panel_scope &&
+            std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").is_none() &&
+            std::env::var_os("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").is_none()=>true,
+        Ok("INSTALLED_LOCK_DISPOSABLE_QEMU") if panel_scope && installed_login.is_some() &&
+            qemu_graphical_auth && state.qemu_lock_shortcut &&
+            std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").as_deref()==Ok("YES_DISPOSABLE_QEMU")=>true,
         _=>return Err("retained panel requires the isolated multihead desktop proof".into()),
     };
     if std::env::var_os("MELANIA_NATIVE_QEMU_SHIFTED_PREDETACH").is_some() &&
@@ -10921,8 +10933,31 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             let live=state.known_window_surfaces.live_count();
             let idle=state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
                 state.direct_gpu_clients.is_idle();
-            if state.lock_input.input_blocked() || state.persistent_stop_pending() ||
-                state.continuous_frame_count!=12 || shown!=2 || live!=2 || !idle {
+            let cohort=if retained_panel_lock {
+                let app_slots=[1,2].into_iter().all(|slot| {
+                    state.known_window_surfaces.get(slot).is_some_and(|app|
+                        app.is_alive() && state.direct_gpu_slots.contains(&slot) &&
+                        state.presented_output_membership.assignment(app)
+                            .is_some_and(|assignment|!assignment.entered.is_empty()))
+                });
+                let panel=state.retained_panel_probe.as_ref().is_some_and(|panel|{
+                    let role=panel.surface.wl_surface();
+                    let connector=panel.binding.connector();
+                    state.verified_shm_outputs.as_ref().is_some_and(|outputs|
+                        panel.binding.still_current(&state.presented_output_membership,&outputs.layout)) &&
+                    state.presented_output_membership.registered_output(connector).as_ref()==Some(&state.output) &&
+                    panel.slot==3 && panel.mapped && !panel.destroyed && role.is_alive() &&
+                    state.known_window_surfaces.get(panel.slot)==Some(role) &&
+                    state.presented_output_membership.assignment(role)
+                        .is_some_and(|assignment|assignment.entered.as_slice()==[connector]) &&
+                    panel.pending.is_none() && panel.inflight.is_none() && panel.deferred.is_none()
+                });
+                app_slots && panel && state.continuous_frame_count>=13 && shown==3 && live==3 &&
+                    state.known_window_surfaces.retiring_count()==0
+            } else {
+                state.continuous_frame_count==12 && shown==2 && live==2
+            };
+            if state.lock_input.input_blocked() || state.persistent_stop_pending() || !cohort || !idle {
                 return Err(format!(
                     "isolated live lock requires a settled direct desktop: frames={} mapped={shown} live={live} idle={idle}",
                     state.continuous_frame_count).into());
@@ -11070,6 +11105,10 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                     live_auth_pending=false;
                     live_auth_restored=true;
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true");
+                    if retained_panel_lock {
+                        state.admit_acknowledged_panel_buffer()?;
+                        state.submit_continuous_frame()?;
+                    }
                 },
             }
         }

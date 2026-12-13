@@ -27,7 +27,11 @@ observed="$(XDG_SESSION_ID=not-the-real-login DBUS_SYSTEM_BUS_ADDRESS=unix:path=
   fail installed_native_observer_wrong_active_session
 printf '%s\n' "$observed"
 client_pid=
+panel_wrapper=
+panel_child=
 cleanup_lock() {
+  if [[ -n "$panel_child" ]]; then kill -TERM "$panel_child" 2>/dev/null || true; fi
+  if [[ -n "$panel_wrapper" ]]; then wait "$panel_wrapper" || true; fi
   if [[ -n "$client_pid" ]]; then kill -TERM "$client_pid" 2>/dev/null || true; wait "$client_pid" || true; fi
   if [[ -n "$child" ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi
 }
@@ -43,6 +47,11 @@ export MELANIA_EXPERIMENTAL_SEAT=1 MELANIA_KMS_TEST_ONLY=YES_QEMU_VM \
   MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE=YES_DISPOSABLE_QEMU MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD=YES_DISPOSABLE_QEMU \
   MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL=AUTH_DISPOSABLE_QEMU MELANIA_QEMU_CONTINUOUS_KMS=YES_DISPOSABLE_QEMU \
   MELANIA_QEMU_INSTALLED_LOCK_SHORTCUT=YES_DISPOSABLE_QEMU
+if [[ -f "$payload/panel-opt-in" ]]; then
+  [[ "$(cat "$payload/panel-opt-in")" == INSTALLED_LOCK_DISPOSABLE_QEMU ]] ||
+    fail invalid_installed_panel_mode
+  export MELANIA_NATIVE_QEMU_RETAINED_PANEL=INSTALLED_LOCK_DISPOSABLE_QEMU
+fi
 exec {console_fd}<&0
 /usr/bin/melania-native-diagnostic --experimental-installed-seat <&"$console_fd" > "$work/render.log" 2>&1 &
 child=$!
@@ -66,7 +75,40 @@ WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_TWO_CLIENTS=YES_QEMU_VM \
   MELANIA_QEMU_LIVE_LOCK_SHORTCUT_CLIENT=YES_DISPOSABLE_QEMU \
   "$payload/lock-client" > "$work/client.log" 2>&1 &
 client_pid=$!
+if [[ -f "$payload/panel-opt-in" ]]; then
+  await_root start-retained-panel
+  mkdir -m 0700 "$work/panel-config"
+  LD_LIBRARY_PATH="$payload" MELANIA_BUNDLE_DATA_DIR="$payload" GTK_A11Y=none \
+  GSK_RENDERER=cairo GDK_BACKEND=wayland GSETTINGS_BACKEND=memory WAYLAND_DISPLAY="$socket" \
+  XDG_CONFIG_HOME="$work/panel-config" \
+    dbus-run-session -- "$payload/melania-panel" > "$work/panel.log" 2>&1 &
+  panel_wrapper=$!
+  end=$((SECONDS+35))
+  while ((SECONDS < end)); do
+    panel_child="$(pgrep -P "$panel_wrapper" -x melania-panel || true)"
+    [[ -z "$panel_child" ]] || break
+    kill -0 "$panel_wrapper" || fail installed_panel_exited_before_start
+    sleep .1
+  done
+  [[ "$panel_child" =~ ^[1-9][0-9]*$ &&
+     "$(readlink "/proc/$panel_child/exe")" == "$payload/melania-panel" ]] ||
+    fail installed_panel_identity_unverified
+fi
 await_root lock-complete
+if [[ -n "$panel_child" ]]; then
+  kill -0 "$client_pid" "$panel_child" || fail original_installed_panel_or_apps_exited
+  kill -TERM "$panel_child"
+  panel_child=
+  wait "$panel_wrapper" || [[ "$?" == 143 ]] || fail installed_panel_shutdown_failed
+  panel_wrapper=
+  end=$((SECONDS+35))
+  until grep -Eq '^MELANIA_NATIVE_RETAINED_PANEL_REMOVED_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$' "$work/render.log"; do
+    (( SECONDS < end )) || fail missing_installed_panel_removal_receipt
+    kill -0 "$child" "$client_pid" || fail installed_native_renderer_or_apps_exited
+    sleep .1
+  done
+  printf '%s\n' 'MELANIA_QEMU_DM_RETAINED_PANEL_CLEANUP_PASS=true'
+fi
 kill -TERM "$child"
 wait "$child" || fail installed_graphical_compositor_cleanup_failed
 child=

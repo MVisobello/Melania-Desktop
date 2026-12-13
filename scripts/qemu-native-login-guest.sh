@@ -38,7 +38,7 @@ cleanup() {
     journalctl --no-pager -u "$session_unit" -n 100 | grep -v -E 'GREETER_SOCK|credential' || true
     loginctl list-sessions --no-legend || true
   fi
-  for name in greeter/trace user/native.log user/render.log user/client.log user/labwc.log user/labwc-server.log; do
+  for name in greeter/trace user/native.log user/render.log user/client.log user/panel.log user/labwc.log user/labwc-server.log; do
     if [[ -f "$base/$name" && ! -L "$base/$name" ]]; then cat "$base/$name"; fi
   done
   if [[ "$made_user" == 1 ]]; then userdel -r "$guest" >/dev/null 2>&1 || true; fi
@@ -218,6 +218,22 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     printf '%s\n' 'MELANIA_QEMU_DM_COMPOSITOR_PID_LOGIN_BOUND=true'
     await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_HELD=true$'
     await_graphical "$log" '^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_KMS_ACK=12 generation=[1-9][0-9]*$'
+    if [[ -f "$payload/panel-opt-in" ]]; then
+      printf '%s\n' 'MELANIA_QEMU_DM_RETAINED_PANEL_BASE_READY=true'
+      phase_expect P
+      publish_root_observation "$old_id" start-retained-panel
+      await_graphical "$base/user/panel.log" '^MELANIA_PANEL_STAGE=taskbar_presented ms=[0-9]+$'
+      await_graphical "$log" '^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
+      panel_height="$(awk '
+        /^MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE_ACK serial=[1-9][0-9]* width=1280 height=[0-9][0-9]$/ {
+          split($NF, extent, "="); height=extent[2]
+        }
+        /^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=/ {print height; exit}
+      ' "$log")"
+      [[ "$panel_height" =~ ^[0-9]{2}$ ]] && ((panel_height >= 40 && panel_height <= 80)) ||
+        die installed_panel_has_no_acknowledged_height
+      printf 'MELANIA_QEMU_DM_RETAINED_PANEL_HEIGHT=%s\n' "$panel_height"
+    fi
     printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true'
     phase_expect B
     wait_focus 1
