@@ -1430,6 +1430,21 @@ fn inspect_native_login() {
         identity.session_id(), identity.uid(), identity.seat(), identity.vt());
 }
 
+fn inspect_native_shell_bus() {
+    // Read-only and bounded, with no seat, DRM, client launch, or service
+    // activation. Ignore caller-supplied session and D-Bus variables.
+    let bound=bounded_login_query(||futures_lite::future::block_on(async {
+        let login=LoginSnapshot::read_current().await.ok()?;
+        melania_native::native_user_bus::NativeUserBus::read_for_login(&login).await.ok()?;
+        Some(())
+    }));
+    if bound.is_none() {
+        eprintln!("MELANIA_NATIVE_USER_BUS_BOUND=false");
+        std::process::exit(78);
+    }
+    println!("MELANIA_NATIVE_USER_BUS_BOUND=true");
+}
+
 fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
     // Only the explicit installed VM lane calls this. Keep the current
     // diagnostics and normal launch refusal as separate entry points.
@@ -1455,6 +1470,7 @@ fn main() {
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [flag] if flag=="--capabilities" =>print_capabilities(),
         [flag] if flag=="--inspect-native-login" =>inspect_native_login(),
+        [flag] if flag=="--inspect-native-shell-bus" =>inspect_native_shell_bus(),
         [flag] if flag=="--experimental-seat" =>{
             if let Err(error)=experiment(){
                 eprintln!("Melania native stage1: {error}");
@@ -1535,7 +1551,7 @@ fn main() {
             }
         }
         _ =>{
-            eprintln!("Usage: melania-native --capabilities | --inspect-native-login | --experimental-seat | --experimental-vt-reacquire | --experimental-drm | --experimental-offscreen | --experimental-gbm-output | --experimental-gbm-kms-scanout | --experimental-multi-output-gbm-kms | --experimental-kms-test");
+            eprintln!("Usage: melania-native --capabilities | --inspect-native-login | --inspect-native-shell-bus | --experimental-seat | --experimental-vt-reacquire | --experimental-drm | --experimental-offscreen | --experimental-gbm-output | --experimental-gbm-kms-scanout | --experimental-multi-output-gbm-kms | --experimental-kms-test");
             std::process::exit(2);
         }
     }
