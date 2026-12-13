@@ -81,7 +81,7 @@ if [[ "$shell_startup" != no && ( "$login_load" != graphical-lock || -z "$panel_
 fi
 desktop_client="${MELANIA_QEMU_INSTALLED_DESKTOP_CLIENT:-}"
 if [[ -n "$desktop_client" ]]; then
-  [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]] ||
+  [[ "$shell_startup" == YES_DISPOSABLE_QEMU || "$shell_startup" == AUTH_DISPOSABLE_QEMU ]] ||
     die 'Desktop payload requires isolated installed shell startup'
   desktop_client="$(realpath -e "$desktop_client")"
   [[ -f "$desktop_client" && -x "$desktop_client" ]] || die 'Missing built GTK desktop'
@@ -173,7 +173,7 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
       install -m 0444 "$panel_layer_lib" payload/libgtk4-layer-shell.so.0
       files+=(panel-opt-in melania-panel libgtk4-layer-shell.so.0)
       if [[ -n "$desktop_client" ]]; then
-        printf '%s\n' YES_DISPOSABLE_QEMU > payload/desktop-opt-in
+        printf '%s\n' "$shell_startup" > payload/desktop-opt-in
         install -m 0555 "$desktop_client" payload/melania-desktop-surface
         install -m 0444 "$root/melania-desktop-surface/assets/wallpaper.png" payload/wallpaper.png
         files+=(desktop-opt-in melania-desktop-surface wallpaper.png)
@@ -236,7 +236,11 @@ if [[ "$login_load" == graphical-lock ]]; then
       panel_observer+=(--installed-shell-startup)
     fi
   elif [[ "$shell_startup" == AUTH_DISPOSABLE_QEMU ]]; then
-    panel_observer+=(--installed-empty-shell-lock)
+    if [[ -n "$desktop_client" ]]; then
+      panel_observer+=(--installed-desktop-lock)
+    else
+      panel_observer+=(--installed-empty-shell-lock)
+    fi
   elif [[ -n "$panel_client" ]]; then
     panel_observer+=(--installed-retained-panel)
   fi
@@ -281,8 +285,15 @@ if [[ -n "$observer" ]]; then
       die 'Installed guest did not complete empty-desktop graphical lock'
     wait "$observer" || die 'Native empty shell host observer failed'
     observer=
-    [[ "$(grep -Ec '^MELANIA_QEMU_DM_NATIVE_SHELL_HOST_FIRST_PIXELS_PASS=true changed=[1-9][0-9]*$' "$report/qmp-installed-lock.log")" == 1 &&
-       "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_HOST_RESTORED_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+    if [[ -n "$desktop_client" ]]; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_DESKTOP_HOST_PIXELS_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_DESKTOP_CHILD_RETIRED=true' "$report/serial.normalized.log")" == 1 ]] ||
+        die 'Missing wallpaper host evidence or desktop-child retirement after lock'
+    else
+      [[ "$(grep -Ec '^MELANIA_QEMU_DM_NATIVE_SHELL_HOST_FIRST_PIXELS_PASS=true changed=[1-9][0-9]*$' "$report/qmp-installed-lock.log")" == 1 ]] ||
+        die 'Missing exact empty-panel first-frame capture'
+    fi
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_HOST_RESTORED_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_LIVE_LOCK_HOST_SHORTCUT_QMP_ACK=true' "$report/qmp-installed-lock.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_LIVE_LOCK_WRONG_INPUT_DELIVERED_TO_QMP=true' "$report/qmp-installed-lock.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_LIVE_LOCK_CORRECT_INPUT_DELIVERED_TO_QMP=true' "$report/qmp-installed-lock.log")" == 1 ]] ||

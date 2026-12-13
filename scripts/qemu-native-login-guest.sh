@@ -247,7 +247,10 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
         s org.melaniadesktop.Panel)" || die installed_native_shell_not_on_user_bus
       [[ "$bus_owner" == "u $shell_pid" ]] || die wrong_installed_native_shell_bus_owner
       if [[ -e "$payload/desktop-opt-in" ]]; then
-        [[ "$empty_shell_lock" == no ]] || die installed_desktop_combined_with_lock
+        desktop_mode="$(cat "$payload/desktop-opt-in")"
+        [[ ( "$empty_shell_lock" == no && "$desktop_mode" == YES_DISPOSABLE_QEMU ) ||
+           ( "$empty_shell_lock" == yes && "$desktop_mode" == AUTH_DISPOSABLE_QEMU ) ]] ||
+          die installed_desktop_mismatched_login_profile
         await_graphical "$log" '^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_KERNEL_PEER=true$'
         await_graphical "$log" '^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true width=1280 height=800$'
         await_graphical "$log" '^MELANIA_NATIVE_RETAINED_DESKTOP_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=2$'

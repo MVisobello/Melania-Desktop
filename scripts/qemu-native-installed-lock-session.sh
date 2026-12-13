@@ -65,9 +65,11 @@ if [[ -f "$payload/panel-opt-in" ]]; then
   esac
 fi
 if [[ -e "$payload/desktop-opt-in" ]]; then
-  [[ "$startup" == yes && "$(cat "$payload/desktop-opt-in")" == YES_DISPOSABLE_QEMU ]] ||
+  desktop_mode="$(cat "$payload/desktop-opt-in")"
+  [[ ( "$startup" == yes && "$desktop_mode" == YES_DISPOSABLE_QEMU ) ||
+     ( "$startup" == lock && "$desktop_mode" == AUTH_DISPOSABLE_QEMU ) ]] ||
     fail invalid_installed_desktop_mode
-  export MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP=YES_DISPOSABLE_QEMU
+  export MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP="$desktop_mode"
 fi
 exec {console_fd}<&0
 /usr/bin/melania-native-diagnostic --experimental-installed-seat <&"$console_fd" > "$work/render.log" 2>&1 &

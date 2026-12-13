@@ -81,9 +81,11 @@ if [[ -f "$payload/login-opt-in" ]]; then
   bootstrap+=(greetd labwc wayland-utils libpam-systemd)
 fi
 if [[ -e "$payload/desktop-opt-in" || -e "$payload/melania-desktop-surface" || -e "$payload/wallpaper.png" ]]; then
-  [[ "$(cat "$payload/desktop-opt-in")" == YES_DISPOSABLE_QEMU &&
-     "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU &&
-     -x "$payload/melania-desktop-surface" && -f "$payload/wallpaper.png" ]] ||
+  [[ -x "$payload/melania-desktop-surface" && -f "$payload/wallpaper.png" &&
+     ( ( "$(cat "$payload/desktop-opt-in")" == YES_DISPOSABLE_QEMU &&
+         "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ) ||
+       ( "$(cat "$payload/desktop-opt-in")" == AUTH_DISPOSABLE_QEMU &&
+         "$(cat "$payload/panel-opt-in")" == INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU ) ) ]] ||
     fail invalid_installed_desktop_payload
   for component in desktop-opt-in melania-desktop-surface wallpaper.png; do
     [[ "$(grep -Ec "^[a-f0-9]{64}  ${component//./[.]}$" "$payload/SHA256SUMS")" == 1 ]] ||

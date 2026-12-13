@@ -9729,6 +9729,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     let desktop_bootstrap=match std::env::var("MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if native_shell_start && !native_empty_lock=>true,
+        Ok("AUTH_DISPOSABLE_QEMU") if native_empty_lock=>true,
         _=>return Err("desktop bootstrap requires isolated installed shell startup".into()),
     };
     let panel_scope=multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
@@ -11050,21 +11051,28 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             let idle=state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
                 state.direct_gpu_clients.is_idle();
             let cohort=if native_empty_lock {
-                state.native_shell_bootstrap_painted && state.native_shell_child_pid.is_some() &&
-                    state.direct_gpu_slots.is_empty() && shown==1 && live==1 &&
-                    state.known_window_surfaces.retiring_count()==0 &&
-                    state.retained_panel_probe[ShellRole::Panel.index()].as_ref().is_some_and(|panel|{
-                        let role=panel.surface.wl_surface();
-                        let connector=panel.binding.connector();
+                let member=|kind:ShellRole,slot:u64| {
+                    state.retained_panel_probe[kind.index()].as_ref().is_some_and(|layer|{
+                        let role=layer.surface.wl_surface();
+                        let connector=layer.binding.connector();
                         state.verified_shm_outputs.as_ref().is_some_and(|outputs|
-                            panel.binding.still_current(&state.presented_output_membership,&outputs.layout)) &&
+                            layer.binding.still_current(&state.presented_output_membership,&outputs.layout)) &&
                         state.presented_output_membership.registered_output(connector).as_ref()==Some(&state.output) &&
-                        panel.slot==1 && panel.mapped && !panel.destroyed && role.is_alive() &&
-                        state.known_window_surfaces.get(panel.slot)==Some(role) &&
+                        layer.role==kind && layer.slot==slot && layer.mapped && !layer.destroyed && role.is_alive() &&
+                        state.known_window_surfaces.get(layer.slot)==Some(role) &&
                         state.presented_output_membership.assignment(role)
                             .is_some_and(|assignment|assignment.entered.as_slice()==[connector]) &&
-                        panel.pending.is_none() && panel.inflight.is_none() && panel.deferred.is_none()
+                        layer.pending.is_none() && layer.inflight.is_none() && layer.deferred.is_none()
                     })
+                };
+                let expected=if desktop_bootstrap {2} else {1};
+                let desktop=if desktop_bootstrap {
+                    state.native_desktop_bootstrap_painted && state.native_desktop_child_pid.is_some() &&
+                        member(ShellRole::Desktop,2)
+                } else {state.retained_panel_probe[ShellRole::Desktop.index()].is_none()};
+                state.native_shell_bootstrap_painted && state.native_shell_child_pid.is_some() &&
+                    state.direct_gpu_slots.is_empty() && shown==expected && live==expected &&
+                    state.known_window_surfaces.retiring_count()==0 && member(ShellRole::Panel,1) && desktop
             } else if retained_panel_lock {
                 let app_slots=[1,2].into_iter().all(|slot| {
                     state.known_window_surfaces.get(slot).is_some_and(|app|
@@ -11240,6 +11248,9 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                     if (retained_panel_lock || native_empty_lock) &&
                         state.retained_panel_probe[ShellRole::Panel.index()].is_some() {
                         state.admit_acknowledged_panel_buffer(ShellRole::Panel.index())?;
+                        if desktop_bootstrap {
+                            state.admit_acknowledged_panel_buffer(ShellRole::Desktop.index())?;
+                        }
                         state.submit_continuous_frame()?;
                     }
                 },
