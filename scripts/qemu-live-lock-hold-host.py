@@ -173,7 +173,7 @@ def verify_graphical_primary(size, pixels, rejected=False):
         raise RuntimeError("graphical hold title, field, or status missing")
 
 
-def witness_native_shell_startup(args, phase, deadline):
+def capture_native_shell_startup(args, deadline):
     wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_READY=true", deadline)
     heights = re.findall(r"^MELANIA_QEMU_DM_NATIVE_SHELL_HEIGHT=([0-9]{2})$",
                          args.serial.read_text(errors="replace").replace("\r", ""), re.M)
@@ -194,9 +194,7 @@ def witness_native_shell_startup(args, phase, deadline):
     if changed < 2000 or len(colors) < 8:
         raise RuntimeError("installed shell did not draw the actual GTK panel")
     print(f"MELANIA_QEMU_DM_NATIVE_SHELL_HOST_FIRST_PIXELS_PASS=true changed={changed}", flush=True)
-    phase.sendall(b"Q")
-    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
-    print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)
+    return before
 
 
 def main():
@@ -214,11 +212,15 @@ def main():
                         help="Require a real GTK panel in the installed PAM lock baseline")
     parser.add_argument("--installed-shell-startup", action="store_true",
                         help="Check authenticated native first panel frame with no XDG apps")
+    parser.add_argument("--installed-empty-shell-lock", action="store_true",
+                        help="Verify actual installed PAM lock and restore without XDG app fixtures")
     args = parser.parse_args()
-    if (args.installed_retained_panel or args.installed_shell_startup) and not args.installed_graphical_auth:
+    extra_modes = sum((args.installed_retained_panel, args.installed_shell_startup,
+                       args.installed_empty_shell_lock))
+    if extra_modes and not args.installed_graphical_auth:
         parser.error("installed panel probes require --installed-graphical-auth transport")
-    if args.installed_retained_panel and args.installed_shell_startup:
-        parser.error("installed panel lock and first-frame probes are separate modes")
+    if extra_modes > 1:
+        parser.error("installed panel probes must select exactly one mode")
     graphical_auth = args.graphical_auth is not None or args.installed_graphical_auth
     auth = args.authenticate or graphical_auth
     graphical = args.graphical or graphical_auth
@@ -232,9 +234,13 @@ def main():
         # Establish the host end while the VM boots. Do not mix late
         # virtio-serial port negotiation with the first B/L phase byte.
         connect_phase(phase, args.phase, deadline)
-        if args.installed_shell_startup:
-            witness_native_shell_startup(args, phase, deadline)
-            return
+        if args.installed_shell_startup or args.installed_empty_shell_lock:
+            before = capture_native_shell_startup(args, deadline)
+            if args.installed_shell_startup:
+                phase.sendall(b"Q")
+                wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
+                print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)
+                return
         panel_baseline = None
         if args.installed_retained_panel:
             # Snapshot both original windows before releasing the guest to
@@ -244,8 +250,10 @@ def main():
             panel_baseline = [dump(args.qmp, args.report / f"installed-panel-base-{head}.ppm", head)
                               for head in range(2)]
             phase.sendall(b"P")
-        wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true", deadline)
-        before = [dump(args.qmp, args.report / f"live-lock-before-{head}.ppm", head) for head in range(2)]
+        if not args.installed_empty_shell_lock:
+            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true", deadline)
+            before = [dump(args.qmp, args.report / f"live-lock-before-{head}.ppm", head)
+                      for head in range(2)]
         if panel_baseline is not None:
             heights = re.findall(r"^MELANIA_QEMU_DM_RETAINED_PANEL_HEIGHT=([0-9]{2})$",
                                  args.serial.read_text(errors="replace").replace("\r", ""), re.M)
@@ -255,7 +263,8 @@ def main():
             print("MELANIA_QEMU_DM_RETAINED_PANEL_HOST_BASELINE_PASS=true", flush=True)
         if not all(any(pixels) for _, pixels in before) or before[0] == before[1]:
             raise RuntimeError("desktop did not have two distinct, visible heads")
-        if auth:
+        point = None
+        if auth and not args.installed_empty_shell_lock:
             point = original_b_tablet_point(before)
             phase.sendall(b"B")
             print(f"MELANIA_QEMU_LIVE_LOCK_HOST_BASELINE_TARGET={point}", flush=True)
@@ -309,7 +318,8 @@ def main():
                     verify_graphical_primary(size, pixels, rejected=True)
                 elif any(pixels):
                     raise RuntimeError(f"rejected credential exposed head {head}")
-            select_original_b(args.qmp, point)
+            if point is not None:
+                select_original_b(args.qmp, point)
             if graphical_auth:
                 type_credential(args.qmp, secret)
                 del secret
@@ -325,13 +335,15 @@ def main():
                     raise RuntimeError(f"head {head} did not restore its original desktop pixels")
             if panel_baseline is not None:
                 print("MELANIA_QEMU_DM_RETAINED_PANEL_HOST_RESTORED_PASS=true", flush=True)
-            phase.sendall(b"K")
-            select_original_b(args.qmp, point)
-            # Different guest devices can dispatch in either order. Wait
-            # for the compositor's physical click receipt, not the QMP ACK.
-            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true", deadline)
-            press_key(args.qmp, "f9")
-            wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true", deadline)
+            if point is not None:
+                phase.sendall(b"K")
+                select_original_b(args.qmp, point)
+                # The physical click receipt is not the QMP ACK.
+                wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true", deadline)
+                press_key(args.qmp, "f9")
+                wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true", deadline)
+            else:
+                print("MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_HOST_RESTORED_PASS=true", flush=True)
         if args.graphical:
             # Empty Enter cannot submit. A real USB
             # character and Enter must reach only the protected editor.
@@ -353,12 +365,15 @@ def main():
         print("MELANIA_QEMU_LIVE_LOCK_HOST_AUTH_CAPTURES_PASS=true")
         print("MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true")
     if graphical_auth:
-        marker = ("MELANIA_QEMU_DM_GRAPHICAL_LOCK_SESSION_PASS=true"
+        marker = ("MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_LOCK_SESSION_PASS=true"
+                  if args.installed_empty_shell_lock else
+                  "MELANIA_QEMU_DM_GRAPHICAL_LOCK_SESSION_PASS=true"
                   if args.installed_graphical_auth else
                   "MELANIA_QEMU_FOCUSED_LIVE_LOCK_GRAPHICAL_AUTH_PASS=true")
         wait_marker(args.serial, marker, deadline)
         print("MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_PAM_CAPTURES_PASS=true")
-        print("MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true")
+        if not args.installed_empty_shell_lock:
+            print("MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true")
     if args.graphical:
         wait_marker(args.serial, "MELANIA_QEMU_FOCUSED_LIVE_LOCK_GRAPHICAL_PASS=true", deadline)
         print("MELANIA_QEMU_LIVE_LOCK_HOST_GRAPHICAL_CAPTURES_PASS=true")
