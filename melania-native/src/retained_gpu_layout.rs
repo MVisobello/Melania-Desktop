@@ -886,6 +886,11 @@ pub struct RecoverableLogicalWindow {
 impl RecoverableLogicalWindow {
     pub fn band(&self)->NativeSceneBand {self.band}
     pub(crate) fn layer_output(&self)->Option<u32> {self.layer_output}
+    /// Application windows can span outputs. Shell roles must never spill
+    /// into a neighboring output, even during overlapping repaint/recovery.
+    pub(crate) fn visible_on_output(&self,id:u32)->bool {
+        self.visible && self.layer_output.is_none_or(|output|output==id)
+    }
     pub fn pixels(&self)->&crate::owned_shm::OwnedClientPixels {&self.pixels}
     pub fn format(&self)->smithay::backend::allocator::Fourcc {
         use smithay::backend::allocator::Fourcc;

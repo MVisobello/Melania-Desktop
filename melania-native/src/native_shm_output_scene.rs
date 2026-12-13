@@ -94,13 +94,9 @@ impl PreparedShmOutputUpdate {
         match action {
             ShmOutputAction::Upsert{rect,pixels}=>candidate.upsert(role,rect,pixels)?,
             ShmOutputAction::LayerUpsert{rect,pixels,output,layer}=>{
-                let bounds=layout.outputs().iter().find(|head|head.id==output)
-                    .and_then(|head|head.logical_rect()).ok_or("layer target is not a live output")?;
-                let inside=|r:GpuRect| r.width>0 && r.height>0 && r.x>=bounds.x && r.y>=bounds.y &&
-                    i64::from(r.x)+i64::from(r.width)<=i64::from(bounds.x)+i64::from(bounds.width) &&
-                    i64::from(r.y)+i64::from(r.height)<=i64::from(bounds.y)+i64::from(bounds.height);
-                if !inside(rect) || original.is_some_and(|window|!inside(window.rect)) {
-                    return Err("layer placement leaves its admitted output".into());
+                let bounds=layout.logical().get(output).ok_or("layer target is not a live output")?;
+                if crate::layer_surface_layout::clip_to_output(rect,bounds).is_none() {
+                    return Err("offscreen layer needs explicit retirement, not a pixel update".into());
                 }
                 candidate.upsert_layer(role,rect,pixels,output,layer)?;
                 layer_output=Some(output);
@@ -142,16 +138,24 @@ impl PreparedShmOutputUpdate {
                 }
             }
         }
+        let bounds=layer_output.map(|output|layout.logical().get(output)
+            .ok_or("layer damage target is not a live output")).transpose()?;
+        let clip=|rect| match bounds {
+            Some(bounds)=>crate::layer_surface_layout::clip_to_output(rect,bounds),
+            None=>Some(rect),
+        };
         let mut damage=Vec::with_capacity(2);
-        if let Some(window)=scene.get(role).filter(|window|window.visible){damage.push(window.rect);}
-        if let Some(window)=candidate.get(role).filter(|window|window.visible) {
-            if !damage.contains(&window.rect){damage.push(window.rect);}
+        if let Some(rect)=scene.get(role).filter(|window|window.visible).and_then(|w|clip(w.rect)) {
+            damage.push(rect);
+        }
+        if let Some(rect)=candidate.get(role).filter(|window|window.visible).and_then(|w|clip(w.rect)) {
+            if !damage.contains(&rect){damage.push(rect);}
         }
         let outputs=damage.iter().flat_map(|rect|
             layout.damage(rect.x,rect.y,rect.width as u32,rect.height as u32)
                 .into_iter().map(|(id,_)|id)).collect::<BTreeSet<_>>();
         if layer_output.is_some_and(|output|outputs.len()!=1 || !outputs.contains(&output)) {
-            return Err("layer update would paint outside its admitted output".into());
+            return Err("layer update lacks damage on its admitted output".into());
         }
         let receipts=MultiOutputSceneBarrier::new(generation,outputs.iter().copied())?;
         Ok(Self{epoch,layout_revision:layout.logical().revision(),layout:layout.projections().to_vec(),
@@ -385,7 +389,14 @@ mod tests {
                 pixels:image(2),rect,output,layer:ShellLayer::Top}),None);
         assert!(stage(&scene,2,6,RIGHT).is_err());
         assert!(stage(&scene,2,99,RIGHT).is_err());
-        assert!(stage(&scene,2,9,GpuRect{x:-4,..RIGHT}).is_err());
+        assert!(stage(&scene,2,9,LEFT).is_err());
+        let overlap=GpuRect{x:-4,..RIGHT};
+        let staged=stage(&scene,2,9,overlap).unwrap();
+        assert_eq!(staged.damage(),&[GpuRect{x:0,width:12,..RIGHT}]);
+        assert_eq!(staged.outputs(),&[9].into_iter().collect::<BTreeSet<_>>());
+        assert_eq!(staged.candidate().get(2).unwrap().rect,overlap);
+        assert!(staged.candidate().get(2).unwrap().visible_on_output(9));
+        assert!(!staged.candidate().get(2).unwrap().visible_on_output(6));
         assert!(stage(&scene,1,9,RIGHT).is_err());
         let mut p=stage(&scene,2,9,RIGHT).unwrap();
         assert_eq!(p.outputs(),&[9].into_iter().collect::<BTreeSet<_>>());

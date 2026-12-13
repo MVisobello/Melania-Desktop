@@ -350,7 +350,7 @@ fn paint_qemu_mode_probe(
         Ok::<_,Box<dyn Error>>(painter.import_memory(&image.data,window.format(),
             (i32::try_from(image.width)?,i32::try_from(image.height)?).into(),false)?)
     })?;
-    let windows=scene.windows().iter().filter(|window|window.visible).map(|window|{
+    let windows=scene.windows().iter().filter(|window|window.visible_on_output(out.id)).map(|window|{
         let texture=cache.texture(window.id).ok_or("candidate lost a confirmed SHM role")?;
         let rect=window.rect;
         Ok::<_,&str>(LogicalGpuWindow{texture,x:rect.x,y:rect.y,
@@ -376,7 +376,7 @@ fn verify_qemu_preview_sample(
 )->Result<(),Box<dyn Error>> {
     use crate::{output_scale::ScanoutProjection,owned_shm::AlphaType};
     let projection=ScanoutProjection::new(out,orientation).ok_or("invalid preview sample geometry")?;
-    let visible=scene.windows().iter().filter(|window|window.visible).filter_map(|window|{
+    let visible=scene.windows().iter().filter(|window|window.visible_on_output(out.id)).filter_map(|window|{
         let (rect,source)=(window.rect,window.pixels());
         let target=projection.project_texture(rect.x,rect.y,rect.width as u32,rect.height as u32,
             source.width as u32,source.height as u32)?;
@@ -2057,7 +2057,7 @@ fn run_active_multi_shm(
                 let dma=pre_sleep_source.borrow();
                 let override_texture=dma.as_ref().map(|source|
                     crate::native_client_dmabuf::import_client_dmabuf(renderer,source)).transpose()?;
-                let windows=candidate.windows().iter().filter(|window|window.visible).map(|window|{
+                let windows=candidate.windows().iter().filter(|window|window.visible_on_output(output.id)).map(|window|{
                     let texture=if window.id==2 && override_texture.is_some() {
                         override_texture.as_ref().expect("checked right override")
                     } else {textures.texture(window.id).ok_or("missing persistent SHM texture")?};
