@@ -5979,10 +5979,26 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 let _=std::io::stdout().flush();
             }
             if state.qemu_lock_shortcut && state.live_lock_hold.is_some() && seat_ticket.is_some() {
-                let action=state.qemu_lock_gesture.qemu_key(
-                    state.lifecycle.input_registry(),&InputDevice::id(&event.device()),
-                    u32::from(event.key_code()).checked_sub(8),event.state()==KeyState::Pressed,
+                let id=InputDevice::id(&event.device());
+                let code=u32::from(event.key_code()).checked_sub(8);
+                let pressed=event.state()==KeyState::Pressed;
+                let registry=state.lifecycle.input_registry();
+                let action=state.qemu_lock_gesture.qemu_key(registry,&id,code,pressed,
                     event.count(),event.time());
+                // Hard-coded fixture edges only, and only before lock input
+                // isolation: never log text or keys typed into the editor.
+                let fixture=registry.unique_qemu_prompt_keyboard()==Some(id.as_str());
+                let named_edge=match (code,pressed) {
+                    (Some(125|126),true)=>Some("META_DOWN"),
+                    (Some(38),true)=>Some("LETTER_DOWN"),
+                    (Some(38),false)=>Some("LETTER_UP"),
+                    (Some(125|126),false)=>Some("META_UP"),
+                    _=>None,
+                };
+                if let Some(edge)=named_edge {
+                    println!("MELANIA_NATIVE_QEMU_SHORTCUT_EDGE={edge} registered={device_registered} fixture={fixture} count={} action={action:?}",event.count());
+                    let _=std::io::stdout().flush();
+                }
                 if action==melania_native::native_lock_gesture::LockGestureAction::Consume {return;}
                 // On Request, still dispatch the Meta release normally. The
                 // renderer loop processes the pending gesture afterwards.

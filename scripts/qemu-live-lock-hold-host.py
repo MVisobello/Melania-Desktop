@@ -197,10 +197,11 @@ def main():
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true", deadline)
         phase.sendall(b"L")
         if args.installed_graphical_auth:
-            # Give the virtual USB endpoint time to deliver each edge.
-            for name, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
+            for name, down, edge in (("meta_l", True, "META_DOWN"), ("l", True, "LETTER_DOWN"),
+                                     ("l", False, "LETTER_UP"), ("meta_l", False, "META_UP")):
                 key_edge(args.qmp, name, down)
-                time.sleep(0.040)
+                print(f"MELANIA_QEMU_LIVE_LOCK_HOST_SHORTCUT_EDGE_{edge}=true", flush=True)
+                wait_marker(args.serial, f"MELANIA_QEMU_LIVE_LOCK_SHORTCUT_EDGE_{edge}=true", deadline)
             wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_LOCAL_SHORTCUT_OBSERVED=true", deadline)
             print("MELANIA_QEMU_LIVE_LOCK_HOST_SHORTCUT_QMP_ACK=true", flush=True)
         label = "GRAPHICAL" if graphical else "OPAQUE"

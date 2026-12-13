@@ -210,8 +210,16 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     wait_focus 1
     printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_CLICK_FOCUSED=true'
     await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_BASELINE_KEYS=true$'
+    await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_ORDINARY_FUNCTION_KEY state=Released current_seat=true$'
     printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true'
     phase_expect L
+    # Each edge is sent only after the previous real guest edge was observed.
+    # This removes USB polling and host/guest scheduling from chord ordering.
+    for spec in 'META_DOWN 1 Forward' 'LETTER_DOWN 2 Consume' 'LETTER_UP 1 Consume' 'META_UP 0 Request'; do
+      read -r edge count action <<< "$spec"
+      await_graphical "$log" "^MELANIA_NATIVE_QEMU_SHORTCUT_EDGE=${edge} registered=true fixture=true count=${count} action=${action}$"
+      printf 'MELANIA_QEMU_LIVE_LOCK_SHORTCUT_EDGE_%s=true\n' "$edge"
+    done
     # This installed lane must be driven by the registered USB keyboard.
     # No signal fallback is available; require the compositor's receipt.
     await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_LOCAL_SHORTCUT=true$'
