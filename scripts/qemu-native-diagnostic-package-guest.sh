@@ -131,7 +131,10 @@ lock_policy=/etc/pam.d/melania-native-lock
 if [[ -e "$lock_archive" || -L "$lock_archive" ]]; then
   [[ -f "$lock_archive" && ! -L "$lock_archive" &&
      "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
-     ! -e "$payload/login-workload" && ! -e "$previous" &&
+     ( ! -e "$payload/login-workload" ||
+       ( "$(cat "$payload/login-workload")" == graphical-lock &&
+         "$(grep -Ec '^[a-f0-9]{64}  login-lock-session[.]sh$' "$payload/SHA256SUMS")" == 1 ) ) &&
+     ! -e "$previous" &&
      "$(grep -Ec '^[a-f0-9]{64}  lock-support[.]deb$' "$payload/SHA256SUMS")" == 1 &&
      "$(dpkg-deb -f "$lock_archive" Package)" == melania-native-lock-support &&
      "$(dpkg-deb -f "$lock_archive" Architecture)" == amd64 &&

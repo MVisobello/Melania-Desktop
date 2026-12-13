@@ -9,6 +9,7 @@ on:
       - 'probe/packaging/native-greetd-refusal/**'
       - 'probe/packaging/native-greetd-runtime/**'
       - 'probe/packaging/native-greetd-lock-package/**'
+      - 'probe/packaging/native-greetd-graphical-lock/**'
   pull_request:
     paths:
       - '.github/workflows/qemu-native-installed-package.yml'
@@ -20,6 +21,8 @@ on:
       - 'tests/test_native_installed_qemu_runtime.py'
       - 'scripts/qemu-native-login-guest.sh'
       - 'scripts/qemu-native-login-session.sh'
+      - 'scripts/qemu-native-installed-lock-session.sh'
+      - 'tests/test_installed_qemu_lock_observer_transport.py'
       - 'scripts/qemu-native-runtime-retirement.py'
       - 'scripts/qemu-native-labwc-client.sh'
       - 'scripts/qemu-native-session-greeter.py'
@@ -41,7 +44,7 @@ jobs:
             case "$GITHUB_REF_NAME" in
               probe/packaging/native-installed/*) ;;
               *)
-                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package)/[0-9a-f]{7,40}$ ]]; then
+                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock)/[0-9a-f]{7,40}$ ]]; then
                   variant="${BASH_REMATCH[1]}"
                 else
                   echo 'Invalid installed native QEMU probe ref; use a 7–40 digit hexadecimal suffix.' >&2
@@ -67,15 +70,19 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -m unittest discover -s tests -p test_native_installed_qemu_runtime.py -v
           python3 -m unittest discover -s tests -p test_native_display_manager.py -v
+          python3 -m unittest discover -s tests -p test_installed_qemu_lock_observer_transport.py -v
           test -f Cargo.lock || cargo generate-lockfile
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-graphical-lock ]]; then
+            cargo build --locked -p melania-native --bin qemu-continuous-two-windows
+          fi
           mkdir -p reports/installed-native-runtime
           sha256sum Cargo.lock > reports/installed-native-runtime/cargo-lock.sha256
           printf '%s\n' "$GITHUB_SHA" > reports/installed-native-runtime/checkout-sha.txt
           strip --strip-debug target/debug/melania-native
           python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb
       - name: Build the exact optional lock support package
-        if: steps.variant.outputs.name == 'greetd-lock-package'
+        if: steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -124,6 +131,11 @@ jobs:
               login=YES_DISPOSABLE_QEMU
               lock_support=reports/native-diagnostic-deb/melania-native-lock-support_0.1~vm2_amd64.deb
               ;;
+            greetd-graphical-lock)
+              login=YES_DISPOSABLE_QEMU
+              workload=graphical-lock
+              lock_support=reports/native-diagnostic-deb/melania-native-lock-support_0.1~vm2_amd64.deb
+              ;;
             greetd-runtime) login=YES_DISPOSABLE_QEMU; workload=runtime-incomplete ;;
             greetd-upgrade)
               login=YES_DISPOSABLE_QEMU
@@ -133,6 +145,9 @@ jobs:
               ;;
             *) echo 'Unrecognized installed native QEMU probe' >&2; exit 1 ;;
           esac
+          lock_client=
+          if [[ "$workload" == graphical-lock ]]; then lock_client=target/debug/qemu-continuous-two-windows; fi
+          MELANIA_QEMU_INSTALLED_GRAPHICAL_CLIENT="$lock_client" \
           MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS="$previous" MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS_COMMIT="$previous_commit" \
           MELANIA_QEMU_INSTALLED_NATIVE_LOGIN="$login" MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD="$workload" MELANIA_QEMU_INSTALLED_LOCK_SUPPORT="$lock_support" \
             MELANIA_QEMU_NATIVE_VM=YES_DISPOSABLE_QEMU bash scripts/run-qemu-native-diagnostic-package.sh \
