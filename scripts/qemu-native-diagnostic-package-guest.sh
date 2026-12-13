@@ -91,7 +91,7 @@ if [[ -e "$payload/panel-opt-in" || -e "$payload/melania-panel" ||
     [[ "$(grep -Ec "^[a-f0-9]{64}  ${component//./[.]}$" "$payload/SHA256SUMS")" == 1 ]] ||
       fail missing_verified_panel_payload
   done
-  bootstrap+=(dbus-daemon libgtk-4-1 gsettings-desktop-schemas)
+  bootstrap+=(dbus-user-session libgtk-4-1 gsettings-desktop-schemas)
 fi
 apt_install_from_fresh_lists -y "${bootstrap[@]}" || fail signed_apt_bootstrap_failed
 snapshot > "$work/sessions.before"

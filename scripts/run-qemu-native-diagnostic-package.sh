@@ -230,7 +230,9 @@ if [[ -n "$observer" ]]; then
     if [[ -n "$panel_client" ]]; then
       [[ "$(grep -Fxc 'MELANIA_QEMU_DM_RETAINED_PANEL_HOST_BASELINE_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
          "$(grep -Fxc 'MELANIA_QEMU_DM_RETAINED_PANEL_HOST_RESTORED_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
-         "$(grep -Fxc 'MELANIA_QEMU_DM_RETAINED_PANEL_CLEANUP_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
+         "$(grep -Fxc 'MELANIA_QEMU_DM_RETAINED_PANEL_CLEANUP_PASS=true' "$report/serial.normalized.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_OUT_OF_SCOPE_NATIVE_USER_BUS_REFUSED=true' "$report/serial.normalized.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_RETAINED_PANEL_NATIVE_USER_BUS_VERIFIED=true' "$report/serial.normalized.log")" == 1 ]] ||
         die 'Missing installed panel baseline, restored pixels, or clean retirement'
     fi
   else

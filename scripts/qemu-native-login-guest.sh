@@ -166,6 +166,16 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     [[ "$refusal_code" == 78 && "$outside_observed" == 'MELANIA_NATIVE_LOGIN_OBSERVATION_REFUSED=true' ]] ||
       die inherited_native_login_outside_authenticated_scope
     printf '%s\n' 'MELANIA_QEMU_DM_OUT_OF_SCOPE_NATIVE_OBSERVATION_REFUSED=true'
+    if [[ -f "$payload/panel-opt-in" ]]; then
+      bus_refusal_code=0
+      outside_bus="$(/usr/bin/setpriv --reuid "$uid" --regid "$(id -g "$guest")" --clear-groups \
+        /usr/bin/env -i XDG_SESSION_ID="$old_id" XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+        "$native_command" --inspect-native-shell-bus 2>&1)" || bus_refusal_code=$?
+      [[ "$bus_refusal_code" == 78 && "$outside_bus" == 'MELANIA_NATIVE_USER_BUS_BOUND=false' ]] ||
+        die inherited_native_shell_bus_outside_authenticated_scope
+      printf '%s\n' 'MELANIA_QEMU_DM_OUT_OF_SCOPE_NATIVE_USER_BUS_REFUSED=true'
+    fi
     cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die cannot_query_graphical_scope
     log="$base/user/render.log"
     pending="$base/user/lock-pid"
@@ -222,6 +232,9 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       printf '%s\n' 'MELANIA_QEMU_DM_RETAINED_PANEL_BASE_READY=true'
       phase_expect P
       publish_root_observation "$old_id" start-retained-panel
+      await_graphical "$base/user/native.log" '^MELANIA_NATIVE_USER_BUS_BOUND=true$'
+      await_graphical "$base/user/native.log" '^MELANIA_QEMU_DM_RETAINED_PANEL_USER_BUS_PID_BOUND=true$'
+      printf '%s\n' 'MELANIA_QEMU_DM_RETAINED_PANEL_NATIVE_USER_BUS_VERIFIED=true'
       await_graphical "$base/user/panel.log" '^MELANIA_PANEL_STAGE=taskbar_presented ms=[0-9]+$'
       await_graphical "$log" '^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
       panel_height="$(awk '
