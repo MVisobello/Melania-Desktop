@@ -223,6 +223,7 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     # This installed lane must be driven by the registered USB keyboard.
     # No signal fallback is available; require the compositor's receipt.
     await_graphical "$log" '^MELANIA_NATIVE_QEMU_LIVE_LOCK_LOCAL_SHORTCUT=true$'
+    await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_SHORTCUT_MODIFIER_PAIR=true$'
     printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_LOCAL_SHORTCUT_OBSERVED=true'
     for marker in 'HOLD_VERIFIED=true' 'STATE_PUBLISHED=true' 'GRAPHICAL_FRONTS=true'; do
       await_graphical "$log" "^MELANIA_NATIVE_QEMU_LIVE_LOCK_${marker}$"
