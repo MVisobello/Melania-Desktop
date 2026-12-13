@@ -63,16 +63,16 @@ impl NativeSurfaceOutputs {
 /// Server-selected layer route, pinned to the live protocol object and
 /// display projection. Reusing the same numeric connector after hotplug
 /// does not make an old layer/configure eligible for another output.
-pub(crate) struct LayerOutputBinding {
+pub struct LayerOutputBinding {
     output:Output,
     projection:ScanoutProjection,
     revision:u64,
 }
 
 impl LayerOutputBinding {
-    pub(crate) fn connector(&self)->u32 {self.projection.native_head().id}
+    pub fn connector(&self)->u32 {self.projection.native_head().id}
 
-    pub(crate) fn place(&self,request:crate::layer_surface_layout::LayerRequest)
+    pub fn place(&self,request:crate::layer_surface_layout::LayerRequest)
         ->Result<(crate::retained_gpu_layout::GpuRect,Option<crate::retained_gpu_layout::GpuRect>),
             crate::layer_surface_layout::LayoutError> {
         use crate::layer_surface_layout::{LayoutError,place_on_output};
@@ -80,12 +80,60 @@ impl LayerOutputBinding {
         place_on_output(request,geometry)
     }
 
-    pub(crate) fn still_current(&self,membership:&NativeOutputMembership,
+    pub fn still_current(&self,membership:&NativeOutputMembership,
         live:&ScaledDesktopLayout)->bool {
         live.logical().revision()==self.revision &&
             membership.outputs.get(&self.connector())==Some(&self.output) &&
             live.projections().contains(&self.projection)
     }
+
+    /// Build the producer-side retained job from an actual, owned buffer.
+    /// The caller passes only committed buffer state and the last
+    /// acknowledged layer size (not a pending/rejected configure).
+    /// A completely hidden role returns None; retiring its last frame is
+    /// a distinct operation and must not emit a fake frame callback.
+    pub fn prepare_shm(&self,membership:&NativeOutputMembership,live:&ScaledDesktopLayout,
+        request:crate::layer_surface_layout::LayerRequest,geometry:CommittedLayerBuffer,
+        pixels:crate::owned_shm::OwnedClientPixels)
+        ->Result<Option<crate::continuous_kms_stream::DirectGpuUpdate>,&'static str>{
+        if !self.still_current(membership,live) {
+            return Err("retained layer configure targets an expired output");
+        }
+        let (rect,visible)=self.place(request).map_err(|_|"invalid retained layer placement")?;
+        let acknowledged=(rect.width,rect.height);
+        if geometry.acknowledged!=acknowledged || geometry.buffer_scale<1 ||
+            geometry.transform!=smithay::reexports::wayland_server::protocol::wl_output::Transform::Normal ||
+            geometry.cropped {
+            return Err("layer buffer does not match acknowledged configure");
+        }
+        let (width,height)=(i32::try_from(pixels.width).map_err(|_|"layer buffer width overflow")?,
+            i32::try_from(pixels.height).map_err(|_|"layer buffer height overflow")?);
+        let scale=geometry.buffer_scale;
+        if width<=0 || height<=0 || width%scale!=0 || height%scale!=0 {
+            return Err("layer buffer has invalid integral scale");
+        }
+        // Full image, no arbitrary source crop. GTK may use a fractional
+        // physical buffer and viewport destination, or an integer buffer scale.
+        let extent=(width/scale,height/scale);
+        let logical=geometry.viewport_destination.unwrap_or(extent);
+        if logical!=acknowledged || logical.0>extent.0 || logical.1>extent.1 {
+            return Err("layer buffer viewport does not match acknowledged size");
+        }
+        if visible.is_none(){return Ok(None);}
+        Ok(Some(crate::continuous_kms_stream::DirectGpuUpdate::ShmLayer{
+            pixels,rect,output:self.connector(),layer:request.layer,
+        }))
+    }
+}
+
+/// Projection-relevant state captured atomically with the source buffer.
+#[derive(Clone,Copy)]
+pub struct CommittedLayerBuffer {
+    pub acknowledged:(i32,i32),
+    pub buffer_scale:i32,
+    pub transform:smithay::reexports::wayland_server::protocol::wl_output::Transform,
+    pub cropped:bool,
+    pub viewport_destination:Option<(i32,i32)>,
 }
 
 /// A new layer may only use an actual output resource owned by this
@@ -119,7 +167,7 @@ impl NativeOutputMembership {
         self.outputs.get(&connector).cloned()
     }
 
-    pub(crate) fn bind_layer_output(&self,surface:&WlSurface,requested:Option<&WlOutput>,
+    pub fn bind_layer_output(&self,surface:&WlSurface,requested:Option<&WlOutput>,
         compositor_primary:Option<u32>,live:&ScaledDesktopLayout)->Result<LayerOutputBinding,&'static str>{
         if !surface.is_alive(){return Err("dead layer surface");}
         let (id,output)=if let Some(resource)=requested {
@@ -896,6 +944,49 @@ mod probe {
                                 width:0,height:52,margins:Insets::default(),exclusive_zone:52}).unwrap();
                             assert_eq!((rect.x,rect.y,rect.width,rect.height),(800,548,800,52));
                             assert_eq!(shown,Some(rect));
+
+                            // Exercise the real protocol routing object
+                            // through the producer and the existing retained
+                            // scene transaction, using explicitly synthetic
+                            // KMS receipts here, never a hardware claim.
+                            use crate::{continuous_kms_stream::DirectGpuUpdate,
+                                continuous_redraw::ContinuousRedraw,
+                                native_output_dispatch::{MultiOutputFlipReceipt,MultiOutputScanoutEpoch},
+                                native_shm_output_scene::PreparedShmOutputUpdate,
+                                owned_shm::{AlphaType,OwnedClientPixels},
+                                retained_gpu_layout::RecoverableLogicalScene};
+                            let pixels=||OwnedClientPixels{width:1200,height:78,
+                                alpha:AlphaType::Premultiplied,data:vec![0;1200*78*4]};
+                            let geometry=CommittedLayerBuffer{acknowledged:(800,52),buffer_scale:1,
+                                transform:smithay::reexports::wayland_server::protocol::wl_output::Transform::Normal,
+                                cropped:false,viewport_destination:Some((800,52))};
+                            let request=LayerRequest{layer:ShellLayer::Top,
+                                anchors:Anchors{bottom:true,left:true,right:true,top:false},
+                                width:0,height:52,margins:Insets::default(),exclusive_zone:52};
+                            let prepare=|g|binding.prepare_shm(&routing,&layout,request,g,pixels());
+                            assert!(prepare(CommittedLayerBuffer{acknowledged:(800,51),..geometry}).is_err());
+                            assert!(prepare(CommittedLayerBuffer{cropped:true,..geometry}).is_err());
+                            assert!(prepare(CommittedLayerBuffer{viewport_destination:None,..geometry}).is_err());
+                            let update=prepare(geometry).unwrap().unwrap();
+                            assert!(matches!(&update,DirectGpuUpdate::ShmLayer{output:2,..}));
+                            let mut clock=ContinuousRedraw::default();
+                            clock.set_seat_active(true);
+                            assert!(clock.scene_changed(8));
+                            let ticket=clock.next_frame().unwrap();
+                            let epoch=MultiOutputScanoutEpoch::allocate().unwrap();
+                            let mut scene=RecoverableLogicalScene::default();
+                            let mut pending=PreparedShmOutputUpdate::stage_direct(
+                                epoch,&layout,&scene,(ticket,3,update),None).unwrap();
+                            assert!(scene.get(3).is_none());
+                            let receipt=|id|MultiOutputFlipReceipt{
+                                connector:drm::control::from_u32(id).unwrap(),
+                                crtc:drm::control::from_u32(id+4).unwrap(),
+                                framebuffer:drm::control::from_u32(id+8).unwrap(),generation:8,vblank:1,
+                            };
+                            assert!(!pending.observe_verified(epoch,&receipt(1)));
+                            assert!(pending.observe_verified(epoch,&receipt(2)));
+                            pending.commit_direct(ticket,Some(epoch),&layout,&mut scene).unwrap();
+                            assert_eq!(scene.get(3).unwrap().rect,rect);
                             layer_binding=Some(binding);
                             old_layer_resource=Some(resource);
                         }
