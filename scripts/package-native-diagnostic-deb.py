@@ -15,7 +15,7 @@ NATIVE_PATH = "/usr/lib/melania-native-diagnostic/melania-native"
 LAUNCHER = """#!/bin/sh
 # Preserve the Rust binary's own QEMU, console and explicit opt-in gates.
 case "$#:$*" in
-  1:--capabilities|1:--inspect-native-login|1:--experimental-wayland-seat)
+  1:--capabilities|1:--inspect-native-login|1:--experimental-installed-seat|1:--experimental-wayland-seat)
     exec /usr/lib/melania-native-diagnostic/melania-native "$1"
     ;;
   *)
