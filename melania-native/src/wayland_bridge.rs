@@ -9104,7 +9104,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
     let live_lock_signal=Arc::new(AtomicBool::new(false));
     let mut live_lock_reply:Option<(melania_native::session_lock::QemuLockReviewReply,bool)>=None;
     let mut published_live_lock=None;
-    let mut qemu_prompt_seen=false;
+    let mut qemu_prompt_frame=None;
+    let mut qemu_prompt_pending=None;
     let graphical_mode=std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL");
     let qemu_graphical_auth=graphical_mode.as_deref()==Ok("AUTH_DISPOSABLE_QEMU");
     let qemu_graphical_hold=qemu_graphical_auth ||
@@ -10539,16 +10540,22 @@ pub fn run() -> Result<(),Box<dyn Error>> {
         }
         if let Some(locked)=newly_published_lock {
             let (reply,_)=live_lock_reply.take().ok_or("lost live lock exchange")?;
-            if qemu_graphical_hold {reply.request_qemu_prompt(&locked)?;}
+            if qemu_graphical_hold {
+                reply.request_qemu_prompt(&locked,false)?;
+                qemu_prompt_pending=Some(false);
+            }
             published_live_lock=Some((locked,reply));
             // No Wayland locker global or external authentication API.
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_STATE_PUBLISHED=true");
         }
-        if qemu_graphical_hold && !qemu_prompt_seen {
+        if let Some(rejected)=qemu_prompt_pending {
             if let Some((locked,reply))=published_live_lock.as_ref() {
                 if let Some(receipt)=reply.poll_qemu_prompt(locked,&state.lock_input,
-                    &state.native_presentation_guard,state.lifecycle.seat_active())? {
+                    &state.native_presentation_guard,state.lifecycle.seat_active(),rejected)? {
                     let frame=receipt.frame();
+                    if qemu_prompt_frame.is_some_and(|prior|frame<=prior) {
+                        return Err("graphical prompt repaint receipt is not fresh".into());
+                    }
                     let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
                     // Linux libinput input times and this boundary use CLOCK_MONOTONIC.
                     // SAFETY: stamp is a valid, writable timespec until the call returns.
@@ -10561,8 +10568,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                     state.qemu_prompt_keyboard=Some(receipt.arm_hold_keyboard(locked,&state.lock_input,
                         &state.native_presentation_guard,state.lifecycle.input_registry(),now_us)
                         .ok_or("graphical lock has no unique registered QEMU USB keyboard or live scope")?);
-                    qemu_prompt_seen=true;
-                    println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME={frame}");
+                    qemu_prompt_frame=Some(frame);
+                    qemu_prompt_pending=None;
+                    if rejected {
+                        println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_REJECTED_BRIDGE_FRAME={frame}");
+                    } else {
+                        println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_BRIDGE_FRAME={frame}");
+                    }
                 }
             }
         }
@@ -10570,7 +10582,8 @@ pub fn run() -> Result<(),Box<dyn Error>> {
             !keyboard.reconcile(&state.lock_input,&state.native_presentation_guard,state.lifecycle.input_registry())){
             state.qemu_prompt_keyboard=None;
         }
-        if qemu_graphical_auth && qemu_prompt_seen && !live_auth_restored &&
+        if qemu_graphical_auth && qemu_prompt_frame.is_some() && qemu_prompt_pending.is_none() &&
+           !live_auth_restored &&
            state.lock_input.phase()==melania_native::session_lock::LockPhase::Locked &&
            state.qemu_prompt_keyboard.is_none() {
             state.qemu_prompt_submission=None;
@@ -10623,10 +10636,13 @@ pub fn run() -> Result<(),Box<dyn Error>> {
                 QemuLockAuthentication::Denied if !live_auth_denied=>{
                     live_auth_denied=true;
                     if qemu_graphical_auth {
-                        let retried=state.qemu_prompt_keyboard.as_mut().is_some_and(|keyboard|
-                            keyboard.retry_after_denial(&state.lock_input,
-                                &state.native_presentation_guard,state.lifecycle.input_registry()));
-                        if !retried {return Err("graphical rejection did not reopen the same protected entry".into());}
+                        if state.qemu_prompt_keyboard.take().is_none() || qemu_prompt_pending.is_some() {
+                            return Err("graphical denial lost its protected entry".into());
+                        }
+                        // A retry can only start after the renderer has
+                        // presented a new protected frame on both heads.
+                        reply.request_qemu_prompt(locked,true)?;
+                        qemu_prompt_pending=Some(true);
                     } else {
                         live_denied_key_floor=Some(state.blocked_keys);
                     }

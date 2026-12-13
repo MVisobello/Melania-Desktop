@@ -2429,23 +2429,12 @@ fn run_active_multi_shm(
                     // authentication or ordinary paint. Only a separate,
                     // typed authenticated restore request can end the hold.
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true");
-                    let opaque=if graphical_lock_probe {
-                        use std::sync::mpsc::RecvTimeoutError;
-                        let deadline=Instant::now()+Duration::from_secs(3);
-                        let permit=loop {
-                            guard()?;
-                            let (epoch,fronts)=flips.checked_current_fronts()?;
-                            if epoch!=protected_epoch || fronts!=opaque {
-                                return Err("black protection changed before the prompt repaint".into());
-                            }
-                            let remaining=deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {return Err("protected prompt permit expired".into());}
-                            match graphical.recv_timeout(remaining.min(Duration::from_millis(100))) {
-                                Ok(permit)=>break permit,
-                                Err(RecvTimeoutError::Timeout)=>{},
-                                Err(RecvTimeoutError::Disconnected)=>return Err("protected prompt permit lost".into()),
-                            }
-                        };
+                    type PromptDraw<'a>=dyn for<'p> FnMut(&mut Option<GlesRenderer>,RenderPass<'p>,
+                        ScanoutProjection,framebuffer::Handle)->Result<(),String>+'a;
+                    let paint_prompt=|flips:&mut NativeMultiOutputFlips<'_,_>,renderer:&mut Option<GlesRenderer>,
+                                      previous:&[(u32,u32,u32)],permit:crate::session_lock::QemuPromptPermit,
+                                      draw:&mut PromptDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
+                                      ->Result<Vec<(u32,u32,u32)>,Box<dyn Error>>{
                         if permit.lease!=mode_lane.0 || permit.topology!=protected_epoch.generation() {
                             return Err("protected prompt permit belongs to a different display scope".into());
                         }
@@ -2476,15 +2465,16 @@ fn run_active_multi_shm(
                                 }
                                 let size=(1280,800);
                                 let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
-                                let plan=PromptPaint::new(size,normal,1_000,PromptLanguage::Italian,PromptState::Ready)
+                                let plan=PromptPaint::new(size,normal,1_000,PromptLanguage::Italian,
+                                    if permit.rejected {PromptState::Rejected} else {PromptState::Ready})
                                     .ok_or("protected prompt has no supported upright layout")?;
                                 // The first black paint already registered both
                                 // ownership-safe rollback records. Do not expose
                                 // a scene to either path.
-                                draw(&mut renderer,RenderPass::ProtectedPrompt(&plan),out,fb)?;
+                                draw(renderer,RenderPass::ProtectedPrompt(&plan),out,fb)?;
                                 painted_primary=true;
                             } else {
-                                draw(&mut renderer,RenderPass::ProtectedOpaque,out,fb)?;
+                                draw(renderer,RenderPass::ProtectedOpaque,out,fb)?;
                             }
                             let route=topology.active.iter().find(|r|u32::from(r.connector)==head.id)
                                 .ok_or("protected prompt frame lost output route")?;
@@ -2501,31 +2491,71 @@ fn run_active_multi_shm(
                         }
                         let receipts=proof.finish()?;
                         let (epoch,fronts)=flips.checked_current_fronts()?;
-                        if epoch!=protected_epoch || fronts.iter().any(|front|opaque.contains(front)) {
+                        if epoch!=protected_epoch || fronts.iter().any(|front|previous.contains(front)) {
                             return Err("protected prompt did not present fresh frames on both original heads".into());
                         }
                         crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
                         guard()?;
                         prompt_presented.try_send(crate::session_lock::QemuPromptPresented{
-                            lease:mode_lane.0,topology:epoch,frame:prompt_generation,primary,
+                            lease:mode_lane.0,topology:epoch,frame:prompt_generation,primary,rejected:permit.rejected,
                             outputs:fronts.iter().map(|(connector,_,_)|*connector).collect(),
                         }).map_err(|_|"protected prompt bridge abandoned the display receipt")?;
-                        println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_FRONTS=true");
-                        fronts
+                        if permit.rejected {
+                            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_REJECTED_FRONTS=true");
+                        } else {
+                            println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL_FRONTS=true");
+                        }
+                        Ok(fronts)
+                    };
+                    let mut opaque=if graphical_lock_probe {
+                        use std::sync::mpsc::RecvTimeoutError;
+                        let deadline=Instant::now()+Duration::from_secs(3);
+                        let permit=loop {
+                            guard()?;
+                            let (epoch,fronts)=flips.checked_current_fronts()?;
+                            if epoch!=protected_epoch || fronts!=opaque {
+                                return Err("black protection changed before the prompt repaint".into());
+                            }
+                            let remaining=deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {return Err("protected prompt permit expired".into());}
+                            match graphical.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                                Ok(permit)=>break permit,
+                                Err(RecvTimeoutError::Timeout)=>{},
+                                Err(RecvTimeoutError::Disconnected)=>return Err("protected prompt permit lost".into()),
+                            }
+                        };
+                        if permit.rejected {return Err("initial lock prompt must not be a rejection".into());}
+                        paint_prompt(&mut flips,&mut renderer,&opaque,permit,&mut draw,&mut guard)?
                     } else {opaque};
                     use std::io::Read;
                     let mut byte=[0u8;1];
                     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+                    let mut rejected_painted=false;
                     let resumed=loop {
                         guard()?;
                         let (current_epoch,current_fronts)=flips.checked_current_fronts()?;
                         if current_epoch!=protected_epoch || current_fronts!=opaque {
                             return Err("protected hold lost its verified opaque fronts".into());
                         }
+                        if graphical_lock_auth {
+                            match graphical.try_recv() {
+                                Ok(permit) if permit.rejected && !rejected_painted=>{
+                                    opaque=paint_prompt(&mut flips,&mut renderer,&opaque,permit,&mut draw,&mut guard)?;
+                                    rejected_painted=true;
+                                },
+                                Ok(_)=>return Err("unexpected protected prompt update".into()),
+                                Err(std::sync::mpsc::TryRecvError::Empty)=>{},
+                                Err(std::sync::mpsc::TryRecvError::Disconnected)=>
+                                    return Err("protected prompt update channel lost".into()),
+                            }
+                        }
                         match restore.try_recv() {
                             Ok(request)=>{
                                 if graphical_lock_probe && !graphical_lock_auth {
                                     return Err("graphical hold diagnostic cannot accept a desktop restore".into());
+                                }
+                                if graphical_lock_auth && !rejected_painted {
+                                    return Err("graphical fixture restore preceded its protected rejection".into());
                                 }
                                 let crate::session_lock::QemuDesktopRestoreRequest{
                                     intent,verified,publication,

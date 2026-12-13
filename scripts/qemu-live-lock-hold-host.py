@@ -104,12 +104,13 @@ def type_credential(qmp, secret):
         raise RuntimeError("private QMP password delivery failed") from None
 
 
-def verify_graphical_primary(size, pixels):
+def verify_graphical_primary(size, pixels, rejected=False):
     """Independent host mask for the upright 1280x800 / 100% fixture."""
     if size != (1280, 800):
         raise RuntimeError("graphical hold has wrong primary extent")
-    panel, field, blue, white = (bytes(x) for x in
-        ((24, 31, 44), (10, 15, 24), (138, 187, 255), (249, 250, 252)))
+    panel, field, accent, white = (bytes(x) for x in
+        ((24, 31, 44), (10, 15, 24),
+         (255, 164, 164) if rejected else (138, 187, 255), (249, 250, 252)))
     ink = [0, 0, 0]
     for y in range(800):
         row = pixels[(y * 1280) * 3:((y + 1) * 1280) * 3]
@@ -122,7 +123,7 @@ def verify_graphical_primary(size, pixels):
         for x in range(494, 786):
             rgb = row[x * 3:x * 3 + 3]
             if 518 <= x < 762 and 386 <= y < 422:
-                base = field if 520 <= x < 760 and 388 <= y < 420 else blue
+                base = field if 520 <= x < 760 and 388 <= y < 420 else accent
             else:
                 base = panel
             if rgb == base:
@@ -131,7 +132,7 @@ def verify_graphical_primary(size, pixels):
                 ink[0] += 1
             elif rgb == white and 530 <= x < 626 and 398 <= y < 412:
                 ink[1] += 1
-            elif rgb == blue and 518 <= x < 746 and 434 <= y < 448:
+            elif rgb == accent and 518 <= x < 746 and 434 <= y < 448:
                 ink[2] += 1
             else:
                 raise RuntimeError(f"unexpected graphical pixel at {x},{y}")
@@ -196,7 +197,7 @@ def main():
                 if size != before[head][0]:
                     raise RuntimeError("rejected credential changed display extent")
                 if graphical and head == 0:
-                    verify_graphical_primary(size, pixels)
+                    verify_graphical_primary(size, pixels, rejected=True)
                 elif any(pixels):
                     raise RuntimeError(f"rejected credential exposed head {head}")
             select_original_b(args.qmp, point)

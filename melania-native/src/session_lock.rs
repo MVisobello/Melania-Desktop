@@ -171,6 +171,7 @@ pub struct QemuLockReviewReply {
 pub(crate) struct QemuPromptPermit {
     pub(crate) lease: PresentationToken,
     pub(crate) topology: NonZeroU64,
+    pub(crate) rejected: bool,
 }
 
 /// Renderer-to-bridge evidence. This identifies a presented prompt;
@@ -179,6 +180,7 @@ pub struct QemuPromptPresented {
     pub(crate) lease: PresentationToken,
     pub(crate) topology: MultiOutputScanoutEpoch,
     pub(crate) frame: NonZeroU64,
+    pub(crate) rejected: bool,
     pub(crate) primary: u32,
     pub(crate) outputs: Vec<u32>,
 }
@@ -348,8 +350,8 @@ impl QemuLockReviewRequest {
 impl QemuLockReviewReply {
     /// The bridge can request a test repaint only from the actual
     /// published lock. This does not change seat, input, or auth state.
-    pub fn request_qemu_prompt(&self, locked:&QemuLockedSession)->Result<(),&'static str>{
-        self.graphical.try_send(QemuPromptPermit{lease:locked.lease,topology:locked.scope.topology})
+    pub fn request_qemu_prompt(&self, locked:&QemuLockedSession,rejected:bool)->Result<(),&'static str>{
+        self.graphical.try_send(QemuPromptPermit{lease:locked.lease,topology:locked.scope.topology,rejected})
             .map_err(|_|"graphical diagnostic renderer abandoned the protected repaint")
     }
 
@@ -357,7 +359,7 @@ impl QemuLockReviewReply {
     /// active local lock. No input or authentication authority is granted.
     pub fn poll_qemu_prompt(
         &self,locked:&QemuLockedSession,lock:&SessionLock,
-        presentation:&NativePresentationGuard,seat_active:bool,
+        presentation:&NativePresentationGuard,seat_active:bool,rejected:bool,
     )->Result<Option<QemuPromptPresented>,&'static str>{
         use std::sync::mpsc::TryRecvError;
         let receipt=match self.prompt_presented.try_recv(){
@@ -368,7 +370,7 @@ impl QemuLockReviewReply {
         if !presentation.accepts(locked.lease,seat_active) ||
             !lock.current_auth_target(locked.scope,&locked.outputs) ||
             receipt.lease!=locked.lease || receipt.topology.generation()!=locked.scope.topology ||
-            !receipt.outputs.contains(&receipt.primary) || receipt.outputs.len()!=locked.outputs.len() ||
+            receipt.rejected!=rejected || !receipt.outputs.contains(&receipt.primary) || receipt.outputs.len()!=locked.outputs.len() ||
             !locked.outputs.iter().all(|id|receipt.outputs.iter().filter(|other|*other==id).count()==1) {
             return Err("protected prompt receipt did not match the live lock scope");
         }
