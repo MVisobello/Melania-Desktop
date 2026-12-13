@@ -909,8 +909,6 @@ impl BridgeState {
                 self.multi_scene.note_external_gpu_frame();
                 self.note_scene_change();
             }
-            // No pending GPU work means idle, not a CPU fallback frame.
-            if self.direct_gpu_pending.is_none() {return Ok(());}
         }
         if self.direct_gpu_pending.is_none() {
             if let Some(panel)=self.retained_panel_probe.as_mut() {
@@ -923,6 +921,13 @@ impl BridgeState {
                     }
                 }
             }
+        }
+        // A retained shell update is GPU work even when no application
+        // submitted a buffer this cycle. Only declare the direct renderer
+        // idle after all of its producers have had a chance to stage work.
+        if self.persistent_kms_mode && self.direct_gpu_sender.is_some() &&
+            self.direct_gpu_pending.is_none() {
+            return Ok(());
         }
         let Some(planned)=self.continuous_redraw.next_frame() else {return Ok(());};
         let generation=if self.dynamic_window_mode {
