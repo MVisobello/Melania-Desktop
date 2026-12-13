@@ -1459,8 +1459,8 @@ fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
             return Err("installed compositor login does not own this seat and active VT".into());
         }
         let current=login.clone();
-        let shell_start=env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref()
-            ==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU");
+        let shell_start=matches!(env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref(),
+            Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU"|"INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU"));
         bounded_login_query(move ||futures_lite::future::block_on(async {
             current.check_current().await.ok()?;
             if shell_start {

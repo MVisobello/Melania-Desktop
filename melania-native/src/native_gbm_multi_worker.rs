@@ -1755,12 +1755,17 @@ fn run_active_multi_shm(
         Ok("YES_DISPOSABLE_QEMU") if proof_pixels=>true,
         _=>return Err("black boot requires the isolated two-output pixel oracle".into()),
     };
+    let retained_shell_probe=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL");
+    let empty_shell_lock=retained_shell_probe.as_deref()==Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU");
     let graphical_mode=std::env::var("MELANIA_NATIVE_QEMU_LIVE_LOCK_GRAPHICAL");
     let graphical_lock_auth=graphical_mode.as_deref()==Ok("AUTH_DISPOSABLE_QEMU");
     let graphical_lock_probe=match graphical_mode.as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
-        Ok("YES_DISPOSABLE_QEMU" | "AUTH_DISPOSABLE_QEMU") if proof_pixels && live_lock.is_some() && !black_boot_probe
-            && std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS").is_none()=>true,
+        Ok("YES_DISPOSABLE_QEMU" | "AUTH_DISPOSABLE_QEMU")
+            if live_lock.is_some() && !black_boot_probe
+                && std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS").is_none()
+                && ((!empty_shell_lock && proof_pixels)
+                    || (empty_shell_lock && !proof_pixels && graphical_lock_auth))=>true,
         _=>return Err("graphical lock requires the isolated keyboard-only QEMU fixture".into()),
     };
     let x11_identity=match std::env::var("MELANIA_NATIVE_QEMU_X11_SLEEP_IDENTITY").as_deref() {
@@ -2321,11 +2326,10 @@ fn run_active_multi_shm(
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
         let mut live_lock_completed=false;
-        let panel_lock=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref()
-            ==Ok("INSTALLED_LOCK_DISPOSABLE_QEMU");
-        let primary_panel_connector=if panel_lock {
-            if live_lock.is_none() || !proof_pixels {
-                return Err("retained panel lock worker requires its protected channel and original app oracle".into());
+        let panel_lock=retained_shell_probe.as_deref()==Ok("INSTALLED_LOCK_DISPOSABLE_QEMU");
+        let primary_panel_connector=if panel_lock || empty_shell_lock {
+            if live_lock.is_none() || (panel_lock && !proof_pixels) || (empty_shell_lock && proof_pixels) {
+                return Err("retained shell lock worker needs its protected channel and exact cohort".into());
             }
             Some(topology.active.iter().find_map(|route|{
                 let c=card.get_connector(route.connector,false).ok()?;
@@ -2338,10 +2342,11 @@ fn run_active_multi_shm(
                 scene.windows().iter().all(|role|role.visible);
             let lock_eligible=if let Some(connector)=primary_panel_connector {
                 use crate::retained_gpu_layout::NativeSceneBand;
-                prior.is_some() && scene.windows().len()==3 &&
-                    [1,2].into_iter().all(|id|scene.get(id).is_some_and(|role|
-                        role.visible && role.band()==NativeSceneBand::Toplevel && role.layer_output().is_none())) &&
-                    scene.get(3).is_some_and(|role|
+                let panel_slot=if empty_shell_lock {1} else {3};
+                prior.is_some() && scene.windows().len()==(if empty_shell_lock {1} else {3}) &&
+                    (empty_shell_lock || [1,2].into_iter().all(|id|scene.get(id).is_some_and(|role|
+                        role.visible && role.band()==NativeSceneBand::Toplevel && role.layer_output().is_none()))) &&
+                    scene.get(panel_slot).is_some_and(|role|
                         role.visible && role.band()==NativeSceneBand::Top && role.layer_output()==Some(connector))
             } else {eligible};
             let event=read_frame_event(&mut stream,&gpu,prior,|| {

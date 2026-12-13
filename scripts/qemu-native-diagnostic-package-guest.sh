@@ -85,7 +85,8 @@ if [[ -e "$payload/panel-opt-in" || -e "$payload/melania-panel" ||
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
      "$(cat "$payload/login-workload")" == graphical-lock &&
      ( "$(cat "$payload/panel-opt-in")" == INSTALLED_LOCK_DISPOSABLE_QEMU ||
-       "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ) &&
+       "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ||
+       "$(cat "$payload/panel-opt-in")" == INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU ) &&
      -x "$payload/melania-panel" && -f "$payload/libgtk4-layer-shell.so.0" ]] ||
     fail invalid_installed_panel_payload
   for component in panel-opt-in melania-panel libgtk4-layer-shell.so.0; do
