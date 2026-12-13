@@ -2321,9 +2321,29 @@ fn run_active_multi_shm(
         let mut prior=None;
         let mut presenter=NativeShmMultiPresenter::default();
         let mut live_lock_completed=false;
+        let panel_lock=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref()
+            ==Ok("INSTALLED_LOCK_DISPOSABLE_QEMU");
+        let primary_panel_connector=if panel_lock {
+            if live_lock.is_none() || !proof_pixels {
+                return Err("retained panel lock worker requires its protected channel and original app oracle".into());
+            }
+            Some(topology.active.iter().find_map(|route|{
+                let c=card.get_connector(route.connector,false).ok()?;
+                (c.interface()==connector::Interface::Virtual && c.interface_id()==1)
+                    .then_some(u32::from(route.connector))
+            }).ok_or("retained panel lock worker has no primary fixture connector")?)
+        } else {None};
         loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
+            let lock_eligible=if let Some(connector)=primary_panel_connector {
+                use crate::retained_gpu_layout::NativeSceneBand;
+                prior.is_some() && scene.windows().len()==3 &&
+                    [1,2].into_iter().all(|id|scene.get(id).is_some_and(|role|
+                        role.visible && role.band()==NativeSceneBand::Toplevel && role.layer_output().is_none())) &&
+                    scene.get(3).is_some_and(|role|
+                        role.visible && role.band()==NativeSceneBand::Top && role.layer_output()==Some(connector))
+            } else {eligible};
             let event=read_frame_event(&mut stream,&gpu,prior,|| {
                 guard().map_err(io::Error::other)?;
                 if !flips.verify_quiescent_topology().map_err(io::Error::other)? {
@@ -2352,7 +2372,7 @@ fn run_active_multi_shm(
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
                 ReadEvent::Control(LiveBoundary::Protect(request))=>{
                     let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified,restore,graphical,prompt_presented}=request;
-                    if !eligible || !intent.matches_worker_lease(mode_lane.0) {
+                    if !lock_eligible || !intent.matches_worker_lease(mode_lane.0) {
                         return Err("live lock hold requires a confirmed desktop and its existing lease".into());
                     }
                     guard()?;

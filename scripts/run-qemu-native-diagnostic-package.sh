@@ -61,6 +61,16 @@ if [[ -n "$lock_support" ]]; then
      "$(dpkg-deb -f "$lock_support" Architecture)" == amd64 &&
      "$(dpkg-deb -f "$lock_support" Version)" == "$deb_version" ]] || die 'Wrong lock support package'
 fi
+panel_client="${MELANIA_QEMU_INSTALLED_RETAINED_PANEL_CLIENT:-}"
+panel_layer_lib="${MELANIA_QEMU_INSTALLED_RETAINED_PANEL_LAYER_LIB:-}"
+if [[ -n "$panel_client" || -n "$panel_layer_lib" ]]; then
+  [[ "$login_load" == graphical-lock && -n "$panel_client" && -n "$panel_layer_lib" ]] ||
+    die 'Retained panel payload is only valid for installed graphical lock'
+  panel_client="$(realpath -e "$panel_client")"
+  panel_layer_lib="$(realpath -e "$panel_layer_lib")"
+  [[ -f "$panel_client" && -x "$panel_client" && -f "$panel_layer_lib" ]] ||
+    die 'Missing exact built GTK panel or layer library'
+fi
 lock_client="${MELANIA_QEMU_INSTALLED_GRAPHICAL_CLIENT:-}"
 if [[ "$login_load" == graphical-lock ]]; then
   [[ -n "$lock_client" ]] || die 'Missing original graphical witness client'
@@ -138,6 +148,12 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     install -m 0444 "$root/scripts/qemu-native-installed-lock-session.sh" payload/login-lock-session.sh
     install -m 0555 "$lock_client" payload/lock-client
     files+=(login-workload login-lock-session.sh lock-client)
+    if [[ -n "$panel_client" ]]; then
+      printf '%s\n' INSTALLED_LOCK_DISPOSABLE_QEMU > payload/panel-opt-in
+      install -m 0555 "$panel_client" payload/melania-panel
+      install -m 0444 "$panel_layer_lib" payload/libgtk4-layer-shell.so.0
+      files+=(panel-opt-in melania-panel libgtk4-layer-shell.so.0)
+    fi
   fi
 fi
 (cd payload && sha256sum "${files[@]}" > SHA256SUMS)
@@ -185,9 +201,11 @@ if [[ "$login_load" == graphical-lock ]]; then
     -device virtio-serial-pci,id=lockbus
     -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
     -device virtserialport,bus=lockbus.0,chardev=lockphase,name=org.melania.lock-hold)
+  panel_observer=()
+  if [[ -n "$panel_client" ]]; then panel_observer+=(--installed-retained-panel); fi
   python3 "$root/scripts/qemu-live-lock-hold-host.py" --serial "$report/serial.log" \
     --qmp "$work/melania-qmp.sock" --phase "$work/lock-phase.sock" --report "$report" \
-    --timeout 1170 --installed-graphical-auth > "$report/qmp-installed-lock.log" 2>&1 &
+    --timeout 1170 --installed-graphical-auth "${panel_observer[@]}" > "$report/qmp-installed-lock.log" 2>&1 &
   observer=$!
 fi
 "${watchdog[@]}" qemu-system-x86_64 \
@@ -209,6 +227,12 @@ if [[ -n "$observer" ]]; then
     [[ "$(grep -Fxc 'MELANIA_QEMU_LIVE_LOCK_HOST_CAPTURES_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_LIVE_LOCK_HOST_REAL_KEYS_PASS=true' "$report/qmp-installed-lock.log")" == 1 ]] ||
       die 'Missing host keyboard and both-head graphical proof'
+    if [[ -n "$panel_client" ]]; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_DM_RETAINED_PANEL_HOST_BASELINE_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_RETAINED_PANEL_HOST_RESTORED_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_RETAINED_PANEL_CLEANUP_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
+        die 'Missing installed panel baseline, restored pixels, or clean retirement'
+    fi
   else
     die 'Installed guest did not complete its graphical lock test'
   fi

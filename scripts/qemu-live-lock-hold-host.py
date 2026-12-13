@@ -62,6 +62,24 @@ def dump(qmp, path, head):
     return dimensions, pixels
 
 
+def verify_retained_panel_baseline(base, shown, panel_height):
+    """Prove the installed lock baseline actually includes the retained panel."""
+    if len(base) != 2 or len(shown) != 2 or base[1] != shown[1]:
+        raise RuntimeError("retained panel changed the secondary desktop baseline")
+    (width, height), orig = base[0]
+    if (width, height) != (1280, 800) or shown[0][0] != (width, height):
+        raise RuntimeError("retained panel changed the primary desktop extent")
+    if not 40 <= panel_height <= 80:
+        raise RuntimeError("retained panel extent is not the acknowledged taskbar band")
+    pixels = shown[0][1]
+    cutoff = (height - panel_height) * width * 3
+    if orig[:cutoff] != pixels[:cutoff]:
+        raise RuntimeError("retained panel painted outside the acknowledged taskbar band")
+    if sum(orig[i:i + 3] != pixels[i:i + 3]
+           for i in range(cutoff, len(orig), 3)) <= 2000:
+        raise RuntimeError("retained panel not visible in installed lock baseline")
+
+
 def original_b_tablet_point(heads):
     """Choose an interior point from B's known frame-12 SHM color."""
     (left_width, left_height), _ = heads[0]
@@ -166,7 +184,11 @@ def main():
     mode.add_argument("--graphical-auth", type=Path)
     mode.add_argument("--installed-graphical-auth", action="store_true",
                       help="Use the disposable installed guest's private phase socket")
+    parser.add_argument("--installed-retained-panel", action="store_true",
+                        help="Require a real GTK panel in the installed PAM lock baseline")
     args = parser.parse_args()
+    if args.installed_retained_panel and not args.installed_graphical_auth:
+        parser.error("--installed-retained-panel requires --installed-graphical-auth")
     graphical_auth = args.graphical_auth is not None or args.installed_graphical_auth
     auth = args.authenticate or graphical_auth
     graphical = args.graphical or graphical_auth
@@ -180,8 +202,24 @@ def main():
         # Establish the host end while the VM boots. Do not mix late
         # virtio-serial port negotiation with the first B/L phase byte.
         connect_phase(phase, args.phase, deadline)
+        panel_baseline = None
+        if args.installed_retained_panel:
+            # Snapshot both original windows before releasing the guest to
+            # start the real GTK client. Keep these separate from "before
+            # lock", which must include the on-screen panel.
+            wait_marker(args.serial, "MELANIA_QEMU_DM_RETAINED_PANEL_BASE_READY=true", deadline)
+            panel_baseline = [dump(args.qmp, args.report / f"installed-panel-base-{head}.ppm", head)
+                              for head in range(2)]
+            phase.sendall(b"P")
         wait_marker(args.serial, "MELANIA_QEMU_LIVE_LOCK_DESKTOP_READY=true", deadline)
         before = [dump(args.qmp, args.report / f"live-lock-before-{head}.ppm", head) for head in range(2)]
+        if panel_baseline is not None:
+            heights = re.findall(r"^MELANIA_QEMU_DM_RETAINED_PANEL_HEIGHT=([0-9]{2})$",
+                                 args.serial.read_text(errors="replace").replace("\r", ""), re.M)
+            if len(heights) != 1:
+                raise RuntimeError("missing or ambiguous installed panel presentation receipt")
+            verify_retained_panel_baseline(panel_baseline, before, int(heights[0]))
+            print("MELANIA_QEMU_DM_RETAINED_PANEL_HOST_BASELINE_PASS=true", flush=True)
         if not all(any(pixels) for _, pixels in before) or before[0] == before[1]:
             raise RuntimeError("desktop did not have two distinct, visible heads")
         if auth:
@@ -251,7 +289,9 @@ def main():
             for head in range(2):
                 restored = dump(args.qmp, args.report / f"live-lock-restored-{head}.ppm", head)
                 if restored != before[head]:
-                    raise RuntimeError(f"head {head} did not restore its original application pixels")
+                    raise RuntimeError(f"head {head} did not restore its original desktop pixels")
+            if panel_baseline is not None:
+                print("MELANIA_QEMU_DM_RETAINED_PANEL_HOST_RESTORED_PASS=true", flush=True)
             phase.sendall(b"K")
             select_original_b(args.qmp, point)
             # Different guest devices can dispatch in either order. Wait
