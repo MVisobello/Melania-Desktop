@@ -79,6 +79,13 @@ fi
 if [[ "$shell_startup" != no && ( "$login_load" != graphical-lock || -z "$panel_client" ) ]]; then
   die 'Installed shell startup requires its exact panel payload and display-manager fixture'
 fi
+desktop_client="${MELANIA_QEMU_INSTALLED_DESKTOP_CLIENT:-}"
+if [[ -n "$desktop_client" ]]; then
+  [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]] ||
+    die 'Desktop payload requires isolated installed shell startup'
+  desktop_client="$(realpath -e "$desktop_client")"
+  [[ -f "$desktop_client" && -x "$desktop_client" ]] || die 'Missing built GTK desktop'
+fi
 lock_client="${MELANIA_QEMU_INSTALLED_GRAPHICAL_CLIENT:-}"
 if [[ "$login_load" == graphical-lock ]]; then
   [[ -n "$lock_client" ]] || die 'Missing original graphical witness client'
@@ -165,6 +172,12 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
       install -m 0555 "$panel_client" payload/melania-panel
       install -m 0444 "$panel_layer_lib" payload/libgtk4-layer-shell.so.0
       files+=(panel-opt-in melania-panel libgtk4-layer-shell.so.0)
+      if [[ -n "$desktop_client" ]]; then
+        printf '%s\n' YES_DISPOSABLE_QEMU > payload/desktop-opt-in
+        install -m 0555 "$desktop_client" payload/melania-desktop-surface
+        install -m 0444 "$root/melania-desktop-surface/assets/wallpaper.png" payload/wallpaper.png
+        files+=(desktop-opt-in melania-desktop-surface wallpaper.png)
+      fi
     fi
   fi
 fi
@@ -217,7 +230,11 @@ if [[ "$login_load" == graphical-lock ]]; then
     -device virtserialport,bus=lockbus.0,chardev=lockphase,name=org.melania.lock-hold)
   panel_observer=()
   if [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]]; then
-    panel_observer+=(--installed-shell-startup)
+    if [[ -n "$desktop_client" ]]; then
+      panel_observer+=(--installed-desktop-startup)
+    else
+      panel_observer+=(--installed-shell-startup)
+    fi
   elif [[ "$shell_startup" == AUTH_DISPOSABLE_QEMU ]]; then
     panel_observer+=(--installed-empty-shell-lock)
   elif [[ -n "$panel_client" ]]; then
@@ -246,10 +263,19 @@ if [[ -n "$observer" ]]; then
       die 'Installed guest did not complete native shell startup'
     wait "$observer" || die 'Native shell first-frame host observer failed'
     observer=
+    if [[ -n "$desktop_client" ]]; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_DESKTOP_HOST_PIXELS_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_DESKTOP_CHILD_RETIRED=true' "$report/serial.normalized.log")" == 1 ]] ||
+        die 'Missing wallpaper host evidence or desktop-child retirement'
+    else
     [[ "$(grep -Ec '^MELANIA_QEMU_DM_NATIVE_SHELL_HOST_FIRST_PIXELS_PASS=true changed=[1-9][0-9]*$' "$report/qmp-installed-lock.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
        "$(grep -Fxc 'MELANIA_QEMU_DM_OUT_OF_SCOPE_NATIVE_USER_BUS_REFUSED=true' "$report/serial.normalized.log")" == 1 ]] ||
       die 'Missing host first-frame, retirement, or out-of-scope D-Bus refusal'
+    fi
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+       "$(grep -Fxc 'MELANIA_QEMU_DM_OUT_OF_SCOPE_NATIVE_USER_BUS_REFUSED=true' "$report/serial.normalized.log")" == 1 ]] ||
+      die 'Missing shell retirement or out-of-scope D-Bus refusal'
   elif [[ "$shell_startup" == AUTH_DISPOSABLE_QEMU ]]; then
     grep -Fqx 'MELANIA_QEMU_DM_NATIVE_EMPTY_SHELL_LOCK_SESSION_PASS=true' "$report/serial.normalized.log" ||
       die 'Installed guest did not complete empty-desktop graphical lock'
