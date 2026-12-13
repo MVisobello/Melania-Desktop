@@ -5,7 +5,7 @@ use crate::{
     native_output_dispatch::{MultiOutputFlipReceipt,MultiOutputScanoutEpoch,MultiOutputSceneBarrier},
     output_scale::{ScaledDesktopLayout,ScanoutProjection},
     owned_shm::OwnedClientPixels,
-    retained_gpu_layout::{GpuRect,RecoverableLogicalScene},
+    retained_gpu_layout::{GpuRect,NativeSceneBand,RecoverableLogicalScene},
 };
 use std::collections::BTreeSet;
 
@@ -27,6 +27,7 @@ pub struct PreparedShmOutputUpdate {
 /// evidence with which to complete an existing frame ticket.
 pub enum ShmOutputAction {
     Upsert {rect:GpuRect,pixels:OwnedClientPixels},
+    LayerUpsert {rect:GpuRect,pixels:OwnedClientPixels,output:u32,layer:crate::layer_surface_layout::ShellLayer},
     Resize {rect:GpuRect,pixels:OwnedClientPixels},
     Move {x:i32,y:i32},
     Visibility {visible:bool},
@@ -62,6 +63,7 @@ impl PreparedShmOutputUpdate {
                 ShmOutputAction::Upsert{rect,pixels:source.into_owned_pixels()}
             }
             ShmLogical{source,rect}=>ShmOutputAction::Upsert{rect,pixels:source.into_owned_pixels()},
+            ShmLayer{pixels,rect,output,layer}=>ShmOutputAction::LayerUpsert{rect,pixels,output,layer},
             ShmResize{source,rect}=>ShmOutputAction::Resize{rect,pixels:source.into_owned_pixels()},
             Move{x,y}=>ShmOutputAction::Move{x,y},
             Visibility{visible}=>ShmOutputAction::Visibility{visible},
@@ -81,8 +83,21 @@ impl PreparedShmOutputUpdate {
     )->Result<Self,String> {
         let mut candidate=scene.clone();
         let original=scene.get(role);
+        let mut layer_output=None;
         match action {
             ShmOutputAction::Upsert{rect,pixels}=>candidate.upsert(role,rect,pixels)?,
+            ShmOutputAction::LayerUpsert{rect,pixels,output,layer}=>{
+                let bounds=layout.outputs().iter().find(|head|head.id==output)
+                    .and_then(|head|head.logical_rect()).ok_or("layer target is not a live output")?;
+                let inside=|r:GpuRect| r.width>0 && r.height>0 && r.x>=bounds.x && r.y>=bounds.y &&
+                    i64::from(r.x)+i64::from(r.width)<=i64::from(bounds.x)+i64::from(bounds.width) &&
+                    i64::from(r.y)+i64::from(r.height)<=i64::from(bounds.y)+i64::from(bounds.height);
+                if !inside(rect) || original.is_some_and(|window|!inside(window.rect)) {
+                    return Err("layer placement leaves its admitted output".into());
+                }
+                candidate.upsert_layer(role,rect,pixels,layer)?;
+                layer_output=Some(output);
+            }
             ShmOutputAction::Resize{rect,pixels}=>{
                 if !original.is_some_and(|w|w.visible) {
                     return Err("SHM resize references missing or hidden role".into());
@@ -102,7 +117,7 @@ impl PreparedShmOutputUpdate {
                 candidate.set_visible(role,visible)?;
             }
             ShmOutputAction::Raise=>{
-                if scene.windows().iter().rfind(|w|w.visible).is_some_and(|w|w.id==role) {
+                if scene.windows().iter().rfind(|w|w.visible && w.band()==NativeSceneBand::Toplevel).is_some_and(|w|w.id==role) {
                     return Err("SHM role is already at the front".into());
                 }
                 candidate.raise(role)?;
@@ -121,6 +136,9 @@ impl PreparedShmOutputUpdate {
         let outputs=damage.iter().flat_map(|rect|
             layout.damage(rect.x,rect.y,rect.width as u32,rect.height as u32)
                 .into_iter().map(|(id,_)|id)).collect::<BTreeSet<_>>();
+        if layer_output.is_some_and(|output|outputs.len()!=1 || !outputs.contains(&output)) {
+            return Err("layer update would paint outside its admitted output".into());
+        }
         let receipts=MultiOutputSceneBarrier::new(generation,outputs.iter().copied())?;
         Ok(Self{epoch,layout_revision:layout.logical().revision(),layout:layout.projections().to_vec(),
             generation,direct_ticket:None,before:scene.clone(),candidate,damage,outputs,receipts})
@@ -333,6 +351,38 @@ mod tests {
         p.commit_direct(frame,Some(epoch),&layout,&mut scene).unwrap();
         assert_eq!(scene.get(1).unwrap().rect,RIGHT);
         assert!(std::ptr::eq(scene.get(1).unwrap().pixels(),original.get(1).unwrap().pixels()));
+    }
+
+    #[test]
+    fn native_shm_layer_uses_live_target_and_exact_verified_presentation() {
+        use crate::{continuous_kms_stream::DirectGpuUpdate,continuous_redraw::ContinuousRedraw,
+            layer_surface_layout::ShellLayer};
+        let mut scene=RecoverableLogicalScene::default();
+        scene.upsert(1,RIGHT,image(1)).unwrap();
+        let epoch=MultiOutputScanoutEpoch::allocate().unwrap();
+        let layout=layout();
+        let mut clock=ContinuousRedraw::default();
+        clock.set_seat_active(true);
+        assert!(clock.scene_changed(8));
+        let frame=clock.next_frame().unwrap();
+        let stage=|scene:&RecoverableLogicalScene,role,output,rect| PreparedShmOutputUpdate::stage_direct(
+            epoch,&layout,scene,(frame,role,DirectGpuUpdate::ShmLayer{
+                pixels:image(2),rect,output,layer:ShellLayer::Top}),None);
+        assert!(stage(&scene,2,6,RIGHT).is_err());
+        assert!(stage(&scene,2,99,RIGHT).is_err());
+        assert!(stage(&scene,2,9,GpuRect{x:-4,..RIGHT}).is_err());
+        assert!(stage(&scene,1,9,RIGHT).is_err());
+        let mut p=stage(&scene,2,9,RIGHT).unwrap();
+        assert_eq!(p.outputs(),&[9].into_iter().collect::<BTreeSet<_>>());
+        assert_eq!(p.candidate().get(2).unwrap().band(),NativeSceneBand::Top);
+        assert!(!p.observe_verified(epoch,&receipt(6,8)));
+        assert!(p.commit_direct(frame,Some(epoch),&layout,&mut scene).is_err());
+        assert!(scene.get(2).is_none());
+        let mut p=stage(&scene,2,9,RIGHT).unwrap();
+        assert!(p.observe_verified(epoch,&receipt(9,8)));
+        p.commit_direct(frame,Some(epoch),&layout,&mut scene).unwrap();
+        assert_eq!(scene.windows().last().unwrap().id,2);
+        assert!(stage(&scene,2,6,LEFT).is_err());
     }
 
     #[test]

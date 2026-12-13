@@ -33,6 +33,14 @@ pub enum DirectGpuUpdate {
     /// Validated full-source viewport with a separate logical XDG extent.
     /// The multihead worker alone accepts this immutable geometry.
     ShmLogical {source:crate::owned_shm::RetainedShmPixels,rect:crate::retained_gpu_layout::GpuRect},
+    /// Owned pixels from a server-admitted layer role on one live output.
+    /// No legacy/direct DMA-BUF worker accepts this transport.
+    ShmLayer {
+        pixels:crate::owned_shm::OwnedClientPixels,
+        rect:crate::retained_gpu_layout::GpuRect,
+        output:u32,
+        layer:crate::layer_surface_layout::ShellLayer,
+    },
     /// Compositor-only first transaction on a fresh isolated seat lease.
     /// No client resource or prior renderer object can be carried here.
     ReplayConfirmedShm(crate::retained_gpu_layout::ConfirmedShmReplay),
