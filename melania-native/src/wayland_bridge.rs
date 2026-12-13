@@ -10,6 +10,7 @@
 mod qemu_x11_sleep_identity;
 #[path="native_shell_child.rs"]
 mod native_shell_child;
+use native_shell_child::ShellRole;
 
 use std::{
     borrow::Cow,
@@ -313,8 +314,9 @@ fn direct_output_layout_uses_committed_logical_geometry_at_a_mixed_scale_seam() 
     assert!(direct.assignment(GpuRect{x:1280,..at_last_pixel},None).unwrap().entered.is_empty());
 }
 
-// One noninteractive layer in the disposable native GPU integration lane.
+// One independently admitted noninteractive role in the installed VM shell.
 struct RetainedPanelProbe {
+    role:ShellRole,
     surface:WlrLayerSurface,
     binding:melania_native::native_surface_output_wire::LayerOutputBinding,
     slot:u64,
@@ -549,7 +551,11 @@ struct BridgeState {
     retained_panel_probe_enabled:bool,
     native_shell_child_pid:Option<u32>,
     native_shell_bootstrap_painted:bool,
-    retained_panel_probe:Option<RetainedPanelProbe>,
+    native_desktop_child_pid:Option<u32>,
+    native_desktop_bootstrap_painted:bool,
+    retained_panel_probe:[Option<RetainedPanelProbe>;2],
+    retained_next_role:usize,
+    retained_ticket:Option<(usize,u64,PlannedSceneFrame)>,
     // Five named GTK surfaces are accepted only in the explicit QEMU opt-in.
     gtk_layer_mode:bool,
     // Stage84 is a separate, strictly QEMU-only real GTK -> wl_shm -> DRM proof.
@@ -915,15 +921,17 @@ impl BridgeState {
             }
         }
         if self.direct_gpu_pending.is_none() {
-            if let Some(panel)=self.retained_panel_probe.as_mut() {
-                if panel.inflight.is_none() {
-                    if let Some((update,flight))=panel.pending.take() {
-                        self.direct_gpu_pending=Some((panel.slot,update));
-                        panel.inflight=Some(flight);
-                        self.multi_scene.note_external_gpu_frame();
-                        self.note_scene_change();
-                    }
-                }
+            for offset in 0..self.retained_panel_probe.len() {
+                let index=(self.retained_next_role+offset)%self.retained_panel_probe.len();
+                let Some(layer)=self.retained_panel_probe[index].as_mut() else {continue;};
+                if layer.inflight.is_some(){continue;}
+                let Some((update,flight))=layer.pending.take() else {continue;};
+                self.direct_gpu_pending=Some((layer.slot,update));
+                layer.inflight=Some(flight);
+                self.retained_next_role=(index+1)%self.retained_panel_probe.len();
+                self.multi_scene.note_external_gpu_frame();
+                self.note_scene_change();
+                break;
             }
         }
         // A retained shell update is GPU work even when no application
@@ -963,6 +971,11 @@ impl BridgeState {
                 .map(|_|self.confirmed_multihead_pointer_layout.stage(&self.direct_gpu_layout));
             let output_flight=(membership.is_some() || multihead_geometry.is_some())
                 .then_some(DirectOutputFlight{membership,multihead_geometry});
+            let retained_index=self.retained_panel_probe.iter().position(|layer|
+                layer.as_ref().is_some_and(|layer|layer.slot==slot && layer.inflight.is_some()));
+            if self.retained_ticket.is_some() {
+                return Err("retained shell already has a submitted ticket".into());
+            }
             let sent=self.direct_gpu_sender.as_ref().is_some_and(|sender|
                 sender.try_send((planned,slot,dmabuf)).is_ok());
             if !sent {
@@ -979,6 +992,7 @@ impl BridgeState {
             self.continuous_inflight=Some((
                 planned,self.continuous_client_ledger.take_for_presentation(),output_flight
             ));
+            self.retained_ticket=retained_index.map(|index|(index,slot,planned));
             self.direct_gpu_removal_inflight=if removal {Some(slot)} else {None};
             self.direct_gpu_move_inflight=movement;
             self.direct_gpu_visibility_inflight=visibility;
@@ -3982,8 +3996,8 @@ impl CompositorHandler for BridgeState {
         add_pre_commit_hook::<BridgeState,_>(surface,|state,_,surface|state.explicit_pre_commit(surface));
     }
     fn commit(&mut self,surface:&WlSurface) {
-        if self.retained_panel_probe.as_ref().is_some_and(|p|p.surface.wl_surface()==surface) {
-            if let Err(error)=self.commit_retained_panel(surface) {
+        if let Some(index)=self.retained_shell_index(surface) {
+            if let Err(error)=self.commit_retained_panel(index,surface) {
                 self.continuous_submission_failure.record(error.to_string());
             }
             return;
@@ -5750,7 +5764,12 @@ impl RetainedPanelProbe {
 }
 
 impl BridgeState {
-    fn commit_retained_panel(&mut self,surface:&WlSurface)->Result<(),Box<dyn Error>> {
+    fn retained_shell_index(&self,surface:&WlSurface)->Option<usize> {
+        self.retained_panel_probe.iter().position(|entry|
+            entry.as_ref().is_some_and(|role|role.surface.wl_surface()==surface))
+    }
+
+    fn commit_retained_panel(&mut self,index:usize,surface:&WlSurface)->Result<(),Box<dyn Error>> {
         use melania_native::native_surface_output_wire::CommittedLayerBuffer;
         let (attrs,buffer,scale,transform,viewport)=with_states(surface,|states|{
             let attrs=*states.cached_state.get::<LayerSurfaceCachedState>().current();
@@ -5759,16 +5778,16 @@ impl BridgeState {
             let cached=cached.current();
             (attrs,cached.buffer.take(),cached.buffer_scale,cached.buffer_transform,viewport)
         });
-        let panel=self.retained_panel_probe.as_mut().expect("matched panel role");
+        let panel=self.retained_panel_probe[index].as_mut().expect("matched shell role");
         let live=&self.verified_shm_outputs.as_ref().ok_or("lost retained panel layout")?.layout;
         if !panel.binding.still_current(&self.presented_output_membership,live) {
             if let Some(BufferAssignment::NewBuffer(buffer))=buffer {buffer.release();}
             return Err("retained panel lost its output projection".into());
         }
         let request=retained_panel_request(attrs);
-        if request.layer!=ShellLayer::Top {
+        if request.layer!=panel.role.band() {
             if let Some(BufferAssignment::NewBuffer(buffer))=buffer {buffer.release();}
-            return Err("retained panel changed its admitted band".into());
+            return Err("retained shell changed its admitted band".into());
         }
         let (rect,visible)=match panel.binding.place(request) {
             Ok(placement)=>placement,
@@ -5836,7 +5855,7 @@ impl BridgeState {
                 panel.discard_deferred(Some(&source));
                 panel.deferred=Some(DeferredPanelBuffer{serial,request,geometry,pixels,source,callbacks});
                 if panel.acknowledged==Some(extent) {
-                    return self.admit_acknowledged_panel_buffer();
+                    return self.admit_acknowledged_panel_buffer(index);
                 }
                 let number:u32=serial.into();
                 println!("MELANIA_NATIVE_RETAINED_PANEL_BUFFER_HELD serial={number}");
@@ -5846,8 +5865,8 @@ impl BridgeState {
         self.submit_continuous_frame()
     }
 
-    fn admit_acknowledged_panel_buffer(&mut self)->Result<(),Box<dyn Error>> {
-        let panel=self.retained_panel_probe.as_mut().expect("active retained panel");
+    fn admit_acknowledged_panel_buffer(&mut self,index:usize)->Result<(),Box<dyn Error>> {
+        let panel=self.retained_panel_probe[index].as_mut().ok_or("lost retained shell role")?;
         let Some(parked)=panel.deferred.as_ref() else {return Ok(());};
         let extent=parked.geometry.acknowledged;
         if panel.configure!=Some((parked.serial,extent)) || panel.acknowledged!=Some(extent) {
@@ -5889,8 +5908,11 @@ impl BridgeState {
 
     fn confirm_retained_panel(&mut self,frame:melania_native::continuous_redraw::PlannedSceneFrame)
         ->Result<(),Box<dyn Error>> {
-        let Some(panel)=self.retained_panel_probe.as_mut() else {return Ok(());};
-        let Some(flight)=panel.inflight.take() else {return Ok(());};
+        let Some((index,slot,expected))=self.retained_ticket.take() else {return Ok(());};
+        if expected!=frame {return Err("retained shell receipt ticket mismatch".into());}
+        let panel=self.retained_panel_probe[index].as_mut().filter(|layer|layer.slot==slot)
+            .ok_or("retained shell receipt slot mismatch")?;
+        let flight=panel.inflight.take().ok_or("retained shell receipt has no source")?;
         let live=&self.verified_shm_outputs.as_ref().ok_or("lost retained panel ACK layout")?.layout;
         if !panel.binding.still_current(&self.presented_output_membership,live) {
             return Err("retained panel ACK no longer targets its bound output".into());
@@ -5917,9 +5939,10 @@ impl BridgeState {
                 matches!(job,RetainedPanelFlight::Pixels(next,_) if *next==buffer));
             let same_deferred=panel.deferred.as_ref().is_some_and(|candidate|candidate.source==buffer);
             if buffer.is_alive() && !same_pending && !same_deferred {buffer.release();}
-            println!("MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK={} connector={} slot={}",
-                frame.ticket.sequence,panel.binding.connector(),panel.slot);
-            if self.native_shell_child_pid.is_some() && !self.native_shell_bootstrap_painted {
+            println!("MELANIA_NATIVE_RETAINED_{}_KMS_ACK={} connector={} slot={}",
+                panel.role.label(),frame.ticket.sequence,panel.binding.connector(),panel.slot);
+            if panel.role==ShellRole::Panel && self.native_shell_child_pid.is_some() &&
+                !self.native_shell_bootstrap_painted {
                 if frame.ticket.sequence!=1 || panel.slot!=1 ||
                     self.known_window_surfaces.live_count()!=1 || !self.direct_gpu_slots.is_empty() {
                     return Err("native shell bootstrap has no exclusive first panel receipt".into());
@@ -5931,14 +5954,24 @@ impl BridgeState {
                 self.native_shell_bootstrap_painted=true;
                 println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true height={height}");
             }
+            if panel.role==ShellRole::Desktop && !self.native_desktop_bootstrap_painted {
+                let (_, (width,height))=panel.configure.ok_or("native desktop first frame lost its configure")?;
+                if !self.native_shell_bootstrap_painted || self.native_desktop_child_pid.is_none() ||
+                    panel.slot!=2 || self.known_window_surfaces.live_count()!=2 ||
+                    !self.direct_gpu_slots.is_empty() || !visible {
+                    return Err("native desktop first receipt has the wrong shell cohort".into());
+                }
+                self.native_desktop_bootstrap_painted=true;
+                println!("MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true width={width} height={height}");
+            }
         } else {
-            println!("MELANIA_NATIVE_RETAINED_PANEL_REMOVED_KMS_ACK={} connector={} slot={}",
-                frame.ticket.sequence,panel.binding.connector(),panel.slot);
+            println!("MELANIA_NATIVE_RETAINED_{}_REMOVED_KMS_ACK={} connector={} slot={}",
+                panel.role.label(),frame.ticket.sequence,panel.binding.connector(),panel.slot);
             if panel.destroyed {
                 if !self.known_window_surfaces.finish_retirement(panel.slot) {
                     return Err("retained panel removal lost its retiring slot".into());
                 }
-                self.retained_panel_probe=None;
+                self.retained_panel_probe[index]=None;
             }
         }
         Ok(())
@@ -5950,14 +5983,21 @@ impl WlrLayerShellHandler for BridgeState {
     fn new_layer_surface(&mut self,surface:WlrLayerSurface,
                          requested_output:Option<WlOutput>,layer:WlrLayer,namespace:String) {
         if self.retained_panel_probe_enabled {
-            let open=if let Some(pid)=self.native_shell_child_pid {
-                namespace=="melania-panel" && self.continuous_frame_count==0 &&
-                    self.known_window_surfaces.live_count()==0 &&
-                    surface.wl_surface().client().is_some_and(|client|
-                        client.get_data::<BridgeClientState>().is_some_and(|data|
-                            data.kernel_peer_pid==Some(pid)))
-            } else {self.continuous_frame_count>=12};
-            if self.retained_panel_probe.is_some() || !open || layer!=WlrLayer::Top {
+            let peer=surface.wl_surface().client().and_then(|client|
+                client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid));
+            let (role,open)=if let Some(pid)=self.native_shell_child_pid {
+                if namespace=="melania-desktop" {
+                    (ShellRole::Desktop,self.native_shell_bootstrap_painted &&
+                        self.native_desktop_child_pid.is_some_and(|desktop|peer==Some(desktop)) &&
+                        self.known_window_surfaces.live_count()==1 && self.direct_gpu_slots.is_empty())
+                } else {
+                    (ShellRole::Panel,namespace=="melania-panel" && peer==Some(pid) &&
+                        self.continuous_frame_count==0 && self.known_window_surfaces.live_count()==0)
+                }
+            } else {(ShellRole::Panel,self.continuous_frame_count>=12)};
+            let index=role.index();
+            let expected=if role==ShellRole::Panel {WlrLayer::Top} else {WlrLayer::Background};
+            if self.retained_panel_probe[index].is_some() || !open || layer!=expected {
                 surface.send_close();
                 return;
             }
@@ -5969,10 +6009,14 @@ impl WlrLayerShellHandler for BridgeState {
                 surface.wl_surface(),requested_output.as_ref(),primary,&live.layout) else {
                 surface.send_close();return;
             };
+            if self.native_shell_child_pid.is_some() && Some(binding.connector())!=primary {
+                surface.send_close();
+                return;
+            }
             let Ok(slot)=self.known_window_surfaces.register(surface.wl_surface().clone()) else {
                 surface.send_close();return;
             };
-            self.retained_panel_probe=Some(RetainedPanelProbe{surface,binding,slot,
+            self.retained_panel_probe[index]=Some(RetainedPanelProbe{role,surface,binding,slot,
                 configure:None,acknowledged:None,deferred:None,pending:None,inflight:None,mapped:false,destroyed:false});
             return;
         }
@@ -6028,15 +6072,16 @@ impl WlrLayerShellHandler for BridgeState {
         println!("MELANIA_NATIVE_LAYER_SURFACE_CONFIGURE_SENT=true");
     }
     fn ack_configure(&mut self,surface:WlSurface,configure:smithay::wayland::shell::wlr_layer::LayerSurfaceConfigure) {
-        if let Some(panel)=self.retained_panel_probe.as_mut().filter(|p|p.surface.wl_surface()==&surface) {
+        if let Some(index)=self.retained_shell_index(&surface) {
+            let panel=self.retained_panel_probe[index].as_mut().expect("matched shell role");
             if let Some((serial,extent))=panel.configure {
                 if configure.serial==serial && configure.state.size.is_some_and(|s|(s.w,s.h)==extent) {
                     panel.acknowledged=Some(extent);
                     let number:u32=serial.into();
                     println!("MELANIA_NATIVE_RETAINED_PANEL_CONFIGURE_ACK serial={number} width={} height={}",
                         extent.0,extent.1);
-                    if self.retained_panel_probe.as_ref().is_some_and(|p|p.deferred.is_some()) {
-                        if let Err(error)=self.admit_acknowledged_panel_buffer(){
+                    if panel.deferred.is_some() {
+                        if let Err(error)=self.admit_acknowledged_panel_buffer(index){
                             self.continuous_submission_failure.record(error.to_string());
                         }
                     }
@@ -6045,7 +6090,8 @@ impl WlrLayerShellHandler for BridgeState {
         }
     }
     fn layer_destroyed(&mut self,role:WlrLayerSurface){
-        if let Some(panel)=self.retained_panel_probe.as_mut().filter(|p|p.surface.wl_surface()==role.wl_surface()) {
+        if let Some(index)=self.retained_shell_index(role.wl_surface()) {
+            let panel=self.retained_panel_probe[index].as_mut().expect("matched shell role");
             panel.destroyed=true;
             panel.queue_removal();
             if panel.inflight.is_some() || panel.mapped {
@@ -6056,7 +6102,7 @@ impl WlrLayerShellHandler for BridgeState {
                 let _=self.submit_continuous_frame();
             } else {
                 self.known_window_surfaces.remove(role.wl_surface());
-                self.retained_panel_probe=None;
+                self.retained_panel_probe[index]=None;
             }
             return;
         }
@@ -8976,8 +9022,10 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         stream:None,
         xdg_shell:XdgShellState::new::<BridgeState>(&handle),
         layer_shell:WlrLayerShellState::new::<BridgeState>(&handle),
-        retained_panel_probe_enabled:false,retained_panel_probe:None,
+        retained_panel_probe_enabled:false,retained_panel_probe:[None,None],
+        retained_next_role:0,retained_ticket:None,
         native_shell_child_pid:None,native_shell_bootstrap_painted:false,
+        native_desktop_child_pid:None,native_desktop_bootstrap_painted:false,
         layer_pixels_mode:std::env::var("MELANIA_NATIVE_LAYER_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),
         gtk_layer_mode:std::env::var("MELANIA_NATIVE_GTK_MULTISURFACE")
@@ -9678,6 +9726,12 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     let native_empty_lock=panel_opt_in.as_deref()==Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU");
     let native_shell_start=panel_opt_in.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU") ||
         native_empty_lock;
+    let desktop_bootstrap=match std::env::var("MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if native_shell_start && !native_empty_lock=>true,
+        Ok("AUTH_DISPOSABLE_QEMU") if native_empty_lock=>true,
+        _=>return Err("desktop bootstrap requires isolated installed shell startup".into()),
+    };
     let panel_scope=multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
         ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
@@ -10078,6 +10132,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID={}",child.pid());
         Some(child)
     } else {None};
+    let mut native_desktop_child:Option<native_shell_child::NativeShellChild>=None;
     println!("MELANIA_NATIVE_WAYLAND_SOCKET_READY={}",socket.to_string_lossy());
     println!("MELANIA_NATIVE_WAYLAND_RENDER_READY=false");
     if boot_output_size==(1280,800) {
@@ -10716,6 +10771,14 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         // registry roundtrip. Keep PID-gated IME diagnostics anchored to
         // kernel SO_PEERCRED, never an app-supplied name or declared PID.
         if let Some(child)=native_shell_child.as_mut() { child.require_alive()?; }
+        if let Some(child)=native_desktop_child.as_mut() { child.require_alive()?; }
+        if desktop_bootstrap && state.native_shell_bootstrap_painted && native_desktop_child.is_none() {
+            installed_login.ok_or("missing authenticated desktop bootstrap login check")?(&seat_name)?;
+            let child=native_shell_child::NativeShellChild::spawn_role(socket,ShellRole::Desktop)?;
+            state.native_desktop_child_pid=Some(child.pid());
+            println!("MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID={}",child.pid());
+            native_desktop_child=Some(child);
+        }
         while let Some(stream)=listener.accept()? {
             let mut kernel_peer_pid=None;
             let mut trusted_ime_socket=false;
@@ -10737,6 +10800,9 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                     if credentials.uid!=unsafe { libc::geteuid() } {continue;}
                     if kernel_peer_pid==state.native_shell_child_pid {
                         println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_KERNEL_PEER=true");
+                    }
+                    if state.native_desktop_child_pid.is_some() && kernel_peer_pid==state.native_desktop_child_pid {
+                        println!("MELANIA_NATIVE_DESKTOP_BOOTSTRAP_KERNEL_PEER=true");
                     }
                 }
                 if trusted_lock_pid.is_some(){
@@ -10985,21 +11051,28 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             let idle=state.continuous_inflight.is_none() && state.direct_gpu_pending.is_none() &&
                 state.direct_gpu_clients.is_idle();
             let cohort=if native_empty_lock {
-                state.native_shell_bootstrap_painted && state.native_shell_child_pid.is_some() &&
-                    state.direct_gpu_slots.is_empty() && shown==1 && live==1 &&
-                    state.known_window_surfaces.retiring_count()==0 &&
-                    state.retained_panel_probe.as_ref().is_some_and(|panel|{
-                        let role=panel.surface.wl_surface();
-                        let connector=panel.binding.connector();
+                let member=|kind:ShellRole,slot:u64| {
+                    state.retained_panel_probe[kind.index()].as_ref().is_some_and(|layer|{
+                        let role=layer.surface.wl_surface();
+                        let connector=layer.binding.connector();
                         state.verified_shm_outputs.as_ref().is_some_and(|outputs|
-                            panel.binding.still_current(&state.presented_output_membership,&outputs.layout)) &&
+                            layer.binding.still_current(&state.presented_output_membership,&outputs.layout)) &&
                         state.presented_output_membership.registered_output(connector).as_ref()==Some(&state.output) &&
-                        panel.slot==1 && panel.mapped && !panel.destroyed && role.is_alive() &&
-                        state.known_window_surfaces.get(panel.slot)==Some(role) &&
+                        layer.role==kind && layer.slot==slot && layer.mapped && !layer.destroyed && role.is_alive() &&
+                        state.known_window_surfaces.get(layer.slot)==Some(role) &&
                         state.presented_output_membership.assignment(role)
                             .is_some_and(|assignment|assignment.entered.as_slice()==[connector]) &&
-                        panel.pending.is_none() && panel.inflight.is_none() && panel.deferred.is_none()
+                        layer.pending.is_none() && layer.inflight.is_none() && layer.deferred.is_none()
                     })
+                };
+                let expected=if desktop_bootstrap {2} else {1};
+                let desktop=if desktop_bootstrap {
+                    state.native_desktop_bootstrap_painted && state.native_desktop_child_pid.is_some() &&
+                        member(ShellRole::Desktop,2)
+                } else {state.retained_panel_probe[ShellRole::Desktop.index()].is_none()};
+                state.native_shell_bootstrap_painted && state.native_shell_child_pid.is_some() &&
+                    state.direct_gpu_slots.is_empty() && shown==expected && live==expected &&
+                    state.known_window_surfaces.retiring_count()==0 && member(ShellRole::Panel,1) && desktop
             } else if retained_panel_lock {
                 let app_slots=[1,2].into_iter().all(|slot| {
                     state.known_window_surfaces.get(slot).is_some_and(|app|
@@ -11007,7 +11080,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                         state.presented_output_membership.assignment(app)
                             .is_some_and(|assignment|!assignment.entered.is_empty()))
                 });
-                let panel=state.retained_panel_probe.as_ref().is_some_and(|panel|{
+                let panel=state.retained_panel_probe[ShellRole::Panel.index()].as_ref().is_some_and(|panel|{
                     let role=panel.surface.wl_surface();
                     let connector=panel.binding.connector();
                     state.verified_shm_outputs.as_ref().is_some_and(|outputs|
@@ -11172,8 +11245,12 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                     live_auth_pending=false;
                     live_auth_restored=true;
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true");
-                    if (retained_panel_lock || native_empty_lock) && state.retained_panel_probe.is_some() {
-                        state.admit_acknowledged_panel_buffer()?;
+                    if (retained_panel_lock || native_empty_lock) &&
+                        state.retained_panel_probe[ShellRole::Panel.index()].is_some() {
+                        state.admit_acknowledged_panel_buffer(ShellRole::Panel.index())?;
+                        if desktop_bootstrap {
+                            state.admit_acknowledged_panel_buffer(ShellRole::Desktop.index())?;
+                        }
                         state.submit_continuous_frame()?;
                     }
                 },
