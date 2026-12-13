@@ -218,6 +218,42 @@ def capture_native_desktop_startup(args, deadline):
     return heads
 
 
+def click_desktop_right(qmp, x, y):
+    coords = (x*32767//2303, y*32767//799)
+    qmp_input(qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
+                     for axis, value in zip(("x", "y"), coords)))
+    for down in (True, False):
+        qmp_input(qmp, {"type": "btn", "data": {"down": down, "button": "right"}})
+
+
+def verify_native_desktop_context(args, before, deadline):
+    # A click on a different physical output must not reach this role.
+    click_desktop_right(args.qmp, 1640, 175)
+    time.sleep(0.35)
+    wrong = [dump(args.qmp, args.report / f"native-desktop-away-{head}.ppm", head)
+             for head in range(2)]
+    if wrong != before:
+        raise RuntimeError("another output's right-click changed the proved desktop")
+    click_desktop_right(args.qmp, 460, 175)
+    limit = min(deadline, time.monotonic() + 8.0)
+    while time.monotonic() < limit:
+        primary = dump(args.qmp, args.report / "native-desktop-context-0.ppm", 0)
+        if primary != before[0]:
+            break
+        time.sleep(0.08)
+    else:
+        raise RuntimeError("no retained GTK context frame after the right click")
+    secondary = dump(args.qmp, args.report / "native-desktop-context-1.ppm", 1)
+    if secondary != before[1] or primary[0] != (1280, 800):
+        raise RuntimeError("desktop context menu changed an unrelated output")
+    base, current = before[0][1], primary[1]
+    changed = [i for i in range(1280*800) if base[3*i:3*i+3] != current[3*i:3*i+3]]
+    if len(changed) < 6000 or any(not (440 <= i%1280 <= 820 and 155 <= i//1280 <= 650)
+                                  for i in changed):
+        raise RuntimeError("desktop context did not stay in its expected primary-screen extent")
+    print("MELANIA_QEMU_DM_NATIVE_DESKTOP_HOST_CONTEXT_PASS=true", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("serial", "qmp", "phase", "report"):
@@ -239,10 +275,12 @@ def main():
                         help="Check authenticated native desktop wallpaper and child retirement")
     parser.add_argument("--installed-desktop-lock", action="store_true",
                         help="Verify actual installed PAM lock and restore with the native wallpaper")
+    parser.add_argument("--installed-desktop-pointer", action="store_true",
+                        help="Verify actual desktop context menu with registered USB tablet input")
     args = parser.parse_args()
     extra_modes = sum((args.installed_retained_panel, args.installed_shell_startup,
                        args.installed_empty_shell_lock, args.installed_desktop_startup,
-                       args.installed_desktop_lock))
+                       args.installed_desktop_lock, args.installed_desktop_pointer))
     if extra_modes and not args.installed_graphical_auth:
         parser.error("installed panel probes require --installed-graphical-auth transport")
     if extra_modes > 1:
@@ -263,8 +301,10 @@ def main():
         # Establish the host end while the VM boots. Do not mix late
         # virtio-serial port negotiation with the first B/L phase byte.
         connect_phase(phase, args.phase, deadline)
-        if args.installed_desktop_startup:
-            capture_native_desktop_startup(args, deadline)
+        if args.installed_desktop_startup or args.installed_desktop_pointer:
+            desktop = capture_native_desktop_startup(args, deadline)
+            if args.installed_desktop_pointer:
+                verify_native_desktop_context(args, desktop, deadline)
             phase.sendall(b"Q")
             wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
             print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)

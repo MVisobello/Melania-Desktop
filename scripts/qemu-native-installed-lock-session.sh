@@ -71,6 +71,12 @@ if [[ -e "$payload/desktop-opt-in" ]]; then
     fail invalid_installed_desktop_mode
   export MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP="$desktop_mode"
 fi
+if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
+  [[ "$startup" == yes && "$desktop_mode" == YES_DISPOSABLE_QEMU &&
+     "$(cat "$payload/desktop-pointer-opt-in")" == YES_DISPOSABLE_QEMU ]] ||
+    fail invalid_installed_desktop_pointer
+  export MELANIA_NATIVE_QEMU_DESKTOP_POINTER=YES_DISPOSABLE_QEMU
+fi
 exec {console_fd}<&0
 /usr/bin/melania-native-diagnostic --experimental-installed-seat <&"$console_fd" > "$work/render.log" 2>&1 &
 child=$!
@@ -102,6 +108,27 @@ if [[ "$startup" != no ]]; then
     [[ "$desktop_pid" =~ ^[1-9][0-9]*$ && "$desktop_pid" != "$shell_pid" &&
        "$(readlink "/proc/$desktop_pid/exe")" == "$payload/melania-desktop-surface" ]] ||
       fail installed_desktop_child_not_alive_at_logout
+    if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
+      [[ "$(grep -Fxc 'MELANIA_DESKTOP_CONTEXT_OPEN=true' "$work/desktop.log")" == 1 ]] ||
+        fail installed_desktop_did_not_open_one_context_menu
+      grep -Fqx 'MELANIA_QEMU_PANEL_CLOCK_SNAPSHOT_PINNED=true' "$work/panel.log" ||
+        fail installed_desktop_pointer_clock_not_pinned
+      awk '
+        /^MELANIA_NATIVE_DESKTOP_RIGHT_BUTTON=true x=[0-9]+ y=[0-9]+$/ {
+          split($2,x,"="); split($3,y,"=");
+          if(x[2]>=457 && x[2]<=463 && y[2]>=172 && y[2]<=178) p=NR; pc++
+        }
+        /^MELANIA_NATIVE_DESKTOP_RIGHT_BUTTON=false x=[0-9]+ y=[0-9]+$/ {
+          split($2,x,"="); split($3,y,"=");
+          if(x[2]>=457 && x[2]<=463 && y[2]>=172 && y[2]<=178) u=NR; uc++
+        }
+        /^MELANIA_NATIVE_RETAINED_DESKTOP_KMS_ACK=[0-9]+ connector=[1-9][0-9]* slot=2$/ {
+          if(p) k=NR
+        }
+        END {exit !(pc==1 && uc==1 && p && p<u && p<k)}
+      ' "$work/render.log" || fail installed_desktop_context_without_exact_input_and_render
+      printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_DESKTOP_CONTEXT_SESSION_PASS=true'
+    fi
   fi
   kill -TERM "$child"
   wait "$child" || fail installed_shell_compositor_cleanup_failed

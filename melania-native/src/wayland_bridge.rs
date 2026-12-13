@@ -6423,6 +6423,10 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     match event {
         InputEvent::DeviceAdded {device} =>register(state,device),
         InputEvent::DeviceRemoved {device} => {
+            if state.native_desktop_right_device.as_deref()==Some(InputDevice::id(&device).as_str()) {
+                state.native_desktop_right_device=None;
+                state.continuous_submission_failure.record("desktop fixture lost the device holding its right button".into());
+            }
             state.pointer_buttons_held.clear();
             state.gpu_resize_pending=None;
             state.gpu_resize_latest=None;

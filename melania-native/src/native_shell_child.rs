@@ -92,8 +92,10 @@ impl NativeShellChild {
             .open(work.join(payload.log))?;
         let mut command = Command::new(executable);
         command.env_clear();
-        if role == ShellRole::Panel && std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref()
-            == Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU")
+        let retained_mode=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL");
+        if role == ShellRole::Panel && (retained_mode.as_deref()==Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU") ||
+            (retained_mode.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU") &&
+             std::env::var("MELANIA_NATIVE_QEMU_DESKTOP_POINTER").as_deref()==Ok("YES_DISPOSABLE_QEMU")))
         {
             command.env("MELANIA_QEMU_PANEL_FREEZE_CLOCK", "YES_DISPOSABLE_QEMU");
         }
