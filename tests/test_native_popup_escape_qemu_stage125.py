@@ -258,7 +258,7 @@ class RealUsbPopupEscapeStage125(unittest.TestCase):
         # The udev callback directly changes NativeLifecycle; there is no
         # subsequent SessionEvent::PauseSession that would do this cleanup.
         callback=BRIDGE[BRIDGE.index("let reason=state.gpu_watch.observe(&change);"):]
-        callback=callback[:callback.index("let live_stream=std::env::var(")]
+        callback=callback[:callback.index("\n    })?;")]
         self.assertIn("state.lifecycle.on_session(SessionEvent::PauseSession);",callback)
         self.assertIn("revoke_wayland_input_for_lost_seat(state);",callback)
         # Kernel udev revoke must suspend the real shared libinput context,

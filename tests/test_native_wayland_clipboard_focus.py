@@ -28,8 +28,8 @@ class NativeClipboardFocus(unittest.TestCase):
     def test_revocation_on_real_libseat_and_gpu_events(self):
         pause=BRIDGE[BRIDGE.index("SessionEvent::PauseSession=>{"):
                      BRIDGE.index("SessionEvent::ActivateSession=>{")]
-        udev=BRIDGE[BRIDGE.index("let reason=state.gpu_watch.observe(&change);"):
-                    BRIDGE.index("let live_stream=std::env::var(")]
+        udev=BRIDGE[BRIDGE.index("let reason=state.gpu_watch.observe(&change);"):]
+        udev=udev[:udev.index("\n    })?;")]
         revoker=BRIDGE[BRIDGE.index("fn revoke_wayland_input_for_lost_seat("):
                        BRIDGE.index("/// Revalidate the live lease after calloop dispatch")]
         # Verify the real Smithay keyboard/pointer and clipboard release,
