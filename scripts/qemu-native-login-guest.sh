@@ -265,6 +265,12 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
           org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID \
           s org.melaniadesktop.Desktop)" || die installed_native_desktop_not_on_user_bus
         [[ "$desktop_bus_owner" == "u $desktop_pid" ]] || die wrong_installed_native_desktop_bus_owner
+        if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
+          await_graphical "$log" '^MELANIA_NATIVE_DESKTOP_POINTER_VIEWPORT=2304x(768|800)$'
+          tablet_geometry="$(sed -n 's/^MELANIA_NATIVE_DESKTOP_POINTER_VIEWPORT=//p' "$log")"
+          [[ "$tablet_geometry" =~ ^2304x(768|800)$ ]] || die ambiguous_native_desktop_pointer_viewport
+          printf 'MELANIA_QEMU_DM_NATIVE_DESKTOP_POINTER_VIEWPORT=%s\n' "$tablet_geometry"
+        fi
         printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_DESKTOP_STARTUP_READY=true'
       fi
       printf 'MELANIA_QEMU_DM_NATIVE_SHELL_HEIGHT=%s\n' "$panel_height"
