@@ -49,6 +49,7 @@ def provision():
     installed_verifier = installed_profile = False
     pipes = []
     child = None
+    shader_cache = None
     try:
         account = pwd.getpwnam(ACCOUNT)
         credentials = ()
@@ -87,6 +88,14 @@ def provision():
             finally:
                 os.close(writer)
         environment = dict(os.environ)
+        # This fixture deliberately has no HOME. Give Mesa a per-guest,
+        # disposable cache writable only by the authenticated test account;
+        # do not change the renderer deadline or any presentation checks.
+        shader_cache = tempfile.TemporaryDirectory(prefix="melania-lock-shaders-", dir="/tmp")
+        os.chown(shader_cache.name, account.pw_uid, account.pw_gid)
+        environment["MESA_SHADER_CACHE_DIR"] = shader_cache.name
+        environment["XDG_CACHE_HOME"] = shader_cache.name
+        print("MELANIA_QEMU_LIVE_LOCK_PRIVATE_SHADER_CACHE=true", flush=True)
         if not graphical:
             environment["MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS"] = ",".join(map(str, pipes))
         child = subprocess.Popen(
@@ -124,6 +133,8 @@ def provision():
         if installed_verifier:
             VERIFIER.unlink()
         run(["/usr/sbin/userdel", ACCOUNT])
+        if shader_cache is not None:
+            shader_cache.cleanup()
         print("MELANIA_QEMU_LIVE_LOCK_ACCOUNT_RETIRED=true", flush=True)
 
 
