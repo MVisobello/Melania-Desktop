@@ -197,6 +197,27 @@ def capture_native_shell_startup(args, deadline):
     return before
 
 
+def capture_native_desktop_startup(args, deadline):
+    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_READY=true", deadline)
+    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_DESKTOP_STARTUP_READY=true", deadline)
+    heads = [dump(args.qmp, args.report / f"native-desktop-first-{head}.ppm", head)
+             for head in range(2)]
+    if heads[0][0] != (1280, 800) or heads[1][0] != (1024, 768):
+        raise RuntimeError("installed desktop changed the confirmed output modes")
+    primary, secondary = heads[0][1], heads[1][1]
+    background = bytes((20, 31, 46))
+    if secondary != background * (1024 * 768):
+        raise RuntimeError("desktop pixels escaped the admitted primary output")
+    for x, y in ((100, 100), (1000, 100), (100, 550), (1000, 550)):
+        sample = {(primary[offset:offset+3])
+                  for row in range(y, y + 80)
+                  for offset in range(3*(row*1280+x), 3*(row*1280+x+80), 3)}
+        if len(sample) < 16:
+            raise RuntimeError("installed GTK wallpaper missing in a primary-screen quadrant")
+    print("MELANIA_QEMU_DM_NATIVE_DESKTOP_HOST_PIXELS_PASS=true", flush=True)
+    return heads
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("serial", "qmp", "phase", "report"):
@@ -214,13 +235,21 @@ def main():
                         help="Check authenticated native first panel frame with no XDG apps")
     parser.add_argument("--installed-empty-shell-lock", action="store_true",
                         help="Verify actual installed PAM lock and restore without XDG app fixtures")
+    parser.add_argument("--installed-desktop-startup", action="store_true",
+                        help="Check authenticated native desktop wallpaper and child retirement")
+    parser.add_argument("--installed-desktop-lock", action="store_true",
+                        help="Verify actual installed PAM lock and restore with the native wallpaper")
     args = parser.parse_args()
     extra_modes = sum((args.installed_retained_panel, args.installed_shell_startup,
-                       args.installed_empty_shell_lock))
+                       args.installed_empty_shell_lock, args.installed_desktop_startup,
+                       args.installed_desktop_lock))
     if extra_modes and not args.installed_graphical_auth:
         parser.error("installed panel probes require --installed-graphical-auth transport")
     if extra_modes > 1:
         parser.error("installed panel probes must select exactly one mode")
+    if args.installed_desktop_lock:
+        # Same actual keyboard/PAM protocol; only the initial cohort differs.
+        args.installed_empty_shell_lock = True
     graphical_auth = args.graphical_auth is not None or args.installed_graphical_auth
     auth = args.authenticate or graphical_auth
     graphical = args.graphical or graphical_auth
@@ -234,8 +263,15 @@ def main():
         # Establish the host end while the VM boots. Do not mix late
         # virtio-serial port negotiation with the first B/L phase byte.
         connect_phase(phase, args.phase, deadline)
+        if args.installed_desktop_startup:
+            capture_native_desktop_startup(args, deadline)
+            phase.sendall(b"Q")
+            wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
+            print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)
+            return
         if args.installed_shell_startup or args.installed_empty_shell_lock:
-            before = capture_native_shell_startup(args, deadline)
+            before = (capture_native_desktop_startup(args, deadline) if args.installed_desktop_lock
+                      else capture_native_shell_startup(args, deadline))
             if args.installed_shell_startup:
                 phase.sendall(b"Q")
                 wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)

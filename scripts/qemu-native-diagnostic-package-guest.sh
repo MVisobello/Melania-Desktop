@@ -80,6 +80,18 @@ if [[ -f "$payload/login-opt-in" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU ]] || fail invalid_display_manager_opt_in
   bootstrap+=(greetd labwc wayland-utils libpam-systemd)
 fi
+if [[ -e "$payload/desktop-opt-in" || -e "$payload/melania-desktop-surface" || -e "$payload/wallpaper.png" ]]; then
+  [[ -x "$payload/melania-desktop-surface" && -f "$payload/wallpaper.png" &&
+     ( ( "$(cat "$payload/desktop-opt-in")" == YES_DISPOSABLE_QEMU &&
+         "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ) ||
+       ( "$(cat "$payload/desktop-opt-in")" == AUTH_DISPOSABLE_QEMU &&
+         "$(cat "$payload/panel-opt-in")" == INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU ) ) ]] ||
+    fail invalid_installed_desktop_payload
+  for component in desktop-opt-in melania-desktop-surface wallpaper.png; do
+    [[ "$(grep -Ec "^[a-f0-9]{64}  ${component//./[.]}$" "$payload/SHA256SUMS")" == 1 ]] ||
+      fail missing_verified_desktop_payload
+  done
+fi
 if [[ -e "$payload/panel-opt-in" || -e "$payload/melania-panel" ||
       -e "$payload/libgtk4-layer-shell.so.0" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&

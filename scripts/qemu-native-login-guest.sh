@@ -246,6 +246,27 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
         org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID \
         s org.melaniadesktop.Panel)" || die installed_native_shell_not_on_user_bus
       [[ "$bus_owner" == "u $shell_pid" ]] || die wrong_installed_native_shell_bus_owner
+      if [[ -e "$payload/desktop-opt-in" ]]; then
+        desktop_mode="$(cat "$payload/desktop-opt-in")"
+        [[ ( "$empty_shell_lock" == no && "$desktop_mode" == YES_DISPOSABLE_QEMU ) ||
+           ( "$empty_shell_lock" == yes && "$desktop_mode" == AUTH_DISPOSABLE_QEMU ) ]] ||
+          die installed_desktop_mismatched_login_profile
+        await_graphical "$log" '^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_KERNEL_PEER=true$'
+        await_graphical "$log" '^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true width=1280 height=800$'
+        await_graphical "$log" '^MELANIA_NATIVE_RETAINED_DESKTOP_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=2$'
+        desktop_pid="$(sed -n 's/^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID=//p' "$log")"
+        [[ "$desktop_pid" =~ ^[1-9][0-9]*$ && "$desktop_pid" != "$shell_pid" &&
+           "$(readlink "/proc/$desktop_pid/exe")" == "$payload/melania-desktop-surface" &&
+           "$(cat "/proc/$desktop_pid/cgroup")" == "0::$cgroup" &&
+           "$(awk '/^PPid:/{print $2}' "/proc/$desktop_pid/status")" == "$pid" &&
+           ! -e "$base/user/client.log" ]] || die installed_native_desktop_not_compositor_owned
+        desktop_bus_owner="$(/usr/bin/setpriv --reuid "$uid" --regid "$(id -g "$guest")" --clear-groups \
+          /usr/bin/busctl --address="unix:path=/run/user/$uid/bus" --timeout=2 call \
+          org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID \
+          s org.melaniadesktop.Desktop)" || die installed_native_desktop_not_on_user_bus
+        [[ "$desktop_bus_owner" == "u $desktop_pid" ]] || die wrong_installed_native_desktop_bus_owner
+        printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_DESKTOP_STARTUP_READY=true'
+      fi
       printf 'MELANIA_QEMU_DM_NATIVE_SHELL_HEIGHT=%s\n' "$panel_height"
       printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_READY=true'
       if [[ "$empty_shell_lock" != yes ]]; then

@@ -64,6 +64,13 @@ if [[ -f "$payload/panel-opt-in" ]]; then
     *) fail invalid_installed_panel_mode ;;
   esac
 fi
+if [[ -e "$payload/desktop-opt-in" ]]; then
+  desktop_mode="$(cat "$payload/desktop-opt-in")"
+  [[ ( "$startup" == yes && "$desktop_mode" == YES_DISPOSABLE_QEMU ) ||
+     ( "$startup" == lock && "$desktop_mode" == AUTH_DISPOSABLE_QEMU ) ]] ||
+    fail invalid_installed_desktop_mode
+  export MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP="$desktop_mode"
+fi
 exec {console_fd}<&0
 /usr/bin/melania-native-diagnostic --experimental-installed-seat <&"$console_fd" > "$work/render.log" 2>&1 &
 child=$!
@@ -89,10 +96,21 @@ if [[ "$startup" != no ]]; then
   [[ "$shell_pid" =~ ^[1-9][0-9]*$ &&
      "$(readlink "/proc/$shell_pid/exe")" == "$payload/melania-panel" ]] ||
     fail installed_shell_child_not_alive_at_logout
+  desktop_pid=
+  if [[ -e "$payload/desktop-opt-in" ]]; then
+    desktop_pid="$(sed -n 's/^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID=//p' "$work/render.log")"
+    [[ "$desktop_pid" =~ ^[1-9][0-9]*$ && "$desktop_pid" != "$shell_pid" &&
+       "$(readlink "/proc/$desktop_pid/exe")" == "$payload/melania-desktop-surface" ]] ||
+      fail installed_desktop_child_not_alive_at_logout
+  fi
   kill -TERM "$child"
   wait "$child" || fail installed_shell_compositor_cleanup_failed
   child=
   ! kill -0 "$shell_pid" 2>/dev/null || fail installed_shell_left_child_after_logout
+  if [[ -n "$desktop_pid" ]]; then
+    ! kill -0 "$desktop_pid" 2>/dev/null || fail installed_desktop_left_child_after_logout
+    printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_DESKTOP_CHILD_RETIRED=true'
+  fi
   [[ ! -S "$XDG_RUNTIME_DIR/$socket" && ! -e "$work/client.log" ]] ||
     fail installed_shell_left_socket_or_test_client
   awk '
