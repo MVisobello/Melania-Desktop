@@ -64,7 +64,7 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         self.assertRegex(setup, r'Ok\("YES_DISPOSABLE_QEMU"\) if qemu_dual_replay && qemu_x11_sleep_replay &&\s*qemu_x11_sleep_identity=>true')
         self.assertIn("=>return Err(",setup)
         multi_stage=BRIDGE.split("fn stage_embedded_multi_shm(",1)[1].split(
-            "/// Monotonic preview",1)[0]
+            "fn stage_installed_shm_backend",1)[0]
         budget=BRIDGE.split("fn qemu_startup_budget(",1)[1].split(
             "fn finish_failed_qemu_startup(",1)[0]
         self.assertRegex(budget, r"Duration::from_secs\(if fresh \{32\} else if extended \{16\} else \{8\}\)")
@@ -142,6 +142,24 @@ class OneProcessWaylandKmsContract(unittest.TestCase):
         ready=BRIDGE.index("if let Some(ready)=multi_head_ready",call)
         self.assertLess(ready,BRIDGE.index("output.create_global::<BridgeState>(&handle)",ready))
         self.assertLess(call,BRIDGE.index("integrated_thread=Some(staged.presenter)",call))
+
+    def test_packaged_stage_requires_one_ready_receipt_and_live_login_twice(self):
+        stage=BRIDGE.split("fn stage_installed_shm_backend",1)[1].split(
+            "/// Monotonic preview",1)[0]
+        self.assertIn("run_verified_installed_shm_worker(",stage)
+        self.assertNotIn("run_qemu_multi_shm_worker(",stage)
+        self.assertEqual(stage.count("ready_rx.recv"),1)
+        self.assertEqual(stage.count("package.check_renderer_seat(seat_name)?"),2)
+        first=stage.index("package.check_renderer_seat(seat_name)?")
+        spawn=stage.index(".spawn(move ||")
+        wait=stage.index("ready_rx.recv_timeout(Duration::from_secs(8))?")
+        second=stage.index("package.check_renderer_seat(seat_name)?",wait)
+        admit=stage.index("ShellSource::VerifiedPackage(package)")
+        self.assertLess(first,spawn)
+        self.assertLess(spawn,wait)
+        self.assertLess(wait,second)
+        self.assertLess(second,admit)
+        self.assertRegex(stage, r"Err\(error\)=>\{\s*drop\(gpu_tx\);\s*drop\(worker\);\s*let cleanup=presenter.join\(\);\s*drop\(ready_rx\);")
 
     def test_worker_completion_is_awaited_and_failure_is_fatal(self):
         self.assertIn('let outcome=join.join()', BRIDGE)
