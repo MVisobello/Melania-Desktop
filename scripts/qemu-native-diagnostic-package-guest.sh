@@ -92,6 +92,13 @@ if [[ -e "$payload/desktop-opt-in" || -e "$payload/melania-desktop-surface" || -
       fail missing_verified_desktop_payload
   done
 fi
+if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
+  [[ "$(cat "$payload/desktop-pointer-opt-in")" == YES_DISPOSABLE_QEMU &&
+     "$(cat "$payload/desktop-opt-in")" == YES_DISPOSABLE_QEMU &&
+     "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU &&
+     "$(grep -Ec '^[a-f0-9]{64}  desktop-pointer-opt-in$' "$payload/SHA256SUMS")" == 1 ]] ||
+    fail invalid_installed_desktop_pointer_payload
+fi
 if [[ -e "$payload/panel-opt-in" || -e "$payload/melania-panel" ||
       -e "$payload/libgtk4-layer-shell.so.0" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
