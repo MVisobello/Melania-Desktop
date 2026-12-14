@@ -89,6 +89,10 @@ fi
 desktop_pointer="${MELANIA_QEMU_INSTALLED_DESKTOP_POINTER:-no}"
 case "$desktop_pointer" in
   no) ;;
+  START_LOCK_DISPOSABLE_QEMU)
+    [[ "$shell_startup" == AUTH_DISPOSABLE_QEMU && -n "$desktop_client" ]] ||
+      die 'Start lock proof requires the installed authenticated wallpaper profile'
+    ;;
   YES_DISPOSABLE_QEMU|START_DISPOSABLE_QEMU|START_SEARCH_DISPOSABLE_QEMU)
     [[ "$shell_startup" == YES_DISPOSABLE_QEMU && -n "$desktop_client" ]] ||
       die 'Desktop pointer proof requires the installed unlocked wallpaper profile'
@@ -258,7 +262,11 @@ if [[ "$login_load" == graphical-lock ]]; then
     fi
   elif [[ "$shell_startup" == AUTH_DISPOSABLE_QEMU ]]; then
     if [[ -n "$desktop_client" ]]; then
-      panel_observer+=(--installed-desktop-lock)
+      if [[ "$desktop_pointer" == START_LOCK_DISPOSABLE_QEMU ]]; then
+        panel_observer+=(--installed-start-lock)
+      else
+        panel_observer+=(--installed-desktop-lock)
+      fi
     else
       panel_observer+=(--installed-empty-shell-lock)
     fi
@@ -319,6 +327,11 @@ if [[ -n "$observer" ]]; then
       die 'Installed guest did not complete empty-desktop graphical lock'
     wait "$observer" || die 'Native empty shell host observer failed'
     observer=
+    if [[ "$desktop_pointer" == START_LOCK_DISPOSABLE_QEMU ]]; then
+      [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_LOCK_HOST_PIXELS_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+         "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_LOCK_RETIRED=true' "$report/serial.normalized.log")" == 1 ]] ||
+        die 'Missing protected Start restore or retirement'
+    fi
     if [[ -n "$desktop_client" ]]; then
       [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_DESKTOP_HOST_PIXELS_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
          "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_DESKTOP_CHILD_RETIRED=true' "$report/serial.normalized.log")" == 1 ]] ||

@@ -288,31 +288,48 @@ def start_visual_delta(before, current, *, opened):
     return (menu, launcher)
 
 
-def prove_native_start_pointer(args, before, deadline):
-    def viewport_for_start():
-        lines = args.serial.read_text(errors="replace").replace("\r", "")
-        reports = re.findall(r"^MELANIA_QEMU_DM_NATIVE_DESKTOP_POINTER_VIEWPORT=(2304)x(768|800)$",
-                             lines, re.M)
-        if len(reports) != 1:
-            raise RuntimeError("missing or ambiguous Start tablet viewport")
-        return tuple(map(int, reports[0]))
+def native_start_clicker(args):
+    """Use only the viewport witnessed by the active installed compositor."""
+    lines = args.serial.read_text(errors="replace").replace("\r", "")
+    reports = re.findall(r"^MELANIA_QEMU_DM_NATIVE_DESKTOP_POINTER_VIEWPORT=(2304)x(768|800)$",
+                         lines, re.M)
+    if len(reports) != 1:
+        raise RuntimeError("missing or ambiguous Start tablet viewport")
+    width, height = map(int, reports[0])
 
-    width, height = viewport_for_start()
-
-    def move(x, y):
+    def click(x, y):
         if not (0 <= x < width and 0 <= y < height):
             raise RuntimeError("Start input outside confirmed viewport")
         coords = (round(x*32767/(width-1)), round(y*32767/(height-1)))
         qmp_input(args.qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
                               for axis, value in zip(("x", "y"), coords)))
-
-    def click(x, y):
-        move(x, y)
         for down in (True, False):
             qmp_input(args.qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
         # Keep the real pointer on the button until GTK processes release.
         # A following absolute event can otherwise reach libinput first.
 
+    return click
+
+
+def capture_native_start_lock_transition(args, baseline, deadline, *, opened):
+    """Require the Start delta at the primary and no change on the secondary."""
+    stage = "opened" if opened else "closed-after-unlock"
+    limit = min(deadline, time.monotonic() + 10)
+    while time.monotonic() < limit:
+        primary = dump(args.qmp, args.report / f"native-start-lock-{stage}-0.ppm", 0)
+        if start_visual_delta(baseline[0], primary, opened=opened) is not None:
+            break
+        time.sleep(0.08)
+    else:
+        raise RuntimeError(f"no expected Start lock frame for stage {stage}")
+    secondary = dump(args.qmp, args.report / f"native-start-lock-{stage}-1.ppm", 1)
+    if secondary != baseline[1]:
+        raise RuntimeError(f"Start lock transition changed secondary output during {stage}")
+    return [primary, secondary]
+
+
+def prove_native_start_pointer(args, before, deadline):
+    click = native_start_clicker(args)
     click(1640, 650)
     time.sleep(0.35)
     wrong = [dump(args.qmp, args.report / f"native-start-away-{head}.ppm", head)
@@ -339,19 +356,7 @@ def prove_native_start_pointer(args, before, deadline):
 
 
 def prove_native_start_search(args, before, deadline, phase):
-    lines = args.serial.read_text(errors="replace").replace("\r", "")
-    reports = re.findall(r"^MELANIA_QEMU_DM_NATIVE_DESKTOP_POINTER_VIEWPORT=(2304)x(768|800)$",
-                         lines, re.M)
-    if len(reports) != 1:
-        raise RuntimeError("missing or ambiguous Start tablet viewport")
-    width, height = map(int, reports[0])
-
-    def click_launcher():
-        coords = (round(30*32767/(width-1)), round(755*32767/(height-1)))
-        qmp_input(args.qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
-                              for axis, value in zip(("x", "y"), coords)))
-        for down in (True, False):
-            qmp_input(args.qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
+    click = native_start_clicker(args)
 
     def key(qcode):
         for down in (True, False):
@@ -380,7 +385,7 @@ def prove_native_start_search(args, before, deadline, phase):
 
     query=(54,329,421,363)
     results=(25,377,510,660)
-    click_launcher()
+    click(30, 755)
     opened=capture("opened",lambda p:start_visual_delta(before[0],p,opened=True) is not None)
     phase.sendall(b"F")
     wait_marker(args.serial,"MELANIA_QEMU_DM_NATIVE_START_SEARCH_FOCUSED=true",deadline)
@@ -394,10 +399,10 @@ def prove_native_start_search(args, before, deadline, phase):
     wait_marker(args.serial,"MELANIA_QEMU_DM_NATIVE_START_SEARCH_HIDDEN=true",deadline)
     key("f")  # Closed, the registered key must not reach the old search field.
     capture("closed-key",lambda p:start_visual_delta(before[0],p,opened=False) is not None)
-    click_launcher()
+    click(30, 755)
     capture("reopened",lambda p:start_visual_delta(before[0],p,opened=True) is not None
             and diff_region(opened,p,query)<=120 and diff_region(searched,p,results)>=1000)
-    click_launcher()
+    click(30, 755)
     capture("retired",lambda p:start_visual_delta(before[0],p,opened=False) is not None)
     print("MELANIA_QEMU_DM_NATIVE_START_HOST_SEARCH_PASS=true",flush=True)
 
@@ -423,6 +428,8 @@ def main():
                         help="Check authenticated native desktop wallpaper and child retirement")
     parser.add_argument("--installed-desktop-lock", action="store_true",
                         help="Verify actual installed PAM lock and restore with the native wallpaper")
+    parser.add_argument("--installed-start-lock", action="store_true",
+                        help="Verify actual installed PAM lock and restore with Start open")
     parser.add_argument("--installed-desktop-pointer", action="store_true",
                         help="Verify actual desktop context menu with registered USB tablet input")
     parser.add_argument("--installed-start-pointer", action="store_true",
@@ -433,11 +440,13 @@ def main():
     extra_modes = sum((args.installed_retained_panel, args.installed_shell_startup,
                        args.installed_empty_shell_lock, args.installed_desktop_startup,
                        args.installed_desktop_lock, args.installed_desktop_pointer,
-                       args.installed_start_pointer, args.installed_start_search))
+                       args.installed_start_pointer, args.installed_start_search, args.installed_start_lock))
     if extra_modes and not args.installed_graphical_auth:
         parser.error("installed panel probes require --installed-graphical-auth transport")
     if extra_modes > 1:
         parser.error("installed panel probes must select exactly one mode")
+    if args.installed_start_lock:
+        args.installed_desktop_lock = True
     if args.installed_desktop_lock:
         # Same actual keyboard/PAM protocol; only the initial cohort differs.
         args.installed_empty_shell_lock = True
@@ -475,6 +484,13 @@ def main():
                 wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
                 print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)
                 return
+        if args.installed_start_lock:
+            start_lock_baseline = before
+            start_lock_click = native_start_clicker(args)
+            start_lock_click(30, 755)
+            before = capture_native_start_lock_transition(args, start_lock_baseline, deadline, opened=True)
+            phase.sendall(b"O")
+            wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_START_LOCK_OPEN_CONFIRMED=true", deadline)
         panel_baseline = None
         if args.installed_retained_panel:
             # Snapshot both original windows before releasing the guest to
@@ -567,6 +583,12 @@ def main():
                 restored = dump(args.qmp, args.report / f"live-lock-restored-{head}.ppm", head)
                 if restored != before[head]:
                     raise RuntimeError(f"head {head} did not restore its original desktop pixels")
+            if args.installed_start_lock:
+                start_lock_click(30, 755)
+                capture_native_start_lock_transition(args, start_lock_baseline, deadline, opened=False)
+                phase.sendall(b"R")
+                wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_START_LOCK_RETIRED=true", deadline)
+                print("MELANIA_QEMU_DM_NATIVE_START_LOCK_HOST_PIXELS_PASS=true", flush=True)
             if panel_baseline is not None:
                 print("MELANIA_QEMU_DM_RETAINED_PANEL_HOST_RESTORED_PASS=true", flush=True)
             if point is not None:

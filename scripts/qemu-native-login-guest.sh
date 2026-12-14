@@ -229,6 +229,11 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     native_bootstrap_mode=
     if [[ -f "$payload/panel-opt-in" ]]; then native_bootstrap_mode="$(cat "$payload/panel-opt-in")"; fi
     empty_shell_lock=no
+    start_lock=no
+    if [[ -f "$payload/desktop-pointer-opt-in" &&
+          "$(cat "$payload/desktop-pointer-opt-in")" == START_LOCK_DISPOSABLE_QEMU ]]; then
+      start_lock=yes
+    fi
     if [[ "$native_bootstrap_mode" == INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU ]]; then empty_shell_lock=yes; fi
     if [[ "$native_bootstrap_mode" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU || "$empty_shell_lock" == yes ]]; then
       await_graphical "$log" '^MELANIA_NATIVE_SHELL_BOOTSTRAP_KERNEL_PEER=true$'
@@ -321,6 +326,14 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_BASELINE_KEYS_READY=true'
     fi
     if [[ "$native_bootstrap_mode" != INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ]]; then
+      if [[ "$start_lock" == yes ]]; then
+        phase_expect O
+        start_connector="$(sed -n 's/^MELANIA_NATIVE_RETAINED_PANEL_KMS_ACK=1 connector=\([1-9][0-9]*\) slot=1$/\1/p' "$log")"
+        [[ "$empty_shell_lock" == yes && "$start_connector" =~ ^[1-9][0-9]*$ ]] ||
+          die installed_start_lock_panel_connector_unverified
+        await_graphical "$log" "^MELANIA_NATIVE_RETAINED_START_KMS_ACK=[1-9][0-9]* connector=${start_connector} slot=3$"
+        printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_LOCK_OPEN_CONFIRMED=true'
+      fi
       phase_expect L
       # Each edge is sent only after the previous real guest edge was observed.
       # This removes USB polling and host/guest scheduling from chord ordering.
@@ -360,6 +373,19 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
         printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_CLICK_FOCUSED=true'
         await_graphical "$base/user/client.log" '^MELANIA_QEMU_LIVE_LOCK_CLIENT_RESTORED_KEYS=true$'
         printf '%s\n' 'MELANIA_QEMU_LIVE_LOCK_RESTORED_KEYS_READY=true'
+      fi
+      if [[ "$start_lock" == yes ]]; then
+        phase_expect R
+        await_graphical "$log" "^MELANIA_NATIVE_RETAINED_START_REMOVED_KMS_ACK=[1-9][0-9]* connector=${start_connector} slot=3$"
+        awk '
+          /^MELANIA_NATIVE_START_PANEL_LEFT_BUTTON=true x=[0-9]+ y=[0-9]+$/ {p++}
+          /^MELANIA_NATIVE_START_PANEL_LEFT_BUTTON=false x=[0-9]+ y=[0-9]+$/ {u++}
+          /^MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_RESTORED=true$/ {r=NR}
+          /^MELANIA_NATIVE_RETAINED_START_REMOVED_KMS_ACK=/ {d=NR;c++}
+          /^MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE / {k++}
+          END {exit !(p==2 && u==2 && c==1 && r && r<d && !k)}
+        ' "$log" || die installed_start_lock_unverified_pointer_and_retirement
+        printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_LOCK_RETIRED=true'
       fi
       phase_expect Q
       exec {phase}>&-

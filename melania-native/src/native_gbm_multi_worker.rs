@@ -2329,6 +2329,12 @@ fn run_active_multi_shm(
         let panel_lock=retained_shell_probe.as_deref()==Ok("INSTALLED_LOCK_DISPOSABLE_QEMU");
         let desktop_lock=empty_shell_lock && std::env::var("MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP").as_deref()
             ==Ok("AUTH_DISPOSABLE_QEMU");
+        // A Start overlay is admissible only in the explicitly authenticated
+        // installed desktop lane, on the same scanout as its panel.
+        let start_lock=std::env::var("MELANIA_NATIVE_QEMU_START").as_deref()==Ok("AUTH_DISPOSABLE_QEMU");
+        if start_lock && (!desktop_lock || !graphical_lock_auth || !graphical_lock_probe) {
+            return Err("retained Start lock worker requires its authenticated desktop profile".into());
+        }
         let primary_panel_connector=if panel_lock || empty_shell_lock {
             if live_lock.is_none() || (panel_lock && !proof_pixels) || (empty_shell_lock && proof_pixels) {
                 return Err("retained shell lock worker needs its protected channel and exact cohort".into());
@@ -2345,8 +2351,10 @@ fn run_active_multi_shm(
             let lock_eligible=if let Some(connector)=primary_panel_connector {
                 use crate::retained_gpu_layout::NativeSceneBand;
                 let panel_slot=if empty_shell_lock {1} else {3};
-                let expected=if desktop_lock {2} else if empty_shell_lock {1} else {3};
+                let expected=if start_lock {3} else if desktop_lock {2} else if empty_shell_lock {1} else {3};
                 prior.is_some() && scene.windows().len()==expected &&
+                    (!start_lock || scene.get(3).is_some_and(|role|
+                        role.visible && role.band()==NativeSceneBand::Overlay && role.layer_output()==Some(connector))) &&
                     (!desktop_lock || scene.get(2).is_some_and(|role|
                         role.visible && role.band()==NativeSceneBand::Background && role.layer_output()==Some(connector))) &&
                     (empty_shell_lock || [1,2].into_iter().all(|id|scene.get(id).is_some_and(|role|
