@@ -18,8 +18,28 @@ use melania_control::{request as control_request, current_workspace, start_toggl
 const APP_ID: &str = "org.melaniadesktop.Panel";
 const ICON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png");
 
+fn app_command(program: &str) -> std::io::Result<Command> {
+    if program != "melania-settings" ||
+        std::env::var("MELANIA_QEMU_GTK_SETTINGS_PAYLOAD").as_deref() != Ok("YES_DISPOSABLE_QEMU")
+    {
+        return Ok(Command::new(program));
+    }
+    // The test lane must exercise the exact manifest-verified binary, not
+    // fall back to a similarly named executable installed in the guest.
+    let path=Path::new("/mnt/melania-native-package/melania-settings");
+    let metadata=fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.uid()!=0 || metadata.mode() & 0o7777 != 0o555 ||
+        path.canonicalize()?.as_path()!=path {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+            "Settings is not the immutable VM payload"));
+    }
+    Ok(Command::new(path))
+}
+
 fn run(program: &str) {
-    if let Err(e)=Command::new(program).spawn() { eprintln!("Melania panel cannot launch {program}: {e}"); }
+    if let Err(e)=app_command(program).and_then(|mut cmd|cmd.spawn()) {
+        eprintln!("Melania panel cannot launch {program}: {e}");
+    }
 }
 fn label(txt:&str,class:&str)->Label{
     let l=Label::new(Some(txt)); l.set_xalign(0.0); if !class.is_empty() {l.add_css_class(class);} l
@@ -368,7 +388,7 @@ impl StartApp {
     }
     fn launch(&self,window:&ApplicationWindow) {
         let launched=match self {
-            Self::Builtin(program,_,_)=>Command::new(program).spawn().map(|_|()).map_err(|e|e.to_string()),
+            Self::Builtin(program,_,_)=>app_command(program).and_then(|mut cmd|cmd.spawn()).map(|_|()).map_err(|e|e.to_string()),
             Self::Installed(app)=>app.launch(&[],None::<&gio::AppLaunchContext>).map_err(|e|e.to_string()),
         };
         match launched {
@@ -654,7 +674,7 @@ fn start_window(app:&Application)->ApplicationWindow {
         let button=icon_row(&caption,"preferences-system","melania-action");
         let owner=w.downgrade();
         button.connect_clicked(move |_|{
-            if let Err(e)=Command::new("melania-settings").arg(page).spawn(){eprintln!("Melania settings search: {e}");}
+            if let Err(e)=app_command("melania-settings").and_then(|mut cmd|cmd.arg(page).spawn()){eprintln!("Melania settings search: {e}");}
             else if let Some(owner)=owner.upgrade(){hide_start_surface(&owner);}
         });
         rows.append(&button);searchable.borrow_mut().push((button,format!("{} {keywords}",caption.to_lowercase()),None,None));

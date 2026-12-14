@@ -95,7 +95,8 @@ fi
 if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
   pointer_payload="$(cat "$payload/desktop-pointer-opt-in")"
   [[ ( ( ( "$pointer_payload" == YES_DISPOSABLE_QEMU || "$pointer_payload" == START_DISPOSABLE_QEMU ||
-           "$pointer_payload" == START_SEARCH_DISPOSABLE_QEMU ) &&
+           "$pointer_payload" == START_SEARCH_DISPOSABLE_QEMU ||
+           "$pointer_payload" == START_SETTINGS_DISPOSABLE_QEMU ) &&
          "$(cat "$payload/desktop-opt-in")" == YES_DISPOSABLE_QEMU &&
          "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU ) ||
        ( "$pointer_payload" == START_LOCK_DISPOSABLE_QEMU &&
@@ -103,6 +104,12 @@ if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
          "$(cat "$payload/panel-opt-in")" == INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU ) ) &&
      "$(grep -Ec '^[a-f0-9]{64}  desktop-pointer-opt-in$' "$payload/SHA256SUMS")" == 1 ]] ||
     fail invalid_installed_desktop_pointer_payload
+  if [[ "$pointer_payload" == START_SETTINGS_DISPOSABLE_QEMU ]]; then
+    [[ -f "$payload/melania-settings" && ! -L "$payload/melania-settings" &&
+       "$(stat -c '%u:%a' "$payload/melania-settings")" == 0:555 &&
+       "$(grep -Ec '^[a-f0-9]{64}  melania-settings$' "$payload/SHA256SUMS")" == 1 ]] ||
+      fail invalid_installed_settings_payload
+  fi
 fi
 if [[ -e "$payload/panel-opt-in" || -e "$payload/melania-panel" ||
       -e "$payload/libgtk4-layer-shell.so.0" ]]; then

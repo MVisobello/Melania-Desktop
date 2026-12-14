@@ -92,6 +92,9 @@ impl NativeShellChild {
             std::env::var("MELANIA_NATIVE_QEMU_START_SEARCH").as_deref()==Ok("YES_DISPOSABLE_QEMU")
         {
             command.env("MELANIA_QEMU_GTK_SEARCH_INPUT","YES_DISPOSABLE_QEMU");
+            if std::env::var("MELANIA_NATIVE_QEMU_START_SETTINGS").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
+                command.env("MELANIA_QEMU_GTK_SETTINGS_PAYLOAD","YES_DISPOSABLE_QEMU");
+            }
         }
 
         let child = command

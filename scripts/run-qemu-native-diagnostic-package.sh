@@ -87,13 +87,21 @@ if [[ -n "$desktop_client" ]]; then
   [[ -f "$desktop_client" && -x "$desktop_client" ]] || die 'Missing built GTK desktop'
 fi
 desktop_pointer="${MELANIA_QEMU_INSTALLED_DESKTOP_POINTER:-no}"
+settings_client="${MELANIA_QEMU_INSTALLED_SETTINGS_CLIENT:-}"
+if [[ "$desktop_pointer" == START_SETTINGS_DISPOSABLE_QEMU ]]; then
+  [[ -n "$settings_client" ]] || die 'Missing exact built Settings client'
+  settings_client="$(realpath -e "$settings_client")"
+  [[ -f "$settings_client" && -x "$settings_client" ]] || die 'Invalid built Settings client'
+elif [[ -n "$settings_client" ]]; then
+  die 'Settings payload is isolated to its own workload'
+fi
 case "$desktop_pointer" in
   no) ;;
   START_LOCK_DISPOSABLE_QEMU)
     [[ "$shell_startup" == AUTH_DISPOSABLE_QEMU && -n "$desktop_client" ]] ||
       die 'Start lock proof requires the installed authenticated wallpaper profile'
     ;;
-  YES_DISPOSABLE_QEMU|START_DISPOSABLE_QEMU|START_SEARCH_DISPOSABLE_QEMU)
+  YES_DISPOSABLE_QEMU|START_DISPOSABLE_QEMU|START_SEARCH_DISPOSABLE_QEMU|START_SETTINGS_DISPOSABLE_QEMU)
     [[ "$shell_startup" == YES_DISPOSABLE_QEMU && -n "$desktop_client" ]] ||
       die 'Desktop pointer proof requires the installed unlocked wallpaper profile'
     ;;
@@ -194,6 +202,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
           printf '%s\n' "$desktop_pointer" > payload/desktop-pointer-opt-in
           files+=(desktop-pointer-opt-in)
         fi
+        if [[ -n "$settings_client" ]]; then
+          install -m 0555 "$settings_client" payload/melania-settings
+          files+=(melania-settings)
+        fi
       fi
     fi
   fi
@@ -254,6 +266,8 @@ if [[ "$login_load" == graphical-lock ]]; then
         panel_observer+=(--installed-start-pointer)
       elif [[ "$desktop_pointer" == START_SEARCH_DISPOSABLE_QEMU ]]; then
         panel_observer+=(--installed-start-search)
+      elif [[ "$desktop_pointer" == START_SETTINGS_DISPOSABLE_QEMU ]]; then
+        panel_observer+=(--installed-start-settings)
       else
         panel_observer+=(--installed-desktop-startup)
       fi
@@ -312,6 +326,10 @@ if [[ -n "$observer" ]]; then
         [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_HOST_SEARCH_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
            "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_SEARCH_SESSION_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
           die 'Missing Start search capture or authenticated compositor receipt'
+      elif [[ "$desktop_pointer" == START_SETTINGS_DISPOSABLE_QEMU ]]; then
+        [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_SETTINGS_HOST_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+           "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_SETTINGS_VISIBLE=true' "$report/serial.normalized.log")" == 1 ]] ||
+          die 'Missing actual Settings capture or its authenticated compositor receipt'
       fi
     else
     [[ "$(grep -Ec '^MELANIA_QEMU_DM_NATIVE_SHELL_HOST_FIRST_PIXELS_PASS=true changed=[1-9][0-9]*$' "$report/qmp-installed-lock.log")" == 1 &&
