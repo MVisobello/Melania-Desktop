@@ -392,6 +392,13 @@ impl RetainedGpuLayout {
     /// leave later client resizes and drags on the committed placement.
     pub fn place_multihead_buffer(&mut self,slot:u64,width:i32,height:i32,
         outputs:&[crate::output_scale::ScaledOutput])->Result<GpuRect,&'static str> {
+        self.place_multihead_buffer_on(slot,width,height,outputs,None)
+    }
+
+    /// The caller may pin a confirmed launch output. Role identity is never
+    /// changed to influence placement; the existing fit checks still apply.
+    pub fn place_multihead_buffer_on(&mut self,slot:u64,width:i32,height:i32,
+        outputs:&[crate::output_scale::ScaledOutput],preferred:Option<u32>)->Result<GpuRect,&'static str> {
         if let Some(old)=self.geometry(slot) {
             if outputs.len()==1 && (old.width,old.height)==(width,height) &&
                 self.viewport.holds_entire_rect(old) {
@@ -402,19 +409,41 @@ impl RetainedGpuLayout {
         if outputs.len()!=2 || slot==0 {return Err("invalid two-head SHM placement inventory");}
         let mut heads=[outputs[0],outputs[1]];
         heads.sort_unstable_by_key(|head|(head.logical_x,head.id));
-        let head=heads[((slot-1)%2) as usize].logical_rect().ok_or("invalid SHM placement head")?;
+        let chosen=match preferred {
+            Some(id)=>heads.iter().find(|head|head.id==id).ok_or("preferred SHM output is not active")?,
+            None=>&heads[((slot-1)%2) as usize],
+        };
+        let head=chosen.logical_rect().ok_or("invalid SHM placement head")?;
         let (x,y)=retained_gpu_position(slot).ok_or("unallocated SHM placement role")?;
-        let right=i32::try_from(head.width).map_err(|_|"invalid SHM head width")?
-            .checked_sub(width).and_then(|edge|edge.checked_sub(DECORATION_MARGIN))
-            .ok_or("SHM width overflow")?;
-        let bottom=i32::try_from(head.height).map_err(|_|"invalid SHM head height")?
-            .checked_sub(height).and_then(|edge|edge.checked_sub(DECORATION_MARGIN))
-            .ok_or("SHM height overflow")?;
-        if right<DECORATION_MARGIN || bottom<DECORATION_MARGIN {
-            return Err("new XDG window does not fit its target SHM head");
-        }
-        let x=head.x.checked_add(x.clamp(DECORATION_MARGIN,right)).ok_or("SHM output x overflow")?;
-        let y=head.y.checked_add(y.clamp(DECORATION_MARGIN,bottom)).ok_or("SHM output y overflow")?;
+        // A shorter adjacent head can bound the acquired desktop viewport
+        // below this connector's mode. Place against their intersection,
+        // never clamp the client buffer extent or move it to another head.
+        let bounds=|origin:i32,extent:u32,viewport:i32,window:i32|
+            ->Result<(i32,i32),&'static str> {
+            let span=i32::try_from(extent).map_err(|_|"invalid SHM head extent")?;
+            let end=origin.checked_add(span).ok_or("SHM output extent overflow")?.min(viewport);
+            let low=origin.max(0).checked_add(DECORATION_MARGIN).ok_or("SHM origin overflow")?;
+            let high=end.checked_sub(DECORATION_MARGIN).and_then(|edge|edge.checked_sub(window))
+                .ok_or("SHM window extent overflow")?;
+            if window<=0 || low>high {return Err("new XDG window does not fit its target SHM viewport");}
+            Ok((low,high))
+        };
+        let placement_bounds=(||{
+            Ok::<_,&'static str>((
+                bounds(head.x,head.width,self.viewport.width,width)?,
+                bounds(head.y,head.height,self.viewport.height,height)?,
+            ))
+        })();
+        let ((left,right),(top,bottom))=placement_bounds.map_err(|error|{
+            if preferred.is_some() {
+                eprintln!("MELANIA_NATIVE_PREFERRED_SHM_PLACEMENT_REJECTED slot={slot} connector={} buffer={width}x{height} head={},{}:{}x{} viewport={}x{} reason={error}",
+                    chosen.id,head.x,head.y,head.width,head.height,
+                    self.viewport.width,self.viewport.height);
+            }
+            error
+        })?;
+        let x=head.x.checked_add(x).ok_or("SHM output x overflow")?.clamp(left,right);
+        let y=head.y.checked_add(y).ok_or("SHM output y overflow")?.clamp(top,bottom);
         let expected=GpuRect{x,y,width,height};
         if self.viewport.fit(x,y,width,height)!=Some(expected) {
             return Err("initial SHM window exceeds the acquired desktop viewport");
@@ -699,6 +728,33 @@ mod tests {
         assert_eq!(staged.bottom_to_top().map(|(id,_)|id).collect::<Vec<_>>(),[1,2]);
         assert!(stage_horizontal_mode_layout(&original_outputs,&[(43,same),(43,same)]).is_err());
         assert!(stage_horizontal_mode_layout(&original_outputs,&[(42,same),(36,same)]).is_err());
+    }
+
+    #[test]
+    fn explicit_launch_output_keeps_large_window_on_the_launching_head() {
+        use crate::output_scale::{OutputScale120,ScaledOutput};
+        let scale=OutputScale120::new(120).unwrap();
+        let heads=[
+            ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,scale},
+            ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1024,physical_height:768,scale},
+        ];
+        let mut scene=RetainedGpuLayout::with_viewport(GpuViewport::new(2304,800).unwrap());
+        assert!(scene.place_multihead_buffer(4,1020,690,&heads).is_err());
+        assert!(scene.place_multihead_buffer_on(4,1020,690,&heads,Some(99)).is_err());
+        assert!(scene.geometry(4).is_none());
+        let rect=scene.place_multihead_buffer_on(4,1020,690,&heads,Some(36)).unwrap();
+        assert_eq!((rect.width,rect.height),(1020,690));
+        assert!(rect.x>=6 && rect.x+rect.width<=1274 && rect.y>=6 && rect.y+rect.height<=794);
+        assert!(scene.place_multihead_buffer(2,400,300,&heads).unwrap().x>=1286);
+
+        // A 1280x800 primary has more vertical scanout than the common
+        // interaction viewport when the adjacent head is 1024x768.
+        let mut common=RetainedGpuLayout::with_viewport(GpuViewport::new(2304,768).unwrap());
+        let rect=common.place_multihead_buffer_on(4,1020,690,&heads,Some(36)).unwrap();
+        assert_eq!((rect.width,rect.height),(1020,690));
+        assert!(rect.x>=6 && rect.x+rect.width<=1274 && rect.y>=6 && rect.y+rect.height<=762);
+        assert!(common.place_multihead_buffer_on(6,1020,760,&heads,Some(36)).is_err());
+        assert!(common.geometry(6).is_none());
     }
 
     #[test]

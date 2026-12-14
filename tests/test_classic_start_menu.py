@@ -31,7 +31,11 @@ class ClassicStartLayout(unittest.TestCase):
         self.assertIn('gtk::DropDown::from_strings(start_favorites::CATEGORIES)',start)
         self.assertIn('desktop.categories()',PANEL)
         self.assertIn('xdg_shortcut_directory(kind)',start)
-        self.assertIn('Command::new("melania-settings").arg(page).spawn()',start)
+        self.assertIn('app_command("melania-settings").and_then(|mut cmd|cmd.arg(page).spawn())',start)
+        launcher=PANEL.split("fn app_command(",1)[1].split("fn run(",1)[0]
+        self.assertIn('return Ok(Command::new(program))',launcher)
+        self.assertIn('MELANIA_QEMU_GTK_SETTINGS_PAYLOAD',launcher)
+        self.assertIn('metadata.uid()!=0',launcher)
 
     def test_favorites_are_launchable_reorderable_and_bounded(self):
         model=(ROOT/"melania-panel/src/start_favorites.rs").read_text()

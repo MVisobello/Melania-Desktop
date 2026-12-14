@@ -487,7 +487,7 @@ fn inspect_fresh_preview_shm<'a>(
 )->Result<&'a crate::owned_shm::RetainedShmPixels,&'static str> {
     let (pixels,provided)=match update {
         DirectGpuUpdate::Shm(pixels)=>(pixels,None),
-        DirectGpuUpdate::ShmLogical{source,rect}=>(source,Some(*rect)),
+        DirectGpuUpdate::ShmLogical{source,rect,..}=>(source,Some(*rect)),
         _=>return Err("preview expected a new real SHM commit"),
     };
     let r=retained.rect;
@@ -2858,12 +2858,15 @@ fn run_active_multi_shm(
                         let mut layout=RetainedGpuLayout::with_viewport(viewport);
                         Some(layout.place_multihead_buffer(job.1,width,height,flips.scaled_layout().outputs())?)
                     }
-                    DirectGpuUpdate::ShmLogical{rect,..} if scene.get(job.1).is_none()=>{
+                    DirectGpuUpdate::ShmLogical{rect,initial_output,..} if scene.get(job.1).is_none()=>{
                         let mut layout=RetainedGpuLayout::with_viewport(viewport);
-                        let expected=layout.place_multihead_buffer(job.1,rect.width,rect.height,
-                            flips.scaled_layout().outputs())?;
+                        let expected=layout.place_multihead_buffer_on(job.1,rect.width,rect.height,
+                            flips.scaled_layout().outputs(),*initial_output)?;
                         if expected!=*rect {return Err("initial logical SHM placement does not match the acquired outputs".into());}
                         None
+                    }
+                    DirectGpuUpdate::ShmLogical{initial_output:Some(_),..}=>{
+                        return Err("mapped logical SHM role submitted a new initial output".into());
                     }
                     _=>None,
                 };

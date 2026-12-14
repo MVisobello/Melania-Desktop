@@ -31,8 +31,13 @@ pub enum DirectGpuUpdate {
     Buffer(smithay::backend::allocator::dmabuf::Dmabuf),
     Shm(crate::owned_shm::RetainedShmPixels),
     /// Validated full-source viewport with a separate logical XDG extent.
-    /// The multihead worker alone accepts this immutable geometry.
-    ShmLogical {source:crate::owned_shm::RetainedShmPixels,rect:crate::retained_gpu_layout::GpuRect},
+    /// The multihead worker rechecks immutable geometry against its live
+    /// outputs. An initial preferred connector is compositor-owned metadata.
+    ShmLogical {
+        source:crate::owned_shm::RetainedShmPixels,
+        rect:crate::retained_gpu_layout::GpuRect,
+        initial_output:Option<u32>,
+    },
     /// Owned pixels from a server-admitted layer role on one live output.
     /// No legacy/direct DMA-BUF worker accepts this transport.
     ShmLayer {

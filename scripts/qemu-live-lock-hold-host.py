@@ -407,6 +407,44 @@ def prove_native_start_search(args, before, deadline, phase):
     print("MELANIA_QEMU_DM_NATIVE_START_HOST_SEARCH_PASS=true",flush=True)
 
 
+def prove_native_start_settings(args, before, deadline, phase):
+    native_start_clicker(args)(30, 755)
+    limit = min(deadline, time.monotonic() + 10)
+    while time.monotonic() < limit:
+        opened = dump(args.qmp, args.report / "native-start-settings-opened-0.ppm", 0)
+        if start_visual_delta(before[0], opened, opened=True) is not None:
+            break
+        time.sleep(0.08)
+    else:
+        raise RuntimeError("Start did not open for the installed Settings launch")
+    if dump(args.qmp, args.report / "native-start-settings-opened-1.ppm", 1) != before[1]:
+        raise RuntimeError("Opening Start changed the secondary output")
+    phase.sendall(b"F")
+    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_START_SEARCH_FOCUSED=true", deadline)
+    for count, code in enumerate("impostazioni", 1):
+        press_key(args.qmp, code, edge_delay=0.025)
+        phase.sendall(b"K")
+        wait_marker(args.serial, f"MELANIA_QEMU_DM_NATIVE_START_SETTINGS_LETTER={count:02d}", deadline)
+    phase.sendall(b"H")
+    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_START_SETTINGS_QUERY_READY=true", deadline)
+    press_key(args.qmp, "ret", edge_delay=0.025)
+    phase.sendall(b"V")
+    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_START_SETTINGS_VISIBLE=true", deadline)
+    first = dump(args.qmp, args.report / "native-start-settings-app-0.ppm", 0)
+    second = dump(args.qmp, args.report / "native-start-settings-app-1.ppm", 1)
+    if second != before[1] or first[0] != before[0][0]:
+        raise RuntimeError("Settings launch changed the unselected output or desktop extent")
+    width, height = first[0]
+    # The upper desktop is outside the Start menu and does not include the
+    # taskbar. Visibility requires actual new application pixels there.
+    start = 3*width*80
+    end = 3*width*270
+    changed = sum(first[1][at:at+3] != before[0][1][at:at+3] for at in range(start, end, 3))
+    if changed < 2000 or first == opened:
+        raise RuntimeError("No visible Settings window after its KMS acknowledgement")
+    print("MELANIA_QEMU_DM_NATIVE_START_SETTINGS_HOST_PASS=true", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("serial", "qmp", "phase", "report"):
@@ -436,11 +474,14 @@ def main():
                         help="Verify actual Start open/close/reopen through the installed taskbar")
     parser.add_argument("--installed-start-search", action="store_true",
                         help="Verify actual Start keyboard search and Escape retirement")
+    parser.add_argument("--installed-start-settings", action="store_true",
+                        help="Verify actual installed Settings launched by Start search")
     args = parser.parse_args()
     extra_modes = sum((args.installed_retained_panel, args.installed_shell_startup,
                        args.installed_empty_shell_lock, args.installed_desktop_startup,
                        args.installed_desktop_lock, args.installed_desktop_pointer,
-                       args.installed_start_pointer, args.installed_start_search, args.installed_start_lock))
+                       args.installed_start_pointer, args.installed_start_search, args.installed_start_lock,
+                       args.installed_start_settings))
     if extra_modes and not args.installed_graphical_auth:
         parser.error("installed panel probes require --installed-graphical-auth transport")
     if extra_modes > 1:
@@ -464,7 +505,7 @@ def main():
         # virtio-serial port negotiation with the first B/L phase byte.
         connect_phase(phase, args.phase, deadline)
         if (args.installed_desktop_startup or args.installed_desktop_pointer or
-                args.installed_start_pointer or args.installed_start_search):
+                args.installed_start_pointer or args.installed_start_search or args.installed_start_settings):
             desktop = capture_native_desktop_startup(args, deadline)
             if args.installed_desktop_pointer:
                 verify_native_desktop_context(args, desktop, deadline)
@@ -472,6 +513,8 @@ def main():
                 prove_native_start_pointer(args, desktop, deadline)
             elif args.installed_start_search:
                 prove_native_start_search(args, desktop, deadline, phase)
+            elif args.installed_start_settings:
+                prove_native_start_settings(args, desktop, deadline, phase)
             phase.sendall(b"Q")
             wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
             print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)

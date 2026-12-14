@@ -290,6 +290,49 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
           await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS=false$'
           await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_REMOVED_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
           printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SEARCH_HIDDEN=true'
+        elif [[ -e "$payload/desktop-pointer-opt-in" &&
+                "$(cat "$payload/desktop-pointer-opt-in")" == START_SETTINGS_DISPOSABLE_QEMU ]]; then
+          phase_expect F
+          await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS=true$'
+          printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SEARCH_FOCUSED=true'
+          search_count=0
+          for letter in 23 50 25 24 31 20 30 44 23 24 49 23; do
+            phase_expect K
+            search_count=$((search_count+1))
+            end=$((SECONDS+8))
+            while :; do
+              live_graphical || die lost_settings_search_session
+              mapfile -t search_edges < <(grep -F 'MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE ' "$log")
+              if (( ${#search_edges[@]} >= 2*search_count )); then break; fi
+              (( SECONDS < end )) || die "missing_settings_key_pair: $search_count"
+              sleep .05
+            done
+            [[ ${#search_edges[@]} == "$((2*search_count))" &&
+               "${search_edges[2*search_count-2]}" == "MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE code=$letter pressed=true visible=true" &&
+               "${search_edges[2*search_count-1]}" == "MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE code=$letter pressed=false visible=true" ]] ||
+              die "unexpected_settings_key_pair: $search_count"
+            printf 'MELANIA_QEMU_DM_NATIVE_START_SETTINGS_LETTER=%02d\n' "$search_count"
+          done
+          phase_expect H
+          await_graphical "$base/user/panel.log" '^MELANIA_QEMU_GTK_START_SETTINGS_QUERY_EXACT=true$'
+          printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SETTINGS_QUERY_READY=true'
+          phase_expect V
+          await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE code=28 pressed=true visible=true$'
+          await_graphical "$log" '^MELANIA_NATIVE_START_SETTINGS_KMS_ACK_PID=[1-9][0-9]*$'
+          await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_REMOVED_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
+          settings_pid="$(sed -n 's/^MELANIA_NATIVE_START_SETTINGS_KMS_ACK_PID=//p' "$log" | sort -u)"
+          [[ "$settings_pid" =~ ^[1-9][0-9]*$ &&
+             "$(readlink "/proc/$settings_pid/exe")" == "$payload/melania-settings" &&
+             "$(cat "/proc/$settings_pid/cgroup")" == "0::$cgroup" &&
+             "$(awk '/^PPid:/{print $2}' "/proc/$settings_pid/status")" == "$shell_pid" &&
+             "$(stat -c %u "/proc/$settings_pid")" == "$uid" ]] ||
+            die installed_settings_is_not_the_panel_child
+          settings_bus_owner="$(/usr/bin/setpriv --reuid "$uid" --regid "$(id -g "$guest")" --clear-groups \
+            /usr/bin/busctl --address="unix:path=/run/user/$uid/bus" --timeout=2 call \
+            org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID \
+            s org.melaniadesktop.Settings)" || die installed_settings_not_on_user_bus
+          [[ "$settings_bus_owner" == "u $settings_pid" ]] || die installed_settings_bus_owner_mismatch
+          printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SETTINGS_VISIBLE=true'
         fi
         phase_expect Q
         exec {phase}>&-

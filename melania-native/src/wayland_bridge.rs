@@ -654,6 +654,7 @@ struct BridgeState {
     native_desktop_pointer_fixture:bool,
     native_start_fixture:bool,
     native_start_search_fixture:bool,
+    native_start_settings_fixture:bool,
     native_start_search_held:Option<u32>,
     native_start_left_device:Option<String>,
     native_desktop_right_device:Option<String>,
@@ -994,15 +995,29 @@ impl BridgeState {
                         _=>return Err("unexpected queued resize buffer".into()),
                     }
                 } else {
-                    let rect=if let Some(outputs)=self.verified_shm_outputs.as_ref()
+                    let (rect,initial_output)=if let Some(outputs)=self.verified_shm_outputs.as_ref()
                         .filter(|known|known.legacy_physical_scale.is_none()) {
-                        self.direct_gpu_layout.place_multihead_buffer(slot,width,height,outputs.layout.outputs())?
+                        let launch_output=if self.native_start_settings_fixture &&
+                            self.direct_gpu_layout.geometry(slot).is_none() &&
+                            surface.client().and_then(|client|
+                                client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid))
+                                .is_some_and(|pid|std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref()==
+                                    Some(std::path::Path::new("/mnt/melania-native-package/melania-settings")))
+                        {
+                            Some(self.current_start_panel_geometry()
+                                .ok_or("Settings activation lost its confirmed launch output")?.0)
+                        } else {None};
+                        let rect=self.direct_gpu_layout.place_multihead_buffer_on(
+                            slot,width,height,outputs.layout.outputs(),launch_output)?;
+                        (rect,launch_output)
                     } else {
-                        self.direct_gpu_layout.update_buffer(slot,width,height)?
+                        (self.direct_gpu_layout.update_buffer(slot,width,height)?,None)
                     };
-                    if logical_shm {
+                    // Preserve the same launch-output selection in the
+                    // worker ticket even at integer (1:1) buffer scale.
+                    if logical_shm || initial_output.is_some() {
                         let DirectGpuUpdate::Shm(source)=update else {return Err("logical SHM source changed type".into());};
-                        DirectGpuUpdate::ShmLogical{source,rect}
+                        DirectGpuUpdate::ShmLogical{source,rect,initial_output}
                     } else {update}
                 };
                 // Only the exact selected update enters the ACK ledger.
@@ -1366,6 +1381,17 @@ impl BridgeState {
             if persistent_direct &&
                 !self.direct_gpu_clients.finish(&completed.key,&completed.resource) {
                 return Err("persistent GPU client receipt does not match active sampling".into());
+            }
+            if is_live && self.native_start_settings_fixture && persistent_direct {
+                if let Some(pid)=completed.key.client().and_then(|client|
+                    client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid))
+                {
+                    if std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref()==
+                        Some(std::path::Path::new("/mnt/melania-native-package/melania-settings"))
+                    {
+                        println!("MELANIA_NATIVE_START_SETTINGS_KMS_ACK_PID={pid}");
+                    }
+                }
             }
             if is_shm_client {
                 self.direct_gpu_shm_inflight.take();
@@ -6671,7 +6697,9 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                     .is_some_and(|menu|state.focused.as_ref()==Some(&menu));
                 let eligible=if pressed {
                     visible && state.native_start_search_held.is_none() &&
-                        matches!(code.checked_sub(8),Some(18|23|33|38|1))
+                        if state.native_start_settings_fixture {
+                            matches!(code.checked_sub(8),Some(20|23|24|25|28|30|31|44|49|50))
+                        } else {matches!(code.checked_sub(8),Some(18|23|33|38|1))}
                 } else {state.native_start_search_held==Some(code)};
                 if !eligible {return;}
                 state.native_start_search_held=pressed.then_some(code);
@@ -9370,7 +9398,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         retained_next_role:0,retained_ticket:None,
         native_shell_child_pid:None,native_shell_bootstrap_painted:false,
         native_desktop_child_pid:None,native_desktop_bootstrap_painted:false,
-        native_desktop_pointer_fixture:false,native_start_fixture:false,native_start_search_fixture:false,native_start_search_held:None,native_start_left_device:None,native_desktop_right_device:None,
+        native_desktop_pointer_fixture:false,native_start_fixture:false,native_start_search_fixture:false,native_start_settings_fixture:false,native_start_search_held:None,native_start_left_device:None,native_desktop_right_device:None,
         layer_pixels_mode:std::env::var("MELANIA_NATIVE_LAYER_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),
         gtk_layer_mode:std::env::var("MELANIA_NATIVE_GTK_MULTISURFACE")
@@ -10096,6 +10124,13 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if state.native_start_fixture && !native_empty_lock=>true,
         _=>return Err("Start search requires the isolated unlocked Start profile".into()),
+    };
+    state.native_start_settings_fixture=match std::env::var("MELANIA_NATIVE_QEMU_START_SETTINGS").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.native_start_search_fixture && desktop_bootstrap &&
+            installed_login.is_some() && !native_empty_lock && !qemu_graphical_auth &&
+            !state.qemu_lock_shortcut=>true,
+        _=>return Err("Start Settings requires the isolated unlocked installed search profile".into()),
     };
     let panel_scope=multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&
@@ -11163,6 +11198,16 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                 kernel_peer_pid=u32::try_from(credentials.pid).ok().filter(|pid|*pid>1);
                 if state.native_shell_child_pid.is_some() {
                     if credentials.uid!=unsafe { libc::geteuid() } {continue;}
+                    if state.native_start_settings_fixture &&
+                        kernel_peer_pid!=state.native_shell_child_pid &&
+                        kernel_peer_pid!=state.native_desktop_child_pid {
+                        let Some(pid)=kernel_peer_pid else {continue;};
+                        if std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref()!=
+                            Some(std::path::Path::new("/mnt/melania-native-package/melania-settings")) {
+                            continue;
+                        }
+                        println!("MELANIA_NATIVE_START_SETTINGS_KERNEL_PEER={pid}");
+                    }
                     if kernel_peer_pid==state.native_shell_child_pid {
                         println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_KERNEL_PEER=true");
                     }
