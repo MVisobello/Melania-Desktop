@@ -44,6 +44,29 @@ pub fn plan_active_output_probes(
 }
 
 
+/// Preflight framebuffer-size swapchains against the actual startup modes.
+/// The borrowed console framebuffer origin is not carried into a new
+/// mode-sized buffer. Nonzero origins need a different, modeset-capable
+/// startup path and must fail closed on this page-flip-only path.
+pub(crate) fn plan_initial_page_flip_swapchains<M:Copy+PartialEq>(
+    topology:&NativeOutputTopology,
+    timings:&[crate::native_output_topology::ActiveOutputTiming<M>],
+    key:impl Fn(M)->Option<crate::outputs::ExactModeKey>,
+    max_bytes:usize,
+)->Result<Vec<OutputBufferProbe>,String> {
+    let observed=crate::native_output_topology::observe_startup_outputs(topology,timings,key)?;
+    if observed.iter().any(|head|head.original.position!=(0,0)) {
+        return Err("mode-sized page-flip swapchains cannot adopt nonzero console FB origins".into());
+    }
+    let allocations=plan_active_output_probes(topology)?;
+    let total=allocations.iter().try_fold(0usize,|sum,probe|sum.checked_add(probe.bytes))
+        .ok_or("startup swapchain aggregate allocation overflow")?;
+    if total>max_bytes {
+        return Err("startup scanout swapchains exceed their aggregate memory budget".into());
+    }
+    Ok(allocations)
+}
+
 /// Proposed extended desktop layout for one real DRM card. Connector IDs
 /// remain attached to their CRTC; framebuffer viewport offsets are NOT
 /// desktop positions. This is a deterministic initial arrangement only,
@@ -118,6 +141,30 @@ mod tests {
     use super::*;
     use drm::control::{self,framebuffer};
     use crate::native_output_topology::ActiveOutputRoute;
+    #[test]
+    fn page_flip_startup_requires_exact_modes_origins_and_buffer_budget() {
+        use crate::{native_output_topology::ActiveOutputTiming,outputs::ExactModeKey};
+        let portrait=output(22,5,81,1200,1920);
+        let landscape=output(8,19,82,1920,1080);
+        let p=ActiveOutputTiming{crtc:portrait.crtc,position:(0,0),
+            mode:ExactModeKey{width:1200,height:1920,refresh_millihz:50_000}};
+        let q=ActiveOutputTiming{crtc:landscape.crtc,position:(0,0),
+            mode:ExactModeKey{width:1920,height:1080,refresh_millihz:59_940}};
+        let single=NativeOutputTopology{active:vec![portrait]};
+        let single_bytes=1200*1920*8;
+        let one=plan_initial_page_flip_swapchains(&single,&[p],Some,single_bytes).unwrap();
+        assert_eq!((one[0].connector,one[0].bytes),(portrait.connector,single_bytes));
+        let pair=NativeOutputTopology{active:vec![portrait,landscape]};
+        let pair_bytes=single_bytes+1920*1080*8;
+        let two=plan_initial_page_flip_swapchains(&pair,&[q,p],Some,pair_bytes).unwrap();
+        assert_eq!([two[0].connector,two[1].connector],[portrait.connector,landscape.connector]);
+        assert!(plan_initial_page_flip_swapchains(&pair,&[p,q],Some,pair_bytes-1).is_err());
+        let shifted=ActiveOutputTiming{position:(1,0),..p};
+        assert!(plan_initial_page_flip_swapchains(&pair,&[q,shifted],Some,pair_bytes).is_err());
+        let wrong=ActiveOutputTiming{mode:ExactModeKey{width:1000,..p.mode},..p};
+        assert!(plan_initial_page_flip_swapchains(&pair,&[q,wrong],Some,pair_bytes).is_err());
+    }
+
     fn output(conn:u32,scanout:u32,fb:u32,w:u16,h:u16)->ActiveOutputRoute {
         ActiveOutputRoute {
             connector:control::from_u32(conn).unwrap(),
