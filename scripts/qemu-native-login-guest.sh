@@ -276,6 +276,16 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       printf 'MELANIA_QEMU_DM_NATIVE_SHELL_HEIGHT=%s\n' "$panel_height"
       printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_READY=true'
       if [[ "$empty_shell_lock" != yes ]]; then
+        if [[ -e "$payload/desktop-pointer-opt-in" &&
+                "$(cat "$payload/desktop-pointer-opt-in")" == START_SEARCH_DISPOSABLE_QEMU ]]; then
+          phase_expect F
+          await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS=true$'
+          printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SEARCH_FOCUSED=true'
+          phase_expect H
+          await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS=false$'
+          await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_REMOVED_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
+          printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SEARCH_HIDDEN=true'
+        fi
         phase_expect Q
         exec {phase}>&-
         publish_root_observation "$old_id" shell-startup-complete

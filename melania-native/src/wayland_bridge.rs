@@ -653,6 +653,8 @@ struct BridgeState {
     native_desktop_bootstrap_painted:bool,
     native_desktop_pointer_fixture:bool,
     native_start_fixture:bool,
+    native_start_search_fixture:bool,
+    native_start_search_held:Option<u32>,
     native_start_left_device:Option<String>,
     native_desktop_right_device:Option<String>,
     retained_panel_probe:[Option<RetainedPanelProbe>;RetainedShellSurface::COUNT],
@@ -5938,6 +5940,37 @@ impl BridgeState {
         (area.rect==area.clipped).then_some((connector,area.rect))
     }
 
+    fn confirmed_start_search_surface(&self)->Option<WlSurface> {
+        if !self.native_start_search_fixture {return None;}
+        let panel=self.confirmed_start_panel()?;
+        let menu=self.retained_panel_probe[RetainedShellSurface::Start.index()].as_ref()?;
+        let role=menu.surface.wl_surface();
+        let live=&self.verified_shm_outputs.as_ref()?.layout;
+        if !menu.mapped || menu.destroyed || !role.is_alive() || menu.above_panel!=Some(panel) ||
+            self.known_window_surfaces.get(menu.slot)!=Some(role) ||
+            !menu.binding.still_current(&self.presented_output_membership,live) ||
+            menu.pending.as_ref().is_some_and(|(_,job)|matches!(job,RetainedPanelFlight::Remove)) ||
+            matches!(&menu.inflight,Some(RetainedPanelFlight::Remove)) ||
+            self.presented_output_membership.assignment(role)?.entered.as_slice()!=[panel.0] {
+            return None;
+        }
+        Some(role.clone())
+    }
+
+    fn set_retained_start_search_focus(&mut self,visible:bool) {
+        if !self.native_start_search_fixture{return;}
+        let owned=self.retained_panel_probe[RetainedShellSurface::Start.index()].as_ref()
+            .map(|menu|menu.surface.wl_surface().clone());
+        let next=if visible {self.confirmed_start_search_surface()} else {None};
+        if next==self.focused || (next.is_none() && self.focused!=owned) {return;}
+        let keyboard=self.seat.get_keyboard().expect("keyboard");
+        let target=self.native_keyboard_target(next.clone());
+        if next.is_some() && target.is_none() {return;}
+        keyboard.set_focus(self,target,SERIAL_COUNTER.next_serial());
+        self.focused=next;
+        println!("MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS={}",self.focused.is_some());
+    }
+
     fn commit_retained_panel(&mut self,index:usize,surface:&WlSurface)->Result<(),Box<dyn Error>> {
         use melania_native::native_surface_output_wire::CommittedLayerBuffer;
         let (attrs,buffer,scale,transform,viewport)=with_states(surface,|states|{
@@ -5962,6 +5995,7 @@ impl BridgeState {
         if panel.above_panel.is_some() && start_panel!=panel.above_panel {
             if let Some(BufferAssignment::NewBuffer(source))=buffer {source.release();}
             panel.queue_removal();
+            if index==RetainedShellSurface::Start.index() {self.set_retained_start_search_focus(false);}
             return self.submit_continuous_frame();
         }
         let (rect,visible)=match panel.place(request) {
@@ -5981,6 +6015,7 @@ impl BridgeState {
                 if !panel.owns_inflight_buffer(source){source.release();}
             }
             panel.queue_removal();
+            if index==RetainedShellSurface::Start.index() {self.set_retained_start_search_focus(false);}
             return self.submit_continuous_frame();
         }
         if panel.configure.is_none_or(|(_,old)|old!=extent) {
@@ -6176,6 +6211,9 @@ impl BridgeState {
                 self.retained_panel_probe[index]=None;
             }
         }
+        if index==RetainedShellSurface::Start.index() || index==RetainedShellSurface::Panel.index() {
+            self.set_retained_start_search_focus(true);
+        }
         Ok(())
     }
 }
@@ -6307,6 +6345,9 @@ impl WlrLayerShellHandler for BridgeState {
     }
     fn layer_destroyed(&mut self,role:WlrLayerSurface){
         if let Some(index)=self.retained_shell_index(role.wl_surface()) {
+            if index==RetainedShellSurface::Start.index() || index==RetainedShellSurface::Panel.index() {
+                self.set_retained_start_search_focus(false);
+            }
             let panel=self.retained_panel_probe[index].as_mut().expect("matched shell role");
             panel.destroyed=true;
             panel.queue_removal();
@@ -6422,10 +6463,11 @@ fn register(state:&mut BridgeState,device:libinput::Device) {
     };
     if caps.any() {
         let id=InputDevice::id(&device);
-        // libinput's Keyboard capability also includes platform power keys
-        // and the emulated PS/2 keyboard. In the isolated live-lock fixture
-        // bind the editor only to the explicitly connected QEMU USB keyboard.
-        let fixture_keyboard=state.live_lock_hold.is_some() && caps.keyboard &&
+        // Platform power keys and the emulated PS/2 keyboard also report
+        // Keyboard. The protected prompt and the separate installed search
+        // proof both need the explicitly registered QEMU USB keyboard.
+        let fixture_keyboard=(state.live_lock_hold.is_some() || state.native_start_search_fixture) &&
+            caps.keyboard &&
             device.id_vendor()==0x0627 && device.id_product()==0x0001 && {
                 // SAFETY: this Device came from the live udev-backed context
                 // of this event loop; its udev object is only read here.
@@ -6436,6 +6478,9 @@ fn register(state:&mut BridgeState,device:libinput::Device) {
             };
         let registered=state.lifecycle.input_registry_mut()
             .device_added_with_qemu_prompt_keyboard(id.clone(),caps,fixture_keyboard).is_ok();
+        if state.native_start_search_fixture && fixture_keyboard && registered {
+            println!("MELANIA_NATIVE_RETAINED_START_SEARCH_USB_REGISTERED=true");
+        }
         if state.live_lock_hold.is_some() && (caps.keyboard || caps.pointer) {
             println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_INPUT_DEVICE keyboard={} pointer={} fixture_usb={fixture_keyboard} registered={registered}",
                 caps.keyboard,caps.pointer);
@@ -6578,6 +6623,10 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 state.native_start_left_device=None;
                 state.continuous_submission_failure.record("Start fixture lost the device holding its left button".into());
             }
+            if state.native_start_search_fixture {
+                state.native_start_search_held=None;
+                state.set_retained_start_search_focus(false);
+            }
             state.pointer_buttons_held.clear();
             state.gpu_resize_pending=None;
             state.gpu_resize_latest=None;
@@ -6603,6 +6652,33 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
         InputEvent::Keyboard {event} => {
             let device_registered=state.lifecycle.input_registry_mut()
                 .event(&InputDevice::id(&event.device())).is_ok();
+            if state.native_start_search_fixture {
+                let device=InputDevice::id(&event.device());
+                if !device_registered ||
+                    state.lifecycle.input_registry().unique_qemu_prompt_keyboard()!=Some(device.as_str()) {
+                    return;
+                }
+                // First search proof only: the four actual keys for "file"
+                // and Escape. No activation key or global shortcut forwarding.
+                let code=u32::from(event.key_code());
+                let pressed=event.state()==KeyState::Pressed;
+                let visible=state.confirmed_start_search_surface()
+                    .is_some_and(|menu|state.focused.as_ref()==Some(&menu));
+                let eligible=if pressed {
+                    visible && state.native_start_search_held.is_none() &&
+                        matches!(code.checked_sub(8),Some(18|23|33|38|1))
+                } else {state.native_start_search_held==Some(code)};
+                if !eligible {return;}
+                state.native_start_search_held=pressed.then_some(code);
+                if !visible {state.set_retained_start_search_focus(false);}
+                let keyboard=state.seat.get_keyboard().expect("keyboard");
+                keyboard.input::<(),_>(state,event.key_code(),event.state(),
+                    SERIAL_COUNTER.next_serial(),event.time_msec(),|_,_,_|FilterResult::Forward);
+                if visible {state.delivered_keys+=1;}
+                println!("MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE code={} pressed={} visible={}",
+                    code-8,pressed,visible);
+                return;
+            }
             // QEMU-only diagnostics: input-send-event succeeding does NOT
             // prove that the guest kernel or libinput delivered a key.
             // Emit the raw evdev code before applying our Start shortcut,
@@ -7434,6 +7510,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
 /// as the protocol focus owner after its libseat/DRM epoch has been revoked.
 /// This emits normal Wayland leave/focus-change messages, not synthetic input.
 fn revoke_wayland_focus_for_lost_seat(state:&mut BridgeState) {
+    state.native_start_search_held=None;
     let keyboard=state.seat.get_keyboard().expect("keyboard");
     keyboard.set_focus(state,None,SERIAL_COUNTER.next_serial());
     state.focused=None;
@@ -9288,7 +9365,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         retained_next_role:0,retained_ticket:None,
         native_shell_child_pid:None,native_shell_bootstrap_painted:false,
         native_desktop_child_pid:None,native_desktop_bootstrap_painted:false,
-        native_desktop_pointer_fixture:false,native_start_fixture:false,native_start_left_device:None,native_desktop_right_device:None,
+        native_desktop_pointer_fixture:false,native_start_fixture:false,native_start_search_fixture:false,native_start_search_held:None,native_start_left_device:None,native_desktop_right_device:None,
         layer_pixels_mode:std::env::var("MELANIA_NATIVE_LAYER_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),
         gtk_layer_mode:std::env::var("MELANIA_NATIVE_GTK_MULTISURFACE")
@@ -10005,6 +10082,11 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         Ok("YES_DISPOSABLE_QEMU") if desktop_bootstrap && !native_empty_lock &&
             !state.native_desktop_pointer_fixture=>true,
         _=>return Err("Start proof requires its isolated installed unlocked wallpaper profile".into()),
+    };
+    state.native_start_search_fixture=match std::env::var("MELANIA_NATIVE_QEMU_START_SEARCH").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if state.native_start_fixture && !native_empty_lock=>true,
+        _=>return Err("Start search requires the isolated unlocked Start profile".into()),
     };
     let panel_scope=multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&

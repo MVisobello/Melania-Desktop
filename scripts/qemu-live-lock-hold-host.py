@@ -338,6 +338,70 @@ def prove_native_start_pointer(args, before, deadline):
     print("MELANIA_QEMU_DM_NATIVE_START_HOST_POINTER_PASS=true", flush=True)
 
 
+def prove_native_start_search(args, before, deadline, phase):
+    lines = args.serial.read_text(errors="replace").replace("\r", "")
+    reports = re.findall(r"^MELANIA_QEMU_DM_NATIVE_DESKTOP_POINTER_VIEWPORT=(2304)x(768|800)$",
+                         lines, re.M)
+    if len(reports) != 1:
+        raise RuntimeError("missing or ambiguous Start tablet viewport")
+    width, height = map(int, reports[0])
+
+    def click_launcher():
+        coords = (round(30*32767/(width-1)), round(755*32767/(height-1)))
+        qmp_input(args.qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
+                              for axis, value in zip(("x", "y"), coords)))
+        for down in (True, False):
+            qmp_input(args.qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
+
+    def key(qcode):
+        for down in (True, False):
+            qmp_input(args.qmp, {"type": "key", "data": {"down": down,
+                      "key": {"type": "qcode", "data": qcode}}})
+
+    def diff_region(first, second, box):
+        x0,y0,x1,y1=box
+        return sum(first[1][at:at+3] != second[1][at:at+3]
+                   for y in range(y0,y1) for x in range(x0,x1)
+                   for at in (3*(1280*y+x),))
+
+    def capture(stage, predicate):
+        limit = min(deadline, time.monotonic()+10)
+        while time.monotonic() < limit:
+            primary = dump(args.qmp,args.report/f"native-search-{stage}-0.ppm",0)
+            if predicate(primary):
+                break
+            time.sleep(.08)
+        else:
+            raise RuntimeError(f"no expected Start search frame for {stage}")
+        second = dump(args.qmp,args.report/f"native-search-{stage}-1.ppm",1)
+        if second != before[1]:
+            raise RuntimeError(f"Start search changed unselected output in {stage}")
+        return primary
+
+    query=(54,329,421,363)
+    results=(25,377,510,660)
+    click_launcher()
+    opened=capture("opened",lambda p:start_visual_delta(before[0],p,opened=True) is not None)
+    phase.sendall(b"F")
+    wait_marker(args.serial,"MELANIA_QEMU_DM_NATIVE_START_SEARCH_FOCUSED=true",deadline)
+    for name in "file":
+        key(name)
+    searched=capture("typed",lambda p:start_visual_delta(before[0],p,opened=True) is not None
+                     and diff_region(opened,p,query)>=80 and diff_region(opened,p,results)>=1000)
+    key("esc")
+    capture("escaped",lambda p:start_visual_delta(before[0],p,opened=False) is not None)
+    phase.sendall(b"H")
+    wait_marker(args.serial,"MELANIA_QEMU_DM_NATIVE_START_SEARCH_HIDDEN=true",deadline)
+    key("f")  # Closed, the registered key must not reach the old search field.
+    capture("closed-key",lambda p:start_visual_delta(before[0],p,opened=False) is not None)
+    click_launcher()
+    capture("reopened",lambda p:start_visual_delta(before[0],p,opened=True) is not None
+            and diff_region(opened,p,query)<=120 and diff_region(searched,p,results)>=1000)
+    click_launcher()
+    capture("retired",lambda p:start_visual_delta(before[0],p,opened=False) is not None)
+    print("MELANIA_QEMU_DM_NATIVE_START_HOST_SEARCH_PASS=true",flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("serial", "qmp", "phase", "report"):
@@ -363,10 +427,13 @@ def main():
                         help="Verify actual desktop context menu with registered USB tablet input")
     parser.add_argument("--installed-start-pointer", action="store_true",
                         help="Verify actual Start open/close/reopen through the installed taskbar")
+    parser.add_argument("--installed-start-search", action="store_true",
+                        help="Verify actual Start keyboard search and Escape retirement")
     args = parser.parse_args()
     extra_modes = sum((args.installed_retained_panel, args.installed_shell_startup,
                        args.installed_empty_shell_lock, args.installed_desktop_startup,
-                       args.installed_desktop_lock, args.installed_desktop_pointer, args.installed_start_pointer))
+                       args.installed_desktop_lock, args.installed_desktop_pointer,
+                       args.installed_start_pointer, args.installed_start_search))
     if extra_modes and not args.installed_graphical_auth:
         parser.error("installed panel probes require --installed-graphical-auth transport")
     if extra_modes > 1:
@@ -387,12 +454,15 @@ def main():
         # Establish the host end while the VM boots. Do not mix late
         # virtio-serial port negotiation with the first B/L phase byte.
         connect_phase(phase, args.phase, deadline)
-        if args.installed_desktop_startup or args.installed_desktop_pointer or args.installed_start_pointer:
+        if (args.installed_desktop_startup or args.installed_desktop_pointer or
+                args.installed_start_pointer or args.installed_start_search):
             desktop = capture_native_desktop_startup(args, deadline)
             if args.installed_desktop_pointer:
                 verify_native_desktop_context(args, desktop, deadline)
             elif args.installed_start_pointer:
                 prove_native_start_pointer(args, desktop, deadline)
+            elif args.installed_start_search:
+                prove_native_start_search(args, desktop, deadline, phase)
             phase.sendall(b"Q")
             wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
             print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)
