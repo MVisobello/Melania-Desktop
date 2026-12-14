@@ -9719,9 +9719,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         }
     })?;
 
-    let live_stream=std::env::var("MELANIA_NATIVE_LIVE_STREAM")
-        .as_deref()==Ok("YES_QEMU_VM");
-    if live_stream && !state.pixel_probe {
+    // The packaged presenter uses the typed libseat transport, not a
+    // diagnostic client-pixel stream. Validate the effective profile here.
+    let live_stream=state.live_stream;
+    if live_stream && !installed_renderer && !state.pixel_probe {
         return Err("live KMS stream needs explicit QEMU client-pixel probe".into());
     }
     if state.frame_callbacks_probe && !live_stream {
