@@ -137,6 +137,10 @@ impl PackagedShell {
     /// active seat and bus, before and after the renderer startup receipt.
     pub(super) fn check_renderer_seat(&self,seat:&str)->Result<(),Box<dyn Error>> {
         let identity=self.login.identity();
+        let runtime=PathBuf::from("/run/user").join(identity.uid().to_string());
+        if std::env::var_os("XDG_RUNTIME_DIR").as_deref()!=Some(runtime.as_os_str()) {
+            return Err("packaged renderer runtime is not the authenticated user runtime".into());
+        }
         if identity.seat()!=seat || unsafe {libc::getuid()}!=identity.uid() ||
             unsafe {libc::geteuid()}!=identity.uid() {
             return Err("packaged renderer has a different login user or seat".into());

@@ -550,6 +550,7 @@ struct BridgeState {
     // Strictly disposable QEMU mode: continue dispatching damage until a
     // real SIGINT/SIGTERM, then drain ACKs and restore the owned CRTC.
     persistent_kms_mode:bool,
+    installed_renderer_transport:bool,
     persistent_shutdown_requested:bool,
     persistent_shutdown_signal:Arc<AtomicBool>,
     continuous_worker:Option<ContinuousKmsWorker>,
@@ -1659,7 +1660,8 @@ impl BridgeState {
     }
     fn persistent_gpu_resize(&self)->bool {
         self.persistent_kms_mode && self.direct_gpu_sender.is_some() &&
-            std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM")
+            (self.installed_renderer_transport ||
+             std::env::var("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").as_deref()==Ok("YES_QEMU_VM"))
     }
 
     fn gpu_resize_can_submit(&self)->bool {
@@ -9194,6 +9196,30 @@ pub fn run_for_installed_login(check:&InstalledLoginCheck<'_>) -> Result<(),Box<
 }
 
 fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<(),Box<dyn Error>> {
+    run_with_profile(installed_login,None)
+}
+
+/// Internal packaged profile; no CLI, login-manager registration, or
+/// change to the default session. The launcher must still pin the exact
+/// authenticated login/VT and provide the checked package provenance.
+#[allow(dead_code)]
+fn run_for_verified_package(
+    check:&InstalledLoginCheck<'_>,package:&native_shell_child::PackagedShell,
+)->Result<(),Box<dyn Error>> {
+    run_with_profile(Some(check),Some(package))
+}
+
+fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
+    package:Option<&native_shell_child::PackagedShell>,
+)->Result<(),Box<dyn Error>> {
+    let installed_renderer=package.is_some();
+    if installed_renderer && std::env::vars_os().any(|(name,_)|{
+        let name=name.as_encoded_bytes();
+        name.starts_with(b"MELANIA_NATIVE_") || name.starts_with(b"MELANIA_QEMU_") ||
+            name==b"DISPLAY" || name==b"WAYLAND_DISPLAY"
+    }) {
+        return Err("packaged session refuses diagnostic or nested environment settings".into());
+    }
     let shutdown_flag=Arc::new(AtomicBool::new(false));
     // Main has already required explicit consent, QEMU DMI and dedicated VT.
     let (prepared_vt_enabled,idle_vt_loss,pending_vt_loss,dual_idle_vt,gbm_shm_vt,direct_shm_vt)=match std::env::var("MELANIA_NATIVE_PREPARED_VT").as_deref() {
@@ -9210,6 +9236,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     let (mut session,notifier)=LibSeatSession::new()?;
     let seat_name=session.seat();
     if let Some(check)=installed_login {check(&seat_name)?;}
+    if let Some(package)=package {package.check_renderer_seat(&seat_name)?;}
     // Like a production Smithay backend, monitor DRM devices through the
     // SAME seat/event loop as libinput and libseat. This is read-only udev
     // discovery: only the isolated KMS experiment may open a DRM card.
@@ -9228,10 +9255,17 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         .map_err(|_|"Cannot bind libinput to QEMU libseat")?;
     let mut display=Display::<BridgeState>::new()?;
     let mut handle=display.handle();
-    let output=Output::new("MELANIA-QEMU-1".into(),PhysicalProperties{
+    let output=if installed_renderer {
+        Output::new("Melania-primary".into(),PhysicalProperties{
+            size:(0,0).into(), subpixel:Subpixel::Unknown,
+            make:"Melania".into(),model:"Verified native KMS output".into(),
+        })
+    } else {
+    Output::new("MELANIA-QEMU-1".into(),PhysicalProperties{
         size:(0,0).into(),subpixel:Subpixel::Unknown,
         make:"Melania".into(),model:"Virtual display (QEMU only)".into(),
-    });
+    })
+    };
     // Protocol-only probes keep the historical emulated mode. An actual
     // direct SHM GPU session will fill this from the same real libseat
     // descriptor as its KMS presenter before any client can connect.
@@ -9297,17 +9331,18 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             .as_deref()==Ok("YES_QEMU_VM") {4} else if std::env::var("MELANIA_NATIVE_LIVE_STREAM")
             .as_deref()==Ok("YES_QEMU_VM") {3} else if std::env::var("MELANIA_NATIVE_CLIENT_UPDATES")
             .as_deref()==Ok("YES_QEMU_VM") {2} else {1},
-        live_stream:std::env::var("MELANIA_NATIVE_LIVE_STREAM")
+        live_stream:installed_renderer || std::env::var("MELANIA_NATIVE_LIVE_STREAM")
             .as_deref()==Ok("YES_QEMU_VM"),
-        frame_callbacks_probe:std::env::var("MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS")
+        frame_callbacks_probe:installed_renderer || std::env::var("MELANIA_NATIVE_PRESENT_FRAME_CALLBACKS")
             .as_deref()==Ok("YES_QEMU_VM"),
         frame_callback_count:0,
         render_scheduler:RenderScheduler::default(),
         continuous_redraw:ContinuousRedraw::default(),continuous_pending:None,
-        continuous_kms_mode:std::env::var("MELANIA_NATIVE_CONTINUOUS_KMS")
+        continuous_kms_mode:installed_renderer || std::env::var("MELANIA_NATIVE_CONTINUOUS_KMS")
             .as_deref()==Ok("YES_QEMU_VM"),
-        persistent_kms_mode:std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
+        persistent_kms_mode:installed_renderer || std::env::var("MELANIA_NATIVE_PERSISTENT_KMS")
             .as_deref()==Ok("YES_DISPOSABLE_QEMU"),
+        installed_renderer_transport:installed_renderer,
         persistent_shutdown_requested:false,
         persistent_shutdown_signal:Arc::clone(&shutdown_flag),
         continuous_worker:None,continuous_inflight:None,
@@ -9784,10 +9819,10 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     // The presenter is compiled into this executable, not an external KMS
     // process. This is still a disposable VM proof, NOT a libseat-owned
     // production GPU, atomic rollback or login-manager session.
-    let integrated_kms=std::env::var("MELANIA_NATIVE_IN_PROCESS_KMS")
+    let integrated_kms=installed_renderer || std::env::var("MELANIA_NATIVE_IN_PROCESS_KMS")
         .as_deref()==Ok("YES_QEMU_VM");
     let persistent_kms=state.persistent_kms_mode;
-    let direct_shm_only=native_frame_budget::direct_shm_only_qemu_mode()?;
+    let direct_shm_only=installed_renderer || native_frame_budget::direct_shm_only_qemu_mode()?;
     let boot_output_size=native_frame_budget::qemu_gpu_boot_size(direct_shm_only)?;
     let qemu_system_sleep=match std::env::var("MELANIA_NATIVE_QEMU_SLEEP_QUIESCE").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -10054,7 +10089,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         if persistent_direct {println!("MELANIA_NATIVE_PERSISTENT_DIRECT_GPU_STARTED=true");}
         if direct_shm_only {println!("MELANIA_NATIVE_DIRECT_SHM_ONLY_STARTED=true");}
     }
-    if integrated_kms && (
+    if integrated_kms && !installed_renderer && (
         !state.continuous_kms_mode || !state.live_stream ||
         !state.frame_callbacks_probe || state.async_kms_mode ||
         std::env::var("MELANIA_QEMU_CONTINUOUS_KMS").as_deref()
@@ -10143,7 +10178,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             std::env::var_os("MELANIA_NATIVE_PERSISTENT_GPU_RESIZE").is_none()=>true,
         _=>return Err("fractional SHM requires the isolated one-output fixed-size QEMU presenter".into()),
     };
-    let multihead_shm=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref() {
+    let multihead_shm=installed_renderer || match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if integrated_kms && persistent_kms && direct_shm_only &&
             !fractional_shm && !mode_roundtrip && !prepared_vt_enabled &&
@@ -10155,9 +10190,9 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     let panel_opt_in=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL");
     let retained_panel_lock=panel_opt_in.as_deref()==Ok("INSTALLED_LOCK_DISPOSABLE_QEMU");
     let native_empty_lock=panel_opt_in.as_deref()==Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU");
-    let native_shell_start=panel_opt_in.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU") ||
+    let native_shell_start=installed_renderer || panel_opt_in.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU") ||
         native_empty_lock;
-    let desktop_bootstrap=match std::env::var("MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP").as_deref() {
+    let desktop_bootstrap=installed_renderer || match std::env::var("MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if native_shell_start && !native_empty_lock=>true,
         Ok("AUTH_DISPOSABLE_QEMU") if native_empty_lock=>true,
@@ -10195,7 +10230,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         ["MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_PREFLIGHT","MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE_ROUNDTRIP",
          "MELANIA_NATIVE_MULTIHEAD_ASYNC_PREVIEW","MELANIA_NATIVE_QEMU_PREVIEW_SURVIVOR",
          "MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ROTATED_RIGHT"].iter().all(|key|std::env::var_os(*key).is_none());
-    state.retained_panel_probe_enabled=match panel_opt_in.as_deref() {
+    state.retained_panel_probe_enabled=installed_renderer || match panel_opt_in.as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if panel_scope &&
             std::env::var_os("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD").is_none() &&
@@ -10241,6 +10276,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         Ok("YES_DISPOSABLE_QEMU") if multihead_shm && !xwayland_multihead=>true,
         _=>return Err("bound absolute input requires the isolated direct two-head SHM backend".into()),
     };
+    let mut installed_shell_source=None;
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
     let mut multi_retire_rx:Option<(QemuSleepRoute,std::sync::mpsc::Receiver<QemuSleepRoute>)>=None;
@@ -10333,7 +10369,15 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
             (!multihead_shm || !persistent_kms || state.lock_input_probe || state.lock_wire_manager.is_some()) {
             return Err("isolated live renderer needs its own persistent dual-output worker".into());
         }
-        let staged=if multihead_shm {
+        let staged=if let Some(package)=package {
+            let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
+                .ok_or("no current Wayland presentation epoch for installed worker")?;
+            let (staged,ready,source)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package)?;
+            state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
+            multi_head_ready=Some(ready);
+            installed_shell_source=Some(source);
+            staged
+        } else if multihead_shm {
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for multihead worker")?;
             let retirement=if std::env::var("MELANIA_NATIVE_XDG_SHM_DUAL_BLACK_BOOT").as_deref()
@@ -10584,7 +10628,11 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     let mut idle_waits=0u64;
     let mut copied_scene_client_wakes=0u64;
     let socket=listener.socket_name().ok_or("Missing native Wayland socket name")?;
-    let shell_source=native_shell_child::ShellSource::DisposableQemu;
+    let shell_source=match installed_shell_source {
+        Some(source)=>source,
+        None if !installed_renderer=>native_shell_child::ShellSource::DisposableQemu,
+        None=>return Err("installed shell has no verified scanout receipt".into()),
+    };
     let mut native_shell_child=if native_shell_start {
         installed_login.ok_or("missing authenticated native shell login check")?(&seat_name)?;
         let child=shell_source.spawn_role(socket,ShellProcessRole::Panel)?;
@@ -11258,6 +11306,11 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                 kernel_peer_pid=u32::try_from(credentials.pid).ok().filter(|pid|*pid>1);
                 if state.native_shell_child_pid.is_some() {
                     if credentials.uid!=unsafe { libc::geteuid() } {continue;}
+                    if installed_renderer && !state.native_desktop_bootstrap_painted &&
+                        kernel_peer_pid!=state.native_shell_child_pid &&
+                        !(state.native_desktop_child_pid.is_some() && kernel_peer_pid==state.native_desktop_child_pid) {
+                        continue;
+                    }
                     if state.native_start_settings_fixture &&
                         kernel_peer_pid!=state.native_shell_child_pid &&
                         kernel_peer_pid!=state.native_desktop_child_pid {
