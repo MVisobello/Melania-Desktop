@@ -415,17 +415,23 @@ impl RetainedGpuLayout {
         };
         let head=chosen.logical_rect().ok_or("invalid SHM placement head")?;
         let (x,y)=retained_gpu_position(slot).ok_or("unallocated SHM placement role")?;
-        let right=i32::try_from(head.width).map_err(|_|"invalid SHM head width")?
-            .checked_sub(width).and_then(|edge|edge.checked_sub(DECORATION_MARGIN))
-            .ok_or("SHM width overflow")?;
-        let bottom=i32::try_from(head.height).map_err(|_|"invalid SHM head height")?
-            .checked_sub(height).and_then(|edge|edge.checked_sub(DECORATION_MARGIN))
-            .ok_or("SHM height overflow")?;
-        if right<DECORATION_MARGIN || bottom<DECORATION_MARGIN {
-            return Err("new XDG window does not fit its target SHM head");
-        }
-        let x=head.x.checked_add(x.clamp(DECORATION_MARGIN,right)).ok_or("SHM output x overflow")?;
-        let y=head.y.checked_add(y.clamp(DECORATION_MARGIN,bottom)).ok_or("SHM output y overflow")?;
+        // A shorter adjacent head can bound the acquired desktop viewport
+        // below this connector's mode. Place against their intersection,
+        // never clamp the client buffer extent or move it to another head.
+        let bounds=|origin:i32,extent:u32,viewport:i32,window:i32|
+            ->Result<(i32,i32),&'static str> {
+            let span=i32::try_from(extent).map_err(|_|"invalid SHM head extent")?;
+            let end=origin.checked_add(span).ok_or("SHM output extent overflow")?.min(viewport);
+            let low=origin.max(0).checked_add(DECORATION_MARGIN).ok_or("SHM origin overflow")?;
+            let high=end.checked_sub(DECORATION_MARGIN).and_then(|edge|edge.checked_sub(window))
+                .ok_or("SHM window extent overflow")?;
+            if window<=0 || low>high {return Err("new XDG window does not fit its target SHM viewport");}
+            Ok((low,high))
+        };
+        let (left,right)=bounds(head.x,head.width,self.viewport.width,width)?;
+        let (top,bottom)=bounds(head.y,head.height,self.viewport.height,height)?;
+        let x=head.x.checked_add(x).ok_or("SHM output x overflow")?.clamp(left,right);
+        let y=head.y.checked_add(y).ok_or("SHM output y overflow")?.clamp(top,bottom);
         let expected=GpuRect{x,y,width,height};
         if self.viewport.fit(x,y,width,height)!=Some(expected) {
             return Err("initial SHM window exceeds the acquired desktop viewport");
@@ -728,6 +734,15 @@ mod tests {
         assert_eq!((rect.width,rect.height),(1020,690));
         assert!(rect.x>=6 && rect.x+rect.width<=1274 && rect.y>=6 && rect.y+rect.height<=794);
         assert!(scene.place_multihead_buffer(2,400,300,&heads).unwrap().x>=1286);
+
+        // A 1280x800 primary has more vertical scanout than the common
+        // interaction viewport when the adjacent head is 1024x768.
+        let mut common=RetainedGpuLayout::with_viewport(GpuViewport::new(2304,768).unwrap());
+        let rect=common.place_multihead_buffer_on(4,1020,690,&heads,Some(36)).unwrap();
+        assert_eq!((rect.width,rect.height),(1020,690));
+        assert!(rect.x>=6 && rect.x+rect.width<=1274 && rect.y>=6 && rect.y+rect.height<=762);
+        assert!(common.place_multihead_buffer_on(6,1020,760,&heads,Some(36)).is_err());
+        assert!(common.geometry(6).is_none());
     }
 
     #[test]
