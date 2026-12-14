@@ -11,11 +11,11 @@ const PAYLOAD: &str = "/mnt/melania-native-package";
 const WORK: &str = "/run/melania-native-login/user";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum ShellRole { Panel, Desktop }
+pub(super) enum ShellProcessRole { Panel, Desktop }
 
 #[derive(Clone, Copy)]
 struct ShellPayload {
-    role: ShellRole,
+    role: ShellProcessRole,
     executable: &'static str,
     log: &'static str,
     config: &'static str,
@@ -25,25 +25,12 @@ struct ShellPayload {
 // Wayland client. Keep per-role artifacts disjoint even if both are started on
 // the same user bus and compositor socket.
 const SHELL_PAYLOADS: [ShellPayload; 2] = [
-    ShellPayload { role: ShellRole::Panel, executable: "melania-panel",
+    ShellPayload { role: ShellProcessRole::Panel, executable: "melania-panel",
         log: "panel.log", config: "bootstrap-config" },
-    ShellPayload { role: ShellRole::Desktop, executable: "melania-desktop-surface",
+    ShellPayload { role: ShellProcessRole::Desktop, executable: "melania-desktop-surface",
         log: "desktop.log", config: "bootstrap-desktop-config" },
 ];
-impl ShellRole {
-    pub(super) fn index(self)->usize {
-        match self {Self::Panel=>0,Self::Desktop=>1}
-    }
-    pub(super) fn band(self)->melania_native::layer_surface_layout::ShellLayer {
-        use melania_native::layer_surface_layout::ShellLayer;
-        match self {Self::Panel=>ShellLayer::Top,Self::Desktop=>ShellLayer::Background}
-    }
-    pub(super) fn remove_from(self, output:u32)->melania_native::continuous_kms_stream::DirectGpuUpdate {
-        melania_native::continuous_kms_stream::DirectGpuUpdate::RemoveLayer{output,layer:self.band()}
-    }
-    pub(super) fn label(self)->&'static str {
-        match self {Self::Panel=>"PANEL",Self::Desktop=>"DESKTOP"}
-    }
+impl ShellProcessRole {
     fn payload(self) -> ShellPayload {
         SHELL_PAYLOADS.into_iter().find(|payload| payload.role == self)
             .expect("every server-owned shell role has one payload")
@@ -54,10 +41,10 @@ pub(super) struct NativeShellChild(Child);
 
 impl NativeShellChild {
     pub(super) fn spawn(socket: &std::ffi::OsStr) -> Result<Self, Box<dyn Error>> {
-        Self::spawn_role(socket, ShellRole::Panel)
+        Self::spawn_role(socket, ShellProcessRole::Panel)
     }
 
-    pub(super) fn spawn_role(socket: &std::ffi::OsStr, role: ShellRole)
+    pub(super) fn spawn_role(socket: &std::ffi::OsStr, role: ShellProcessRole)
         -> Result<Self, Box<dyn Error>>
     {
         let uid = unsafe { libc::geteuid() };
@@ -83,7 +70,7 @@ impl NativeShellChild {
         let config = work.join(payload.config);
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(&config)?;
-        if role == ShellRole::Desktop {
+        if role == ShellProcessRole::Desktop {
             // The disposable account's HOME is this private directory.
             // Provide an empty, real Desktop without touching the host.
             fs::DirBuilder::new().mode(0o700).create(work.join("Desktop"))?;
@@ -93,7 +80,7 @@ impl NativeShellChild {
         let mut command = Command::new(executable);
         command.env_clear();
         let retained_mode=std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL");
-        if role == ShellRole::Panel && (retained_mode.as_deref()==Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU") ||
+        if role == ShellProcessRole::Panel && (retained_mode.as_deref()==Ok("INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU") ||
             (retained_mode.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU") &&
              std::env::var("MELANIA_NATIVE_QEMU_DESKTOP_POINTER").as_deref()==Ok("YES_DISPOSABLE_QEMU")))
         {
@@ -139,18 +126,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removal_targets_only_the_admitted_role_on_its_own_connector() {
-        use melania_native::{continuous_kms_stream::DirectGpuUpdate,layer_surface_layout::ShellLayer};
-        assert!(matches!(ShellRole::Panel.remove_from(36),
-            DirectGpuUpdate::RemoveLayer{output:36,layer:ShellLayer::Top}));
-        assert!(matches!(ShellRole::Desktop.remove_from(43),
-            DirectGpuUpdate::RemoveLayer{output:43,layer:ShellLayer::Background}));
-    }
-
-    #[test]
     fn each_owned_shell_role_has_a_separate_immutable_payload_and_private_paths() {
-        let panel = ShellRole::Panel.payload();
-        let desktop = ShellRole::Desktop.payload();
+        let panel = ShellProcessRole::Panel.payload();
+        let desktop = ShellProcessRole::Desktop.payload();
         assert_eq!((panel.executable, panel.log, panel.config),
             ("melania-panel", "panel.log", "bootstrap-config"));
         assert_eq!((desktop.executable, desktop.log, desktop.config),
