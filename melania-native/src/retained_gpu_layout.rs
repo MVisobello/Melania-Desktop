@@ -428,8 +428,20 @@ impl RetainedGpuLayout {
             if window<=0 || low>high {return Err("new XDG window does not fit its target SHM viewport");}
             Ok((low,high))
         };
-        let (left,right)=bounds(head.x,head.width,self.viewport.width,width)?;
-        let (top,bottom)=bounds(head.y,head.height,self.viewport.height,height)?;
+        let placement_bounds=(||{
+            Ok::<_,&'static str>((
+                bounds(head.x,head.width,self.viewport.width,width)?,
+                bounds(head.y,head.height,self.viewport.height,height)?,
+            ))
+        })();
+        let ((left,right),(top,bottom))=placement_bounds.map_err(|error|{
+            if preferred.is_some() {
+                eprintln!("MELANIA_NATIVE_PREFERRED_SHM_PLACEMENT_REJECTED slot={slot} connector={} buffer={width}x{height} head={},{}:{}x{} viewport={}x{} reason={error}",
+                    chosen.id,head.x,head.y,head.width,head.height,
+                    self.viewport.width,self.viewport.height);
+            }
+            error
+        })?;
         let x=head.x.checked_add(x).ok_or("SHM output x overflow")?.clamp(left,right);
         let y=head.y.checked_add(y).ok_or("SHM output y overflow")?.clamp(top,bottom);
         let expected=GpuRect{x,y,width,height};
