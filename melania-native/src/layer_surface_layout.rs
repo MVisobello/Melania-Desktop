@@ -77,6 +77,55 @@ pub(crate) fn place_on_output(r:LayerRequest,output:crate::output_layout::Displa
     Ok((rect,clip_to_output(rect,output)))
 }
 
+/// Place a non-reserving bottom-left overlay above the actual panel pixels.
+/// The caller must pass the confirmed logical footprint on the same live
+/// connector; a missing, clipped elsewhere or stale panel is not a fallback.
+pub(crate) fn place_above_bottom_panel(
+    request: LayerRequest,
+    output: crate::output_layout::DisplayRect,
+    panel: crate::retained_gpu_layout::GpuRect,
+) -> Result<(crate::retained_gpu_layout::GpuRect,Option<crate::retained_gpu_layout::GpuRect>),LayoutError> {
+    if request.layer != ShellLayer::Overlay || request.exclusive_zone != 0 || request.margins.bottom < 0 ||
+        !request.anchors.bottom || !request.anchors.left ||
+        request.anchors.top || request.anchors.right {
+        return Err(LayoutError::InvalidAnchor);
+    }
+    let bottom = i64::from(output.y) + i64::from(output.height);
+    if !output.valid() || panel.x != output.x || Some(panel.width) != i32::try_from(output.width).ok() ||
+        i64::from(panel.y) + i64::from(panel.height) != bottom || panel.height <= 0 ||
+        panel.y <= output.y {
+        return Err(LayoutError::InvalidOutput);
+    }
+    let usable_height = u32::try_from(i64::from(panel.y) - i64::from(output.y))
+        .map_err(|_| LayoutError::InvalidOutput)?;
+    let usable = crate::output_layout::DisplayRect { height: usable_height, ..output };
+    place_on_output(request, usable)
+}
+
+#[cfg(test)]
+#[test]
+fn retained_overlay_uses_confirmed_bottom_panel_and_hides_offscreen() {
+    use crate::{output_layout::DisplayRect, retained_gpu_layout::GpuRect};
+    let output = DisplayRect { id: 36, x: 800, y: -50, width: 1280, height: 800 };
+    let panel = GpuRect { x: 800, y: 690, width: 1280, height: 60 };
+    let mut request = LayerRequest {
+        layer: ShellLayer::Overlay,
+        anchors: Anchors { bottom: true, left: true, top: false, right: false },
+        width: 510, height: 430, margins: Insets { left: 8, bottom: 6, ..Insets::default() },
+        exclusive_zone: 0,
+    };
+    let rect = GpuRect { x: 808, y: 254, width: 510, height: 430 };
+    assert_eq!(place_above_bottom_panel(request, output, panel), Ok((rect, Some(rect))));
+    assert_eq!(place_above_bottom_panel(request, output, GpuRect { x: 0, ..panel }),
+        Err(LayoutError::InvalidOutput));
+    assert_eq!(place_above_bottom_panel(request, output, GpuRect { y: 689, ..panel }),
+        Err(LayoutError::InvalidOutput));
+    request.margins.left = -4000;
+    assert_eq!(place_above_bottom_panel(request, output, panel).unwrap().1, None);
+    request.exclusive_zone = 1;
+    assert_eq!(place_above_bottom_panel(request, output, panel), Err(LayoutError::InvalidAnchor));
+}
+
 fn axis(output:i64,length:u32,start:bool,end:bool,
         start_margin:i32,end_margin:i32)->Result<(i32,u32),LayoutError>
 {

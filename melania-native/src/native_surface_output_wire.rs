@@ -80,6 +80,17 @@ impl LayerOutputBinding {
         place_on_output(request,geometry)
     }
 
+    /// Use the same exact anchor projection for configure, hit-test and SHM.
+    /// The caller pins a fully confirmed same-output bottom panel footprint.
+    pub fn place_above_panel(&self,request:crate::layer_surface_layout::LayerRequest,
+        panel:crate::retained_gpu_layout::GpuRect)
+        ->Result<(crate::retained_gpu_layout::GpuRect,Option<crate::retained_gpu_layout::GpuRect>),
+            crate::layer_surface_layout::LayoutError> {
+        use crate::layer_surface_layout::{LayoutError,place_above_bottom_panel};
+        let geometry=self.projection.desktop_head().logical_rect().ok_or(LayoutError::InvalidOutput)?;
+        place_above_bottom_panel(request,geometry,panel)
+    }
+
     pub fn still_current(&self,membership:&NativeOutputMembership,
         live:&ScaledDesktopLayout)->bool {
         live.logical().revision()==self.revision &&
@@ -96,10 +107,20 @@ impl LayerOutputBinding {
         request:crate::layer_surface_layout::LayerRequest,geometry:CommittedLayerBuffer,
         pixels:crate::owned_shm::OwnedClientPixels)
         ->Result<Option<crate::continuous_kms_stream::DirectGpuUpdate>,&'static str>{
+        self.prepare_shm_with_panel(membership,live,request,geometry,pixels,None)
+    }
+
+    pub fn prepare_shm_with_panel(&self,membership:&NativeOutputMembership,live:&ScaledDesktopLayout,
+        request:crate::layer_surface_layout::LayerRequest,geometry:CommittedLayerBuffer,
+        pixels:crate::owned_shm::OwnedClientPixels,panel:Option<crate::retained_gpu_layout::GpuRect>)
+        ->Result<Option<crate::continuous_kms_stream::DirectGpuUpdate>,&'static str>{
         if !self.still_current(membership,live) {
             return Err("retained layer configure targets an expired output");
         }
-        let (rect,visible)=self.place(request).map_err(|_|"invalid retained layer placement")?;
+        let (rect,visible)=match panel {
+            Some(rect)=>self.place_above_panel(request,rect),
+            None=>self.place(request),
+        }.map_err(|_|"invalid retained layer placement")?;
         let acknowledged=(rect.width,rect.height);
         if geometry.acknowledged!=acknowledged || geometry.buffer_scale<1 ||
             geometry.transform!=smithay::reexports::wayland_server::protocol::wl_output::Transform::Normal ||
