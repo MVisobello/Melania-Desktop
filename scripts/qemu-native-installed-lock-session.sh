@@ -73,10 +73,16 @@ if [[ -e "$payload/desktop-opt-in" ]]; then
 fi
 pointer_mode=no
 if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
-  [[ "$startup" == yes && "$desktop_mode" == YES_DISPOSABLE_QEMU ]] ||
-    fail invalid_installed_desktop_pointer
   pointer_mode="$(cat "$payload/desktop-pointer-opt-in")"
+  if [[ "$pointer_mode" == START_LOCK_DISPOSABLE_QEMU ]]; then
+    [[ "$startup" == lock && "$desktop_mode" == AUTH_DISPOSABLE_QEMU ]] ||
+      fail invalid_installed_start_lock
+  else
+    [[ "$startup" == yes && "$desktop_mode" == YES_DISPOSABLE_QEMU ]] ||
+      fail invalid_installed_desktop_pointer
+  fi
   case "$pointer_mode" in
+    START_LOCK_DISPOSABLE_QEMU) export MELANIA_NATIVE_QEMU_START=AUTH_DISPOSABLE_QEMU ;;
     YES_DISPOSABLE_QEMU) export MELANIA_NATIVE_QEMU_DESKTOP_POINTER=YES_DISPOSABLE_QEMU ;;
     START_DISPOSABLE_QEMU) export MELANIA_NATIVE_QEMU_START=YES_DISPOSABLE_QEMU ;;
     START_SEARCH_DISPOSABLE_QEMU)

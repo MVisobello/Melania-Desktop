@@ -5921,8 +5921,13 @@ impl BridgeState {
     }
 
     fn confirmed_start_panel(&self)->Option<(u32,GpuRect)> {
+        if self.lock_input.input_blocked() {return None;}
+        self.current_start_panel_geometry()
+    }
+
+    // Geometry validation for the lock cohort is not input authorization.
+    fn current_start_panel_geometry(&self)->Option<(u32,GpuRect)> {
         if !self.native_start_fixture || !self.native_desktop_bootstrap_painted ||
-            self.lock_input.input_blocked() ||
             self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() {
             return None;
         }
@@ -10077,11 +10082,15 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         Ok("YES_DISPOSABLE_QEMU") if desktop_bootstrap && !native_empty_lock=>true,
         _=>return Err("desktop pointer proof requires the installed unlocked wallpaper profile".into()),
     };
-    state.native_start_fixture=match std::env::var("MELANIA_NATIVE_QEMU_START").as_deref() {
+    let native_start_opt_in=std::env::var("MELANIA_NATIVE_QEMU_START");
+    let native_start_lock=native_start_opt_in.as_deref()==Ok("AUTH_DISPOSABLE_QEMU");
+    state.native_start_fixture=match native_start_opt_in.as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if desktop_bootstrap && !native_empty_lock &&
             !state.native_desktop_pointer_fixture=>true,
-        _=>return Err("Start proof requires its isolated installed unlocked wallpaper profile".into()),
+        Ok("AUTH_DISPOSABLE_QEMU") if desktop_bootstrap && native_empty_lock &&
+            installed_login.is_some() && qemu_graphical_auth && state.qemu_lock_shortcut=>true,
+        _=>return Err("Start proof requires its isolated installed wallpaper profile".into()),
     };
     state.native_start_search_fixture=match std::env::var("MELANIA_NATIVE_QEMU_START_SEARCH").as_deref() {
         Err(std::env::VarError::NotPresent)=>false,
@@ -11421,14 +11430,21 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
                         layer.pending.is_none() && layer.inflight.is_none() && layer.deferred.is_none()
                     })
                 };
-                let expected=if desktop_bootstrap {2} else {1};
+                let expected=if native_start_lock {3} else if desktop_bootstrap {2} else {1};
+                let start=if native_start_lock {
+                    member(RetainedShellSurface::Start,3) &&
+                        state.current_start_panel_geometry().is_some_and(|panel|
+                            state.retained_panel_probe[RetainedShellSurface::Start.index()]
+                                .as_ref().is_some_and(|menu|menu.above_panel==Some(panel)))
+                } else {state.retained_panel_probe[RetainedShellSurface::Start.index()].is_none()};
                 let desktop=if desktop_bootstrap {
                     state.native_desktop_bootstrap_painted && state.native_desktop_child_pid.is_some() &&
                         member(RetainedShellSurface::Desktop,2)
                 } else {state.retained_panel_probe[RetainedShellSurface::Desktop.index()].is_none()};
                 state.native_shell_bootstrap_painted && state.native_shell_child_pid.is_some() &&
                     state.direct_gpu_slots.is_empty() && shown==expected && live==expected &&
-                    state.known_window_surfaces.retiring_count()==0 && member(RetainedShellSurface::Panel,1) && desktop
+                    state.known_window_surfaces.retiring_count()==0 && member(RetainedShellSurface::Panel,1) &&
+                    desktop && start
             } else if retained_panel_lock {
                 let app_slots=[1,2].into_iter().all(|slot| {
                     state.known_window_surfaces.get(slot).is_some_and(|app|
