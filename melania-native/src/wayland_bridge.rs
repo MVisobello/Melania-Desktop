@@ -995,9 +995,10 @@ impl BridgeState {
                         _=>return Err("unexpected queued resize buffer".into()),
                     }
                 } else {
-                    let rect=if let Some(outputs)=self.verified_shm_outputs.as_ref()
+                    let (rect,initial_output)=if let Some(outputs)=self.verified_shm_outputs.as_ref()
                         .filter(|known|known.legacy_physical_scale.is_none()) {
                         let launch_output=if self.native_start_settings_fixture &&
+                            self.direct_gpu_layout.geometry(slot).is_none() &&
                             surface.client().and_then(|client|
                                 client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid))
                                 .is_some_and(|pid|std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref()==
@@ -1006,14 +1007,17 @@ impl BridgeState {
                             Some(self.current_start_panel_geometry()
                                 .ok_or("Settings activation lost its confirmed launch output")?.0)
                         } else {None};
-                        self.direct_gpu_layout.place_multihead_buffer_on(
-                            slot,width,height,outputs.layout.outputs(),launch_output)?
+                        let rect=self.direct_gpu_layout.place_multihead_buffer_on(
+                            slot,width,height,outputs.layout.outputs(),launch_output)?;
+                        (rect,launch_output)
                     } else {
-                        self.direct_gpu_layout.update_buffer(slot,width,height)?
+                        (self.direct_gpu_layout.update_buffer(slot,width,height)?,None)
                     };
-                    if logical_shm {
+                    // Preserve the same launch-output selection in the
+                    // worker ticket even at integer (1:1) buffer scale.
+                    if logical_shm || initial_output.is_some() {
                         let DirectGpuUpdate::Shm(source)=update else {return Err("logical SHM source changed type".into());};
-                        DirectGpuUpdate::ShmLogical{source,rect}
+                        DirectGpuUpdate::ShmLogical{source,rect,initial_output}
                     } else {update}
                 };
                 // Only the exact selected update enters the ACK ledger.

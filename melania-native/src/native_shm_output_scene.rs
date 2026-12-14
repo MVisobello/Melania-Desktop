@@ -63,7 +63,7 @@ impl PreparedShmOutputUpdate {
                     .ok_or("new SHM role lacks an admitted output placement")?;
                 ShmOutputAction::Upsert{rect,pixels:source.into_owned_pixels()}
             }
-            ShmLogical{source,rect}=>ShmOutputAction::Upsert{rect,pixels:source.into_owned_pixels()},
+            ShmLogical{source,rect,..}=>ShmOutputAction::Upsert{rect,pixels:source.into_owned_pixels()},
             ShmLayer{pixels,rect,output,layer}=>ShmOutputAction::LayerUpsert{rect,pixels,output,layer},
             ShmResize{source,rect}=>ShmOutputAction::Resize{rect,pixels:source.into_owned_pixels()},
             Move{x,y}=>ShmOutputAction::Move{x,y},
