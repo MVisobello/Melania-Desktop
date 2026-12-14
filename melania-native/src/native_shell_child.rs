@@ -133,6 +133,21 @@ impl PackagedShell {
         Ok(Self { login, bus:std::sync::Arc::new(bus), home, assets })
     }
 
+    /// Recheck that this exact authenticated user session still owns the
+    /// active seat and bus, before and after the renderer startup receipt.
+    pub(super) fn check_renderer_seat(&self,seat:&str)->Result<(),Box<dyn Error>> {
+        let identity=self.login.identity();
+        if identity.seat()!=seat || unsafe {libc::getuid()}!=identity.uid() ||
+            unsafe {libc::geteuid()}!=identity.uid() {
+            return Err("packaged renderer has a different login user or seat".into());
+        }
+        let (login,bus)=(self.login.clone(),self.bus.clone());
+        crate::bounded_login_query(move || futures_lite::future::block_on(async {
+            bus.check_current(&login).await.ok()
+        })).ok_or("packaged renderer lost its active login or user bus")?;
+        Ok(())
+    }
+
     fn spawn(&self, socket: &std::ffi::OsStr, role: ShellProcessRole)
         -> Result<NativeShellChild, Box<dyn Error>>
     {

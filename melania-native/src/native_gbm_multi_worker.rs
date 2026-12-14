@@ -1662,10 +1662,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,ActiveScanoutProfile::DisposableQemu,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,ActiveScanoutProfile::DisposableQemu,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1683,6 +1683,66 @@ pub fn run_qemu_multi_shm_worker(
         },
         _=>Err("invalid disposable QEMU secondary output opt-in".into()),
     }
+}
+
+// Only the accepted diagnostic driver may tolerate repeated VirtIO
+// vblank sequence numbers or insist on its disposable two-head fixture.
+// A verified installed caller must use the exact same-seat kernel routes
+// and the normal, strict DRM event counter.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ActiveScanoutProfile {
+    DisposableQemu,
+    InstalledSeat,
+}
+
+impl ActiveScanoutProfile {
+    fn check_route_count(self,count:usize)->Result<(),String> {
+        use crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS;
+        match self {
+            Self::DisposableQemu if count==2=>Ok(()),
+            Self::DisposableQemu=>Err("multihead native SHM fixture requires two independent heads".into()),
+            Self::InstalledSeat if (1..=MAX_ACTIVE_DRM_OUTPUTS).contains(&count)=>Ok(()),
+            Self::InstalledSeat=>Err("installed renderer has no supported active DRM route cohort".into()),
+        }
+    }
+
+    fn max_buffer_bytes(self)->usize {
+        match self {
+            Self::DisposableQemu=>64*1024*1024,
+            Self::InstalledSeat=>crate::native_output_probe_plan::MAX_TOTAL_PROBE_BYTES,
+        }
+    }
+}
+
+fn installed_renderer_environment_isolated<'a>(
+    names:impl IntoIterator<Item=&'a std::ffi::OsStr>,
+)->bool {
+    names.into_iter().all(|name|{
+        let name=name.as_encoded_bytes();
+        !name.starts_with(b"MELANIA_NATIVE_") && name!=b"DISPLAY" && name!=b"WAYLAND_DISPLAY"
+    })
+}
+
+/// Internal renderer entry for an already admitted installed session.
+/// No session policy or display manager invokes this until the package
+/// login path is connected. The caller must pin a verified active seat
+/// and retain ownership of the original libseat registration.
+#[doc(hidden)]
+pub fn run_verified_installed_shm_worker(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("installed renderer refuses inherited diagnostic or nested display settings".into());
+    }
+    // No synthetic output bootstrap, privileged fixture lock channel,
+    // disposable display previews or QEMU wake transactions.
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,
+        ActiveScanoutProfile::InstalledSeat,seat_guard)
 }
 
 // Do not mistake unrelated device/allocator failures for lost EGL state.
@@ -1736,6 +1796,7 @@ fn run_active_multi_shm(
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
+    profile:ActiveScanoutProfile,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -1824,11 +1885,9 @@ fn run_active_multi_shm(
         Some(crate::native_atomic_output_test::QemuPairedModeBaseline::pin(&card)?)
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
-    if topology.active.len()!=2 {
-        return Err("multihead native SHM fixture requires two independent heads".into());
-    }
+    profile.check_route_count(topology.active.len())?;
     let allocations=crate::native_output_probe_plan::plan_initial_page_flip_swapchains(
-        &topology,&timings,|mode|crate::outputs::exact_mode_key(&mode),64*1024*1024)?;
+        &topology,&timings,|mode|crate::outputs::exact_mode_key(&mode),profile.max_buffer_bytes())?;
     let gbm=GbmDevice::new(card.clone())?;
     let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
         GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
@@ -1874,7 +1933,10 @@ fn run_active_multi_shm(
     let targets=topology.active.iter().zip(&swapchains).map(|(route,(_,ids))|
         crate::native_atomic_output_test::ActiveTarget{route:*route,owned_framebuffer:ids[0]}).collect::<Vec<_>>();
     crate::native_atomic_output_test::test_active_targets(&card,&targets,&mut guard)?;
-    let mut flips=NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?;
+    let mut flips=match profile {
+        ActiveScanoutProfile::DisposableQemu=>NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?,
+        ActiveScanoutProfile::InstalledSeat=>NativeMultiOutputFlips::capture(&card,&swapchains)?,
+    };
     flips.require_startup_epoch(&topology,&timings)?;
     if let Some(clock)=startup_clock {
         println!("MELANIA_NATIVE_QEMU_STARTUP_SWAPCHAINS_READY_MS={}",clock.elapsed().as_millis());
@@ -3191,6 +3253,29 @@ fn run_active_multi_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_scanout_uses_actual_route_count_and_rejects_fixture_controls() {
+        use std::{ffi::OsStr,os::unix::ffi::OsStrExt};
+        use crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS;
+        let installed=ActiveScanoutProfile::InstalledSeat;
+        let guest=ActiveScanoutProfile::DisposableQemu;
+        assert!(guest.check_route_count(2).is_ok());
+        assert!(guest.check_route_count(1).is_err());
+        assert!(guest.check_route_count(3).is_err());
+        for n in 1..=MAX_ACTIVE_DRM_OUTPUTS {
+            assert!(installed.check_route_count(n).is_ok());
+        }
+        assert!(installed.check_route_count(0).is_err());
+        assert!(installed.check_route_count(MAX_ACTIVE_DRM_OUTPUTS+1).is_err());
+        assert!(guest.max_buffer_bytes()<installed.max_buffer_bytes());
+        assert!(installed_renderer_environment_isolated(
+            ["HOME","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS"].map(OsStr::new)));
+        for bad in [b"DISPLAY".as_slice(),b"WAYLAND_DISPLAY",b"MELANIA_NATIVE_XDG_SHM_MULTIHEAD",
+                    b"MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS",b"MELANIA_NATIVE_UNKNOWN_\xff"] {
+            assert!(!installed_renderer_environment_isolated([OsStr::from_bytes(bad)]));
+        }
+    }
+
     #[test]
     fn preview_texture_reuse_is_per_pixel_allocation_not_head_or_geometry() {
         use crate::owned_shm::{AlphaType,OwnedClientPixels};

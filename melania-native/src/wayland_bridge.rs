@@ -8131,6 +8131,64 @@ fn stage_embedded_multi_shm(
     }
 }
 
+/// Private packaged startup stage. Failures close both transport channels,
+/// retire the worker, and leave the original libseat card with its owner.
+/// The shell source becomes available only with the verified GPU receipt
+/// and a second check of the same packaged login. This is not a DM entry.
+#[allow(dead_code)]
+fn stage_installed_shm_backend<'a>(
+    owner:&OwnedSeatCard, card_path:&Path, seat_name:&str, epoch:PresentationToken,
+    package:&'a native_shell_child::PackagedShell,
+)->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,
+    native_shell_child::ShellSource<'a>),Box<dyn Error>> {
+    package.check_renderer_seat(seat_name)?;
+    let presenter_fd=owner.duplicate_live_fd()?;
+    let identity_fd=owner.duplicate_live_fd()?;
+    let identity=owner.identity();
+    let path=card_path.to_owned();
+    let (sender,receiver)=UnixStream::pair()?;
+    sender.set_read_timeout(Some(Duration::from_secs(8)))?;
+    sender.set_write_timeout(Some(Duration::from_secs(7)))?;
+    let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
+    let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
+    let (mode_tx,_unused_diagnostic_mode_rx)=std::sync::mpsc::sync_channel(1);
+    let worker=ContinuousKmsWorker::spawn_direct(sender)?;
+    let presenter=std::thread::Builder::new().name("melania-installed-kms".into()).spawn(move || {
+        let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
+        melania_native::native_gbm_scanout::run_verified_installed_shm_worker(
+            receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),||
+                melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                    &path,&identity_fd,Some(identity)).map(|_|()))
+            .map_err(EmbeddedKmsFailure::from_error)
+    })?;
+    let ready=(||->Result<_,Box<dyn Error>>{
+        let ready=ready_rx.recv_timeout(Duration::from_secs(8))?;
+        package.check_renderer_seat(seat_name)?;
+        // No fixture preview, even if a future worker erroneously reports
+        // one. No shell is admitted against invalid or empty geometry.
+        if ready.projections.is_empty() || ready.isolated_refresh_routing.is_some() ||
+            ready.live_half_turn_connector.is_some() || ready.live_portrait_connector.is_some() {
+            return Err("installed renderer reported an inadmissible startup receipt".into());
+        }
+        Ok(ready)
+    })();
+    match ready {
+        Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx),live_lock:None},
+            ready,native_shell_child::ShellSource::VerifiedPackage(package))),
+        Err(error)=>{
+            drop(gpu_tx);
+            drop(worker);
+            let cleanup=presenter.join();
+            drop(ready_rx);
+            match cleanup {
+                Ok(Ok(()))=>Err(error),
+                Ok(Err(cleanup))=>Err(format!("{error}; installed renderer rollback: {cleanup}").into()),
+                Err(_)=>Err(format!("{error}; installed renderer rollback thread panicked").into()),
+            }
+        },
+    }
+}
+
 /// Monotonic preview identity over the compositor's same-seat lane.
 #[derive(Default)]
 struct LivePreviewRevision {
