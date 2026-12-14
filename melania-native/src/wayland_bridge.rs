@@ -10212,11 +10212,12 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         if !multihead_shm && (prepared_vt_enabled || direct_shm_only) {
             let route=read_vt_route(owner)?;
             if direct_shm_only {
-                let active=route.0.single_active()?;
-                let timing=route.1.iter().find(|mode|mode.crtc==active.crtc)
-                    .ok_or("Wayland output has no verified live DRM timing")?;
-                let key=melania_native::outputs::exact_mode_key(&timing.mode)
-                    .ok_or("Wayland output has invalid live DRM timing")?;
+                let observed=melania_native::native_output_topology::observe_startup_outputs(
+                    &route.0,&route.1,|mode|melania_native::outputs::exact_mode_key(&mode))?;
+                let [head]=observed.as_slice() else {
+                    return Err("single-output QEMU presenter requires one observed active output".into());
+                };
+                let (active,timing,key)=(head.route,head.original,head.key);
                 // The exact fixture boot size must already be active in
                 // the kernel. Do not select or advertise an unproven mode.
                 if (key.width,key.height)!=boot_output_size || timing.position!=(0,0) {
