@@ -997,7 +997,17 @@ impl BridgeState {
                 } else {
                     let rect=if let Some(outputs)=self.verified_shm_outputs.as_ref()
                         .filter(|known|known.legacy_physical_scale.is_none()) {
-                        self.direct_gpu_layout.place_multihead_buffer(slot,width,height,outputs.layout.outputs())?
+                        let launch_output=if self.native_start_settings_fixture &&
+                            surface.client().and_then(|client|
+                                client.get_data::<BridgeClientState>().and_then(|data|data.kernel_peer_pid))
+                                .is_some_and(|pid|std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_deref()==
+                                    Some(std::path::Path::new("/mnt/melania-native-package/melania-settings")))
+                        {
+                            Some(self.current_start_panel_geometry()
+                                .ok_or("Settings activation lost its confirmed launch output")?.0)
+                        } else {None};
+                        self.direct_gpu_layout.place_multihead_buffer_on(
+                            slot,width,height,outputs.layout.outputs(),launch_output)?
                     } else {
                         self.direct_gpu_layout.update_buffer(slot,width,height)?
                     };

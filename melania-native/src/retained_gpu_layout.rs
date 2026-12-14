@@ -392,6 +392,13 @@ impl RetainedGpuLayout {
     /// leave later client resizes and drags on the committed placement.
     pub fn place_multihead_buffer(&mut self,slot:u64,width:i32,height:i32,
         outputs:&[crate::output_scale::ScaledOutput])->Result<GpuRect,&'static str> {
+        self.place_multihead_buffer_on(slot,width,height,outputs,None)
+    }
+
+    /// The caller may pin a confirmed launch output. Role identity is never
+    /// changed to influence placement; the existing fit checks still apply.
+    pub fn place_multihead_buffer_on(&mut self,slot:u64,width:i32,height:i32,
+        outputs:&[crate::output_scale::ScaledOutput],preferred:Option<u32>)->Result<GpuRect,&'static str> {
         if let Some(old)=self.geometry(slot) {
             if outputs.len()==1 && (old.width,old.height)==(width,height) &&
                 self.viewport.holds_entire_rect(old) {
@@ -402,7 +409,11 @@ impl RetainedGpuLayout {
         if outputs.len()!=2 || slot==0 {return Err("invalid two-head SHM placement inventory");}
         let mut heads=[outputs[0],outputs[1]];
         heads.sort_unstable_by_key(|head|(head.logical_x,head.id));
-        let head=heads[((slot-1)%2) as usize].logical_rect().ok_or("invalid SHM placement head")?;
+        let chosen=match preferred {
+            Some(id)=>heads.iter().find(|head|head.id==id).ok_or("preferred SHM output is not active")?,
+            None=>&heads[((slot-1)%2) as usize],
+        };
+        let head=chosen.logical_rect().ok_or("invalid SHM placement head")?;
         let (x,y)=retained_gpu_position(slot).ok_or("unallocated SHM placement role")?;
         let right=i32::try_from(head.width).map_err(|_|"invalid SHM head width")?
             .checked_sub(width).and_then(|edge|edge.checked_sub(DECORATION_MARGIN))
@@ -699,6 +710,24 @@ mod tests {
         assert_eq!(staged.bottom_to_top().map(|(id,_)|id).collect::<Vec<_>>(),[1,2]);
         assert!(stage_horizontal_mode_layout(&original_outputs,&[(43,same),(43,same)]).is_err());
         assert!(stage_horizontal_mode_layout(&original_outputs,&[(42,same),(36,same)]).is_err());
+    }
+
+    #[test]
+    fn explicit_launch_output_keeps_large_window_on_the_launching_head() {
+        use crate::output_scale::{OutputScale120,ScaledOutput};
+        let scale=OutputScale120::new(120).unwrap();
+        let heads=[
+            ScaledOutput{id:36,logical_x:0,logical_y:0,physical_width:1280,physical_height:800,scale},
+            ScaledOutput{id:43,logical_x:1280,logical_y:0,physical_width:1024,physical_height:768,scale},
+        ];
+        let mut scene=RetainedGpuLayout::with_viewport(GpuViewport::new(2304,800).unwrap());
+        assert!(scene.place_multihead_buffer(4,1020,690,&heads).is_err());
+        assert!(scene.place_multihead_buffer_on(4,1020,690,&heads,Some(99)).is_err());
+        assert!(scene.geometry(4).is_none());
+        let rect=scene.place_multihead_buffer_on(4,1020,690,&heads,Some(36)).unwrap();
+        assert_eq!((rect.width,rect.height),(1020,690));
+        assert!(rect.x>=6 && rect.x+rect.width<=1274 && rect.y>=6 && rect.y+rect.height<=794);
+        assert!(scene.place_multihead_buffer(2,400,300,&heads).unwrap().x>=1286);
     }
 
     #[test]
