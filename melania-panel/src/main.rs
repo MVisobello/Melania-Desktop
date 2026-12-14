@@ -602,6 +602,9 @@ fn start_window(app:&Application)->ApplicationWindow {
         let typed=!q.text().trim().is_empty();
         if typed && std::env::var("MELANIA_QEMU_GTK_SEARCH_INPUT").as_deref()==Ok("YES_DISPOSABLE_QEMU"){
             eprintln!("MELANIA_QEMU_GTK_START_REAL_SEARCH_TYPED=true");
+            if q.text().as_str()=="file" {
+                eprintln!("MELANIA_QEMU_GTK_START_SEARCH_FILE_EXACT=true");
+            }
         }
         if typed && std::env::var_os("MELANIA_SMOKE_OPEN_START").is_some(){
             eprintln!("MELANIA_START_SEARCH_RECEIVED");

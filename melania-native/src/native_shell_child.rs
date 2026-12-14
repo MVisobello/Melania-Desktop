@@ -87,6 +87,13 @@ impl NativeShellChild {
         {
             command.env("MELANIA_QEMU_PANEL_FREEZE_CLOCK", "YES_DISPOSABLE_QEMU");
         }
+        if role == ShellProcessRole::Panel &&
+            retained_mode.as_deref()==Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU") &&
+            std::env::var("MELANIA_NATIVE_QEMU_START_SEARCH").as_deref()==Ok("YES_DISPOSABLE_QEMU")
+        {
+            command.env("MELANIA_QEMU_GTK_SEARCH_INPUT","YES_DISPOSABLE_QEMU");
+        }
+
         let child = command
             .env("PATH", "/usr/bin:/bin")
             .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))

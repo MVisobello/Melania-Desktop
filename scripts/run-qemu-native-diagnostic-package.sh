@@ -89,7 +89,7 @@ fi
 desktop_pointer="${MELANIA_QEMU_INSTALLED_DESKTOP_POINTER:-no}"
 case "$desktop_pointer" in
   no) ;;
-  YES_DISPOSABLE_QEMU|START_DISPOSABLE_QEMU)
+  YES_DISPOSABLE_QEMU|START_DISPOSABLE_QEMU|START_SEARCH_DISPOSABLE_QEMU)
     [[ "$shell_startup" == YES_DISPOSABLE_QEMU && -n "$desktop_client" ]] ||
       die 'Desktop pointer proof requires the installed unlocked wallpaper profile'
     ;;
@@ -248,6 +248,8 @@ if [[ "$login_load" == graphical-lock ]]; then
         panel_observer+=(--installed-desktop-pointer)
       elif [[ "$desktop_pointer" == START_DISPOSABLE_QEMU ]]; then
         panel_observer+=(--installed-start-pointer)
+      elif [[ "$desktop_pointer" == START_SEARCH_DISPOSABLE_QEMU ]]; then
+        panel_observer+=(--installed-start-search)
       else
         panel_observer+=(--installed-desktop-startup)
       fi
@@ -298,6 +300,10 @@ if [[ -n "$observer" ]]; then
         [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_HOST_POINTER_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
            "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_POINTER_SESSION_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
           die 'Missing Start pointer capture or authenticated compositor receipt'
+      elif [[ "$desktop_pointer" == START_SEARCH_DISPOSABLE_QEMU ]]; then
+        [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_HOST_SEARCH_PASS=true' "$report/qmp-installed-lock.log")" == 1 &&
+           "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_START_SEARCH_SESSION_PASS=true' "$report/serial.normalized.log")" == 1 ]] ||
+          die 'Missing Start search capture or authenticated compositor receipt'
       fi
     else
     [[ "$(grep -Ec '^MELANIA_QEMU_DM_NATIVE_SHELL_HOST_FIRST_PIXELS_PASS=true changed=[1-9][0-9]*$' "$report/qmp-installed-lock.log")" == 1 &&

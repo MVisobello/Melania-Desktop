@@ -79,6 +79,10 @@ if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
   case "$pointer_mode" in
     YES_DISPOSABLE_QEMU) export MELANIA_NATIVE_QEMU_DESKTOP_POINTER=YES_DISPOSABLE_QEMU ;;
     START_DISPOSABLE_QEMU) export MELANIA_NATIVE_QEMU_START=YES_DISPOSABLE_QEMU ;;
+    START_SEARCH_DISPOSABLE_QEMU)
+      export MELANIA_NATIVE_QEMU_START=YES_DISPOSABLE_QEMU
+      export MELANIA_NATIVE_QEMU_START_SEARCH=YES_DISPOSABLE_QEMU
+      ;;
     *) fail invalid_installed_desktop_pointer ;;
   esac
 fi
@@ -154,6 +158,30 @@ if [[ "$startup" != no ]]; then
         END {exit !(p==4 && u==4 && shown>=2 && hidden==2 && !bad)}
       ' "$work/render.log" || fail installed_start_without_exact_input_and_render_cycle
       printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_POINTER_SESSION_PASS=true'
+    elif [[ "$pointer_mode" == START_SEARCH_DISPOSABLE_QEMU ]]; then
+      grep -Fqx 'MELANIA_QEMU_PANEL_CLOCK_SNAPSHOT_PINNED=true' "$work/panel.log" ||
+        fail installed_start_search_clock_not_pinned
+      [[ "$(grep -Fxc 'MELANIA_QEMU_GTK_START_SEARCH_FILE_EXACT=true' "$work/panel.log")" == 1 ]] ||
+        fail missing_exact_gtk_start_search
+      awk '
+        BEGIN { split("33 23 38 18 1", key, " ") }
+        /^MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS=true$/ { f++; if(f==1) on=NR }
+        /^MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS=false$/ { d++; if(d==1) off=NR }
+        /^MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE code=[0-9]+ pressed=(true|false) visible=(true|false)$/ {
+          split($2,c,"="); split($3,p,"="); split($4,v,"=");
+          n++;
+          if(c[2]!=key[int((n+1)/2)] || p[2]!=(n%2?"true":"false")) bad=1
+          if(n<=9 && (v[2]!="true" || f!=1 || d!=0)) bad=1
+          if(n==1) first=NR
+          if(n==9) escape=NR
+        }
+        /^MELANIA_NATIVE_RETAINED_START_REMOVED_KMS_ACK=[0-9]+ connector=[1-9][0-9]* slot=3$/ {
+          r++; if(r==1) hidden=NR
+        }
+        END {exit !(f==2 && d==2 && n==10 && r==2 && on<first && first<escape && escape<off && off<hidden && !bad)}
+      ' "$work/render.log" || fail start_search_keyboard_or_retirement_not_verified
+      printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SEARCH_SESSION_PASS=true'
+
     fi
   fi
   kill -TERM "$child"
