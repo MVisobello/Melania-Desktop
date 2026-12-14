@@ -321,29 +321,31 @@ fn direct_output_layout_uses_committed_logical_geometry_at_a_mixed_scale_seam() 
 enum RetainedShellSurface {
     Panel,
     Desktop,
+    Start,
 }
 
 impl RetainedShellSurface {
-    const COUNT: usize = 2;
+    const COUNT: usize = 3;
 
     fn index(self) -> usize {
-        match self { Self::Panel => 0, Self::Desktop => 1 }
+        match self { Self::Panel => 0, Self::Desktop => 1, Self::Start => 2 }
     }
 
     fn from_namespace(namespace: &str) -> Option<Self> {
         match namespace {
             "melania-panel" => Some(Self::Panel),
             "melania-desktop" => Some(Self::Desktop),
+            "melania-start" => Some(Self::Start),
             _ => None,
         }
     }
 
     fn wire_layer(self) -> WlrLayer {
-        match self { Self::Panel => WlrLayer::Top, Self::Desktop => WlrLayer::Background }
+        match self { Self::Panel => WlrLayer::Top, Self::Desktop => WlrLayer::Background, Self::Start => WlrLayer::Overlay }
     }
 
     fn band(self) -> ShellLayer {
-        match self { Self::Panel => ShellLayer::Top, Self::Desktop => ShellLayer::Background }
+        match self { Self::Panel => ShellLayer::Top, Self::Desktop => ShellLayer::Background, Self::Start => ShellLayer::Overlay }
     }
 
     fn remove_from(self, output: u32) -> DirectGpuUpdate {
@@ -351,7 +353,7 @@ impl RetainedShellSurface {
     }
 
     fn label(self) -> &'static str {
-        match self { Self::Panel => "PANEL", Self::Desktop => "DESKTOP" }
+        match self { Self::Panel => "PANEL", Self::Desktop => "DESKTOP", Self::Start => "START" }
     }
 }
 
@@ -361,7 +363,12 @@ fn retained_shell_identity_has_unique_slots_and_retires_only_its_band() {
     let panel = RetainedShellSurface::from_namespace("melania-panel").unwrap();
     let desktop = RetainedShellSurface::from_namespace("melania-desktop").unwrap();
     assert_ne!(panel.index(), desktop.index());
-    assert_eq!(RetainedShellSurface::from_namespace("melania-start"), None);
+    let start = RetainedShellSurface::from_namespace("melania-start").unwrap();
+    assert_ne!(start.index(), panel.index());
+    assert_ne!(start.index(), desktop.index());
+    assert_eq!(start.wire_layer(), WlrLayer::Overlay);
+    assert!(matches!(start.remove_from(36),
+        DirectGpuUpdate::RemoveLayer { output: 36, layer: ShellLayer::Overlay }));
     assert_eq!(RetainedShellSurface::from_namespace("melania-panel-extra"), None);
     assert_eq!(panel.wire_layer(), WlrLayer::Top);
     assert_eq!(desktop.wire_layer(), WlrLayer::Background);
@@ -385,6 +392,9 @@ struct RetainedPanelProbe {
     mapped:bool,
     destroyed:bool,
     pointer_area:Option<ConfirmedShellPointerArea>,
+    // Same-output taskbar geometry from the frame confirmed before admission.
+    // None is ordinary placement; only Start uses a separately pinned area.
+    above_panel:Option<(u32,GpuRect)>,
 }
 struct DeferredPanelBuffer {
     serial:Serial,
@@ -642,6 +652,8 @@ struct BridgeState {
     native_desktop_child_pid:Option<u32>,
     native_desktop_bootstrap_painted:bool,
     native_desktop_pointer_fixture:bool,
+    native_start_fixture:bool,
+    native_start_left_device:Option<String>,
     native_desktop_right_device:Option<String>,
     retained_panel_probe:[Option<RetainedPanelProbe>;RetainedShellSurface::COUNT],
     retained_next_role:usize,
@@ -2085,6 +2097,21 @@ impl BridgeState {
         Some((surface.clone(),role.pointer_area?.origin_at(point)?))
     }
 
+    // First installed Start proof admits only the taskbar's launcher area.
+    // The menu itself is not granted app-launching or keyboard input here.
+    fn confirmed_start_button(&self,point:Point<f64,Logical>)
+        ->Option<(WlSurface,Point<f64,Logical>)>
+    {
+        let (_,rect)=self.confirmed_start_panel()?;
+        let local_x=point.x-f64::from(rect.x);
+        let local_y=point.y-f64::from(rect.y);
+        if !(0.0..58.0).contains(&local_x) || !(0.0..f64::from(rect.height)).contains(&local_y) {
+            return None;
+        }
+        let role=self.retained_panel_probe[RetainedShellSurface::Panel.index()].as_ref()?;
+        Some((role.surface.wl_surface().clone(),(f64::from(rect.x),f64::from(rect.y)).into()))
+    }
+
     /// Resolve QEMU physical output coordinates to a retained client surface.
     fn pointer_target(&self,point:Point<f64,Logical>)
         ->Option<(WlSurface,Point<f64,Logical>)>
@@ -2096,6 +2123,7 @@ impl BridgeState {
                 self.verified_shm_outputs.as_ref()?.layout.logical().route(point.x,point.y)?;
                 self.confirmed_multihead_pointer_layout.current()?
             } else {&self.direct_gpu_layout};
+            if self.native_start_fixture {return self.confirmed_start_button(point);}
             // The first interaction fixture admits only the desktop.
             // Do not click through the visible but still passive panel.
             if self.confirmed_shell_pointer(RetainedShellSurface::Panel,point).is_some(){return None;}
@@ -5849,6 +5877,13 @@ fn retained_panel_request(attrs:LayerSurfaceCachedState)->LayerRequest {
 }
 
 impl RetainedPanelProbe {
+    fn place(&self,request:LayerRequest)->Result<(GpuRect,Option<GpuRect>),layer_surface_layout::LayoutError> {
+        match self.above_panel {
+            Some((_,rect))=>self.binding.place_above_panel(request,rect),
+            None=>self.binding.place(request),
+        }
+    }
+
     fn owns_inflight_buffer(&self,buffer:&wl_buffer::WlBuffer)->bool {
         matches!(&self.inflight,Some(RetainedPanelFlight::Pixels(source,_,_)) if source==buffer)
     }
@@ -5883,6 +5918,26 @@ impl BridgeState {
             entry.as_ref().is_some_and(|role|role.surface.wl_surface()==surface))
     }
 
+    fn confirmed_start_panel(&self)->Option<(u32,GpuRect)> {
+        if !self.native_start_fixture || !self.native_desktop_bootstrap_painted ||
+            self.lock_input.input_blocked() ||
+            self.native_presentation_guard.ticket(self.lifecycle.seat_active()).is_none() {
+            return None;
+        }
+        let panel=self.retained_panel_probe[RetainedShellSurface::Panel.index()].as_ref()?;
+        let role=panel.surface.wl_surface();
+        let live=&self.verified_shm_outputs.as_ref()?.layout;
+        let connector=panel.binding.connector();
+        if panel.role!=RetainedShellSurface::Panel || !panel.mapped || panel.destroyed ||
+            !role.is_alive() || self.known_window_surfaces.get(panel.slot)!=Some(role) ||
+            !panel.binding.still_current(&self.presented_output_membership,live) ||
+            self.presented_output_membership.assignment(role)?.entered.as_slice()!=[connector] {
+            return None;
+        }
+        let area=panel.pointer_area?;
+        (area.rect==area.clipped).then_some((connector,area.rect))
+    }
+
     fn commit_retained_panel(&mut self,index:usize,surface:&WlSurface)->Result<(),Box<dyn Error>> {
         use melania_native::native_surface_output_wire::CommittedLayerBuffer;
         let (attrs,buffer,scale,transform,viewport)=with_states(surface,|states|{
@@ -5892,6 +5947,7 @@ impl BridgeState {
             let cached=cached.current();
             (attrs,cached.buffer.take(),cached.buffer_scale,cached.buffer_transform,viewport)
         });
+        let start_panel=(index==RetainedShellSurface::Start.index()).then(||self.confirmed_start_panel()).flatten();
         let panel=self.retained_panel_probe[index].as_mut().expect("matched shell role");
         let live=&self.verified_shm_outputs.as_ref().ok_or("lost retained panel layout")?.layout;
         if !panel.binding.still_current(&self.presented_output_membership,live) {
@@ -5903,7 +5959,12 @@ impl BridgeState {
             if let Some(BufferAssignment::NewBuffer(buffer))=buffer {buffer.release();}
             return Err("retained shell changed its admitted band".into());
         }
-        let (rect,visible)=match panel.binding.place(request) {
+        if panel.above_panel.is_some() && start_panel!=panel.above_panel {
+            if let Some(BufferAssignment::NewBuffer(source))=buffer {source.release();}
+            panel.queue_removal();
+            return self.submit_continuous_frame();
+        }
+        let (rect,visible)=match panel.place(request) {
             Ok(placement)=>placement,
             Err(_)=>{
                 if let Some(BufferAssignment::NewBuffer(source))=buffer {source.release();}
@@ -5980,6 +6041,7 @@ impl BridgeState {
     }
 
     fn admit_acknowledged_panel_buffer(&mut self,index:usize)->Result<(),Box<dyn Error>> {
+        let start_panel=(index==RetainedShellSurface::Start.index()).then(||self.confirmed_start_panel()).flatten();
         let panel=self.retained_panel_probe[index].as_mut().ok_or("lost retained shell role")?;
         let Some(parked)=panel.deferred.as_ref() else {return Ok(());};
         let extent=parked.geometry.acknowledged;
@@ -5995,16 +6057,25 @@ impl BridgeState {
         // owns the outputs. A newer client repaint stays unacknowledged
         // and cannot enter the renderer until authorized input restoration.
         if self.lock_input.input_blocked() {return Ok(());}
+        if panel.above_panel.is_some() && start_panel!=panel.above_panel {
+            panel.queue_removal();
+            return self.submit_continuous_frame();
+        }
         let live=&self.verified_shm_outputs.as_ref().ok_or("lost retained panel layout")?.layout;
         let DeferredPanelBuffer{request,geometry,pixels,source,callbacks,..}=
             panel.deferred.take().expect("same configured serial");
         let source_size=(pixels.width,pixels.height);
-        match panel.binding.prepare_shm(&self.presented_output_membership,live,request,geometry,pixels) {
+        let prepared=if let Some((_,panel_rect))=panel.above_panel {
+            panel.binding.prepare_shm_with_panel(&self.presented_output_membership,live,request,geometry,pixels,Some(panel_rect))
+        } else {
+            panel.binding.prepare_shm(&self.presented_output_membership,live,request,geometry,pixels)
+        };
+        match prepared {
             Ok(Some(update))=>{
                 if let Some((_,RetainedPanelFlight::Pixels(old,_,_)))=panel.pending.take() {
                     if old!=source && !panel.owns_inflight_buffer(&old) {old.release();}
                 }
-                let pointer_area=match panel.binding.place(request) {
+                let pointer_area=match panel.place(request) {
                     Ok((rect,Some(clipped)))=>ConfirmedShellPointerArea{rect,clipped},
                     _=>{
                         if !panel.owns_inflight_buffer(&source){source.release();}
@@ -6088,7 +6159,7 @@ impl BridgeState {
                 }
                 self.native_desktop_bootstrap_painted=true;
                 println!("MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true width={width} height={height}");
-                if self.native_desktop_pointer_fixture {
+                if self.native_desktop_pointer_fixture || self.native_start_fixture {
                     // This is the viewport used by the registered tablet's
                     // position_transformed call, not the tallest screenshot.
                     let (w,h)=self.direct_gpu_layout.viewport().size();
@@ -6127,6 +6198,9 @@ impl WlrLayerShellHandler for BridgeState {
                     RetainedShellSurface::Desktop => self.native_shell_bootstrap_painted &&
                         self.native_desktop_child_pid.is_some_and(|desktop|peer==Some(desktop)) &&
                         self.known_window_surfaces.live_count()==1 && self.direct_gpu_slots.is_empty(),
+                    RetainedShellSurface::Start => peer==Some(pid) &&
+                        self.confirmed_start_panel().is_some() &&
+                        self.known_window_surfaces.live_count()==2 && self.direct_gpu_slots.is_empty(),
                 };
                 (role,open)
             } else {(RetainedShellSurface::Panel,self.continuous_frame_count>=12)};
@@ -6147,12 +6221,19 @@ impl WlrLayerShellHandler for BridgeState {
                 surface.send_close();
                 return;
             }
+            let above_panel=if role==RetainedShellSurface::Start {
+                let Some(confirmed)=self.confirmed_start_panel().filter(|(id,_)|*id==binding.connector()) else {
+                    surface.send_close();
+                    return;
+                };
+                Some(confirmed)
+            } else {None};
             let Ok(slot)=self.known_window_surfaces.register(surface.wl_surface().clone()) else {
                 surface.send_close();return;
             };
             self.retained_panel_probe[index]=Some(RetainedPanelProbe{role,surface,binding,slot,
                 configure:None,acknowledged:None,deferred:None,pending:None,inflight:None,mapped:false,
-                destroyed:false,pointer_area:None});
+                destroyed:false,pointer_area:None,above_panel});
             return;
         }
         if self.layer_pixels_mode || self.gtk_layer_mode {
@@ -6492,6 +6573,10 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             if state.native_desktop_right_device.as_deref()==Some(InputDevice::id(&device).as_str()) {
                 state.native_desktop_right_device=None;
                 state.continuous_submission_failure.record("desktop fixture lost the device holding its right button".into());
+            }
+            if state.native_start_left_device.as_deref()==Some(InputDevice::id(&device).as_str()) {
+                state.native_start_left_device=None;
+                state.continuous_submission_failure.record("Start fixture lost the device holding its left button".into());
             }
             state.pointer_buttons_held.clear();
             state.gpu_resize_pending=None;
@@ -7086,8 +7171,15 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                             state.confirmed_shell_pointer(RetainedShellSurface::Desktop,state.pointer_position)
                                 .is_some_and(|desktop|desktop.0==target.0))
                 } else {state.native_desktop_right_device.as_deref()==Some(device.as_str())};
+            let start_left=event.button_code()==0x110 && !named && state.native_start_fixture &&
+                if pressed {
+                    state.native_start_left_device.is_none() &&
+                        state.confirmed_start_button(state.pointer_position).is_some()
+                } else {state.native_start_left_device.as_deref()==Some(device.as_str())};
+            // No other buttons or window activation in the first Start lane.
+            if state.native_start_fixture && !start_left {return;}
             let eligible=!(state.focused.is_none() && !state.multi_window_mode &&
-                direct_focus.is_none() && !desktop_right && !confirmed_bound && !state.gpu_drag_probe() &&
+                direct_focus.is_none() && !desktop_right && !start_left && !confirmed_bound && !state.gpu_drag_probe() &&
                 !state.persistent_gpu_resize()) &&
                 state.lifecycle.input_registry_mut().event(&device).is_ok();
             let accepted=eligible && state.absolute_output_devices.accept_button(
@@ -7240,6 +7332,18 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             // Mint AFTER pointer.motion and keyboard focus changes: serials
             // must follow their actual Wayland event emission order.
             // The authorization token is the precise forwarded button serial.
+            if start_left {
+                if pressed {
+                    state.native_start_left_device=Some(device.clone());
+                    let target=state.confirmed_start_button(point);
+                    pointer.motion(state,target,&MotionEvent{location:point,
+                        serial:SERIAL_COUNTER.next_serial(),time:event.time_msec()});
+                } else {
+                    state.native_start_left_device=None;
+                }
+                println!("MELANIA_NATIVE_START_PANEL_LEFT_BUTTON={} x={:.0} y={:.0}",
+                    pressed,point.x,point.y);
+            }
             if desktop_right {
                 if pressed {
                     state.native_desktop_right_device=Some(device.clone());
@@ -9184,7 +9288,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         retained_next_role:0,retained_ticket:None,
         native_shell_child_pid:None,native_shell_bootstrap_painted:false,
         native_desktop_child_pid:None,native_desktop_bootstrap_painted:false,
-        native_desktop_pointer_fixture:false,native_desktop_right_device:None,
+        native_desktop_pointer_fixture:false,native_start_fixture:false,native_start_left_device:None,native_desktop_right_device:None,
         layer_pixels_mode:std::env::var("MELANIA_NATIVE_LAYER_PIXELS")
             .as_deref()==Ok("YES_QEMU_VM"),
         gtk_layer_mode:std::env::var("MELANIA_NATIVE_GTK_MULTISURFACE")
@@ -9895,6 +9999,12 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         Err(std::env::VarError::NotPresent)=>false,
         Ok("YES_DISPOSABLE_QEMU") if desktop_bootstrap && !native_empty_lock=>true,
         _=>return Err("desktop pointer proof requires the installed unlocked wallpaper profile".into()),
+    };
+    state.native_start_fixture=match std::env::var("MELANIA_NATIVE_QEMU_START").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if desktop_bootstrap && !native_empty_lock &&
+            !state.native_desktop_pointer_fixture=>true,
+        _=>return Err("Start proof requires its isolated installed unlocked wallpaper profile".into()),
     };
     let panel_scope=multihead_shm && !qemu_system_sleep && !xwayland_multihead &&
         std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOTSTRAP").as_deref()==Ok("YES_DISPOSABLE_QEMU") &&

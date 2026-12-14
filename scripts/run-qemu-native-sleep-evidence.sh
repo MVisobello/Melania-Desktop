@@ -183,7 +183,7 @@ client_pid=''
 x11_pid=''
 relay_pid=''
 forced_second=''
-auth_payload=''
+single_bridge_payload=''
 cleanup() {
   [[ -z "$x11_pid" ]] || kill -TERM "$x11_pid" 2>/dev/null || true
   [[ ! -s "$work/x11.log" ]] || cat "$work/x11.log" > /dev/ttyS0
@@ -197,7 +197,7 @@ cleanup() {
   if [[ -s "$work/clock.log" && ! -f "$work/server_log_reported" ]]; then
     cat "$work/clock.log" > /dev/ttyS0
   fi
-  [[ -z "$auth_payload" ]] || rm -rf -- "$auth_payload"
+  [[ -z "$single_bridge_payload" ]] || rm -rf -- "$single_bridge_payload"
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -270,7 +270,24 @@ if [[ "$source_mode" == bridge ]]; then
   relay_pid=$!
   : > "$work/server_log_reported"
   log 'MELANIA_QEMU_SYSTEM_SLEEP_WATCHING=true'
-  fixture=/mnt/melania-native-sleep
+  # Both single-head bridge modes must survive a resumed optical device
+  # losing its read queue. Demand-paging either exact executable from the ISO
+  # after S3 can otherwise abort the protected scanout before its capture.
+  if [[ "$sleep_auth" == disabled || "$sleep_auth" == authenticated ]]; then
+    prefix=bridge
+    [[ "$sleep_auth" != authenticated ]] || prefix=auth
+    single_bridge_payload="$(mktemp -d "/run/melania-${prefix}-sleep.XXXXXX")"
+    fixture="$single_bridge_payload"
+    [[ "$(stat -f -c %T "$fixture")" == tmpfs ]] || fail single_bridge_payload_not_ram
+    (cd /mnt/melania-native-sleep && sha256sum probe client) > "$fixture/manifest"
+    install -m 0500 /mnt/melania-native-sleep/{probe,client} "$fixture"
+    (cd "$fixture" && sha256sum -c --strict manifest) || fail single_bridge_payload_mismatch
+    if [[ "$sleep_auth" == authenticated ]]; then
+      log 'MELANIA_QEMU_AUTHENTICATED_PAYLOAD_IN_RAM=true'
+    else
+      log 'MELANIA_QEMU_SINGLE_BRIDGE_PAYLOAD_IN_RAM=true'
+    fi
+  fi
   if [[ "$sleep_auth" == retained-dual* ]]; then
     # Match the proven two-head fixture: force only the dormant virtual
     # connector's detect state; the compositor owns the actual modeset.
@@ -345,16 +362,6 @@ if [[ "$source_mode" == bridge ]]; then
     bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py "$fixture")
     socket_retries=800
   elif [[ "$sleep_auth" == authenticated ]]; then
-    # The suspended optical device can return unit attention on the first
-    # post-wake demand page. Keep the two exact executables in prechecked
-    # guest RAM, just as in the retained dual-head lanes.
-    auth_payload="$(mktemp -d /run/melania-auth-sleep.XXXXXX)"
-    fixture="$auth_payload"
-    [[ "$(stat -f -c %T "$fixture")" == tmpfs ]] || fail auth_payload_not_ram
-    (cd /mnt/melania-native-sleep && sha256sum probe client) > "$fixture/manifest"
-    install -m 0500 /mnt/melania-native-sleep/{probe,client} "$fixture"
-    (cd "$fixture" && sha256sum -c --strict manifest) || fail auth_payload_mismatch
-    log 'MELANIA_QEMU_AUTHENTICATED_PAYLOAD_IN_RAM=true'
     bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py "$fixture")
     client_timeout=80
     socket_retries=400
@@ -649,6 +656,9 @@ grep -Fqx 'MELANIA_QEMU_POST_RESUME_TEARDOWN=true' "$report/qmp-wake.log"
 if [[ "$source_mode" == bridge && "$sleep_auth" != retained-dual* ]]; then
   grep -Fqx 'MELANIA_QEMU_PROTECTED_CRTC_QMP_ALL_BLACK=true' "$report/qmp-wake.log"
   [[ -s "$report/protected-wake.ppm" ]]
+  if [[ "$sleep_auth" == disabled ]]; then
+    grep -Fqx 'MELANIA_QEMU_SINGLE_BRIDGE_PAYLOAD_IN_RAM=true' "$report/serial.normalized.log"
+  fi
   if [[ "$sleep_auth" == authenticated ]]; then
     grep -Fqx 'MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true' "$report/serial.normalized.log"
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true' "$report/qmp-wake.log"
