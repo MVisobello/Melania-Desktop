@@ -6,6 +6,8 @@ set -Eeuo pipefail
    "$(cat "$payload/login-workload")" == packaged-preview &&
    -f "$base/DISPOSABLE" && "$(stat -c %u "$base/DISPOSABLE")" == 0 ]] ||
   fail no_authenticated_packaged_preview
+expected_outputs="$(cat "$payload/packaged-preview-outputs")"
+[[ "$expected_outputs" =~ ^[12]$ ]] || fail missing_packaged_preview_output_count
 holder=/usr/lib/melania-native-diagnostic/melania-native
 shell_root=/usr/lib/melania-desktop-preview/target/debug
 [[ "$(stat -c '%u:%a' "$holder")" == 0:755 &&
@@ -55,17 +57,21 @@ wait "$child" || fail packaged_preview_did_not_restore_console
 child=
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
-awk '
+awk -v heads="$expected_outputs" '
   /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs=[1-9][0-9]* verified=[1-9][0-9]*$/ {
-    split($2,a,"="); split($3,b,"="); if(a[2]==b[2]) boot=NR; boots++
+    split($2,a,"="); split($3,b,"="); if(a[2]==heads && b[2]==heads) boot=NR; boots++
+  }
+  /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_MODE connector=[1-9][0-9]* size=[1-9][0-9]*x[1-9][0-9]* refresh_millihz=[1-9][0-9]*$/ {
+    if (routes[$2]++) duplicates++; modes++
   }
   /^MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true / {panel=NR; panels++}
   /^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true / {desktop=NR; desktops++}
   /^MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true$/ {restore=NR}
   /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {released=NR}
-  END {exit !(boots==1 && panels==1 && desktops==1 &&
+  END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
               boot && boot<panel && panel<desktop && desktop<restore && restore<released)}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore
+printf 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_OUTPUTS=%s\n' "$expected_outputs"
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_SESSION_PASS=true'
 # Existing Greetd fixture requires this to start a fresh Labwc login.
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_CLIENT_AND_RELEASE=true'

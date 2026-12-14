@@ -14,6 +14,7 @@ on:
       - 'probe/packaging/native-greetd-shell-startup/**'
       - 'probe/packaging/native-greetd-desktop-startup/**'
       - 'probe/packaging/native-greetd-packaged-preview/**'
+      - 'probe/packaging/native-greetd-packaged-preview-dual/**'
       - 'probe/packaging/native-greetd-desktop-pointer/**'
       - 'probe/packaging/native-greetd-start-pointer/**'
       - 'probe/packaging/native-greetd-start-settings/**'
@@ -56,7 +57,7 @@ jobs:
             case "$GITHUB_REF_NAME" in
               probe/packaging/native-installed/*) ;;
               *)
-                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-packaged-preview|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock|greetd-panel-lock|greetd-shell-startup|greetd-desktop-startup|greetd-desktop-pointer|greetd-start-pointer|greetd-start-settings|greetd-start-search|greetd-start-lock|greetd-desktop-lock|greetd-empty-shell-lock)/[0-9a-f]{7,40}$ ]]; then
+                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-packaged-preview|greetd-packaged-preview-dual|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock|greetd-panel-lock|greetd-shell-startup|greetd-desktop-startup|greetd-desktop-pointer|greetd-start-pointer|greetd-start-settings|greetd-start-search|greetd-start-lock|greetd-desktop-lock|greetd-empty-shell-lock)/[0-9a-f]{7,40}$ ]]; then
                   variant="${BASH_REMATCH[1]}"
                 else
                   echo 'Invalid installed native QEMU probe ref; use a 7–40 digit hexadecimal suffix.' >&2
@@ -85,7 +86,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_installed_qemu_lock_observer_transport.py -v
           test -f Cargo.lock || cargo generate-lockfile
           native_features=()
-          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview ]]; then
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview* ]]; then
             native_features=(--features installed-session-preview)
           fi
           cargo build --locked -p melania-native --bin melania-native --bin qemu-continuous-client "${native_features[@]}"
@@ -101,7 +102,7 @@ jobs:
           strip --strip-debug target/debug/melania-native
           python3 scripts/package-native-diagnostic-deb.py --binary target/debug/melania-native --commit "$GITHUB_SHA" --version 0.1~vm2 --output reports/native-diagnostic-deb
       - name: Build the real GTK panel for the installed lock fixture
-        if: steps.variant.outputs.name == 'greetd-packaged-preview' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
+        if: startsWith(steps.variant.outputs.name, 'greetd-packaged-preview') || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends libgtk-4-dev wayland-protocols meson ninja-build
@@ -127,7 +128,7 @@ jobs:
           fi
           layer_dir="$(pkg-config --variable=libdir gtk4-layer-shell-0)"
           install -m 0644 "$(readlink -e "$layer_dir/libgtk4-layer-shell.so.0")" target/debug/melania-gtk4-layer-shell.so.0
-          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview ]]; then
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview* ]]; then
             cargo build --locked -p melania-desktop-surface --bin melania-desktop-surface
             cargo build --locked -p melania-settings --bin melania-settings
             pkg="$(mktemp -d)"
@@ -186,7 +187,9 @@ jobs:
           case "$PROBE_VARIANT" in
             package-only) ;;
             greetd) login=YES_DISPOSABLE_QEMU ;;
-            greetd-packaged-preview)
+            greetd-packaged-preview|greetd-packaged-preview-dual)
+              preview_outputs=1
+              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-dual ]]; then preview_outputs=2; fi
               login=YES_DISPOSABLE_QEMU
               workload=packaged-preview
               preview_shell=reports/native-diagnostic-deb/melania-packaged-preview-fixture.deb
@@ -260,6 +263,7 @@ jobs:
               ;;
             greetd-empty-shell-lock) shell_startup=AUTH_DISPOSABLE_QEMU ;;
           esac
+          MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS="${preview_outputs:-}" \
           MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB="${preview_shell:-}" \
           MELANIA_QEMU_INSTALLED_SETTINGS_CLIENT="${settings_client:-}" \
           MELANIA_QEMU_INSTALLED_DESKTOP_POINTER="$desktop_pointer" \

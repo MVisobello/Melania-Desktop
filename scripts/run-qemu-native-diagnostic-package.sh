@@ -43,15 +43,17 @@ fi
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 preview_shell_deb="${MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB:-}"
+preview_outputs="${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}"
 if [[ "$login_load" == packaged-preview ]]; then
-  [[ -n "$preview_shell_deb" && -z "$lock_support" ]] ||
+  preview_outputs="${preview_outputs:-1}"
+  [[ "$preview_outputs" =~ ^[12]$ && -n "$preview_shell_deb" && -z "$lock_support" ]] ||
     die 'Packaged preview requires its separate fixture shell archive'
   preview_shell_deb="$(realpath -e "$preview_shell_deb")"
   [[ -f "$preview_shell_deb" &&
      "$(dpkg-deb -f "$preview_shell_deb" Package)" == melania-packaged-preview-fixture &&
      "$(dpkg-deb -f "$preview_shell_deb" Architecture)" == amd64 ]] ||
     die 'Packaged preview shell archive identity mismatch'
-elif [[ -n "$preview_shell_deb" ]]; then
+elif [[ -n "$preview_shell_deb" || -n "$preview_outputs" ]]; then
   die 'Packaged preview shell archive is isolated to its own workload'
 fi
 deb="$(realpath -e "$1")"
@@ -195,7 +197,8 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' packaged-preview > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-packaged-preview-session.sh" payload/login-packaged-preview-session.sh
     install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
-    files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb)
+    printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
+    files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
   elif [[ "$login_load" == graphical-lock ]]; then
     printf '%s\n' graphical-lock > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-installed-lock-session.sh" payload/login-lock-session.sh
@@ -267,6 +270,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU &&
     --receipt "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" --)
 fi
 display=(-vga virtio)
+if [[ "$preview_outputs" == 2 ]]; then
+  # The hardware fixture exposes a second head; no compositor environment
+  # participates in activating it or admitting the signed-in session.
+  display=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
+fi
 lock_device=()
 if [[ "$login_load" == graphical-lock ]]; then
   display=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
