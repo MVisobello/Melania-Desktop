@@ -10525,9 +10525,10 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     let mut idle_waits=0u64;
     let mut copied_scene_client_wakes=0u64;
     let socket=listener.socket_name().ok_or("Missing native Wayland socket name")?;
+    let shell_source=native_shell_child::ShellSource::DisposableQemu;
     let mut native_shell_child=if native_shell_start {
         installed_login.ok_or("missing authenticated native shell login check")?(&seat_name)?;
-        let child=native_shell_child::NativeShellChild::spawn(socket)?;
+        let child=shell_source.spawn_role(socket,ShellProcessRole::Panel)?;
         state.native_shell_child_pid=Some(child.pid());
         println!("MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID={}",child.pid());
         Some(child)
@@ -11174,7 +11175,7 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
         if let Some(child)=native_desktop_child.as_mut() { child.require_alive()?; }
         if desktop_bootstrap && state.native_shell_bootstrap_painted && native_desktop_child.is_none() {
             installed_login.ok_or("missing authenticated desktop bootstrap login check")?(&seat_name)?;
-            let child=native_shell_child::NativeShellChild::spawn_role(socket,ShellProcessRole::Desktop)?;
+            let child=shell_source.spawn_role(socket,ShellProcessRole::Desktop)?;
             state.native_desktop_child_pid=Some(child.pid());
             println!("MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID={}",child.pid());
             native_desktop_child=Some(child);

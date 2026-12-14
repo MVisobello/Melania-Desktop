@@ -25,7 +25,6 @@ mod native_client_frame;
 mod qemu_continuous_receiver;
 
 mod installed_launch_console;
-#[cfg(test)]
 mod installed_shell_paths;
 
 const BLOCKED: i32 = 78;

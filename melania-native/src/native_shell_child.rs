@@ -3,8 +3,8 @@
 //! This is not a general launcher or a production session registration.
 use std::{
     error::Error, fs::{self, OpenOptions}, os::unix::{
-        ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}, process::CommandExt,
-    }, path::Path, process::{Child, Command, Stdio},
+        ffi::OsStrExt, fs::{FileTypeExt, MetadataExt, OpenOptionsExt}, process::CommandExt,
+    }, path::{Path, PathBuf}, process::{Child, Command, Stdio},
 };
 
 const PAYLOAD: &str = "/mnt/melania-native-package";
@@ -37,9 +37,7 @@ impl ShellProcessRole {
     }
 }
 
-// The ordinary package entry will supply bindings from its active logind
-// session and pinned user bus. These paths never come from the disposable ISO.
-#[cfg(test)]
+// These paths never come from the disposable ISO.
 fn packaged_command(
     paths: &crate::installed_shell_paths::InstalledShellPaths,
     role: ShellProcessRole,
@@ -73,14 +71,110 @@ fn packaged_command(
     Ok(command)
 }
 
+type Login = melania_native::native_logind_session::NativeLoginSnapshot;
+type UserBus = melania_native::native_user_bus::NativeUserBus;
+
+pub(super) struct PackagedShell {
+    login: std::sync::Arc<Login>,
+    bus: std::sync::Arc<UserBus>,
+    home: PathBuf,
+    assets: crate::installed_shell_paths::InstalledShellPaths,
+}
+
+fn login_home(uid: u32) -> Result<PathBuf, Box<dyn Error>> {
+    // NSS owns the account's home directory declaration, not the environment
+    // inherited from the display manager. Bound the scratch buffer.
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut record = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut result = std::ptr::null_mut();
+    let ret = unsafe { libc::getpwuid_r(uid, record.as_mut_ptr(), buffer.as_mut_ptr().cast(),
+        buffer.len(), &mut result) };
+    if ret != 0 || result != record.as_mut_ptr() {
+        return Err("cannot resolve the authenticated user's home".into());
+    }
+    let record = unsafe { record.assume_init() };
+    if record.pw_uid != uid || record.pw_dir.is_null() {
+        return Err("installed shell account identity changed".into());
+    }
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(
+        unsafe { std::ffi::CStr::from_ptr(record.pw_dir) }.to_bytes()));
+    let m = fs::metadata(&home)?;
+    if !home.is_absolute() || home == Path::new("/") || !m.is_dir() || m.uid() != uid {
+        return Err("the authenticated user's home is not an owned directory".into());
+    }
+    Ok(home)
+}
+
+fn socket_stamp(uid: u32, socket: &std::ffi::OsStr) -> Result<(u64,u64), Box<dyn Error>> {
+    let runtime = PathBuf::from("/run/user").join(uid.to_string());
+    let parent = fs::symlink_metadata(&runtime)?;
+    if !parent.file_type().is_dir() || parent.uid() != uid || parent.mode() & 0o777 != 0o700 {
+        return Err("invalid packaged shell runtime directory".into());
+    }
+    let path=runtime.join(socket);
+    let meta=fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() || meta.uid() != uid {
+        return Err("packaged shell Wayland socket has a foreign owner or type".into());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+impl PackagedShell {
+    // Until the ordinary persistent renderer is ready, no external entry
+    // constructs this authority. The disposable fixture cannot create it.
+    #[allow(dead_code)]
+    pub(super) fn observe(login: std::sync::Arc<Login>) -> Result<Self, Box<dyn Error>> {
+        let observing = login.clone();
+        let bus = crate::bounded_login_query(move || futures_lite::future::block_on(
+            UserBus::read_for_login(&observing)).ok())
+            .ok_or("cannot pin the installed shell user bus")?;
+        let home = login_home(login.identity().uid())?;
+        let assets = crate::installed_shell_paths::resolve_installed_shell()?;
+        Ok(Self { login, bus:std::sync::Arc::new(bus), home, assets })
+    }
+
+    fn spawn(&self, socket: &std::ffi::OsStr, role: ShellProcessRole)
+        -> Result<NativeShellChild, Box<dyn Error>>
+    {
+        let uid = self.login.identity().uid();
+        if unsafe {libc::getuid()} != uid || unsafe {libc::geteuid()} != uid {
+            return Err("packaged shell launch is outside the authenticated user's process".into());
+        }
+        let mut command = packaged_command(&self.assets, role, uid, &self.home, socket)?;
+        let before = socket_stamp(uid, socket)?;
+        let (login, bus) = (self.login.clone(), self.bus.clone());
+        crate::bounded_login_query(move || futures_lite::future::block_on(async {
+            bus.check_current(&login).await.ok()
+        })).ok_or("packaged shell lost its authenticated user bus")?;
+        if socket_stamp(uid, socket)? != before {
+            return Err("packaged shell Wayland socket changed before child start".into());
+        }
+        Ok(NativeShellChild(command.spawn()?))
+    }
+}
+
+pub(super) enum ShellSource<'a> {
+    DisposableQemu,
+    // Becomes reachable only from the ordinary login's actual KMS path.
+    #[allow(dead_code)]
+    VerifiedPackage(&'a PackagedShell),
+}
+
+impl ShellSource<'_> {
+    pub(super) fn spawn_role(&self, socket: &std::ffi::OsStr, role: ShellProcessRole)
+        -> Result<NativeShellChild, Box<dyn Error>>
+    {
+        match self {
+            Self::DisposableQemu => NativeShellChild::spawn_fixture_role(socket, role),
+            Self::VerifiedPackage(p) => p.spawn(socket, role),
+        }
+    }
+}
+
 pub(super) struct NativeShellChild(Child);
 
 impl NativeShellChild {
-    pub(super) fn spawn(socket: &std::ffi::OsStr) -> Result<Self, Box<dyn Error>> {
-        Self::spawn_role(socket, ShellProcessRole::Panel)
-    }
-
-    pub(super) fn spawn_role(socket: &std::ffi::OsStr, role: ShellProcessRole)
+    fn spawn_fixture_role(socket: &std::ffi::OsStr, role: ShellProcessRole)
         -> Result<Self, Box<dyn Error>>
     {
         let uid = unsafe { libc::geteuid() };
