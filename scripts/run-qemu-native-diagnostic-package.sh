@@ -11,7 +11,7 @@ case "$login_mode" in
 esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 case "$login_mode:$login_load" in
-  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete|YES_DISPOSABLE_QEMU:graphical-lock) ;;
+  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete|YES_DISPOSABLE_QEMU:graphical-lock|YES_DISPOSABLE_QEMU:packaged-preview) ;;
   *) die 'Nondefault login workload requires the disposable display-manager probe' ;;
 esac
 previous="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS:-}"
@@ -42,6 +42,18 @@ elif [[ "$login_load" == graphical-lock ]]; then
 fi
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+preview_shell_deb="${MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB:-}"
+if [[ "$login_load" == packaged-preview ]]; then
+  [[ -n "$preview_shell_deb" && -z "$lock_support" ]] ||
+    die 'Packaged preview requires its separate fixture shell archive'
+  preview_shell_deb="$(realpath -e "$preview_shell_deb")"
+  [[ -f "$preview_shell_deb" &&
+     "$(dpkg-deb -f "$preview_shell_deb" Package)" == melania-packaged-preview-fixture &&
+     "$(dpkg-deb -f "$preview_shell_deb" Architecture)" == amd64 ]] ||
+    die 'Packaged preview shell archive identity mismatch'
+elif [[ -n "$preview_shell_deb" ]]; then
+  die 'Packaged preview shell archive is isolated to its own workload'
+fi
 deb="$(realpath -e "$1")"
 client="$(realpath -e "$2")"
 image="$(realpath -e "$3")"
@@ -179,6 +191,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' runtime-incomplete > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-runtime-retirement.py" payload/login-runtime-witness.py
     files+=(login-workload login-runtime-witness.py)
+  elif [[ "$login_load" == packaged-preview ]]; then
+    printf '%s\n' packaged-preview > payload/login-workload
+    install -m 0444 "$root/scripts/qemu-native-packaged-preview-session.sh" payload/login-packaged-preview-session.sh
+    install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
+    files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb)
   elif [[ "$login_load" == graphical-lock ]]; then
     printf '%s\n' graphical-lock > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-installed-lock-session.sh" payload/login-lock-session.sh
@@ -397,6 +414,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   else
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'No authenticated native and Labwc sequence observed'
+  fi
+  if [[ "$login_load" == packaged-preview ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
+      die 'Missing verified packaged preview and fresh Labwc lifecycle'
   fi
   if [[ "$login_load" == graphical-lock ]]; then
     if [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]]; then

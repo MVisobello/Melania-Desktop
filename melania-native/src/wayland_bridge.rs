@@ -9199,14 +9199,15 @@ fn run_with_login(installed_login:Option<&InstalledLoginCheck<'_>>) -> Result<()
     run_with_profile(installed_login,None)
 }
 
-/// Internal packaged profile; no CLI, login-manager registration, or
-/// change to the default session. The launcher must still pin the exact
-/// authenticated login/VT and provide the checked package provenance.
-#[allow(dead_code)]
-fn run_for_verified_package(
-    check:&InstalledLoginCheck<'_>,package:&native_shell_child::PackagedShell,
+/// Validate this same authenticated seat and the root-owned shell assets.
+/// The installed preview build reaches it; stock session entries cannot.
+#[cfg(feature="installed-session-preview")]
+pub(crate) fn run_for_verified_package(
+    check:&InstalledLoginCheck<'_>,
+    login:Arc<melania_native::native_logind_session::NativeLoginSnapshot>,
 )->Result<(),Box<dyn Error>> {
-    run_with_profile(Some(check),Some(package))
+    let package=native_shell_child::PackagedShell::observe(login)?;
+    run_with_profile(Some(check),Some(&package))
 }
 
 fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,

@@ -1483,6 +1483,40 @@ fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
     wayland_bridge::run_for_installed_login(&check)
 }
 
+/// Exercise the real packaged profile in a disposable installed guest,
+/// without diagnostic compositor environment, magic console stdin or
+/// a synthetic UID. The stock executable has no such entry.
+#[cfg(feature="installed-session-preview")]
+fn run_installed_session_preview()->Result<(),Box<dyn std::error::Error>> {
+    let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
+    let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
+    if !["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(name)||model.contains(name)) {
+        return Err("packaged session validation only runs in an isolated VM".into());
+    }
+    if unsafe {libc::getuid()}==0 || unsafe {libc::getuid()}!=unsafe {libc::geteuid()} ||
+        env::var("LIBSEAT_BACKEND").as_deref()!=Ok("logind") {
+        return Err("packaged session validation requires a non-root active logind seat".into());
+    }
+    let login=std::sync::Arc::new(read_native_login()
+        .ok_or("no authenticated active login for this packaged session")?);
+    let verify=|acquired_seat:Option<&str>|->Result<(),Box<dyn std::error::Error>> {
+        let identity=login.identity();
+        let active=fs::read_to_string("/sys/class/tty/tty0/active")?;
+        installed_launch_console::verify_active_console(
+            identity.seat(),identity.vt(),acquired_seat,&active)?;
+        let current=login.clone();
+        bounded_login_query(move || futures_lite::future::block_on(
+            current.check_current()).ok())
+            .ok_or("packaged logind session ceased to be active")?;
+        let active=fs::read_to_string("/sys/class/tty/tty0/active")?;
+        installed_launch_console::verify_active_console(
+            identity.seat(),identity.vt(),acquired_seat,&active)?;
+        Ok(())
+    };
+    verify(None)?;
+    wayland_bridge::run_for_verified_package(&|seat|verify(Some(seat)),login.clone())
+}
+
 fn main() {
     match env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [flag] if flag=="--capabilities" =>print_capabilities(),
@@ -1533,6 +1567,13 @@ fn main() {
         [flag] if flag=="--experimental-gbm-output" =>{
             if let Err(error)=experimental_drm(true,true){
                 eprintln!("Melania native output-sized GPU test: {error}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature="installed-session-preview")]
+        [flag] if flag=="--packaged-session" =>{
+            if let Err(error)=run_installed_session_preview() {
+                eprintln!("Melania packaged session validation: {error}");
                 std::process::exit(1);
             }
         }

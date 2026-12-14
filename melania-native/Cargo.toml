@@ -7,6 +7,11 @@ license.workspace = true
 
 # The VM-only Wayland seat/shell bridge is still NOT a native login session.
 # Smithay native feature flags compile alongside (not instead of) winit.
+[features]
+# Disposable installed-package validation. Not built into release binaries
+# and never registers a display-manager session by itself.
+installed-session-preview = []
+
 [dependencies]
 smithay = { version = "0.7.0", default-features = false, features = [
     "backend_drm", "backend_gbm", "backend_libinput",
