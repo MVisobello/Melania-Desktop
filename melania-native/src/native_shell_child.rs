@@ -37,6 +37,42 @@ impl ShellProcessRole {
     }
 }
 
+// The ordinary package entry will supply bindings from its active logind
+// session and pinned user bus. These paths never come from the disposable ISO.
+#[cfg(test)]
+fn packaged_command(
+    paths: &crate::installed_shell_paths::InstalledShellPaths,
+    role: ShellProcessRole,
+    uid: u32,
+    home: &Path,
+    socket: &std::ffi::OsStr,
+) -> Result<Command, Box<dyn Error>> {
+    if uid == 0 || !home.is_absolute() || home == Path::new("/") ||
+        !socket.as_bytes().strip_prefix(b"melania-native-seat-")
+            .is_some_and(|s| s.len() == 1 && (b'1'..=b'8').contains(&s[0]))
+    {
+        return Err("invalid packaged shell launch identity".into());
+    }
+    let runtime = format!("/run/user/{uid}");
+    let exe = match role { ShellProcessRole::Panel => &paths.panel, ShellProcessRole::Desktop => &paths.desktop };
+    let search = std::env::join_paths([paths.bin_directory.as_path(), Path::new("/usr/bin"), Path::new("/bin")])?;
+    let mut command = Command::new(exe);
+    command.env_clear()
+        .env("PATH", search)
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={runtime}/bus"))
+        .env("WAYLAND_DISPLAY", socket)
+        .env("GDK_BACKEND", "wayland")
+        .env("MELANIA_BUNDLE_DATA_DIR", &paths.data)
+        .process_group(0)
+        .stdin(Stdio::null());
+    if let Some(library) = &paths.private_library {
+        command.env("LD_LIBRARY_PATH", library.parent().ok_or("missing private library directory")?);
+    }
+    Ok(command)
+}
+
 pub(super) struct NativeShellChild(Child);
 
 impl NativeShellChild {
@@ -135,6 +171,35 @@ impl Drop for NativeShellChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_children_use_installed_roles_and_no_fixture_environment() {
+        use std::{ffi::OsStr, path::PathBuf};
+        let prefix=PathBuf::from("/usr/lib/melania-desktop-preview");
+        let bin=prefix.join("target/debug");
+        let paths=crate::installed_shell_paths::InstalledShellPaths {
+            data:prefix.clone(), bin_directory:bin.clone(), panel:bin.join("melania-panel"),
+            desktop:bin.join("melania-desktop-surface"), settings:bin.join("melania-settings"),
+            private_library:None,
+        };
+        let home=Path::new("/home/test-session");
+        let socket=OsStr::new("melania-native-seat-1");
+        for (role, expected) in [(ShellProcessRole::Panel,&paths.panel), (ShellProcessRole::Desktop,&paths.desktop)] {
+            let cmd=packaged_command(&paths,role,1001,home,socket).unwrap();
+            assert_eq!(cmd.get_program(),expected);
+            let env=cmd.get_envs().collect::<std::collections::BTreeMap<_,_>>();
+            assert_eq!(env.get(OsStr::new("HOME")),Some(&Some(home.as_os_str())));
+            assert_eq!(env.get(OsStr::new("DBUS_SESSION_BUS_ADDRESS")),Some(&Some(OsStr::new("unix:path=/run/user/1001/bus"))));
+            assert_eq!(env.get(OsStr::new("WAYLAND_DISPLAY")),Some(&Some(socket)));
+            assert!(!env.keys().any(|key|key.as_bytes().windows(4).any(|window|window==b"QEMU")));
+            for absent in ["LD_LIBRARY_PATH", "GSK_RENDERER", "XDG_CONFIG_HOME", "GSETTINGS_BACKEND", "DISPLAY"] {
+                assert!(!env.contains_key(OsStr::new(absent)));
+            }
+        }
+        assert!(packaged_command(&paths,ShellProcessRole::Panel,0,home,socket).is_err());
+        assert!(packaged_command(&paths,ShellProcessRole::Panel,1001,Path::new("foreign"),socket).is_err());
+        assert!(packaged_command(&paths,ShellProcessRole::Panel,1001,home,OsStr::new("../../other")).is_err());
+    }
 
     #[test]
     fn each_owned_shell_role_has_a_separate_immutable_payload_and_private_paths() {
