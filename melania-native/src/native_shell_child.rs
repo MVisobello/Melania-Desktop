@@ -62,6 +62,8 @@ fn packaged_command(
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={runtime}/bus"))
         .env("WAYLAND_DISPLAY", socket)
         .env("GDK_BACKEND", "wayland")
+        // Bounded wl_shm for the shell; scanout still uses DRM/GBM.
+        .env("GSK_RENDERER", "cairo")
         .env("MELANIA_BUNDLE_DATA_DIR", &paths.data)
         .process_group(0)
         .stdin(Stdio::null());
@@ -305,7 +307,8 @@ mod tests {
             assert_eq!(env.get(OsStr::new("DBUS_SESSION_BUS_ADDRESS")),Some(&Some(OsStr::new("unix:path=/run/user/1001/bus"))));
             assert_eq!(env.get(OsStr::new("WAYLAND_DISPLAY")),Some(&Some(socket)));
             assert!(!env.keys().any(|key|key.as_bytes().windows(4).any(|window|window==b"QEMU")));
-            for absent in ["LD_LIBRARY_PATH", "GSK_RENDERER", "XDG_CONFIG_HOME", "GSETTINGS_BACKEND", "DISPLAY"] {
+            assert_eq!(env.get(OsStr::new("GSK_RENDERER")),Some(&Some(OsStr::new("cairo"))));
+            for absent in ["LD_LIBRARY_PATH", "XDG_CONFIG_HOME", "GSETTINGS_BACKEND", "DISPLAY"] {
                 assert!(!env.contains_key(OsStr::new(absent)));
             }
         }

@@ -31,6 +31,11 @@ while ((SECONDS < end)); do
   kill -0 "$child" || fail installed_packaged_compositor_exited
   sleep .1
 done
+if ! grep -Fq 'MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log"; then
+  grep -Fq 'MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log" ||
+    fail packaged_panel_first_scanout_timeout
+  fail packaged_desktop_first_scanout_timeout
+fi
 read_pid() { sed -n "s/^$1=//p" "$work/render.log"; }
 panel="$(read_pid MELANIA_NATIVE_SHELL_BOOTSTRAP_CHILD_PID)"
 desktop="$(read_pid MELANIA_NATIVE_DESKTOP_BOOTSTRAP_CHILD_PID)"
