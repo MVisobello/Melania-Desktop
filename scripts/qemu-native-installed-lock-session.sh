@@ -71,11 +71,16 @@ if [[ -e "$payload/desktop-opt-in" ]]; then
     fail invalid_installed_desktop_mode
   export MELANIA_NATIVE_QEMU_DESKTOP_BOOTSTRAP="$desktop_mode"
 fi
+pointer_mode=no
 if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
-  [[ "$startup" == yes && "$desktop_mode" == YES_DISPOSABLE_QEMU &&
-     "$(cat "$payload/desktop-pointer-opt-in")" == YES_DISPOSABLE_QEMU ]] ||
+  [[ "$startup" == yes && "$desktop_mode" == YES_DISPOSABLE_QEMU ]] ||
     fail invalid_installed_desktop_pointer
-  export MELANIA_NATIVE_QEMU_DESKTOP_POINTER=YES_DISPOSABLE_QEMU
+  pointer_mode="$(cat "$payload/desktop-pointer-opt-in")"
+  case "$pointer_mode" in
+    YES_DISPOSABLE_QEMU) export MELANIA_NATIVE_QEMU_DESKTOP_POINTER=YES_DISPOSABLE_QEMU ;;
+    START_DISPOSABLE_QEMU) export MELANIA_NATIVE_QEMU_START=YES_DISPOSABLE_QEMU ;;
+    *) fail invalid_installed_desktop_pointer ;;
+  esac
 fi
 exec {console_fd}<&0
 /usr/bin/melania-native-diagnostic --experimental-installed-seat <&"$console_fd" > "$work/render.log" 2>&1 &
@@ -108,7 +113,7 @@ if [[ "$startup" != no ]]; then
     [[ "$desktop_pid" =~ ^[1-9][0-9]*$ && "$desktop_pid" != "$shell_pid" &&
        "$(readlink "/proc/$desktop_pid/exe")" == "$payload/melania-desktop-surface" ]] ||
       fail installed_desktop_child_not_alive_at_logout
-    if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
+    if [[ "$pointer_mode" == YES_DISPOSABLE_QEMU ]]; then
       [[ "$(grep -Fxc 'MELANIA_DESKTOP_CONTEXT_OPEN=true' "$work/desktop.log")" == 1 ]] ||
         fail installed_desktop_did_not_open_one_context_menu
       grep -Fqx 'MELANIA_QEMU_PANEL_CLOCK_SNAPSHOT_PINNED=true' "$work/panel.log" ||
@@ -128,6 +133,27 @@ if [[ "$startup" != no ]]; then
         END {exit !(pc==1 && uc==1 && p && p<u && p<k)}
       ' "$work/render.log" || fail installed_desktop_context_without_exact_input_and_render
       printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_DESKTOP_CONTEXT_SESSION_PASS=true'
+    elif [[ "$pointer_mode" == START_DISPOSABLE_QEMU ]]; then
+      grep -Fqx 'MELANIA_QEMU_PANEL_CLOCK_SNAPSHOT_PINNED=true' "$work/panel.log" ||
+        fail installed_start_pointer_clock_not_pinned
+      awk '
+        /^MELANIA_NATIVE_START_PANEL_LEFT_BUTTON=(true|false) x=[0-9]+ y=[0-9]+$/ {
+          split($1,b,"="); split($2,x,"="); split($3,y,"=");
+          if(x[2]<27 || x[2]>33 || y[2]<752 || y[2]>758) bad=1
+          if(b[2]=="true") {if(p!=u) bad=1; p++}
+          else {if(p!=u+1) bad=1; u++}
+        }
+        /^MELANIA_NATIVE_RETAINED_START_KMS_ACK=[0-9]+ connector=[1-9][0-9]* slot=3$/ {
+          if (p==u && p%2==1 && shown==hidden) shown++
+          else if (p<1 || shown<1) bad=1
+        }
+        /^MELANIA_NATIVE_RETAINED_START_REMOVED_KMS_ACK=[0-9]+ connector=[1-9][0-9]* slot=3$/ {
+          if(p<2 || p%2!=0 || p!=u || shown!=hidden+1) bad=1
+          hidden++
+        }
+        END {exit !(p==4 && u==4 && shown>=2 && hidden==2 && !bad)}
+      ' "$work/render.log" || fail installed_start_without_exact_input_and_render_cycle
+      printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_POINTER_SESSION_PASS=true'
     fi
   fi
   kill -TERM "$child"

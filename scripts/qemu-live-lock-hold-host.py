@@ -262,6 +262,68 @@ def verify_native_desktop_context(args, before, deadline):
     print("MELANIA_QEMU_DM_NATIVE_DESKTOP_HOST_CONTEXT_PASS=true", flush=True)
 
 
+def prove_native_start_pointer(args, before, deadline):
+    def viewport_for_start():
+        lines = args.serial.read_text(errors="replace").replace("\r", "")
+        reports = re.findall(r"^MELANIA_QEMU_DM_NATIVE_DESKTOP_POINTER_VIEWPORT=(2304)x(768|800)$",
+                             lines, re.M)
+        if len(reports) != 1:
+            raise RuntimeError("missing or ambiguous Start tablet viewport")
+        return tuple(map(int, reports[0]))
+
+    width, height = viewport_for_start()
+
+    def move(x, y):
+        if not (0 <= x < width and 0 <= y < height):
+            raise RuntimeError("Start input outside confirmed viewport")
+        coords = (round(x*32767/(width-1)), round(y*32767/(height-1)))
+        qmp_input(args.qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
+                              for axis, value in zip(("x", "y"), coords)))
+
+    def click(x, y):
+        move(x, y)
+        for down in (True, False):
+            qmp_input(args.qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
+        # Keep the real pointer on the button until GTK processes release.
+        # A following absolute event can otherwise reach libinput first.
+
+    def changes(current):
+        if current[0] != (1280, 800):
+            raise RuntimeError("mode changed during Start")
+        base, now = before[0][1], current[1]
+        return [i for i in range(1280*800) if base[3*i:3*i+3] != now[3*i:3*i+3]]
+
+    def launcher_only(i):
+        return i % 1280 < 62 and i // 1280 >= 720
+
+    click(1640, 650)
+    time.sleep(0.35)
+    wrong = [dump(args.qmp, args.report / f"native-start-away-{head}.ppm", head)
+             for head in range(2)]
+    if wrong != before:
+        raise RuntimeError("other monitor's click changed the installed desktop")
+
+    for stage, opened in (("opened", True), ("closed", False), ("reopened", True), ("retired", False)):
+        click(30, 755)
+        limit = min(deadline, time.monotonic() + 10)
+        while time.monotonic() < limit:
+            primary = dump(args.qmp, args.report / f"native-start-{stage}-0.ppm", 0)
+            changed = [i for i in changes(primary) if not launcher_only(i)]
+            if (opened and len(changed) >= 9000 and
+                    all(0 <= i%1280 <= 700 and 120 <= i//1280 < 750 for i in changed)):
+                break
+            if not opened and not changed:
+                break
+            time.sleep(0.08)
+        else:
+            raise RuntimeError(f"no expected visible Start frame for stage {stage}")
+        secondary = dump(args.qmp, args.report / f"native-start-{stage}-1.ppm", 1)
+        if secondary != before[1]:
+            raise RuntimeError(f"Start changed unselected output during {stage}")
+        print(f"MELANIA_QEMU_DM_NATIVE_START_HOST_STAGE={stage} changed={len(changed)}", flush=True)
+    print("MELANIA_QEMU_DM_NATIVE_START_HOST_POINTER_PASS=true", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("serial", "qmp", "phase", "report"):
@@ -285,10 +347,12 @@ def main():
                         help="Verify actual installed PAM lock and restore with the native wallpaper")
     parser.add_argument("--installed-desktop-pointer", action="store_true",
                         help="Verify actual desktop context menu with registered USB tablet input")
+    parser.add_argument("--installed-start-pointer", action="store_true",
+                        help="Verify actual Start open/close/reopen through the installed taskbar")
     args = parser.parse_args()
     extra_modes = sum((args.installed_retained_panel, args.installed_shell_startup,
                        args.installed_empty_shell_lock, args.installed_desktop_startup,
-                       args.installed_desktop_lock, args.installed_desktop_pointer))
+                       args.installed_desktop_lock, args.installed_desktop_pointer, args.installed_start_pointer))
     if extra_modes and not args.installed_graphical_auth:
         parser.error("installed panel probes require --installed-graphical-auth transport")
     if extra_modes > 1:
@@ -309,10 +373,12 @@ def main():
         # Establish the host end while the VM boots. Do not mix late
         # virtio-serial port negotiation with the first B/L phase byte.
         connect_phase(phase, args.phase, deadline)
-        if args.installed_desktop_startup or args.installed_desktop_pointer:
+        if args.installed_desktop_startup or args.installed_desktop_pointer or args.installed_start_pointer:
             desktop = capture_native_desktop_startup(args, deadline)
             if args.installed_desktop_pointer:
                 verify_native_desktop_context(args, desktop, deadline)
+            elif args.installed_start_pointer:
+                prove_native_start_pointer(args, desktop, deadline)
             phase.sendall(b"Q")
             wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true", deadline)
             print("MELANIA_QEMU_DM_NATIVE_SHELL_HOST_CLEANUP_PASS=true", flush=True)
