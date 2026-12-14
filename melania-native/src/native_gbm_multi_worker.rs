@@ -1685,10 +1685,8 @@ pub fn run_qemu_multi_shm_worker(
     }
 }
 
-// Only the accepted diagnostic driver may tolerate repeated VirtIO
-// vblank sequence numbers or insist on its disposable two-head fixture.
-// A verified installed caller must use the exact same-seat kernel routes
-// and the normal, strict DRM event counter.
+// Only the disposable fixture owns the synthetic two-head layout.
+// Installed scanout always uses the same-seat kernel routes.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum ActiveScanoutProfile {
     DisposableQemu,
@@ -1711,6 +1709,26 @@ impl ActiveScanoutProfile {
             Self::DisposableQemu=>64*1024*1024,
             Self::InstalledSeat=>crate::native_output_probe_plan::MAX_TOTAL_PROBE_BYTES,
         }
+    }
+}
+
+// Only the feature-built package preview on QEMU's kernel VirtIO
+// driver can use the existing virtual counter rule. No stock build,
+// physical DRM driver or inherited environment can select it.
+// The dispatcher still requires a routed kernel flip and exact live FB_ID.
+fn installed_preview_uses_vm_counter(card:&DrmDeviceFd)->bool {
+    #[cfg(feature="installed-session-preview")]
+    {
+        use std::{ffi::OsStr,fs};
+        let detected=fs::read_to_string("/sys/class/dmi/id/sys_vendor")
+            .is_ok_and(|vendor|vendor.trim()=="QEMU");
+        detected && drm::Device::get_driver(card)
+            .is_ok_and(|driver|driver.name()==OsStr::new("virtio_gpu"))
+    }
+    #[cfg(not(feature="installed-session-preview"))]
+    {
+        let _=card;
+        false
     }
 }
 
@@ -1935,6 +1953,10 @@ fn run_active_multi_shm(
     crate::native_atomic_output_test::test_active_targets(&card,&targets,&mut guard)?;
     let mut flips=match profile {
         ActiveScanoutProfile::DisposableQemu=>NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?,
+        ActiveScanoutProfile::InstalledSeat if installed_preview_uses_vm_counter(&card)=>{
+            println!("MELANIA_NATIVE_INSTALLED_PREVIEW_VIRTIO_COUNTER=true");
+            NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?
+        },
         ActiveScanoutProfile::InstalledSeat=>NativeMultiOutputFlips::capture(&card,&swapchains)?,
     };
     flips.require_startup_epoch(&topology,&timings)?;
