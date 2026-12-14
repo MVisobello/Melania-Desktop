@@ -94,7 +94,8 @@ if [[ -e "$payload/desktop-opt-in" || -e "$payload/melania-desktop-surface" || -
 fi
 if [[ -e "$payload/desktop-pointer-opt-in" ]]; then
   [[ ( "$(cat "$payload/desktop-pointer-opt-in")" == YES_DISPOSABLE_QEMU ||
-       "$(cat "$payload/desktop-pointer-opt-in")" == START_DISPOSABLE_QEMU ) &&
+       "$(cat "$payload/desktop-pointer-opt-in")" == START_DISPOSABLE_QEMU ||
+       "$(cat "$payload/desktop-pointer-opt-in")" == START_SEARCH_DISPOSABLE_QEMU ) &&
      "$(cat "$payload/desktop-opt-in")" == YES_DISPOSABLE_QEMU &&
      "$(cat "$payload/panel-opt-in")" == INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU &&
      "$(grep -Ec '^[a-f0-9]{64}  desktop-pointer-opt-in$' "$payload/SHA256SUMS")" == 1 ]] ||
