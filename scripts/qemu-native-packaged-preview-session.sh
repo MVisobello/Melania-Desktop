@@ -23,9 +23,28 @@ shutdown_packaged_child() {
   return "$code"
 }
 trap shutdown_packaged_child EXIT
+# Independent read-only inventory. "connected" and "enabled" are distinct;
+# neither observation replaces the compositor's per-CRTC boot receipts.
+record_drm_inventory() {
+  local phase="$1" entry status enabled count=0
+  for entry in /sys/class/drm/card[0-9]*-*; do
+    [[ -r "$entry/status" && -r "$entry/enabled" ]] || continue
+    [[ "${entry##*/}" =~ ^card[0-9]+-[A-Za-z0-9-]+$ ]] || continue
+    status=unknown enabled=unknown
+    { read -r status < "$entry/status"; } 2>/dev/null || status=unknown
+    { read -r enabled < "$entry/enabled"; } 2>/dev/null || enabled=unknown
+    case "$status" in connected|disconnected|unknown) ;; *) status=unknown ;; esac
+    case "$enabled" in enabled|disabled) ;; *) enabled=unknown ;; esac
+    printf 'MELANIA_QEMU_DM_DRM_CONNECTOR phase=%s name=%s status=%s enabled=%s\n' \
+      "$phase" "${entry##*/}" "$status" "$enabled"
+    count=$((count+1))
+  done
+  printf 'MELANIA_QEMU_DM_DRM_INVENTORY phase=%s connectors=%s\n' "$phase" "$count"
+}
+record_drm_inventory before > "$work/render.log"
 # Retain the real PAM-provided session ID and owned runtime. There is
 # deliberately no fixture variable, fake HOME, or redirected console input.
-env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" --packaged-session > "$work/render.log" 2>&1 &
+env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" --packaged-session >> "$work/render.log" 2>&1 &
 child=$!
 end=$((SECONDS+45))
 while ((SECONDS < end)); do
@@ -55,6 +74,7 @@ socket="$(read_pid MELANIA_NATIVE_WAYLAND_SOCKET_READY)"
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
 child=
+record_drm_inventory after >> "$work/render.log"
 [[ ! -e "$XDG_RUNTIME_DIR/$socket" && ! -e "/proc/$panel" && ! -e "/proc/$desktop" ]] ||
   fail packaged_preview_resources_not_retired
 awk -v heads="$expected_outputs" '
