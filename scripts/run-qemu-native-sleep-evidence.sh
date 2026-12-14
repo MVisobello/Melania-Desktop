@@ -183,6 +183,7 @@ client_pid=''
 x11_pid=''
 relay_pid=''
 forced_second=''
+auth_payload=''
 cleanup() {
   [[ -z "$x11_pid" ]] || kill -TERM "$x11_pid" 2>/dev/null || true
   [[ ! -s "$work/x11.log" ]] || cat "$work/x11.log" > /dev/ttyS0
@@ -196,6 +197,7 @@ cleanup() {
   if [[ -s "$work/clock.log" && ! -f "$work/server_log_reported" ]]; then
     cat "$work/clock.log" > /dev/ttyS0
   fi
+  [[ -z "$auth_payload" ]] || rm -rf -- "$auth_payload"
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -343,7 +345,17 @@ if [[ "$source_mode" == bridge ]]; then
     bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py "$fixture")
     socket_retries=800
   elif [[ "$sleep_auth" == authenticated ]]; then
-    bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py)
+    # The suspended optical device can return unit attention on the first
+    # post-wake demand page. Keep the two exact executables in prechecked
+    # guest RAM, just as in the retained dual-head lanes.
+    auth_payload="$(mktemp -d /run/melania-auth-sleep.XXXXXX)"
+    fixture="$auth_payload"
+    [[ "$(stat -f -c %T "$fixture")" == tmpfs ]] || fail auth_payload_not_ram
+    (cd /mnt/melania-native-sleep && sha256sum probe client) > "$fixture/manifest"
+    install -m 0500 /mnt/melania-native-sleep/{probe,client} "$fixture"
+    (cd "$fixture" && sha256sum -c --strict manifest) || fail auth_payload_mismatch
+    log 'MELANIA_QEMU_AUTHENTICATED_PAYLOAD_IN_RAM=true'
+    bridge=(python3 /mnt/melania-native-sleep/qemu-wake-ordinary-account.py "$fixture")
     client_timeout=80
     socket_retries=400
     export MELANIA_QEMU_SLEEP_POST_AUTH_INPUT=YES_DISPOSABLE_QEMU
@@ -640,6 +652,7 @@ if [[ "$source_mode" == bridge && "$sleep_auth" != retained-dual* ]]; then
   if [[ "$sleep_auth" == authenticated ]]; then
     grep -Fqx 'MELANIA_QEMU_PAM_PREFLIGHT_ACCEPT_AND_DENY=true' "$report/serial.normalized.log"
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_CRTC_BOTH_WINDOWS=true' "$report/qmp-wake.log"
+    grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_PAYLOAD_IN_RAM=true' "$report/serial.normalized.log"
     [[ -s "$report/authenticated-wake.ppm" ]]
     grep -Fqx 'MELANIA_QEMU_AUTHENTICATED_REAL_USB_INPUT=true' "$report/qmp-wake.log"
     grep -Fqx 'MELANIA_NATIVE_SLEEP_AUTH_LIBINPUT_KEY_AND_POINTER=true' "$report/serial.normalized.log"
