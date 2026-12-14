@@ -295,7 +295,29 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
           phase_expect F
           await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_SEARCH_FOCUS=true$'
           printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SEARCH_FOCUSED=true'
+          search_count=0
+          for letter in 23 50 25 24 31 20 30 44 23 24 49 23; do
+            phase_expect K
+            search_count=$((search_count+1))
+            end=$((SECONDS+8))
+            while :; do
+              live_graphical || die lost_settings_search_session
+              mapfile -t search_edges < <(grep -F 'MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE ' "$log")
+              if (( ${#search_edges[@]} >= 2*search_count )); then break; fi
+              (( SECONDS < end )) || die "missing_settings_key_pair: $search_count"
+              sleep .05
+            done
+            [[ ${#search_edges[@]} == "$((2*search_count))" &&
+               "${search_edges[2*search_count-2]}" == "MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE code=$letter pressed=true visible=true" &&
+               "${search_edges[2*search_count-1]}" == "MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE code=$letter pressed=false visible=true" ]] ||
+              die "unexpected_settings_key_pair: $search_count"
+            printf 'MELANIA_QEMU_DM_NATIVE_START_SETTINGS_LETTER=%02d\n' "$search_count"
+          done
+          phase_expect H
+          await_graphical "$base/user/panel.log" '^MELANIA_QEMU_GTK_START_SETTINGS_QUERY_EXACT=true$'
+          printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_START_SETTINGS_QUERY_READY=true'
           phase_expect V
+          await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_SEARCH_EDGE code=28 pressed=true visible=true$'
           await_graphical "$log" '^MELANIA_NATIVE_START_SETTINGS_KMS_ACK_PID=[1-9][0-9]*$'
           await_graphical "$log" '^MELANIA_NATIVE_RETAINED_START_REMOVED_KMS_ACK=[1-9][0-9]* connector=[1-9][0-9]* slot=3$'
           settings_pid="$(sed -n 's/^MELANIA_NATIVE_START_SETTINGS_KMS_ACK_PID=//p' "$log" | sort -u)"

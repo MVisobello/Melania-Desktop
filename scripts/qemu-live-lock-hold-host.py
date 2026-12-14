@@ -421,8 +421,13 @@ def prove_native_start_settings(args, before, deadline, phase):
         raise RuntimeError("Opening Start changed the secondary output")
     phase.sendall(b"F")
     wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_START_SEARCH_FOCUSED=true", deadline)
-    for code in (*"impostazioni", "ret"):
-        press_key(args.qmp, code)
+    for count, code in enumerate("impostazioni", 1):
+        press_key(args.qmp, code, edge_delay=0.025)
+        phase.sendall(b"K")
+        wait_marker(args.serial, f"MELANIA_QEMU_DM_NATIVE_START_SETTINGS_LETTER={count:02d}", deadline)
+    phase.sendall(b"H")
+    wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_START_SETTINGS_QUERY_READY=true", deadline)
+    press_key(args.qmp, "ret", edge_delay=0.025)
     phase.sendall(b"V")
     wait_marker(args.serial, "MELANIA_QEMU_DM_NATIVE_START_SETTINGS_VISIBLE=true", deadline)
     first = dump(args.qmp, args.report / "native-start-settings-app-0.ppm", 0)
