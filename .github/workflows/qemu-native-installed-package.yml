@@ -76,6 +76,9 @@ jobs:
         run: |
           sudo apt-get -o Acquire::http::No-Cache=true update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev qemu-system-x86 qemu-utils cloud-image-utils genisoimage
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-dual ]]; then
+            sudo apt-get install -y --no-install-recommends qemu-system-gui dbus-daemon libglib2.0-bin
+          fi
       - name: Build exact compositor package and Wayland client
         shell: bash
         run: |
