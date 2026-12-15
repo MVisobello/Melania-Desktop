@@ -635,6 +635,7 @@ pub(crate) struct InstalledPromptCoverage {
     hold: VerifiedInstalledProtection,
     frame: NonZeroU64,
     primary: u32,
+    fronts: Vec<(u32,u32,u32)>,
 }
 
 impl VerifiedInstalledProtection {
@@ -659,11 +660,27 @@ impl VerifiedInstalledProtection {
             return Err("installed prompt did not repaint its exact protected output set");
         }
         check_current_protected_fronts(receipts,fronts)?;
-        Ok(InstalledPromptCoverage{hold:self,frame,primary})
+        Ok(InstalledPromptCoverage{hold:self,frame,primary,fronts:fronts.to_vec()})
     }
 }
 
+/// The renderer retains the exact kernel-confirmed prompt fronts while
+/// the bridge owns the independent capability to arm the editor.
+pub(crate) struct InstalledPromptFronts {
+    topology: MultiOutputScanoutEpoch,
+    lease: PresentationToken,
+    frame: NonZeroU64,
+    fronts: Vec<(u32,u32,u32)>,
+}
+
 impl InstalledPromptCoverage {
+    pub(crate) fn renderer_fronts(&self)->InstalledPromptFronts{
+        InstalledPromptFronts{
+            topology:self.hold.topology,lease:self.hold.intent.lease,
+            frame:self.frame,fronts:self.fronts.clone(),
+        }
+    }
+
     fn current_entry_scope(
         &self,lock:&SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
     )->Option<(SessionReauthScope,NonZeroU64,u32)>{
@@ -744,7 +761,8 @@ impl InstalledPromptEditor {
                 let (published,published_rx)=std::sync::mpsc::sync_channel(1);
                 InstalledAuthProgress::Restoring(
                     InstalledDesktopRestoreRequest{
-                        intent,topology:self.scope.session.topology,proof,published:published_rx,
+                        intent,topology:self.scope.session.topology,prompt_frame:self.scope.presented_frame,
+                        proof,published:published_rx,
                     },
                     InstalledDesktopRestoreReply{proof:proof_rx,published},
                 )
@@ -783,21 +801,41 @@ pub(crate) enum InstalledAuthProgress {
 pub(crate) struct InstalledDesktopRestoreRequest {
     intent:DesktopRestoreIntent,
     topology:NonZeroU64,
-    pub(crate) proof:std::sync::mpsc::SyncSender<VerifiedDesktopRestore>,
-    pub(crate) published:std::sync::mpsc::Receiver<PublishedDesktopRestore>,
+    prompt_frame:NonZeroU64,
+    proof:std::sync::mpsc::SyncSender<VerifiedDesktopRestore>,
+    published:std::sync::mpsc::Receiver<PublishedDesktopRestore>,
 }
 
 impl InstalledDesktopRestoreRequest {
     // Must run on the original renderer and start from its current pinned
     // display topology, not a fresh desktop after hotplug or seat recovery.
-    pub(crate) fn into_renderer_parts(
-        self,lease:PresentationToken,topology:MultiOutputScanoutEpoch,
+    fn into_renderer_parts(
+        self,lease:PresentationToken,topology:MultiOutputScanoutEpoch,prompt_frame:NonZeroU64,
     )->Result<(DesktopRestoreIntent,std::sync::mpsc::SyncSender<VerifiedDesktopRestore>,
         std::sync::mpsc::Receiver<PublishedDesktopRestore>),&'static str>{
-        if self.topology!=topology.generation() || self.intent.lease!=lease {
+        if self.topology!=topology.generation() || self.intent.lease!=lease || self.prompt_frame!=prompt_frame {
             return Err("installed restore does not match the protected display");
         }
         Ok((self.intent,self.proof,self.published))
+    }
+}
+
+impl InstalledPromptFronts {
+    /// Compare against the actual fronts again before staging any desktop
+    /// pixels. Neither a different prompt nor an older render can restore.
+    pub(crate) fn begin_restore<C:drm::control::Device>(
+        self,request:InstalledDesktopRestoreRequest,lease:PresentationToken,
+        frame:NonZeroU64,dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<(AuthenticatedDesktopRestore,std::sync::mpsc::SyncSender<VerifiedDesktopRestore>,
+        std::sync::mpsc::Receiver<PublishedDesktopRestore>),String>{
+        if self.lease!=lease || frame<=self.frame {
+            return Err("installed restore requires a newer frame from the original renderer".into());
+        }
+        let (intent,proof,published)=request.into_renderer_parts(lease,self.topology,self.frame)
+            .map_err(str::to_owned)?;
+        let restore=AuthenticatedDesktopRestore::begin(
+            intent,lease,self.topology,&self.fronts,frame,dispatcher)?;
+        Ok((restore,proof,published))
     }
 }
 
@@ -1474,6 +1512,10 @@ mod tests {
         }
         let proof=make_hold().check_prompt_fronts(frame,1,&receipts,topology,&fronts).unwrap();
         assert!(proof.current_entry_scope(&lock,&seat,true).is_some());
+        let renderer=proof.renderer_fronts();
+        assert_eq!(renderer.frame,frame);
+        assert!(renderer.topology==topology);
+        assert_eq!(renderer.fronts,fronts);
         assert_eq!(lock.phase(),LockPhase::LockRequested);
         seat.revoke();
         assert!(proof.current_entry_scope(&lock,&seat,false).is_none());
@@ -1606,17 +1648,19 @@ mod tests {
         assert!(lock.request_lock());
         assert!(lock.confirm_outputs_covered(true,true));
         assert!(lock.request_model_restore(&[1,2]));
-        for (worker,current,accepted) in [
-            (lease,epoch,true), (lease,other_epoch,false),
-            (foreign.ticket(true).unwrap(),epoch,false),
+        let frame=NonZeroU64::new(2).unwrap();
+        for (worker,current,prompt_frame,accepted) in [
+            (lease,epoch,frame,true), (lease,other_epoch,frame,false),
+            (lease,epoch,NonZeroU64::MIN,false),
+            (foreign.ticket(true).unwrap(),epoch,frame,false),
         ] {
             let (proof,_)=std::sync::mpsc::sync_channel(1);
             let (_,published)=std::sync::mpsc::sync_channel(1);
             let request=InstalledDesktopRestoreRequest{
                 intent:DesktopRestoreIntent::capture(&lock,&seat,true).unwrap(),
-                topology:epoch.generation(),proof,published,
+                topology:epoch.generation(),prompt_frame:frame,proof,published,
             };
-            assert_eq!(request.into_renderer_parts(worker,current).is_ok(),accepted);
+            assert_eq!(request.into_renderer_parts(worker,current,prompt_frame).is_ok(),accepted);
             assert!(lock.input_blocked());
         }
     }
