@@ -4693,6 +4693,13 @@ impl CompositorHandler for BridgeState {
                         buffer.release();
                         return;
                     }
+                    // Reserve a role only for an accepted installed buffer.
+                    // Exhaustion must not poison the KMS worker or reuse
+                    // a slot whose prior frame is still being retired.
+                    if installed_root && self.known_window_surfaces.register(surface.clone()).is_err() {
+                        buffer.release();
+                        return;
+                    }
                     match self.direct_gpu_clients.stage(surface.clone(),buffer.clone()) {
                         GpuQueueAdmission::Queued(replaced)=>{
                             if let Some(old)=replaced {
@@ -9491,7 +9498,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE").as_deref()==Ok("YES_QEMU_VM") &&
             std::env::var("MELANIA_NATIVE_TWO_WINDOWS").as_deref()==Ok("YES_QEMU_VM"),
         pointer_buttons_held:BTreeSet::new(),
-        known_window_surfaces:if std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE")
+        known_window_surfaces:if installed_renderer {
+                // Slots 1 and 2 belong to the panel and desktop. Use the
+                // same bounded registry already supported by the renderer.
+                WindowSlots::with_capacity(melania_native::window_slots::MAX_DYNAMIC_SLOTS)
+                    .expect("bounded installed window registry")
+            } else if std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE")
             .as_deref()==Ok("YES_QEMU_VM") ||
             std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW").as_deref()==Ok("YES_QEMU_VM") ||
             std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref()==Ok("YES_DISPOSABLE_QEMU") {
