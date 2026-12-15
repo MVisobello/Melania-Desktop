@@ -45,6 +45,50 @@ impl OrdinaryLockIntent {
     }
 }
 
+/// Bridge-owned lock intent waiting for the last ordinary flip to retire.
+/// This takes no credentials and never acknowledges or cancels isolation.
+pub(crate) struct PendingInstalledProtection {
+    keyboard: crate::native_lock_gesture::InstalledLockIntent,
+    handoff: OrdinaryLockIntent,
+    expires: std::time::Instant,
+}
+
+impl PendingInstalledProtection {
+    /// Called only after blocking client input on the verified installed seat.
+    pub(crate) fn capture(
+        keyboard: crate::native_lock_gesture::InstalledLockIntent,
+        lock: &SessionLock, presentation: &NativePresentationGuard,
+        registry: &crate::input_registry::NativeInputRegistry,
+        now: std::time::Instant,
+    ) -> Result<Self, &'static str> {
+        if !lock.input_blocked() || !keyboard.is_current(registry) {
+            return Err("installed protection requires isolated input on its originating seat");
+        }
+        let handoff = OrdinaryLockIntent::capture(lock, presentation, registry.seat_active())?;
+        let expires = now.checked_add(std::time::Duration::from_secs(8))
+            .ok_or("installed protection deadline unavailable")?;
+        Ok(Self { keyboard, handoff, expires })
+    }
+
+    /// Keep a valid request while ordinary flips drain. An invalid or expired
+    /// request cannot turn input back on; the caller must keep isolation and
+    /// handle failure without restoring ordinary pixels under this request.
+    pub(crate) fn take_when_quiescent(
+        pending: &mut Option<Self>, lock: &SessionLock, presentation: &NativePresentationGuard,
+        registry: &crate::input_registry::NativeInputRegistry,
+        now: std::time::Instant, renderer_quiescent: bool,
+    ) -> Result<Option<OrdinaryLockIntent>, &'static str> {
+        let Some(waiting) = pending.as_ref() else { return Ok(None); };
+        if now >= waiting.expires || !waiting.keyboard.is_current(registry)
+            || !waiting.handoff.is_current(lock, presentation, registry.seat_active())
+        {
+            pending.take();
+            return Err("installed protection request expired or lost its live scope");
+        }
+        Ok(if renderer_quiescent { pending.take().map(|waiting| waiting.handoff) } else { None })
+    }
+}
+
 /// A rendering transaction pins the handoff and the complete active kernel
 /// topology. It does not report Locked or change input admission.
 pub(crate) struct OrdinaryLockFrame {
@@ -839,6 +883,57 @@ impl<T:Copy+Eq> BlackoutCoverage<T>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_protection_waits_for_flip_and_rejects_replaced_seat_or_expiry() {
+        use crate::input_registry::{InputCapabilities, NativeInputRegistry};
+        use crate::native_lock_gesture::InstalledLockGesture;
+        use std::time::{Duration, Instant};
+        for scenario in ["drain", "unplug", "timeout", "new-revision"] {
+            let mut registry = NativeInputRegistry::default();
+            registry.set_seat_active(true);
+            registry.device_added("keyboard".into(), InputCapabilities {
+                keyboard:true, pointer:false, touch:false,
+            }).unwrap();
+            let mut gesture = InstalledLockGesture::default();
+            for (key,pressed,count,time) in [
+                (125,true,1,1),(38,true,1,2),(38,false,0,3),(125,false,0,4)
+            ] {
+                gesture.key(&registry,"keyboard",Some(key),pressed,count,time);
+            }
+            let intent = gesture.take_request(&registry).unwrap();
+            let mut lock = SessionLock::default();
+            let mut guard = NativePresentationGuard::default();
+            guard.arm_initial(true).unwrap();
+            assert!(lock.request_lock());
+            let start = Instant::now();
+            let mut pending = Some(PendingInstalledProtection::capture(
+                intent,&lock,&guard,&registry,start
+            ).unwrap());
+            let poll = |pending: &mut Option<PendingInstalledProtection>, lock:&SessionLock,
+                        registry:&NativeInputRegistry, elapsed:u64, quiet:bool|
+                PendingInstalledProtection::take_when_quiescent(
+                    pending,lock,&guard,registry,start+Duration::from_secs(elapsed),quiet
+                );
+            assert!(matches!(poll(&mut pending,&lock,&registry,1,false),Ok(None)));
+            assert!(pending.is_some());
+            match scenario {
+                "drain" => assert!(matches!(poll(&mut pending,&lock,&registry,2,true),Ok(Some(_)))),
+                "unplug" => {
+                    registry.device_removed("keyboard");
+                    assert!(poll(&mut pending,&lock,&registry,2,true).is_err());
+                }
+                "timeout" => assert!(poll(&mut pending,&lock,&registry,8,true).is_err()),
+                _ => {
+                    lock.revoke_on_output_change();
+                    assert!(poll(&mut pending,&lock,&registry,2,true).is_err());
+                }
+            }
+            assert!(pending.is_none());
+            assert!(lock.input_blocked());
+            assert_eq!(lock.phase(),LockPhase::LockRequested);
+        }
+    }
+
     #[test]
     fn coverage_requires_distinct_outputs_and_matching_fresh_receipts(){
         assert!(BlackoutCoverage::<u32>::new(1,&[]).is_none());
