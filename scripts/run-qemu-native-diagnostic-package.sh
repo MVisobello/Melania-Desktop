@@ -33,11 +33,21 @@ if [[ -n "$previous" || -n "$previous_commit" ]]; then
      -n "$previous" && "$previous_commit" =~ ^[0-9a-f]{40}$ ]] ||
     die 'Native package transition requires the persistent disposable display-manager probe'
 fi
+ordinary_lock="${MELANIA_QEMU_PACKAGED_PREVIEW_LOCK:-no}"
+case "$ordinary_lock" in
+  no) ;;
+  YES_DISPOSABLE_QEMU)
+    [[ "$login_mode:$login_load" == YES_DISPOSABLE_QEMU:packaged-preview &&
+       "${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}" == 2 ]] ||
+      die 'Ordinary lock witness requires the exact two-head installed preview'
+    ;;
+  *) die 'Invalid packaged ordinary lock witness setting' ;;
+esac
 lock_support="${MELANIA_QEMU_INSTALLED_LOCK_SUPPORT:-}"
 if [[ -n "$lock_support" ]]; then
-  [[ "$login_mode" == YES_DISPOSABLE_QEMU && ( "$login_load" == finite || "$login_load" == graphical-lock ) && -z "$previous" ]] ||
+  [[ "$login_mode" == YES_DISPOSABLE_QEMU && ( "$login_load" == finite || "$login_load" == graphical-lock || "$ordinary_lock" == YES_DISPOSABLE_QEMU ) && -z "$previous" ]] ||
     die 'Lock package staging requires the finite disposable display-manager probe or graphical-lock probe'
-elif [[ "$login_load" == graphical-lock ]]; then
+elif [[ "$login_load" == graphical-lock || "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
   die 'Graphical lock requires the exact optional lock package'
 fi
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
@@ -203,6 +213,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
     printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
     files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
+    if [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
+      printf '%s\n' ordinary-lock > payload/packaged-preview-lock
+      chmod 0444 payload/packaged-preview-lock
+      files+=(packaged-preview-lock)
+    fi
   elif [[ "$login_load" == graphical-lock ]]; then
     printf '%s\n' graphical-lock > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-installed-lock-session.sh" payload/login-lock-session.sh
@@ -336,6 +351,15 @@ if [[ "$login_load" == graphical-lock ]]; then
     --qmp "$work/melania-qmp.sock" --phase "$work/lock-phase.sock" --report "$report" \
     --timeout 1170 --installed-graphical-auth "${panel_observer[@]}" > "$report/qmp-installed-lock.log" 2>&1 &
   observer=$!
+elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
+  lock_device=(-qmp "unix:$work/melania-qmp.sock,server=on,wait=off"
+    -device virtio-serial-pci,id=lockbus
+    -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
+    -device virtserialport,bus=lockbus.0,chardev=lockphase,name=org.melania.lock-hold)
+  python3 "$root/scripts/qemu-live-lock-hold-host.py" --serial "$report/serial.log" \
+    --qmp "$work/melania-qmp.sock" --phase "$work/lock-phase.sock" --report "$report" \
+    --timeout 1170 --ordinary-packaged > "$report/qmp-ordinary-lock.log" 2>&1 &
+  observer=$!
 fi
 "${watchdog[@]}" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
@@ -356,7 +380,12 @@ if [[ -n "$display_observer" ]]; then
     die 'Missing bounded host connection receipt for the second virtual monitor'
 fi
 if [[ -n "$observer" ]]; then
-  if [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]]; then
+  if [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
+    wait "$observer" || die 'Ordinary lock host observer failed'
+    observer=
+    [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
+      die 'Missing ordinary lock host evidence'
+  elif [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]]; then
     grep -Fqx 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true' "$report/serial.normalized.log" ||
       die 'Installed guest did not complete native shell startup'
     wait "$observer" || die 'Native shell first-frame host observer failed'

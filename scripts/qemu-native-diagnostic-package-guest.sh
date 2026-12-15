@@ -187,7 +187,13 @@ if [[ -e "$lock_archive" || -L "$lock_archive" ]]; then
      "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU &&
      ( ! -e "$payload/login-workload" ||
        ( "$(cat "$payload/login-workload")" == graphical-lock &&
-         "$(grep -Ec '^[a-f0-9]{64}  login-lock-session[.]sh$' "$payload/SHA256SUMS")" == 1 ) ) &&
+         "$(grep -Ec '^[a-f0-9]{64}  login-lock-session[.]sh$' "$payload/SHA256SUMS")" == 1 ) ||
+       ( "$(cat "$payload/login-workload")" == packaged-preview &&
+         -f "$payload/packaged-preview-lock" && ! -L "$payload/packaged-preview-lock" &&
+         "$(stat -c '%u:%a' "$payload/packaged-preview-lock")" == 0:444 &&
+         "$(cat "$payload/packaged-preview-lock")" == ordinary-lock &&
+         "$(cat "$payload/packaged-preview-outputs")" == 2 &&
+         "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-lock$' "$payload/SHA256SUMS")" == 1 ) ) &&
      ! -e "$previous" &&
      "$(grep -Ec '^[a-f0-9]{64}  lock-support[.]deb$' "$payload/SHA256SUMS")" == 1 &&
      "$(dpkg-deb -f "$lock_archive" Package)" == melania-native-lock-support &&

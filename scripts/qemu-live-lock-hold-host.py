@@ -445,12 +445,93 @@ def prove_native_start_settings(args, before, deadline, phase):
     print("MELANIA_QEMU_DM_NATIVE_START_SETTINGS_HOST_PASS=true", flush=True)
 
 
+def ordinary_app_point(heads):
+    # The retained ordinary SHM app fixture paints the sixth frame in a
+    # unique color. Require an interior patch before directing a real click.
+    widths = [item[0][0] for item in heads]
+    height = max(item[0][1] for item in heads)
+    color = bytes((132, 226, 73))
+    candidates = []
+    left = 0
+    for (width, local_height), pixels in heads:
+        seen = [(i % width, i // width) for i in range(width * local_height)
+                if pixels[3*i:3*i+3] == color]
+        if len(seen) > 1024:
+            x = (min(a for a, _ in seen) + max(a for a, _ in seen)) // 2
+            y = (min(b for _, b in seen) + max(b for _, b in seen)) // 2
+            if (5 <= x < width - 5 and 5 <= y < local_height - 5 and
+                    all(pixels[3*(row*width+col):3*(row*width+col)+3] == color
+                        for row in range(y-5, y+6) for col in range(x-5, x+6))):
+                candidates.append(((left+x)*32767//(sum(widths)-1), y*32767//(height-1)))
+        left += width
+    if len(candidates) != 1:
+        raise RuntimeError("no unambiguous original ordinary app in frame six")
+    return candidates[0]
+
+
+def run_ordinary_packaged_lock(args):
+    from qemu_live_lock_graphical_credential import (
+        private_parent, read_installed_guest_credential, wrong_for,
+    )
+    private_parent(args.phase.parent)
+    private_parent(args.qmp.parent)
+    deadline = time.monotonic() + args.timeout
+
+    def wait(step):
+        wait_marker(args.serial, f"MELANIA_QEMU_ORDINARY_LOCK_{step}=true", deadline)
+
+    def capture(label):
+        images = [dump(args.qmp, args.report / f"ordinary-{label}-{head}.ppm", head)
+                  for head in range(2)]
+        if [image[0] for image in images] != [(1280, 800), (1024, 768)]:
+            raise RuntimeError("ordinary lock changed the original two monitor modes")
+        return images
+
+    with socket.socket(socket.AF_UNIX) as phase:
+        phase.settimeout(25)
+        connect_phase(phase, args.phase, deadline)
+        wait("APP_READY")
+        before = capture("before")
+        point = ordinary_app_point(before)
+        select_original_b(args.qmp, point)
+        press_key(args.qmp, "f7", edge_delay=0.07)
+        wait("APP_FOCUSED")
+        for key, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
+            key_edge(args.qmp, key, down)
+            time.sleep(0.08)
+        wait("PROMPT_READY")
+        primary, secondary = capture("prompt")
+        verify_graphical_primary(*primary)
+        if any(secondary[1]):
+            raise RuntimeError("ordinary lock exposed secondary monitor pixels")
+        phase.sendall(b"C")
+        secret = read_installed_guest_credential(phase)
+        try:
+            type_credential(args.qmp, wrong_for(secret))
+            wait("REJECTED_READY")
+            primary, secondary = capture("rejected")
+            verify_graphical_primary(*primary, rejected=True)
+            if any(secondary[1]):
+                raise RuntimeError("ordinary rejection exposed secondary monitor pixels")
+            press_key(args.qmp, "f8", edge_delay=0.08)
+            type_credential(args.qmp, secret)
+        finally:
+            del secret
+        wait("RESTORED_READY")
+        restored = capture("restored")
+        if ordinary_app_point(restored) != point or restored[1] != before[1]:
+            raise RuntimeError("original ordinary app or secondary desktop did not return")
+        press_key(args.qmp, "f9", edge_delay=0.08)
+    print("MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("serial", "qmp", "phase", "report"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--timeout", type=int, required=True)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ordinary-packaged", action="store_true")
     mode.add_argument("--authenticate", action="store_true")
     mode.add_argument("--graphical", action="store_true")
     mode.add_argument("--graphical-auth", type=Path)
@@ -477,6 +558,9 @@ def main():
     parser.add_argument("--installed-start-settings", action="store_true",
                         help="Verify actual installed Settings launched by Start search")
     args = parser.parse_args()
+    if args.ordinary_packaged:
+        run_ordinary_packaged_lock(args)
+        return
     extra_modes = sum((args.installed_retained_panel, args.installed_shell_startup,
                        args.installed_empty_shell_lock, args.installed_desktop_startup,
                        args.installed_desktop_lock, args.installed_desktop_pointer,

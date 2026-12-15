@@ -11707,6 +11707,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                         }
                     }
                     state.submit_continuous_frame()?;
+                    println!("MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true");
                 }
             }
         }
