@@ -482,7 +482,8 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
         "$(cat /sys/class/tty/tty0/active)" == tty1 ]]
     }
     ordinary_wait() {
-      local f=$1 marker=$2 end=$((SECONDS+25))
+      local f=$1 marker=$2 budget=${3:-25}
+      local end=$((SECONDS+budget))
       while ((SECONDS < end)); do
         ordinary_live || die ordinary_lock_lost_scope
         [[ ! -L "$f" ]] || die ordinary_lock_untrusted_log
@@ -492,7 +493,9 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       die "ordinary_lock_missing_marker: $marker"
     }
     exec {phase}<>"$phase_port"
-    ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true
+    # This first stage includes GTK startup and six actual KMS frames under TCG.
+    # Keep the interactive phase budgets and required receipts unchanged.
+    ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true 80
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_READY=true
     ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F7=true
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_FOCUSED=true

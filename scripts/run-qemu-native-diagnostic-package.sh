@@ -384,6 +384,12 @@ if [[ -n "$display_observer" ]]; then
 fi
 if [[ -n "$observer" ]]; then
   if [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
+    if grep -Eq '^MELANIA_QEMU_INSTALLED_NATIVE_GUEST_EXIT=[1-9][0-9]*$' "$report/serial.normalized.log"; then
+      kill "$observer" 2>/dev/null || true
+      wait "$observer" 2>/dev/null || true
+      observer=
+      die 'Ordinary lock guest failed; inspect serial evidence'
+    fi
     wait "$observer" || die 'Ordinary lock host observer failed'
     observer=
     [[ "$(grep -Fxc 'MELANIA_QEMU_ORDINARY_LOCK_HOST_PIXELS_AND_KEYS_PASS=true' "$report/qmp-ordinary-lock.log")" == 1 ]] ||
