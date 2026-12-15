@@ -156,7 +156,18 @@ def run() -> None:
         secret = private_fixture_file(state / "secret")
         workload = Path(PAYLOAD) / "login-workload"
         selected = workload.read_text().strip() if workload.is_file() else ""
-        pattern = r"[a-f0-9]{24}" if selected == "graphical-lock" else r"[a-f0-9]{48}"
+        ordinary_marker = Path(PAYLOAD) / "packaged-preview-lock"
+        ordinary_lock = False
+        if ordinary_marker.exists() or ordinary_marker.is_symlink():
+            with os.fdopen(os.open(ordinary_marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
+                           "r", encoding="ascii") as marker:
+                info = os.fstat(marker.fileno())
+                if (selected != "packaged-preview" or not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o444
+                        or marker.read(15) != "ordinary-lock\n"):
+                    raise RuntimeError("invalid disposable lock fixture marker")
+            ordinary_lock = True
+        pattern = r"[a-f0-9]{24}" if selected == "graphical-lock" or ordinary_lock else r"[a-f0-9]{48}"
         if not re.fullmatch(pattern, secret):
             raise RuntimeError("invalid disposable credential format")
         if stage == "native":
@@ -167,7 +178,9 @@ def run() -> None:
                 if roundtrip(connection, {"type": "cancel_session"})["type"] not in {"success", "error"}:
                     raise RuntimeError("greetd did not retire the rejected conversation")
             mark("PAM_WRONG_PASSWORD_REJECTED=true")
-        if stage == "labwc" and selected in {"startup-refusal", "runtime-incomplete", "graphical-lock"}:
+        if stage == "labwc" and (ordinary_lock or selected in {
+            "startup-refusal", "runtime-incomplete", "graphical-lock"
+        }):
             retired = require_retired_native(BASE / "fresh-login-authorized")
             mark(f"ROOT_TEARDOWN_WITNESSED id={retired}")
         with connect_greetd() as connection:
