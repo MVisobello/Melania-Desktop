@@ -540,6 +540,43 @@ impl InstalledProtectionRequest {
     }
 }
 
+/// One installed presentation request. Its private channels do not
+/// accept password bytes, fixture commands or unverified unlock signals.
+pub(crate) struct InstalledRenderLock {
+    pub(crate) protection: InstalledProtectionRequest,
+    pub(crate) primary: u32,
+    pub(crate) language: crate::native_lock_prompt::PromptLanguage,
+    pub(crate) prompt: std::sync::mpsc::SyncSender<InstalledPromptCoverage>,
+    pub(crate) restore: std::sync::mpsc::Receiver<InstalledDesktopRestoreRequest>,
+}
+
+/// Renderer-owned continuation of the opaque hold after the live bridge
+/// reviewed the pending lock. It has no password or publication authority.
+pub(crate) struct InstalledRendererHold {
+    hold: VerifiedInstalledProtection,
+    fronts: Vec<(u32,u32,u32)>,
+}
+
+impl InstalledRendererHold {
+    pub(crate) fn topology(&self)->MultiOutputScanoutEpoch {self.hold.topology}
+
+    pub(crate) fn fronts(&self)->&[(u32,u32,u32)] {&self.fronts}
+
+    pub(crate) fn confirm_prompt<C:drm::control::Device>(
+        self,frame:NonZeroU64,primary:u32,receipts:&[MultiOutputFlipReceipt],
+        dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<(InstalledPromptCoverage,InstalledPromptFronts),String>{
+        let (topology,fronts)=dispatcher.checked_current_fronts()?;
+        if fronts.iter().any(|front|self.fronts.contains(front)) {
+            return Err("installed prompt reused an opaque framebuffer".into());
+        }
+        let coverage=self.hold.check_prompt_fronts(frame,primary,receipts,topology,&fronts)
+            .map_err(str::to_owned)?;
+        let renderer=coverage.renderer_fronts();
+        Ok((coverage,renderer))
+    }
+}
+
 /// Complete the renderer side only after the actual protected frame has
 /// been presented. Recheck the device while waiting: no bridge reply,
 /// an expired deadline, or a replaced owner can never produce verification.
@@ -549,7 +586,7 @@ pub(crate) fn review_installed_protection<C:drm::control::Device>(
     reviewed:std::sync::mpsc::Receiver<InstalledCheckedProtection>,
     verified:std::sync::mpsc::SyncSender<VerifiedInstalledProtection>,
     dispatcher:&mut NativeMultiOutputFlips<'_,C>,mut guard:impl FnMut()->Result<(),String>,
-)->Result<(),String>{
+)->Result<InstalledRendererHold,String>{
     use std::{sync::mpsc::RecvTimeoutError,time::{Duration,Instant}};
     guard()?;
     proof.try_send(frame).map_err(|_|"installed bridge abandoned protected proof".to_owned())?;
@@ -566,10 +603,21 @@ pub(crate) fn review_installed_protection<C:drm::control::Device>(
     };
     guard()?;
     if Instant::now()>=deadline {return Err("installed protection review arrived late".into());}
+    let receipts=response.0.receipts.clone();
     let receipt=response.verify_live(generation,lease,dispatcher)?;
+    let (topology,fronts)=dispatcher.checked_current_fronts()?;
+    if topology!=receipt.topology {
+        return Err("installed opaque hold lost its original topology".into());
+    }
+    check_current_protected_fronts(&receipts,&fronts).map_err(str::to_owned)?;
     guard()?;
+    let hold=VerifiedInstalledProtection{
+        intent:OrdinaryLockIntent{revision:receipt.intent.revision,lease:receipt.intent.lease},
+        topology:receipt.topology,frame:receipt.frame,outputs:receipt.outputs.clone(),
+    };
     verified.try_send(receipt)
-        .map_err(|_|"installed bridge abandoned protection verification".to_owned())
+        .map_err(|_|"installed bridge abandoned protection verification".to_owned())?;
+    Ok(InstalledRendererHold{hold,fronts})
 }
 
 impl InstalledProtectionReply {
@@ -821,6 +869,16 @@ impl InstalledDesktopRestoreRequest {
 }
 
 impl InstalledPromptFronts {
+    pub(crate) fn check_live<C:drm::control::Device>(
+        &self,dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<(),String>{
+        let (topology,fronts)=dispatcher.checked_current_fronts()?;
+        if topology!=self.topology || fronts!=self.fronts {
+            return Err("installed lock lost its verified protected fronts".into());
+        }
+        Ok(())
+    }
+
     /// Compare against the actual fronts again before staging any desktop
     /// pixels. Neither a different prompt nor an older render can restore.
     pub(crate) fn begin_restore<C:drm::control::Device>(

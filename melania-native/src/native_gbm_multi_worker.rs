@@ -676,6 +676,7 @@ struct LiveRefresh {
 enum LiveBoundary {
     Geometry(ModeChoice), RefreshBegin(ModeChoice), RefreshDecide,
     Protect(crate::session_lock::QemuLockReviewRequest),
+    InstalledProtect(crate::session_lock::InstalledRenderLock),
 }
 
 impl LiveRefresh {
@@ -1662,10 +1663,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,ActiveScanoutProfile::DisposableQemu,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,ActiveScanoutProfile::DisposableQemu,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,ActiveScanoutProfile::DisposableQemu,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,ActiveScanoutProfile::DisposableQemu,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1753,13 +1754,24 @@ pub fn run_verified_installed_shm_worker(
     mode_lane:QemuLiveModeLane,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
+    run_installed_shm_with_lock(stream,card,gpu,ready,mode_lane,None,seat_guard)
+}
+
+pub(crate) fn run_installed_shm_with_lock(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRenderLock>>,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
     if !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
         return Err("installed renderer refuses inherited diagnostic or nested display settings".into());
     }
     // No synthetic output bootstrap, privileged fixture lock channel,
     // disposable display previews or QEMU wake transactions.
-    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,installed_lock,
         ActiveScanoutProfile::InstalledSeat,seat_guard)
 }
 
@@ -1814,6 +1826,7 @@ fn run_active_multi_shm(
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
+    installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRenderLock>>,
     profile:ActiveScanoutProfile,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
@@ -1822,6 +1835,9 @@ fn run_active_multi_shm(
         crate::native_drm_master::verify_drm_master(card.as_fd()).map_err(|error|error.to_string())
     };
     guard()?;
+    if installed_lock.is_some() && (profile!=ActiveScanoutProfile::InstalledSeat || live_lock.is_some()) {
+        return Err("installed protection cannot share a diagnostic renderer".into());
+    }
     let pre_sleep_dma=std::env::var("MELANIA_NATIVE_QEMU_S3_PRE_DMA").as_deref()==Ok("YES_DISPOSABLE_QEMU")
         && retained_sleep.is_some();
     let proof_pixels=match std::env::var("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_ORACLE").as_deref() {
@@ -2543,6 +2559,37 @@ fn run_active_multi_shm(
             guard()?;
             Ok((frame,receipts,fronts))
         };
+        // A private installed request, not the diagnostic keyboard lane.
+        // The caller supplies the compositor-selected primary connector.
+        // Both opaque coverage and a newer prompt require live KMS receipts.
+        let paint_installed_lock=|request:crate::session_lock::InstalledProtectionRequest,primary:u32,
+            language:crate::native_lock_prompt::PromptLanguage,
+            flips:&mut NativeMultiOutputFlips<'_,_>,renderer:&mut Option<GlesRenderer>,
+            draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
+            ->Result<(crate::session_lock::InstalledPromptCoverage,
+                crate::session_lock::InstalledPromptFronts),Box<dyn Error>>{
+            let crate::session_lock::InstalledProtectionRequest{intent,proof,reviewed,verified}=request;
+            let lease=mode_lane.0;
+            if !matches!(profile,ActiveScanoutProfile::InstalledSeat) || !intent.matches_worker_lease(lease) {
+                return Err("installed lock requires its admitted renderer".into());
+            }
+            let (generation,presentation)=paint_opaque_lock(intent,flips,renderer,draw,guard)?;
+            let hold=crate::session_lock::review_installed_protection(
+                presentation,generation,lease,proof,reviewed,verified,flips,&mut *guard)?;
+            let plan=|out:ScanoutProjection|{
+                use crate::native_lock_prompt::{PromptPaint,PromptState};
+                let head=out.native_head();
+                let width=i32::try_from(head.physical_width).ok()?;
+                let height=i32::try_from(head.physical_height).ok()?;
+                let scale=u32::from(head.scale.numerator()).checked_mul(1000)?.checked_add(60)?/120;
+                let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
+                PromptPaint::new((width,height),normal,scale,language,PromptState::Ready)
+            };
+            let (frame,receipts,_)=paint_protected_prompt(
+                flips,renderer,hold.topology(),hold.fronts(),primary,&plan,draw,guard)?;
+            guard()?;
+            Ok(hold.confirm_prompt(frame,primary,&receipts,flips)?)
+        };
         // Only a typed transaction, created against the current protected
         // fronts after authentication, can enter this rendering path.
         let paint_authenticated_desktop=|flips:&mut NativeMultiOutputFlips<'_,_>,
@@ -2630,6 +2677,14 @@ fn run_active_multi_shm(
                 }
                 Ok(())
             },|| {
+                if let Some(lock)=installed_lock.as_ref() {
+                    use std::sync::mpsc::TryRecvError;
+                    match lock.try_recv() {
+                        Ok(request)=>return Ok(Some(LiveBoundary::InstalledProtect(request))),
+                        Err(TryRecvError::Empty)=>{},
+                        Err(TryRecvError::Disconnected)=>return Err(io::Error::other("installed protection channel closed")),
+                    }
+                }
                 if let Some(lock)=live_lock.as_ref().filter(|_|!live_lock_completed) {
                     use std::sync::mpsc::TryRecvError;
                     match lock.try_recv() {
@@ -2649,6 +2704,36 @@ fn run_active_multi_shm(
                     return Err("isolated renderer stopped before verified live lock hold".into()),
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
+                ReadEvent::Control(LiveBoundary::InstalledProtect(request))=>{
+                    if prior.is_none() {
+                        return Err("installed lock requires a presented desktop".into());
+                    }
+                    let crate::session_lock::InstalledRenderLock{
+                        protection,primary,language,prompt,restore,
+                    }=request;
+                    let (coverage,fronts)=paint_installed_lock(
+                        protection,primary,language,&mut flips,&mut renderer,&mut draw,&mut guard)?;
+                    prompt.try_send(coverage).map_err(|_|"installed prompt was not received")?;
+                    let request=loop {
+                        use std::sync::mpsc::RecvTimeoutError;
+                        guard()?;
+                        fronts.check_live(&mut flips)?;
+                        match restore.recv_timeout(Duration::from_millis(100)) {
+                            Ok(request)=>break request,
+                            Err(RecvTimeoutError::Timeout)=>{},
+                            Err(RecvTimeoutError::Disconnected)=>return Err("installed bridge abandoned protected desktop".into()),
+                        }
+                    };
+                    guard()?;
+                    let lease=mode_lane.0;
+                    let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                        .ok_or("installed restore frame generation exhausted")?;
+                    let (paint,verified,publication)=fronts.begin_restore(request,lease,frame,&mut flips)?;
+                    paint_authenticated_desktop(
+                        &mut flips,&mut renderer,&scene,frame,paint,
+                        verified,publication,lease,&mut draw,&mut guard)?;
+                    continue;
+                }
                 ReadEvent::Control(LiveBoundary::Protect(request))=>{
                     let crate::session_lock::QemuLockReviewRequest{intent,proof,reviewed,verified,restore,graphical,prompt_presented}=request;
                     if !lock_eligible || !intent.matches_worker_lease(mode_lane.0) {
