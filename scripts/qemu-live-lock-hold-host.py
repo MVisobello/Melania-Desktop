@@ -493,8 +493,16 @@ def run_ordinary_packaged_lock(args):
         wait("APP_READY")
         before = capture("before")
         point = ordinary_app_point(before)
-        select_original_b(args.qmp, point)
-        press_key(args.qmp, "f7", edge_delay=0.07)
+        # Separate USB tablet reports from button and keyboard edges under TCG.
+        qmp_input(args.qmp, *({"type": "abs", "data": {"axis": axis, "value": value}}
+                              for axis, value in zip(("x", "y"), point)))
+        time.sleep(0.35)
+        for down in (True, False):
+            qmp_input(args.qmp, {"type": "btn", "data": {"down": down, "button": "left"}})
+            time.sleep(0.35)
+        print("MELANIA_QEMU_ORDINARY_LOCK_HOST_CLICK_SENT=true", flush=True)
+        press_key(args.qmp, "f7", edge_delay=0.25)
+        print("MELANIA_QEMU_ORDINARY_LOCK_HOST_F7_SENT=true", flush=True)
         wait("APP_FOCUSED")
         for key, down in (("meta_l", True), ("l", True), ("l", False), ("meta_l", False)):
             key_edge(args.qmp, key, down)

@@ -810,7 +810,8 @@ fn main()->Result<(),Box<dyn Error>> {
     let _gpu_keyboard=state.gpu_seat.as_ref().map(|seat|seat.get_keyboard(&qh,()));
     let gpu_move_probe=matches!(std::env::var("MELANIA_QEMU_DIRECT_GPU_MOVE").as_deref(),
         Ok("STACK_QEMU_VM"|"RESIZE_QEMU_VM"|"LIVE_RESIZE_QEMU_VM"));
-    let _gpu_pointer=if gpu_move_probe {
+    let _gpu_pointer=if gpu_move_probe || std::env::var("MELANIA_QEMU_PACKAGED_APP_CONTINUITY")
+        .as_deref()==Ok("YES_DISPOSABLE_QEMU") {
         state.gpu_seat.as_ref().map(|seat|seat.get_pointer(&qh,()))
     } else {None};
     if matches!(std::env::var("MELANIA_QEMU_DIRECT_GPU_MOVE").as_deref(),Ok("STACK_QEMU_VM"|"RESIZE_QEMU_VM"|"LIVE_RESIZE_QEMU_VM")) &&
@@ -1113,8 +1114,23 @@ fn main()->Result<(),Box<dyn Error>> {
             let mut pressed=false;
             let mut baseline_down=false;
             let mut baseline_seen=false;
+            let mut pointer_enter_seen=false;
+            let mut keyboard_enter_seen=false;
+            let mut click_seen=false;
             'input: loop {
                 queue.roundtrip(&mut state)?;
+                if !pointer_enter_seen && state.gpu_pointer_focus.as_ref()==Some(&surface) {
+                    pointer_enter_seen=true;
+                    println!("MELANIA_QEMU_PACKAGED_APP_POINTER_ENTER=true");
+                }
+                if !keyboard_enter_seen && state.gpu_keyboard_focus.as_ref()==Some(&surface) {
+                    keyboard_enter_seen=true;
+                    println!("MELANIA_QEMU_PACKAGED_APP_KEYBOARD_ENTER=true");
+                }
+                if !click_seen && state.gpu_buttons.iter().any(|(target,down)|target==&surface && *down) {
+                    click_seen=true;
+                    println!("MELANIA_QEMU_PACKAGED_APP_LEFT_PRESS=true");
+                }
                 if Instant::now()>=deadline {
                     return Err("original packaged app never received a continuation key".into());
                 }
