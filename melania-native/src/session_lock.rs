@@ -540,6 +540,145 @@ impl InstalledProtectionRequest {
     }
 }
 
+/// Opaque in-process renderer endpoint. No client can create or submit
+/// protected commands through the desktop or Wayland protocol.
+#[doc(hidden)]
+pub struct InstalledRendererLockEndpoint(pub(crate) std::sync::mpsc::Receiver<InstalledRenderLock>);
+
+type InstalledCommands=std::sync::mpsc::SyncSender<InstalledProtectedCommand>;
+
+enum InstalledBridgePhase {
+    Idle,
+    Draining(Option<PendingInstalledProtection>),
+    Covering(InstalledProtectionReply,std::sync::mpsc::Receiver<InstalledPromptCoverage>,
+        InstalledCommands,bool,bool),
+    Editing(InstalledPromptEditor,InstalledCommands),
+    Rejected(InstalledPromptEditor,InstalledCommands,std::sync::mpsc::Receiver<InstalledRetryProof>),
+    Restoring(InstalledDesktopRestoreReply,InstalledCommands),
+    Failed,
+}
+
+/// Controller called by the installed Wayland bridge on its owning thread.
+/// It never dispatches input to an app, injects a key or receives a password
+/// from the renderer. The caller must enforce SessionLock on all input.
+#[doc(hidden)]
+pub struct InstalledSessionLockController {
+    sender: std::sync::mpsc::SyncSender<InstalledRenderLock>,
+    phase: InstalledBridgePhase,
+    device: String,
+    layout: String,
+    primary: u32,
+}
+
+impl InstalledSessionLockController {
+    pub fn pair()->(Self,InstalledRendererLockEndpoint){
+        let (sender,receiver)=std::sync::mpsc::sync_channel(1);
+        (Self{sender,phase:InstalledBridgePhase::Idle,device:String::new(),
+            layout:String::new(),primary:0},InstalledRendererLockEndpoint(receiver))
+    }
+
+    /// The bridge has already isolated ordinary input and requested this
+    /// lock revision. Only the registered keyboard that requested it can
+    /// open an editor; unsupported layouts cannot start this controller.
+    pub fn begin(&mut self,keyboard:crate::native_lock_gesture::InstalledLockIntent,
+        lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,device:&str,
+        trusted_layout:&str,primary:u32,now:std::time::Instant,
+    )->Result<(),&'static str>{
+        if !matches!(self.phase,InstalledBridgePhase::Idle) || primary==0 ||
+            !matches!(trusted_layout,"it"|"us") || !keyboard.matches_device(registry,device) {
+            return Err("unsupported installed lock request");
+        }
+        let pending=PendingInstalledProtection::capture(keyboard,lock,presentation,registry,now)?;
+        self.device=device.to_owned();
+        self.layout=trusted_layout.to_owned();
+        self.primary=primary;
+        self.phase=InstalledBridgePhase::Draining(Some(pending));
+        Ok(())
+    }
+
+    /// Poll without blocking the bridge. Only true means the checked
+    /// renderer restore was published and application focus may return.
+    pub fn poll(&mut self,reauth:&mut SessionReauth,lock:&mut SessionLock,
+        presentation:&NativePresentationGuard,registry:&crate::input_registry::NativeInputRegistry,
+        now:std::time::Instant,monotonic_us:u64,renderer_quiescent:bool,
+    )->Result<bool,&'static str>{
+        use InstalledBridgePhase::*;
+        let active=registry.seat_active();
+        let phase=std::mem::replace(&mut self.phase,Failed);
+        let mut unlocked=false;
+        self.phase=match phase {
+            Idle=>Idle,
+            Failed=>return Err("installed lock controller is no longer live"),
+            Draining(mut pending)=>{
+                if let Some(intent)=PendingInstalledProtection::take_when_quiescent(
+                    &mut pending,lock,presentation,registry,now,renderer_quiescent)? {
+                    let (protection,review)=InstalledProtectionRequest::exchange(intent);
+                    let (prompt,prompt_rx)=std::sync::mpsc::sync_channel(1);
+                    let (commands,commands_rx)=std::sync::mpsc::sync_channel(1);
+                    use crate::native_lock_prompt::PromptLanguage;
+                    let language=if self.layout=="it" {PromptLanguage::Italian} else {PromptLanguage::English};
+                    self.sender.try_send(InstalledRenderLock{protection,primary:self.primary,
+                        language,prompt,commands:commands_rx})
+                        .map_err(|_|"installed renderer is unavailable")?;
+                    Covering(review,prompt_rx,commands,false,false)
+                } else {Draining(pending)}
+            },
+            Covering(review,prompt,commands,mut reviewed,mut verified)=>{
+                if !reviewed {reviewed=review.review_if_ready(lock,presentation,active)?;}
+                if reviewed && !verified {
+                    verified=review.take_verified_scope(lock,presentation,active)?.is_some();
+                }
+                if verified {
+                    if let Some(coverage)=poll_installed_protection(&prompt)? {
+                        let editor=coverage.arm_editor(lock,presentation,registry,&self.device,
+                            monotonic_us,&self.layout).ok_or("installed lock editor lost its scope")?;
+                        self.phase=Editing(editor,commands);
+                        return Ok(false);
+                    }
+                }
+                Covering(review,prompt,commands,reviewed,verified)
+            },
+            Editing(mut editor,commands)=>match editor.poll_authentication(reauth,lock,presentation,registry)? {
+                InstalledAuthProgress::Idle|InstalledAuthProgress::Verifying=>Editing(editor,commands),
+                InstalledAuthProgress::Denied(permit)=>{
+                    let (reply,receiver)=std::sync::mpsc::sync_channel(1);
+                    commands.try_send(InstalledProtectedCommand::Retry(permit,reply))
+                        .map_err(|_|"installed renderer did not accept the rejected prompt")?;
+                    Rejected(editor,commands,receiver)
+                },
+                InstalledAuthProgress::Restoring(request,reply)=>{
+                    commands.try_send(InstalledProtectedCommand::Restore(request))
+                        .map_err(|_|"installed renderer did not accept authenticated restore")?;
+                    Restoring(reply,commands)
+                },
+            },
+            Rejected(editor,commands,receiver)=>{
+                if let Some(proof)=poll_installed_protection(&receiver)? {
+                    let editor=editor.rearm_after_denial(proof,lock,presentation,registry,
+                        monotonic_us,&self.layout).ok_or("installed retry editor lost its scope")?;
+                    Editing(editor,commands)
+                } else {Rejected(editor,commands,receiver)}
+            },
+            Restoring(reply,commands)=>{
+                unlocked=reply.publish_if_ready(lock,presentation,active)?;
+                if unlocked {Idle} else {Restoring(reply,commands)}
+            },
+        };
+        Ok(unlocked)
+    }
+
+    pub fn key(&mut self,reauth:&mut SessionReauth,lock:&SessionLock,
+        presentation:&NativePresentationGuard,registry:&crate::input_registry::NativeInputRegistry,
+        device:&str,time_us:u64,seat_key_count:u32,code:u32,pressed:bool,
+    )->io::Result<bool>{
+        let InstalledBridgePhase::Editing(editor,_)=&mut self.phase else {return Ok(false);};
+        editor.handle_key(reauth,lock,presentation,registry,
+            crate::native_prompt_keyboard::PhysicalKey{device,registry_epoch:registry.generation(),
+                time_us,seat_key_count,code,pressed})
+    }
+}
+
 /// One installed presentation request. Its private channels do not
 /// accept password bytes, fixture commands or unverified unlock signals.
 pub(crate) struct InstalledRenderLock {
@@ -547,7 +686,12 @@ pub(crate) struct InstalledRenderLock {
     pub(crate) primary: u32,
     pub(crate) language: crate::native_lock_prompt::PromptLanguage,
     pub(crate) prompt: std::sync::mpsc::SyncSender<InstalledPromptCoverage>,
-    pub(crate) restore: std::sync::mpsc::Receiver<InstalledDesktopRestoreRequest>,
+    pub(crate) commands: std::sync::mpsc::Receiver<InstalledProtectedCommand>,
+}
+
+pub(crate) enum InstalledProtectedCommand {
+    Retry(InstalledRetryPermit,std::sync::mpsc::SyncSender<InstalledRetryProof>),
+    Restore(InstalledDesktopRestoreRequest),
 }
 
 /// Renderer-owned continuation of the opaque hold after the live bridge
@@ -802,7 +946,9 @@ impl InstalledPromptEditor {
         Ok(match reauth.poll(lock,self.scope.session,&self.outputs) {
             ReauthProgress::Idle=>InstalledAuthProgress::Idle,
             ReauthProgress::Verifying=>InstalledAuthProgress::Verifying,
-            ReauthProgress::Denied=>InstalledAuthProgress::Denied,
+            ReauthProgress::Denied=>InstalledAuthProgress::Denied(InstalledRetryPermit{
+                scope:self.scope,lease:self.lease,outputs:self.outputs.clone(),
+            }),
             ReauthProgress::Restoring=>{
                 let intent=DesktopRestoreIntent::capture(lock,presentation,registry.seat_active())?;
                 let (proof,proof_rx)=std::sync::mpsc::sync_channel(1);
@@ -816,6 +962,32 @@ impl InstalledPromptEditor {
                 )
             }
         })
+    }
+
+    /// Re-arm only following a fresh rejected frame from the renderer.
+    /// The caller drops the rejected editor instead of passing keys to it
+    /// while awaiting this receipt; no password crosses that boundary.
+    pub(crate) fn rearm_after_denial(
+        self,receipt:InstalledRetryProof,lock:&mut SessionLock,
+        presentation:&NativePresentationGuard,registry:&crate::input_registry::NativeInputRegistry,
+        admitted_after_us:u64,session_layout:&str,
+    )->Option<Self>{
+        let permit=receipt.permit;
+        if admitted_after_us==0 || permit.scope!=self.scope || permit.lease!=self.lease ||
+            permit.outputs!=self.outputs ||
+            !presentation.accepts(self.lease,registry.seat_active()) ||
+            !lock.current_auth_target(self.scope.session,&self.outputs) ||
+            registry.keyboard_registration(&self.device)!=Some(self.registration) ||
+            receipt.frame<=self.scope.presented_frame {
+            return None;
+        }
+        let mut scope=self.scope;
+        scope.session.lock=NonZeroU64::new(lock.revision().checked_add(1)?)?;
+        scope.presented_frame=receipt.frame;
+        let keyboard=crate::native_prompt_keyboard::ProtectedKeyboard::new(
+            scope,self.device.clone(),registry.generation(),admitted_after_us,session_layout)?;
+        lock.set(LockPhase::Locked);
+        Some(Self{scope,keyboard,..self})
     }
 
     /// Return only whether verification was started, never password bytes.
@@ -842,8 +1014,51 @@ impl InstalledPromptEditor {
 pub(crate) enum InstalledAuthProgress {
     Idle,
     Verifying,
-    Denied,
+    Denied(InstalledRetryPermit),
     Restoring(InstalledDesktopRestoreRequest,InstalledDesktopRestoreReply),
+}
+
+/// Minted only after a negative ordinary PAM attempt. It can paint a
+/// rejection, never authorize desktop pixels or accept new credentials.
+pub(crate) struct InstalledRetryPermit {
+    scope: crate::native_wake_auth::prompt_entry::EntryScope,
+    lease: PresentationToken,
+    outputs: Vec<u32>,
+}
+
+pub(crate) struct InstalledRetryProof {
+    permit: InstalledRetryPermit,
+    frame: NonZeroU64,
+}
+
+impl InstalledPromptFronts {
+    pub(crate) fn check_retry_permit(&self,permit:&InstalledRetryPermit)->Result<(),String>{
+        if self.lease!=permit.lease || self.topology.generation()!=permit.scope.session.topology ||
+            self.frame!=permit.scope.presented_frame || self.fronts.len()!=permit.outputs.len() ||
+            self.fronts.iter().any(|(output,_,_)|!permit.outputs.contains(output)) {
+            return Err("installed retry lost its original protected prompt".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn confirm_retry<C:drm::control::Device>(
+        &mut self,permit:InstalledRetryPermit,frame:NonZeroU64,
+        receipts:&[MultiOutputFlipReceipt],dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<InstalledRetryProof,String>{
+        self.check_retry_permit(&permit)?;
+        let (topology,fronts)=dispatcher.checked_current_fronts()?;
+        if topology!=self.topology || frame<=self.frame ||
+            receipts.len()!=self.fronts.len() ||
+            receipts.iter().any(|receipt|receipt.generation!=frame.get()) ||
+            !fronts.iter().all(|(output,crtc,_)|self.fronts.iter().any(|old|old.0==*output && old.1==*crtc)) ||
+            fronts.iter().any(|front|self.fronts.contains(front)) {
+            return Err("installed retry did not replace all original fronts".into());
+        }
+        check_current_protected_fronts(receipts,&fronts).map_err(str::to_owned)?;
+        self.frame=frame;
+        self.fronts=fronts;
+        Ok(InstalledRetryProof{permit,frame})
+    }
 }
 
 pub(crate) struct InstalledDesktopRestoreRequest {
@@ -869,6 +1084,9 @@ impl InstalledDesktopRestoreRequest {
 }
 
 impl InstalledPromptFronts {
+    pub(crate) fn topology(&self)->MultiOutputScanoutEpoch {self.topology}
+    pub(crate) fn fronts(&self)->&[(u32,u32,u32)] {&self.fronts}
+
     pub(crate) fn check_live<C:drm::control::Device>(
         &self,dispatcher:&mut NativeMultiOutputFlips<'_,C>,
     )->Result<(),String>{

@@ -122,6 +122,10 @@ impl NativeLockGesture {
 pub struct InstalledLockIntent(KeyboardScope);
 
 impl InstalledLockIntent {
+    pub(crate) fn matches_device(&self,registry:&NativeInputRegistry,device:&str)->bool{
+        self.is_current(registry) && registry.keyboard_registration(device)==Some(self.0.registration)
+    }
+
     /// Hot unplug, path reuse and a libseat generation change revoke intent.
     pub fn is_current(&self, registry:&NativeInputRegistry)->bool {
         self.0.seat_generation==registry.generation() &&
