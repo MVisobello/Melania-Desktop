@@ -1757,6 +1757,18 @@ pub fn run_verified_installed_shm_worker(
     run_installed_shm_with_lock(stream,card,gpu,ready,mode_lane,None,seat_guard)
 }
 
+#[doc(hidden)]
+pub fn run_verified_installed_shm_with_lock_endpoint(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    endpoint:crate::session_lock::InstalledRendererLockEndpoint,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>>{
+    run_installed_shm_with_lock(stream,card,gpu,ready,mode_lane,Some(endpoint.0),seat_guard)
+}
+
 pub(crate) fn run_installed_shm_with_lock(
     stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
@@ -2559,6 +2571,15 @@ fn run_active_multi_shm(
             guard()?;
             Ok((frame,receipts,fronts))
         };
+        let installed_prompt_plan=|out:ScanoutProjection,language,state|{
+            use crate::native_lock_prompt::PromptPaint;
+            let head=out.native_head();
+            let width=i32::try_from(head.physical_width).ok()?;
+            let height=i32::try_from(head.physical_height).ok()?;
+            let scale=u32::from(head.scale.numerator()).checked_mul(1000)?.checked_add(60)?/120;
+            let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
+            PromptPaint::new((width,height),normal,scale,language,state)
+        };
         // A private installed request, not the diagnostic keyboard lane.
         // The caller supplies the compositor-selected primary connector.
         // Both opaque coverage and a newer prompt require live KMS receipts.
@@ -2576,15 +2597,7 @@ fn run_active_multi_shm(
             let (generation,presentation)=paint_opaque_lock(intent,flips,renderer,draw,guard)?;
             let hold=crate::session_lock::review_installed_protection(
                 presentation,generation,lease,proof,reviewed,verified,flips,&mut *guard)?;
-            let plan=|out:ScanoutProjection|{
-                use crate::native_lock_prompt::{PromptPaint,PromptState};
-                let head=out.native_head();
-                let width=i32::try_from(head.physical_width).ok()?;
-                let height=i32::try_from(head.physical_height).ok()?;
-                let scale=u32::from(head.scale.numerator()).checked_mul(1000)?.checked_add(60)?/120;
-                let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
-                PromptPaint::new((width,height),normal,scale,language,PromptState::Ready)
-            };
+            let plan=|out|installed_prompt_plan(out,language,crate::native_lock_prompt::PromptState::Ready);
             let (frame,receipts,_)=paint_protected_prompt(
                 flips,renderer,hold.topology(),hold.fronts(),primary,&plan,draw,guard)?;
             guard()?;
@@ -2709,17 +2722,29 @@ fn run_active_multi_shm(
                         return Err("installed lock requires a presented desktop".into());
                     }
                     let crate::session_lock::InstalledRenderLock{
-                        protection,primary,language,prompt,restore,
+                        protection,primary,language,prompt,commands,
                     }=request;
-                    let (coverage,fronts)=paint_installed_lock(
+                    let (coverage,mut fronts)=paint_installed_lock(
                         protection,primary,language,&mut flips,&mut renderer,&mut draw,&mut guard)?;
                     prompt.try_send(coverage).map_err(|_|"installed prompt was not received")?;
                     let request=loop {
                         use std::sync::mpsc::RecvTimeoutError;
                         guard()?;
                         fronts.check_live(&mut flips)?;
-                        match restore.recv_timeout(Duration::from_millis(100)) {
-                            Ok(request)=>break request,
+                        use crate::session_lock::InstalledProtectedCommand;
+                        match commands.recv_timeout(Duration::from_millis(100)) {
+                            Ok(InstalledProtectedCommand::Restore(request))=>break request,
+                            Ok(InstalledProtectedCommand::Retry(permit,reply))=>{
+                                fronts.check_retry_permit(&permit)?;
+                                let plan=|out|installed_prompt_plan(
+                                    out,language,crate::native_lock_prompt::PromptState::Rejected);
+                                let (frame,receipts,_)=paint_protected_prompt(
+                                    &mut flips,&mut renderer,fronts.topology(),fronts.fronts(),
+                                    primary,&plan,&mut draw,&mut guard)?;
+                                let proof=fronts.confirm_retry(permit,frame,&receipts,&mut flips)?;
+                                guard()?;
+                                reply.try_send(proof).map_err(|_|"installed bridge abandoned rejection proof")?;
+                            },
                             Err(RecvTimeoutError::Timeout)=>{},
                             Err(RecvTimeoutError::Disconnected)=>return Err("installed bridge abandoned protected desktop".into()),
                         }
