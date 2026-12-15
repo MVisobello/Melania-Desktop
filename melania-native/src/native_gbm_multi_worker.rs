@@ -2543,6 +2543,69 @@ fn run_active_multi_shm(
             guard()?;
             Ok((frame,receipts,fronts))
         };
+        // Only a typed transaction, created against the current protected
+        // fronts after authentication, can enter this rendering path.
+        let paint_authenticated_desktop=|flips:&mut NativeMultiOutputFlips<'_,_>,
+            renderer:&mut Option<GlesRenderer>,scene:&RecoverableLogicalScene,
+            frame:std::num::NonZeroU64,mut paint:crate::session_lock::AuthenticatedDesktopRestore,
+            verified:std::sync::mpsc::SyncSender<crate::session_lock::VerifiedDesktopRestore>,
+            publication:std::sync::mpsc::Receiver<crate::session_lock::PublishedDesktopRestore>,
+            lease:crate::native_presentation_guard::PresentationToken,
+            draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
+            ->Result<(),Box<dyn Error>>{
+            guard()?;
+            for route in &topology.active {
+                if !flips.invalidate_output(route.connector) {
+                    return Err("authenticated restore lost damage ownership".into());
+                }
+            }
+            if flips.render_projected_dirty_outputs(frame.get(),Duration::from_secs(3),|out,fb,_|{
+                guard()?;
+                let connector=out.native_head().id;
+                let route=topology.active.iter().find(|r|u32::from(r.connector)==connector)
+                    .ok_or("authenticated restore lost a display route")?;
+                draw(renderer,RenderPass::Desktop(scene,None,false),out,fb)?;
+                paint.stage(connector,route.crtc.into(),fb.into())?;
+                guard()
+            })?!=topology.active.len() {
+                return Err("authenticated restore did not queue every output".into());
+            }
+            while !flips.pending_generations().is_empty() {
+                guard()?;
+                flips.check_deadlines(Instant::now())?;
+                if !drm_readable(&card)? {continue;}
+                for receipt in flips.receive_ready()? {paint.record(receipt)?;}
+            }
+            guard()?;
+            let proof=paint.finish(flips)?;
+            let restored=flips.checked_current_fronts()?;
+            guard()?;
+            verified.try_send(proof)
+                .map_err(|_|"authenticated restore verification was not received")?;
+            let deadline=Instant::now()+Duration::from_secs(3);
+            use std::sync::mpsc::RecvTimeoutError;
+            loop {
+                guard()?;
+                if flips.checked_current_fronts()?!=restored {
+                    return Err("authenticated restore fronts changed before publication".into());
+                }
+                let remaining=deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("authenticated restore publication expired".into());
+                }
+                match publication.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                    Ok(receipt)=>{
+                        if !receipt.is_for(lease) {
+                            return Err("authenticated restore publication had a foreign lease".into());
+                        }
+                        break;
+                    },
+                    Err(RecvTimeoutError::Disconnected)=>return Err("authenticated restore publication canceled".into()),
+                    Err(RecvTimeoutError::Timeout)=>{},
+                }
+            }
+            Ok(())
+        };
         loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
@@ -2734,58 +2797,11 @@ fn run_active_multi_shm(
                                 }=request;
                                 let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
                                     .ok_or("restore frame generation exhausted")?;
-                                let mut paint=crate::session_lock::AuthenticatedDesktopRestore::begin(
+                                let paint=crate::session_lock::AuthenticatedDesktopRestore::begin(
                                     intent,mode_lane.0,protected_epoch,&opaque,frame,&mut flips)?;
-                                for route in &topology.active {
-                                    if !flips.invalidate_output(route.connector) {
-                                        return Err("authenticated restore lost damage ownership".into());
-                                    }
-                                }
-                                if flips.render_projected_dirty_outputs(frame.get(),Duration::from_secs(3),|out,fb,_|{
-                                    guard()?;
-                                    let connector=out.native_head().id;
-                                    let route=topology.active.iter().find(|r|u32::from(r.connector)==connector)
-                                        .ok_or("authenticated restore lost a display route")?;
-                                    draw(&mut renderer,RenderPass::Desktop(&scene,None,false),out,fb)?;
-                                    paint.stage(connector,route.crtc.into(),fb.into())?;
-                                    guard()
-                                })?!=topology.active.len() {
-                                    return Err("authenticated restore did not queue every output".into());
-                                }
-                                while !flips.pending_generations().is_empty() {
-                                    guard()?;
-                                    flips.check_deadlines(Instant::now())?;
-                                    if !drm_readable(&card)? {continue;}
-                                    for receipt in flips.receive_ready()? {paint.record(receipt)?;}
-                                }
-                                guard()?;
-                                let proof=paint.finish(&mut flips)?;
-                                let restored=flips.checked_current_fronts()?;
-                                guard()?;
-                                verified.try_send(proof)
-                                    .map_err(|_|"authenticated restore verification was not received")?;
-                                let deadline=Instant::now()+Duration::from_secs(3);
-                                use std::sync::mpsc::RecvTimeoutError;
-                                loop {
-                                    guard()?;
-                                    if flips.checked_current_fronts()?!=restored {
-                                        return Err("authenticated restore fronts changed before publication".into());
-                                    }
-                                    let remaining=deadline.saturating_duration_since(Instant::now());
-                                    if remaining.is_zero() {
-                                        return Err("authenticated restore publication expired".into());
-                                    }
-                                    match publication.recv_timeout(remaining.min(Duration::from_millis(100))) {
-                                        Ok(receipt)=>{
-                                            if !receipt.is_for(mode_lane.0) {
-                                                return Err("authenticated restore publication had a foreign lease".into());
-                                            }
-                                            break;
-                                        },
-                                        Err(RecvTimeoutError::Disconnected)=>return Err("authenticated restore publication canceled".into()),
-                                        Err(RecvTimeoutError::Timeout)=>{},
-                                    }
-                                }
+                                paint_authenticated_desktop(
+                                    &mut flips,&mut renderer,&scene,frame,paint,
+                                    verified,publication,mode_lane.0,&mut draw,&mut guard)?;
                                 println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_DESKTOP_RESTORED=true");
                                 break true;
                             },
