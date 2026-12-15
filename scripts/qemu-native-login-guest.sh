@@ -511,8 +511,22 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       grep -qw deep /sys/power/mem_sleep && grep -qw mem /sys/power/state || die ordinary_s3_unsupported
       printf '%s\n' deep > /sys/power/mem_sleep || die ordinary_s3_mode_failed
       grep -Fq '[deep]' /sys/power/mem_sleep || die ordinary_s3_wrong_mode
+      counter=/sys/power/suspend_stats/success
+      before="$(cat "$counter")" || die ordinary_s3_no_kernel_counter
+      [[ "$before" =~ ^[0-9]{1,9}$ ]] || die ordinary_s3_bad_kernel_counter
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_ENTER=true
-      printf '%s\n' mem > /sys/power/state || die ordinary_s3_suspend_failed
+      # Exercise the real session authority, not a sysfs entry that
+      # bypasses logind's PrepareForSleep and delay inhibitor.
+      busctl --system --timeout=12s call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager Suspend b false || die ordinary_s3_logind_request_failed
+      # The logind request can return before the kernel has suspended.
+      # Require one completed kernel transition, in addition to host QMP.
+      after=$((10#$before + 1))
+      until [[ "$(cat "$counter")" == "$after" ]]; do
+        [[ "${resume_deadline:-}" ]] || resume_deadline=$((SECONDS+75))
+        ((SECONDS < resume_deadline)) || die ordinary_s3_kernel_did_not_return
+        sleep .2
+      done
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_RETURNED=true
     fi
     [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
