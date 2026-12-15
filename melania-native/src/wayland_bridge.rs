@@ -10680,11 +10680,14 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         println!("MELANIA_NATIVE_CONTROL_SOCKET_READY={}",path.display());
         Some((listener,cleanup))
     } else {None};
+    let installed_sleep_prepare=std::rc::Rc::new(std::cell::RefCell::new(None));
+    let mut installed_sleep_retired=false;
     // The packaged compositor uses the real logind authority independently
     // of the diagnostic S3 loop. While reacquisition is not implemented,
     // a sleep epoch retires the old renderer and cannot reopen input or PAM.
     let _installed_sleep_lifetime=if installed_renderer && !qemu_system_sleep {
         let (lifetime,source)=spawn_repeating_system_sleep_dispatch()?;
+        let pending=installed_sleep_prepare.clone();
         let mut sleep_input_context=resume_input_context.clone();
         let mut armed=false;
         events.handle().insert_source(source,move |event,_,state|{
@@ -10700,12 +10703,20 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     state.render_scheduler.set_seat_active(false);
                     state.continuous_redraw.set_seat_active(false);
                     state.continuous_pending=None;
+                    let protected=state.lock_input.input_blocked();
+                    let retire=if protected {
+                        state.installed_lock.as_mut().ok_or("protected renderer is missing")
+                            .and_then(|controller| controller.retire_protected_for_sleep())
+                    } else {Ok(())};
                     revoke_wayland_input_for_lost_seat(state);
                     sleep_input_context.suspend();
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");
-                    // Do not report a graphics drain receipt: we have fenced
-                    // the old lease, but have not yet confirmed every flip.
-                    drop(preparation);
+                    let mut pending=pending.borrow_mut();
+                    if let Some((_,result))=pending.as_mut() {
+                        *result=Err("installed sleep overlapped an unfinished retirement");
+                    } else {
+                        *pending=Some((preparation,retire));
+                    }
                 },
                 Msg(SleepDispatch::Resumed(_))=>{
                     // Authority alone is not display readiness. Only a
@@ -10925,6 +10936,35 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         if edges_before.is_some_and(|before| readiness.get()[1]>before) {
             copied_scene_client_wakes=copied_scene_client_wakes.saturating_add(1);
         }
+        {
+            let mut pending=installed_sleep_prepare.borrow_mut();
+            if let Some((preparation,result))=pending.as_ref() {
+                result.as_ref().map_err(|error|*error)?;
+                if Instant::now()>=preparation.deadline() {
+                    return Err("installed graphics retirement exceeded its sleep budget".into());
+                }
+                revoke_client_dmabuf_gpu(&mut state);
+                state.continuous_worker.take();
+                state.continuous_inflight.take();
+                state.continuous_presentation_token.take();
+                let worker=integrated_thread.as_ref().ok_or("installed sleep lost its renderer")?;
+                if !worker.is_finished() {continue;}
+                let (preparation,_)=pending.take().ok_or("installed sleep lost its inhibitor")?;
+                integrated_thread.take().ok_or("installed sleep lost its renderer")?.join()
+                    .map_err(|_|"installed renderer panicked before sleep")?
+                    .map_err(|error|format!("installed renderer rollback failed: {error}"))?;
+                let mut owner=integrated_drm.take().ok_or("installed sleep lost its DRM device")?;
+                owner.verify_identity()?;
+                owner.release()?;
+                preparation.finish_quiescing().map_err(|error|error.to_string())?;
+                installed_sleep_retired=true;
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true");
+            }
+        }
+        // Keep the Wayland server and original roles alive without polling
+        // a stopped renderer or accepting commits for its old lease. Wake
+        // cannot clear this gate until the new protected scanout exists.
+        if installed_sleep_retired {continue;}
         if qemu_system_sleep {
             use calloop::channel::Event::{Closed,Msg};
             let mut queue=sleep_inbox.borrow_mut();

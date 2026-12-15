@@ -2666,7 +2666,7 @@ fn run_active_multi_shm(
             }
             Ok(())
         };
-        loop {
+        'present: loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
             let lock_eligible=if let Some(connector)=primary_panel_connector {
@@ -2734,6 +2734,12 @@ fn run_active_multi_shm(
                         use crate::session_lock::InstalledProtectedCommand;
                         match commands.recv_timeout(Duration::from_millis(100)) {
                             Ok(InstalledProtectedCommand::Restore(request))=>break request,
+                            Ok(InstalledProtectedCommand::RetireForSleep)=>{
+                                // The held fronts were checked above. Exit
+                                // via the normal checked DRM rollback, not
+                                // via an authenticated desktop publication.
+                                break 'present;
+                            },
                             Ok(InstalledProtectedCommand::Retry(permit,reply))=>{
                                 fronts.check_retry_permit(&permit)?;
                                 let plan=|out|installed_prompt_plan(

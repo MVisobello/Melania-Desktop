@@ -674,6 +674,18 @@ impl InstalledSessionLockController {
         Ok(unlocked)
     }
 
+    /// Consume the protected editor without granting a restore. Only the
+    /// steady protected phase can prove a clean regulated stop.
+    pub fn retire_protected_for_sleep(&mut self)->Result<(),&'static str>{
+        let phase=std::mem::replace(&mut self.phase,InstalledBridgePhase::Failed);
+        match phase {
+            InstalledBridgePhase::Editing(_,commands)=>commands
+                .try_send(InstalledProtectedCommand::RetireForSleep)
+                .map_err(|_|"installed renderer did not accept sleep retirement"),
+            _=>Err("sleep interrupted an unsettled installed lock phase"),
+        }
+    }
+
     pub fn key(&mut self,reauth:&mut SessionReauth,lock:&SessionLock,
         presentation:&NativePresentationGuard,registry:&crate::input_registry::NativeInputRegistry,
         device:&str,time_us:u64,seat_key_count:u32,code:u32,pressed:bool,
@@ -698,6 +710,7 @@ pub(crate) struct InstalledRenderLock {
 pub(crate) enum InstalledProtectedCommand {
     Retry(InstalledRetryPermit,std::sync::mpsc::SyncSender<InstalledRetryProof>),
     Restore(InstalledDesktopRestoreRequest),
+    RetireForSleep,
 }
 
 /// Renderer-owned continuation of the opaque hold after the live bridge
