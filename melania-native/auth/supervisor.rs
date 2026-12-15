@@ -226,6 +226,15 @@ fn trusted_helper(path: &Path) -> bool {
     true
 }
 
+pub(crate) fn installed_session_policy_ready()->bool {
+    trusted_helper(Path::new(VERIFIER)) &&
+        Path::new("/etc/pam.d/melania-native-lock").ancestors().enumerate().all(|(index,part)|{
+            fs::symlink_metadata(part).is_ok_and(|metadata|metadata.uid()==0 &&
+                metadata.mode()&0o022==0 &&
+                if index==0 {metadata.is_file()} else {metadata.is_dir()})
+        })
+}
+
 fn run_worker(path: &Path, password: Password, deadline: Instant, cancel: &AtomicBool) -> bool {
     let expired = || cancel.load(Ordering::Acquire) || Instant::now() >= deadline;
     if expired() { return false; }

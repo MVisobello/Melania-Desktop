@@ -691,6 +691,11 @@ struct BridgeState {
     qemu_prompt_keyboard:Option<melania_native::session_lock::QemuPromptKeyboard>,
     qemu_prompt_auth:bool,
     qemu_lock_shortcut:bool,
+    installed_lock:Option<melania_native::session_lock::InstalledSessionLockController>,
+    installed_lock_gesture:melania_native::native_lock_gesture::InstalledLockGesture,
+    installed_lock_layout:Option<String>,
+    installed_lock_primary:Option<u32>,
+    installed_lock_focus:Option<WlSurface>,
     qemu_lock_gesture:melania_native::native_lock_gesture::NativeLockGesture,
     qemu_prompt_submission:Option<melania_native::native_wake_auth::Password>,
     blocked_keys:u32,
@@ -6562,6 +6567,32 @@ fn bounded_v120(value:Option<f64>)->Option<i32> {
         .map(|v|v.round() as i32)
 }
 
+fn start_installed_lock_from_key(state:&mut BridgeState,
+    gesture:melania_native::native_lock_gesture::InstalledLockIntent,device:&str,
+)->Result<(),Box<dyn Error>>{
+    let primary=state.installed_lock_primary.ok_or("installed lock lacks a verified primary")?;
+    let layout=state.installed_lock_layout.clone().ok_or("installed lock lacks an admitted keymap")?;
+    state.installed_lock_focus=state.focused.clone();
+    if !begin_lock_input_isolation(state) {
+        return Err("installed lock did not isolate the session".into());
+    }
+    state.installed_lock.as_mut().ok_or("installed lock controller is absent")?.begin(
+        gesture,&state.lock_input,&state.native_presentation_guard,
+        state.lifecycle.input_registry(),device,&layout,primary,Instant::now())?;
+    Ok(())
+}
+
+fn installed_lock_clock_us()->Result<u64,Box<dyn Error>>{
+    let mut stamp=libc::timespec{tv_sec:0,tv_nsec:0};
+    // Same CLOCK_MONOTONIC timebase as physical libinput keyboard events.
+    if unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut stamp)}!=0 {
+        return Err("cannot read installed lock clock".into());
+    }
+    u64::try_from(stamp.tv_sec)?.checked_mul(1_000_000)
+        .and_then(|secs|secs.checked_add(u64::try_from(stamp.tv_nsec).ok()?/1_000))
+        .ok_or_else(||"invalid installed lock clock".into())
+}
+
 fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     // Continue dispatching seat/udev events during shutdown, not user input.
     // No new WM action or pixel request may race the final KMS receipt.
@@ -6616,6 +6647,7 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
     if seat_ticket.is_none() ||
         matches!(&event,InputEvent::DeviceAdded{..}|InputEvent::DeviceRemoved{..}) {
         state.qemu_lock_gesture.reset();
+        state.installed_lock_gesture.reset();
     }
     // A remove/re-add can reuse an input ID between loop iterations.
     // Tear down the protected editor on the actual device edge.
@@ -6634,7 +6666,13 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                 if state.lifecycle.input_registry_mut().event(&id).is_ok(){
                     state.blocked_keys=state.blocked_keys.saturating_add(1);
                     if device.has_capability(DeviceCapability::Keyboard) {
-                        if let Some(keyboard)=state.qemu_prompt_keyboard.as_mut() {
+                        if let Some(controller)=state.installed_lock.as_mut() {
+                            if let Err(error)=controller.key(&mut state.session_reauth,&state.lock_input,
+                                &state.native_presentation_guard,state.lifecycle.input_registry(),&id,event.time(),
+                                event.count(),u32::from(event.key_code()),event.state()==KeyState::Pressed) {
+                                state.continuous_submission_failure.record(error.to_string());
+                            }
+                        } else if let Some(keyboard)=state.qemu_prompt_keyboard.as_mut() {
                             let key=melania_native::session_lock::QemuPromptPhysicalKey{
                                 device:&id,time_us:event.time(),seat_key_count:event.count(),
                                 code:u32::from(event.key_code()),pressed:event.state()==KeyState::Pressed,
@@ -6775,6 +6813,21 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
             if state.persistent_gpu_resize() {
                 let pressed=event.state()==KeyState::Pressed;
                 let code=u32::from(event.key_code());
+                let id=InputDevice::id(&event.device());
+                let mut installed_request=None;
+                if state.installed_lock.is_some() && state.installed_lock_primary.is_some() &&
+                    state.continuous_frame_count>0 {
+                    use melania_native::native_lock_gesture::LockGestureAction;
+                    let registry=state.lifecycle.input_registry();
+                    match state.installed_lock_gesture.key(registry,&id,code.checked_sub(8),
+                        pressed,event.count(),event.time()) {
+                        LockGestureAction::Consume=>return,
+                        LockGestureAction::Request=>{
+                            installed_request=state.installed_lock_gesture.take_request(registry);
+                        },
+                        LockGestureAction::Forward=>{},
+                    }
+                }
                 let forward=state.persistent_gpu_shortcut(code.checked_sub(8),pressed);
                 let visible=state.focused.as_ref().and_then(|surface|
                     state.known_window_surfaces.id_of(surface)).is_some_and(|slot|
@@ -6786,6 +6839,13 @@ fn handle_input(state:&mut BridgeState,event:InputEvent<LibinputInputBackend>) {
                     keyboard.input::<(),_>(state,event.key_code(),event.state(),
                         SERIAL_COUNTER.next_serial(),event.time_msec(),|_,_,_|FilterResult::Forward);
                     state.delivered_keys+=1;
+                }
+                if let Some(request)=installed_request {
+                    // Forward the final Meta release before isolating the
+                    // client; protection begins in this very input turn.
+                    if let Err(error)=start_installed_lock_from_key(state,request,&id) {
+                        state.continuous_submission_failure.record(error.to_string());
+                    }
                 }
                 return;
             }
@@ -7584,6 +7644,9 @@ fn revoke_wayland_input_for_lost_seat(state:&mut BridgeState) {
     state.session_reauth.invalidate_for_seat_loss(&mut state.lock_input);
     state.qemu_prompt_keyboard=None;
     state.qemu_prompt_submission=None;
+    state.installed_lock_gesture.reset();
+    state.installed_lock_focus=None;
+    if state.lock_input.input_blocked() {state.installed_lock=None;}
     revoke_wayland_client_input(state);
 }
 
@@ -8157,11 +8220,29 @@ fn stage_embedded_multi_shm(
 /// The shell source becomes available only with the verified GPU receipt
 /// and a second check of the same packaged login. This is not a DM entry.
 #[allow(dead_code)]
+// Use only the admitted ordinary keymap. Never derive the protected
+// editor's layout from Wayland client state or a fixture environment flag.
+fn installed_lock_supported_layout()->Option<String>{
+    let layout=match std::env::var("XKB_DEFAULT_LAYOUT") {
+        Ok(layout)=>layout,
+        Err(std::env::VarError::NotPresent)=>"us".to_owned(),
+        Err(std::env::VarError::NotUnicode(_))=>return None,
+    };
+    if !matches!(layout.as_str(),"us"|"it") || ["XKB_DEFAULT_VARIANT","XKB_DEFAULT_OPTIONS",
+        "XKB_DEFAULT_RULES","XKB_DEFAULT_MODEL","XKB_CONFIG_ROOT","XKB_CONFIG_EXTRA_PATH",
+        "XKB_CONFIG_VERSIONED_EXTENSIONS_PATH"].into_iter().any(|name|
+            std::env::var_os(name).is_some_and(|value|!value.is_empty())) ||
+        !melania_native::session_lock::InstalledSessionLockController::policy_ready() {
+        return None;
+    }
+    Some(layout)
+}
+
 fn stage_installed_shm_backend<'a>(
     owner:&OwnedSeatCard, card_path:&Path, seat_name:&str, epoch:PresentationToken,
     package:&'a native_shell_child::PackagedShell,
 )->Result<(StagedEmbeddedKms,melania_native::native_gbm_scanout::QemuMultiShmReady,
-    native_shell_child::ShellSource<'a>),Box<dyn Error>> {
+    native_shell_child::ShellSource<'a>,Option<(melania_native::session_lock::InstalledSessionLockController,String)>),Box<dyn Error>> {
     package.check_renderer_seat(seat_name)?;
     let presenter_fd=owner.duplicate_live_fd()?;
     let identity_fd=owner.duplicate_live_fd()?;
@@ -8173,14 +8254,25 @@ fn stage_installed_shm_backend<'a>(
     let (gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
     let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
     let (mode_tx,_unused_diagnostic_mode_rx)=std::sync::mpsc::sync_channel(1);
+    let (controller,endpoint)=if let Some(layout)=installed_lock_supported_layout() {
+        let (controller,endpoint)=melania_native::session_lock::InstalledSessionLockController::pair();
+        (Some((controller,layout)),Some(endpoint))
+    } else {(None,None)};
     let worker=ContinuousKmsWorker::spawn_direct(sender)?;
     let presenter=std::thread::Builder::new().name("melania-installed-kms".into()).spawn(move || {
+        use melania_native::native_gbm_scanout::{
+            run_verified_installed_shm_worker,run_verified_installed_shm_with_lock_endpoint,
+        };
         let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
-        melania_native::native_gbm_scanout::run_verified_installed_shm_worker(
-            receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),||
-                melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
-                    &path,&identity_fd,Some(identity)).map(|_|()))
-            .map_err(EmbeddedKmsFailure::from_error)
+        let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+            &path,&identity_fd,Some(identity)).map(|_|());
+        let result=if let Some(endpoint)=endpoint {
+            run_verified_installed_shm_with_lock_endpoint(
+                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),endpoint,guard)
+        } else {
+            run_verified_installed_shm_worker(receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),guard)
+        };
+        result.map_err(EmbeddedKmsFailure::from_error)
     })?;
     let ready=(||->Result<_,Box<dyn Error>>{
         let ready=ready_rx.recv_timeout(Duration::from_secs(8))?;
@@ -8195,7 +8287,7 @@ fn stage_installed_shm_backend<'a>(
     })();
     match ready {
         Ok(ready)=>Ok((StagedEmbeddedKms{worker,presenter,gpu_sender:Some(gpu_tx),live_lock:None},
-            ready,native_shell_child::ShellSource::VerifiedPackage(package))),
+            ready,native_shell_child::ShellSource::VerifiedPackage(package),controller)),
         Err(error)=>{
             drop(gpu_tx);
             drop(worker);
@@ -9529,6 +9621,8 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         lifecycle:NativeLifecycle::default(),gpu_watch,delivered_keys:0,
         lock_input_probe:std::env::var("MELANIA_NATIVE_LOCK_INPUT_PROBE").as_deref()==Ok("YES_QEMU_VM"),
         live_lock_hold:None,
+        installed_lock:None,installed_lock_gesture:Default::default(),
+        installed_lock_layout:None,installed_lock_primary:None,installed_lock_focus:None,
         qemu_lock_shortcut:false,qemu_lock_gesture:Default::default(),
         lock_input:Default::default(),session_reauth:Default::default(),qemu_prompt_keyboard:None,qemu_prompt_auth:false,qemu_prompt_submission:None,blocked_keys:0,blocked_buttons:0,
         lock_wire_manager,lock_wire_pending:None,lock_wire_surface:None,
@@ -10398,7 +10492,14 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         let staged=if let Some(package)=package {
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
-            let (staged,ready,source)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package)?;
+            let (staged,ready,source,lock)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package)?;
+            if let Some((controller,layout))=lock {
+                state.installed_lock_primary=ready.projections.iter()
+                    .min_by_key(|projection|projection.native_head().logical_x)
+                    .map(|projection|projection.native_head().id);
+                state.installed_lock=Some(controller);
+                state.installed_lock_layout=Some(layout);
+            }
             state.direct_gpu_layout=RetainedGpuLayout::with_viewport(ready.viewport);
             multi_head_ready=Some(ready);
             installed_shell_source=Some(source);
@@ -11587,6 +11688,27 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             state.continuous_frame_count==1 && !restored_mode_seen;
         if state.continuous_kms_mode && state.continuous_worker.is_some() && !waiting_for_mode_restore {
             state.poll_continuous_kms()?;
+        }
+        if state.lock_input.input_blocked() {
+            if let Some(controller)=state.installed_lock.as_mut() {
+                let quiescent=state.continuous_inflight.is_none();
+                if controller.poll(&mut state.session_reauth,&mut state.lock_input,
+                    &state.native_presentation_guard,state.lifecycle.input_registry(),
+                    Instant::now(),installed_lock_clock_us()?,quiescent)? {
+                    let retained=state.installed_lock_focus.take().filter(|surface|
+                        surface.is_alive() && state.known_window_surfaces.id_of(surface)
+                            .is_some_and(|slot|state.direct_gpu_layout.is_visible(slot)==Some(true)));
+                    if let Some(role)=retained {
+                        let target=state.native_keyboard_target(Some(role.clone()));
+                        if let Some(target)=target {
+                            let keyboard=state.seat.get_keyboard().expect("keyboard");
+                            keyboard.set_focus(&mut state,Some(target),SERIAL_COUNTER.next_serial());
+                            state.focused=Some(role);
+                        }
+                    }
+                    state.submit_continuous_frame()?;
+                }
+            }
         }
         let local_lock=state.qemu_lock_shortcut &&
             state.qemu_lock_gesture.take_qemu_request(state.lifecycle.input_registry());
