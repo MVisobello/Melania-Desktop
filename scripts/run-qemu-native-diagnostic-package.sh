@@ -43,6 +43,11 @@ case "$ordinary_lock" in
     ;;
   *) die 'Invalid packaged ordinary lock witness setting' ;;
 esac
+ordinary_s3="${MELANIA_QEMU_PACKAGED_PREVIEW_S3:-no}"
+case "$ordinary_s3:$ordinary_lock" in
+  no:*|YES_DISPOSABLE_QEMU:YES_DISPOSABLE_QEMU) ;;
+  *) die 'Native S3 probe requires the exact locked two-head disposable preview' ;;
+esac
 lock_support="${MELANIA_QEMU_INSTALLED_LOCK_SUPPORT:-}"
 if [[ -n "$lock_support" ]]; then
   [[ "$login_mode" == YES_DISPOSABLE_QEMU && ( "$login_load" == finite || "$login_load" == graphical-lock || "$ordinary_lock" == YES_DISPOSABLE_QEMU ) && -z "$previous" ]] ||
@@ -218,6 +223,11 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
       printf '%s\n' ordinary-lock > payload/packaged-preview-lock
       chmod 0444 payload/packaged-preview-lock
       files+=(packaged-preview-lock)
+      if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then
+        printf '%s\n' deep > payload/packaged-preview-s3
+        chmod 0444 payload/packaged-preview-s3
+        files+=(packaged-preview-s3)
+      fi
     fi
   elif [[ "$login_load" == graphical-lock ]]; then
     printf '%s\n' graphical-lock > payload/login-workload
@@ -359,13 +369,17 @@ elif [[ "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
     -device virtio-serial-pci,id=lockbus
     -chardev "socket,id=lockphase,path=$work/lock-phase.sock,server=on,wait=off"
     -device virtserialport,bus=lockbus.0,chardev=lockphase,name=org.melania.lock-hold)
+  ordinary_observer=(--ordinary-packaged)
+  if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then ordinary_observer+=(--ordinary-s3); fi
   python3 "$root/scripts/qemu-live-lock-hold-host.py" --serial "$report/serial.log" \
     --qmp "$work/melania-qmp.sock" --phase "$work/lock-phase.sock" --report "$report" \
-    --timeout 1170 --ordinary-packaged > "$report/qmp-ordinary-lock.log" 2>&1 &
+    --timeout 1170 "${ordinary_observer[@]}" > "$report/qmp-ordinary-lock.log" 2>&1 &
   observer=$!
 fi
+power_args=()
+if [[ "$ordinary_s3" == YES_DISPOSABLE_QEMU ]]; then power_args=(-global ICH9-LPC.disable_s3=0); fi
 "${watchdog[@]}" qemu-system-x86_64 \
-  -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
+  "${power_args[@]}" -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
   -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \

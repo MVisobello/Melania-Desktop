@@ -501,6 +501,20 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_FOCUSED=true
     ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true
     printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_PROMPT_READY=true
+    if [[ -e "$payload/packaged-preview-s3" ]]; then
+      [[ -f "$payload/packaged-preview-s3" && ! -L "$payload/packaged-preview-s3" &&
+         "$(stat -c '%u:%a' "$payload/packaged-preview-s3")" == 0:444 &&
+         "$(cat "$payload/packaged-preview-s3")" == deep &&
+         "$(grep -Ec '^[a-f0-9]{64}  packaged-preview-s3$' "$payload/SHA256SUMS")" == 1 ]] ||
+        die ordinary_s3_untrusted_payload
+      [[ "$(timeout 25 head -c 1 <&"$phase")" == S ]] && ordinary_live || die ordinary_s3_wrong_phase
+      grep -qw deep /sys/power/mem_sleep && grep -qw mem /sys/power/state || die ordinary_s3_unsupported
+      printf '%s\n' deep > /sys/power/mem_sleep || die ordinary_s3_mode_failed
+      grep -Fq '[deep]' /sys/power/mem_sleep || die ordinary_s3_wrong_mode
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_ENTER=true
+      printf '%s\n' mem > /sys/power/state || die ordinary_s3_suspend_failed
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_RETURNED=true
+    fi
     [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
       die ordinary_lock_credential_phase_invalid
     read -r credential < "$base/greeter/secret"

@@ -45,6 +45,8 @@ def qmp_command(qmp, execute, arguments):
                     if "error" in reply:
                         raise RuntimeError(str(reply))
                     if "return" in reply:
+                        if execute == command["execute"]:
+                            return reply["return"]
                         break
                 else:
                     raise RuntimeError("missing QMP receipt")
@@ -512,6 +514,21 @@ def run_ordinary_packaged_lock(args):
         verify_graphical_primary(*primary)
         if any(secondary[1]):
             raise RuntimeError("ordinary lock exposed secondary monitor pixels")
+        if args.ordinary_s3:
+            phase.sendall(b"S")
+            wait("S3_ENTER")
+            sleep_deadline = min(deadline, time.monotonic() + 60)
+            while qmp_command(args.qmp, "query-status", {}).get("status") != "suspended":
+                if time.monotonic() >= sleep_deadline:
+                    raise RuntimeError("installed native guest did not reach ACPI S3")
+                time.sleep(0.25)
+            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_SUSPENDED=true", flush=True)
+            qmp_command(args.qmp, "system_wakeup", {})
+            wait("S3_RETURNED")
+            primary, secondary = capture("woke-protected")
+            verify_graphical_primary(*primary)
+            if any(secondary[1]):
+                raise RuntimeError("installed S3 wake exposed secondary monitor pixels")
         phase.sendall(b"C")
         secret = read_installed_guest_credential(phase)
         try:
@@ -565,7 +582,10 @@ def main():
                         help="Verify actual Start keyboard search and Escape retirement")
     parser.add_argument("--installed-start-settings", action="store_true",
                         help="Verify actual installed Settings launched by Start search")
+    parser.add_argument("--ordinary-s3", action="store_true")
     args = parser.parse_args()
+    if args.ordinary_s3 and not args.ordinary_packaged:
+        parser.error("--ordinary-s3 requires --ordinary-packaged")
     if args.ordinary_packaged:
         run_ordinary_packaged_lock(args)
         return

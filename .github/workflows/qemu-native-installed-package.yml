@@ -16,6 +16,7 @@ on:
       - 'probe/packaging/native-greetd-packaged-preview/**'
       - 'probe/packaging/native-greetd-packaged-preview-dual/**'
       - 'probe/packaging/native-greetd-packaged-preview-lock/**'
+      - 'probe/packaging/native-greetd-packaged-preview-s3/**'
       - 'probe/packaging/native-greetd-desktop-pointer/**'
       - 'probe/packaging/native-greetd-start-pointer/**'
       - 'probe/packaging/native-greetd-start-settings/**'
@@ -58,7 +59,7 @@ jobs:
             case "$GITHUB_REF_NAME" in
               probe/packaging/native-installed/*) ;;
               *)
-                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock|greetd-panel-lock|greetd-shell-startup|greetd-desktop-startup|greetd-desktop-pointer|greetd-start-pointer|greetd-start-settings|greetd-start-search|greetd-start-lock|greetd-desktop-lock|greetd-empty-shell-lock)/[0-9a-f]{7,40}$ ]]; then
+                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock|greetd-packaged-preview-s3|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock|greetd-panel-lock|greetd-shell-startup|greetd-desktop-startup|greetd-desktop-pointer|greetd-start-pointer|greetd-start-settings|greetd-start-search|greetd-start-lock|greetd-desktop-lock|greetd-empty-shell-lock)/[0-9a-f]{7,40}$ ]]; then
                   variant="${BASH_REMATCH[1]}"
                 else
                   echo 'Invalid installed native QEMU probe ref; use a 7–40 digit hexadecimal suffix.' >&2
@@ -77,7 +78,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::http::No-Cache=true update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config dpkg-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libudev-dev libseat-dev libdrm-dev libgbm-dev libinput-dev libpam0g-dev qemu-system-x86 qemu-utils cloud-image-utils genisoimage
-          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-dual || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-lock ]]; then
+          if [[ "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-dual || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-lock || "${{ steps.variant.outputs.name }}" == greetd-packaged-preview-s3 ]]; then
             sudo apt-get install -y --no-install-recommends qemu-system-gui dbus-daemon libglib2.0-bin
           fi
       - name: Build exact compositor package and Wayland client
@@ -148,7 +149,7 @@ jobs:
             dpkg-deb --root-owner-group --build "$pkg" reports/native-diagnostic-deb/melania-packaged-preview-fixture.deb
           fi
       - name: Build the exact optional lock support package
-        if: steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
+        if: steps.variant.outputs.name == 'greetd-packaged-preview-s3' || steps.variant.outputs.name == 'greetd-packaged-preview-lock' || steps.variant.outputs.name == 'greetd-lock-package' || steps.variant.outputs.name == 'greetd-graphical-lock' || steps.variant.outputs.name == 'greetd-panel-lock' || steps.variant.outputs.name == 'greetd-shell-startup' || steps.variant.outputs.name == 'greetd-desktop-startup' || steps.variant.outputs.name == 'greetd-desktop-pointer' || steps.variant.outputs.name == 'greetd-start-pointer' || steps.variant.outputs.name == 'greetd-start-settings' || steps.variant.outputs.name == 'greetd-start-search' || steps.variant.outputs.name == 'greetd-start-lock' || steps.variant.outputs.name == 'greetd-desktop-lock' || steps.variant.outputs.name == 'greetd-empty-shell-lock'
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -191,10 +192,11 @@ jobs:
           case "$PROBE_VARIANT" in
             package-only) ;;
             greetd) login=YES_DISPOSABLE_QEMU ;;
-            greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock)
+            greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock|greetd-packaged-preview-s3)
               preview_outputs=1
               if [[ "$PROBE_VARIANT" == greetd-packaged-preview-dual ]]; then preview_outputs=2; fi
-              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-lock ]]; then
+              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then preview_s3=YES_DISPOSABLE_QEMU; fi
+              if [[ "$PROBE_VARIANT" == greetd-packaged-preview-lock || "$PROBE_VARIANT" == greetd-packaged-preview-s3 ]]; then
                 preview_outputs=2
                 preview_lock=YES_DISPOSABLE_QEMU
                 lock_support=reports/native-diagnostic-deb/melania-native-lock-support_0.1~vm2_amd64.deb
@@ -272,6 +274,7 @@ jobs:
               ;;
             greetd-empty-shell-lock) shell_startup=AUTH_DISPOSABLE_QEMU ;;
           esac
+          MELANIA_QEMU_PACKAGED_PREVIEW_S3="${preview_s3:-no}" \
           MELANIA_QEMU_PACKAGED_PREVIEW_LOCK="${preview_lock:-no}" \
           MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS="${preview_outputs:-}" \
           MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB="${preview_shell:-}" \
