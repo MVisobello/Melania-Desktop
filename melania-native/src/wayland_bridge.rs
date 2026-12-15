@@ -92,7 +92,7 @@ use melania_control::{start_toggle_socket_path,SOCKET_ENV,
     Command as ControlCommand,WindowInfo,ACK,respond_list,respond_workspace,respond_error};
 use melania_native::control_io::NativeControlPoller;
 use melania_native::native_presentation_guard::{NativePresentationGuard,PresentationToken};
-use melania_native::native_sleep_dispatch::{spawn_system_sleep_dispatch,SleepDispatch};
+use melania_native::native_sleep_dispatch::{spawn_repeating_system_sleep_dispatch,spawn_system_sleep_dispatch,SleepDispatch};
 use melania_native::native_gbm_scanout::{qemu_protect_after_system_sleep,QemuSleepRestoreProof,QemuSleepRoute};
 use melania_native::native_system_sleep::{SleepClockSample,SleepEpoch,SystemSleepGate};
 
@@ -10679,6 +10679,56 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         listener.set_nonblocking(true)?;
         println!("MELANIA_NATIVE_CONTROL_SOCKET_READY={}",path.display());
         Some((listener,cleanup))
+    } else {None};
+    // The packaged compositor uses the real logind authority independently
+    // of the diagnostic S3 loop. While reacquisition is not implemented,
+    // a sleep epoch retires the old renderer and cannot reopen input or PAM.
+    let _installed_sleep_lifetime=if installed_renderer && !qemu_system_sleep {
+        let (lifetime,source)=spawn_repeating_system_sleep_dispatch()?;
+        let mut sleep_input_context=resume_input_context.clone();
+        let mut armed=false;
+        events.handle().insert_source(source,move |event,_,state|{
+            use calloop::channel::Event::{Closed,Msg};
+            match event {
+                Msg(SleepDispatch::Armed)=>{
+                    armed=true;
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_ARMED=true");
+                },
+                Msg(SleepDispatch::Preparing(preparation))=>{
+                    state.native_presentation_guard.revoke();
+                    state.lifecycle.on_session(SessionEvent::PauseSession);
+                    state.render_scheduler.set_seat_active(false);
+                    state.continuous_redraw.set_seat_active(false);
+                    state.continuous_pending=None;
+                    revoke_wayland_input_for_lost_seat(state);
+                    sleep_input_context.suspend();
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_OLD_EPOCH_REVOKED=true");
+                    // Do not report a graphics drain receipt: we have fenced
+                    // the old lease, but have not yet confirmed every flip.
+                    drop(preparation);
+                },
+                Msg(SleepDispatch::Resumed(_))=>{
+                    // Authority alone is not display readiness. Only a
+                    // verified new presentation epoch may lift the fence.
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_RESUME_FENCED=true");
+                },
+                Msg(SleepDispatch::Failed(_))|Closed if armed=>{
+                    armed=false;
+                    state.native_presentation_guard.revoke();
+                    state.lifecycle.on_session(SessionEvent::PauseSession);
+                    state.render_scheduler.set_seat_active(false);
+                    state.continuous_redraw.set_seat_active(false);
+                    state.continuous_pending=None;
+                    revoke_wayland_input_for_lost_seat(state);
+                    sleep_input_context.suspend();
+                    eprintln!("MELANIA_NATIVE_INSTALLED_SLEEP_AUTHORITY_LOST=true");
+                },
+                Msg(SleepDispatch::Failed(_))|Closed=>{
+                    eprintln!("MELANIA_NATIVE_INSTALLED_SLEEP_UNAVAILABLE=true");
+                },
+            }
+        }).map_err(|_|"could not register installed native sleep source")?;
+        Some(lifetime)
     } else {None};
     let _sleep_lifetime=if qemu_system_sleep {
         if control_listener.is_some() || frame_listener.is_some() {
