@@ -504,6 +504,128 @@ impl BridgeCheckedLock {
     }
 }
 
+/// Bounded, process-private installed protection review. This exchange
+/// deliberately has no credential, prompt or restore channel.
+pub(crate) struct InstalledProtectionRequest {
+    pub(crate) intent: OrdinaryLockIntent,
+    pub(crate) proof: std::sync::mpsc::SyncSender<OrdinaryLockPresentation>,
+    pub(crate) reviewed: std::sync::mpsc::Receiver<InstalledCheckedProtection>,
+    pub(crate) verified: std::sync::mpsc::SyncSender<VerifiedInstalledProtection>,
+}
+
+pub(crate) struct InstalledProtectionReply {
+    proof: std::sync::mpsc::Receiver<OrdinaryLockPresentation>,
+    reviewed: std::sync::mpsc::SyncSender<InstalledCheckedProtection>,
+    verified: std::sync::mpsc::Receiver<VerifiedInstalledProtection>,
+}
+
+pub(crate) struct InstalledCheckedProtection(OrdinaryLockPresentation);
+
+/// Renderer evidence is not permission to accept a password. Activation
+/// needs fresh bridge scope and a separately validated protected editor.
+pub(crate) struct VerifiedInstalledProtection {
+    intent: OrdinaryLockIntent,
+    topology: MultiOutputScanoutEpoch,
+    outputs: Vec<u32>,
+}
+
+impl InstalledProtectionRequest {
+    pub(crate) fn exchange(intent:OrdinaryLockIntent)->(Self,InstalledProtectionReply) {
+        let (proof,proof_rx)=std::sync::mpsc::sync_channel(1);
+        let (reviewed,reviewed_rx)=std::sync::mpsc::sync_channel(1);
+        let (verified,verified_rx)=std::sync::mpsc::sync_channel(1);
+        (Self{intent,proof,reviewed:reviewed_rx,verified},
+         InstalledProtectionReply{proof:proof_rx,reviewed,verified:verified_rx})
+    }
+}
+
+/// Complete the renderer side only after the actual protected frame has
+/// been presented. Recheck the device while waiting: no bridge reply,
+/// an expired deadline, or a replaced owner can never produce verification.
+pub(crate) fn review_installed_protection<C:drm::control::Device>(
+    frame:OrdinaryLockPresentation,generation:NonZeroU64,lease:PresentationToken,
+    proof:std::sync::mpsc::SyncSender<OrdinaryLockPresentation>,
+    reviewed:std::sync::mpsc::Receiver<InstalledCheckedProtection>,
+    verified:std::sync::mpsc::SyncSender<VerifiedInstalledProtection>,
+    dispatcher:&mut NativeMultiOutputFlips<'_,C>,mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),String>{
+    use std::{sync::mpsc::RecvTimeoutError,time::{Duration,Instant}};
+    guard()?;
+    proof.try_send(frame).map_err(|_|"installed bridge abandoned protected proof".to_owned())?;
+    let deadline=Instant::now()+Duration::from_secs(3);
+    let response=loop {
+        guard()?;
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {return Err("installed protection review expired".into());}
+        match reviewed.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(response)=>break response,
+            Err(RecvTimeoutError::Timeout)=>{},
+            Err(RecvTimeoutError::Disconnected)=>return Err("installed protection review was revoked".into()),
+        }
+    };
+    guard()?;
+    if Instant::now()>=deadline {return Err("installed protection review arrived late".into());}
+    let receipt=response.verify_live(generation,lease,dispatcher)?;
+    guard()?;
+    verified.try_send(receipt)
+        .map_err(|_|"installed bridge abandoned protection verification".to_owned())
+}
+
+impl InstalledProtectionReply {
+    pub(crate) fn review_if_ready(
+        &self,lock:&SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<bool,&'static str>{
+        let Some(proof)=poll_installed_protection(&self.proof)? else {return Ok(false);};
+        if !lock.input_blocked() || !proof.intent.is_current(lock,presentation,seat_active) {
+            return Err("installed protection lost its pending session scope");
+        }
+        self.reviewed.try_send(InstalledCheckedProtection(proof))
+            .map_err(|_|"installed renderer abandoned protection review")?;
+        Ok(true)
+    }
+
+    pub(crate) fn take_verified_scope(
+        &self,lock:&SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<Option<VerifiedInstalledProtection>,&'static str>{
+        let Some(result)=poll_installed_protection(&self.verified)? else {return Ok(None);};
+        if !lock.input_blocked() || !result.intent.is_current(lock,presentation,seat_active) {
+            return Err("installed protection lost its session before publication");
+        }
+        // Keep the lock pending; this does not change phase or reopen input.
+        Ok(Some(result))
+    }
+}
+
+fn poll_installed_protection<T>(
+    channel:&std::sync::mpsc::Receiver<T>,
+)->Result<Option<T>,&'static str>{
+    use std::sync::mpsc::TryRecvError;
+    match channel.try_recv() {
+        Ok(value)=>Ok(Some(value)),
+        Err(TryRecvError::Empty)=>Ok(None),
+        Err(TryRecvError::Disconnected)=>Err("installed renderer disconnected during protection"),
+    }
+}
+
+impl InstalledCheckedProtection {
+    pub(crate) fn verify_live<C:drm::control::Device>(
+        self,generation:NonZeroU64,lease:PresentationToken,dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<VerifiedInstalledProtection,String>{
+        let proof=self.0;
+        if !proof.intent.matches_worker_lease(lease) || proof.receipts.is_empty()
+            || proof.receipts.iter().any(|receipt|receipt.generation!=generation.get()) {
+            return Err("installed protection belongs to a different frame or seat".into());
+        }
+        let (epoch,fronts)=dispatcher.checked_current_fronts()?;
+        if epoch!=proof.topology {
+            return Err("installed protection lost its display epoch".into());
+        }
+        check_current_protected_fronts(&proof.receipts,&fronts).map_err(str::to_owned)?;
+        Ok(VerifiedInstalledProtection{intent:proof.intent,topology:epoch,
+            outputs:fronts.into_iter().map(|(output,_,_)|output).collect()})
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReauthProgress {
     Idle,
@@ -1085,6 +1207,48 @@ mod tests {
         let current=frame.topology;
         frame.finish_against_fronts(current,fronts)?
             .verify_against_fronts(lock,seat,active,current,fronts)
+    }
+
+    #[test]
+    fn installed_protection_review_is_single_use_and_never_opens_input() {
+        let mut lock=SessionLock::default();
+        let mut seat=NativePresentationGuard::default();
+        seat.arm_initial(true).unwrap();
+        assert!(lock.request_lock());
+        let (worker,bridge)=InstalledProtectionRequest::exchange(
+            OrdinaryLockIntent::capture(&lock,&seat,true).unwrap());
+        assert!(!bridge.review_if_ready(&lock,&seat,true).unwrap());
+        let frame=filled_lock_frame(&lock,&seat);
+        let epoch=frame.topology;
+        let proof=frame.finish_against_fronts(epoch,&[(1,11,101),(2,12,102)]).unwrap();
+        worker.proof.try_send(proof).ok().unwrap();
+        assert!(bridge.review_if_ready(&lock,&seat,true).unwrap());
+        assert!(!bridge.review_if_ready(&lock,&seat,true).unwrap());
+        assert!(worker.reviewed.try_recv().is_ok());
+        assert!(worker.reviewed.try_recv().is_err());
+        assert!(bridge.take_verified_scope(&lock,&seat,true).unwrap().is_none());
+        drop(worker);
+        assert!(bridge.take_verified_scope(&lock,&seat,true).is_err());
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        assert!(lock.input_blocked());
+    }
+
+    #[test]
+    fn installed_protection_review_rejects_an_obsolete_lock_revision() {
+        let mut lock=SessionLock::default();
+        let mut seat=NativePresentationGuard::default();
+        seat.arm_initial(true).unwrap();
+        assert!(lock.request_lock());
+        let (worker,bridge)=InstalledProtectionRequest::exchange(
+            OrdinaryLockIntent::capture(&lock,&seat,true).unwrap());
+        let frame=filled_lock_frame(&lock,&seat);
+        let epoch=frame.topology;
+        let proof=frame.finish_against_fronts(epoch,&[(1,11,101),(2,12,102)]).unwrap();
+        worker.proof.try_send(proof).ok().unwrap();
+        lock.revoke_on_output_change();
+        assert!(bridge.review_if_ready(&lock,&seat,true).is_err());
+        assert!(worker.reviewed.try_recv().is_err());
+        assert!(lock.input_blocked());
     }
 
     #[test]
