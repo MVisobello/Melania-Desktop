@@ -118,6 +118,17 @@ impl NativeInputRegistry {
         Ok(())
     }
 
+    /// Look up the live registration created by trusted libinput enumeration.
+    pub(crate) fn keyboard_registration(&self,id:&str)->Option<DeviceRegistration> {
+        if !self.seat_active {return None;}
+        self.devices.get(id).filter(|entry|entry.caps.keyboard).map(|entry|entry.instance)
+    }
+
+    pub(crate) fn has_keyboard_registration(&self,instance:DeviceRegistration)->bool {
+        self.seat_active && self.devices.values().any(|entry|
+            entry.caps.keyboard && entry.instance==instance)
+    }
+
     /// The diagnostic may not infer a keyboard identity from an event.
     pub fn unique_qemu_prompt_keyboard(&self) -> Option<&str> {
         self.unique_qemu_prompt_registration().map(|(id,_)|id)

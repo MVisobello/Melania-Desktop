@@ -2451,6 +2451,41 @@ fn run_active_multi_shm(
                     .then_some(u32::from(route.connector))
             }).ok_or("retained panel lock worker has no primary fixture connector")?)
         } else {None};
+        type ProtectedDraw<'a>=dyn for<'p> FnMut(&mut Option<GlesRenderer>,RenderPass<'p>,
+            ScanoutProjection,framebuffer::Handle)->Result<(),String>+'a;
+        // Only this render-thread boundary may turn an isolated session's
+        // typed intent into opaque scanout evidence. It does not publish a
+        // lock, open the editor, or authorize restoring desktop pixels.
+        let paint_opaque_lock=|intent:crate::session_lock::OrdinaryLockIntent,
+            flips:&mut NativeMultiOutputFlips<'_,_>,renderer:&mut Option<GlesRenderer>,
+            draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
+            ->Result<(std::num::NonZeroU64,crate::session_lock::OrdinaryLockPresentation),Box<dyn Error>>{
+            guard()?;
+            let generation=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                .ok_or("live lock generation exhausted")?;
+            let mut frame=crate::session_lock::OrdinaryLockFrame::begin(intent,generation,flips)?;
+            if flips.render_projected_dirty_outputs(generation.get(),Duration::from_secs(3),|out,fb,_|{
+                guard()?;
+                draw(renderer,RenderPass::ProtectedOpaque,out,fb)?;
+                let connector=out.native_head().id;
+                let route=topology.active.iter().find(|route|u32::from(route.connector)==connector)
+                    .ok_or("protected frame has no active route")?;
+                frame.stage(connector,route.crtc.into(),fb.into())?;
+                guard()
+            })?!=topology.active.len() {
+                return Err("live lock failed to queue every active monitor".into());
+            }
+            while !flips.pending_generations().is_empty() {
+                guard()?;
+                flips.check_deadlines(Instant::now())?;
+                if !drm_readable(&card)? {continue;}
+                for receipt in flips.receive_ready()? {frame.record(receipt)?;}
+            }
+            guard()?;
+            let presentation=frame.finish(flips)?;
+            guard()?;
+            Ok((generation,presentation))
+        };
         loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
@@ -2499,30 +2534,8 @@ fn run_active_multi_shm(
                     if !lock_eligible || !intent.matches_worker_lease(mode_lane.0) {
                         return Err("live lock hold requires a confirmed desktop and its existing lease".into());
                     }
-                    guard()?;
-                    let generation=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
-                        .ok_or("live lock generation exhausted")?;
-                    let mut frame=crate::session_lock::OrdinaryLockFrame::begin(intent,generation,&mut flips)?;
-                    if flips.render_projected_dirty_outputs(generation.get(),Duration::from_secs(3),|out,fb,_|{
-                        guard()?;
-                        draw(&mut renderer,RenderPass::ProtectedOpaque,out,fb)?;
-                        let connector=out.native_head().id;
-                        let route=topology.active.iter().find(|route|u32::from(route.connector)==connector)
-                            .ok_or("protected frame has no active route")?;
-                        frame.stage(connector,route.crtc.into(),fb.into())?;
-                        guard()
-                    })?!=topology.active.len() {
-                        return Err("live lock failed to queue every active monitor".into());
-                    }
-                    while !flips.pending_generations().is_empty() {
-                        guard()?;
-                        flips.check_deadlines(Instant::now())?;
-                        if !drm_readable(&card)? {continue;}
-                        for receipt in flips.receive_ready()? {frame.record(receipt)?;}
-                    }
-                    guard()?;
-                    let presentation=frame.finish(&mut flips)?;
-                    guard()?;
+                    let (generation,presentation)=paint_opaque_lock(
+                        intent,&mut flips,&mut renderer,&mut draw,&mut guard)?;
                     proof.try_send(presentation)
                         .map_err(|_|"isolated bridge did not receive the protected presentation")?;
                     let review_deadline=Instant::now()+Duration::from_secs(3);
@@ -2573,11 +2586,9 @@ fn run_active_multi_shm(
                     // authentication or ordinary paint. Only a separate,
                     // typed authenticated restore request can end the hold.
                     println!("MELANIA_NATIVE_QEMU_LIVE_LOCK_HOLD_VERIFIED=true");
-                    type PromptDraw<'a>=dyn for<'p> FnMut(&mut Option<GlesRenderer>,RenderPass<'p>,
-                        ScanoutProjection,framebuffer::Handle)->Result<(),String>+'a;
                     let paint_prompt=|flips:&mut NativeMultiOutputFlips<'_,_>,renderer:&mut Option<GlesRenderer>,
                                       previous:&[(u32,u32,u32)],permit:crate::session_lock::QemuPromptPermit,
-                                      draw:&mut PromptDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
+                                      draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
                                       ->Result<Vec<(u32,u32,u32)>,Box<dyn Error>>{
                         if permit.lease!=mode_lane.0 || permit.topology!=protected_epoch.generation() {
                             return Err("protected prompt permit belongs to a different display scope".into());

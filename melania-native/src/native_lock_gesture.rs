@@ -116,6 +116,41 @@ impl NativeLockGesture {
     }
 }
 
+/// Installed-session input witness. This is deliberately separate from the
+/// diagnostic gesture instance and has no authentication or renderer authority.
+#[must_use]
+pub struct InstalledLockIntent(KeyboardScope);
+
+impl InstalledLockIntent {
+    /// Hot unplug, path reuse and a libseat generation change revoke intent.
+    pub fn is_current(&self, registry:&NativeInputRegistry)->bool {
+        self.0.seat_generation==registry.generation() &&
+            registry.has_keyboard_registration(self.0.registration)
+    }
+}
+
+/// A compositor-owned dispatcher may feed this only from registered libinput
+/// events of the checked installed seat, not from Wayland or desktop clients.
+#[derive(Default)]
+pub struct InstalledLockGesture(NativeLockGesture);
+
+impl InstalledLockGesture {
+    pub fn reset(&mut self) {self.0.reset();}
+
+    pub fn key(
+        &mut self, registry:&NativeInputRegistry, device:&str, evdev:Option<u32>,
+        pressed:bool, seat_count_for_key:u32, now_us:u64,
+    )->LockGestureAction {
+        let scope=registry.keyboard_registration(device).map(|registration|
+            KeyboardScope{seat_generation:registry.generation(),registration});
+        self.0.key(scope,evdev,pressed,seat_count_for_key,now_us)
+    }
+
+    pub fn take_request(&mut self, registry:&NativeInputRegistry)->Option<InstalledLockIntent> {
+        self.0.request.take().map(InstalledLockIntent).filter(|intent|intent.is_current(registry))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,4 +269,64 @@ mod tests {
         }
     }
 
+
+    fn ordinary_keyboard(r:&mut NativeInputRegistry,id:&str) {
+        r.device_added(id.into(),InputCapabilities{keyboard:true,pointer:false,touch:false}).unwrap();
+    }
+
+    fn installed_chord(g:&mut InstalledLockGesture,r:&NativeInputRegistry,ids:[&str;4]) {
+        for (id,(code,pressed,count,time)) in ids.into_iter().zip([
+            (125,true,1,1),(38,true,1,2),(38,false,0,3),(125,false,0,4),
+        ]) {
+            g.key(r,id,Some(code),pressed,count,time);
+        }
+    }
+
+    #[test]
+    fn installed_shortcut_uses_one_real_keyboard_even_with_two_present() {
+        let mut r=NativeInputRegistry::default();
+        r.set_seat_active(true);
+        ordinary_keyboard(&mut r,"builtin");
+        ordinary_keyboard(&mut r,"usb");
+        let mut g=InstalledLockGesture::default();
+        installed_chord(&mut g,&r,["usb";4]);
+        let intent=g.take_request(&r).unwrap();
+        assert!(intent.is_current(&r));
+        assert!(g.take_request(&r).is_none());
+        assert!(r.unique_qemu_prompt_keyboard().is_none());
+    }
+
+    #[test]
+    fn installed_shortcut_rejects_split_unregistered_and_pointer_events() {
+        let mut r=NativeInputRegistry::default();
+        r.set_seat_active(true);
+        ordinary_keyboard(&mut r,"a");
+        ordinary_keyboard(&mut r,"b");
+        r.device_added("mouse".into(),InputCapabilities{keyboard:false,pointer:true,touch:false}).unwrap();
+        for other in ["b","missing","mouse"] {
+            let mut g=InstalledLockGesture::default();
+            installed_chord(&mut g,&r,["a",other,"a","a"]);
+            assert!(g.take_request(&r).is_none());
+        }
+    }
+
+    #[test]
+    fn installed_intent_does_not_survive_keyboard_replug_or_seat_resume() {
+        let mut r=NativeInputRegistry::default();
+        r.set_seat_active(true);
+        ordinary_keyboard(&mut r,"usb");
+        let mut g=InstalledLockGesture::default();
+        installed_chord(&mut g,&r,["usb";4]);
+        let intent=g.take_request(&r).unwrap();
+        r.device_removed("usb");
+        ordinary_keyboard(&mut r,"usb");
+        assert!(!intent.is_current(&r));
+
+        g.reset();
+        installed_chord(&mut g,&r,["usb";4]);
+        r.set_seat_active(false);
+        r.set_seat_active(true);
+        ordinary_keyboard(&mut r,"usb");
+        assert!(g.take_request(&r).is_none());
+    }
 }
