@@ -137,7 +137,8 @@ impl Dispatch<wl_registry::WlRegistry,()> for Client {
                 "xdg_wm_base"=>state.wm=Some(registry.bind(name,version.min(3),qh,())),
                 "wl_shm"=>state.shm=Some(registry.bind(name,version.min(1),qh,())),
                 "wl_output"=>state.output=Some(registry.bind(name,version.min(3),qh,())),
-                "wl_seat" if matches!(std::env::var("MELANIA_QEMU_DIRECT_GPU_MOVE").as_deref(),Ok("STACK_QEMU_VM"|"RESIZE_QEMU_VM"|"LIVE_RESIZE_QEMU_VM")) =>
+                "wl_seat" if matches!(std::env::var("MELANIA_QEMU_DIRECT_GPU_MOVE").as_deref(),Ok("STACK_QEMU_VM"|"RESIZE_QEMU_VM"|"LIVE_RESIZE_QEMU_VM")) ||
+                    std::env::var("MELANIA_QEMU_PACKAGED_APP_CONTINUITY").as_deref()==Ok("YES_DISPOSABLE_QEMU") =>
                     state.gpu_seat=Some(registry.bind(name,version.min(5),qh,())),
                 "zwp_linux_dmabuf_v1" if
                     std::env::var("MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF")
@@ -807,7 +808,11 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     // This fixture binds the actual seat, not an in-process focus observer.
     let _gpu_keyboard=state.gpu_seat.as_ref().map(|seat|seat.get_keyboard(&qh,()));
-    let _gpu_pointer=state.gpu_seat.as_ref().map(|seat|seat.get_pointer(&qh,()));
+    let gpu_move_probe=matches!(std::env::var("MELANIA_QEMU_DIRECT_GPU_MOVE").as_deref(),
+        Ok("STACK_QEMU_VM"|"RESIZE_QEMU_VM"|"LIVE_RESIZE_QEMU_VM"));
+    let _gpu_pointer=if gpu_move_probe {
+        state.gpu_seat.as_ref().map(|seat|seat.get_pointer(&qh,()))
+    } else {None};
     if matches!(std::env::var("MELANIA_QEMU_DIRECT_GPU_MOVE").as_deref(),Ok("STACK_QEMU_VM"|"RESIZE_QEMU_VM"|"LIVE_RESIZE_QEMU_VM")) &&
         (_gpu_keyboard.is_none() || _gpu_pointer.is_none()) {
         return Err("GPU focus probe missing real seat devices".into());
@@ -819,7 +824,7 @@ fn main()->Result<(),Box<dyn Error>> {
     let xdg=wm.get_xdg_surface(&surface,&qh,());
     let toplevel=xdg.get_toplevel(&qh,());
     toplevel.set_title("Melania QEMU continuous real Wayland client".into());
-    if state.gpu_seat.is_some() {
+    if gpu_move_probe {
         state.gpu_move_target=Some((surface.clone(),toplevel.clone()));
         state.gpu_resize_target=Some(xdg.clone());
     }
@@ -1027,6 +1032,13 @@ fn main()->Result<(),Box<dyn Error>> {
     }
     let gpu_second=std::env::var("MELANIA_QEMU_CONTINUOUS_CLIENT_DOUBLE_GPU")
         .as_deref()==Ok("YES_QEMU_VM");
+    let installed_continuity=match std::env::var("MELANIA_QEMU_PACKAGED_APP_CONTINUITY").as_deref() {
+        Err(std::env::VarError::NotPresent)=>false,
+        Ok("YES_DISPOSABLE_QEMU") if total==12 && _gpu_keyboard.is_some() && !gpu_move_probe && !gpu_first &&
+            !gpu_second && !pause_for_gpu && vt_pause_after.is_none() &&
+            std::env::var_os("MELANIA_QEMU_CONTINUOUS_CLIENT_DMABUF").is_none()=>true,
+        _=>return Err("installed continuity requires the bounded twelve-frame keyboard and SHM witness".into()),
+    };
     for index in 1..=total {
         // Preserve 1..=total for normal sessions. The two-buffer QEMU
         // probe presents GPU frames 1 and 2 with independent actual KMS
@@ -1084,6 +1096,43 @@ fn main()->Result<(),Box<dyn Error>> {
         std::io::stdout().flush()?;
         buffer.destroy();
         pool.destroy();
+        if installed_continuity && index==6 {
+            // The driver must exercise lock or suspend and validate its
+            // protected frames before it injects a real F9 press/release.
+            // Neither this marker nor the keystroke authorizes resume.
+            // Keep the original process, connection, surface and XDG role.
+            state.gpu_keys.clear();
+            println!("MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true");
+            std::io::stdout().flush()?;
+            // The external runner sends F8 only while protected, and must
+            // independently verify both the protected and restored scanouts.
+            // A delivered F8 fails this witness even if F9 later succeeds.
+            const F8_EVDEV_KEY:u32=66;
+            const F9_EVDEV_KEY:u32=67;
+            let deadline=Instant::now()+Duration::from_secs(90);
+            let mut pressed=false;
+            'input: loop {
+                queue.roundtrip(&mut state)?;
+                if Instant::now()>=deadline {
+                    return Err("original packaged app never received a continuation key".into());
+                }
+                for (target,key,down) in state.gpu_keys.drain(..) {
+                    if key==F8_EVDEV_KEY {
+                        return Err("original packaged app received input while protected".into());
+                    }
+                    if key==F9_EVDEV_KEY {
+                        if target!=surface || down==pressed {
+                            return Err("unexpected continuation key or Wayland role".into());
+                        }
+                        if !down { break 'input; }
+                        pressed=true;
+                    }
+                }
+                thread::sleep(Duration::from_millis(12));
+            }
+            println!("MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true");
+            std::io::stdout().flush()?;
+        }
         if vt_pause_after==Some(index) {
             // Keep the SAME connection, wl_surface and xdg role across the
             // complete real kernel VT trip. Do not send a new client commit
