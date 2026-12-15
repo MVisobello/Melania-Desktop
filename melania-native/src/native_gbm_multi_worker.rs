@@ -2486,6 +2486,63 @@ fn run_active_multi_shm(
             guard()?;
             Ok((generation,presentation))
         };
+        // Shared protected scanout: adapt the prompt to a verified head
+        // without ever handing the drawing path a desktop scene.
+        let paint_protected_prompt=|flips:&mut NativeMultiOutputFlips<'_,_>,
+            renderer:&mut Option<GlesRenderer>,
+            protected_epoch:crate::native_output_dispatch::MultiOutputScanoutEpoch,
+            previous:&[(u32,u32,u32)],primary:u32,
+            plan:&dyn Fn(ScanoutProjection)->Option<crate::native_lock_prompt::PromptPaint>,
+            draw:&mut ProtectedDraw<'_>,guard:&mut dyn FnMut()->Result<(),String>|
+            ->Result<(std::num::NonZeroU64,Vec<crate::native_output_dispatch::MultiOutputFlipReceipt>,
+                Vec<(u32,u32,u32)>),Box<dyn Error>>{
+            guard()?;
+            let frame=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
+                .ok_or("protected prompt generation exhausted")?;
+            let generation=frame.get();
+            let (epoch,routes)=flips.prepare_protected_repaint()?;
+            if epoch!=protected_epoch || routes.len()!=previous.len() ||
+                !routes.iter().any(|(connector,_)|*connector==primary) ||
+                !routes.iter().all(|(connector,crtc)|previous.iter()
+                    .filter(|(old_connector,old_crtc,_)|old_connector==connector && old_crtc==crtc).count()==1)
+            {
+                return Err("protected prompt lost its exact original routes".into());
+            }
+            let mut proof=crate::native_protected_scanout::ProtectedScanoutSet::new(
+                generation,routes.iter().copied())?;
+            let mut painted_primary=false;
+            if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+                guard()?;
+                let head=out.native_head().id;
+                if head==primary {
+                    let prompt=plan(out).ok_or("protected prompt has no supported layout")?;
+                    draw(renderer,RenderPass::ProtectedPrompt(&prompt),out,fb)?;
+                    painted_primary=true;
+                } else {
+                    draw(renderer,RenderPass::ProtectedOpaque,out,fb)?;
+                }
+                let (_,crtc)=routes.iter().find(|(connector,_)|*connector==head)
+                    .ok_or("protected prompt frame lost output route")?;
+                proof.stage(head,*crtc,fb.into())?;
+                guard()
+            })?!=routes.len() || !painted_primary {
+                return Err("protected prompt did not submit every owned head".into());
+            }
+            while !flips.pending_generations().is_empty(){
+                guard()?;
+                flips.check_deadlines(Instant::now())?;
+                if !drm_readable(&card)? {continue;}
+                for receipt in flips.receive_ready()? {proof.record(receipt)?;}
+            }
+            let receipts=proof.finish()?;
+            let (epoch,fronts)=flips.checked_current_fronts()?;
+            if epoch!=protected_epoch || fronts.iter().any(|front|previous.contains(front)) {
+                return Err("protected prompt did not present fresh frames on all original heads".into());
+            }
+            crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
+            guard()?;
+            Ok((frame,receipts,fronts))
+        };
         loop {
             let eligible=prior.is_some() && scene.windows().len()==2 &&
                 scene.windows().iter().all(|role|role.visible);
@@ -2598,61 +2655,21 @@ fn run_active_multi_shm(
                             (c.interface()==connector::Interface::Virtual && c.interface_id()==1)
                                 .then_some(u32::from(route.connector))
                         }).ok_or("missing fixture primary connector")?;
-                        let prompt_generation=crate::native_presentation_guard::fresh_generation(&NEXT_LIVE_LOCK_FRAME)
-                            .ok_or("protected prompt generation exhausted")?;
-                        let generation=prompt_generation.get();
-                        let (epoch,routes)=flips.prepare_protected_repaint()?;
-                        if epoch!=protected_epoch || routes.len()!=2 {
-                            return Err("protected prompt requires both original routes".into());
-                        }
-                        let mut proof=crate::native_protected_scanout::ProtectedScanoutSet::new(generation,routes)?;
-                        let mut painted_primary=false;
-                        if flips.render_projected_dirty_outputs(generation,Duration::from_secs(3),|out,fb,_|{
+                        if previous.len()!=2 {return Err("diagnostic prompt requires both original routes".into());}
+                        let plan=|out:ScanoutProjection|{
                             use crate::native_lock_prompt::{PromptLanguage,PromptPaint,PromptState};
-                            guard()?;
                             let head=out.native_head();
-                            // Reuse ordinary blackout on the other output. The
-                            // diagnostic layout is pinned so the host can
-                            // independently verify scanout rather than trusting GLES.
-                            if head.id==primary {
-                                if (head.physical_width,head.physical_height,head.scale.numerator())!=(1280,800,120) {
-                                    return Err("fixture primary extent changed".into());
-                                }
-                                let size=(1280,800);
-                                let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
-                                let plan=PromptPaint::new(size,normal,1_000,PromptLanguage::Italian,
-                                    if permit.rejected {PromptState::Rejected} else {PromptState::Ready})
-                                    .ok_or("protected prompt has no supported upright layout")?;
-                                // The first black paint already registered both
-                                // ownership-safe rollback records. Do not expose
-                                // a scene to either path.
-                                draw(renderer,RenderPass::ProtectedPrompt(&plan),out,fb)?;
-                                painted_primary=true;
-                            } else {
-                                draw(renderer,RenderPass::ProtectedOpaque,out,fb)?;
+                            if (head.physical_width,head.physical_height,head.scale.numerator())!=(1280,800,120) {
+                                return None;
                             }
-                            let route=topology.active.iter().find(|r|u32::from(r.connector)==head.id)
-                                .ok_or("protected prompt frame lost output route")?;
-                            proof.stage(head.id,route.crtc.into(),fb.into())?;
-                            guard()
-                        })?!=2 || !painted_primary {
-                            return Err("protected prompt did not submit both owned heads".into());
-                        }
-                        while !flips.pending_generations().is_empty(){
-                            guard()?;
-                            flips.check_deadlines(Instant::now())?;
-                            if !drm_readable(&card)? {continue;}
-                            for receipt in flips.receive_ready()? {proof.record(receipt)?;}
-                        }
-                        let receipts=proof.finish()?;
-                        let (epoch,fronts)=flips.checked_current_fronts()?;
-                        if epoch!=protected_epoch || fronts.iter().any(|front|previous.contains(front)) {
-                            return Err("protected prompt did not present fresh frames on both original heads".into());
-                        }
-                        crate::native_protected_scanout::check_current_protected_fronts(&receipts,&fronts)?;
-                        guard()?;
+                            let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
+                            PromptPaint::new((1280,800),normal,1_000,PromptLanguage::Italian,
+                                if permit.rejected {PromptState::Rejected} else {PromptState::Ready})
+                        };
+                        let (prompt_generation,_receipts,fronts)=paint_protected_prompt(
+                            flips,renderer,protected_epoch,previous,primary,&plan,draw,guard)?;
                         prompt_presented.try_send(crate::session_lock::QemuPromptPresented{
-                            lease:mode_lane.0,topology:epoch,frame:prompt_generation,primary,rejected:permit.rejected,
+                            lease:mode_lane.0,topology:protected_epoch,frame:prompt_generation,primary,rejected:permit.rejected,
                             outputs:fronts.iter().map(|(connector,_,_)|*connector).collect(),
                         }).map_err(|_|"protected prompt bridge abandoned the display receipt")?;
                         if permit.rejected {
