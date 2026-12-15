@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check both heads of the private, disposable live-lock QEMU fixture."""
 import argparse
+import hashlib
 import json
 import re
 import socket
@@ -525,10 +526,40 @@ def run_ordinary_packaged_lock(args):
             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_SUSPENDED=true", flush=True)
             qmp_command(args.qmp, "system_wakeup", {})
             wait("S3_RETURNED")
-            primary, secondary = capture("woke-protected")
-            verify_graphical_primary(*primary)
-            if any(secondary[1]):
-                raise RuntimeError("installed S3 wake exposed secondary monitor pixels")
+            # A virtio output can briefly have no scanout when the kernel
+            # returns from deep sleep. Only the exact QEMU inactive images
+            # observed in this disposable fixture (or all-black) may wait.
+            # Unexpected pixels fail immediately; success still requires the
+            # genuine graphical prompt and an opaque secondary.
+            inactive = (
+                "70e2dba75da7a91682038f88ab1c50441de7601f77671174da2837254324d13b",
+                "1e91740fecb0a38bd757e9645d566ff3b26f6292c6f426724c86bda63d9add85",
+            )
+            resume_deadline = min(deadline, time.monotonic() + 15)
+            try:
+                while True:
+                    primary, secondary = capture("woke-protected")
+                    secondary_inactive = (hashlib.sha256(secondary[1]).hexdigest()
+                                          == inactive[1])
+                    if any(secondary[1]) and not secondary_inactive:
+                        raise RuntimeError("installed S3 wake exposed secondary monitor pixels")
+                    primary_pending = (not any(primary[1]) or
+                                       hashlib.sha256(primary[1]).hexdigest() == inactive[0])
+                    if not primary_pending:
+                        verify_graphical_primary(*primary)
+                        if not secondary_inactive:
+                            break
+                    if time.monotonic() >= resume_deadline:
+                        raise RuntimeError("no protected scanout returned after installed S3 wake")
+                    time.sleep(0.35)
+            except Exception:
+                # The guest is waiting for C, which must not be sent on a
+                # protection failure. An explicit abort lets it clean up.
+                try:
+                    phase.sendall(b"X")
+                except OSError:
+                    pass
+                raise
         phase.sendall(b"C")
         secret = read_installed_guest_credential(phase)
         try:
