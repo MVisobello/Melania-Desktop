@@ -56,7 +56,8 @@ preview_shell_deb="${MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB:-}"
 preview_outputs="${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}"
 if [[ "$login_load" == packaged-preview ]]; then
   preview_outputs="${preview_outputs:-1}"
-  [[ "$preview_outputs" =~ ^[12]$ && -n "$preview_shell_deb" && -z "$lock_support" ]] ||
+  [[ "$preview_outputs" =~ ^[12]$ && -n "$preview_shell_deb" &&
+     ( -z "$lock_support" || "$ordinary_lock" == YES_DISPOSABLE_QEMU ) ]] ||
     die 'Packaged preview requires its separate fixture shell archive'
   preview_shell_deb="$(realpath -e "$preview_shell_deb")"
   [[ -f "$preview_shell_deb" &&
@@ -253,7 +254,9 @@ fi
 cp payload/SHA256SUMS "$report/payload.sha256"
 printf '%s\n' "$image_hash" > "$report/cloud-image.sha256"
 iso_identity=()
-if [[ "$shell_startup" != no ]]; then iso_identity=(-uid 0 -gid 0); fi
+if [[ "$shell_startup" != no || "$ordinary_lock" == YES_DISPOSABLE_QEMU ]]; then
+  iso_identity=(-uid 0 -gid 0)
+fi
 genisoimage -quiet -R -J "${iso_identity[@]}" -V MELANIA_PKG -o payload.iso payload
 cat > meta-data <<'YAML'
 instance-id: melania-diagnostic-package-vm
