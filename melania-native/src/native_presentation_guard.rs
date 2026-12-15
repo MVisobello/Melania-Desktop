@@ -177,6 +177,17 @@ impl NativePresentationGuard {
         Ok(protected)
     }
 
+    /// Mint a renderer-only successor without reopening the revoked bridge.
+    /// The installed wake renderer additionally checks the fresh DRM route.
+    #[doc(hidden)]
+    pub fn installed_protected_successor(&self)->Result<Self,PresentationError> {
+        let mut protected=Self{
+            phase:self.phase,epoch:self.epoch,owner:self.owner,protected_only:true,
+        };
+        protected.arm_fresh_lease(true)?;
+        Ok(protected)
+    }
+
     /// Reacquisition for the disposable authenticated-wake presenter.
     /// The caller's live Wayland guard remains revoked.
     pub(crate) fn qemu_replay_successor(&self, verified:bool)->Result<Self,PresentationError> {
@@ -249,6 +260,23 @@ impl<K:Eq+std::hash::Hash> DmabufEpochs<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_wake_token_cannot_reopen_the_revoked_bridge() {
+        let mut bridge=NativePresentationGuard::default();
+        bridge.arm_initial(true).unwrap();
+        let stale=bridge.ticket(true).unwrap();
+        assert!(bridge.installed_protected_successor().is_err());
+        bridge.revoke();
+        let local=bridge.installed_protected_successor().unwrap();
+        let fresh=local.ticket(true).unwrap();
+        assert!(fresh.is_newer_than(stale));
+        assert!(fresh.normal_generation().is_none());
+        assert!(!local.accepts(stale,true));
+        assert!(!bridge.accepts(fresh,true));
+        assert!(bridge.permanently_revoked());
+    }
+
 
     fn topology_key()->QemuPreviewTopologyKey {
         QemuPreviewTopologyKey{catalog_revision:7,survivor:36,removed:43}

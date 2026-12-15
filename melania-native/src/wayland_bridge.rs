@@ -7798,6 +7798,12 @@ type VtRoute = (
 /// Borrow the registered FD without constructing a DrmDeviceFd wrapper,
 /// which can take/drop master. This route check never changes KMS state.
 fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
+    let route=read_seat_route(owner)?;
+    route.0.single_active()?;
+    Ok(route)
+}
+
+fn read_seat_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
     use std::os::fd::{AsFd,BorrowedFd};
     struct Readback<'a>(&'a OwnedFd);
     impl AsFd for Readback<'_> {
@@ -7808,7 +7814,6 @@ fn read_vt_route(owner:&OwnedSeatCard)->Result<VtRoute,Box<dyn Error>> {
     let fd=owner.live_fd()?;
     melania_native::native_drm_master::verify_drm_master(fd.as_fd())?;
     let route=melania_native::native_output_topology::inspect_stable_active_outputs_with_timings(&Readback(fd))?;
-    route.0.single_active()?;
     melania_native::native_drm_master::verify_drm_master(fd.as_fd())?;
     Ok(route)
 }
@@ -8298,6 +8303,44 @@ fn stage_installed_shm_backend<'a>(
                 Ok(Err(cleanup))=>Err(format!("{error}; installed renderer rollback: {cleanup}").into()),
                 Err(_)=>Err(format!("{error}; installed renderer rollback thread panicked").into()),
             }
+        },
+    }
+}
+
+/// A newly acquired worker with no client frame or PAM publication path.
+fn stage_installed_protected_wake(
+    owner:&OwnedSeatCard,path:&Path,epoch:PresentationToken,baseline:VtRoute,
+)->Result<(ContinuousKmsWorker,EmbeddedKmsJoin,usize),Box<dyn Error>> {
+    let presenter_fd=owner.duplicate_live_fd()?;
+    let identity_fd=owner.duplicate_live_fd()?;
+    let identity=owner.identity();
+    let path=path.to_owned();
+    let (sender,receiver)=UnixStream::pair()?;
+    let (_gpu_tx,gpu_rx)=std::sync::mpsc::sync_channel(1);
+    let (ready_tx,ready_rx)=std::sync::mpsc::sync_channel(1);
+    let (mode_tx,_mode_rx)=std::sync::mpsc::sync_channel(1);
+    let worker=ContinuousKmsWorker::spawn_direct(sender)?;
+    let presenter=std::thread::Builder::new().name("melania-installed-black-wake".into())
+        .spawn(move || {
+            let card=DrmDeviceFd::new(DeviceFd::from(presenter_fd));
+            let guard=||melania_native::native_drm_node_identity::verify_libseat_drm_primary_card(
+                &path,&identity_fd,Some(identity)).map(|_|());
+            melania_native::native_gbm_scanout::run_installed_protected_wake(
+                receiver,card,gpu_rx,ready_tx,(epoch,mode_tx),baseline,guard)
+                .map_err(EmbeddedKmsFailure::from_error)
+        })?;
+    match ready_rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(ready) if !ready.projections.is_empty()=>Ok((worker,presenter,ready.projections.len())),
+        failed=>{
+            drop(worker);
+            drop(ready_rx);
+            let detail=match presenter.join() {
+                Ok(Err(error))=>error.to_string(),
+                Ok(Ok(())) if failed.is_err()=>"protected wake readiness expired".to_owned(),
+                Ok(Ok(()))=>"protected wake had no output".to_owned(),
+                Err(_)=>"protected wake renderer panicked".to_owned(),
+            };
+            Err(detail.into())
         },
     }
 }
@@ -10396,6 +10439,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         Ok("YES_DISPOSABLE_QEMU") if multihead_shm && !xwayland_multihead=>true,
         _=>return Err("bound absolute input requires the isolated direct two-head SHM backend".into()),
     };
+    let mut installed_wake_baseline=None;
     let mut installed_shell_source=None;
     let mut multi_head_ready=None;
     let mut multi_mode_rx=None;
@@ -10490,6 +10534,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             return Err("isolated live renderer needs its own persistent dual-output worker".into());
         }
         let staged=if let Some(package)=package {
+            installed_wake_baseline=Some((owner.identity(),read_seat_route(owner)?));
             let epoch=state.native_presentation_guard.ticket(state.lifecycle.seat_active())
                 .ok_or("no current Wayland presentation epoch for installed worker")?;
             let (staged,ready,source,lock)=stage_installed_shm_backend(owner,card_path,&seat_name,epoch,package)?;
@@ -10682,12 +10727,16 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
     } else {None};
     let installed_sleep_prepare=std::rc::Rc::new(std::cell::RefCell::new(None));
     let mut installed_sleep_retired=false;
+    let installed_resume_notice=std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut installed_sleep_before=None;
+    let mut installed_wake_protected=false;
     // The packaged compositor uses the real logind authority independently
     // of the diagnostic S3 loop. While reacquisition is not implemented,
     // a sleep epoch retires the old renderer and cannot reopen input or PAM.
     let _installed_sleep_lifetime=if installed_renderer && !qemu_system_sleep {
         let (lifetime,source)=spawn_repeating_system_sleep_dispatch()?;
         let pending=installed_sleep_prepare.clone();
+        let resumed=installed_resume_notice.clone();
         let mut sleep_input_context=resume_input_context.clone();
         let mut armed=false;
         events.handle().insert_source(source,move |event,_,state|{
@@ -10721,10 +10770,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 Msg(SleepDispatch::Resumed(_))=>{
                     // Authority alone is not display readiness. Only a
                     // verified new presentation epoch may lift the fence.
+                    resumed.set(true);
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_RESUME_FENCED=true");
                 },
                 Msg(SleepDispatch::Failed(_))|Closed if armed=>{
                     armed=false;
+                    resumed.set(false);
                     state.native_presentation_guard.revoke();
                     state.lifecycle.on_session(SessionEvent::PauseSession);
                     state.render_scheduler.set_seat_active(false);
@@ -10956,6 +11007,7 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                 let mut owner=integrated_drm.take().ok_or("installed sleep lost its DRM device")?;
                 owner.verify_identity()?;
                 owner.release()?;
+                installed_sleep_before=preparation.notice().clock;
                 preparation.finish_quiescing().map_err(|error|error.to_string())?;
                 installed_sleep_retired=true;
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_DRM_RETIRED=true");
@@ -10964,7 +11016,38 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
         // Keep the Wayland server and original roles alive without polling
         // a stopped renderer or accepting commits for its old lease. Wake
         // cannot clear this gate until the new protected scanout exists.
-        if installed_sleep_retired {continue;}
+        if installed_sleep_retired {
+            if installed_resume_notice.get() && !installed_wake_protected && session.is_active() {
+                installed_resume_notice.set(false);
+                let before=installed_sleep_before.take().ok_or("missing installed sleep clock")?;
+                if before.proven_gap_ns(SleepClockSample::read()?).is_none() {
+                    return Err("logind reported resume without verified installed system sleep".into());
+                }
+                if state.gpu_watch.revoked() || integrated_thread.is_some() || integrated_drm.is_some() {
+                    return Err("installed wake lost its stable DRM identity or retained an old lease".into());
+                }
+                let (identity,baseline)=installed_wake_baseline.take()
+                    .ok_or("installed wake lacks an original console route")?;
+                let package=package.ok_or("installed wake lost package login authority")?;
+                package.check_renderer_seat(&seat_name)?;
+                let path=selected_kms_card.as_deref().ok_or("installed wake lacks a DRM path")?;
+                integrated_drm=Some(OwnedSeatCard::acquire(&mut session,path,Some(identity))?);
+                let owner=integrated_drm.as_ref().ok_or("installed wake DRM acquisition missing")?;
+                let protected=state.native_presentation_guard.installed_protected_successor()
+                    .map_err(|error|format!("could not mint installed protected wake epoch: {error:?}"))?;
+                let epoch=protected.ticket(true).ok_or("installed protected token missing")?;
+                let (worker,presenter,outputs)=stage_installed_protected_wake(owner,path,epoch,baseline)?;
+                integrated_thread=Some(presenter);
+                state.continuous_worker=Some(worker);
+                package.check_renderer_seat(&seat_name)?;
+                installed_wake_protected=true;
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_BLACK_SCANOUTS={outputs}");
+            }
+            if installed_wake_protected && integrated_thread.as_ref().is_none_or(|worker|worker.is_finished()) {
+                return Err("installed wake lost its protected renderer".into());
+            }
+            continue;
+        }
         if qemu_system_sleep {
             use calloop::channel::Event::{Closed,Msg};
             let mut queue=sleep_inbox.borrow_mut();

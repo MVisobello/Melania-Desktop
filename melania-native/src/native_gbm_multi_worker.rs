@@ -1663,10 +1663,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,ActiveScanoutProfile::DisposableQemu,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,ActiveScanoutProfile::DisposableQemu,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,None,None,ActiveScanoutProfile::DisposableQemu,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1783,7 +1783,31 @@ pub(crate) fn run_installed_shm_with_lock(
     }
     // No synthetic output bootstrap, privileged fixture lock channel,
     // disposable display previews or QEMU wake transactions.
-    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,installed_lock,
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,installed_lock,None,
+        ActiveScanoutProfile::InstalledSeat,seat_guard)
+}
+
+type InstalledWakeRoute=(
+    crate::native_output_topology::NativeOutputTopology,
+    Vec<crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>>,
+);
+
+/// Reacquire black-only scanouts. The Unix connection is a lifetime guard;
+/// it cannot carry a frame, a desktop restore or a credential.
+#[doc(hidden)]
+pub fn run_installed_protected_wake(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,expected:InstalledWakeRoute,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if mode_lane.0.normal_generation().is_some() ||
+        !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("installed protected wake requires an isolated protected epoch".into());
+    }
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,Some(expected),
         ActiveScanoutProfile::InstalledSeat,seat_guard)
 }
 
@@ -1839,6 +1863,7 @@ fn run_active_multi_shm(
     startup_clock:Option<Instant>,
     live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
     installed_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::InstalledRenderLock>>,
+    wake_route:Option<InstalledWakeRoute>,
     profile:ActiveScanoutProfile,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
@@ -1932,6 +1957,11 @@ fn run_active_multi_shm(
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     profile.check_route_count(topology.active.len())?;
+    if let Some((expected,expected_timings))=wake_route.as_ref() {
+        crate::native_output_topology::verify_unchanged_scanout_epoch(
+            expected,expected_timings,&topology,&timings)?;
+    }
+    let protected_wake=wake_route.is_some();
     let allocations=crate::native_output_probe_plan::plan_initial_page_flip_swapchains(
         &topology,&timings,|mode|crate::outputs::exact_mode_key(&mode),profile.max_buffer_bytes())?;
     let gbm=GbmDevice::new(card.clone())?;
@@ -2306,7 +2336,7 @@ fn run_active_multi_shm(
         };
         // Present and retire the initial background on both heads before
         // exposing any wl_output or accepting an ordinary client commit.
-        let mut black_fronts=if black_boot_probe {
+        let mut black_fronts=if black_boot_probe || protected_wake {
             let (epoch,routes)=flips.prepare_protected_repaint()?;
             Some((epoch,crate::native_protected_scanout::ProtectedScanoutSet::new(1,routes)?))
         } else {
@@ -2319,7 +2349,7 @@ fn run_active_multi_shm(
         let boot_generation=1;
         if flips.render_projected_dirty_outputs(boot_generation,Duration::from_secs(3),|out,fb,_|{
             guard()?;
-            let pass=if black_boot_probe {
+            let pass=if black_boot_probe || protected_wake {
                 if pre_sleep_source.borrow().is_some() || scene.windows().iter().any(|window|window.visible) {
                     return Err("isolated black boot must not access client pixels".into());
                 }
@@ -2374,12 +2404,16 @@ fn run_active_multi_shm(
             if current!=epoch {return Err("protected boot display epoch changed".into());}
             crate::native_protected_scanout::check_current_protected_fronts(&receipts,&live_fronts)?;
             guard()?;
+            if protected_wake {
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_BLACK_FRONTS={}",receipts.len());
+            } else {
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true");
             for receipt in receipts {
                 println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_ACK connector={} crtc={} fb={} generation={}",
                     u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
             }
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
+            }
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         if let Some(clock)=startup_clock {
@@ -2444,6 +2478,25 @@ fn run_active_multi_shm(
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
+        if protected_wake {
+            stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let mut stop=[0u8;1];
+            loop {
+                use std::io::Read;
+                guard()?;
+                let (epoch,fronts)=flips.checked_current_fronts()?;
+                if epoch!=current || fronts!=live_fronts {
+                    return Err("installed wake protected fronts changed during hold".into());
+                }
+                match stream.read(&mut stop) {
+                    Ok(0)=>return Ok(()),
+                    Ok(_)=>return Err("installed black-only wake received a frame".into()),
+                    Err(error) if matches!(error.kind(),io::ErrorKind::WouldBlock|
+                        io::ErrorKind::TimedOut|io::ErrorKind::Interrupted)=>{},
+                    Err(error)=>return Err(error.into()),
+                }
+            }
+        }
         // The unbound rotation buffer contributes no evidence to the live
         // KMS receipt. Keep the same fail-closed readback before the first
         // client frame, without putting its GPU waits on the boot deadline.
