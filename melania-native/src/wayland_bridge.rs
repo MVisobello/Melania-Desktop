@@ -4612,10 +4612,22 @@ impl CompositorHandler for BridgeState {
                     return;
                 }
                 if self.persistent_kms_mode && self.direct_gpu_sender.is_some() && !dma_buffer {
-                    // Separate VM-only opt-in. Do not silently downgrade
-                    // a required DMA-BUF proof or admit layer/popups here.
-                    if std::env::var("MELANIA_NATIVE_RETAINED_SHM_GPU").as_deref()!=Ok("YES_QEMU_VM") ||
-                        !self.native_gpu_root(surface) {
+                    // Authenticated installed previews use the typed renderer
+                    // profile, not a VM variable. Keep the existing root-role
+                    // filter; never route a layer, popup or unscaled transform
+                    // through the normal application SHM queue.
+                    let installed_root=self.installed_renderer_transport &&
+                        self.native_desktop_bootstrap_painted &&
+                        self.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) &&
+                        with_states(surface,|states|{
+                            let mut cached=states.cached_state.get::<SurfaceAttributes>();
+                            let attrs=cached.current();
+                            attrs.buffer_scale==1 && attrs.buffer_transform==wl_output::Transform::Normal
+                        });
+                    let vm_root=!self.installed_renderer_transport &&
+                        std::env::var("MELANIA_NATIVE_RETAINED_SHM_GPU").as_deref()==Ok("YES_QEMU_VM") &&
+                        self.native_gpu_root(surface);
+                    if !installed_root && !vm_root {
                         buffer.release();
                         return;
                     }
@@ -4678,6 +4690,13 @@ impl CompositorHandler for BridgeState {
                     } else {None};
                     let (role_w,role_h)=logical.unwrap_or((width,height));
                     if !self.persistent_gpu_resize_accepts(surface,role_w,role_h) {
+                        buffer.release();
+                        return;
+                    }
+                    // Reserve a role only for an accepted installed buffer.
+                    // Exhaustion must not poison the KMS worker or reuse
+                    // a slot whose prior frame is still being retired.
+                    if installed_root && self.known_window_surfaces.register(surface.clone()).is_err() {
                         buffer.release();
                         return;
                     }
@@ -9479,7 +9498,12 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
             std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE").as_deref()==Ok("YES_QEMU_VM") &&
             std::env::var("MELANIA_NATIVE_TWO_WINDOWS").as_deref()==Ok("YES_QEMU_VM"),
         pointer_buttons_held:BTreeSet::new(),
-        known_window_surfaces:if std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE")
+        known_window_surfaces:if installed_renderer {
+                // Slots 1 and 2 belong to the panel and desktop. Use the
+                // same bounded registry already supported by the renderer.
+                WindowSlots::with_capacity(melania_native::window_slots::MAX_DYNAMIC_SLOTS)
+                    .expect("bounded installed window registry")
+            } else if std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE")
             .as_deref()==Ok("YES_QEMU_VM") ||
             std::env::var("MELANIA_NATIVE_DIRECT_GPU_MULTIWINDOW").as_deref()==Ok("YES_QEMU_VM") ||
             std::env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref()==Ok("YES_DISPOSABLE_QEMU") {

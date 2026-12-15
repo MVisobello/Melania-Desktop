@@ -18,10 +18,20 @@ class NativeWindowLifetime(unittest.TestCase):
     def test_qemu_scene_uses_stable_bounded_window_ids(self):
         self.assertIn("pub mod window_slots;",LIB)
         self.assertIn("known_window_surfaces:WindowSlots<WlSurface>",BRIDGE)
-        # Dynamic QEMU scenes use sixteen slots; fixed probes retain two.
-        self.assertIn("known_window_surfaces:if std::env::var",BRIDGE)
-        self.assertIn("WindowSlots::with_capacity(16)",BRIDGE)
-        self.assertIn("} else {WindowSlots::default()}",BRIDGE)
+        # Installed and dynamic QEMU scenes use bounded expanded registries;
+        # fixed probes still use the default two slots.
+        installed, fixture = BRIDGE.split(
+            "known_window_surfaces:if installed_renderer {", 1
+        )[1].split('} else if std::env::var("MELANIA_NATIVE_DYNAMIC_SCENE")', 1)
+        self.assertIn("let installed_renderer=package.is_some();", BRIDGE)
+        self.assertIn(
+            "WindowSlots::with_capacity(melania_native::window_slots::MAX_DYNAMIC_SLOTS)",
+            installed,
+        )
+        self.assertIn("MAX_DYNAMIC_SLOTS:usize=16;", REGISTRY)
+        fixture = fixture.split("} else {WindowSlots::default()}", 1)
+        self.assertEqual(len(fixture), 2)
+        self.assertIn("WindowSlots::with_capacity(16)", fixture[0])
         self.assertIn("known_window_surfaces.register(surface.clone())",BRIDGE)
         self.assertIn("known_window_surfaces.get(key)?.clone()",BRIDGE)
         self.assertIn("const MAX_SLOTS:usize=2;",REGISTRY)
