@@ -71,6 +71,28 @@ socket="$(read_pid MELANIA_NATIVE_WAYLAND_SOCKET_READY)"
    "$(awk '$1=="PPid:" {print $2}' "/proc/$panel/status")" == "$child" &&
    "$(awk '$1=="PPid:" {print $2}' "/proc/$desktop/status")" == "$child" ]] ||
   fail packaged_shell_not_owned_by_installed_compositor
+if [[ "$expected_outputs" == 2 ]]; then
+  # The hash-checked disposable payload is a separate ordinary XDG client.
+  # Only the client gets the test opt-in; the compositor stays unchanged.
+  [[ -f "$payload/client" && "$(stat -c %a "$payload/client")" == 555 ]] ||
+    fail packaged_native_client_wrong_payload
+  printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
+  timeout --signal=TERM --kill-after=3s 30s \
+    env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
+    "$payload/client" > "$work/client.log" 2>&1 || fail packaged_native_app_failed
+  awk -F= '
+    /^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=[1-9][0-9]*$/ {
+      if ($2 != ++seen) bad=1
+    }
+    END {exit !(seen==12 && !bad)}
+  ' "$work/client.log" || fail packaged_native_app_missing_ordered_callbacks
+  [[ "$(readlink "/proc/$child/exe")" == "$holder" &&
+     "$(readlink "/proc/$panel/exe")" == "$shell_root/melania-panel" &&
+     "$(readlink "/proc/$desktop/exe")" == "$shell_root/melania-desktop-surface" ]] ||
+    fail packaged_runtime_retired_during_app
+  printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12' >> "$work/render.log"
+fi
 kill -TERM "$child"
 wait "$child" || fail packaged_preview_did_not_restore_console
 child=
@@ -86,10 +108,28 @@ awk -v heads="$expected_outputs" '
   }
   /^MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true / {panel=NR; panels++}
   /^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true / {desktop=NR; desktops++}
+  /^MELANIA_QEMU_DM_PACKAGED_APP_START=true$/ {app=NR; starts++}
+  /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=[1-9][0-9]* generation=[1-9][0-9]* connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
+    if (app && !appdone) {
+      split($2, seq, "=")
+      scanouts[seq[2]]=1
+    }
+  }
+  /^MELANIA_NATIVE_RETAINED_SHM_KMS_ACK=[1-9][0-9]*$/ {
+    if (app && !appdone) {
+      split($0, seq, "=")
+      if (!scanouts[seq[2]] || seq[2]+0<=last) invalid++
+      last=seq[2]+0
+      appframes++
+    }
+  }
+  /^MELANIA_QEMU_DM_PACKAGED_APP_CALLBACKS=12$/ {appdone=NR; finishes++}
   /^MELANIA_NATIVE_SEAT_DRM_FD_IDENTITY_VERIFIED_POST_ROLLBACK=true$/ {restore=NR}
   /^MELANIA_NATIVE_LIBSEAT_DRM_RELEASED=true$/ {released=NR}
   END {exit !(boots==1 && modes==heads && !duplicates && panels==1 && desktops==1 &&
-              boot && boot<panel && panel<desktop && desktop<restore && restore<released)}
+              boot && boot<panel && panel<desktop && desktop<restore && restore<released &&
+              (heads==1 || (starts==1 && finishes==1 && desktop<app && app<appdone &&
+               appdone<restore && appframes==12 && !invalid)))}
 ' "$work/render.log" || fail packaged_preview_missing_ordered_KMS_and_restore
 printf 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_OUTPUTS=%s\n' "$expected_outputs"
 printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_SESSION_PASS=true'
