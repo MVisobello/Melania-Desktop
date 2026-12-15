@@ -526,6 +526,7 @@ pub(crate) struct InstalledCheckedProtection(OrdinaryLockPresentation);
 pub(crate) struct VerifiedInstalledProtection {
     intent: OrdinaryLockIntent,
     topology: MultiOutputScanoutEpoch,
+    frame: NonZeroU64,
     outputs: Vec<u32>,
 }
 
@@ -621,8 +622,122 @@ impl InstalledCheckedProtection {
             return Err("installed protection lost its display epoch".into());
         }
         check_current_protected_fronts(&proof.receipts,&fronts).map_err(str::to_owned)?;
-        Ok(VerifiedInstalledProtection{intent:proof.intent,topology:epoch,
+        Ok(VerifiedInstalledProtection{intent:proof.intent,topology:epoch,frame:generation,
             outputs:fronts.into_iter().map(|(output,_,_)|output).collect()})
+    }
+}
+
+/// The password editor cannot use the initial opaque hold as proof that
+/// its UI is visible. The renderer must submit a newer protected frame
+/// containing the compositor-owned prompt on one active output and opaque
+/// protection on all others. This capability never starts PAM itself.
+pub(crate) struct InstalledPromptCoverage {
+    hold: VerifiedInstalledProtection,
+    frame: NonZeroU64,
+    primary: u32,
+}
+
+impl VerifiedInstalledProtection {
+    pub(crate) fn check_prompt<C:drm::control::Device>(
+        self, frame:NonZeroU64, primary:u32, receipts:&[MultiOutputFlipReceipt],
+        dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<InstalledPromptCoverage,String>{
+        let (topology,fronts)=dispatcher.checked_current_fronts()?;
+        self.check_prompt_fronts(frame,primary,receipts,topology,&fronts).map_err(str::to_owned)
+    }
+
+    fn check_prompt_fronts(
+        self,frame:NonZeroU64,primary:u32,receipts:&[MultiOutputFlipReceipt],
+        topology:MultiOutputScanoutEpoch,fronts:&[(u32,u32,u32)],
+    )->Result<InstalledPromptCoverage,&'static str>{
+        if self.topology!=topology || frame<=self.frame || !self.outputs.contains(&primary) ||
+            receipts.len()!=self.outputs.len() ||
+            receipts.iter().any(|receipt|receipt.generation!=frame.get()) ||
+            !self.outputs.iter().all(|output|receipts.iter()
+                .filter(|receipt|u32::from(receipt.connector)==*output).count()==1)
+        {
+            return Err("installed prompt did not repaint its exact protected output set");
+        }
+        check_current_protected_fronts(receipts,fronts)?;
+        Ok(InstalledPromptCoverage{hold:self,frame,primary})
+    }
+}
+
+impl InstalledPromptCoverage {
+    fn current_entry_scope(
+        &self,lock:&SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    )->Option<(SessionReauthScope,NonZeroU64,u32)>{
+        if !lock.input_blocked() || !self.hold.intent.is_current(lock,presentation,seat_active) {
+            return None;
+        }
+        let lease=self.hold.intent.lease;
+        let scope=SessionReauthScope{
+            lock:NonZeroU64::new(lock.revision().checked_add(1)?)?,
+            seat:lease.owner_generation(),
+            lease:lease.normal_generation()?,
+            topology:self.hold.topology.generation(),
+        };
+        // Provisional scope for the next exact revision. Returning it must
+        // not permit credentials until the separate editor is armed and the
+        // bridge transitions to Locked under this same live presentation.
+        Some((scope,self.frame,self.primary))
+    }
+}
+
+/// The compositor-owned editor accepts only events from the exact
+/// registered keyboard selected at protected prompt publication.
+pub(crate) struct InstalledPromptEditor {
+    scope: crate::native_wake_auth::prompt_entry::EntryScope,
+    lease: PresentationToken,
+    outputs: Vec<u32>,
+    device: String,
+    registration: crate::input_registry::DeviceRegistration,
+    keyboard: crate::native_prompt_keyboard::ProtectedKeyboard,
+}
+
+impl InstalledPromptCoverage {
+    /// The caller provides the current libinput clock and trusted session
+    /// keymap. Never feed an environment- or Wayland-client-chosen layout.
+    pub(crate) fn arm_editor(
+        self,lock:&mut SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,
+        device:&str,admitted_after_us:u64,session_layout:&str,
+    )->Option<InstalledPromptEditor>{
+        use crate::{native_prompt_keyboard::ProtectedKeyboard,native_wake_auth::prompt_entry::EntryScope};
+        if admitted_after_us==0 {return None;}
+        let registration=registry.keyboard_registration(device)?;
+        let (session,frame,_primary)=self.current_entry_scope(lock,presentation,registry.seat_active())?;
+        let scope=EntryScope{session,presented_frame:frame};
+        let keyboard=ProtectedKeyboard::new(scope,device.to_owned(),registry.generation(),
+            admitted_after_us,session_layout)?;
+        let editor=InstalledPromptEditor{scope,lease:self.hold.intent.lease,
+            outputs:self.hold.outputs,device:device.to_owned(),registration,keyboard};
+        // Advance only after both the presented prompt and the local editor
+        // are ready. The checked next revision is the editor's exact target.
+        lock.set(LockPhase::Locked);
+        Some(editor)
+    }
+}
+
+impl InstalledPromptEditor {
+    /// Return only whether verification was started, never password bytes.
+    /// No Wayland client, signal, or socket can invoke this route.
+    pub(crate) fn handle_key(
+        &mut self,reauth:&mut SessionReauth,lock:&SessionLock,presentation:&NativePresentationGuard,
+        registry:&crate::input_registry::NativeInputRegistry,key:crate::native_prompt_keyboard::PhysicalKey<'_>,
+    )->io::Result<bool>{
+        let current=(lock.current_auth_target(self.scope.session,&self.outputs) &&
+            presentation.accepts(self.lease,registry.seat_active())).then_some(self.scope);
+        let same=registry.keyboard_registration(&self.device)==Some(self.registration);
+        if !self.keyboard.reconcile(current,registry.generation(),same) {
+            reauth.revoke();
+            return Ok(false);
+        }
+        let Some(password)=self.keyboard.event(current,key) else {return Ok(false);};
+        // Use the ordinary live-session PAM service, not a wake result or
+        // diagnostic expected answer. Restore still requires its own proof.
+        reauth.submit(lock,self.scope.session,&self.outputs,password)?;
+        Ok(true)
     }
 }
 
@@ -1248,6 +1363,40 @@ mod tests {
         lock.revoke_on_output_change();
         assert!(bridge.review_if_ready(&lock,&seat,true).is_err());
         assert!(worker.reviewed.try_recv().is_err());
+        assert!(lock.input_blocked());
+    }
+
+    #[test]
+    fn installed_prompt_rejects_stale_incomplete_and_foreign_fronts() {
+        let mut lock=SessionLock::default();
+        let mut seat=NativePresentationGuard::default();
+        seat.arm_initial(true).unwrap();
+        assert!(lock.request_lock());
+        let topology=MultiOutputScanoutEpoch::allocate().unwrap();
+        let make_hold=||VerifiedInstalledProtection{
+            intent:OrdinaryLockIntent::capture(&lock,&seat,true).unwrap(),topology,
+            frame:NonZeroU64::MIN,outputs:vec![1,2],
+        };
+        let frame=NonZeroU64::new(2).unwrap();
+        let receipts=[(1,11,101),(2,12,102)].map(|(connector,crtc,fb)|MultiOutputFlipReceipt{
+            connector:drm::control::from_u32(connector).unwrap(),
+            crtc:drm::control::from_u32(crtc).unwrap(),
+            framebuffer:drm::control::from_u32(fb).unwrap(),generation:2,vblank:1,
+        });
+        let fronts=[(1,11,101),(2,12,102)];
+        for (frame,primary,receipts,observed) in [
+            (NonZeroU64::MIN,1,&receipts[..],&fronts[..]),
+            (frame,3,&receipts[..],&fronts[..]),
+            (frame,1,&receipts[..1],&fronts[..1]),
+            (frame,1,&receipts[..],&[(1,11,101),(2,12,109)][..]),
+        ] {
+            assert!(make_hold().check_prompt_fronts(frame,primary,receipts,topology,observed).is_err());
+        }
+        let proof=make_hold().check_prompt_fronts(frame,1,&receipts,topology,&fronts).unwrap();
+        assert!(proof.current_entry_scope(&lock,&seat,true).is_some());
+        assert_eq!(lock.phase(),LockPhase::LockRequested);
+        seat.revoke();
+        assert!(proof.current_entry_scope(&lock,&seat,false).is_none());
         assert!(lock.input_blocked());
     }
 
