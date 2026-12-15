@@ -57,9 +57,6 @@ record_drm_inventory before > "$work/render.log"
 # deliberately no fixture variable, fake HOME, or redirected console input.
 env -i PATH=/usr/bin:/bin TERM="${TERM:-linux}"   HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME"   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_ID="$XDG_SESSION_ID"   LIBSEAT_BACKEND=logind "$holder" --packaged-session >> "$work/render.log" 2>&1 &
 child=$!
-if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
-  printf '%s\n' "$child" > "$work/ordinary-lock-pid"
-fi
 end=$((SECONDS+45))
 while ((SECONDS < end)); do
   if grep -Fq 'MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true' "$work/render.log"; then break; fi
@@ -85,6 +82,12 @@ socket="$(read_pid MELANIA_NATIVE_WAYLAND_SOCKET_READY)"
    "$(awk '$1=="PPid:" {print $2}' "/proc/$panel/status")" == "$child" &&
    "$(awk '$1=="PPid:" {print $2}' "/proc/$desktop/status")" == "$child" ]] ||
   fail packaged_shell_not_owned_by_installed_compositor
+if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
+  # The root observer checks /proc/exe. Publish only after exec and the
+  # installed shell process checks above, never while env is still running.
+  printf '%s\n' "$child" > "$work/.ordinary-lock-pid"
+  mv -T -- "$work/.ordinary-lock-pid" "$work/ordinary-lock-pid"
+fi
 if [[ "$expected_outputs" == 2 ]]; then
   # The hash-checked disposable payload is a separate ordinary XDG client.
   # Only the client gets the test opt-in; the compositor stays unchanged.

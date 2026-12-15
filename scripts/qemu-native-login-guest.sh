@@ -475,11 +475,11 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
     read -r pid < "$pending"
     [[ "$pid" =~ ^[1-9][0-9]*$ && "$cgroup" == */"$old_scope" ]] || die ordinary_lock_invalid_scope
     ordinary_live() {
-      [[ "$(readlink "/proc/$pid/exe")" == /usr/lib/melania-native-diagnostic/melania-native &&
-        "$(stat -c %u "/proc/$pid")" == "$uid" &&
-        "$(cat "/proc/$pid/cgroup")" == "0::$cgroup" &&
-        "$(loginctl show-session "$old_id" -p Active --value)" == yes &&
-        "$(cat /sys/class/tty/tty0/active)" == tty1 ]]
+      [[ "$(readlink "/proc/$pid/exe")" == /usr/lib/melania-native-diagnostic/melania-native ]] || die ordinary_lock_lost_renderer
+      [[ "$(stat -c %u "/proc/$pid")" == "$uid" ]] || die ordinary_lock_wrong_uid
+      [[ "$(cat "/proc/$pid/cgroup")" == "0::$cgroup" ]] || die ordinary_lock_wrong_cgroup
+      [[ "$(loginctl show-session "$old_id" -p Active --value)" == yes ]] || die ordinary_lock_inactive_session
+      [[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]] || die ordinary_lock_wrong_vt
     }
     ordinary_wait() {
       local f=$1 marker=$2 budget=${3:-25}
