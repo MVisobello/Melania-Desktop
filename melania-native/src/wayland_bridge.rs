@@ -4612,10 +4612,22 @@ impl CompositorHandler for BridgeState {
                     return;
                 }
                 if self.persistent_kms_mode && self.direct_gpu_sender.is_some() && !dma_buffer {
-                    // Separate VM-only opt-in. Do not silently downgrade
-                    // a required DMA-BUF proof or admit layer/popups here.
-                    if std::env::var("MELANIA_NATIVE_RETAINED_SHM_GPU").as_deref()!=Ok("YES_QEMU_VM") ||
-                        !self.native_gpu_root(surface) {
+                    // Authenticated installed previews use the typed renderer
+                    // profile, not a VM variable. Keep the existing root-role
+                    // filter; never route a layer, popup or unscaled transform
+                    // through the normal application SHM queue.
+                    let installed_root=self.installed_renderer_transport &&
+                        self.native_desktop_bootstrap_painted &&
+                        self.xdg_shell.toplevel_surfaces().iter().any(|top|top.wl_surface()==surface) &&
+                        with_states(surface,|states|{
+                            let mut cached=states.cached_state.get::<SurfaceAttributes>();
+                            let attrs=cached.current();
+                            attrs.buffer_scale==1 && attrs.buffer_transform==wl_output::Transform::Normal
+                        });
+                    let vm_root=!self.installed_renderer_transport &&
+                        std::env::var("MELANIA_NATIVE_RETAINED_SHM_GPU").as_deref()==Ok("YES_QEMU_VM") &&
+                        self.native_gpu_root(surface);
+                    if !installed_root && !vm_root {
                         buffer.release();
                         return;
                     }
