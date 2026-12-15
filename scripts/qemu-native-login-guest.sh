@@ -72,8 +72,18 @@ if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == grap
     die graphical_lock_device_missing
   printf '%s\n' on > "$second/status"
 fi
+ordinary_lock=no
+if [[ -f "$payload/packaged-preview-lock" && ! -L "$payload/packaged-preview-lock" &&
+      "$(cat "$payload/packaged-preview-lock")" == ordinary-lock &&
+      "$(cat "$payload/login-workload")" == packaged-preview ]]; then
+  ordinary_lock=yes
+  phase_port=/dev/virtio-ports/org.melania.lock-hold
+  modprobe virtio_console
+  for _ in $(seq 1 50); do [[ -c "$phase_port" ]] && break; sleep .1; done
+  [[ -c "$phase_port" ]] || die ordinary_lock_phase_device_missing
+fi
 bytes=24
-[[ "$graphical" != yes ]] || bytes=12
+[[ "$graphical" != yes && "$ordinary_lock" != yes ]] || bytes=12
 secret="$(python3 -c 'from secrets import token_hex; from sys import argv; print(token_hex(int(argv[1])))' "$bytes")"
 printf '%s:%s\n' "$guest" "$secret" | chpasswd
 printf '%s\n' "$secret" > "$base/greeter/secret"
@@ -138,7 +148,7 @@ publish_root_observation() {
   mv -T -- "$base/.root-observation" "$base/$2"
 }
 
-if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$workload" == graphical-lock ]]; then
+if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$workload" == graphical-lock || "$ordinary_lock" == yes ]]; then
   # Pin the old ID from logind, not from a log controlled by the session UID.
   initial_deadline=$((SECONDS+60))
   while :; do
@@ -454,6 +464,55 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       fi
     fi
   fi
+  if [[ "$ordinary_lock" == yes ]]; then
+    cgroup="$(systemctl show "$old_scope" -p ControlGroup --value)" || die ordinary_lock_no_scope
+    log="$base/user/render.log"
+    pending="$base/user/ordinary-lock-pid"
+    until [[ -f "$pending" && ! -L "$pending" ]]; do
+      ((SECONDS < initial_deadline)) || die ordinary_lock_no_renderer
+      sleep .1
+    done
+    read -r pid < "$pending"
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$cgroup" == */"$old_scope" ]] || die ordinary_lock_invalid_scope
+    ordinary_live() {
+      [[ "$(readlink "/proc/$pid/exe")" == /usr/lib/melania-native-diagnostic/melania-native ]] || die ordinary_lock_lost_renderer
+      [[ "$(stat -c %u "/proc/$pid")" == "$uid" ]] || die ordinary_lock_wrong_uid
+      [[ "$(cat "/proc/$pid/cgroup")" == "0::$cgroup" ]] || die ordinary_lock_wrong_cgroup
+      [[ "$(loginctl show-session "$old_id" -p Active --value)" == yes ]] || die ordinary_lock_inactive_session
+      [[ "$(cat /sys/class/tty/tty0/active)" == tty1 ]] || die ordinary_lock_wrong_vt
+    }
+    ordinary_wait() {
+      local f=$1 marker=$2 budget=${3:-25}
+      local end=$((SECONDS+budget))
+      while ((SECONDS < end)); do
+        ordinary_live || die ordinary_lock_lost_scope
+        [[ ! -L "$f" ]] || die ordinary_lock_untrusted_log
+        if grep -Fqx "$marker" "$f" 2>/dev/null; then return; fi
+        sleep .1
+      done
+      die "ordinary_lock_missing_marker: $marker"
+    }
+    exec {phase}<>"$phase_port"
+    # This first stage includes GTK startup and six actual KMS frames under TCG.
+    # Keep the interactive phase budgets and required receipts unchanged.
+    ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true 80
+    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_READY=true
+    ordinary_wait "$base/user/client.log" MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F7=true
+    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_APP_FOCUSED=true
+    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true
+    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_PROMPT_READY=true
+    [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
+      die ordinary_lock_credential_phase_invalid
+    read -r credential < "$base/greeter/secret"
+    [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
+    printf '%s\n' "$credential" >&"$phase"
+    unset credential
+    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true
+    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_REJECTED_READY=true
+    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true
+    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_RESTORED_READY=true
+    exec {phase}>&-
+  fi
   retirement_deadline=$((SECONDS+25))
   while :; do
     (( SECONDS < retirement_deadline )) || die native_scope_did_not_retire
@@ -508,7 +567,7 @@ else
 fi
 grep -Fxq 'MELANIA_QEMU_DM_LABWC_CLIENT_AND_LOGOUT=true' "$base/user/labwc.log" ||
   die authenticated_fallback_not_observed
-awk -v refusal="$workload" -v prior="$native_id" '
+awk -v refusal="$workload" -v prior="$native_id" -v ordinary="$ordinary_lock" '
   /^GREETER_ACTIVE stage=native pid=/ {n=NR; ncount++}
   /^PAM_WRONG_PASSWORD_REJECTED=true$/ {bad=NR; bcount++}
   /^PAM_CORRECT_PASSWORD_ACCEPTED stage=native$/ {first=NR; fcount++}
@@ -518,7 +577,7 @@ awk -v refusal="$workload" -v prior="$native_id" '
   /^GREETER_ACTIVE stage=done pid=/ {d=NR; dcount++}
   END {exit !(ncount==1 && bcount==1 && fcount==1 && lcount==1 && scount==1 && dcount==1 &&
               n<bad && bad<first && first<l && l<second && second<d &&
-              ((refusal=="startup-refusal" || refusal=="runtime-incomplete" || refusal=="graphical-lock") ? (gcount==1 && l<gone && gone<second) : gcount==0))}
+              ((refusal=="startup-refusal" || refusal=="runtime-incomplete" || refusal=="graphical-lock" || ordinary=="yes") ? (gcount==1 && l<gone && gone<second) : gcount==0))}
 ' "$base/greeter/trace" || die invalid_display_manager_or_PAM_order
 for _ in $(seq 1 100); do
   loginctl list-sessions --no-legend > "$registry"

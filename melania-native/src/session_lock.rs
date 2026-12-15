@@ -571,6 +571,10 @@ pub struct InstalledSessionLockController {
 }
 
 impl InstalledSessionLockController {
+    pub fn policy_ready()->bool {
+        crate::native_wake_auth::installed_session_policy_ready()
+    }
+
     pub fn pair()->(Self,InstalledRendererLockEndpoint){
         let (sender,receiver)=std::sync::mpsc::sync_channel(1);
         (Self{sender,phase:InstalledBridgePhase::Idle,device:String::new(),
@@ -633,6 +637,7 @@ impl InstalledSessionLockController {
                     if let Some(coverage)=poll_installed_protection(&prompt)? {
                         let editor=coverage.arm_editor(lock,presentation,registry,&self.device,
                             monotonic_us,&self.layout).ok_or("installed lock editor lost its scope")?;
+                        println!("MELANIA_NATIVE_INSTALLED_LOCK_PROMPT_PRESENTED=true");
                         self.phase=Editing(editor,commands);
                         return Ok(false);
                     }
@@ -657,6 +662,7 @@ impl InstalledSessionLockController {
                 if let Some(proof)=poll_installed_protection(&receiver)? {
                     let editor=editor.rearm_after_denial(proof,lock,presentation,registry,
                         monotonic_us,&self.layout).ok_or("installed retry editor lost its scope")?;
+                    println!("MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true");
                     Editing(editor,commands)
                 } else {Rejected(editor,commands,receiver)}
             },

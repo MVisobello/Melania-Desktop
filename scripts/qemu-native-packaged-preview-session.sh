@@ -8,6 +8,17 @@ set -Eeuo pipefail
   fail no_authenticated_packaged_preview
 expected_outputs="$(cat "$payload/packaged-preview-outputs")"
 [[ "$expected_outputs" =~ ^[12]$ ]] || fail missing_packaged_preview_output_count
+continuity=no
+if [[ -e "$payload/packaged-preview-lock" ]]; then
+  [[ "$expected_outputs" == 2 &&
+     "$(stat -c '%u:%a:%F' "$payload/packaged-preview-lock")" == '0:444:regular file' &&
+     "$(cat "$payload/packaged-preview-lock")" == ordinary-lock ]] ||
+    fail untrusted_packaged_lock_witness
+  [[ "$(stat -c '%u:%a' /usr/libexec/melania/pam-verifier)" == 0:755 &&
+     "$(stat -c '%u:%a' /etc/pam.d/melania-native-lock)" == 0:644 ]] ||
+    fail packaged_lock_support_is_not_installed
+  continuity=YES_DISPOSABLE_QEMU
+fi
 holder=/usr/lib/melania-native-diagnostic/melania-native
 shell_root=/usr/lib/melania-desktop-preview/target/debug
 [[ "$(stat -c '%u:%a' "$holder")" == 0:755 &&
@@ -71,16 +82,38 @@ socket="$(read_pid MELANIA_NATIVE_WAYLAND_SOCKET_READY)"
    "$(awk '$1=="PPid:" {print $2}' "/proc/$panel/status")" == "$child" &&
    "$(awk '$1=="PPid:" {print $2}' "/proc/$desktop/status")" == "$child" ]] ||
   fail packaged_shell_not_owned_by_installed_compositor
+if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
+  # The root observer checks /proc/exe. Publish only after exec and the
+  # installed shell process checks above, never while env is still running.
+  printf '%s\n' "$child" > "$work/.ordinary-lock-pid"
+  mv -T -- "$work/.ordinary-lock-pid" "$work/ordinary-lock-pid"
+fi
 if [[ "$expected_outputs" == 2 ]]; then
   # The hash-checked disposable payload is a separate ordinary XDG client.
   # Only the client gets the test opt-in; the compositor stays unchanged.
   [[ -f "$payload/client" && "$(stat -c %a "$payload/client")" == 555 ]] ||
     fail packaged_native_client_wrong_payload
   printf '%s\n' 'MELANIA_QEMU_DM_PACKAGED_APP_START=true' >> "$work/render.log"
-  timeout --signal=TERM --kill-after=3s 30s \
+  client_fixture=()
+  client_budget=30s
+  if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
+    client_fixture=(MELANIA_QEMU_PACKAGED_APP_CONTINUITY=YES_DISPOSABLE_QEMU)
+    client_budget=125s
+  fi
+  timeout --signal=TERM --kill-after=3s "$client_budget" \
     env -i PATH=/usr/bin:/bin HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     WAYLAND_DISPLAY="$socket" MELANIA_QEMU_CONTINUOUS_CLIENT=YES_QEMU_VM \
-    "$payload/client" > "$work/client.log" 2>&1 || fail packaged_native_app_failed
+    "${client_fixture[@]}" "$payload/client" > "$work/client.log" 2>&1 ||
+    fail packaged_native_app_failed
+  if [[ "$continuity" == YES_DISPOSABLE_QEMU ]]; then
+    awk '
+      /^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=6$/ {six=NR}
+      /^MELANIA_QEMU_PACKAGED_APP_HELD_AFTER_6=true$/ {held=NR; holds++}
+      /^MELANIA_QEMU_PACKAGED_APP_ORIGINAL_ROLE_F9=true$/ {returned=NR; returns++}
+      /^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=7$/ {seven=NR}
+      END {exit !(holds==1 && returns==1 && six && six<held && held<returned && returned<seven)}
+    ' "$work/client.log" || fail packaged_original_role_did_not_continue
+  fi
   awk -F= '
     /^MELANIA_NATIVE_CONTINUOUS_CLIENT_ACKED=[1-9][0-9]*$/ {
       if ($2 != ++seen) bad=1
