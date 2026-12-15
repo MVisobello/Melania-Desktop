@@ -720,6 +720,38 @@ impl InstalledPromptCoverage {
 }
 
 impl InstalledPromptEditor {
+    /// The installed path trusts only the live ordinary PAM receipt.
+    /// A success creates a one-shot renderer request and keeps input
+    /// isolated; a denial requires a newly verified protected prompt.
+    pub(crate) fn poll_authentication(
+        &mut self,reauth:&mut SessionReauth,lock:&mut SessionLock,
+        presentation:&NativePresentationGuard,registry:&crate::input_registry::NativeInputRegistry,
+    )->Result<InstalledAuthProgress,&'static str>{
+        let current=(lock.current_auth_target(self.scope.session,&self.outputs) &&
+            presentation.accepts(self.lease,registry.seat_active())).then_some(self.scope);
+        let same=registry.keyboard_registration(&self.device)==Some(self.registration);
+        if !self.keyboard.reconcile(current,registry.generation(),same) {
+            reauth.revoke();
+            return Err("installed authentication lost the original protected input scope");
+        }
+        Ok(match reauth.poll(lock,self.scope.session,&self.outputs) {
+            ReauthProgress::Idle=>InstalledAuthProgress::Idle,
+            ReauthProgress::Verifying=>InstalledAuthProgress::Verifying,
+            ReauthProgress::Denied=>InstalledAuthProgress::Denied,
+            ReauthProgress::Restoring=>{
+                let intent=DesktopRestoreIntent::capture(lock,presentation,registry.seat_active())?;
+                let (proof,proof_rx)=std::sync::mpsc::sync_channel(1);
+                let (published,published_rx)=std::sync::mpsc::sync_channel(1);
+                InstalledAuthProgress::Restoring(
+                    InstalledDesktopRestoreRequest{
+                        intent,topology:self.scope.session.topology,proof,published:published_rx,
+                    },
+                    InstalledDesktopRestoreReply{proof:proof_rx,published},
+                )
+            }
+        })
+    }
+
     /// Return only whether verification was started, never password bytes.
     /// No Wayland client, signal, or socket can invoke this route.
     pub(crate) fn handle_key(
@@ -737,6 +769,54 @@ impl InstalledPromptEditor {
         // Use the ordinary live-session PAM service, not a wake result or
         // diagnostic expected answer. Restore still requires its own proof.
         reauth.submit(lock,self.scope.session,&self.outputs,password)?;
+        Ok(true)
+    }
+}
+
+pub(crate) enum InstalledAuthProgress {
+    Idle,
+    Verifying,
+    Denied,
+    Restoring(InstalledDesktopRestoreRequest,InstalledDesktopRestoreReply),
+}
+
+pub(crate) struct InstalledDesktopRestoreRequest {
+    intent:DesktopRestoreIntent,
+    topology:NonZeroU64,
+    pub(crate) proof:std::sync::mpsc::SyncSender<VerifiedDesktopRestore>,
+    pub(crate) published:std::sync::mpsc::Receiver<PublishedDesktopRestore>,
+}
+
+impl InstalledDesktopRestoreRequest {
+    // Must run on the original renderer and start from its current pinned
+    // display topology, not a fresh desktop after hotplug or seat recovery.
+    pub(crate) fn into_renderer_parts(
+        self,lease:PresentationToken,topology:MultiOutputScanoutEpoch,
+    )->Result<(DesktopRestoreIntent,std::sync::mpsc::SyncSender<VerifiedDesktopRestore>,
+        std::sync::mpsc::Receiver<PublishedDesktopRestore>),&'static str>{
+        if self.topology!=topology.generation() || self.intent.lease!=lease {
+            return Err("installed restore does not match the protected display");
+        }
+        Ok((self.intent,self.proof,self.published))
+    }
+}
+
+pub(crate) struct InstalledDesktopRestoreReply {
+    proof:std::sync::mpsc::Receiver<VerifiedDesktopRestore>,
+    published:std::sync::mpsc::SyncSender<PublishedDesktopRestore>,
+}
+
+impl InstalledDesktopRestoreReply {
+    pub(crate) fn publish_if_ready(
+        &self,lock:&mut SessionLock,presentation:&NativePresentationGuard,seat_active:bool,
+    )->Result<bool,&'static str>{
+        let Some(proof)=poll_installed_protection(&self.proof)? else {return Ok(false);};
+        let lease=proof.0.lease;
+        proof.publish(lock,presentation,seat_active)?;
+        if self.published.try_send(PublishedDesktopRestore(lease)).is_err(){
+            lock.revoke_on_output_change();
+            return Err("installed renderer lost restore publication");
+        }
         Ok(true)
     }
 }
@@ -1510,6 +1590,71 @@ mod tests {
             assert_eq!(settled.is_ok(),case==0);
             assert_eq!(lock.input_blocked(),case!=0);
             if case!=0 {assert!(!lock.confirm_unlocked());}
+        }
+    }
+
+    #[test]
+    fn installed_restore_request_requires_the_original_renderer_and_topology() {
+        let mut seat=NativePresentationGuard::default();
+        seat.arm_initial(true).unwrap();
+        let lease=seat.ticket(true).unwrap();
+        let mut foreign=NativePresentationGuard::default();
+        foreign.arm_initial(true).unwrap();
+        let epoch=MultiOutputScanoutEpoch::allocate().unwrap();
+        let other_epoch=MultiOutputScanoutEpoch::allocate().unwrap();
+        let mut lock=SessionLock::default();
+        assert!(lock.request_lock());
+        assert!(lock.confirm_outputs_covered(true,true));
+        assert!(lock.request_model_restore(&[1,2]));
+        for (worker,current,accepted) in [
+            (lease,epoch,true), (lease,other_epoch,false),
+            (foreign.ticket(true).unwrap(),epoch,false),
+        ] {
+            let (proof,_)=std::sync::mpsc::sync_channel(1);
+            let (_,published)=std::sync::mpsc::sync_channel(1);
+            let request=InstalledDesktopRestoreRequest{
+                intent:DesktopRestoreIntent::capture(&lock,&seat,true).unwrap(),
+                topology:epoch.generation(),proof,published,
+            };
+            assert_eq!(request.into_renderer_parts(worker,current).is_ok(),accepted);
+            assert!(lock.input_blocked());
+        }
+    }
+
+    #[test]
+    fn installed_restore_transport_fails_closed_on_disconnect_and_stale_revision() {
+        for case in 0..4 {
+            let mut seat=NativePresentationGuard::default();
+            seat.arm_initial(true).unwrap();
+            let lease=seat.ticket(true).unwrap();
+            let mut lock=SessionLock::default();
+            assert!(lock.request_lock());
+            assert!(lock.confirm_outputs_covered(true,true));
+            assert!(lock.request_model_restore(&[1,2]));
+            let (proof,proof_rx)=std::sync::mpsc::sync_channel(1);
+            let (published,published_rx)=std::sync::mpsc::sync_channel(1);
+            let mut published_rx=Some(published_rx);
+            let reply=InstalledDesktopRestoreReply{proof:proof_rx,published};
+            assert_eq!(reply.publish_if_ready(&mut lock,&seat,true),Ok(false));
+            // Exercise the receiving end only. Kernel readback is verified
+            // separately before constructing the proof in the renderer.
+            if case!=1 {
+                proof.try_send(VerifiedDesktopRestore(
+                    DesktopRestoreIntent::capture(&lock,&seat,true).unwrap(),
+                )).ok().unwrap();
+            }
+            drop(proof);
+            if case==2 {lock.revoke_on_output_change();}
+            if case==3 {drop(published_rx.take());}
+            let result=reply.publish_if_ready(&mut lock,&seat,true);
+            assert_eq!(result==Ok(true),case==0);
+            assert_eq!(lock.input_blocked(),case!=0);
+            if case==0 {
+                let PublishedDesktopRestore(actual)=published_rx.unwrap().try_recv().ok().unwrap();
+                assert!(actual==lease);
+            } else {
+                assert!(result.is_err());
+            }
         }
     }
 
