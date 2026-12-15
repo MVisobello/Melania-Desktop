@@ -56,7 +56,18 @@ class NativeOutputStage27(unittest.TestCase):
     def test_real_direct_shm_client_sees_the_exact_kernel_refresh(self):
         full=(ROOT / "melania-native/src/bin/qemu-continuous-two-windows.rs").read_text()
         focused=(ROOT / "scripts/run-qemu-direct-gpu-focused.sh").read_text()
-        self.assertIn("exact_mode_key(&timing.mode)", SERVER)
+        topology=(ROOT / "melania-native/src/native_output_topology.rs").read_text()
+        # The observed CRTC timing is converted by the shared validation
+        # helper and its exact result is used for the advertised mode.
+        self.assertIn("let key=key(original.mode)",topology)
+        self.assertIn("ObservedStartupOutput{route,original,key}",topology)
+        direct=SERVER.split("if !multihead_shm && (prepared_vt_enabled || direct_shm_only)",1)[1]
+        direct=direct.split("MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING",1)[0]
+        self.assertIn("let route=read_vt_route(owner)?;",direct)
+        self.assertIn("observe_startup_outputs(",direct)
+        self.assertIn("&route.0,&route.1,|mode|melania_native::outputs::exact_mode_key(&mode)",direct)
+        self.assertIn("let [head]=observed.as_slice()",direct)
+        self.assertIn("let (active,timing,key)=(head.route,head.original,head.key)",direct)
         self.assertIn("refresh:i32::try_from(key.refresh_millihz)?", SERVER)
         self.assertLess(SERVER.index("MELANIA_NATIVE_WL_OUTPUT_KMS_TIMING"),
                         SERVER.index("state.output.create_global::<BridgeState>"))

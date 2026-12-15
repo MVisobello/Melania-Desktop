@@ -41,6 +41,9 @@ cleanup() {
   for name in greeter/trace user/native.log user/render.log user/client.log user/panel.log user/labwc.log user/labwc-server.log; do
     if [[ -f "$base/$name" && ! -L "$base/$name" ]]; then cat "$base/$name"; fi
   done
+  if [[ "${preview_shell_owned:-0}" == 1 ]]; then
+    dpkg --purge melania-packaged-preview-fixture >/dev/null 2>&1 || true
+  fi
   if [[ "$made_user" == 1 ]]; then userdel -r "$guest" >/dev/null 2>&1 || true; fi
   if [[ "$made_greeter" == 1 ]]; then userdel "$greeter" >/dev/null 2>&1 || true; fi
   rm -f -- "$registry"
@@ -108,6 +111,18 @@ if [[ -f "$payload/login-workload" ]]; then
       [[ -f "$payload/login-runtime-witness.py" && ! -e "$payload/login-measure.py" &&
          ! -e "$payload/previous.deb" ]] || die runtime_incomplete_requires_single_package_and_witness
       workload=runtime-incomplete ;;
+    packaged-preview)
+      [[ "$graphical" == no && ! -e "$payload/previous.deb" &&
+         -f "$payload/login-packaged-preview-session.sh" && -f "$payload/packaged-preview-shell.deb" &&
+         "$(dpkg-deb -f "$payload/packaged-preview-shell.deb" Package)" == melania-packaged-preview-fixture &&
+         "$(dpkg-deb -f "$payload/packaged-preview-shell.deb" Architecture)" == amd64 ]] ||
+        die invalid_packaged_preview_workload
+      if dpkg-query -W melania-packaged-preview-fixture >/dev/null 2>&1; then
+        die packaged_preview_fixture_already_installed
+      fi
+      preview_shell_owned=1
+      dpkg -i "$payload/packaged-preview-shell.deb" || die packaged_preview_fixture_install_failed
+      workload=packaged-preview ;;
     graphical-lock)
       [[ "$graphical" == yes && ! -e "$payload/previous.deb" ]] ||
         die invalid_graphical_lock_workload
@@ -519,6 +534,13 @@ if [[ "$workload" == startup-refusal ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_STARTUP_REFUSAL_THEN_LABWC_PASS=true'
 elif [[ "$workload" == runtime-incomplete ]]; then
   printf '%s\n' 'MELANIA_QEMU_DM_RUNTIME_INCOMPLETE_THEN_LABWC_PASS=true'
+elif [[ "$workload" == packaged-preview ]]; then
+  [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_SESSION_PASS=true' "$base/user/native.log")" == 1 ]] ||
+    die installed_packaged_preview_retirement_unverified
+  dpkg --purge melania-packaged-preview-fixture || die packaged_preview_fixture_purge_failed
+  preview_shell_owned=0
+  printf '%s\n' 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_THEN_LABWC_PASS=true'
+  printf '%s\n' 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true'
 elif [[ "$workload" == graphical-lock ]]; then
   [[ "$native_id" == "$old_id" && "$(cat "$second/enabled")" == disabled ]] ||
     die installed_graphical_retirement_unverified

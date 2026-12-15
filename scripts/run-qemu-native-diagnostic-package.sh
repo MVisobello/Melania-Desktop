@@ -11,7 +11,7 @@ case "$login_mode" in
 esac
 login_load="${MELANIA_QEMU_INSTALLED_NATIVE_LOGIN_LOAD:-finite}"
 case "$login_mode:$login_load" in
-  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete|YES_DISPOSABLE_QEMU:graphical-lock) ;;
+  *:finite|YES_DISPOSABLE_QEMU:persistent|YES_DISPOSABLE_QEMU:startup-refusal|YES_DISPOSABLE_QEMU:runtime-incomplete|YES_DISPOSABLE_QEMU:graphical-lock|YES_DISPOSABLE_QEMU:packaged-preview) ;;
   *) die 'Nondefault login workload requires the disposable display-manager probe' ;;
 esac
 previous="${MELANIA_QEMU_INSTALLED_NATIVE_PREVIOUS:-}"
@@ -42,6 +42,20 @@ elif [[ "$login_load" == graphical-lock ]]; then
 fi
 [[ $# == 7 ]] || die "Usage: $0 PACKAGE.deb CLIENT CLOUD.qcow2 CLOUD_SHA256 SOURCE_SHA DEB_VERSION REPORT_DIR"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+preview_shell_deb="${MELANIA_QEMU_PACKAGED_PREVIEW_SHELL_DEB:-}"
+preview_outputs="${MELANIA_QEMU_PACKAGED_PREVIEW_OUTPUTS:-}"
+if [[ "$login_load" == packaged-preview ]]; then
+  preview_outputs="${preview_outputs:-1}"
+  [[ "$preview_outputs" =~ ^[12]$ && -n "$preview_shell_deb" && -z "$lock_support" ]] ||
+    die 'Packaged preview requires its separate fixture shell archive'
+  preview_shell_deb="$(realpath -e "$preview_shell_deb")"
+  [[ -f "$preview_shell_deb" &&
+     "$(dpkg-deb -f "$preview_shell_deb" Package)" == melania-packaged-preview-fixture &&
+     "$(dpkg-deb -f "$preview_shell_deb" Architecture)" == amd64 ]] ||
+    die 'Packaged preview shell archive identity mismatch'
+elif [[ -n "$preview_shell_deb" || -n "$preview_outputs" ]]; then
+  die 'Packaged preview shell archive is isolated to its own workload'
+fi
 deb="$(realpath -e "$1")"
 client="$(realpath -e "$2")"
 image="$(realpath -e "$3")"
@@ -131,7 +145,11 @@ report="$(realpath -e "$7")"
 [[ ! -e "$report/serial.log" ]] || die 'Use a fresh report directory'
 work="$(mktemp -d)"
 observer=
-trap 'if [[ -n "$observer" ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
+display_bus_pid=
+display_observer=
+trap 'for pid in "$observer" "$display_observer" "$display_bus_pid"; do
+  if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+done; rm -rf "$work"' EXIT
 cd "$work"
 qemu-img create -q -f qcow2 -F qcow2 -b "$image" overlay.qcow2
 qemu-img resize -q overlay.qcow2 +4G
@@ -179,6 +197,12 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
     printf '%s\n' runtime-incomplete > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-runtime-retirement.py" payload/login-runtime-witness.py
     files+=(login-workload login-runtime-witness.py)
+  elif [[ "$login_load" == packaged-preview ]]; then
+    printf '%s\n' packaged-preview > payload/login-workload
+    install -m 0444 "$root/scripts/qemu-native-packaged-preview-session.sh" payload/login-packaged-preview-session.sh
+    install -m 0444 "$preview_shell_deb" payload/packaged-preview-shell.deb
+    printf '%s\n' "$preview_outputs" > payload/packaged-preview-outputs
+    files+=(login-workload login-packaged-preview-session.sh packaged-preview-shell.deb packaged-preview-outputs)
   elif [[ "$login_load" == graphical-lock ]]; then
     printf '%s\n' graphical-lock > payload/login-workload
     install -m 0444 "$root/scripts/qemu-native-installed-lock-session.sh" payload/login-lock-session.sh
@@ -250,6 +274,27 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU &&
     --receipt "MELANIA_QEMU_INSTALLED_NATIVE_ARCHIVE_VERIFIED=$source_sha $deb_version" --)
 fi
 display=(-vga virtio)
+display_backend=none
+if [[ "$preview_outputs" == 2 ]]; then
+  # max_outputs exposes a DRM connector, but it does not connect a monitor.
+  # Attach only through this disposable VM's host display backend.
+  display=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
+  install -d -m 0700 "$work/display-bus"
+  display_socket="$work/display-bus/control"
+  dbus-daemon --session --nofork --address="unix:path=$display_socket" > "$report/display-bus.log" 2>&1 &
+  display_bus_pid=$!
+  for ((attempt=0;attempt<50;attempt++)); do
+    [[ -S "$display_socket" ]] && break
+    kill -0 "$display_bus_pid" 2>/dev/null || break
+    sleep .1
+  done
+  [[ -S "$display_socket" ]] || die 'Private display bus did not start'
+  display_backend="dbus,addr=unix:path=$display_socket"
+  MELANIA_QEMU_VIRTUAL_EDID_HOST=YES_DISPOSABLE_QEMU \
+    python3 "$root/scripts/qemu-native-dual-edid-host.py" --private-socket "$display_socket" \
+      --serial "$report/serial.log" --before 60 --connect-for-boot > "$report/second-display-host.log" 2>&1 &
+  display_observer=$!
+fi
 lock_device=()
 if [[ "$login_load" == graphical-lock ]]; then
   display=(-vga none -device virtio-vga,id=melania-display,max_outputs=2)
@@ -294,7 +339,7 @@ if [[ "$login_load" == graphical-lock ]]; then
 fi
 "${watchdog[@]}" qemu-system-x86_64 \
   -nodefaults -machine q35,accel=tcg -cpu max -smp 2 -m 3072 \
-  -display none "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
+  -display "$display_backend" "${display[@]}" "${lock_device[@]}" -serial "file:$report/serial.log" -monitor none -no-reboot \
   -device qemu-xhci,id=melania-usb -device usb-kbd,bus=melania-usb.0 \
   -device usb-tablet,bus=melania-usb.0 -device virtio-scsi-pci,id=scsi \
   -drive if=none,file=overlay.qcow2,id=rootdisk,format=qcow2 -device scsi-hd,drive=rootdisk \
@@ -304,6 +349,12 @@ fi
 [[ -s "$report/serial.log" ]] || die 'Guest produced no serial evidence'
 sed 's/\r$//' "$report/serial.log" > "$report/serial.normalized.log"
 ((status==0)) || die "QEMU failed with status $status; inspect serial evidence"
+if [[ -n "$display_observer" ]]; then
+  wait "$display_observer" || die 'Host did not connect the second virtual monitor'
+  display_observer=
+  [[ "$(grep -Fxc 'MELANIA_QEMU_PACKAGED_SECOND_DISPLAY_HOST_CONNECTED=true' "$report/second-display-host.log")" == 1 ]] ||
+    die 'Missing bounded host connection receipt for the second virtual monitor'
+fi
 if [[ -n "$observer" ]]; then
   if [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]]; then
     grep -Fqx 'MELANIA_QEMU_DM_NATIVE_SHELL_STARTUP_SESSION_PASS=true' "$report/serial.normalized.log" ||
@@ -397,6 +448,10 @@ if [[ "$login_mode" == YES_DISPOSABLE_QEMU ]]; then
   else
     [[ "$(grep -Fxc 'MELANIA_QEMU_DM_AUTHENTICATED_NATIVE_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
       die 'No authenticated native and Labwc sequence observed'
+  fi
+  if [[ "$login_load" == packaged-preview ]]; then
+    [[ "$(grep -Fxc 'MELANIA_QEMU_DM_NATIVE_PACKAGED_PREVIEW_THEN_LABWC_PASS=true' "$normalized")" == 1 ]] ||
+      die 'Missing verified packaged preview and fresh Labwc lifecycle'
   fi
   if [[ "$login_load" == graphical-lock ]]; then
     if [[ "$shell_startup" == YES_DISPOSABLE_QEMU ]]; then

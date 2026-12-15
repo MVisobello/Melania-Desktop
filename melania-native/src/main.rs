@@ -24,6 +24,9 @@ mod native_client_frame;
 #[path="bin/qemu-rust-kms-continuous.rs"]
 mod qemu_continuous_receiver;
 
+mod installed_launch_console;
+mod installed_shell_paths;
+
 const BLOCKED: i32 = 78;
 fn blocked(why:&str)->! {
     eprintln!("NATIVE_STAGE1_BLOCKED: {why}");
@@ -1450,14 +1453,21 @@ fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
     // diagnostics and normal launch refusal as separate entry points.
     let login=std::sync::Arc::new(read_native_login()
         .ok_or("no authenticated active local login for the installed compositor PID")?);
-    let check=move |seat:&str|->Result<(),Box<dyn std::error::Error>> {
+    let check_console=|acquired_seat:Option<&str>|->Result<(),Box<dyn std::error::Error>> {
         let identity=login.identity();
-        let tty=format!("tty{}",identity.vt());
+        let tty=installed_launch_console::checked_tty(identity.vt())?;
+        // Keep the disposable fixture's stricter inherited-console check.
         let fd=std::fs::read_link("/proc/self/fd/0")?;
-        if identity.seat()!=seat || fd!=Path::new("/dev").join(&tty) ||
-            std::fs::read_to_string("/sys/class/tty/tty0/active")?.trim()!=tty {
-            return Err("installed compositor login does not own this seat and active VT".into());
+        if fd!=Path::new("/dev").join(&tty) {
+            return Err("installed compositor login has no matching inherited VT".into());
         }
+        let active=std::fs::read_to_string("/sys/class/tty/tty0/active")?;
+        installed_launch_console::verify_active_console(identity.seat(),identity.vt(),acquired_seat,&active)?;
+        Ok(())
+    };
+    check_console(None)?;
+    let check=|seat:&str|->Result<(),Box<dyn std::error::Error>> {
+        check_console(Some(seat))?;
         let current=login.clone();
         let shell_start=matches!(env::var("MELANIA_NATIVE_QEMU_RETAINED_PANEL").as_deref(),
             Ok("INSTALLED_SHELL_STARTUP_DISPOSABLE_QEMU"|"INSTALLED_EMPTY_SHELL_LOCK_DISPOSABLE_QEMU"));
@@ -1468,9 +1478,43 @@ fn verified_installed_seat()->Result<(),Box<dyn std::error::Error>> {
             }
             Some(())
         })).ok_or("installed compositor login or required user bus changed before startup")?;
-        Ok(())
+        check_console(Some(seat))
     };
     wayland_bridge::run_for_installed_login(&check)
+}
+
+/// Exercise the real packaged profile in a disposable installed guest,
+/// without diagnostic compositor environment, magic console stdin or
+/// a synthetic UID. The stock executable has no such entry.
+#[cfg(feature="installed-session-preview")]
+fn run_installed_session_preview()->Result<(),Box<dyn std::error::Error>> {
+    let vendor=fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
+    let model=fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
+    if !["QEMU","Bochs","KVM"].iter().any(|name|vendor.contains(name)||model.contains(name)) {
+        return Err("packaged session validation only runs in an isolated VM".into());
+    }
+    if unsafe {libc::getuid()}==0 || unsafe {libc::getuid()}!=unsafe {libc::geteuid()} ||
+        env::var("LIBSEAT_BACKEND").as_deref()!=Ok("logind") {
+        return Err("packaged session validation requires a non-root active logind seat".into());
+    }
+    let login=std::sync::Arc::new(read_native_login()
+        .ok_or("no authenticated active login for this packaged session")?);
+    let verify=|acquired_seat:Option<&str>|->Result<(),Box<dyn std::error::Error>> {
+        let identity=login.identity();
+        let active=fs::read_to_string("/sys/class/tty/tty0/active")?;
+        installed_launch_console::verify_active_console(
+            identity.seat(),identity.vt(),acquired_seat,&active)?;
+        let current=login.clone();
+        bounded_login_query(move || futures_lite::future::block_on(
+            current.check_current()).ok())
+            .ok_or("packaged logind session ceased to be active")?;
+        let active=fs::read_to_string("/sys/class/tty/tty0/active")?;
+        installed_launch_console::verify_active_console(
+            identity.seat(),identity.vt(),acquired_seat,&active)?;
+        Ok(())
+    };
+    verify(None)?;
+    wayland_bridge::run_for_verified_package(&|seat|verify(Some(seat)),login.clone())
 }
 
 fn main() {
@@ -1523,6 +1567,13 @@ fn main() {
         [flag] if flag=="--experimental-gbm-output" =>{
             if let Err(error)=experimental_drm(true,true){
                 eprintln!("Melania native output-sized GPU test: {error}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature="installed-session-preview")]
+        [flag] if flag=="--packaged-session" =>{
+            if let Err(error)=run_installed_session_preview() {
+                eprintln!("Melania packaged session validation: {error}");
                 std::process::exit(1);
             }
         }

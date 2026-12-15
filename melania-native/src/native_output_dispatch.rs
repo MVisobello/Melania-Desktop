@@ -663,6 +663,26 @@ impl<'card,C:ControlDevice> NativeMultiOutputFlips<'card,C> {
         Ok(dispatcher)
     }
 
+    /// Bind newly allocated swapchains to the exact earlier observation
+    /// used to retain the original console state. TEST_ONLY does not
+    /// authorize adopting a different mode, framebuffer or encoder.
+    pub(crate) fn require_startup_epoch(
+        &self,
+        expected:&crate::native_output_topology::NativeOutputTopology,
+        expected_timings:&[crate::native_output_topology::ActiveOutputTiming<drm::control::Mode>],
+    )->Result<(),String> {
+        use crate::native_output_topology::{NativeOutputTopology,verify_unchanged_scanout_epoch};
+        // capture_at_fronts iterates the already sorted kernel route order.
+        // Match timings by CRTC because CRTCs need not be numbered in the
+        // same order as connectors.
+        let captured=NativeOutputTopology{active:self.outputs.iter().map(|o|o.route).collect()};
+        let timings=expected_timings.iter().map(|expected|
+            self.outputs.iter().find(|o|o.route.crtc==expected.crtc).map(|o|o.timing)
+                .ok_or("captured startup cohort no longer owns the expected CRTC"))
+            .collect::<Result<Vec<_>,_>>()?;
+        verify_unchanged_scanout_epoch(expected,expected_timings,&captured,&timings)
+    }
+
     /// Rebind only already-owned preview scanouts. The fixture caller
     /// provides the independently verified active front of every CRTC.
     /// No ioctl writes and no framebuffer lifetime change occur here.

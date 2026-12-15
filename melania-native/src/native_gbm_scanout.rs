@@ -4479,6 +4479,8 @@ fn qemu_output_gpu_frames(
 
 #[path="native_gbm_multi_worker.rs"]
 mod multi_worker;
+#[doc(hidden)]
+pub use multi_worker::run_verified_installed_shm_worker;
 pub use multi_worker::{QemuLiveModeEvent,QemuLiveModeLane,QemuLiveModeNotice,QemuLiveWithdrawalNotice,QemuMultiShmReady,QemuVerifiedOutput,run_qemu_multi_shm_worker};
 
 #[path="native_gbm_dual_wake.rs"]

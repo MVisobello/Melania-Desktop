@@ -356,6 +356,37 @@ pub fn verify_unchanged_scanout_epoch<M:PartialEq>(
     Ok(())
 }
 
+/// An exact mode on a single CRTC in the already observed active cohort.
+#[derive(Clone,Copy,Debug)]
+pub struct ObservedStartupOutput<M> {
+    pub route:ActiveOutputRoute,
+    pub original:ActiveOutputTiming<M>,
+    pub key:crate::outputs::ExactModeKey,
+}
+
+/// Derive startup modes only from the actual stable DRM observation. The
+/// renderer still has to claim the seat, allocate and present a frame.
+/// Preserve framebuffer offsets for rollback; they aren't desktop origins.
+pub fn observe_startup_outputs<M:Copy+PartialEq>(
+    routes:&NativeOutputTopology,timings:&[ActiveOutputTiming<M>],
+    key:impl Fn(M)->Option<crate::outputs::ExactModeKey>,
+)->Result<Vec<ObservedStartupOutput<M>>,String> {
+    verify_unchanged_scanout_epoch(routes,timings,routes,timings)?;
+    let mut outputs=Vec::with_capacity(routes.active.len());
+    for &route in &routes.active {
+        let original=*timings.iter().find(|t|t.crtc==route.crtc)
+            .ok_or("startup connector has no stable kernel CRTC timing")?;
+        let key=key(original.mode).ok_or("startup connector has no exact kernel mode")?;
+        if (key.width,key.height)!=(route.width,route.height) ||
+            key.refresh_millihz==0 || i32::try_from(key.refresh_millihz).is_err() {
+            return Err("startup connector mode differs from the active route or has an invalid refresh rate".into());
+        }
+        outputs.push(ObservedStartupOutput{route,original,key});
+    }
+    outputs.sort_unstable_by_key(|head|u32::from(head.route.connector));
+    Ok(outputs)
+}
+
 /// Read-only plan for an in-place refresh change. Pin the entire current
 /// scanout cohort, but propose a new raw mode for only the selected CRTC.
 /// This is not a DRM submission, completion receipt or lease grant.
@@ -554,6 +585,29 @@ mod tests {
             width:w,height:hgt,
         }
     }
+    #[test]
+    fn startup_modes_are_live_per_connector_and_accept_single_or_multiple_heads() {
+        use crate::outputs::ExactModeKey;
+        let a=route(31,35,51,1920,1080);
+        let b=route(12,13,61,1200,1920);
+        let primary=ExactModeKey{width:1920,height:1080,refresh_millihz:59_940};
+        let secondary=ExactModeKey{width:1200,height:1920,refresh_millihz:50_000};
+        let t1=ActiveOutputTiming{crtc:a.crtc,mode:primary,position:(6,8)};
+        let t2=ActiveOutputTiming{crtc:b.crtc,mode:secondary,position:(6,8)};
+        let one=observe_startup_outputs(&NativeOutputTopology{active:vec![a]},&[t1],Some).unwrap();
+        assert_eq!(one[0].key,primary);
+        assert_eq!(one[0].original.position,(6,8));
+        let topology=NativeOutputTopology{active:vec![a,b]};
+        let two=observe_startup_outputs(&topology,&[t2,t1],Some).unwrap();
+        assert_eq!(two.iter().map(|output|output.key).collect::<Vec<_>>(),[secondary,primary]);
+        assert!(observe_startup_outputs(&topology,&[t1,t1],Some).is_err());
+        assert!(observe_startup_outputs(&topology,&[t1],Some).is_err());
+        let mismatch=ActiveOutputTiming{mode:primary,..t2};
+        assert!(observe_startup_outputs(&topology,&[t1,mismatch],Some).is_err());
+        let bad_rate=ActiveOutputTiming{mode:ExactModeKey{refresh_millihz:0,..secondary},..t2};
+        assert!(observe_startup_outputs(&topology,&[t1,bad_rate],Some).is_err());
+    }
+
     #[test]
     fn independent_real_crtcs_can_both_scan_out_at_framebuffer_origin_zero() {
         // On separate framebuffer IDs each CRTC's (0,0) means pixel zero

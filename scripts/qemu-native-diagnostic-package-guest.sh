@@ -79,6 +79,14 @@ bootstrap=(seatd libwayland-client0 libegl-mesa0 libgl1-mesa-dri)
 if [[ -f "$payload/login-opt-in" ]]; then
   [[ "$(cat "$payload/login-opt-in")" == YES_DISPOSABLE_QEMU ]] || fail invalid_display_manager_opt_in
   bootstrap+=(greetd labwc wayland-utils libpam-systemd)
+  if [[ -f "$payload/login-workload" && "$(cat "$payload/login-workload")" == packaged-preview ]]; then
+    for component in login-packaged-preview-session.sh packaged-preview-shell.deb; do
+      [[ -f "$payload/$component" && ! -L "$payload/$component" &&
+         "$(grep -Ec "^[a-f0-9]{64}  ${component//./[.]}$" "$payload/SHA256SUMS")" == 1 ]] ||
+        fail missing_verified_packaged_preview_payload
+    done
+    bootstrap+=(libgtk-4-1)
+  fi
 fi
 if [[ -e "$payload/desktop-opt-in" || -e "$payload/melania-desktop-surface" || -e "$payload/wallpaper.png" ]]; then
   [[ -x "$payload/melania-desktop-surface" && -f "$payload/wallpaper.png" &&

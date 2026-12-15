@@ -1662,10 +1662,10 @@ pub fn run_qemu_multi_shm_worker(
         return Err("multihead retirement receipt requires the isolated black-frame bootstrap".into());
     }
     match bootstrap.as_deref() {
-        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,seat_guard),
+        Err(std::env::VarError::NotPresent)=>run_active_multi_shm(stream,card,gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,ActiveScanoutProfile::DisposableQemu,seat_guard),
         Ok("YES_DISPOSABLE_QEMU")=>{
             crate::native_atomic_output_test::with_qemu_secondary_output(
-                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,guard))?;
+                &card,&mut seat_guard,false,false,|guard|run_active_multi_shm(stream,card.clone(),gpu,ready,mode_lane,retained_sleep,startup_clock,live_lock,ActiveScanoutProfile::DisposableQemu,guard))?;
             if let Some(retirement)=retirement {
                 // Both the inner renderer and the outer secondary plane
                 // have restored their own baselines. Prove the original
@@ -1683,6 +1683,84 @@ pub fn run_qemu_multi_shm_worker(
         },
         _=>Err("invalid disposable QEMU secondary output opt-in".into()),
     }
+}
+
+// Only the disposable fixture owns the synthetic two-head layout.
+// Installed scanout always uses the same-seat kernel routes.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ActiveScanoutProfile {
+    DisposableQemu,
+    InstalledSeat,
+}
+
+impl ActiveScanoutProfile {
+    fn check_route_count(self,count:usize)->Result<(),String> {
+        use crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS;
+        match self {
+            Self::DisposableQemu if count==2=>Ok(()),
+            Self::DisposableQemu=>Err("multihead native SHM fixture requires two independent heads".into()),
+            Self::InstalledSeat if (1..=MAX_ACTIVE_DRM_OUTPUTS).contains(&count)=>Ok(()),
+            Self::InstalledSeat=>Err("installed renderer has no supported active DRM route cohort".into()),
+        }
+    }
+
+    fn max_buffer_bytes(self)->usize {
+        match self {
+            Self::DisposableQemu=>64*1024*1024,
+            Self::InstalledSeat=>crate::native_output_probe_plan::MAX_TOTAL_PROBE_BYTES,
+        }
+    }
+}
+
+// Only the feature-built package preview on QEMU's kernel VirtIO
+// driver can use the existing virtual counter rule. No stock build,
+// physical DRM driver or inherited environment can select it.
+// The dispatcher still requires a routed kernel flip and exact live FB_ID.
+fn installed_preview_uses_vm_counter(card:&DrmDeviceFd)->bool {
+    #[cfg(feature="installed-session-preview")]
+    {
+        use std::{ffi::OsStr,fs};
+        let detected=fs::read_to_string("/sys/class/dmi/id/sys_vendor")
+            .is_ok_and(|vendor|vendor.trim()=="QEMU");
+        detected && drm::Device::get_driver(card)
+            .is_ok_and(|driver|driver.name()==OsStr::new("virtio_gpu"))
+    }
+    #[cfg(not(feature="installed-session-preview"))]
+    {
+        let _=card;
+        false
+    }
+}
+
+fn installed_renderer_environment_isolated<'a>(
+    names:impl IntoIterator<Item=&'a std::ffi::OsStr>,
+)->bool {
+    names.into_iter().all(|name|{
+        let name=name.as_encoded_bytes();
+        !name.starts_with(b"MELANIA_NATIVE_") && name!=b"DISPLAY" && name!=b"WAYLAND_DISPLAY"
+    })
+}
+
+/// Internal renderer entry for an already admitted installed session.
+/// No session policy or display manager invokes this until the package
+/// login path is connected. The caller must pin a verified active seat
+/// and retain ownership of the original libseat registration.
+#[doc(hidden)]
+pub fn run_verified_installed_shm_worker(
+    stream:UnixStream,card:DrmDeviceFd,
+    gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
+    ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
+    mode_lane:QemuLiveModeLane,
+    seat_guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
+    if !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
+        return Err("installed renderer refuses inherited diagnostic or nested display settings".into());
+    }
+    // No synthetic output bootstrap, privileged fixture lock channel,
+    // disposable display previews or QEMU wake transactions.
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,
+        ActiveScanoutProfile::InstalledSeat,seat_guard)
 }
 
 // Do not mistake unrelated device/allocator failures for lost EGL state.
@@ -1736,6 +1814,7 @@ fn run_active_multi_shm(
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
+    profile:ActiveScanoutProfile,
     mut seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let mut guard=||->Result<(),String>{
@@ -1824,22 +1903,20 @@ fn run_active_multi_shm(
         Some(crate::native_atomic_output_test::QemuPairedModeBaseline::pin(&card)?)
     } else {None};
     let (topology,timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
-    if topology.active.len()!=2 || timings.iter().any(|timing|timing.position!=(0,0)) {
-        return Err("multihead native SHM worker requires two independent heads with zero-offset CRTC framebuffers".into());
-    }
-    crate::native_output_probe_plan::plan_active_output_probes(&topology)?;
-    let budget=topology.active.iter().map(|route|u64::from(route.width)*u64::from(route.height)*8).sum::<u64>();
-    if budget>64*1024*1024 {
-        return Err("disposable multihead swapchains exceed their 64 MiB lower-bound budget".into());
-    }
+    profile.check_route_count(topology.active.len())?;
+    let allocations=crate::native_output_probe_plan::plan_initial_page_flip_swapchains(
+        &topology,&timings,|mode|crate::outputs::exact_mode_key(&mode),profile.max_buffer_bytes())?;
     let gbm=GbmDevice::new(card.clone())?;
     let mut allocator=DmabufAllocator(GbmAllocator::new(gbm.clone(),
         GbmBufferFlags::RENDERING|GbmBufferFlags::SCANOUT));
     let mut swapchains=Vec::new();
     let mut buffers=Vec::new();
     let mut rollback=Vec::new();
-    for route in &topology.active {
+    for (route,allocation) in topology.active.iter().zip(allocations) {
         guard()?;
+        if (route.connector,route.crtc)!=(allocation.connector,allocation.crtc) {
+            return Err("startup allocation is not bound to the captured CRTC route".into());
+        }
         let original=card.get_crtc(route.crtc)?;
         let timing=timings.iter().find(|t|t.crtc==route.crtc).ok_or("missing owned CRTC timing")?;
         if original.framebuffer()!=Some(route.original_fb) ||
@@ -1848,7 +1925,7 @@ fn run_active_multi_shm(
         }
         let mut ids=Vec::new();
         for _ in 0..2 {
-            let buffer=allocator.create_buffer(u32::from(route.width),u32::from(route.height),
+            let buffer=allocator.create_buffer(allocation.width,allocation.height,
                 Fourcc::Argb8888,&[Modifier::Linear])?;
             let fb=framebuffer_from_dmabuf(&card,&gbm,&buffer,true,true)?;
             let id=*fb.as_ref();
@@ -1860,15 +1937,29 @@ fn run_active_multi_shm(
         rollback.push(Restore{card:&card,original,connector:route.connector,original_encoder:route.original_encoder,
             submitted:false,restored:false,ownership_lost:false,persistent_master_fence:true,owned_fbs:ids});
     }
+    if let Some(clock)=startup_clock {
+        println!("MELANIA_NATIVE_QEMU_STARTUP_BUFFERS_ALLOCATED_MS={}",clock.elapsed().as_millis());
+    }
     let display=unsafe {EGLDisplay::new(gbm)}?;
     let context=EGLContext::new(&display)?;
     let mut renderer=unsafe {GlesRenderer::new(context)}?;
+    if let Some(clock)=startup_clock {
+        println!("MELANIA_NATIVE_QEMU_STARTUP_RENDERER_CREATED_MS={}",clock.elapsed().as_millis());
+    }
     let (current,current_timings)=crate::native_output_topology::inspect_stable_active_outputs_with_timings(&card)?;
     crate::native_output_topology::verify_unchanged_scanout_epoch(&topology,&timings,&current,&current_timings)?;
     let targets=topology.active.iter().zip(&swapchains).map(|(route,(_,ids))|
         crate::native_atomic_output_test::ActiveTarget{route:*route,owned_framebuffer:ids[0]}).collect::<Vec<_>>();
     crate::native_atomic_output_test::test_active_targets(&card,&targets,&mut guard)?;
-    let mut flips=NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?;
+    let mut flips=match profile {
+        ActiveScanoutProfile::DisposableQemu=>NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?,
+        ActiveScanoutProfile::InstalledSeat if installed_preview_uses_vm_counter(&card)=>{
+            println!("MELANIA_NATIVE_INSTALLED_PREVIEW_VIRTIO_COUNTER=true");
+            NativeMultiOutputFlips::capture_qemu(&card,&swapchains)?
+        },
+        ActiveScanoutProfile::InstalledSeat=>NativeMultiOutputFlips::capture(&card,&swapchains)?,
+    };
+    flips.require_startup_epoch(&topology,&timings)?;
     if let Some(clock)=startup_clock {
         println!("MELANIA_NATIVE_QEMU_STARTUP_SWAPCHAINS_READY_MS={}",clock.elapsed().as_millis());
     }
@@ -2194,7 +2285,11 @@ fn run_active_multi_shm(
             for route in &topology.active {flips.invalidate_output(route.connector);}
             None
         };
-        if flips.render_projected_dirty_outputs(1,Duration::from_secs(3),|out,fb,_|{
+        // Observe the actual cohort, not a fixture monitor count. Retain
+        // the exact submitted framebuffer for each of its original CRTCs.
+        let mut boot_targets=std::collections::BTreeMap::new();
+        let boot_generation=1;
+        if flips.render_projected_dirty_outputs(boot_generation,Duration::from_secs(3),|out,fb,_|{
             guard()?;
             let pass=if black_boot_probe {
                 if pre_sleep_source.borrow().is_some() || scene.windows().iter().any(|window|window.visible) {
@@ -2205,22 +2300,33 @@ fn run_active_multi_shm(
                 RenderPass::Desktop(&scene,None,false)
             };
             draw(&mut renderer,pass,out,fb)?;
+            let connector=out.native_head().id;
+            let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
+                .ok_or("startup framebuffer has no live output")?;
+            if boot_targets.insert(connector,(u32::from(active.crtc),u32::from(fb))).is_some() {
+                return Err("duplicate startup framebuffer submission".into());
+            }
             if let Some((_,proof))=black_fronts.as_mut() {
-                let connector=out.native_head().id;
-                let active=topology.active.iter().find(|route|u32::from(route.connector)==connector)
-                    .ok_or("black framebuffer has no live output")?;
                 proof.stage(connector,active.crtc.into(),fb.into())?;
             }
             guard()
-        })?!=2 {return Err("both heads did not queue the initial frame".into());}
+        })?!=topology.active.len() || boot_targets.len()!=topology.active.len() {
+            return Err("not every live CRTC queued its initial frame".into());
+        }
+        if let Some(clock)=startup_clock {
+            println!("MELANIA_NATIVE_QEMU_STARTUP_INITIAL_FLIPS_QUEUED_MS={}",clock.elapsed().as_millis());
+        }
         let mut boot=std::collections::BTreeSet::new();
-        while boot.len()!=2 {
+        while boot.len()!=boot_targets.len() {
             guard()?;
             flips.check_deadlines(Instant::now())?;
             if !drm_readable(&card)? {continue;}
             for receipt in flips.receive_ready()? {
-                if receipt.generation!=1 || !boot.insert(u32::from(receipt.connector)) {
-                    return Err("duplicate or misordered startup CRTC receipt".into());
+                let connector=u32::from(receipt.connector);
+                if receipt.generation!=boot_generation ||
+                    boot_targets.get(&connector)!=Some(&(u32::from(receipt.crtc),u32::from(receipt.framebuffer))) ||
+                    !boot.insert(connector) {
+                    return Err("unexpected, duplicate or misordered startup CRTC receipt".into());
                 }
                 if let Some((_,proof))=black_fronts.as_mut() {proof.record(receipt)?;}
             }
@@ -2229,9 +2335,14 @@ fn run_active_multi_shm(
         if !flips.dirty_outputs().is_empty() {
             return Err("initial native multihead scanout did not settle".into());
         }
+        let (current,live_fronts)=flips.checked_current_fronts()?;
+        if live_fronts.len()!=boot_targets.len() || live_fronts.iter().any(|&(connector,crtc,fb)|
+            boot_targets.get(&connector)!=Some(&(crtc,fb))) {
+            return Err("settled DRM startup fronts differ from their exact receipts".into());
+        }
+        guard()?;
         if let Some((epoch,proof))=black_fronts {
             let receipts=proof.finish()?;
-            let (current,live_fronts)=flips.checked_current_fronts()?;
             if current!=epoch {return Err("protected boot display epoch changed".into());}
             crate::native_protected_scanout::check_current_protected_fronts(&receipts,&live_fronts)?;
             guard()?;
@@ -2241,11 +2352,6 @@ fn run_active_multi_shm(
                     u32::from(receipt.connector),u32::from(receipt.crtc),u32::from(receipt.framebuffer),receipt.generation);
             }
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
-        } else {
-            if !flips.verify_quiescent_topology()? {
-                return Err("initial native multihead scanout did not settle".into());
-            }
-            guard()?;
         }
         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
         if let Some(clock)=startup_clock {
@@ -3169,6 +3275,29 @@ fn run_active_multi_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_scanout_uses_actual_route_count_and_rejects_fixture_controls() {
+        use std::{ffi::OsStr,os::unix::ffi::OsStrExt};
+        use crate::native_output_topology::MAX_ACTIVE_DRM_OUTPUTS;
+        let installed=ActiveScanoutProfile::InstalledSeat;
+        let guest=ActiveScanoutProfile::DisposableQemu;
+        assert!(guest.check_route_count(2).is_ok());
+        assert!(guest.check_route_count(1).is_err());
+        assert!(guest.check_route_count(3).is_err());
+        for n in 1..=MAX_ACTIVE_DRM_OUTPUTS {
+            assert!(installed.check_route_count(n).is_ok());
+        }
+        assert!(installed.check_route_count(0).is_err());
+        assert!(installed.check_route_count(MAX_ACTIVE_DRM_OUTPUTS+1).is_err());
+        assert!(guest.max_buffer_bytes()<installed.max_buffer_bytes());
+        assert!(installed_renderer_environment_isolated(
+            ["HOME","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS"].map(OsStr::new)));
+        for bad in [b"DISPLAY".as_slice(),b"WAYLAND_DISPLAY",b"MELANIA_NATIVE_XDG_SHM_MULTIHEAD",
+                    b"MELANIA_NATIVE_QEMU_LIVE_AUTH_FDS",b"MELANIA_NATIVE_UNKNOWN_\xff"] {
+            assert!(!installed_renderer_environment_isolated([OsStr::from_bytes(bad)]));
+        }
+    }
+
     #[test]
     fn preview_texture_reuse_is_per_pixel_allocation_not_head_or_geometry() {
         use crate::owned_shm::{AlphaType,OwnedClientPixels};

@@ -72,12 +72,27 @@ def request_then_restore(bus,identity,serial,*,terminal_disposable=False):
             print("MELANIA_QEMU_VIRTUAL_EDID_HOST_RESET_ACK=true",flush=True)
 
 
+def connect_for_boot(bus, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            identity = console_identities(bus)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            time.sleep(0.1)
+            continue
+        set_right(bus, identity, 1024, 768)
+        print("MELANIA_QEMU_PACKAGED_SECOND_DISPLAY_HOST_CONNECTED=true", flush=True)
+        return
+    raise ValueError("QEMU's two host consoles were not available before startup")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--private-socket", type=Path, required=True)
     parser.add_argument("--serial", type=Path, required=True)
     parser.add_argument("--before", type=int, required=True)
     parser.add_argument("--terminal-disposable-on-failure", action="store_true")
+    parser.add_argument("--connect-for-boot", action="store_true")
     args = parser.parse_args()
     if os.environ.get("MELANIA_QEMU_VIRTUAL_EDID_HOST") != "YES_DISPOSABLE_QEMU":
         parser.error("explicit stock disposable QEMU EDID host scope required")
@@ -90,6 +105,13 @@ def main():
             stat.S_IMODE(directory.st_mode) != 0o700 or not 1 <= args.before <= 2100):
         parser.error("expected a bounded dedicated private VM D-Bus socket in an owned 0700 directory")
     bus = f"unix:path={args.private_socket}"
+    if args.connect_for_boot:
+        # Keep the second screen connected for this VM's entire lifetime.
+        # Guest connector readback, not this ACK, determines the outcome.
+        if args.terminal_disposable_on_failure or args.before > 90:
+            parser.error("startup attach requires a dedicated short host deadline")
+        connect_for_boot(bus, args.before)
+        return
     wait_serial(args.serial,"MELANIA_QEMU_VIRTUAL_EDID_REQUEST_RIGHT=true",args.before)
     identity = console_identities(bus)
     request_then_restore(bus,identity,args.serial,terminal_disposable=args.terminal_disposable_on_failure)
