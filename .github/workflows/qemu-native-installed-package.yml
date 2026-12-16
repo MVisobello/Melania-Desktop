@@ -17,6 +17,7 @@ on:
       - 'probe/packaging/native-greetd-packaged-preview-dual/**'
       - 'probe/packaging/native-greetd-packaged-preview-lock/**'
       - 'probe/packaging/native-greetd-packaged-preview-s3/**'
+      - 'probe/packaging/native-greetd-packaged-preview-s3-awake/**'
       - 'probe/packaging/native-greetd-desktop-pointer/**'
       - 'probe/packaging/native-greetd-start-pointer/**'
       - 'probe/packaging/native-greetd-start-settings/**'
@@ -48,7 +49,7 @@ jobs:
   installed:
     # Keep every ordinary/Noble install lane unchanged. Only the dedicated
     # S3 probe gets the same newer host as the existing Forky sleep gate.
-    runs-on: ${{ startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3/') && 'ubuntu-26.04' || 'ubuntu-24.04' }}
+    runs-on: ${{ (startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3/') || startsWith(github.ref, 'refs/heads/probe/packaging/native-greetd-packaged-preview-s3-awake/')) && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     timeout-minutes: 40
     steps:
       - name: Select the requested QEMU probe
@@ -57,11 +58,12 @@ jobs:
         run: |
           set -euo pipefail
           variant=package-only
+          awake=no
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             case "$GITHUB_REF_NAME" in
               probe/packaging/native-installed/*) ;;
               *)
-                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock|greetd-packaged-preview-s3|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock|greetd-panel-lock|greetd-shell-startup|greetd-desktop-startup|greetd-desktop-pointer|greetd-start-pointer|greetd-start-settings|greetd-start-search|greetd-start-lock|greetd-desktop-lock|greetd-empty-shell-lock)/[0-9a-f]{7,40}$ ]]; then
+                if [[ "$GITHUB_REF_NAME" =~ ^probe/packaging/native-(greetd|greetd-packaged-preview|greetd-packaged-preview-dual|greetd-packaged-preview-lock|greetd-packaged-preview-s3|greetd-packaged-preview-s3-awake|greetd-persistent|greetd-upgrade|greetd-refusal|greetd-runtime|greetd-lock-package|greetd-graphical-lock|greetd-panel-lock|greetd-shell-startup|greetd-desktop-startup|greetd-desktop-pointer|greetd-start-pointer|greetd-start-settings|greetd-start-search|greetd-start-lock|greetd-desktop-lock|greetd-empty-shell-lock)/[0-9a-f]{7,40}$ ]]; then
                   variant="${BASH_REMATCH[1]}"
                 else
                   echo 'Invalid installed native QEMU probe ref; use a 7–40 digit hexadecimal suffix.' >&2
@@ -70,7 +72,12 @@ jobs:
                 ;;
             esac
           fi
-          echo "Selected installed native QEMU probe: $variant"
+          if [[ "$variant" == greetd-packaged-preview-s3-awake ]]; then
+            variant=greetd-packaged-preview-s3
+            awake=YES_DISPOSABLE_QEMU
+          fi
+          printf 'awake=%s\n' "$awake" >> "$GITHUB_OUTPUT"
+          echo "Selected installed native QEMU probe: $variant (awake=$awake)"
           printf 'name=%s\n' "$variant" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
@@ -209,6 +216,7 @@ jobs:
         shell: bash
         env:
           PROBE_VARIANT: ${{ steps.variant.outputs.name }}
+          PROBE_S3_AWAKE: ${{ steps.variant.outputs.awake }}
         run: |
           set -euo pipefail
           image=noble-server-cloudimg-amd64.img
@@ -321,11 +329,7 @@ jobs:
               ;;
             greetd-empty-shell-lock) shell_startup=AUTH_DISPOSABLE_QEMU ;;
           esac
-          preview_s3_awake=no
-          if [[ "$GITHUB_REF_NAME" == probe/packaging/native-greetd-packaged-preview-s3/d16a11e ]]; then
-            preview_s3_awake=YES_DISPOSABLE_QEMU
-          fi
-          MELANIA_QEMU_PACKAGED_PREVIEW_S3_AWAKE="$preview_s3_awake" \
+          MELANIA_QEMU_PACKAGED_PREVIEW_S3_AWAKE="$PROBE_S3_AWAKE" \
           MELANIA_QEMU_PACKAGED_PREVIEW_S3="${preview_s3:-no}" \
           MELANIA_QEMU_PACKAGED_PREVIEW_FIRMWARE="$firmware" \
           MELANIA_QEMU_PACKAGED_PREVIEW_LOCK="${preview_lock:-no}" \
