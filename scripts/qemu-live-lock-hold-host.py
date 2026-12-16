@@ -558,6 +558,15 @@ def run_ordinary_packaged_lock(args):
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PROTECTED_NOTICE=true", flush=True)
                             wait("S3_INPUT_FENCED")
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
+                            # Recheck both outputs after the keyboard has been
+                            # enumerated and a non-credential key has been offered.
+                            # Exact pixels prove visual privacy, not key delivery.
+                            press_key(args.qmp, "f8", edge_delay=0.25)
+                            time.sleep(0.35)
+                            if capture("woke-after-key") != [primary, secondary]:
+                                raise RuntimeError("protected wake pixels changed after key input")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_KEY_PIXELS_FENCED=true",
+                                  flush=True)
                             # This probe restores protected pixels only; it has
                             # no admitted post-wake input or PAM endpoint yet.
                             raise RuntimeError("protected wake notice verified; authentication not armed")
