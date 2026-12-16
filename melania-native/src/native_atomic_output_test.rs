@@ -2,8 +2,8 @@
 //! request. Preserve the existing connector bindings; when requested,
 //! attach temporary blobs for exact, advertised candidate modes and test
 //! complete unrotated plane geometry with caller-owned trial framebuffers.
-//! The only applying entry point is the isolated QEMU mode preview;
-//! ordinary preflight paths never apply a mode or release a client buffer.
+//! Applying entry points are separately scoped to mode transactions and
+//! a protected wake cohort; preflight paths never alter display state.
 
 use std::{collections::BTreeSet,error::Error,os::fd::AsFd};
 use drm::{ClientCapability,Device as _,control::{
@@ -146,6 +146,73 @@ pub(crate) fn test_selected_refresh(
     crate::native_drm_master::verify_drm_master(card.as_fd())?;
     blobs.close()?;
     tested?;
+    Ok(())
+}
+
+/// Re-enable transport after sleep on the exact CRTCs already presenting
+/// owned, verified black buffers. Flips alone can leave a virtual or real
+/// output inactive. Only ACTIVE changes, in cohort-wide synchronous commits;
+/// connector, mode, encoder and primary plane ownership must stay unchanged.
+pub(super) fn reactivate_protected_wake_cohort(
+    card:&DrmDeviceFd,fronts:&[(u32,u32,u32)],mut guard:impl FnMut()->Result<(),String>,
+)->Result<(),Box<dyn Error>> {
+    guard()?;
+    crate::native_drm_master::verify_drm_master(card.as_fd())?;
+    card.set_client_capability(ClientCapability::Atomic,true)?;
+    let (baseline,timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    if baseline.active.is_empty() || baseline.active.len()!=fronts.len() ||
+        baseline.active.iter().any(|route|fronts.iter().filter(|front|
+            **front==(route.connector.into(),route.crtc.into(),route.original_fb.into())).count()!=1) {
+        return Err("cannot reactivate a cohort that differs from its owned black fronts".into());
+    }
+    let planes=card.plane_handles()?;
+    let mut scoped=Vec::new();
+    let mut off=AtomicModeReq::new();
+    let mut on=AtomicModeReq::new();
+    for &route in &baseline.active {
+        let plane=primary_plane(card,route,&planes)?;
+        let (active,enabled)=get_property(card,route.crtc,b"ACTIVE")?;
+        let (_,mode_blob)=get_property(card,route.crtc,b"MODE_ID")?;
+        if enabled!=1 || mode_blob==0 {
+            return Err("protected wake did not have an active pinned mode".into());
+        }
+        scoped.push((route,plane,mode_blob));
+        off.add_raw_property(route.crtc.into(),active,0);
+        on.add_raw_property(route.crtc.into(),active,1);
+    }
+    let verify=|active:u64|->Result<(),Box<dyn Error>> {
+        crate::native_drm_master::verify_drm_master(card.as_fd())?;
+        for &(route,plane,mode_blob) in &scoped {
+            let conn=card.get_connector(route.connector,false)?;
+            let scanout=card.get_plane(plane)?;
+            if conn.state()!=connector::State::Connected || conn.current_encoder()!=Some(route.original_encoder) ||
+                get_property(card,route.connector,b"CRTC_ID")?.1!=u64::from(u32::from(route.crtc)) ||
+                get_property(card,route.crtc,b"MODE_ID")?.1!=mode_blob ||
+                get_property(card,route.crtc,b"ACTIVE")?.1!=active ||
+                scanout.crtc()!=Some(route.crtc) || scanout.framebuffer()!=Some(route.original_fb) {
+                return Err("protected wake route changed during atomic reactivation".into());
+            }
+        }
+        Ok(())
+    };
+    let modeset=AtomicCommitFlags::ALLOW_MODESET;
+    verify(1)?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|modeset,on.clone())?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|modeset,off.clone())?;
+    guard()?;
+    verify(1)?;
+    card.atomic_commit(modeset,off)?;
+    guard()?;
+    verify(0)?;
+    card.atomic_commit(AtomicCommitFlags::TEST_ONLY|modeset,on.clone())?;
+    guard()?;
+    verify(0)?;
+    card.atomic_commit(modeset,on)?;
+    guard()?;
+    verify(1)?;
+    let (live,live_timings)=native_output_topology::inspect_stable_active_outputs_with_timings(card)?;
+    native_output_topology::verify_unchanged_scanout_epoch(&baseline,&timings,&live,&live_timings)?;
+    guard()?;
     Ok(())
 }
 

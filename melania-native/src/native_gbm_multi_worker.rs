@@ -2406,6 +2406,12 @@ fn run_active_multi_shm(
             guard()?;
             if protected_wake {
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_BLACK_FRONTS={}",receipts.len());
+                crate::native_atomic_output_test::reactivate_protected_wake_cohort(&card,&live_fronts,&mut guard)?;
+                let (reactivated_epoch,reactivated_fronts)=flips.checked_current_fronts()?;
+                if reactivated_epoch!=current || reactivated_fronts!=live_fronts {
+                    return Err("installed protected wake reactivation invalidated a black front".into());
+                }
+                println!("MELANIA_NATIVE_INSTALLED_SLEEP_REACTIVATED={}",reactivated_fronts.len());
             } else {
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_LIVE_FRONTS_VERIFIED=true");
             for receipt in receipts {
