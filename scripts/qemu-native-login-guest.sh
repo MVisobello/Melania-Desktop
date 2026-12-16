@@ -677,22 +677,22 @@ PYAUTH
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_AUTH_RETRY_READY=true
     fi
     if [[ -f "$payload/packaged-preview-s3" ]]; then
-      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_AUTHENTICATED_REPLAY_INPUT_FENCED=true
-      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_REPLAY_READY=true
-      authorization="$(timeout 20 head -c 1 <&"$phase")" || authorization=
-      [[ "$authorization" == X ]] || die ordinary_s3_expected_protected_stop
-      die ordinary_s3_authenticated_replay_input_still_fenced
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_SLEEP_NORMAL_SESSION_RESTORED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_NORMAL_READY=true
+      [[ "$(timeout 20 head -c 1 <&"$phase")" == R ]] ||
+        die ordinary_s3_original_scanouts_not_observed
+    else
+      [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
+        die ordinary_lock_credential_phase_invalid
+      read -r credential < "$base/greeter/secret"
+      [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
+      printf '%s\n' "$credential" >&"$phase"
+      unset credential
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_REJECTED_READY=true
+      ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_RESTORED_READY=true
     fi
-    [[ "$(timeout 25 head -c 1 <&"$phase")" == C ]] && ordinary_live ||
-      die ordinary_lock_credential_phase_invalid
-    read -r credential < "$base/greeter/secret"
-    [[ "$credential" =~ ^[0-9a-f]{24}$ ]] || die ordinary_lock_credential_invalid
-    printf '%s\n' "$credential" >&"$phase"
-    unset credential
-    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_REJECTED_REARMED=true
-    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_REJECTED_READY=true
-    ordinary_wait "$log" MELANIA_NATIVE_INSTALLED_LOCK_DESKTOP_RESTORED=true
-    printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_RESTORED_READY=true
     exec {phase}>&-
   fi
   retirement_deadline=$((SECONDS+25))

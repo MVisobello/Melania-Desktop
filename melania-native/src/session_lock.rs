@@ -973,6 +973,7 @@ pub enum InstalledWakePromptCommand {
     Replay(InstalledWakeRestorePermit,crate::retained_gpu_layout::RecoverableLogicalScene,
         std::sync::mpsc::SyncSender<InstalledWakeReplayReceipt>),
     StageNormal(InstalledWakeNormalOffer,std::sync::mpsc::SyncSender<InstalledWakeNormalReady>),
+    PublishNormal(InstalledWakeNormalPublication,std::sync::mpsc::SyncSender<()>),
 }
 
 /// Verified pixels only, never permission to route input.
@@ -993,6 +994,20 @@ pub struct InstalledWakeNormalOffer { protected:PresentationToken,normal:Present
 /// publish the bridge's guard or unlock its input.
 pub struct InstalledWakeNormalReady(InstalledWakeNormalOffer);
 
+/// The authenticated bridge has released the exact protected lock. Only the
+/// staged render owner may consume this publication to resume frame I/O.
+pub struct InstalledWakeNormalPublication(InstalledWakeNormalOffer);
+
+impl InstalledWakeNormalPublication {
+    pub(crate) fn matches(self,protected:PresentationToken,normal:PresentationToken)->bool {
+        self.0.protected==protected && self.0.normal==normal
+    }
+}
+
+impl InstalledWakeNormalReady {
+    pub(crate) fn normal_ticket(&self)->PresentationToken {self.0.normal}
+}
+
 impl InstalledWakeNormalOffer {
     pub(crate) fn confirm(self,protected:PresentationToken)->Result<InstalledWakeNormalReady,&'static str>{
         if self.protected!=protected || !self.normal.is_newer_than(protected) ||
@@ -1009,12 +1024,23 @@ impl StagedInstalledWakePromotion {
     }
 
     pub fn confirm_render_owner(
-        &self,ready:InstalledWakeNormalReady,lock:&SessionLock,
+        &self,ready:&InstalledWakeNormalReady,lock:&SessionLock,
         protected:&NativePresentationGuard,seat_active:bool,
     )->bool {
         ready.0.protected==(self.replay.0).0.lease &&
             Some(ready.0.normal)==self.normal.ticket(seat_active) &&
             self.matches_pending(lock,protected,seat_active)
+    }
+
+    pub fn publish(
+        self,ready:InstalledWakeNormalReady,lock:&mut SessionLock,
+        protected:&NativePresentationGuard,seat_active:bool,
+    )->Result<(NativePresentationGuard,InstalledWakeNormalPublication),&'static str>{
+        if !self.confirm_render_owner(&ready,lock,protected,seat_active) {
+            return Err("installed normal publication no longer matches authentication and renderer");
+        }
+        self.replay.0.publish(lock,protected,seat_active)?;
+        Ok((self.normal,InstalledWakeNormalPublication(ready.0)))
     }
 
     pub fn proposed_normal_ticket(&self)->Option<PresentationToken> {

@@ -1795,14 +1795,15 @@ type InstalledWakeRoute=(
     std::sync::mpsc::Receiver<crate::session_lock::InstalledWakePromptCommand>,
 );
 
-/// Reacquire protected scanouts and show a non-interactive wake notice. The Unix connection is a lifetime guard;
-/// it cannot carry a frame, a desktop restore or a credential.
+/// Reacquire protected scanouts. The Unix connection cannot carry frames
+/// until the exact authenticated publication has been consumed.
 #[doc(hidden)]
 pub fn run_installed_protected_wake(
     stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
     mode_lane:QemuLiveModeLane,expected:InstalledWakeRoute,
+    endpoint:crate::session_lock::InstalledRendererLockEndpoint,
     seat_guard:impl FnMut()->Result<(),String>,
 )->Result<(),Box<dyn Error>> {
     let names=std::env::vars_os().map(|(key,_)|key).collect::<Vec<_>>();
@@ -1810,7 +1811,7 @@ pub fn run_installed_protected_wake(
         !installed_renderer_environment_isolated(names.iter().map(|key|key.as_os_str())) {
         return Err("installed protected wake requires an isolated protected epoch".into());
     }
-    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,None,Some(expected),
+    run_active_multi_shm(stream,card,gpu,ready,mode_lane,None,None,None,Some(endpoint.0),Some(expected),
         ActiveScanoutProfile::InstalledSeat,seat_guard)
 }
 
@@ -1861,7 +1862,7 @@ fn run_active_multi_shm(
     mut stream:UnixStream,card:DrmDeviceFd,
     gpu:std::sync::mpsc::Receiver<DirectGpuFrame>,
     ready:std::sync::mpsc::SyncSender<QemuMultiShmReady>,
-    mode_lane:QemuLiveModeLane,
+    mut mode_lane:QemuLiveModeLane,
     retained_sleep:Option<crate::retained_gpu_layout::SharedShmRecovery>,
     startup_clock:Option<Instant>,
     live_lock:Option<std::sync::mpsc::Receiver<crate::session_lock::QemuLockReviewRequest>>,
@@ -2424,7 +2425,11 @@ fn run_active_multi_shm(
             println!("MELANIA_NATIVE_QEMU_DUAL_BLACK_BOOT_PASS=true");
             }
         }
-        println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        if protected_wake {
+            println!("MELANIA_NATIVE_INSTALLED_SLEEP_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        } else {
+            println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_BOOT_SCANOUT outputs={} verified={}",outputs.len(),boot.len());
+        }
         if let Some(clock)=startup_clock {
             println!("MELANIA_NATIVE_QEMU_STARTUP_BOOT_PROOFS_MS={}",clock.elapsed().as_millis());
         }
@@ -2573,6 +2578,8 @@ fn run_active_multi_shm(
                 .ok_or("installed wake coverage lost its verification channel")?;
             let mut wake_stage=0u8;
             let mut wake_replayed=None;
+            let mut replayed_scene=None;
+            let mut normal_offer=None;
             stream.set_read_timeout(Some(Duration::from_millis(100)))?;
             let mut stop=[0u8;1];
             loop {
@@ -2597,10 +2604,27 @@ fn run_active_multi_shm(
                             return Err("installed normal handoff lost its restored fronts".into());
                         }
                         let ready=offer.confirm(mode_lane.0)?;
+                        normal_offer=Some(ready.normal_ticket());
                         guard()?;
                         reply.try_send(ready).map_err(|_|"installed normal handoff was abandoned")?;
                         wake_stage=5;
                         continue;
+                    }
+                    if let PublishNormal(publication,committed)=command {
+                        let after=wake_replayed.as_ref().filter(|_|wake_stage==5)
+                            .ok_or("installed wake renderer was not staged for publication")?;
+                        let normal=normal_offer.take()
+                            .ok_or("installed wake renderer lost its proposed normal epoch")?;
+                        guard()?;
+                        if !publication.matches(mode_lane.0,normal) ||
+                            &flips.checked_current_fronts()?!=after {
+                            return Err("installed wake publication lost its lease or exact restored fronts".into());
+                        }
+                        scene=replayed_scene.take().ok_or("installed wake lost its retained desktop scene")?;
+                        mode_lane.0=normal;
+                        guard()?;
+                        committed.try_send(()).map_err(|_|"installed bridge abandoned normal rendering")?;
+                        break;
                     }
                     if let Replay(permit,scene,reply)=command {
                         if wake_stage!=2 || wake_replayed.is_some() || scene.windows().is_empty() {
@@ -2634,6 +2658,7 @@ fn run_active_multi_shm(
                         guard()?;
                         let proof=paint.finish(&mut flips)?;
                         wake_replayed=Some(flips.checked_current_fronts()?);
+                        replayed_scene=Some(scene);
                         guard()?;
                         reply.try_send(crate::session_lock::InstalledWakeReplayReceipt::from_verified(proof))
                             .map_err(|_|"installed wake replay receipt was abandoned")?;
@@ -2667,7 +2692,7 @@ fn run_active_multi_shm(
                             },
                             Rejected(_,reply)=>reply.try_send(())
                                 .map_err(|_|"installed wake session lost denial coverage")?,
-                            Ready(..)|Retry(..)|Replay(..)|StageNormal(..)=>unreachable!(),
+                            Ready(..)|Retry(..)|Replay(..)|StageNormal(..)|PublishNormal(..)=>unreachable!(),
                         }
                     }
                     wake_stage=if retry {2} else {wake_stage+1};
@@ -2889,7 +2914,7 @@ fn run_active_multi_shm(
                 ReadEvent::Closed=>break,
                 ReadEvent::Frame(identity,job)=>(identity,Some(job),None),
                 ReadEvent::Control(LiveBoundary::InstalledProtect(request))=>{
-                    if prior.is_none() {
+                    if prior.is_none() && !protected_wake {
                         return Err("installed lock requires a presented desktop".into());
                     }
                     let crate::session_lock::InstalledRenderLock{
@@ -3348,6 +3373,10 @@ fn run_active_multi_shm(
                         println!("MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence={} generation={} connector={} crtc={} fb={}",
                             identity.sequence,receipt.generation,u32::from(receipt.connector),u32::from(receipt.crtc),
                             u32::from(receipt.framebuffer));
+                        if profile==ActiveScanoutProfile::InstalledSeat {
+                            println!("MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET={} {} {}",
+                                identity.epoch,identity.sequence,identity.generation);
+                        }
                         Ok(())
                     })? {
                         if confirmed!=ticket {return Err("multihead presenter returned a foreign scheduler ticket".into());}

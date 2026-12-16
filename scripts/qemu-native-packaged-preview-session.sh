@@ -142,17 +142,18 @@ awk -v heads="$expected_outputs" '
   /^MELANIA_NATIVE_SHELL_BOOTSTRAP_FIRST_FRAME=true / {panel=NR; panels++}
   /^MELANIA_NATIVE_DESKTOP_BOOTSTRAP_FIRST_FRAME=true / {desktop=NR; desktops++}
   /^MELANIA_QEMU_DM_PACKAGED_APP_START=true$/ {app=NR; starts++}
-  /^MELANIA_NATIVE_XDG_SHM_MULTIHEAD_SCANOUT sequence=[1-9][0-9]* generation=[1-9][0-9]* connector=[1-9][0-9]* crtc=[1-9][0-9]* fb=[1-9][0-9]*$/ {
+  /^MELANIA_NATIVE_INSTALLED_SHM_SCANOUT_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
     if (app && !appdone) {
-      split($2, seq, "=")
-      scanouts[seq[2]]=1
+      split($1, v, "=")
+      scanouts[v[2],$2,$3]=1
     }
   }
-  /^MELANIA_NATIVE_RETAINED_SHM_KMS_ACK=[1-9][0-9]*$/ {
+  /^MELANIA_NATIVE_INSTALLED_SHM_KMS_ACK_TICKET=[1-9][0-9]* [1-9][0-9]* [1-9][0-9]*$/ {
     if (app && !appdone) {
-      split($0, seq, "=")
-      if (!scanouts[seq[2]] || seq[2]+0<=last) invalid++
-      last=seq[2]+0
+      split($1,v,"=")
+      if (!scanouts[v[2],$2,$3] || seen[v[2],$2,$3]++ ||
+          (last_epoch == v[2] && $2+0<=last_seq)) invalid++
+      last_epoch=v[2]; last_seq=$2+0
       appframes++
     }
   }
