@@ -2544,13 +2544,18 @@ fn run_active_multi_shm(
             let normal=out.orientation()==crate::native_mode_preview::OutputOrientation::Normal;
             PromptPaint::new((width,height),normal,scale,language,state)
         };
-        let wake_fronts=if let Some((_,_,primary))=wake_route.as_ref() {
+        let wake_protection=if let Some((_,_,primary))=wake_route.as_ref() {
             use crate::native_lock_prompt::{PromptLanguage,PromptState};
             let plan=|out|installed_prompt_plan(out,PromptLanguage::English,PromptState::Resuming);
-            let (_,receipts,fronts)=paint_protected_prompt(
+            let (frame,receipts,_)=paint_protected_prompt(
                 &mut flips,&mut renderer,current,&live_fronts,*primary,&plan,&mut draw,&mut guard)?;
+
+            let proof=crate::session_lock::InstalledWakeProtection::capture(
+                mode_lane.0,frame,*primary,&receipts,&mut flips)?;
+            guard()?;
             println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_NOTICE={}",receipts.len());
-            Some(fronts)
+            println!("MELANIA_NATIVE_INSTALLED_SLEEP_PROTECTED_FRAME_BOUND=true");
+            Some(proof)
         } else {None};
         ready.send(QemuMultiShmReady{projections:flips.scaled_layout().projections().to_vec(),
             absolute_output_names,modes,viewport,
@@ -2559,16 +2564,13 @@ fn run_active_multi_shm(
             live_portrait_connector:half.filter(|head|matches!(head.rendered,RenderedOrientation::PortraitCapable{..}))
                 .map(|head|u32::from(head.connector))})
             .map_err(|_|"disconnected native Wayland startup mailbox")?;
-        if let Some(wake_fronts)=wake_fronts {
+        if let Some(wake_protection)=wake_protection {
             stream.set_read_timeout(Some(Duration::from_millis(100)))?;
             let mut stop=[0u8;1];
             loop {
                 use std::io::Read;
                 guard()?;
-                let (epoch,fronts)=flips.checked_current_fronts()?;
-                if epoch!=current || fronts!=wake_fronts {
-                    return Err("installed wake protected fronts changed during hold".into());
-                }
+                wake_protection.verify_live(mode_lane.0,&mut flips)?;
                 match stream.read(&mut stop) {
                     Ok(0)=>return Ok(()),
                     Ok(_)=>return Err("installed protected wake received a frame".into()),

@@ -841,6 +841,45 @@ impl InstalledCheckedProtection {
     }
 }
 
+/// Renderer-owned receipt for the first protected frame on the new wake
+/// lease. It deliberately cannot be used as an ordinary lock or restore
+/// receipt. The protected worker must keep this frame current.
+pub(crate) struct InstalledWakeProtection {
+    lease: PresentationToken,
+    topology: MultiOutputScanoutEpoch,
+    fronts: Vec<(u32,u32,u32)>,
+}
+
+impl InstalledWakeProtection {
+    pub(crate) fn capture<C:drm::control::Device>(
+        lease:PresentationToken,frame:NonZeroU64,primary:u32,
+        receipts:&[MultiOutputFlipReceipt],dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<Self,String>{
+        let (topology,fronts)=dispatcher.checked_current_fronts()?;
+        if lease.normal_generation().is_some() || primary==0 || fronts.is_empty() ||
+            fronts.iter().filter(|(output,_,_)|*output==primary).count()!=1 ||
+            receipts.len()!=fronts.len() ||
+            receipts.iter().any(|receipt|receipt.generation!=frame.get()) ||
+            fronts.iter().any(|(output,_,_)|receipts.iter()
+                .filter(|receipt|u32::from(receipt.connector)==*output).count()!=1)
+        {
+            return Err("installed wake protection did not prove its exact fresh frame set".into());
+        }
+        check_current_protected_fronts(receipts,&fronts).map_err(str::to_owned)?;
+        Ok(Self{lease,topology,fronts})
+    }
+
+    pub(crate) fn verify_live<C:drm::control::Device>(
+        &self,lease:PresentationToken,dispatcher:&mut NativeMultiOutputFlips<'_,C>,
+    )->Result<(),String>{
+        let (topology,fronts)=dispatcher.checked_current_fronts()?;
+        if lease!=self.lease || topology!=self.topology || fronts!=self.fronts {
+            return Err("installed wake protected fronts or lease changed during hold".into());
+        }
+        Ok(())
+    }
+}
+
 /// The password editor cannot use the initial opaque hold as proof that
 /// its UI is visible. The renderer must submit a newer protected frame
 /// containing the compositor-owned prompt on one active output and opaque
