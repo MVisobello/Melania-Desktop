@@ -911,6 +911,58 @@ pub struct InstalledWakeReady {
 
 pub struct InstalledWakeAuth {
     editor: InstalledPromptEditor,
+    authorized_restore: Option<InstalledWakeRestorePermit>,
+}
+
+/// A consumed, post-PAM handoff. This permits staging an authenticated
+/// replay, but is not a rendered receipt and must never reopen input.
+pub struct InstalledWakeRestorePermit {
+    intent: DesktopRestoreIntent,
+    topology: NonZeroU64,
+    protected_frame: NonZeroU64,
+}
+
+impl InstalledWakeRestorePermit {
+    fn capture(
+        editor: &InstalledPromptEditor, lock: &SessionLock,
+        protected: &NativePresentationGuard, registry: &crate::input_registry::NativeInputRegistry,
+    ) -> Option<Self> {
+        let session = editor.scope.session;
+        if lock.phase() != LockPhase::UnlockRequested
+            || session.lock.get().checked_add(1) != Some(lock.revision())
+            || Some(session.lease) != editor.lease.protected_generation()
+            || session.seat != editor.lease.owner_generation()
+            || !protected.accepts(editor.lease, registry.seat_active())
+            || registry.keyboard_registration(&editor.device) != Some(editor.registration)
+            || editor.outputs.len() != lock.restore.len()
+            || editor.outputs.is_empty()
+        {
+            return None;
+        }
+        let tickets = editor.outputs.iter()
+            .map(|&output| lock.pending_restore_ticket(output))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            intent: DesktopRestoreIntent { revision: lock.revision(), lease: editor.lease, tickets },
+            topology: session.topology,
+            protected_frame: editor.scope.presented_frame,
+        })
+    }
+
+    pub(crate) fn begin<C: drm::control::Device>(
+        self, wake: &InstalledWakeProtection, lease: PresentationToken,
+        frame: NonZeroU64, dispatcher: &mut NativeMultiOutputFlips<'_, C>,
+    ) -> Result<AuthenticatedDesktopRestore, String> {
+        if self.topology != wake.topology.generation() || self.protected_frame != wake.frame
+            || frame <= self.protected_frame || lease.normal_generation().is_some()
+        {
+            return Err("authenticated replay lost its protected Ready frame".into());
+        }
+        wake.verify_live(lease, dispatcher)?;
+        AuthenticatedDesktopRestore::begin(
+            self.intent, lease, wake.topology, &wake.fronts, frame, dispatcher,
+        )
+    }
 }
 
 pub enum InstalledWakePromptCommand {
@@ -944,7 +996,7 @@ impl InstalledWakeKeyboard {
         Some(InstalledWakeAuth{editor:InstalledPromptEditor{
             scope,lease:ready.lease,outputs:ready.outputs,
             device:self.device,registration:self.registration,keyboard,
-        }})
+        },authorized_restore:None})
     }
 }
 
@@ -979,6 +1031,12 @@ impl InstalledWakeReady {
 }
 
 impl InstalledWakeAuth {
+    /// Move the proof into the replay request exactly once. With no
+    /// current PAM success this returns None without affecting input.
+    pub fn take_restore_permit(&mut self) -> Option<InstalledWakeRestorePermit> {
+        self.authorized_restore.take()
+    }
+
     pub fn retry_device(&self,registry:&crate::input_registry::NativeInputRegistry,device:&str)->bool{
         device==self.editor.device.as_str() &&
             registry.keyboard_registration(device)==Some(self.editor.registration)
@@ -1027,6 +1085,7 @@ impl InstalledWakeAuth {
         &mut self,reauth:&mut SessionReauth,lock:&mut SessionLock,protected:&NativePresentationGuard,
         registry:&crate::input_registry::NativeInputRegistry,
     )->InstalledWakeAuthStatus{
+        self.authorized_restore=None;
         let editor=&mut self.editor;
         let current=(lock.current_auth_target(editor.scope.session,&editor.outputs) &&
             protected.accepts(editor.lease,registry.seat_active())).then_some(editor.scope);
@@ -1041,7 +1100,15 @@ impl InstalledWakeAuth {
                 reauth.invalidate_for_seat_loss(lock);
                 InstalledWakeAuthStatus::Denied
             },
-            ReauthProgress::Restoring=>InstalledWakeAuthStatus::RestoreRequired,
+            ReauthProgress::Restoring=>{
+                self.authorized_restore=InstalledWakeRestorePermit::capture(editor,lock,protected,registry);
+                if self.authorized_restore.is_some() {
+                    InstalledWakeAuthStatus::RestoreRequired
+                } else {
+                    reauth.invalidate_for_seat_loss(lock);
+                    InstalledWakeAuthStatus::Lost
+                }
+            },
         }
     }
 }
