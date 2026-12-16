@@ -546,6 +546,8 @@ try:
     if not re.fullmatch(rb"[0-9a-f]{24}\n", password):
         raise ValueError()
     verifier = "/usr/libexec/melania/pam-verifier"
+    print("MELANIA_QEMU_PAM_CONTROL_BINARY_DIAGNOSTIC=" +
+          ("yes" if b"MELANIA_PAM_FIXTURE_STAGE=entered" in Path(verifier).read_bytes() else "no"))
     result = subprocess.run(
         ["/usr/bin/setpriv", "--reuid", sys.argv[2], "--regid", sys.argv[3],
          "--init-groups", *sys.argv[4:], "--", verifier],
@@ -554,16 +556,28 @@ try:
         env={}, cwd="/", timeout=4, check=False,
     )
     # Do not publish stderr, including unexpected infrastructure errors.
-    authorized = {b"identity", b"lookup", b"frame", b"profile", b"start", b"authenticate", b"account"}
+    authorized = {b"identity", b"lookup", b"frame", b"profile", b"start", b"authenticate", b"account",
+                  b"entered", b"conversation_or_identity", b"account_identity", b"cleanup"}
     prefix = b"MELANIA_PAM_FIXTURE_STAGE="
     notes = [line[len(prefix):] for line in result.stderr.splitlines() if line.startswith(prefix)]
     for note in notes:
         if note in authorized:
             print("MELANIA_QEMU_PAM_CONTROL_STAGE=" + note.decode("ascii"))
+    print(f"MELANIA_QEMU_PAM_CONTROL_EXIT={result.returncode}")
     if result.returncode and not notes:
-        print("MELANIA_QEMU_PAM_CONTROL_STAGE=no_fixture_stage")
+        stderr = result.stderr.lower()
+        reason = "no_fixture_stage"
+        if b"glibc_" in stderr or b"error while loading shared libraries" in stderr:
+            reason = "runtime_loader"
+        elif b"setpriv:" in stderr:
+            reason = "setpriv"
+        print("MELANIA_QEMU_PAM_CONTROL_STAGE=" + reason)
     sys.exit(0 if result.returncode == 0 else 1)
+except subprocess.TimeoutExpired:
+    print("MELANIA_QEMU_PAM_CONTROL_STAGE=timeout")
+    sys.exit(1)
 except (ValueError, OSError, subprocess.SubprocessError):
+    print("MELANIA_QEMU_PAM_CONTROL_STAGE=control_setup")
     sys.exit(1)
 PYAUTH
       then
