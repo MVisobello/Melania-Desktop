@@ -569,6 +569,14 @@ if [[ "$workload" == startup-refusal || "$workload" == runtime-incomplete || "$w
       done
       printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_RETURNED=true
     fi
+    if [[ -f "$payload/packaged-preview-s3" ]]; then
+      end=$((SECONDS+12))
+      until grep -Eq '^MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_KEYBOARDS_FENCED=[1-9][0-9]*$' "$log"; do
+        (( SECONDS < end )) && ordinary_live || die ordinary_s3_fresh_keyboard_not_observed
+        sleep .1
+      done
+      printf '%s\n' MELANIA_QEMU_ORDINARY_LOCK_S3_INPUT_FENCED=true
+    fi
     authorization="$(timeout 25 head -c 1 <&"$phase")" || authorization=
     if [[ "$authorization" != C ]] || ! ordinary_live; then
       if [[ -f "$payload/packaged-preview-s3" ]]; then

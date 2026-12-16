@@ -9064,6 +9064,65 @@ fn read_qemu_wake_credential(mut channel:fs::File)
     secret.ok_or_else(||"invalid disposable wake credential".into())
 }
 
+/// Sample only fresh libinput keyboard registrations on the resumed seat.
+/// The shadow registry never replaces the revoked Wayland registry and no
+/// key event is decoded, delivered, or admitted for PAM by this probe.
+fn probe_installed_protected_wake_keyboard(
+    mut probe:libinput::Libinput,state:&BridgeState,owner:&OwnedSeatCard,
+    seat_is_active:impl Fn()->bool,
+)->Result<usize,Box<dyn Error>>{
+    use libinput::event::{DeviceEvent,EventTrait};
+    use melania_native::input_registry::{InputCapabilities,NativeInputRegistry};
+    let verify=||->Result<(),Box<dyn Error>> {
+        if !seat_is_active() || !state.lock_input.input_blocked() ||
+            state.lifecycle.seat_active() ||
+            !state.native_presentation_guard.permanently_revoked() ||
+            state.gpu_watch.revoked() {
+            return Err("installed wake input probe lost its protected seat fence".into());
+        }
+        owner.verify_identity()?;
+        melania_native::native_drm_master::verify_drm_master(owner.live_fd()?.as_fd())?;
+        Ok(())
+    };
+    verify()?;
+    if probe.resume().is_err() {
+        probe.suspend();
+        return Err("installed protected wake could not enumerate libinput".into());
+    }
+    let result=(||->Result<usize,Box<dyn Error>> {
+        let mut registry=NativeInputRegistry::default();
+        registry.set_seat_active(true);
+        let end=Instant::now()+Duration::from_secs(3);
+        loop {
+            verify()?;
+            probe.dispatch()?;
+            for event in &mut probe {
+                match event {
+                    libinput::Event::Device(DeviceEvent::Added(event))=>{
+                        let device=EventTrait::device(&event);
+                        if device.has_capability(DeviceCapability::Keyboard) {
+                            registry.device_added(InputDevice::id(&device),
+                                InputCapabilities{keyboard:true,pointer:false,touch:false})
+                                .map_err(|error|format!("fresh keyboard registration failed: {error:?}"))?;
+                        }
+                    },
+                    libinput::Event::Device(DeviceEvent::Removed(event))=>{
+                        let device=EventTrait::device(&event);
+                        registry.device_removed(&InputDevice::id(&device));
+                    },
+                    _=>{},
+                }
+            }
+            let count=registry.counts().0;
+            if count!=0 {verify()?;return Ok(count);}
+            if Instant::now()>=end {return Err("no fresh keyboard registered after protected wake".into());}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    probe.suspend();
+    result
+}
+
 /// QEMU-only narrow delivery to the two retained fixture windows,
 /// after the fresh authenticated KMS receipt. This does not reactivate
 /// the regular Wayland event loop, graphics worker or old seat epoch.
@@ -11131,6 +11190,10 @@ fn run_with_profile(installed_login:Option<&InstalledLoginCheck<'_>>,
                     }
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_SHM_ROLES={}",roles.len());
                     println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_ORIGINAL_ROLE_SET_VERIFIED=true");
+                    let keyboards=probe_installed_protected_wake_keyboard(
+                        resume_input_context.clone(),&state,owner,||session.is_active())?;
+                    println!("MELANIA_NATIVE_INSTALLED_SLEEP_WAKE_KEYBOARDS_FENCED={keyboards}");
+
                 }
                 println!("MELANIA_NATIVE_INSTALLED_SLEEP_NEW_PROTECTED_SCANOUTS={outputs}");
             }

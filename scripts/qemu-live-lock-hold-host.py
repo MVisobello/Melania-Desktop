@@ -556,6 +556,8 @@ def run_ordinary_packaged_lock(args):
                         verify_graphical_primary(*primary)
                         if not secondary_inactive:
                             print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_PROTECTED_NOTICE=true", flush=True)
+                            wait("S3_INPUT_FENCED")
+                            print("MELANIA_QEMU_ORDINARY_LOCK_HOST_S3_INPUT_FENCED=true", flush=True)
                             # This probe restores protected pixels only; it has
                             # no admitted post-wake input or PAM endpoint yet.
                             raise RuntimeError("protected wake notice verified; authentication not armed")
